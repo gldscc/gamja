@@ -429,6 +429,11 @@ fn transfer_claimed(
             },
         );
     }
+    let transfer_dedup_id = msg
+        .attributes
+        .get("MessageDeduplicationId")
+        .cloned()
+        .unwrap_or_else(|| contracts::sqs::redrive_transfer_dedup_id(&source.pk, &msg.message_id));
     dest_rt.send_message(
         dest,
         crate::cell::SendMessageInput {
@@ -436,10 +441,7 @@ fn transfer_claimed(
             delay_seconds: Some(0),
             message_attributes: &msg.message_attributes,
             message_system_attributes: &sys_attrs,
-            message_deduplication_id: msg
-                .attributes
-                .get("MessageDeduplicationId")
-                .map(String::as_str),
+            message_deduplication_id: Some(transfer_dedup_id.as_str()),
             message_group_id: msg.attributes.get("MessageGroupId").map(String::as_str),
         },
     )?;

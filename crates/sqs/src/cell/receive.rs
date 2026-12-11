@@ -3,12 +3,13 @@
 mod ack;
 
 use super::{
-    MsgState, NUM_CELLS, QueueRuntime, TentativePopGuard, enqueue_ready_in_shard,
+    MsgState, NUM_CELLS, QueueRuntime, TentativePopGuard,
+    codec::MoveClaim,
+    enqueue_ready_in_shard,
     peek::{build_system_attributes, filter_requested_attrs, filter_requested_msg_attrs},
     wheel::TimerKind,
 };
 use crate::catalog::QueueRecord;
-pub(crate) use ack::MoveClaim;
 use contracts::sqs::{
     ClaimMessageByCursorReq, ReceiveMessageReq, ReceiveResponseBudget, SqsError, SqsMessage,
     SqsResult,
@@ -296,18 +297,24 @@ impl QueueRuntime {
                     }
                     stored.last_receive_ts_ms = Some(now);
                 }
+                let prospective_gen = if moving || vis_timeout == 0 {
+                    receipt_gen.saturating_add(1)
+                } else {
+                    receipt_gen
+                };
                 stored.visible_at_ms = vis_deadline;
+                stored.receipt_gen = prospective_gen;
+                stored.move_claim = if moving && vis_timeout > 0 {
+                    move_claim
+                } else {
+                    MoveClaim::None
+                };
 
                 let mut attrs = build_system_attributes(&stored, queue.fifo);
                 filter_requested_attrs(&mut attrs, req);
                 let mut msg_attrs = stored.message_attributes.clone();
                 filter_requested_msg_attrs(&mut msg_attrs, &req.message_attribute_names);
 
-                let prospective_gen = if moving || vis_timeout == 0 {
-                    receipt_gen.saturating_add(1)
-                } else {
-                    receipt_gen
-                };
                 let mut candidate = SqsMessage {
                     message_id: stored.message_id.clone(),
                     receipt_handle: encode_receipt_handle(

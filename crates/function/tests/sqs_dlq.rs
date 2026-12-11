@@ -1938,4 +1938,707 @@ mod real_storage {
             server.shutdown().unwrap();
         }
     }
+
+    macro_rules! delegate_unused_sqs_port_methods {
+        () => {
+            fn delete_queue<'a>(
+                &'a self,
+                _: &'a contracts::sqs::DeleteQueueReq,
+            ) -> SqsFuture<'a, ()> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn get_queue_attributes<'a>(
+                &'a self,
+                _: &'a contracts::sqs::GetQueueAttributesReq,
+            ) -> SqsFuture<'a, contracts::sqs::GetQueueAttributesResp> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn list_queues<'a>(
+                &'a self,
+                _: &'a contracts::sqs::ListQueuesReq,
+            ) -> SqsFuture<'a, contracts::sqs::ListQueuesResp> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn purge_queue<'a>(
+                &'a self,
+                _: &'a contracts::sqs::PurgeQueueReq,
+            ) -> SqsFuture<'a, ()> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn send_message_batch<'a>(
+                &'a self,
+                _: &'a contracts::sqs::SendMessageBatchReq,
+            ) -> SqsFuture<'a, contracts::sqs::SendMessageBatchResp> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn delete_message_batch<'a>(
+                &'a self,
+                _: &'a contracts::sqs::DeleteMessageBatchReq,
+            ) -> SqsFuture<'a, contracts::sqs::DeleteMessageBatchResp> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn change_message_visibility_batch<'a>(
+                &'a self,
+                _: &'a contracts::sqs::ChangeMessageVisibilityBatchReq,
+            ) -> SqsFuture<'a, contracts::sqs::ChangeMessageVisibilityBatchResp> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn add_permission<'a>(
+                &'a self,
+                _: &'a contracts::sqs::AddPermissionReq,
+            ) -> SqsFuture<'a, ()> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn remove_permission<'a>(
+                &'a self,
+                _: &'a contracts::sqs::RemovePermissionReq,
+            ) -> SqsFuture<'a, ()> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn tag_queue<'a>(&'a self, _: &'a contracts::sqs::TagQueueReq) -> SqsFuture<'a, ()> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn untag_queue<'a>(
+                &'a self,
+                _: &'a contracts::sqs::UntagQueueReq,
+            ) -> SqsFuture<'a, ()> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn list_queue_tags<'a>(
+                &'a self,
+                _: &'a contracts::sqs::ListQueueTagsReq,
+            ) -> SqsFuture<'a, contracts::sqs::ListQueueTagsResp> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn list_dead_letter_source_queues<'a>(
+                &'a self,
+                _: &'a contracts::sqs::ListDeadLetterSourceQueuesReq,
+            ) -> SqsFuture<'a, contracts::sqs::ListDeadLetterSourceQueuesResp> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn cancel_message_move_task<'a>(
+                &'a self,
+                _: &'a contracts::sqs::CancelMessageMoveTaskReq,
+            ) -> SqsFuture<'a, contracts::sqs::CancelMessageMoveTaskResp> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn list_message_move_tasks<'a>(
+                &'a self,
+                _: &'a contracts::sqs::ListMessageMoveTasksReq,
+            ) -> SqsFuture<'a, contracts::sqs::ListMessageMoveTasksResp> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+            fn get_queue_authz_info<'a>(
+                &'a self,
+                _: &'a str,
+            ) -> SqsFuture<'a, contracts::sqs::QueueAuthzInfo> {
+                Box::pin(async { Err(SqsError::internal("unused")) })
+            }
+        };
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn filtered_redrive_retry_is_idempotent_after_lost_destination_ack_and_failed_source_delete()
+     {
+        struct FaultInjectingSqs {
+            inner: Arc<SqsEngine>,
+            dest_url: Mutex<Option<String>>,
+            source_url: Mutex<Option<String>>,
+            drop_next_dest_ack: AtomicBool,
+            fail_next_source_delete: AtomicBool,
+        }
+
+        impl SqsPort for FaultInjectingSqs {
+            fn create_queue<'a>(
+                &'a self,
+                req: &'a CreateQueueReq,
+            ) -> SqsFuture<'a, CreateQueueResp> {
+                self.inner.create_queue(req)
+            }
+            fn get_queue_url<'a>(
+                &'a self,
+                req: &'a GetQueueUrlReq,
+            ) -> SqsFuture<'a, GetQueueUrlResp> {
+                self.inner.get_queue_url(req)
+            }
+            fn set_queue_attributes<'a>(
+                &'a self,
+                req: &'a SetQueueAttributesReq,
+            ) -> SqsFuture<'a, ()> {
+                self.inner.set_queue_attributes(req)
+            }
+            fn send_message<'a>(
+                &'a self,
+                req: &'a SendMessageReq,
+            ) -> SqsFuture<'a, SendMessageResp> {
+                Box::pin(async move {
+                    let resp = self.inner.send_message(req).await?;
+                    let is_dest = self
+                        .dest_url
+                        .lock()
+                        .as_deref()
+                        .is_some_and(|u| u == req.queue_url);
+                    if is_dest && self.drop_next_dest_ack.swap(false, Ordering::SeqCst) {
+                        return Err(SqsError::internal(
+                            "injected lost destination acknowledgment after commit",
+                        ));
+                    }
+                    Ok(resp)
+                })
+            }
+            fn receive_message<'a>(
+                &'a self,
+                req: &'a ReceiveMessageReq,
+            ) -> SqsFuture<'a, ReceiveMessageResp> {
+                self.inner.receive_message(req)
+            }
+            fn peek_messages<'a>(
+                &'a self,
+                req: &'a PeekMessagesReq,
+            ) -> SqsFuture<'a, PeekMessagesResp> {
+                self.inner.peek_messages(req)
+            }
+            fn claim_message_by_cursor<'a>(
+                &'a self,
+                req: &'a ClaimMessageByCursorReq,
+            ) -> SqsFuture<'a, ClaimMessageByCursorResp> {
+                self.inner.claim_message_by_cursor(req)
+            }
+            fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
+                Box::pin(async move {
+                    let is_source = self
+                        .source_url
+                        .lock()
+                        .as_deref()
+                        .is_some_and(|u| u == req.queue_url);
+                    if is_source && self.fail_next_source_delete.swap(false, Ordering::SeqCst) {
+                        return Err(SqsError::internal(
+                            "injected source delete failure after destination commit",
+                        ));
+                    }
+                    self.inner.delete_message(req).await
+                })
+            }
+            fn change_message_visibility<'a>(
+                &'a self,
+                req: &'a ChangeMessageVisibilityReq,
+            ) -> SqsFuture<'a, ()> {
+                self.inner.change_message_visibility(req)
+            }
+            fn start_message_move_task<'a>(
+                &'a self,
+                req: &'a StartMessageMoveTaskReq,
+            ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
+                self.inner.start_message_move_task(req)
+            }
+            delegate_unused_sqs_port_methods!();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock(AtomicU64::new(7_000_000)));
+        let (engine, router) = open(dir.path(), clock);
+        let ns = "retry-safety";
+        let dlq_name = function_account_dlq_queue_name(ns);
+        let proxy = Arc::new(FaultInjectingSqs {
+            inner: engine.clone(),
+            dest_url: Mutex::new(None),
+            source_url: Mutex::new(None),
+            drop_next_dest_ack: AtomicBool::new(false),
+            fail_next_source_delete: AtomicBool::new(false),
+        });
+        let queue = SqsAsyncInvocationQueue::ensure(proxy.clone(), REGION)
+            .await
+            .unwrap();
+        let (dlq_url, dlq_arn) = queue.ensure_account_dlq(ns).await.unwrap();
+        *proxy.dest_url.lock() = Some(queue.queue_url().to_owned());
+        *proxy.source_url.lock() = Some(dlq_url.clone());
+
+        let durable_count = |name: &str| {
+            let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
+            let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
+            let durable = CellDurableStore::new(store, Arc::new(InlineSlab));
+            let mut count = 0usize;
+            durable
+                .visit_queue_messages(&queue_hash(&pk), |_| {
+                    count += 1;
+                    Ok(())
+                })
+                .unwrap();
+            count
+        };
+
+        // 1. Lost destination acknowledgment: destination commits durably, caller receives an
+        //    error and releases the source claim; retrying commits zero duplicates and finalizes.
+        queue
+            .enqueue_dead_letter(ns, failed(ns, "target", "lost-dest-ack"))
+            .await
+            .unwrap();
+        proxy.drop_next_dest_ack.store(true, Ordering::SeqCst);
+        assert!(
+            queue
+                .redrive_dead_letters(ns, Some("target"), Some(1), None)
+                .await
+                .is_err(),
+            "lost destination acknowledgment must fail instead of reporting a completed move"
+        );
+        assert_eq!(durable_count(&dlq_name), 1);
+        assert_eq!(durable_count(FUNCTION_ASYNC_QUEUE_NAME), 1);
+
+        let retried = queue
+            .redrive_dead_letters(ns, Some("target"), Some(1), None)
+            .await
+            .unwrap();
+        assert_eq!(retried.redriven_count, Some(1));
+        assert_empty(&router, &dlq_name);
+        assert_eq!(
+            durable_count(FUNCTION_ASYNC_QUEUE_NAME),
+            1,
+            "retrying after lost destination ack must deduplicate via durable transfer identity"
+        );
+        let deliveries = queue.poll(10, 0, 30).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].envelope.request_id, "lost-dest-ack");
+        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
+        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+
+        // 2. Failed source delete after a committed destination send: must return Err (never
+        //    report a completed move), and retrying filtered redrive must deduplicate and delete.
+        queue
+            .enqueue_dead_letter(ns, failed(ns, "target", "failed-source-delete"))
+            .await
+            .unwrap();
+        proxy.fail_next_source_delete.store(true, Ordering::SeqCst);
+        assert!(
+            queue
+                .redrive_dead_letters(ns, Some("target"), Some(1), None)
+                .await
+                .is_err(),
+            "failed source delete must fail instead of reporting a completed move"
+        );
+        assert_eq!(durable_count(&dlq_name), 1);
+        assert_eq!(durable_count(FUNCTION_ASYNC_QUEUE_NAME), 1);
+
+        let retried = queue
+            .redrive_dead_letters(ns, Some("target"), Some(1), None)
+            .await
+            .unwrap();
+        assert_eq!(retried.redriven_count, Some(1));
+        assert_empty(&router, &dlq_name);
+        assert_eq!(
+            durable_count(FUNCTION_ASYNC_QUEUE_NAME),
+            1,
+            "retrying after failed source delete must not duplicate the destination message"
+        );
+        let deliveries = queue.poll(10, 0, 30).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].envelope.request_id, "failed-source-delete");
+        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
+        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+
+        // 3. Failed source delete followed by unfiltered StartMessageMoveTask: shares the same
+        //    durable transfer identity, so unfiltered redrive finalizes with zero duplicates.
+        queue
+            .enqueue_dead_letter(ns, failed(ns, "target", "failed-del-unfiltered"))
+            .await
+            .unwrap();
+        proxy.fail_next_source_delete.store(true, Ordering::SeqCst);
+        assert!(
+            queue
+                .redrive_dead_letters(ns, Some("target"), Some(1), None)
+                .await
+                .is_err()
+        );
+        assert_eq!(durable_count(&dlq_name), 1);
+        assert_eq!(durable_count(FUNCTION_ASYNC_QUEUE_NAME), 1);
+
+        let task_handle = queue
+            .redrive_dead_letters(ns, None, None, None)
+            .await
+            .unwrap()
+            .task_handle
+            .expect("unfiltered redrive starts move task");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let tasks = engine
+                    .list_message_move_tasks(&ListMessageMoveTasksReq {
+                        source_arn: dlq_arn.clone(),
+                        max_results: Some(10),
+                    })
+                    .await
+                    .unwrap();
+                let info = tasks
+                    .results
+                    .iter()
+                    .find(|t| t.task_handle.as_deref() == Some(task_handle.as_str()))
+                    .expect("move task listed");
+                if info.status == "COMPLETED" {
+                    assert_eq!(info.approximate_number_of_messages_moved, 1);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_empty(&router, &dlq_name);
+        let deliveries = queue.poll(10, 0, 30).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].envelope.request_id, "failed-del-unfiltered");
+        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
+        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        engine.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn external_move_claim_recovers_across_source_leader_promotion_during_held_destination_write()
+     {
+        struct GatedMirroredPort {
+            inner: MirroredPort,
+            gate: Option<Arc<WriteGate>>,
+        }
+        impl KvDurabilityPort for GatedMirroredPort {
+            fn before_write(&self, scope_id: u64) -> Result<()> {
+                if let Some(ref gate) = self.gate {
+                    gate.before_write(scope_id)?;
+                }
+                self.inner.before_write(scope_id)
+            }
+            fn after_commit(&self, scope_id: u64, gen_num: u64) -> Result<()> {
+                if let Some(ref gate) = self.gate {
+                    gate.after_commit(scope_id, gen_num)?;
+                }
+                self.inner.after_commit(scope_id, gen_num)
+            }
+            fn commit_kv_ops(&self, scope_id: u64, encoded: &[u8]) -> Result<bool> {
+                self.inner.commit_kv_ops(scope_id, encoded)
+            }
+            fn commit_conditional_kv_ops(
+                &self,
+                scope_id: u64,
+                encoded: &[u8],
+            ) -> Result<contracts::storage::KvCommitStatus> {
+                self.inner.commit_conditional_kv_ops(scope_id, encoded)
+            }
+        }
+
+        struct GatedMirroredRouter {
+            shards: [Arc<MirroredShard>; 4],
+            active: Arc<std::sync::atomic::AtomicUsize>,
+            replica: usize,
+            dest_gate: Option<Arc<WriteGate>>,
+        }
+        impl SqsStoreRouter for GatedMirroredRouter {
+            fn open_queue_handles(
+                &self,
+                key: &[u8],
+            ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
+                let key_str = std::str::from_utf8(key).unwrap();
+                let hash = queue_hash(key_str);
+                let shard = self.shards[usize::from(hash[0]) % self.shards.len()].clone();
+                let store = shard.replicas[self.replica].clone();
+                let gate = (key_str
+                    == sqs::catalog::SqsCatalog::queue_pk(
+                        SYSTEM_QUEUE_NAMESPACE,
+                        FUNCTION_ASYNC_QUEUE_NAME,
+                    ))
+                .then(|| self.dest_gate.clone())
+                .flatten();
+                Ok((
+                    store,
+                    Arc::new(GatedMirroredPort {
+                        inner: MirroredPort {
+                            shard,
+                            active: self.active.clone(),
+                            replica: self.replica,
+                        },
+                        gate,
+                    }),
+                ))
+            }
+        }
+
+        struct FailoverRoutingSqs {
+            active_engine: Mutex<Arc<SqsEngine>>,
+            captured_receipt: Mutex<Option<String>>,
+            release_results: Mutex<Vec<bool>>,
+        }
+        impl FailoverRoutingSqs {
+            fn current(&self) -> Arc<SqsEngine> {
+                self.active_engine.lock().clone()
+            }
+        }
+        impl SqsPort for FailoverRoutingSqs {
+            fn create_queue<'a>(
+                &'a self,
+                req: &'a CreateQueueReq,
+            ) -> SqsFuture<'a, CreateQueueResp> {
+                Box::pin(async move { self.current().create_queue(req).await })
+            }
+            fn get_queue_url<'a>(
+                &'a self,
+                req: &'a GetQueueUrlReq,
+            ) -> SqsFuture<'a, GetQueueUrlResp> {
+                Box::pin(async move { self.current().get_queue_url(req).await })
+            }
+            fn set_queue_attributes<'a>(
+                &'a self,
+                req: &'a SetQueueAttributesReq,
+            ) -> SqsFuture<'a, ()> {
+                Box::pin(async move { self.current().set_queue_attributes(req).await })
+            }
+            fn send_message<'a>(
+                &'a self,
+                req: &'a SendMessageReq,
+            ) -> SqsFuture<'a, SendMessageResp> {
+                Box::pin(async move { self.current().send_message(req).await })
+            }
+            fn receive_message<'a>(
+                &'a self,
+                req: &'a ReceiveMessageReq,
+            ) -> SqsFuture<'a, ReceiveMessageResp> {
+                Box::pin(async move { self.current().receive_message(req).await })
+            }
+            fn peek_messages<'a>(
+                &'a self,
+                req: &'a PeekMessagesReq,
+            ) -> SqsFuture<'a, PeekMessagesResp> {
+                Box::pin(async move { self.current().peek_messages(req).await })
+            }
+            fn claim_message_by_cursor<'a>(
+                &'a self,
+                req: &'a ClaimMessageByCursorReq,
+            ) -> SqsFuture<'a, ClaimMessageByCursorResp> {
+                Box::pin(async move {
+                    let resp = self.current().claim_message_by_cursor(req).await?;
+                    if let Some(ref msg) = resp.message {
+                        *self.captured_receipt.lock() = Some(msg.receipt_handle.clone());
+                    }
+                    Ok(resp)
+                })
+            }
+            fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
+                Box::pin(async move { self.current().delete_message(req).await })
+            }
+            fn change_message_visibility<'a>(
+                &'a self,
+                req: &'a ChangeMessageVisibilityReq,
+            ) -> SqsFuture<'a, ()> {
+                Box::pin(async move {
+                    let res = self.current().change_message_visibility(req).await;
+                    if req.visibility_timeout == 0 {
+                        self.release_results.lock().push(res.is_ok());
+                    }
+                    res
+                })
+            }
+            fn start_message_move_task<'a>(
+                &'a self,
+                req: &'a StartMessageMoveTaskReq,
+            ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
+                Box::pin(async move { self.current().start_message_move_task(req).await })
+            }
+            delegate_unused_sqs_port_methods!();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let open_store = |name: &str| {
+            Arc::new(
+                Store::new(
+                    Group::create_image(dir.path().join(name), 32 << 20).unwrap(),
+                    Limits::default(),
+                )
+                .unwrap(),
+            )
+        };
+        let shards = std::array::from_fn(|shard| {
+            Arc::new(MirroredShard {
+                replicas: std::array::from_fn(|replica| {
+                    open_store(&format!("claim-shard-{shard}-replica-{replica}.img"))
+                }),
+                order: Mutex::new(()),
+            })
+        });
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dest_gate = Arc::new(WriteGate::default());
+        let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
+        let catalog = Arc::new(TableEngine::new(open_store("catalog.img"), slab.clone()));
+        let clock = Arc::new(ManualClock(AtomicU64::new(8_000_000)));
+        let engine_for = |replica, gate: Option<Arc<WriteGate>>| {
+            SqsEngine::open_with_router_and_clock(
+                Arc::new(GatedMirroredRouter {
+                    shards: shards.clone(),
+                    active: active.clone(),
+                    replica,
+                    dest_gate: gate,
+                }),
+                slab.clone(),
+                catalog.clone(),
+                catalog.clone(),
+                SqsConfig::default(),
+                clock.clone(),
+            )
+        };
+
+        let primary = engine_for(0, Some(dest_gate.clone()));
+        let routing = Arc::new(FailoverRoutingSqs {
+            active_engine: Mutex::new(primary.clone()),
+            captured_receipt: Mutex::new(None),
+            release_results: Mutex::new(Vec::new()),
+        });
+        let queue = SqsAsyncInvocationQueue::ensure(routing.clone(), REGION)
+            .await
+            .unwrap();
+        let ns = "claim-failover";
+        let (dlq_url, dlq_arn) = queue.ensure_account_dlq(ns).await.unwrap();
+        queue
+            .enqueue_dead_letter(ns, failed(ns, "target", "promoted-claim"))
+            .await
+            .unwrap();
+
+        // 1. Hold destination write and arm rejection; claim commits on primary (replica 0) and
+        //    replicates to replica 1 before blocking at the destination write gate.
+        let (entered, release) = dest_gate.hold_next();
+        dest_gate.reject_once.store(true, Ordering::SeqCst);
+        let held_queue = queue.clone();
+        let held_redrive = tokio::spawn(async move {
+            held_queue
+                .redrive_dead_letters(ns, Some("target"), Some(1), None)
+                .await
+        });
+        entered.await.unwrap();
+        let claimed_receipt = routing
+            .captured_receipt
+            .lock()
+            .clone()
+            .expect("source claim receipt captured before destination write");
+
+        // 2. Promote source leader from replica 0 to replica 1 while the destination write is held.
+        active.store(1, Ordering::SeqCst);
+        let promoted = engine_for(1, None);
+        *routing.active_engine.lock() = promoted.clone();
+
+        // 3. Promoted source leader must recover the pending external claim as Inflight (not
+        //    Delayed) with its persisted fenced receipt generation, allowing renewal to succeed.
+        let attrs = promoted
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: dlq_url.clone(),
+                attribute_names: vec!["All".into()],
+            })
+            .await
+            .unwrap()
+            .attributes;
+        assert_eq!(attrs["ApproximateNumberOfMessages"], "0");
+        assert_eq!(attrs["ApproximateNumberOfMessagesNotVisible"], "1");
+        assert_eq!(attrs["ApproximateNumberOfMessagesDelayed"], "0");
+
+        clock.advance(15_000);
+        promoted
+            .change_message_visibility(&ChangeMessageVisibilityReq {
+                queue_url: dlq_url.clone(),
+                receipt_handle: claimed_receipt.clone(),
+                visibility_timeout: 30,
+            })
+            .await
+            .expect("renewing recovered external claim on promoted leader must succeed");
+
+        // Advancing past the original 30s deadline (now +35s < renewed +45s) keeps claim active.
+        clock.advance(20_000);
+        promoted.drive_wheel_once();
+
+        // 4. An unfiltered StartMessageMoveTask on the promoted source leader must stay RUNNING
+        //    and wait for the recovered external claim instead of completing early.
+        let task_handle = queue
+            .redrive_dead_letters(ns, None, None, None)
+            .await
+            .unwrap()
+            .task_handle
+            .expect("unfiltered redrive starts move task");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let tasks = promoted
+            .list_message_move_tasks(&ListMessageMoveTasksReq {
+                source_arn: dlq_arn.clone(),
+                max_results: Some(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            tasks
+                .results
+                .iter()
+                .find(|t| t.task_handle.as_deref() == Some(task_handle.as_str()))
+                .expect("move task listed")
+                .status,
+            "RUNNING",
+            "unfiltered move task on promoted leader must wait for recovered external claim"
+        );
+
+        // 5. Release the held destination write (which rejects it): filtered redrive releases the
+        //    recovered claim on the promoted source leader, waking the waiting move task to move
+        //    the message once.
+        release.send(()).unwrap();
+        assert!(held_redrive.await.unwrap().is_err());
+        assert_eq!(
+            *routing.release_results.lock(),
+            vec![true],
+            "releasing recovered claim on promoted leader after destination rejection must succeed"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let tasks = promoted
+                    .list_message_move_tasks(&ListMessageMoveTasksReq {
+                        source_arn: dlq_arn.clone(),
+                        max_results: Some(10),
+                    })
+                    .await
+                    .unwrap();
+                let info = tasks
+                    .results
+                    .iter()
+                    .find(|t| t.task_handle.as_deref() == Some(task_handle.as_str()))
+                    .expect("move task listed");
+                if info.status == "COMPLETED" {
+                    assert_eq!(info.approximate_number_of_messages_moved, 1);
+                    break;
+                }
+                assert_eq!(info.status, "RUNNING");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let deliveries = queue.poll(10, 0, 30).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].envelope.request_id, "promoted-claim");
+        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
+
+        // 6. Exact zero-residual check across both replicas for both source DLQ and destination.
+        for replica in 0..2 {
+            let router = MirroredRouter {
+                shards: shards.clone(),
+                active: active.clone(),
+                replica,
+            };
+            for name in [
+                FUNCTION_ASYNC_QUEUE_NAME,
+                &function_account_dlq_queue_name(ns),
+            ] {
+                let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
+                let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
+                let durable = CellDurableStore::new(store, slab.clone());
+                let mut count = 0;
+                durable
+                    .visit_queue_messages(&queue_hash(&pk), |_| {
+                        count += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(count, 0, "replica {replica}, queue {name}");
+            }
+        }
+
+        primary.shutdown().await;
+        promoted.shutdown().await;
+    }
 }

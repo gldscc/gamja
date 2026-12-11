@@ -1,8 +1,9 @@
 //! Timing-wheel event handlers (`CellRefill`, `DelayPromote`, `VisibilityExpire`).
 
 use super::{
-    ExpiredDlqCandidate, MsgState, NUM_CELLS, QueueRuntime, enqueue_ready_in_shard,
-    receive::MoveClaim,
+    ExpiredDlqCandidate, MsgState, NUM_CELLS, QueueRuntime,
+    codec::MoveClaim,
+    enqueue_ready_in_shard,
     wheel::{TimerEntry, TimerKind},
 };
 use crate::catalog::QueueRecord;
@@ -183,8 +184,7 @@ impl QueueRuntime {
             return Ok(None);
         }
         let prev_claim = std::mem::replace(&mut idx.move_claim, MoveClaim::None);
-        let spill =
-            prev_claim == MoveClaim::ExternalExact && non_inflight >= self.max_resident_per_cell;
+        let spill = prev_claim != MoveClaim::None && non_inflight >= self.max_resident_per_cell;
         idx.visibility_timer_id = None;
         idx.receipt_gen = idx.receipt_gen.saturating_add(1);
         if !spill {

@@ -285,8 +285,8 @@ fn restore_gated_in_shard(
         match shard.msgs.get_mut(seq) {
             Some(idx) if idx.state == MsgState::Inflight => {
                 idx.state = MsgState::Ready;
-                if std::mem::replace(&mut idx.move_claim, super::receive::MoveClaim::None)
-                    != super::receive::MoveClaim::None
+                if std::mem::replace(&mut idx.move_claim, super::codec::MoveClaim::None)
+                    != super::codec::MoveClaim::None
                 {
                     restored_claims += 1;
                 }

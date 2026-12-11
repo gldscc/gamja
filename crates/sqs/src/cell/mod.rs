@@ -18,11 +18,12 @@ use crate::{
     md5::{md5_of_attributes, md5_of_body},
 };
 pub use codec::SendMessageInput;
-use codec::{StoredDedupRecord, StoredDedupRecordRef, StoredMessageRecord, StoredMessageRecordRef};
+use codec::{
+    MoveClaim, StoredDedupRecord, StoredDedupRecordRef, StoredMessageRecord, StoredMessageRecordRef,
+};
 use contracts::sqs::{SendMessageResp, SqsError, SqsResult};
 use model::time::Clock;
 use parking_lot::Mutex;
-use receive::MoveClaim;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
@@ -313,7 +314,15 @@ impl QueueRuntime {
             let dkey = dedup_key(&self.qhash, scope_key, &dedup_id);
             (Some(group.to_owned()), Some((dedup_id, dkey)))
         } else {
-            (req.message_group_id.map(str::to_owned), None)
+            let dedup = req
+                .message_deduplication_id
+                .filter(|s| !s.is_empty())
+                .map(|d| {
+                    let id = d.to_owned();
+                    let dkey = dedup_key(&self.qhash, "", &id);
+                    (id, dkey)
+                });
+            (req.message_group_id.map(str::to_owned), dedup)
         };
 
         let max_attempts = if dedup_info.is_some() {
@@ -381,8 +390,13 @@ impl QueueRuntime {
                 receive_count: 0,
                 first_receive_ts_ms: None,
                 last_receive_ts_ms: None,
+                receipt_gen: 1,
+                move_claim: MoveClaim::None,
                 group_id: group_id.as_deref(),
-                dedup_id: dedup_info.as_ref().map(|(id, _)| id.as_str()),
+                dedup_id: queue
+                    .fifo
+                    .then(|| dedup_info.as_ref().map(|(id, _)| id.as_str()))
+                    .flatten(),
                 sequence_number: sequence_number.as_deref(),
                 md5_of_body: &md5_body,
                 md5_of_attributes: md5_attrs.as_deref(),
@@ -392,29 +406,35 @@ impl QueueRuntime {
                 payload: &payload,
             };
 
-            if let (Some((_, dkey)), Some(ticket)) = (&dedup_info, &fifo_ticket) {
+            if let Some((_, dkey)) = &dedup_info {
+                let dedup_window_ms = if queue.fifo {
+                    FIFO_DEDUP_WINDOW_MS
+                } else {
+                    FIFO_DEDUP_WINDOW_MS.max(u64::from(queue.message_retention_period) * 1000)
+                };
                 let dedup_rec = StoredDedupRecordRef {
-                    expires_at_ms: now.saturating_add(FIFO_DEDUP_WINDOW_MS),
+                    expires_at_ms: now.saturating_add(dedup_window_ms),
                     message_id: &message_id,
                     sequence_number: sequence_number.as_deref(),
                     md5_of_body: &md5_body,
                     md5_of_attributes: md5_attrs.as_deref(),
                     md5_of_system_attributes: md5_sys.as_deref(),
                 };
+                let head_cas = fifo_ticket.as_ref().map(|ticket| fifo_order::GroupHeadCas {
+                    key: &ticket.head_key,
+                    expected_raw: ticket.expected_raw.as_deref(),
+                    next: codec::StoredGroupHeadRecord {
+                        last_seq: seq,
+                        writer_id: self.writer_id,
+                    },
+                });
                 let committed = self.durable.put_message_with_dedup_ref(
                     &self.qhash,
                     &stored,
                     dkey,
                     &dedup_rec,
                     expected_dedup_raw.as_deref(),
-                    &fifo_order::GroupHeadCas {
-                        key: &ticket.head_key,
-                        expected_raw: ticket.expected_raw.as_deref(),
-                        next: codec::StoredGroupHeadRecord {
-                            last_seq: seq,
-                            writer_id: self.writer_id,
-                        },
-                    },
+                    head_cas.as_ref(),
                 )?;
                 if !committed {
                     drop(slab_guard);

@@ -467,3 +467,83 @@ fn committed_change_visibility_swaps_timer_and_zero_timeout_requeues() {
     assert_eq!(rt.approximate_counts(), (1, 0, 0));
     assert_eq!(receive_count(&h.receive(&rt, 1).unwrap()[0]), "2");
 }
+
+#[test]
+fn standard_dedup_id_is_durable_across_restart_and_prevents_duplicate_send() {
+    let h = Harness::new("std-transfer-dedup", false);
+    let (rt, _) = h.open();
+    let payload = body('t');
+    let req = SendMessageReq {
+        queue_url: h.queue.queue_url.clone(),
+        message_body: payload,
+        message_deduplication_id: Some("redrive:_gamja/_gamja.function.dlq.acct:msg-1".into()),
+        ..Default::default()
+    };
+
+    let first = rt.send_message(&h.queue, &req).unwrap();
+    let retry_same_rt = rt.send_message(&h.queue, &req).unwrap();
+    assert_eq!(retry_same_rt.message_id, first.message_id);
+    assert_eq!(rt.approximate_counts(), (1, 0, 0));
+    assert_eq!(h.slab.live(), 1);
+    drop(rt);
+
+    // After restart / leader promotion, retrying with the same transfer dedup ID is still idempotent.
+    let (restarted, _) = h.open();
+    let retry_after_restart = restarted.send_message(&h.queue, &req).unwrap();
+    assert_eq!(retry_after_restart.message_id, first.message_id);
+    assert_eq!(restarted.approximate_counts(), (1, 0, 0));
+    assert_eq!(h.slab.live(), 1);
+
+    let received = h.receive(&restarted, 1).unwrap();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].message_id, first.message_id);
+    restarted
+        .delete_message(&h.queue, &received[0].receipt_handle)
+        .unwrap();
+    assert_eq!(restarted.approximate_counts(), (0, 0, 0));
+    assert_eq!(h.slab.live(), 0);
+}
+
+#[test]
+fn persisted_receipt_gen_preserves_active_receipt_and_fences_prior_receipt_across_restart() {
+    let h = Harness::new("receipt-gen-restart", false);
+    let (rt, wheel) = h.open();
+    h.send(&rt, &body('g'), None);
+
+    let first_receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
+    h.advance_secs(u64::from(VIS_SECS) + 1);
+    assert_eq!(h.fire_due(&rt, &wheel), 1);
+
+    // Second delivery advances the durable receipt generation.
+    let second_receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
+    assert_ne!(first_receipt, second_receipt);
+    drop(rt);
+
+    let (restarted, restarted_wheel) = h.open();
+    assert_eq!(restarted.approximate_counts(), (0, 1, 0));
+    assert_eq!(restarted_wheel.lock().active_count(), 1);
+
+    // Prior receipt stays fenced across restart.
+    assert_eq!(
+        restarted
+            .change_visibility(&h.queue, &first_receipt, 60)
+            .unwrap_err()
+            .code,
+        SqsErrorCode::MessageNotInflight
+    );
+    assert_eq!(
+        restarted
+            .delete_message(&h.queue, &first_receipt)
+            .unwrap_err()
+            .code,
+        SqsErrorCode::ReceiptHandleIsInvalid
+    );
+
+    // Current active receipt survives restart for renewal and deletion.
+    restarted
+        .change_visibility(&h.queue, &second_receipt, 120)
+        .unwrap();
+    restarted.delete_message(&h.queue, &second_receipt).unwrap();
+    assert_eq!(restarted.approximate_counts(), (0, 0, 0));
+    assert_eq!(h.slab.live(), 0);
+}

@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, time::Duration};
 use contracts::sqs::{
     ChangeMessageVisibilityReq, ClaimMessageByCursorReq, DeleteMessageReq, PeekMessagesReq,
     SendMessageReq, SqsErrorCode, SqsMessage, SqsMessageAttributeValue, SqsPort, SqsResult,
+    redrive_transfer_dedup_id,
 };
 
 use super::service_error;
@@ -109,16 +110,10 @@ async fn transfer_claimed_message(
     dest_url: &str,
     msg: &SqsMessage,
 ) -> FunctionResult<()> {
-    let send_req = build_redrive_send_req(dest_url, msg);
+    let send_req = build_redrive_send_req(source_url, dest_url, msg);
     if let Err(err) = send_with_claim_renewal(sqs, source_url, &msg.receipt_handle, &send_req).await
     {
-        let _ = sqs
-            .change_message_visibility(&ChangeMessageVisibilityReq {
-                queue_url: source_url.to_owned(),
-                receipt_handle: msg.receipt_handle.clone(),
-                visibility_timeout: 0,
-            })
-            .await;
+        release_source_claim(sqs, source_url, &msg.receipt_handle).await;
         return Err(service_error(err));
     }
 
@@ -129,16 +124,26 @@ async fn transfer_claimed_message(
         })
         .await
     {
-        model::log::warn(
-            "function",
-            "failed to delete claimed DLQ message after destination redrive succeeded",
-            &[model::log::Field::display("error", &err)],
-        );
+        // The destination transfer is durably deduplicated by `(source_queue, message_id)`, so
+        // releasing the claim makes retrying the source finalization immediately safe and
+        // idempotent while failing closed rather than reporting an unconfirmed move.
+        release_source_claim(sqs, source_url, &msg.receipt_handle).await;
+        return Err(service_error(err));
     }
     Ok(())
 }
 
-fn build_redrive_send_req(dest_url: &str, msg: &SqsMessage) -> SendMessageReq {
+async fn release_source_claim(sqs: &dyn SqsPort, source_url: &str, receipt_handle: &str) {
+    let _ = sqs
+        .change_message_visibility(&ChangeMessageVisibilityReq {
+            queue_url: source_url.to_owned(),
+            receipt_handle: receipt_handle.to_owned(),
+            visibility_timeout: 0,
+        })
+        .await;
+}
+
+fn build_redrive_send_req(source_url: &str, dest_url: &str, msg: &SqsMessage) -> SendMessageReq {
     let mut message_system_attributes = BTreeMap::new();
     if let Some(trace) = msg.attributes.get("AWSTraceHeader") {
         message_system_attributes.insert(
@@ -150,13 +155,18 @@ fn build_redrive_send_req(dest_url: &str, msg: &SqsMessage) -> SendMessageReq {
             },
         );
     }
+    let transfer_dedup_id = msg
+        .attributes
+        .get("MessageDeduplicationId")
+        .cloned()
+        .unwrap_or_else(|| redrive_transfer_dedup_id(source_url, &msg.message_id));
     SendMessageReq {
         queue_url: dest_url.to_owned(),
         message_body: msg.body.clone(),
         delay_seconds: Some(0),
         message_attributes: msg.message_attributes.clone(),
         message_system_attributes,
-        message_deduplication_id: msg.attributes.get("MessageDeduplicationId").cloned(),
+        message_deduplication_id: Some(transfer_dedup_id),
         message_group_id: msg.attributes.get("MessageGroupId").cloned(),
     }
 }

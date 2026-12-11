@@ -28,5 +28,6 @@ pub use validation::{
     SYSTEM_QUEUE_NAMESPACE, SYSTEM_QUEUE_PREFIX, canonical_queue_arn,
     function_account_dlq_queue_name, is_function_system_queue, is_function_system_queue_name,
     is_system_queue, is_system_queue_name, parse_queue_arn, parse_queue_url_parts,
-    platform_table_specs, queue_aws_arn, queue_gamja_arn, validate_queue_name, wire_queue_arn,
+    platform_table_specs, queue_aws_arn, queue_gamja_arn, redrive_transfer_dedup_id,
+    validate_queue_name, wire_queue_arn,
 };

@@ -4,8 +4,10 @@
 //! a retry with the same receipt re-attempts the durable operation.
 
 use super::super::{
-    CellShard, MsgIndex, MsgState, NUM_CELLS, QueueRuntime, codec::StoredMessageRecord,
-    enqueue_ready_in_shard, wheel::TimerKind,
+    CellShard, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
+    codec::{MoveClaim, StoredMessageRecord},
+    enqueue_ready_in_shard,
+    wheel::TimerKind,
 };
 use crate::catalog::QueueRecord;
 use contracts::sqs::{SqsError, SqsErrorCode, SqsResult};
@@ -13,17 +15,6 @@ use std::{collections::HashSet, sync::atomic::Ordering};
 
 /// Guarded-commit attempts before a receipt operation gives up under concurrent record rewrites.
 const MAX_GUARDED_ATTEMPTS: usize = 8;
-
-/// Ownership classification for an inflight message reservation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum MoveClaim {
-    #[default]
-    None,
-    /// In-process `StartMessageMoveTask` claim (timerless while task runs).
-    Internal,
-    /// External cross-owner `ClaimMessageByCursor` claim (timed recovery lease; spill-preserving release).
-    ExternalExact,
-}
 
 /// Runtime view of the receipt at validation time.
 enum ReceiptCheck {
@@ -84,7 +75,23 @@ impl QueueRuntime {
         let _op_guard = self.msg_ops.lock(cell_idx, seq);
         for _ in 0..MAX_GUARDED_ATTEMPTS {
             match self.check_receipt(cell_idx, seq, receipt_gen, moving.then_some(false))? {
-                ReceiptCheck::Absent => return Ok(false),
+                ReceiptCheck::Absent => {
+                    // Active inflight messages stay resident; a missing index with a live durable
+                    // record means the message was already released/expired and spilled, so this
+                    // receipt handle is stale and must fail closed instead of reporting success.
+                    if self
+                        .durable
+                        .get_message_raw(&self.qhash, cell, seq)?
+                        .is_some()
+                    {
+                        return Err(if moving {
+                            not_inflight()
+                        } else {
+                            SqsError::receipt_invalid("The input receipt handle is invalid.")
+                        });
+                    }
+                    return Ok(false);
+                }
                 ReceiptCheck::Current => {}
             }
             let Some((stored, raw)) = self.durable.get_message_raw(&self.qhash, cell, seq)? else {
@@ -195,6 +202,12 @@ impl QueueRuntime {
                 return Err(not_inflight());
             };
             stored.visible_at_ms = new_deadline;
+            if visibility_timeout == 0 {
+                stored.move_claim = MoveClaim::None;
+                stored.receipt_gen = receipt_gen.saturating_add(1);
+            } else {
+                stored.receipt_gen = receipt_gen;
+            }
             if self
                 .durable
                 .update_message_if_eq(&self.qhash, &stored, &raw)?
@@ -242,7 +255,7 @@ impl QueueRuntime {
         }) {
             return Err(not_inflight());
         }
-        if require_timer.is_none() && idx.move_claim == MoveClaim::Internal {
+        if require_timer != Some(false) && idx.move_claim == MoveClaim::Internal {
             return Err(not_inflight());
         }
         if idx.receipt_gen != receipt_gen {
@@ -443,18 +456,19 @@ pub(super) fn pop_exact_standard(
         shard.standard_ready.retain(|seq| *seq != stored.seq);
         return vec![(stored.seq, receipt_gen, None)];
     }
+    let receipt_gen = stored.recovered_ready_gen();
     shard.msgs.insert(
         stored.seq,
         MsgIndex {
             state: MsgState::Inflight,
             group_id: None,
-            receipt_gen: 1,
+            receipt_gen,
             visibility_timer_id: None,
             visible_at_ms: stored.visible_at_ms,
             move_claim,
         },
     );
-    vec![(stored.seq, 1, None)]
+    vec![(stored.seq, receipt_gen, None)]
 }
 
 /// Exact cursor claims may target spilled rows even with a full resident working set.
