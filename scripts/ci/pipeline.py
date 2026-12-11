@@ -19,12 +19,14 @@ Subcommands:
                    per-unit maximum over every attempt given.
   seed-timings     Add a zero seed for workspace packages missing from the manifest.
   compiler-cache-key  Resolve and log the main-only rolling compiler-cache restore keys.
+  install-mold     Verify the pinned linker archive (cached or downloaded) before installation.
 """
 from __future__ import annotations
 
 import argparse
 import ast
 import glob
+import hashlib
 import json
 import os
 import pathlib
@@ -197,10 +199,16 @@ CACHE_KEY_OUTPUT = "${{ steps.compiler-cache-key.outputs.key }}"
 CACHE_PREFIX_OUTPUT = "${{ steps.compiler-cache-key.outputs.restore_prefix }}"
 MOLD_VERSION = "3.0.0"
 MOLD_SHA256 = "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189"
+MOLD_RELEASE = f"mold-{MOLD_VERSION}-x86_64-linux"
+MOLD_ARCHIVE = f"{MOLD_RELEASE}.tar.gz"
+MOLD_CACHE_PATH = "${{ runner.temp }}/" + MOLD_ARCHIVE
+MOLD_CACHE_KEY = f"mold-archive-v{MOLD_VERSION}-{MOLD_SHA256}-" + "${{ runner.os }}-${{ runner.arch }}"
+MOLD_INSTALL_STEP = "python3 scripts/ci/pipeline.py install-mold"
 # Lint scope (#976): `affected.py ci-scope` picks the clippy crate set and the console audit gate.
 SCOPE_PR = "python3 scripts/ci/affected.py ci-scope --base HEAD^1"
 SCOPE_FULL = "python3 scripts/ci/affected.py ci-scope --full"
 LINT_CLIPPY_CMD = f'cmds+=(--cmd "clippy=cargo clippy --locked --profile {CI_CARGO_PROFILE} ${{CLIPPY_SCOPE}} --all-targets -- -D warnings")'
+LINT_WORKSPACE_HACK_CMD = "--cmd 'workspace-hack=python3 -m unittest scripts/ci/test_workspace_hack.py'"
 FINGERPRINT_ENV = {"RUSTFLAGS": '"-C link-arg=-fuse-ld=mold"', "CARGO_INCREMENTAL": '"0"'}
 FINGERPRINT_VAR_RE = re.compile(
     r"\b(RUSTFLAGS|CARGO_INCREMENTAL|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|RUSTUP_TOOLCHAIN"
@@ -1003,6 +1011,38 @@ def cmd_compiler_cache_key(_args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_install_mold(_args: argparse.Namespace) -> int:
+    """Cache only the pinned release archive and always verify it before fresh extraction."""
+    runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+    archive = runner_temp / MOLD_ARCHIVE
+    if not archive.is_file():
+        subprocess.run([
+            "curl", "-fsSL",
+            f"https://github.com/rui314/mold/releases/download/v{MOLD_VERSION}/{MOLD_ARCHIVE}",
+            "-o", str(archive),
+        ], check=True)
+
+    # The cache is a transport, not a trust root. The digest pin applies equally to a
+    # restored archive and a fresh download; do not extract or execute anything on mismatch.
+    with archive.open("rb") as source:
+        actual = hashlib.file_digest(source, "sha256").hexdigest()
+    if actual != MOLD_SHA256:
+        raise SystemExit(f"mold v{MOLD_VERSION} archive checksum mismatch: {actual}")
+
+    # The install directory is never cached. Refuse preexisting contents, and keep
+    # the linker PATH stable across compiling jobs and CI runs.
+    mold_dir = runner_temp / MOLD_RELEASE
+    mold_dir.mkdir()
+    subprocess.run([
+        "tar", "-xzf", str(archive), "--strip-components=1", "-C", str(mold_dir),
+        f"{MOLD_RELEASE}/bin",
+    ], check=True)
+    subprocess.run([str(mold_dir / "bin/mold"), "--version"], check=True)
+    with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as out:
+        out.write(f"{mold_dir / 'bin'}\n")
+    return 0
+
+
 def validate_compiler_cache(ci_yml_text: str) -> list[str]:
     """(a) only `main` pushes write caches; (b) compiling jobs share one compile fingerprint."""
     errors: list[str] = []
@@ -1069,19 +1109,30 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
             errors.append(f"ci.yml compiling job `{job_id}` must save rolling main snapshots only on success")
         if any("apt-get" in step and "mold" in step for step in steps):
             errors.append(
-                f"ci.yml compiling job `{job_id}` must install mold from a cached, pinned binary, not apt-get"
+                f"ci.yml compiling job `{job_id}` must install mold from a cached, pinned archive, not apt-get"
             )
         mold_caches = [step for step in steps if "id: mold-cache" in step and "actions/cache@" in step]
-        if len(mold_caches) != 1 or f"mold-v{MOLD_VERSION}-" not in mold_caches[0]:
-            errors.append(
-                f"ci.yml compiling job `{job_id}` must cache pinned mold v{MOLD_VERSION}"
+        active = f"        if: needs.fmt.outputs.{job_id} == 'true'"
+        if len(mold_caches) != 1 or not all(
+            line in mold_caches[0].splitlines() for line in (
+                active,
+                f"          path: {MOLD_CACHE_PATH}",
+                f"          key: {MOLD_CACHE_KEY}",
             )
-        if not any(
-            MOLD_SHA256 in step and "sha256sum -c -" in step and "mold\" --version" in step
-            for step in steps
-        ):
+        ) or "restore-keys:" in mold_caches[0]:
             errors.append(
-                f"ci.yml compiling job `{job_id}` must verify mold v{MOLD_VERSION} checksum and version"
+                f"ci.yml compiling job `{job_id}` must cache only the pinned mold v{MOLD_VERSION} archive"
+            )
+        installs = [step for step in steps if MOLD_INSTALL_STEP in step]
+        if (len(installs) != 1 or len(mold_caches) != 1
+                or active not in installs[0].splitlines()
+                or f"        run: {MOLD_INSTALL_STEP}" not in installs[0].splitlines()
+                or "continue-on-error:" in installs[0]
+                or steps.index(installs[0]) != steps.index(mold_caches[0]) + 1
+                or any("cargo clippy" in step or "pipeline.py build-archive" in step
+                       for step in steps[:steps.index(installs[0])])):
+            errors.append(
+                f"ci.yml compiling job `{job_id}` must verify and install mold after cache restore on hits and misses"
             )
         if not any(
             CACHE_SUMMARY_STEP in step
@@ -1231,7 +1282,7 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         LINT_CLIPPY_CMD,
         "bash scripts/ci/dag.sh",
         "python3 scripts/ci/pipeline.py check-workflow",
-        "python3 scripts/ci/workspace_hack.py --check",
+        LINT_WORKSPACE_HACK_CMD,
         "bash scripts/ci/sync_nextest_filters.sh --check",
         "cargo audit",
         "cargo deny check advisories licenses bans sources",
@@ -1265,6 +1316,20 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
             errors.append(f"ci.yml line {line}: a cargo `target/` dir must not be cached; share compiler output via sccache")
     # No serial tail (#976): the console audit and Compose smoke run inside the one fan-out step.
     fanouts = [step for _, step in workflow_steps(f"jobs:\n  lint:\n{lint}") if "pipeline.py parallel" in step]
+    # The regression suite (which also checks manifest drift) needs Cargo's fetched
+    # graph. It belongs in the existing unconditional fan-out, not a test archive job
+    # or another serial step along the build critical path.
+    fanout = fanouts[0] if len(fanouts) == 1 else ""
+    command_array = re.search(r"^          cmds=\(\n(.*?)^          \)$", fanout, re.MULTILINE | re.DOTALL)
+    fetch = re.search(r"^          cargo fetch --locked$", fanout, re.MULTILINE)
+    parallel = re.search(r'^          python3 scripts/ci/pipeline\.py parallel "\$\{cmds\[@\]\}"$', fanout, re.MULTILINE)
+    if (not command_array or not fetch or not parallel
+            or f"            {LINT_WORKSPACE_HACK_CMD}" not in command_array.group(1).splitlines()
+            or not fetch.end() < command_array.start() < command_array.end() < parallel.start()
+            or "        if: needs.fmt.outputs.lint == 'true'" not in fanout.splitlines()
+            or "continue-on-error:" in fanout
+            or lint.count("scripts/ci/test_workspace_hack.py") != 1):
+        errors.append("ci.yml `lint` must run test_workspace_hack.py in the required parallel fan-out after cargo fetch")
     for script in ("console_binary_audit.sh", "smoke_edge.sh"):
         if lint.count(script) != 1 or not fanouts or script not in fanouts[0]:
             errors.append(f"ci.yml `lint` must run `{script}` exactly once, inside the `pipeline.py parallel` fan-out")
@@ -2325,6 +2390,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("compiler-cache-summary", help="Write restored compiler cache key summary").set_defaults(
         func=cmd_compiler_cache_summary,
+    )
+
+    sub.add_parser("install-mold", help="Verify the pinned mold archive before installing it").set_defaults(
+        func=cmd_install_mold,
     )
 
     p_pl = sub.add_parser("plan", help="Print the LPT plan for the test jobs")

@@ -234,9 +234,20 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(docs["build_packages"], [])
         self.assertEqual(docs["clippy_packages"], [])
 
-        for trigger in ("crates/workspace-hack/Cargo.toml", "scripts/ci/workspace_hack.py"):
+        for trigger in (
+            "crates/workspace-hack/Cargo.toml",
+            "crates/workspace-hack/build.rs",
+            "crates/workspace-hack/src/lib.rs",
+            "crates/workspace-hack/src/new_module.rs",
+            "scripts/ci/workspace_hack.py",
+        ):
             triggered = affected.ci_scope([trigger], metadata)
             self.assertTrue(triggered["full"], trigger)
+            self.assertEqual(triggered["packages"], sorted(GRAPH), trigger)
+            self.assertEqual(triggered["test_packages"], sorted(GRAPH), trigger)
+            self.assertIn("workspace-hack", triggered["build_packages"], trigger)
+            for output in ("clippy_scope=--workspace", "lint=true", "build=true"):
+                self.assertIn(output, affected.format_ci_scope(triggered), trigger)
 
 
 class RealWorkspaceScopeTest(unittest.TestCase):

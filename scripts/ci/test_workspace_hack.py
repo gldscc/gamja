@@ -75,33 +75,44 @@ class WorkspaceHackUnitTest(unittest.TestCase):
         self.assertIn("[build-dependencies]\n", manifest)
         self.assertNotIn('[target.\'cfg(target_os = "linux")\'.build-dependencies]', manifest)
 
-    def test_workspace_hack_check_and_dashboard_unification_invariant(self) -> None:
+    def test_workspace_hack_manifest_drift(self) -> None:
         with mock.patch.dict(os.environ, {"CARGO_TERM_COLOR": "always"}):
             self.assertEqual(wh.main(["--check"]), 0)
-        real_members, _ = wh.load_real_workspace_members()
+
+    def test_workspace_hack_preserves_full_graph_and_unifies_narrowed_scopes(self) -> None:
+        real_members, has_hack = wh.load_real_workspace_members()
+        self.assertTrue(has_hack)
         all_ws = set(real_members) | {wh.WORKSPACE_HACK_PACKAGE}
-        ws_t, ws_h = wh.query_tree(["--workspace"], wh.LINUX_TARGET, all_ws)
-        dash_t, dash_h = wh.query_tree(
-            ["-p", "dashboard", "-p", wh.WORKSPACE_HACK_PACKAGE],
+        baseline = wh.query_tree(
+            ["--workspace", "--exclude", wh.WORKSPACE_HACK_PACKAGE],
             wh.LINUX_TARGET,
             all_ws,
         )
-        target_diffs = [
-            k
-            for k in sorted(dash_t)
-            if k in ws_t
-            and dash_t[k] != ws_t[k]
-            and k[0] not in wh.BANNED_DIRECT_CRATES
-        ]
-        host_diffs = [
-            k
-            for k in sorted(dash_h)
-            if k in ws_h
-            and dash_h[k] != ws_h[k]
-            and k[0] not in wh.BANNED_DIRECT_CRATES
-        ]
-        self.assertEqual(target_diffs, [])
-        self.assertEqual(host_diffs, [])
+        augmented = wh.query_tree(["--workspace"], wh.LINUX_TARGET, all_ws)
+        for kind, original, final in zip(("target", "host"), baseline, augmented):
+            with self.subTest(scope="full", kind=kind):
+                # Exact equality includes keys, features, and even banned direct crates:
+                # adding the synthetic member must not change the original main graph.
+                self.assertEqual(original, final)
+
+        self.assertIn("dashboard", real_members)
+        for package in real_members:
+            narrowed = wh.query_tree(
+                ["-p", package, "-p", wh.WORKSPACE_HACK_PACKAGE],
+                wh.LINUX_TARGET,
+                all_ws,
+            )
+            for kind, original, selected in zip(("target", "host"), baseline, narrowed):
+                with self.subTest(scope=package, kind=kind):
+                    # Narrowed graphs can omit crates, but cannot introduce new ones or
+                    # change shared features. Directly banned crates cannot be forced
+                    # into the synthetic member and remain covered by full equality.
+                    actual = {
+                        k: features for k, features in selected.items()
+                        if k[0] not in wh.BANNED_DIRECT_CRATES
+                    }
+                    expected = {k: original[k] for k in actual if k in original}
+                    self.assertEqual(expected, actual)
 
 
 if __name__ == "__main__":

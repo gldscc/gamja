@@ -203,27 +203,15 @@ jobs:
 
       - id: mold-cache
         if: needs.fmt.outputs.lint == 'true'
-        name: Cache mold v3.0.0 linker
+        name: Cache pinned mold v3.0.0 release archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.local/mold-3.0.0
-          key: mold-v3.0.0-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
+          key: mold-archive-v3.0.0-6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Install and verify mold v3.0.0 linker
+      - name: Verify pinned mold archive and install linker
         if: needs.fmt.outputs.lint == 'true'
-        run: |
-          set -euo pipefail
-          mold_dir="$HOME/.local/mold-3.0.0"
-          if [[ ! -x "${mold_dir}/bin/mold" ]]; then
-            mkdir -p "${mold_dir}"
-            mold_tar="${RUNNER_TEMP}/mold-3.0.0-x86_64-linux.tar.gz"
-            curl -fsSL "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz" -o "${mold_tar}"
-            echo "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189  ${mold_tar}" | sha256sum -c -
-            tar -xzf "${mold_tar}" --strip-components=1 -C "${mold_dir}" mold-3.0.0-x86_64-linux/bin
-            rm -f "${mold_tar}"
-          fi
-          echo "${mold_dir}/bin" >>"$GITHUB_PATH"
-          "${mold_dir}/bin/mold" --version
+        run: python3 scripts/ci/pipeline.py install-mold
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
         if: needs.fmt.outputs.lint == 'true'
@@ -299,7 +287,7 @@ jobs:
           cmds=(
             --cmd 'dag=bash scripts/ci/dag.sh'
             --cmd 'workflow=python3 scripts/ci/pipeline.py check-workflow'
-            --cmd 'workspace-hack=python3 scripts/ci/workspace_hack.py --check'
+            --cmd 'workspace-hack=python3 -m unittest scripts/ci/test_workspace_hack.py'
             --cmd 'filters=bash scripts/ci/sync_nextest_filters.sh --check'
             --cmd 'audit=cargo audit'
             --cmd 'deny=cargo deny check advisories licenses bans sources'
@@ -391,27 +379,15 @@ jobs:
 
       - id: mold-cache
         if: needs.fmt.outputs.build == 'true'
-        name: Cache mold v3.0.0 linker
+        name: Cache pinned mold v3.0.0 release archive
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.local/mold-3.0.0
-          key: mold-v3.0.0-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
+          key: mold-archive-v3.0.0-6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189-${{ runner.os }}-${{ runner.arch }}
 
-      - name: Install and verify mold v3.0.0 linker
+      - name: Verify pinned mold archive and install linker
         if: needs.fmt.outputs.build == 'true'
-        run: |
-          set -euo pipefail
-          mold_dir="$HOME/.local/mold-3.0.0"
-          if [[ ! -x "${mold_dir}/bin/mold" ]]; then
-            mkdir -p "${mold_dir}"
-            mold_tar="${RUNNER_TEMP}/mold-3.0.0-x86_64-linux.tar.gz"
-            curl -fsSL "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz" -o "${mold_tar}"
-            echo "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189  ${mold_tar}" | sha256sum -c -
-            tar -xzf "${mold_tar}" --strip-components=1 -C "${mold_dir}" mold-3.0.0-x86_64-linux/bin
-            rm -f "${mold_tar}"
-          fi
-          echo "${mold_dir}/bin" >>"$GITHUB_PATH"
-          "${mold_dir}/bin/mold" --version
+        run: python3 scripts/ci/pipeline.py install-mold
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
         if: needs.fmt.outputs.build == 'true'

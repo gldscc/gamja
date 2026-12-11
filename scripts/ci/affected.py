@@ -26,7 +26,6 @@ WORKSPACE_HACK_PACKAGE = "workspace-hack"
 WORKSPACE_TRIGGER_FILES = frozenset({
     "Cargo.toml",
     "Cargo.lock",
-    "crates/workspace-hack/Cargo.toml",
     ".config/nextest.toml",
     "rust-toolchain",
     "rust-toolchain.toml",
@@ -43,6 +42,9 @@ WORKSPACE_TRIGGER_FILES = frozenset({
     "scripts/ci/seccomp_profile.py",
     "scripts/ci/smoke_edge.sh",
 })
+# Every file in the synthetic crate can affect the shared compile graph, not only its
+# generated manifest. Treat it as a workspace input before filtering out its test units.
+WORKSPACE_TRIGGER_PREFIXES = ("crates/workspace-hack/",)
 # The feature-isolated console audit (#717) runs when `gamja-console` is in the affected closure
 # or the audit script itself changed (#976).
 CONSOLE_PACKAGE = "gamja-console"
@@ -187,7 +189,9 @@ def compute_affected(
     all_names = sorted(pkg_by_name)
     workspace_fallback = (
         not changed_only
-        and any(path in WORKSPACE_TRIGGER_FILES or (ci and path.startswith(CI_WORKSPACE_TRIGGER_PREFIXES))
+        and any(path in WORKSPACE_TRIGGER_FILES
+                or path.startswith(WORKSPACE_TRIGGER_PREFIXES)
+                or (ci and path.startswith(CI_WORKSPACE_TRIGGER_PREFIXES))
                 for path in changed_files)
     )
 

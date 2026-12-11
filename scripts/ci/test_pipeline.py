@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import json
 import os
 import pathlib
@@ -521,20 +522,96 @@ class WorkflowTests(unittest.TestCase):
 
     def test_compiling_jobs_install_and_verify_mold(self) -> None:
         for original, replacement in (
-            ('mold" --version', 'true'),
+            (pipeline.MOLD_INSTALL_STEP, 'true'),
             (pipeline.MOLD_SHA256, "0" * 64),
+            (pipeline.MOLD_CACHE_PATH, "~/.local/mold-3.0.0"),
             ("id: mold-cache", "id: other-cache"),
             ("-fuse-ld=mold", "-fuse-ld=lld"),
         ):
             self.assertIn("mold", self._errors(CI_YML.replace(original, replacement, 1)), original)
         with_apt = CI_YML.replace(
-            '"${mold_dir}/bin/mold" --version',
-            'sudo apt-get install -y mold\n          "${mold_dir}/bin/mold" --version',
+            f"run: {pipeline.MOLD_INSTALL_STEP}",
+            "run: |\n          sudo apt-get install -y mold",
             1,
         )
         self.assertIn("apt-get", self._errors(with_apt))
+        for job in pipeline.COMPILE_JOBS:
+            install = (
+                f"        if: needs.fmt.outputs.{job} == 'true'\n"
+                f"        run: {pipeline.MOLD_INSTALL_STEP}"
+            )
+            self.assertIn(install, CI_YML)
+            miss_only = install.replace(
+                " == 'true'", " == 'true' && steps.mold-cache.outputs.cache-hit != 'true'",
+            )
+            with self.subTest(job=job):
+                self.assertIn("on hits and misses", self._errors(CI_YML.replace(install, miss_only, 1)))
+                ignored_failure = install.replace("        run:", "        continue-on-error: true\n        run:")
+                self.assertIn("on hits and misses", self._errors(CI_YML.replace(install, ignored_failure, 1)))
 
-    def test_compiler_cache_summary_and_workspace_hack_guards(self) -> None:
+    def test_mold_archive_digest_checked_on_cache_hit_and_miss(self) -> None:
+        trusted = b"pinned release archive fixture"
+        for restored in (False, True):
+            for valid in (False, True):
+                with self.subTest(restored=restored, valid=valid), tempfile.TemporaryDirectory() as tmp:
+                    root = pathlib.Path(tmp)
+                    archive = root / pipeline.MOLD_ARCHIVE
+                    github_path = root / "github-path"
+                    data = trusted if valid else b"corrupt release archive fixture"
+                    if restored:
+                        archive.write_bytes(data)
+
+                    def download(argv: list[str], *, check: bool) -> None:
+                        self.assertTrue(check)
+                        if argv[0] == "curl":
+                            pathlib.Path(argv[-1]).write_bytes(data)
+
+                    with mock.patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_PATH": str(github_path)}), \
+                            mock.patch.object(pipeline, "MOLD_SHA256", hashlib.sha256(trusted).hexdigest()), \
+                            mock.patch.object(pipeline.subprocess, "run", side_effect=download) as run:
+                        if valid:
+                            self.assertEqual(pipeline.main(["install-mold"]), 0)
+                        else:
+                            with self.assertRaisesRegex(SystemExit, "archive checksum mismatch"):
+                                pipeline.main(["install-mold"])
+
+                    commands = [call.args[0] for call in run.call_args_list]
+                    if not restored:
+                        self.assertEqual(commands[0], [
+                            "curl", "-fsSL",
+                            f"https://github.com/rui314/mold/releases/download/v{pipeline.MOLD_VERSION}/{pipeline.MOLD_ARCHIVE}",
+                            "-o", str(archive),
+                        ])
+                        commands.pop(0)
+                    if valid:
+                        install = pathlib.Path(github_path.read_text().strip()).parent
+                        self.assertEqual(install, root / pipeline.MOLD_RELEASE)
+                        self.assertEqual(commands, [
+                            ["tar", "-xzf", str(archive), "--strip-components=1", "-C", str(install),
+                             f"{pipeline.MOLD_RELEASE}/bin"],
+                            [str(install / "bin/mold"), "--version"],
+                        ])
+                    else:
+                        self.assertEqual(commands, [])
+                        self.assertFalse(github_path.exists())
+                    self.assertEqual(archive.read_bytes(), data)
+
+    def test_mold_install_does_not_reuse_a_preexisting_install_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            archive = root / pipeline.MOLD_ARCHIVE
+            archive.write_bytes(b"trusted archive")
+            (root / pipeline.MOLD_RELEASE).mkdir()
+            github_path = root / "github-path"
+            with mock.patch.dict(os.environ, {"RUNNER_TEMP": tmp, "GITHUB_PATH": str(github_path)}), \
+                    mock.patch.object(pipeline, "MOLD_SHA256", hashlib.sha256(archive.read_bytes()).hexdigest()), \
+                    mock.patch.object(pipeline.subprocess, "run") as run:
+                with self.assertRaises(FileExistsError):
+                    pipeline.main(["install-mold"])
+                run.assert_not_called()
+                self.assertFalse(github_path.exists())
+
+    def test_compiler_cache_summary_guard(self) -> None:
         exact = pipeline.format_compiler_cache_summary("k-exact", "k-exact", "true")
         self.assertIn("exact", exact)
         self.assertIn("k-exact", exact)
@@ -550,10 +627,22 @@ class WorkflowTests(unittest.TestCase):
             "summary",
             self._errors(CI_YML.replace(pipeline.CACHE_SUMMARY_STEP, "true", 1)),
         )
-        self.assertIn(
-            "workspace_hack.py --check",
-            self._errors(CI_YML.replace("python3 scripts/ci/workspace_hack.py --check", "true", 1)),
-        )
+    def test_workspace_hack_regression_tests_are_in_required_lint_fanout(self) -> None:
+        command = f"            {pipeline.LINT_WORKSPACE_HACK_CMD}\n"
+        fetch = "          cargo fetch --locked\n"
+        self.assertIn(command, CI_YML)
+        for invalid in (
+            CI_YML.replace(command, ""),
+            CI_YML.replace(command, "            --cmd 'workspace-hack=python3 scripts/ci/workspace_hack.py --check'\n"),
+            CI_YML.replace(command, "").replace(fetch, command + fetch, 1),
+            CI_YML.replace(command, "").replace(
+                '          python3 scripts/ci/pipeline.py parallel "${cmds[@]}"\n',
+                '          python3 scripts/ci/pipeline.py parallel "${cmds[@]}"\n'
+                "          python3 -m unittest scripts/ci/test_workspace_hack.py\n",
+                1,
+            ),
+        ):
+            self.assertIn("required parallel fan-out after cargo fetch", self._errors(invalid))
 
     def test_workflow_restores_metrics_baseline_before_run_job(self) -> None:
         self.assertEqual(pipeline.validate_workflow_ssot(CI_YML), [])
