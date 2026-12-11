@@ -75,10 +75,18 @@ audit_dist() {
     exit 1
   fi
 
+  local find_out
+  find_out="$(mktemp)"
+  if ! find "${dir}" -type f -print0 > "${find_out}"; then
+    rm -f "${find_out}"
+    echo "ERROR: failed to enumerate files in ${surface} dist directory at ${dir}" >&2
+    exit 1
+  fi
   local files=()
   while IFS= read -r -d '' file; do
     files+=("${file}")
-  done < <(find "${dir}" -type f -print0)
+  done < "${find_out}"
+  rm -f "${find_out}"
   if [[ "${#files[@]}" -eq 0 ]]; then
     echo "ERROR: ${surface} dist directory at ${dir} is empty" >&2
     exit 1
@@ -87,8 +95,13 @@ audit_dist() {
   local failed=0
   for needle in "${forbidden[@]}"; do
     for file in "${files[@]}"; do
-      if leaks "${file}" "${needle}"; then
+      local rc=0
+      leaks "${file}" "${needle}" || rc=$?
+      if [[ "${rc}" -eq 0 ]]; then
         echo "ERROR: ${surface} dist (${file}) leaks forbidden bytes: '${needle}'" >&2
+        failed=1
+      elif [[ "${rc}" -ne 1 ]]; then
+        echo "ERROR: ${surface} dist (${file}) scan failed (grep exit ${rc}) for '${needle}'" >&2
         failed=1
       fi
     done
@@ -143,8 +156,13 @@ audit_binary() {
 
   local failed=0
   for needle in "${forbidden[@]}"; do
-    if leaks "${path}" "${needle}"; then
+    local rc=0
+    leaks "${path}" "${needle}" || rc=$?
+    if [[ "${rc}" -eq 0 ]]; then
       echo "ERROR: ${bin} leaks forbidden bytes: '${needle}'" >&2
+      failed=1
+    elif [[ "${rc}" -ne 1 ]]; then
+      echo "ERROR: ${bin} scan failed (grep exit ${rc}) for '${needle}'" >&2
       failed=1
     fi
   done

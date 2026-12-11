@@ -177,7 +177,7 @@ def compute_affected(
         if mapped in pkg_by_name:
             direct.add(mapped)
             continue
-        if any(rel_path.startswith(prefix) for prefix in NON_RUST_GATE_PREFIX_INPUTS):
+        if ci and any(rel_path.startswith(prefix) for prefix in NON_RUST_GATE_PREFIX_INPUTS):
             continue
         for rel_dir, name in dir_to_pkg:
             if rel_dir == ".":

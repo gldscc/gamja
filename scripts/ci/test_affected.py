@@ -2,6 +2,7 @@
 """Unit tests for the shared CI scope in scripts/ci/affected.py."""
 from __future__ import annotations
 
+import os
 import pathlib
 import subprocess
 import sys
@@ -158,6 +159,22 @@ class CiScopeTest(unittest.TestCase):
             self.assertIn("lint=true", outputs, rust_path)
             self.assertIn("metrics=true", outputs, rust_path)
 
+    def test_local_non_ci_web_only_diff_preserves_dashboard_selection(self) -> None:
+        changed = ["crates/dashboard/web/src/views/user/BucketsView.tsx"]
+        fallback, direct, affected_pkgs, _all_names = affected.compute_affected(
+            changed, _metadata(), changed_only=False, ci=False,
+        )
+        self.assertFalse(fallback)
+        self.assertEqual(direct, ["dashboard"])
+        self.assertEqual(affected_pkgs, ["dashboard", "gamja", "gamja-console"])
+
+        fallback_only, direct_only, affected_only, _all_names = affected.compute_affected(
+            changed, _metadata(), changed_only=True, ci=False,
+        )
+        self.assertFalse(fallback_only)
+        self.assertEqual(direct_only, ["dashboard"])
+        self.assertEqual(affected_only, ["dashboard"])
+
 
 class ConsoleDistAuditTest(unittest.TestCase):
     SCRIPT = pathlib.Path(__file__).resolve().parent / "console_binary_audit.sh"
@@ -222,6 +239,37 @@ class ConsoleDistAuditTest(unittest.TestCase):
             res_empty = self._run_dist(root)
             self.assertNotEqual(res_empty.returncode, 0)
             self.assertIn("is empty", res_empty.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root bypasses chmod 000 permission checks")
+    def test_unreadable_file_or_subdir_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            user_dir = root / "dist-user"
+            admin_dir = root / "dist-admin"
+            user_dir.mkdir()
+            admin_dir.mkdir()
+            (admin_dir / "index.js").write_text('export const ok = true;\n', encoding="utf-8")
+
+            unreadable_file = user_dir / "secret.js"
+            unreadable_file.write_text('export const ok = true;\n', encoding="utf-8")
+            unreadable_file.chmod(0o000)
+            try:
+                res_file = self._run_dist(root)
+            finally:
+                unreadable_file.chmod(0o644)
+            self.assertNotEqual(res_file.returncode, 0)
+            self.assertIn("scan failed", res_file.stderr)
+
+            unreadable_subdir = user_dir / "locked"
+            unreadable_subdir.mkdir()
+            (unreadable_subdir / "chunk.js").write_text('export const ok = true;\n', encoding="utf-8")
+            unreadable_subdir.chmod(0o000)
+            try:
+                res_dir = self._run_dist(root)
+            finally:
+                unreadable_subdir.chmod(0o755)
+            self.assertNotEqual(res_dir.returncode, 0)
+            self.assertIn("failed to enumerate files", res_dir.stderr)
 
 
 
