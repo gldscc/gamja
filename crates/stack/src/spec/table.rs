@@ -362,6 +362,7 @@ impl From<NamedTableSpec> for contract::TableSpec {
             throughput: spec.throughput.into(),
             created_at_ms: spec.created_at_ms,
             incarnation: spec.incarnation,
+            stream_specification: None,
         }
     }
 }
