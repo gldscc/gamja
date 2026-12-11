@@ -16,7 +16,7 @@ use contracts::{
     slab::SlabPort,
     sqs::{
         DEFAULT_MAX_MESSAGE_SIZE, EXTENDED_MAX_MESSAGE_SIZE, ReceiveMessageReq, SqsError,
-        SqsMessage, SqsResult, parse_queue_arn,
+        SqsMessage, SqsResult, queue_aws_arn,
     },
     table::{PlatformTableEnsurePort, TablePort},
 };
@@ -415,12 +415,14 @@ impl SqsEngine {
             let Some(body) = source_rt.load_dlq_payload(&cand)? else {
                 return Ok(());
             };
+            let source_arn =
+                queue_aws_arn(&self.config.region, &source.namespace, &source.queue_name);
             let mut sys_attrs = cand.record.message_system_attributes.clone();
             sys_attrs.insert(
                 "DeadLetterSourceArn".to_owned(),
                 contracts::sqs::SqsMessageAttributeValue {
                     data_type: "String".to_owned(),
-                    string_value: Some(source.queue_arn.clone()),
+                    string_value: Some(source_arn),
                     ..Default::default()
                 },
             );
@@ -493,9 +495,7 @@ impl SqsEngine {
         {
             let rp: crate::catalog::RedrivePolicy = serde_json::from_str(rp_json)
                 .map_err(|_| SqsError::invalid_attr_val("Invalid RedrivePolicy JSON"))?;
-            let _ = parse_queue_arn(&rp.dead_letter_target_arn)?;
-            let dlq = self.catalog.get_queue_by_arn(&rp.dead_letter_target_arn)?;
-            let _ = dlq;
+            self.catalog.get_queue_by_arn(&rp.dead_letter_target_arn)?;
         }
         if let Some(max_sz) = attrs.get("MaximumMessageSize")
             && let Ok(n) = max_sz.parse::<usize>()
@@ -520,7 +520,8 @@ impl SqsEngine {
     ) -> std::collections::BTreeMap<String, String> {
         let (ready, inflight, delayed) = rt.approximate_counts();
         let mut all = std::collections::BTreeMap::new();
-        all.insert("QueueArn".into(), queue.queue_arn.clone());
+        let wire_arn = queue_aws_arn(&self.config.region, &queue.namespace, &queue.queue_name);
+        all.insert("QueueArn".into(), wire_arn);
         all.insert("ApproximateNumberOfMessages".into(), ready.to_string());
         all.insert(
             "ApproximateNumberOfMessagesNotVisible".into(),

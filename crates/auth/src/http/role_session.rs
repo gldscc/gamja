@@ -3,7 +3,7 @@
 use crate::{Authority, http::front_door::ParsedAuthorization, sts::VerifiedWebIdentityInput};
 use ::http::HeaderMap;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use contracts::authz::Principal;
+use contracts::authz::{Arn, Principal};
 use model::{ChunkId, Error, Result, cache::ShardedTtlClockCache, time::now_secs};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
@@ -240,13 +240,13 @@ pub fn candidate_role_arns(raw: &str, claim_ns: Option<&str>) -> Vec<String> {
         && !ns.is_empty()
         && !name.is_empty()
     {
-        return vec![format!("arn:gamja:iam::{ns}:role/{name}")];
+        return vec![Arn::iam_role(ns, name).to_gamja_arn()];
     }
     let mut out = Vec::with_capacity(2);
     if let Some(ns) = claim_ns.filter(|ns| !ns.is_empty() && *ns != "root") {
-        out.push(format!("arn:gamja:iam::{ns}:role/{raw}"));
+        out.push(Arn::iam_role(ns, raw).to_gamja_arn());
     }
-    out.push(format!("arn:gamja:iam::root:role/{raw}"));
+    out.push(Arn::iam_role("root", raw).to_gamja_arn());
     out
 }
 

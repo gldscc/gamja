@@ -1,4 +1,5 @@
 use super::*;
+use contracts::authz::Arn;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Space {
     Files,
@@ -120,7 +121,7 @@ impl ConsoleHttpHandler {
                     })
             }
             Space::Objects => {
-                let arn = format!("arn:aws:s3:::{share}/{path}");
+                let arn = Arn::s3_object(share, path).to_gamja_arn();
                 let mut all_allowed = true;
                 for action in actions {
                     let iam_action = match *action {

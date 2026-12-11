@@ -9,6 +9,7 @@ use auth::{
     identity::Identity,
     user::{Access, storage::Storage as UserStorage},
 };
+use contracts::authz::Arn;
 use contracts::usage::{
     MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage, StorageUsageProvider,
     StorageUsageReport, StorageUsageSummary, UsageScope, sort_spaces,
@@ -111,7 +112,7 @@ fn filter_bucket_space(space: &mut StorageSpaceUsage, ctx: &UsageCollectContext<
     let bucket_name = non_empty_name_or_id(space).to_owned();
     if !ctx.access.allows(
         contracts::iam_actions::s3::LIST_BUCKET,
-        &format!("arn:aws:s3:::{bucket_name}"),
+        &Arn::s3_bucket(&bucket_name).to_gamja_arn(),
     ) {
         return false;
     }
@@ -120,7 +121,7 @@ fn filter_bucket_space(space: &mut StorageSpaceUsage, ctx: &UsageCollectContext<
         .get(&bucket_name)
         .copied()
         .unwrap_or_else(|| {
-            let arn = format!("arn:aws:s3:::{bucket_name}/*");
+            let arn = Arn::s3_object(&bucket_name, "*").to_gamja_arn();
             !ctx.access
                 .allows(contracts::iam_actions::s3::PUT_OBJECT, &arn)
                 && !ctx

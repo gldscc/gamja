@@ -5,6 +5,7 @@ use crate::{
     user_ops::{ApiResult, UserOpsService},
 };
 use auth::user::storage::Storage;
+use contracts::authz::Arn;
 use contracts::{ops::IlmAction, validation::validate_bucket_name};
 use model::Error;
 use serde::Serialize;
@@ -41,7 +42,7 @@ impl UserOpsService {
         self.require_authz(
             auth,
             "s3:ListBucket",
-            &format!("arn:aws:s3:::{bucket}"),
+            &Arn::s3_bucket(bucket).to_gamja_arn(),
             "bucket summary access denied",
         )
         .await?;
@@ -64,7 +65,7 @@ impl UserOpsService {
             .authorize_authz(
                 auth,
                 contracts::iam_actions::s3::GET_OBJECT,
-                &format!("arn:aws:s3:::{bucket}/*"),
+                &Arn::s3_object(bucket, "*").to_gamja_arn(),
             )
             .await
             .unwrap_or(false);

@@ -78,7 +78,7 @@ pub struct DeleteUserTableItemRequest {
 
 /// Canonical IAM resource ARN for a user-space table.
 pub fn table_arn(table_name: &str) -> String {
-    format!("arn:aws:dynamodb:us-east-1:000000000000:table/{table_name}")
+    contracts::authz::Arn::table("us-east-1", "root", table_name).to_gamja_arn()
 }
 
 /// Map a table operation keyword to its canonical `ACTION_CATALOG` IAM action.

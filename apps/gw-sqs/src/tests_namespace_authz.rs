@@ -513,7 +513,7 @@ async fn tenant_caller_binds_namespace_before_building_queue_arn() {
             .unwrap();
     }
     let tenant = Some("tenant-a");
-    let arn_a = "arn:aws:sqs:us-east-1:tenant-a:orders";
+    let arn_a = "arn:gamja:sqs:us-east-1:tenant-a:orders";
 
     let create = bound_ctx(
         &backend,

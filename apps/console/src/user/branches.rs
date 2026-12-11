@@ -5,6 +5,7 @@ use crate::{
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
+use contracts::authz::Arn;
 use contracts::branch::{
     BranchDiffEntry, BranchId, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq,
     DiffBranchReq, MergeBranchReq, MergeReport,
@@ -55,16 +56,24 @@ impl UserOpsService {
                 self.require_authz(
                     auth,
                     "s3:ListBucket",
-                    &format!("arn:aws:s3:::{bucket}"),
+                    &Arn::s3_bucket(bucket).to_gamja_arn(),
                     "bucket branch access denied",
                 )
                 .await?;
                 if write {
                     let put_ok = self
-                        .authorize_authz(auth, "s3:PutObject", &format!("arn:aws:s3:::{bucket}/*"))
+                        .authorize_authz(
+                            auth,
+                            "s3:PutObject",
+                            &Arn::s3_object(bucket, "*").to_gamja_arn(),
+                        )
                         .await?;
                     let create_ok = self
-                        .authorize_authz(auth, "s3:CreateBucket", &format!("arn:aws:s3:::{bucket}"))
+                        .authorize_authz(
+                            auth,
+                            "s3:CreateBucket",
+                            &Arn::s3_bucket(bucket).to_gamja_arn(),
+                        )
                         .await?;
                     if !put_ok && !create_ok {
                         return Err(UserApiError::Forbidden(

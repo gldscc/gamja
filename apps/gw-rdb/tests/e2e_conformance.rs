@@ -118,8 +118,11 @@ async fn pgwire_scram_and_rds_iam_auth_conformance() {
     assert_eq!(res.rows, vec![vec![Some("7".into())]]);
 
     //    (b) ASIA... STS temporary credentials with X-Amz-Security-Token
+    //        The role policy uses the canonical `arn:gamja:` spelling with the AWS account alias:
+    //        the gateway authorizes the canonical `arn:gamja:rds-db:` resource for both spellings.
+    let gamja_connect_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"rds-db:connect","Resource":"arn:gamja:rds-db:us-east-1:000000000000:dbuser:default/iam_user"}]}"#;
     let (asia, asia_secret, asia_session_tok) =
-        mint_asia_sts_creds(&authority, "rds-iam-sts-role", allow_connect_policy).await;
+        mint_asia_sts_creds(&authority, "rds-iam-sts-role", gamja_connect_policy).await;
     stack.sync_gw_authz();
     let asia_tok = generate_rds_auth_token(
         &host_port,

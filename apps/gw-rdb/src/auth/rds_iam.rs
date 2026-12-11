@@ -4,7 +4,7 @@
 //! session-token validation, and constant-time HMAC verification to canonical
 //! `auth::Authority::verify_presigned_sigv4_session_detailed` (`crates/auth/src/sigv4`), and
 //! authorizes `Action = "rds-db:connect"` on
-//! `Resource = "arn:aws:rds-db:<region>:<ns>:dbuser:<cluster>/<dbuser>"` via `auth::Authorizer`.
+//! `Resource = "arn:gamja:rds-db:<region>:<ns>:dbuser:<cluster>/<dbuser>"` via `auth::Authorizer`.
 
 use auth::{
     authz::{Authorizer, AuthzRequest},
@@ -12,7 +12,7 @@ use auth::{
     sts::assume::SigV4SessionError,
 };
 use contracts::{
-    authz::Principal,
+    authz::{Arn, Principal},
     iam_actions::rds_db,
     rdb::{RdbError, RdbErrorCode, RdbResult},
 };
@@ -152,10 +152,9 @@ impl RdsIamVerifier {
         let namespace = session
             .authz_principal()
             .map_or_else(|| "root".to_owned(), |p| p.namespace().to_owned());
-        let resource_arn = format!(
-            "arn:aws:rds-db:{}:{namespace}:dbuser:{}/{}",
-            self.region, self.cluster, expected_db_user
-        );
+        let resource_arn =
+            Arn::rdb_dbuser(&self.region, &namespace, &self.cluster, expected_db_user)
+                .to_gamja_arn();
 
         if let Some(principal) = session.authz_principal().cloned() {
             authorize_rds_connect(

@@ -1,5 +1,7 @@
 //! Authenticated user access policy helpers, session-bound AEAD cursors, and shared WebDAV/file storage traits.
 mod cursor;
+
+use contracts::authz::Arn;
 pub mod remote_files;
 pub mod storage;
 
@@ -81,7 +83,7 @@ impl Access {
     pub fn visible(&self, bucket: &str, key: &str) -> bool {
         self.allows(
             contracts::iam_actions::s3::GET_OBJECT,
-            &format!("arn:aws:s3:::{bucket}/{key}"),
+            &Arn::s3_object(bucket, key).to_gamja_arn(),
         )
     }
 
@@ -132,19 +134,19 @@ impl Access {
                 ),
                 "get" => (
                     contracts::iam_actions::s3::LIST_BUCKET,
-                    format!("arn:aws:s3:::{target}"),
+                    Arn::s3_bucket(target).to_gamja_arn(),
                 ),
                 "create" => (
                     contracts::iam_actions::s3::CREATE_BUCKET,
                     if target == "*" {
                         "*".to_owned()
                     } else {
-                        format!("arn:aws:s3:::{target}")
+                        Arn::s3_bucket(target).to_gamja_arn()
                     },
                 ),
                 "delete" => (
                     contracts::iam_actions::s3::DELETE_BUCKET,
-                    format!("arn:aws:s3:::{target}"),
+                    Arn::s3_bucket(target).to_gamja_arn(),
                 ),
                 _ => return false,
             };
@@ -199,7 +201,7 @@ impl Access {
                 .covers_prefix_unconditionally(
                     p,
                     contracts::iam_actions::s3::GET_OBJECT,
-                    &format!("arn:aws:s3:::{bucket}/*"),
+                    &Arn::s3_object(bucket, "*").to_gamja_arn(),
                 )
                 .unwrap_or(false)
         })

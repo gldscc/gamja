@@ -5,6 +5,7 @@ use crate::{
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
+use contracts::authz::Arn;
 use contracts::unified_view::{
     CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionMode, ProjectionRef,
     ProjectionSource,
@@ -29,12 +30,13 @@ impl UserOpsService {
                 self.require_authz(
                     auth,
                     "s3:ListBucket",
-                    &format!("arn:aws:s3:::{bucket}"),
+                    &Arn::s3_bucket(bucket).to_gamja_arn(),
                     "S3 bucket projection access denied",
                 )
                 .await?;
                 let trimmed_prefix = prefix.trim_start_matches('/');
-                let obj_resource = format!("arn:aws:s3:::{bucket}/{trimmed_prefix}*");
+                let obj_resource =
+                    Arn::s3_object(bucket, &format!("{trimmed_prefix}*")).to_gamja_arn();
                 self.require_authz(
                     auth,
                     contracts::iam_actions::s3::GET_OBJECT,
@@ -47,7 +49,11 @@ impl UserOpsService {
                         .authorize_authz(auth, "s3:PutObject", &obj_resource)
                         .await?;
                     let create_ok = self
-                        .authorize_authz(auth, "s3:CreateBucket", &format!("arn:aws:s3:::{bucket}"))
+                        .authorize_authz(
+                            auth,
+                            "s3:CreateBucket",
+                            &Arn::s3_bucket(bucket).to_gamja_arn(),
+                        )
                         .await?;
                     if !put_ok && !create_ok {
                         return Err(UserApiError::Forbidden(

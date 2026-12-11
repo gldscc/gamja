@@ -374,8 +374,11 @@ fn eval_function(
                 .get(2)
                 .and_then(RdbValue::to_pg_text)
                 .unwrap_or_else(|| "000000000000".to_owned());
-            return Ok(RdbValue::Text(format!(
-                "arn:aws:sqs:{region}:{account}:{queue_name}"
+            // Explicit AWS Aurora SQL compatibility: the AWS wire ARN form.
+            return Ok(RdbValue::Text(contracts::sqs::queue_aws_arn(
+                &region,
+                &account,
+                &queue_name,
             )));
         }
         if lschema == "aws_sqs" && lname == "send_message" {

@@ -9,6 +9,7 @@ use auth::{
     sts::{IssueUserStsRequest, UserStsScope},
     user::storage::Storage,
 };
+use contracts::authz::Arn;
 use contracts::validation::{validate_bucket_name, validate_object_key};
 use model::Error;
 use serde::{Deserialize, Serialize};
@@ -57,14 +58,14 @@ impl UserOpsService {
         self.require_authz(
             auth,
             contracts::iam_actions::s3::GET_OBJECT,
-            &format!("arn:aws:s3:::{}/{}", req.source_bucket, req.source_key),
+            &Arn::s3_object(&req.source_bucket, &req.source_key).to_gamja_arn(),
             "object copy source read denied by IAM policy",
         )
         .await?;
         self.require_authz(
             auth,
             "s3:PutObject",
-            &format!("arn:aws:s3:::{}/{}", req.dest_bucket, req.dest_key),
+            &Arn::s3_object(&req.dest_bucket, &req.dest_key).to_gamja_arn(),
             "object copy destination write denied by IAM policy",
         )
         .await?;
@@ -136,7 +137,7 @@ impl UserOpsService {
         self.require_authz(
             auth,
             s3_action,
-            &format!("arn:aws:s3:::{}/{}", req.bucket, req.key),
+            &Arn::s3_object(&req.bucket, &req.key).to_gamja_arn(),
             "presign denied for bucket or key",
         )
         .await?;

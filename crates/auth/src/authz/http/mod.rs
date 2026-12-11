@@ -9,7 +9,10 @@ use crate::{
     http::wire,
 };
 use bytes::Bytes;
-use contracts::iam_actions::{ACTION_CATALOG, iam, s3 as s3_actions};
+use contracts::{
+    authz::Arn,
+    iam_actions::{ACTION_CATALOG, iam, s3 as s3_actions},
+};
 use http::{Method, Request, Response};
 use http_body_util::{BodyExt, Full};
 use model::{Error, Result};
@@ -234,7 +237,7 @@ impl Authority {
                     cookie,
                     None,
                     "iam:GetRole",
-                    &format!("arn:gamja:iam::{ns}:role/{name}"),
+                    &Arn::iam_role(ns, name).to_gamja_arn(),
                 )
                 .await?;
                 let store = self.authz_store().clone();
@@ -253,7 +256,7 @@ impl Authority {
                         cookie,
                         Some(csrf),
                         "iam:UpdateRole",
-                        &format!("arn:gamja:iam::{ns_path}:role/{name_path}"),
+                        &Arn::iam_role(ns_path, name_path).to_gamja_arn(),
                     )
                     .await?;
                 let body: HttpRoleBody = read_authz_json_body(request).await?;
@@ -272,7 +275,7 @@ impl Authority {
                         cookie,
                         Some(csrf),
                         "iam:DeleteRole",
-                        &format!("arn:gamja:iam::{ns}:role/{name}"),
+                        &Arn::iam_role(ns, name).to_gamja_arn(),
                     )
                     .await?;
                 reject_unsupported_dry_run(&opts)?;
@@ -281,6 +284,8 @@ impl Authority {
                 let epoch = self
                     .run_authz_blocking(move || store.delete_role(&caller.actor, &ns_o, &name_o))
                     .await?;
+                self.sts_cache
+                    .invalidate_role(&Arn::iam_role(ns, name).to_gamja_arn());
                 wire::json(&serde_json::json!({ "deleted": true, "epoch": epoch }))
             }
             (&Method::GET, "/resource-policies") => {
@@ -313,7 +318,7 @@ impl Authority {
                     cookie,
                     None,
                     s3_actions::GET_BUCKET_POLICY,
-                    &format!("arn:aws:s3:::{bucket}"),
+                    &Arn::s3_bucket(bucket).to_gamja_arn(),
                 )
                 .await?;
                 let store = self.authz_store().clone();
@@ -331,7 +336,7 @@ impl Authority {
                         cookie,
                         Some(csrf),
                         s3_actions::PUT_BUCKET_POLICY,
-                        &format!("arn:aws:s3:::{bucket_path}"),
+                        &Arn::s3_bucket(bucket_path).to_gamja_arn(),
                     )
                     .await?;
                 let body: HttpResourcePolicyBody = read_authz_json_body(request).await?;
@@ -352,7 +357,7 @@ impl Authority {
                         cookie,
                         Some(csrf),
                         s3_actions::DELETE_BUCKET_POLICY,
-                        &format!("arn:aws:s3:::{bucket}"),
+                        &Arn::s3_bucket(bucket).to_gamja_arn(),
                     )
                     .await?;
                 reject_unsupported_dry_run(&opts)?;

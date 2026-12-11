@@ -5,7 +5,7 @@ use contracts::{
         DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MESSAGE_RETENTION_SECS, DEFAULT_VISIBILITY_TIMEOUT_SECS,
         EXTENDED_MAX_MESSAGE_SIZE, MAX_DELAY_SECS, MAX_RECEIVE_COUNT, MAX_VISIBILITY_TIMEOUT_SECS,
         MAX_WAIT_TIME_SECS, MIN_MESSAGE_SIZE, MIN_RETENTION_SECS, MessageMoveTaskInfo, SqsError,
-        SqsResult, parse_queue_arn,
+        SqsResult, canonical_queue_arn,
     },
     table::{AttributeValue, ConditionExpr, Item},
 };
@@ -78,7 +78,15 @@ impl QueueRecord {
         match allow.redrive_permission.as_str() {
             "allowAll" => true,
             "denyAll" => false,
-            "byQueue" => allow.source_queue_arns.iter().any(|a| a == source_arn),
+            "byQueue" => {
+                let Ok(source) = canonical_queue_arn(source_arn) else {
+                    return false;
+                };
+                allow
+                    .source_queue_arns
+                    .iter()
+                    .any(|a| canonical_queue_arn(a).is_ok_and(|a| a == source))
+            }
             _ => false,
         }
     }
@@ -374,8 +382,7 @@ pub(crate) fn apply_attributes(
                             "maxReceiveCount must be 1..=1000",
                         ));
                     }
-                    let _ = parse_queue_arn(&rp.dead_letter_target_arn)?;
-                    rec.dlq_target_arn = Some(rp.dead_letter_target_arn);
+                    rec.dlq_target_arn = Some(canonical_queue_arn(&rp.dead_letter_target_arn)?);
                     rec.redrive_policy = Some(v.clone());
                 }
             }
@@ -393,6 +400,9 @@ pub(crate) fn apply_attributes(
                         return Err(SqsError::invalid_attr_val(
                             "redrivePermission must be allowAll, denyAll, or byQueue",
                         ));
+                    }
+                    for source in &rap.source_queue_arns {
+                        canonical_queue_arn(source)?;
                     }
                     rec.redrive_allow_policy = Some(v.clone());
                 }

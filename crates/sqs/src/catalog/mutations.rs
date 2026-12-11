@@ -6,6 +6,7 @@ use super::{
 };
 use contracts::sqs::{
     AddPermissionReq, RemovePermissionReq, SqsError, SqsResult, parse_queue_url_parts,
+    wire_queue_arn,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -39,12 +40,14 @@ impl SqsCatalog {
         let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
         let pk = Self::queue_pk(&ns, &name);
         self.mutate_active_queue(&pk, |rec| {
+            // The queue `Policy` attribute is an AWS-shaped document echoed on the SQS wire.
+            let wire_arn = wire_queue_arn(&rec.queue_arn)?;
             let mut doc: Value = match &rec.policy {
                 Some(p) => serde_json::from_str(p)
                     .map_err(|_| SqsError::invalid_attr_val("Corrupt queue policy JSON"))?,
                 None => json!({
                     "Version": "2012-10-17",
-                    "Id": format!("{}/SQSDefaultPolicy", rec.queue_arn),
+                    "Id": format!("{wire_arn}/SQSDefaultPolicy"),
                     "Statement": []
                 }),
             };
@@ -69,7 +72,7 @@ impl SqsCatalog {
                 "Effect": "Allow",
                 "Principal": { "AWS": principals },
                 "Action": actions,
-                "Resource": rec.queue_arn,
+                "Resource": wire_arn,
             });
             let stmts = doc
                 .as_object_mut()

@@ -224,10 +224,16 @@ impl Authority {
         ))
     }
 
+    /// Persist an issued STS session under its canonical role key.
+    ///
+    /// `Issued.role_arn` is normalized here, the single STS issuance boundary, to
+    /// `arn:gamja:iam::{ns}:role/{name}` so role update/deletion invalidates every session
+    /// through one cache key regardless of the caller's partition/account spelling.
     pub(super) async fn persist_issued_credentials(
         &self,
-        issued: Issued,
+        mut issued: Issued,
     ) -> Result<TemporaryCredentials> {
+        issued.role_arn = assume::canonical_session_role_arn(&issued.role_arn)?;
         let access = crate::access_key::AccessKey::generate(crate::access_key::AccessKeyKind::Sts)?;
         let principal = issued.identity.principal(&issued.role_arn);
         self.check_write_allowed(&principal, Some(&issued.identity.subject))?;

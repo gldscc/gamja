@@ -202,7 +202,7 @@ async fn standard_queue_crud_md5_batch_permissions_tags_and_purge() {
         })
         .await
         .unwrap();
-    assert_eq!(created.queue_arn, "arn:aws:sqs:us-east-1:root:orders-q");
+    assert_eq!(created.queue_arn, "arn:gamja:sqs:us-east-1:root:orders-q");
 
     let got_url = engine
         .get_queue_url(&GetQueueUrlReq {
@@ -663,7 +663,7 @@ async fn dlq_redrive_and_start_message_move_task_roundtrip() {
             .attributes
             .get("DeadLetterSourceArn")
             .map(String::as_str),
-        Some(src.queue_arn.as_str())
+        Some("arn:aws:sqs:us-east-1:000000000000:work-src")
     );
 
     // StartMessageMoveTask back into src
@@ -733,6 +733,144 @@ async fn dlq_redrive_and_start_message_move_task_roundtrip() {
         })
         .await
         .unwrap();
+    engine.shutdown().await;
+}
+
+/// Queues persist and resolve by canonical `arn:gamja:sqs:` ARNs, accept every AWS/Gamja
+/// partition and `000000000000`/`root` account spelling on input, and render `arn:aws:sqs:` on the wire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_arns_store_canonical_gamja_accept_both_partitions_and_render_aws_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = TestSlab::new();
+    let (_store, engine) = open_harness(&dir, slab, 0);
+
+    let dlq = engine
+        .create_queue(&CreateQueueReq {
+            queue_name: "arn-dlq".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(dlq.queue_arn, "arn:gamja:sqs:us-east-1:root:arn-dlq");
+    let attrs = engine
+        .get_queue_attributes(&GetQueueAttributesReq {
+            queue_url: dlq.queue_url.clone(),
+            attribute_names: vec!["QueueArn".into()],
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        attrs.attributes.get("QueueArn").map(String::as_str),
+        Some("arn:aws:sqs:us-east-1:000000000000:arn-dlq")
+    );
+
+    let spellings = [
+        "arn:aws:sqs:us-east-1:000000000000:arn-dlq",
+        "arn:aws:sqs:us-east-1:root:arn-dlq",
+        "arn:gamja:sqs:us-east-1:000000000000:arn-dlq",
+        "arn:gamja:sqs:us-east-1:root:arn-dlq",
+    ];
+    let mut src_urls = Vec::new();
+    for (i, target) in spellings.iter().enumerate() {
+        let src = engine
+            .create_queue(&CreateQueueReq {
+                queue_name: format!("arn-src-{i}"),
+                attributes: BTreeMap::from([(
+                    "RedrivePolicy".into(),
+                    serde_json::json!({ "deadLetterTargetArn": target, "maxReceiveCount": 1 })
+                        .to_string(),
+                )]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        src_urls.push(src.queue_url);
+    }
+    // Every spelling resolves to the single canonical `dlq_target_arn` index key.
+    let sources = engine
+        .list_dead_letter_source_queues(&ListDeadLetterSourceQueuesReq {
+            queue_url: dlq.queue_url.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut got = sources.queue_urls;
+    got.sort();
+    src_urls.sort();
+    assert_eq!(got, src_urls);
+
+    // RedriveAllowPolicy `byQueue` source ARNs in AWS wire spelling match canonical sources.
+    engine
+        .set_queue_attributes(&SetQueueAttributesReq {
+            queue_url: dlq.queue_url.clone(),
+            attributes: BTreeMap::from([(
+                "RedriveAllowPolicy".into(),
+                serde_json::json!({
+                    "redrivePermission": "byQueue",
+                    "sourceQueueArns": ["arn:aws:sqs:us-east-1:000000000000:arn-src-0"]
+                })
+                .to_string(),
+            )]),
+        })
+        .await
+        .unwrap();
+    // Malformed partitions and non-SQS ARNs fail closed.
+    for bad in [
+        "arn:other:sqs:us-east-1:root:arn-dlq",
+        "arn:gamja:sns:us-east-1:root:arn-dlq",
+    ] {
+        assert!(
+            engine
+                .set_queue_attributes(&SetQueueAttributesReq {
+                    queue_url: src_urls[0].clone(),
+                    attributes: BTreeMap::from([(
+                        "RedrivePolicy".into(),
+                        serde_json::json!({ "deadLetterTargetArn": bad, "maxReceiveCount": 1 })
+                            .to_string(),
+                    )]),
+                })
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+
+    engine
+        .send_message(&SendMessageReq {
+            queue_url: src_urls[0].clone(),
+            message_body: "poison".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let first = engine
+        .receive_message(&ReceiveMessageReq {
+            queue_url: src_urls[0].clone(),
+            visibility_timeout: Some(1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.messages.len(), 1);
+    let redriven = engine
+        .receive_message(&ReceiveMessageReq {
+            queue_url: dlq.queue_url.clone(),
+            wait_time_seconds: Some(3),
+            visibility_timeout: Some(0),
+            attribute_names: vec!["All".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(redriven.messages.len(), 1);
+    assert_eq!(
+        redriven.messages[0]
+            .attributes
+            .get("DeadLetterSourceArn")
+            .map(String::as_str),
+        Some("arn:aws:sqs:us-east-1:000000000000:arn-src-0")
+    );
+
     engine.shutdown().await;
 }
 
@@ -807,7 +945,10 @@ async fn list_queues_composite_key_prefix_pagination_and_tenant_isolation() {
 async fn upgrade_from_pre_pr460_sqs_tables_preserves_queues_dlq_and_move_tasks() {
     let dir = tempfile::tempdir().unwrap();
     let slab = TestSlab::new();
-    let dlq_arn = "arn:aws:sqs:us-east-1:root:orders-dlq";
+    // Records persist the canonical `arn:gamja:sqs:` key; callers may still address them with the
+    // AWS wire spelling (`arn:aws:sqs:...:000000000000:...`).
+    let dlq_arn = "arn:gamja:sqs:us-east-1:root:orders-dlq";
+    let dlq_wire_arn = "arn:aws:sqs:us-east-1:000000000000:orders-dlq";
     let dlq_url = "http://sqs.local/000000000000/orders-dlq";
     let src_url = "http://sqs.local/000000000000/orders-src";
     let t2_url = "http://sqs.local/tenant-b/events.fifo";
@@ -929,7 +1070,7 @@ async fn upgrade_from_pre_pr460_sqs_tables_preserves_queues_dlq_and_move_tasks()
                 ("queue_name".into(), AttributeValue::S("orders-src".into())),
                 (
                     "queue_arn".into(),
-                    AttributeValue::S("arn:aws:sqs:us-east-1:root:orders-src".into()),
+                    AttributeValue::S("arn:gamja:sqs:us-east-1:root:orders-src".into()),
                 ),
                 ("queue_url".into(), AttributeValue::S(src_url.into())),
                 ("fifo".into(), AttributeValue::Bool(false)),
@@ -953,7 +1094,7 @@ async fn upgrade_from_pre_pr460_sqs_tables_preserves_queues_dlq_and_move_tasks()
                 ("queue_name".into(), AttributeValue::S("events.fifo".into())),
                 (
                     "queue_arn".into(),
-                    AttributeValue::S("arn:aws:sqs:us-east-1:tenant-b:events.fifo".into()),
+                    AttributeValue::S("arn:gamja:sqs:us-east-1:tenant-b:events.fifo".into()),
                 ),
                 ("queue_url".into(), AttributeValue::S(t2_url.into())),
                 ("fifo".into(), AttributeValue::Bool(true)),
@@ -1073,12 +1214,13 @@ async fn upgrade_from_pre_pr460_sqs_tables_preserves_queues_dlq_and_move_tasks()
 
         let moves = engine
             .list_message_move_tasks(&ListMessageMoveTasksReq {
-                source_arn: dlq_arn.into(),
+                source_arn: dlq_wire_arn.into(),
                 max_results: Some(10),
             })
             .await
             .unwrap();
         assert_eq!(moves.results.len(), 2);
+        assert!(moves.results.iter().all(|r| r.source_arn == dlq_wire_arn));
         let moved_counts: Vec<u64> = moves
             .results
             .iter()

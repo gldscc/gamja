@@ -10,8 +10,9 @@ pub use record::{QueueRecord, RedriveAllowPolicy, RedrivePolicy};
 use contracts::{
     sqs::{
         CreateQueueReq, CreateQueueResp, DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MESSAGE_RETENTION_SECS,
-        DEFAULT_VISIBILITY_TIMEOUT_SECS, SqsError, SqsErrorCode, SqsResult, format_queue_arn,
-        parse_queue_arn, parse_queue_url_parts, platform_table_specs, validate_queue_name,
+        DEFAULT_VISIBILITY_TIMEOUT_SECS, SqsError, SqsErrorCode, SqsResult, canonical_queue_arn,
+        parse_queue_arn, parse_queue_url_parts, platform_table_specs, queue_gamja_arn,
+        validate_queue_name,
     },
     table::platform_specs::{SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE},
     table::{
@@ -198,7 +199,7 @@ impl SqsCatalog {
             pk: pk.clone(),
             namespace: ns.to_owned(),
             queue_name: req.queue_name.clone(),
-            queue_arn: format_queue_arn(&self.region, ns, &req.queue_name),
+            queue_arn: queue_gamja_arn(&self.region, ns, &req.queue_name),
             queue_url: self.format_url(ns, &req.queue_name),
             fifo,
             content_based_dedup: false,
@@ -343,8 +344,11 @@ impl SqsCatalog {
         Ok(rec)
     }
 
+    /// Resolve a queue by an `arn:{aws,gamja}:sqs:...` ARN through its canonical `arn:gamja:` key.
     pub fn get_queue_by_arn(&self, arn: &str) -> SqsResult<QueueRecord> {
-        let (_, ns, name) = parse_queue_arn(arn)?;
+        let (region, ns, name) = parse_queue_arn(arn)?;
+        let arn = queue_gamja_arn(&region, &ns, &name);
+        let arn = arn.as_str();
         let pk = Self::queue_pk(&ns, &name);
         if let Ok(rec) = self.get_queue_by_pk(&pk)
             && rec.queue_arn == arn
@@ -494,6 +498,8 @@ impl SqsCatalog {
         next_token: Option<&str>,
         max_results: Option<u32>,
     ) -> SqsResult<(Vec<String>, Option<String>)> {
+        let dlq_arn = canonical_queue_arn(dlq_arn)?;
+        let dlq_arn = dlq_arn.as_str();
         let tables = self.ensure_tables()?;
         let limit = max_results.unwrap_or(1000).clamp(1, 1000) as usize;
         let start_key = next_token.map(|pk| TableKey {

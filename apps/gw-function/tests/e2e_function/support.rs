@@ -1249,7 +1249,7 @@ async fn mock_sqs(
                     let queue_url = parsed["QueueUrl"].as_str().unwrap();
                     let (ns, queue_name) =
                         contracts::sqs::parse_queue_url_parts(queue_url, "root").unwrap();
-                    let resource = contracts::sqs::format_queue_arn(REGION, &ns, &queue_name);
+                    let resource = contracts::sqs::queue_gamja_arn(REGION, &ns, &queue_name);
                     if authority
                         .authorize(&key, Some(token), "sqs:SendMessage", &resource)
                         .await

@@ -10,7 +10,7 @@ use crate::{
     identity::{Identity, IdentityProvider},
     sigv4::{SigV4PresignedRequest, SigV4Request, SigV4Verifier},
 };
-use contracts::authz::format_assumed_role_user_arn;
+use contracts::authz::{Arn, canonical_role_key};
 use http::HeaderMap;
 use model::{Error, Result, crypto::ct_eq};
 use std::collections::BTreeMap;
@@ -482,14 +482,21 @@ pub(super) fn parse_role_account_and_name(role_arn: &str) -> (Option<&str>, Opti
     (account_opt, role_name)
 }
 
+/// Canonical STS session role key (`arn:gamja:iam::{ns}:role/{name}`) for a role ARN in any
+/// accepted partition (`aws`/`gamja`) and account (`000000000000`/`root`/`{ns}`) spelling.
+pub(super) fn canonical_session_role_arn(role_arn: &str) -> Result<String> {
+    let (namespace, role_name) = canonical_role_key(role_arn)?;
+    Ok(Arn::iam_role(&namespace, &role_name).to_gamja_arn())
+}
+
+/// Canonical assumed-role session ARN (`arn:gamja:sts::{ns}:assumed-role/{role}/{session}`).
 pub(super) fn build_assumed_role_arn(role_arn: &str, session_name: &str) -> String {
-    if let Ok(arn) = format_assumed_role_user_arn(role_arn, session_name) {
-        return arn;
+    match canonical_role_key(role_arn) {
+        Ok((namespace, role_name)) => {
+            Arn::sts_assumed_role(&namespace, &role_name, session_name).to_gamja_arn()
+        }
+        Err(_) => role_arn.to_owned(),
     }
-    let (account, role_name) = parse_role_account_and_name(role_arn);
-    let account = account.unwrap_or(DEFAULT_ACCOUNT_ID);
-    let role_name = role_name.unwrap_or("role");
-    format!("arn:aws:sts::{account}:assumed-role/{role_name}/{session_name}")
 }
 
 pub(super) fn build_caller_identity_arn(
@@ -528,6 +535,10 @@ fn single_optional_header_detailed<'a>(
         .map(Some)
         .map_err(|_| SigV4SessionError::InvalidHeader("non-ASCII request header"))
 }
+
+#[cfg(test)]
+#[path = "role_key_tests.rs"]
+mod role_key_tests;
 
 #[cfg(test)]
 mod tests {

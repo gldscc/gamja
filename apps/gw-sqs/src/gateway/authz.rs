@@ -7,8 +7,8 @@ use contracts::{
     authz::arn::normalize_account_to_namespace,
     iam_actions::sqs as iam,
     sqs::{
-        SqsError, SqsPort, SqsResult, SqsRpcRequest, format_queue_arn, parse_queue_arn,
-        parse_queue_url_parts,
+        SqsError, SqsPort, SqsResult, SqsRpcRequest, parse_queue_arn, parse_queue_url_parts,
+        queue_gamja_arn,
     },
 };
 use gateway_kit::security::FrontDoorTransport;
@@ -120,7 +120,7 @@ pub(crate) async fn authz_context(
     };
     if let Some((namespace, queue_name)) = target {
         ensure_caller_namespace(caller_ns, &namespace)?;
-        ctx.resource_arn = format_queue_arn(region, &namespace, &queue_name);
+        ctx.resource_arn = queue_gamja_arn(region, &namespace, &queue_name);
     }
     Ok(ctx)
 }

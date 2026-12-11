@@ -7,6 +7,7 @@ mod scan;
 
 use super::{Bytes, ConsoleHttpHandler, Error, Full, Response, Result, catalog_json};
 use collect::{UsageCollectContext, collect_usage_report, unavailable_usage_report};
+use contracts::authz::Arn;
 use contracts::usage::UsageScope;
 use model::time::now_ms;
 use std::collections::BTreeMap;
@@ -34,11 +35,11 @@ impl ConsoleHttpHandler {
                     .filter(|b| {
                         access.allows(
                             contracts::iam_actions::s3::LIST_BUCKET,
-                            &format!("arn:aws:s3:::{b}"),
+                            &Arn::s3_bucket(b).to_gamja_arn(),
                         )
                     })
                     .map(|b| {
-                        let arn = format!("arn:aws:s3:::{b}/*");
+                        let arn = Arn::s3_object(&b, "*").to_gamja_arn();
                         let ro = !access.allows(contracts::iam_actions::s3::PUT_OBJECT, &arn)
                             && !access.allows(contracts::iam_actions::s3::DELETE_OBJECT, &arn);
                         (b, ro)

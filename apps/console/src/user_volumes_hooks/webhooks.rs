@@ -10,6 +10,7 @@ use crate::{
     user_tables_ops::{list_all_tables, table_arn},
 };
 use auth::user::storage::Storage;
+use contracts::authz::Arn;
 use contracts::{
     events::{
         HookConfig, HookDlqEntry, HookEventFilter, HookUpsertRequest, MAX_HOOK_FILTER_PATTERNS,
@@ -271,7 +272,7 @@ impl UserOpsService {
                     .map(|b| {
                         (
                             iam_actions::s3::GET_OBJECT.to_owned(),
-                            format!("arn:aws:s3:::{b}/*"),
+                            Arn::s3_object(b, "*").to_gamja_arn(),
                         )
                     })
                     .collect();
@@ -385,7 +386,7 @@ impl UserOpsService {
                     self.require_authz(
                         auth,
                         iam_actions::s3::GET_OBJECT,
-                        &format!("arn:aws:s3:::{bucket}/{key_pat}"),
+                        &Arn::s3_object(bucket, key_pat).to_gamja_arn(),
                         "cross-tenant bucket webhook subject denied",
                     )
                     .await
@@ -396,7 +397,7 @@ impl UserOpsService {
                     self.require_authz(
                         auth,
                         iam_actions::s3::LIST_BUCKET,
-                        &format!("arn:aws:s3:::{subject}"),
+                        &Arn::s3_bucket(subject).to_gamja_arn(),
                         "cross-tenant bucket webhook subject denied",
                     )
                     .await

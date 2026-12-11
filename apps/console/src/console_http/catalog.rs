@@ -1,5 +1,6 @@
 //! Policy-filtered catalog responses; private backend positions remain sealed, fixed-size cursors.
 use super::*;
+use contracts::authz::Arn;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Query {
@@ -129,14 +130,14 @@ impl ConsoleHttpHandler {
         access: &auth::user::Access,
     ) -> Result<Response<Full<Bytes>>> {
         let enabled = self.user_objects.is_some();
-        let directory = format!("arn:aws:s3:::{bucket}/{prefix}");
+        let directory = Arn::s3_object(bucket, prefix).to_gamja_arn();
         let can_upload =
             enabled && access.allows(contracts::iam_actions::s3::PUT_OBJECT, &directory);
         let objects = page
             .objects
             .into_iter()
             .map(|entry| {
-                let resource = format!("arn:aws:s3:::{}/{}", bucket, entry.key);
+                let resource = Arn::s3_object(bucket, &entry.key).to_gamja_arn();
                 let available = enabled && entry.version.is_some();
                 let mut value = serde_json::to_value(&entry).map_err(Error::backend)?;
                 let delete = available
@@ -216,7 +217,7 @@ fn visible_catalog_buckets(
         .filter(|name| {
             access.allows(
                 contracts::iam_actions::s3::LIST_BUCKET,
-                &format!("arn:aws:s3:::{name}"),
+                &Arn::s3_bucket(name).to_gamja_arn(),
             )
         })
         .collect())

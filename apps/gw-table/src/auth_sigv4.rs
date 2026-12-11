@@ -14,7 +14,7 @@ use auth::{
     authz::LazyResourceContext,
     sigv4::{SigV4Error, SigV4ErrorKind},
 };
-use contracts::authz::ContextNeeds;
+use contracts::authz::{Arn, ContextNeeds};
 use gateway_kit::{
     security::{FrontDoorTransport, SecuritySyncTracker},
     sigv4::{GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput},
@@ -186,10 +186,7 @@ impl SigV4Verifier {
 
     pub fn resource_arn(&self, table_name: Option<&str>) -> String {
         match table_name {
-            Some(t) => format!(
-                "arn:aws:dynamodb:{}:000000000000:table/{t}",
-                self.inner.region()
-            ),
+            Some(t) => Arn::table(self.inner.region(), "root", t).to_gamja_arn(),
             None => "*".to_owned(),
         }
     }
@@ -576,5 +573,70 @@ mod tests {
         assert_eq!(err.code, DynamoErrorCode::AccessDeniedException);
         assert_eq!(resolve_calls.load(Ordering::SeqCst), 4);
         assert_eq!(Arc::strong_count(&denied_body), 1);
+    }
+
+    #[tokio::test]
+    async fn table_resource_arn_is_canonical_gamja_and_matches_policies_in_either_spelling() {
+        let amz_date = "20260410T120000Z";
+        let now_secs = auth::sigv4::parse_amz_date(amz_date, &amz_date[..8]).unwrap();
+        let body =
+            Arc::new(json!({ "RequestItems": { "orders": { "Keys": [{ "pk": { "S": "o" } }] } } }));
+        for resource in [
+            "arn:aws:dynamodb:us-east-1:000000000000:table/orders",
+            "arn:aws:dynamodb:us-east-1:root:table/orders",
+            "arn:gamja:table:us-east-1:root:table/orders",
+            "arn:gamja:table:us-east-1:000000000000:table/orders",
+        ] {
+            let policy = json!({
+                "Version": "2012-10-17",
+                "Statement": [{ "Effect": "Allow", "Action": "dynamodb:BatchGetItem", "Resource": resource }]
+            })
+            .to_string();
+            let (verifier, access_key, secret_key) = make_auth_verifier(Some(&policy)).await;
+            assert_eq!(
+                verifier.resource_arn(Some("orders")),
+                "arn:gamja:table:us-east-1:root:table/orders"
+            );
+            assert_eq!(verifier.resource_arn(None), "*");
+            let (executor, _) =
+                CountingSchemaExecutor::with_schemas(vec![make_schema(10, "orders", false, 0, 0)]);
+            let (raw, headers) =
+                signed_batch_get(&access_key, &secret_key, amz_date, body.as_ref());
+            let req = sig_post(&headers, &raw);
+            let ctx = TableAuthContext {
+                op: Some(TargetOp::BatchGetItem),
+                body: Some(&body),
+                executor: Some(&executor),
+                source_ip: None,
+                secure_transport: None,
+            };
+            verifier
+                .verify_and_authorize_ctx_at(
+                    req,
+                    "dynamodb:BatchGetItem",
+                    Some("orders"),
+                    false,
+                    &ctx,
+                    now_secs,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{resource} must allow canonical orders ARN: {e:?}"));
+            let err = verifier
+                .verify_and_authorize_ctx_at(
+                    req,
+                    "dynamodb:BatchGetItem",
+                    Some("users"),
+                    false,
+                    &ctx,
+                    now_secs,
+                )
+                .await
+                .expect_err("policy scoped to orders must not allow users");
+            assert_eq!(
+                err.code,
+                DynamoErrorCode::AccessDeniedException,
+                "{resource}"
+            );
+        }
     }
 }

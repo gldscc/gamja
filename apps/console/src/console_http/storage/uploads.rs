@@ -1,5 +1,6 @@
 use super::*;
 use crate::user_storage::uploads::{Body, Command};
+use contracts::authz::Arn;
 use futures_util::StreamExt;
 impl ConsoleHttpHandler {
     pub(in crate::console_http) async fn upload_response<B>(
@@ -97,7 +98,7 @@ impl ConsoleHttpHandler {
             let allowed = if q.kind == contracts::containers::Kind::Bucket {
                 a.allows(
                     contracts::iam_actions::s3::LIST_BUCKET,
-                    &format!("arn:aws:s3:::{}", q.share),
+                    &Arn::s3_bucket(&q.share).to_gamja_arn(),
                 )
             } else {
                 a.allows_share("share", &q.share, "")
@@ -162,7 +163,7 @@ impl ConsoleHttpHandler {
                         if kind == contracts::containers::Kind::Bucket {
                             a.allows(
                                 contracts::iam_actions::s3::PUT_OBJECT,
-                                &format!("arn:aws:s3:::{share}/{path}"),
+                                &Arn::s3_object(&share, path).to_gamja_arn(),
                             )
                         } else {
                             a.allows_share("put", &share, path)
