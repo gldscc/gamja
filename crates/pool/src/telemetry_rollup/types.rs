@@ -258,6 +258,9 @@ pub struct FlushReport {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DownsampleReport {
     pub flushed_1m: usize,
+    pub visited_5m_windows: usize,
+    pub visited_1h_windows: usize,
+    pub visited_source_rows: usize,
     pub written_5m: usize,
     pub written_1h: usize,
     pub pruned_1m: usize,

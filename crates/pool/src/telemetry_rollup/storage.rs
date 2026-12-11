@@ -182,12 +182,14 @@ fn emit_dirty_markers<'a>(
 
 impl TelemetryRollupStore {
     pub(super) fn flush_pending_inner(&self) -> Result<FlushReport> {
-        self.flush_pending_and_retire().map(|(report, _)| report)
+        self.flush_pending_and_retire().map(|(report, _, _)| report)
     }
 
     /// The readiness bit is true only when obsolete buckets have been durably
     /// retired. Downsampling must not read the old keyspace before that point.
-    pub(super) fn flush_pending_and_retire(&self) -> Result<(FlushReport, bool)> {
+    /// Also advances the bounded one-time dirty-window backfill so upgraded
+    /// v2 stores seed missing dirty markers without blocking new 1m flushes.
+    pub(super) fn flush_pending_and_retire(&self) -> Result<(FlushReport, bool, usize)> {
         let _flush_guard = self.flush_lock.lock();
         let mut report = FlushReport::default();
 
@@ -205,17 +207,19 @@ impl TelemetryRollupStore {
             if !pending.is_empty() {
                 report.spilled_to_ring = self.spill_buckets_to_ring(&pending)?;
             }
-            return Ok((report, false));
+            return Ok((report, false, 0));
         }
+
+        let backfill_scanned = self.advance_dirty_backfill()?.unwrap_or(0);
 
         let replay_blocked = self.replay_ring_buckets(&mut report)?;
         let pending = self.take_pending_buckets()?;
         if pending.is_empty() {
-            return Ok((report, true));
+            return Ok((report, true, backfill_scanned));
         }
         if replay_blocked {
             report.spilled_to_ring += self.spill_buckets_to_ring(&pending)?;
-            return Ok((report, true));
+            return Ok((report, true, backfill_scanned));
         }
 
         for chunk in pending.chunks(self.merge_batch_limit(false)) {
@@ -250,7 +254,7 @@ impl TelemetryRollupStore {
                 },
             }
         }
-        Ok((report, true))
+        Ok((report, true, backfill_scanned))
     }
 
     fn take_pending_buckets(&self) -> Result<Vec<RollupBucket>> {
@@ -556,7 +560,15 @@ impl TelemetryRollupStore {
     /// guard mismatch for a bounded number of attempts.
     pub(super) fn run_kv_cas<T>(
         &self,
+        build: impl FnMut(&Snapshot) -> Result<(KvBatch, T)>,
+    ) -> Result<T> {
+        self.run_kv_cas_with_before_commit(build, || {})
+    }
+
+    pub(super) fn run_kv_cas_with_before_commit<T>(
+        &self,
         mut build: impl FnMut(&Snapshot) -> Result<(KvBatch, T)>,
+        mut before_commit: impl FnMut(),
     ) -> Result<T> {
         const KV_COMMIT_ATTEMPTS: usize = 16;
         for _ in 0..KV_COMMIT_ATTEMPTS {
@@ -564,6 +576,7 @@ impl TelemetryRollupStore {
                 let snap = self.store.snapshot()?;
                 build(&snap)?
             };
+            before_commit();
             if self.commit_kv_batch(&batch)? {
                 return Ok(output);
             }
@@ -614,7 +627,7 @@ impl TelemetryRollupStore {
 #[cfg(test)]
 mod tests {
     use super::super::downsample::{PRUNED_1H_PREFIX, PRUNED_5M_PREFIX};
-    use super::{FlushFailureAction, flush_failure_action};
+    use super::{FlushFailureAction, RollupBucket, encode_rollup_key, flush_failure_action};
     use crate::{
         Pool, RollupResolution, TelemetryRingBuffer, TelemetryRollupStore, TelemetrySample,
     };
@@ -2084,6 +2097,125 @@ mod tests {
         model::binary::contract::assert_rejects_legacy_json(super::decode_replay_checkpoint);
     }
 
+    /// Prebuild a full-retention v2 store containing 24h of 1m buckets
+    /// (`1,440` per metric) and 7d of 5m (`2,016` per metric) + 1h (`168` per
+    /// metric) buckets with exact `pruned/{5m,1h}/` accounting baselines and
+    /// completed retirement/backfill markers. Returns `(history_start, live_1m_start, active_start)`.
+    fn seed_full_retention_history(
+        rollups: &TelemetryRollupStore,
+        metrics: &[&str],
+    ) -> Result<(u64, u64, u64)> {
+        use super::super::downsample::{Window, encode_pruned_key};
+
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let history_start = 24 * hour.bucket_ms();
+        let total_5m_windows = five.ttl_ms() / five.bucket_ms(); // 2,016 (7d)
+        let total_1h_windows = five.ttl_ms() / hour.bucket_ms(); // 168 (7d)
+        let active_start = history_start + total_5m_windows * five.bucket_ms();
+        let live_1m_start = active_start - minute.ttl_ms(); // 1,440 1m buckets (24h)
+
+        // Complete retirement + dirty backfill on the empty store first.
+        assert_eq!(rollups.flush_pending()?, Default::default());
+
+        let mut all_ops: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (m_idx, metric) in metrics.iter().enumerate() {
+            let value = 10 + m_idx as u64;
+
+            // 24h of live 1m rows (1,440 per metric).
+            let total_1m = minute.ttl_ms() / minute.bucket_ms();
+            for slot in 0..total_1m {
+                let ts = live_1m_start + slot * minute.bucket_ms();
+                let bucket =
+                    RollupBucket::from_sample(minute, &TelemetrySample::point(*metric, ts, value));
+                all_ops.push((
+                    encode_rollup_key(minute, ts, metric),
+                    super::encode_bucket(&bucket)?,
+                ));
+            }
+
+            // 7d of 5m rows (2,016 per metric) + exact pruned/5m bases.
+            for win in 0..total_5m_windows {
+                let win_start = history_start + win * five.bucket_ms();
+                let bucket = RollupBucket {
+                    metric: (*metric).to_owned(),
+                    resolution: five,
+                    bucket_start_ms: win_start,
+                    count: 5,
+                    sum: 5 * value,
+                    min: value,
+                    max: value,
+                    last: value,
+                    last_observed_at_ms: win_start + 4 * minute.bucket_ms(),
+                };
+                let base = if win_start < live_1m_start {
+                    // Older 6 days whose 1m rows have already expired: full 5m bucket folded into base.
+                    bucket.clone()
+                } else {
+                    Window {
+                        source: minute,
+                        target: five,
+                        start: win_start,
+                        metric,
+                    }
+                    .empty_base()
+                };
+                all_ops.push((
+                    encode_rollup_key(five, win_start, metric),
+                    super::encode_bucket(&bucket)?,
+                ));
+                all_ops.push((
+                    encode_pruned_key(five, win_start, metric).unwrap(),
+                    super::encode_bucket(&base)?,
+                ));
+            }
+
+            // 7d of 1h rows (168 per metric) + empty pruned/1h bases (all 7d 5m rows are live).
+            for h in 0..total_1h_windows {
+                let h_start = history_start + h * hour.bucket_ms();
+                let bucket = RollupBucket {
+                    metric: (*metric).to_owned(),
+                    resolution: hour,
+                    bucket_start_ms: h_start,
+                    count: 60,
+                    sum: 60 * value,
+                    min: value,
+                    max: value,
+                    last: value,
+                    last_observed_at_ms: h_start + 59 * minute.bucket_ms(),
+                };
+                let base = Window {
+                    source: five,
+                    target: hour,
+                    start: h_start,
+                    metric,
+                }
+                .empty_base();
+                all_ops.push((
+                    encode_rollup_key(hour, h_start, metric),
+                    super::encode_bucket(&bucket)?,
+                ));
+                all_ops.push((
+                    encode_pruned_key(hour, h_start, metric).unwrap(),
+                    super::encode_bucket(&base)?,
+                ));
+            }
+        }
+        // Sort by key so batched CoW B-tree bulk loads touch adjacent leaf pages.
+        all_ops.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let store = rollups.store();
+        for chunk in all_ops.chunks(512) {
+            store.transaction(|tx| {
+                for (k, v) in chunk {
+                    tx.put(k, v)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok((history_start, live_1m_start, active_start))
+    }
+
     #[test]
     fn steady_state_full_retention_bounds_downsampling_and_avoids_physical_writer_admission()
     -> Result<()> {
@@ -2106,51 +2238,35 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let img = dir.path().join("rollup-retained.img");
         let ring_dir = dir.path().join("ring");
-        let minute = RollupResolution::OneMinute;
         let five = RollupResolution::FiveMinutes;
         let hour = RollupResolution::OneHour;
-        let base_start = hour.bucket_ms();
-        let historical_5m_windows = 36u64; // 3 hours = 180 1m buckets * 11 metrics = 1,980 1m rows
 
-        {
-            let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default())?;
+        let (history_start, live_1m_start, active_start) = {
+            let pool = Pool::create_image(&img, 128 << 20, volume::Limits::default())?;
             let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
             let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
 
-            // Seed sealed historical windows across all 11 agent metrics.
-            for win in 0..historical_5m_windows {
-                let win_start = base_start + win * five.bucket_ms();
-                for slot in 0..5u64 {
-                    let ts = win_start + slot * minute.bucket_ms();
-                    for (idx, metric) in AGENT_METRICS.iter().enumerate() {
-                        rollups.record_sample(TelemetrySample::point(
-                            *metric,
-                            ts,
-                            10 + idx as u64 + slot,
-                        ))?;
-                    }
-                }
-                let report = rollups.downsample_and_prune(win_start + five.bucket_ms())?;
-                assert_eq!(report.written_5m, AGENT_METRICS.len());
-                assert_eq!(report.written_1h, AGENT_METRICS.len());
-            }
-
-            let active_start = base_start + historical_5m_windows * five.bucket_ms();
+            // Seed full 24h 1m (15,840 rows) + full 7d 5m (22,176 rows) + 7d 1h (1,848 rows) history.
+            let (history_start, live_1m_start, active_start) =
+                seed_full_retention_history(&rollups, &AGENT_METRICS)?;
             let baseline_admissions = rollups.store().telemetry().commit.writer_admission.count;
 
-            // Idle tick over sealed history must perform zero writes and zero
-            // physical CoW writer admissions.
-            let idle = rollups.downsample_and_prune(active_start)?;
+            // Idle tick 1ms before boundary over full 24h/7d history must visit
+            // zero windows/rows, perform zero writes, and acquire zero physical CoW writers.
+            let idle = rollups.downsample_and_prune(active_start - 1)?;
             assert_eq!(
                 (
                     idle.flushed_1m,
+                    idle.visited_5m_windows,
+                    idle.visited_1h_windows,
+                    idle.visited_source_rows,
                     idle.written_5m,
                     idle.written_1h,
                     idle.pruned_1m,
                     idle.pruned_5m,
                     idle.pruned_1h,
                 ),
-                (0, 0, 0, 0, 0, 0)
+                (0, 0, 0, 0, 0, 0, 0, 0, 0)
             );
             assert_eq!(
                 rollups.store().telemetry().commit.writer_admission.count,
@@ -2158,8 +2274,9 @@ mod tests {
             );
 
             // 10 steady-state 10-second ticks in the active window must only
-            // recompute the 11 changed metrics, never the 396 sealed 5m windows,
-            // and never acquire physical CoW writer admission.
+            // visit/recompute the 11 changed metrics (5 + 12 = 17 source rows
+            // per metric = 187 total), never the 15,840 retained 1m rows or
+            // 22,176 retained 5m rows, and avoid physical CoW writer admission.
             for tick in 0..10u64 {
                 let now_ms = active_start + tick * 10_000;
                 for (idx, metric) in AGENT_METRICS.iter().enumerate() {
@@ -2171,13 +2288,33 @@ mod tests {
                 }
                 let report = rollups.downsample_and_prune(now_ms)?;
                 assert_eq!(
-                    (report.flushed_1m, report.written_5m, report.written_1h),
+                    (
+                        report.flushed_1m,
+                        report.visited_5m_windows,
+                        report.visited_1h_windows,
+                        report.visited_source_rows,
+                        report.written_5m,
+                        report.written_1h,
+                    ),
                     (
                         AGENT_METRICS.len(),
                         AGENT_METRICS.len(),
-                        AGENT_METRICS.len()
+                        AGENT_METRICS.len(),
+                        AGENT_METRICS.len() * (5 + 12),
+                        AGENT_METRICS.len(),
+                        AGENT_METRICS.len(),
                     ),
-                    "tick {tick} must only downsample changed windows"
+                    "tick {tick} must only visit and downsample changed windows"
+                );
+                let expected_pruned = match tick {
+                    0 => (AGENT_METRICS.len(), AGENT_METRICS.len()),
+                    6 => (AGENT_METRICS.len(), 0),
+                    _ => (0, 0),
+                };
+                assert_eq!(
+                    (report.pruned_1m, report.pruned_5m),
+                    expected_pruned,
+                    "tick {tick} pruning must match exact 24h/7d retention boundaries"
                 );
                 assert_eq!(
                     rollups.store().telemetry().commit.writer_admission.count,
@@ -2190,24 +2327,31 @@ mod tests {
             for prefix in [DIRTY_5M_PREFIX, DIRTY_1H_PREFIX] {
                 assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
             }
-        }
+            (history_start, live_1m_start, active_start)
+        };
 
-        // Reopen and verify both sealed historical windows and active window integrity.
+        // Reopen and verify historical boundary-pruned windows AND active window integrity.
         let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default())?;
         let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
         let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
-        let active_start = base_start + historical_5m_windows * five.bucket_ms();
-        let sealed_5m = rollups.query(five, Some(AGENT_METRICS[0]), base_start, base_start, 2)?;
-        assert_eq!(sealed_5m.len(), 1);
-        assert_eq!(
-            (
-                sealed_5m[0].count,
-                sealed_5m[0].sum,
-                sealed_5m[0].min,
-                sealed_5m[0].max,
-            ),
-            (5, 10 + 11 + 12 + 13 + 14, 10, 14)
-        );
+        let boundary_5m = rollups.query(
+            five,
+            Some(AGENT_METRICS[0]),
+            live_1m_start,
+            live_1m_start,
+            2,
+        )?;
+        assert_eq!(boundary_5m.len(), 1);
+        assert_eq!((boundary_5m[0].count, boundary_5m[0].sum), (5, 50));
+        let boundary_1h = rollups.query(
+            hour,
+            Some(AGENT_METRICS[0]),
+            history_start,
+            history_start,
+            2,
+        )?;
+        assert_eq!(boundary_1h.len(), 1);
+        assert_eq!((boundary_1h[0].count, boundary_1h[0].sum), (60, 600));
         let active_5m =
             rollups.query(five, Some(AGENT_METRICS[0]), active_start, active_start, 2)?;
         assert_eq!(active_5m.len(), 1);
@@ -2294,17 +2438,12 @@ mod tests {
         let rollups = Arc::new(rollups);
         let five = RollupResolution::FiveMinutes;
         let hour = RollupResolution::OneHour;
-        let start = hour.bucket_ms();
         let metrics = ["fg.reads", "fg.writes", "fg.bytes", "fg.latency"];
 
-        // Seed 24 historical 5m windows (2 hours) and drain them.
-        for win in 0..24u64 {
-            let ts = start + win * five.bucket_ms();
-            for metric in metrics {
-                rollups.record_sample(TelemetrySample::point(metric, ts, 5))?;
-            }
-            rollups.downsample_and_prune(ts + five.bucket_ms())?;
-        }
+        // Seed full 24h 1m (5,760 rows) + full 7d 5m (8,064 rows) + 7d 1h (672 rows) retention.
+        let (history_start, live_1m_start, active_start) =
+            seed_full_retention_history(&rollups, &metrics)?;
+        let baseline_admissions = rollups.store().telemetry().commit.writer_admission.count;
 
         let stop = Arc::new(AtomicBool::new(false));
         let fg_store = Arc::clone(rollups.store());
@@ -2322,16 +2461,39 @@ mod tests {
             Ok(written)
         });
 
-        let active_start = start + 24 * five.bucket_ms();
         let ticks = 12u64;
+        let max_source_rows_per_tick = metrics.len() * (5 + 12);
+        let mut total_visited_5m = 0usize;
+        let mut total_visited_1h = 0usize;
+        let mut total_visited_source = 0usize;
         for tick in 0..ticks {
             let now_ms = active_start + tick * 10_000;
             for metric in metrics {
                 rollups.record_sample(TelemetrySample::point(metric, now_ms, 10 + tick))?;
             }
             let report = rollups.downsample_and_prune(now_ms)?;
+            assert!(
+                report.visited_5m_windows <= metrics.len(),
+                "tick {tick} visited {} 5m windows (> {})",
+                report.visited_5m_windows,
+                metrics.len()
+            );
+            assert!(
+                report.visited_1h_windows <= metrics.len(),
+                "tick {tick} visited {} 1h windows (> {})",
+                report.visited_1h_windows,
+                metrics.len()
+            );
+            assert!(
+                report.visited_source_rows <= max_source_rows_per_tick,
+                "tick {tick} visited {} source rows (> {max_source_rows_per_tick}, retained 1m+5m = 13,824)",
+                report.visited_source_rows
+            );
             assert!(report.written_5m <= metrics.len());
             assert!(report.written_1h <= metrics.len());
+            total_visited_5m += report.visited_5m_windows;
+            total_visited_1h += report.visited_1h_windows;
+            total_visited_source += report.visited_source_rows;
         }
 
         stop.store(true, Ordering::Relaxed);
@@ -2339,18 +2501,320 @@ mod tests {
         assert!(fg_written >= 40);
 
         // One final drain ensures any transiently spilled samples are replayed.
-        rollups.downsample_and_prune(active_start + ticks * 10_000)?;
+        let drain = rollups.downsample_and_prune(active_start + ticks * 10_000)?;
+        assert!(drain.visited_5m_windows <= metrics.len());
+        assert!(drain.visited_1h_windows <= metrics.len());
+        assert!(drain.visited_source_rows <= max_source_rows_per_tick);
+        // Active downsampling actually ran and stayed strictly bounded (vs 13,824 retained rows).
+        assert!(total_visited_5m + drain.visited_5m_windows >= metrics.len());
+        assert!(total_visited_1h + drain.visited_1h_windows >= metrics.len());
+        assert!(
+            total_visited_source + drain.visited_source_rows
+                <= (ticks as usize + 1) * max_source_rows_per_tick
+        );
+        // Pure-KV WAL commits avoid physical CoW writer admission spikes during steady state.
+        assert_eq!(
+            rollups.store().telemetry().commit.writer_admission.count,
+            baseline_admissions
+        );
+
         let expected_sum: u64 = (0..ticks).map(|t| 10 + t).sum();
-        for metric in metrics {
-            let rows = rollups.query(five, Some(metric), active_start, active_start, 2)?;
-            assert_eq!(rows.len(), 1);
-            assert_eq!(
-                (rows[0].count, rows[0].sum, rows[0].min, rows[0].max),
-                (ticks, expected_sum, 10, 10 + ticks - 1)
-            );
+        for (m_idx, metric) in metrics.iter().enumerate() {
+            let hist_val = 10 + m_idx as u64;
+            for resolution in [five, hour] {
+                let rows =
+                    rollups.query(resolution, Some(metric), active_start, active_start, 2)?;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    (rows[0].count, rows[0].sum, rows[0].min, rows[0].max),
+                    (ticks, expected_sum, 10, 10 + ticks - 1)
+                );
+            }
+            // Boundary-pruned historical 5m and 1h windows retain exact totals.
+            let hist_5m = rollups.query(five, Some(metric), live_1m_start, live_1m_start, 2)?;
+            assert_eq!(hist_5m.len(), 1);
+            assert_eq!((hist_5m[0].count, hist_5m[0].sum), (5, 5 * hist_val));
+            let hist_1h = rollups.query(hour, Some(metric), history_start, history_start, 2)?;
+            assert_eq!(hist_1h.len(), 1);
+            assert_eq!((hist_1h[0].count, hist_1h[0].sum), (60, 60 * hist_val));
         }
         let snap = rollups.store().snapshot()?;
         for prefix in [DIRTY_5M_PREFIX, DIRTY_1H_PREFIX] {
+            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_historical_baseline_staging_during_prune_leaves_zero_residual_metadata()
+    -> Result<()> {
+        use super::super::downsample::{DIRTY_1H_PREFIX, DIRTY_5M_PREFIX, encode_pruned_key};
+        use std::sync::atomic::AtomicBool;
+
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+
+        // Case A: expiring historical 5m row (no own pruned/5m base) with a LIVE 1h parent.
+        // Deterministically stage its historical `pruned/5m` baseline AFTER prune's snapshot
+        // observed `pruned/5m` absent and RIGHT BEFORE prune's CAS commits.
+        {
+            let (_dir, rollups) = limited_harness(volume::Limits::default())?;
+            let hist_5m = RollupBucket::from_sample(five, &TelemetrySample::point("m", start, 40));
+            let hist_1h = RollupBucket::from_sample(hour, &TelemetrySample::point("m", start, 40));
+            rollups.store().transaction(|tx| {
+                tx.put(
+                    &encode_rollup_key(five, start, "m"),
+                    &super::encode_bucket(&hist_5m)?,
+                )?;
+                tx.put(
+                    &encode_rollup_key(hour, start, "m"),
+                    &super::encode_bucket(&hist_1h)?,
+                )?;
+                Ok(())
+            })?;
+            let own_base_key = encode_pruned_key(five, start, "m").unwrap();
+            assert!(
+                rollups
+                    .store()
+                    .snapshot()?
+                    .get_with(&own_base_key, |_| Ok(()))?
+                    .is_none()
+            );
+
+            let concurrent =
+                TelemetryRollupStore::new(Arc::clone(rollups.store()), Arc::clone(rollups.ring()));
+            let staged_observed = Arc::new(AtomicBool::new(false));
+            let staged_flag = Arc::clone(&staged_observed);
+            let own_base_check = own_base_key.clone();
+            *rollups.test_before_prune_commit.lock() = Some(Box::new(move || {
+                // Stage historical `pruned/5m` without modifying `5m` (exact late-1m-flush race).
+                concurrent
+                    .stage_historical_bases(minute, [(start, "m")])
+                    .unwrap();
+                let present = concurrent
+                    .store()
+                    .snapshot()
+                    .unwrap()
+                    .get_with(&own_base_check, |_| Ok(()))
+                    .unwrap()
+                    .is_some();
+                staged_flag.store(present, Ordering::SeqCst);
+            }));
+
+            let report = rollups.downsample_and_prune(start + five.ttl_ms())?;
+            assert!(
+                staged_observed.load(Ordering::SeqCst),
+                "concurrent baseline staging must have committed before prune CAS"
+            );
+            assert_eq!(report.pruned_5m, 1);
+            assert_stats(&rollups, hour, start, (1, 40, 40, 40))?;
+            let snap = rollups.store().snapshot()?;
+            assert!(snap.scan_prefix(five.prefix(), None, 1)?.entries.is_empty());
+            assert!(
+                snap.scan_prefix(PRUNED_5M_PREFIX, None, 1)?
+                    .entries
+                    .is_empty()
+            );
+            assert!(
+                snap.scan_prefix(DIRTY_5M_PREFIX, None, 1)?
+                    .entries
+                    .is_empty()
+            );
+        }
+
+        // Case B: expiring historical 1h row (no own pruned/1h base) raced by concurrent
+        // `stage_historical_bases(FiveMinutes, ...)` right before unconditional 1h delete.
+        {
+            let (_dir, rollups) = limited_harness(volume::Limits::default())?;
+            let hist_1h = RollupBucket::from_sample(hour, &TelemetrySample::point("m", start, 55));
+            rollups.store().transaction(|tx| {
+                tx.put(
+                    &encode_rollup_key(hour, start, "m"),
+                    &super::encode_bucket(&hist_1h)?,
+                )?;
+                Ok(())
+            })?;
+            let own_base_key = encode_pruned_key(hour, start, "m").unwrap();
+            let concurrent =
+                TelemetryRollupStore::new(Arc::clone(rollups.store()), Arc::clone(rollups.ring()));
+            let staged_observed = Arc::new(AtomicBool::new(false));
+            let staged_flag = Arc::clone(&staged_observed);
+            let own_base_check = own_base_key.clone();
+            *rollups.test_before_prune_commit.lock() = Some(Box::new(move || {
+                concurrent
+                    .stage_historical_bases(five, [(start, "m")])
+                    .unwrap();
+                let present = concurrent
+                    .store()
+                    .snapshot()
+                    .unwrap()
+                    .get_with(&own_base_check, |_| Ok(()))
+                    .unwrap()
+                    .is_some();
+                staged_flag.store(present, Ordering::SeqCst);
+            }));
+
+            let report = rollups.downsample_and_prune(start + hour.ttl_ms())?;
+            assert!(staged_observed.load(Ordering::SeqCst));
+            assert_eq!(report.pruned_1h, 1);
+            let snap = rollups.store().snapshot()?;
+            for prefix in [hour.prefix(), PRUNED_1H_PREFIX, DIRTY_1H_PREFIX] {
+                assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+            }
+        }
+
+        // Case C: expiring historical 5m row whose 1h parent is ALSO expired (`expired_parent_rows`),
+        // raced by concurrent `stage_historical_bases(OneMinute, ...)` right before prune commit.
+        {
+            let (_dir, rollups) = limited_harness(volume::Limits::default())?;
+            let hist_5m = RollupBucket::from_sample(five, &TelemetrySample::point("m", start, 66));
+            rollups.store().transaction(|tx| {
+                tx.put(
+                    &encode_rollup_key(five, start, "m"),
+                    &super::encode_bucket(&hist_5m)?,
+                )?;
+                Ok(())
+            })?;
+            let own_base_key = encode_pruned_key(five, start, "m").unwrap();
+            let concurrent =
+                TelemetryRollupStore::new(Arc::clone(rollups.store()), Arc::clone(rollups.ring()));
+            let staged_observed = Arc::new(AtomicBool::new(false));
+            let staged_flag = Arc::clone(&staged_observed);
+            let own_base_check = own_base_key.clone();
+            *rollups.test_before_prune_commit.lock() = Some(Box::new(move || {
+                concurrent
+                    .stage_historical_bases(minute, [(start, "m")])
+                    .unwrap();
+                let present = concurrent
+                    .store()
+                    .snapshot()
+                    .unwrap()
+                    .get_with(&own_base_check, |_| Ok(()))
+                    .unwrap()
+                    .is_some();
+                staged_flag.store(present, Ordering::SeqCst);
+            }));
+
+            let report = rollups.downsample_and_prune(start + hour.ttl_ms())?;
+            assert!(staged_observed.load(Ordering::SeqCst));
+            assert_eq!(report.pruned_5m, 1);
+            let snap = rollups.store().snapshot()?;
+            for prefix in [five.prefix(), PRUNED_5M_PREFIX, DIRTY_5M_PREFIX] {
+                assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn low_budget_pruning_advances_past_non_bucket_keys_and_preserves_them() -> Result<()> {
+        use super::super::downsample::{DIRTY_1H_PREFIX, DIRTY_5M_PREFIX};
+        use super::super::prune::prune_cost;
+        use volume::budget::WriteCost;
+
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+
+        // Low write budget forces prune_batch_limit == 1 for both 1m and 5m.
+        let (_dir, rollups) = limited_harness(volume::Limits {
+            max_write_operations: 19,
+            ..volume::Limits::default()
+        })?;
+        assert_eq!(
+            rollups.rollup_batch_limit(prune_cost(minute), WriteCost::default()),
+            1
+        );
+        assert_eq!(
+            rollups.rollup_batch_limit(prune_cost(five), WriteCost::default()),
+            1
+        );
+
+        // Seed a run of unrelated / malformed non-bucket keys that sort INSIDE
+        // the expired range BEFORE valid buckets under both 1m/ and 5m/.
+        let mut non_bucket_keys: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for resolution in [minute, five] {
+            let prefix = resolution.prefix();
+            for (suffix, val) in [
+                (0u64.to_be_bytes().to_vec(), b"ts-only-no-metric".as_slice()),
+                (
+                    [1u64.to_be_bytes().as_slice(), b"/"].concat(),
+                    b"empty-metric",
+                ),
+                (
+                    [2u64.to_be_bytes().as_slice(), b"!bad"].concat(),
+                    b"bad-sep",
+                ),
+                (
+                    [3u64.to_be_bytes().as_slice(), b"/\xff"].concat(),
+                    b"bad-utf8",
+                ),
+                (b"!".to_vec(), b"short-unrelated"),
+            ] {
+                let mut key = prefix.to_vec();
+                key.extend_from_slice(&suffix);
+                non_bucket_keys.push((key, val.to_vec()));
+            }
+        }
+        rollups.store().transaction(|tx| {
+            for (key, value) in &non_bucket_keys {
+                tx.put(key, value)?;
+            }
+            Ok(())
+        })?;
+
+        // Record valid samples behind the non-bucket key runs and materialize 5m & 1h.
+        for (idx, metric) in ["alpha", "beta", "gamma"].iter().enumerate() {
+            rollups.record_sample(TelemetrySample::point(*metric, start, 10 + idx as u64))?;
+        }
+        let init = rollups.downsample_and_prune(start + five.bucket_ms())?;
+        assert_eq!(
+            (init.flushed_1m, init.written_5m, init.written_1h),
+            (3, 3, 3)
+        );
+
+        // At 1m TTL: must advance past the 5 non-bucket 1m keys (even with batch limit 1)
+        // and prune all 3 expired 1m buckets while preserving 5m/1h totals and unrelated keys.
+        let r1 = rollups.downsample_and_prune(start + minute.ttl_ms())?;
+        assert_eq!(r1.pruned_1m, 3);
+        assert!(
+            rollups
+                .query(minute, None, 0, start + minute.bucket_ms(), 10)?
+                .is_empty()
+        );
+
+        // At 5m TTL: must advance past the 5 non-bucket 5m keys and prune all 3 expired 5m buckets.
+        let r2 = rollups.downsample_and_prune(start + five.ttl_ms())?;
+        assert_eq!(r2.pruned_5m, 3);
+        assert!(
+            rollups
+                .query(five, None, 0, start + five.bucket_ms(), 10)?
+                .is_empty()
+        );
+        let hourly = rollups.query(hour, None, start, start, 10)?;
+        assert_eq!(hourly.len(), 3);
+
+        // At 1h TTL: prune 1h rows and verify all unrelated keys are intact with zero residual metadata.
+        let r3 = rollups.downsample_and_prune(start + hour.ttl_ms())?;
+        assert_eq!(r3.pruned_1h, 3);
+        let snap = rollups.store().snapshot()?;
+        for (key, expected) in &non_bucket_keys {
+            assert_eq!(
+                snap.get_with(key, |b| Ok(b.to_vec()))?,
+                Some(expected.clone()),
+                "non-bucket key {key:?} must be preserved"
+            );
+        }
+        for prefix in [
+            hour.prefix(),
+            PRUNED_5M_PREFIX,
+            PRUNED_1H_PREFIX,
+            DIRTY_5M_PREFIX,
+            DIRTY_1H_PREFIX,
+        ] {
             assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
         }
         Ok(())

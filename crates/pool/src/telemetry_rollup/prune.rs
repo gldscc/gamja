@@ -12,14 +12,21 @@ use super::{
 };
 use model::Result;
 use std::collections::{BTreeMap, BTreeSet};
-use volume::{Snapshot, budget::WriteCost, fault::is_transient};
+use volume::{budget::WriteCost, fault::is_transient};
 
 /// Upper bound on expired rows pruned per resolution per `downsample_and_prune`
 /// tick so pruning never monopolizes a tick even after long downtime.
 pub(super) const MAX_PRUNE_ROWS_PER_TICK: usize = 256;
+/// Upper bound on total keys scanned per resolution per tick so a run of
+/// unrelated non-bucket keys under a resolution prefix cannot trigger an
+/// unbounded scan.
+const MAX_PRUNE_SCAN_ROWS_PER_TICK: usize = MAX_PRUNE_ROWS_PER_TICK * 4;
+/// Scan page size when advancing past a run of non-bucket keys under a low
+/// write batch limit.
+const SKIP_NON_BUCKET_SCAN_LIMIT: usize = 64;
 
-fn prune_cost(source: RollupResolution) -> WriteCost {
-    // Source get/delete, own base get/delete (for materialized parents).
+pub(super) fn prune_cost(source: RollupResolution) -> WriteCost {
+    // Source get/delete, own base delete, own dirty marker delete (for materialized parents).
     let own = rollup_cost(
         if source == RollupResolution::OneMinute {
             2
@@ -44,28 +51,18 @@ fn cutoff_end_exclusive(resolution: RollupResolution, cutoff_ms: u64) -> Option<
     Some(end)
 }
 
-fn delete_row_aux_keys(
-    snap: &Snapshot,
-    batch: &mut KvBatch,
-    resolution: RollupResolution,
-    ts: u64,
-    metric: &str,
-    guarded: bool,
-) -> Result<()> {
-    if let Some(own_pruned_key) = encode_pruned_key(resolution, ts, metric)
-        && let Some(raw) = snap.get_with(&own_pruned_key, |b| Ok(b.to_vec()))?
-    {
-        if guarded {
-            batch.guard_equal(own_pruned_key.clone(), raw);
-        }
+/// Unconditionally stage deletes for the row's auxiliary `pruned/` and `dirty/`
+/// keys in the same atomic commit that removes the row. Even if an auxiliary
+/// key was absent at snapshot time (for example, a pre-accounting historical
+/// parent whose baseline is concurrently staged before this commit lands), the
+/// unconditional delete prevents stranding orphaned accounting metadata.
+fn delete_row_aux_keys(batch: &mut KvBatch, resolution: RollupResolution, ts: u64, metric: &str) {
+    if let Some(own_pruned_key) = encode_pruned_key(resolution, ts, metric) {
         batch.delete(own_pruned_key);
     }
-    if let Some(own_dirty_key) = encode_dirty_key(resolution, ts, metric)
-        && snap.get_with(&own_dirty_key, |_| Ok(()))?.is_some()
-    {
+    if let Some(own_dirty_key) = encode_dirty_key(resolution, ts, metric) {
         batch.delete(own_dirty_key);
     }
-    Ok(())
 }
 
 impl TelemetryRollupStore {
@@ -81,11 +78,20 @@ impl TelemetryRollupStore {
             self.rollup_batch_limit(prune_cost(resolution), WriteCost::default());
         let end_exclusive = cutoff_end_exclusive(resolution, cutoff_ms);
         let mut deleted = 0usize;
-        let mut remaining = MAX_PRUNE_ROWS_PER_TICK;
+        let mut remaining_prune = MAX_PRUNE_ROWS_PER_TICK;
+        let mut remaining_scan = MAX_PRUNE_SCAN_ROWS_PER_TICK;
         let mut cursor: Option<Vec<u8>> = None;
+        let mut skipping_non_buckets = false;
 
-        while remaining > 0 {
-            let page_limit = prune_batch_limit.min(remaining);
+        while remaining_prune > 0 && remaining_scan > 0 {
+            let max_chunk = prune_batch_limit.min(remaining_prune);
+            let page_limit = if skipping_non_buckets {
+                max_chunk
+                    .clamp(SKIP_NON_BUCKET_SCAN_LIMIT, volume::tree::MAX_SCAN)
+                    .min(remaining_scan)
+            } else {
+                max_chunk.min(remaining_scan)
+            };
             let page = match self.store.snapshot().and_then(|snap| {
                 snap.scan_prefix_until(
                     resolution.prefix(),
@@ -101,18 +107,36 @@ impl TelemetryRollupStore {
             if page.entries.is_empty() {
                 break;
             }
-            let page_len = page.entries.len();
-            let mut chunk: Vec<(u64, &str, &[u8])> = Vec::with_capacity(page_len);
+            let mut chunk: Vec<(u64, &str, &[u8])> = Vec::with_capacity(max_chunk);
+            let mut scanned = 0usize;
+            let mut truncated_cursor: Option<Vec<u8>> = None;
             for (key, _) in &page.entries {
+                scanned += 1;
                 if let Some((ts, metric)) = decode_rollup_key_ref(resolution, key)
                     && ts <= cutoff_ms
                 {
                     chunk.push((ts, metric, key.as_slice()));
+                    if chunk.len() == max_chunk {
+                        if scanned < page.entries.len() {
+                            truncated_cursor = Some(key.clone());
+                        }
+                        break;
+                    }
                 }
             }
+            remaining_scan = remaining_scan.saturating_sub(scanned);
+            let next_cursor = truncated_cursor.or_else(|| page.next_cursor.clone());
             if chunk.is_empty() {
-                break;
+                // Preserve unrelated/non-bucket keys and advance past empty
+                // decoded pages within the bounded per-tick scan budget.
+                skipping_non_buckets = true;
+                cursor = next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+                continue;
             }
+            skipping_non_buckets = false;
             if let Some(parent_target) = parent_resolution(resolution) {
                 let live_parents = chunk
                     .iter()
@@ -134,8 +158,8 @@ impl TelemetryRollupStore {
                 Err(err) if is_transient(&err) => break,
                 Err(err) => return Err(err),
             }
-            remaining = remaining.saturating_sub(page_len);
-            cursor = page.next_cursor.clone();
+            remaining_prune = remaining_prune.saturating_sub(chunk.len());
+            cursor = next_cursor;
             if cursor.is_none() {
                 break;
             }
@@ -161,117 +185,130 @@ impl TelemetryRollupStore {
                         continue;
                     }
                     batch.delete(source_key.to_vec());
-                    delete_row_aux_keys(&snap, &mut batch, resolution, ts, metric, false)?;
+                    delete_row_aux_keys(&mut batch, resolution, ts, metric);
                     count += 1;
                 }
                 (batch, count)
             };
+            #[cfg(test)]
+            if let Some(hook) = self.test_before_prune_commit.lock().take() {
+                hook();
+            }
             let _ = self.commit_kv_batch(&batch)?;
             return Ok(count);
         };
 
-        self.run_kv_cas(|snap| {
-            let mut batch = KvBatch::default();
-            let mut deleted = 0usize;
-            let mut live_groups: BTreeMap<(u64, &str), BTreeSet<u64>> = BTreeMap::new();
-            let mut expired_parent_rows: Vec<(u64, &str, &[u8])> = Vec::new();
+        self.run_kv_cas_with_before_commit(
+            |snap| {
+                let mut batch = KvBatch::default();
+                let mut deleted = 0usize;
+                let mut live_groups: BTreeMap<(u64, &str), BTreeSet<u64>> = BTreeMap::new();
+                let mut expired_parent_rows: Vec<(u64, &str, &[u8])> = Vec::new();
 
-            for &(ts, metric, source_key) in chunk {
-                let parent_start = parent_target.align_ts(ts);
-                if is_expired(parent_target, parent_start, now_ms) {
-                    expired_parent_rows.push((ts, metric, source_key));
-                } else {
-                    live_groups
-                        .entry((parent_start, metric))
-                        .or_default()
-                        .insert(ts);
+                for &(ts, metric, source_key) in chunk {
+                    let parent_start = parent_target.align_ts(ts);
+                    if is_expired(parent_target, parent_start, now_ms) {
+                        expired_parent_rows.push((ts, metric, source_key));
+                    } else {
+                        live_groups
+                            .entry((parent_start, metric))
+                            .or_default()
+                            .insert(ts);
+                    }
                 }
-            }
 
-            for (ts, metric, source_key) in expired_parent_rows {
-                if snap.get_with(source_key, |_| Ok(()))?.is_none() {
-                    continue;
+                for (ts, metric, source_key) in expired_parent_rows {
+                    if snap.get_with(source_key, |_| Ok(()))?.is_none() {
+                        continue;
+                    }
+                    batch.delete(source_key.to_vec());
+                    delete_row_aux_keys(&mut batch, resolution, ts, metric);
+                    deleted += 1;
                 }
-                batch.delete(source_key.to_vec());
-                delete_row_aux_keys(snap, &mut batch, resolution, ts, metric, false)?;
-                deleted += 1;
-            }
 
-            let mut checked_upper = BTreeSet::new();
-            let mut dirty_upper = BTreeSet::new();
-            for ((parent_start, metric), expiring_ts) in live_groups {
-                let window = Window {
-                    source: resolution,
-                    target: parent_target,
-                    start: parent_start,
-                    metric,
-                };
-                let base = window.load_staged_base_snap(snap, &mut batch)?;
-                let mut folded = base.unwrap_or_else(|| window.empty_base());
-                let mut live: Option<RollupBucket> = None;
-                let mut group_deleted = 0usize;
-
-                for slot in 0..slots(window.source, window.target) {
-                    let Some(ts) = window
-                        .start
-                        .checked_add(slot as u64 * window.source.bucket_ms())
-                    else {
-                        break;
+                let mut checked_upper = BTreeSet::new();
+                let mut dirty_upper = BTreeSet::new();
+                for ((parent_start, metric), expiring_ts) in live_groups {
+                    let window = Window {
+                        source: resolution,
+                        target: parent_target,
+                        start: parent_start,
+                        metric,
                     };
-                    let key = encode_rollup_key(window.source, ts, metric);
-                    let raw = snap.get_with(&key, |bytes| Ok(bytes.to_vec()))?;
-                    if let Some(ref bytes) = raw {
-                        let child = decode_checked_bucket(bytes, window.source, ts, metric)?;
-                        if expiring_ts.contains(&ts) {
-                            folded.merge(&child);
-                            batch.delete(key.clone());
-                            delete_row_aux_keys(snap, &mut batch, resolution, ts, metric, true)?;
-                            group_deleted += 1;
-                        } else {
-                            match &mut live {
-                                Some(acc) => acc.merge(&child),
-                                None => live = Some(window.normalize(child)),
+                    let base = window.load_staged_base_snap(snap, &mut batch)?;
+                    let mut folded = base.unwrap_or_else(|| window.empty_base());
+                    let mut live: Option<RollupBucket> = None;
+                    let mut group_deleted = 0usize;
+
+                    for slot in 0..slots(window.source, window.target) {
+                        let Some(ts) = window
+                            .start
+                            .checked_add(slot as u64 * window.source.bucket_ms())
+                        else {
+                            break;
+                        };
+                        let key = encode_rollup_key(window.source, ts, metric);
+                        let raw = snap.get_with(&key, |bytes| Ok(bytes.to_vec()))?;
+                        if let Some(ref bytes) = raw {
+                            let child = decode_checked_bucket(bytes, window.source, ts, metric)?;
+                            if expiring_ts.contains(&ts) {
+                                folded.merge(&child);
+                                batch.delete(key.clone());
+                                delete_row_aux_keys(&mut batch, resolution, ts, metric);
+                                group_deleted += 1;
+                            } else {
+                                match &mut live {
+                                    Some(acc) => acc.merge(&child),
+                                    None => live = Some(window.normalize(child)),
+                                }
                             }
                         }
+                        batch.guard_observed(key, raw);
                     }
-                    batch.guard_observed(key, raw);
-                }
 
-                if group_deleted == 0 {
-                    continue;
-                }
-                deleted += group_deleted;
+                    if group_deleted == 0 {
+                        continue;
+                    }
+                    deleted += group_deleted;
 
-                batch.put(window.base_key()?, encode_bucket(&folded)?);
-                let parent_key = window.parent_key();
-                let old_parent_raw = snap.get_with(&parent_key, |bytes| Ok(bytes.to_vec()))?;
-                let mut merged = folded;
-                if let Some(children) = live {
-                    merged.merge(&children);
-                }
-                let new_parent_bytes = encode_bucket(&merged)?;
-                if old_parent_raw.as_deref() != Some(new_parent_bytes.as_slice()) {
-                    if let Some(upper) = Window::for_child(window.target, window.start, metric) {
-                        if checked_upper.insert((upper.start, upper.metric)) {
-                            upper.load_staged_base_snap(snap, &mut batch)?;
+                    batch.put(window.base_key()?, encode_bucket(&folded)?);
+                    let parent_key = window.parent_key();
+                    let old_parent_raw = snap.get_with(&parent_key, |bytes| Ok(bytes.to_vec()))?;
+                    let mut merged = folded;
+                    if let Some(children) = live {
+                        merged.merge(&children);
+                    }
+                    let new_parent_bytes = encode_bucket(&merged)?;
+                    if old_parent_raw.as_deref() != Some(new_parent_bytes.as_slice()) {
+                        if let Some(upper) = Window::for_child(window.target, window.start, metric)
+                        {
+                            if checked_upper.insert((upper.start, upper.metric)) {
+                                upper.load_staged_base_snap(snap, &mut batch)?;
+                            }
+                            if !is_expired(upper.target, upper.start, now_ms) {
+                                dirty_upper.insert((upper.start, upper.metric));
+                            }
                         }
-                        if !is_expired(upper.target, upper.start, now_ms) {
-                            dirty_upper.insert((upper.start, upper.metric));
+                        batch.guard_observed(parent_key.clone(), old_parent_raw);
+                        batch.put(parent_key, new_parent_bytes);
+                    }
+                }
+
+                if let Some(upper_target) = parent_resolution(parent_target) {
+                    for (upper_ts, metric) in dirty_upper {
+                        if let Some(dirty_key) = encode_dirty_key(upper_target, upper_ts, metric) {
+                            batch.put(dirty_key, Vec::new());
                         }
                     }
-                    batch.guard_observed(parent_key.clone(), old_parent_raw);
-                    batch.put(parent_key, new_parent_bytes);
                 }
-            }
-
-            if let Some(upper_target) = parent_resolution(parent_target) {
-                for (upper_ts, metric) in dirty_upper {
-                    if let Some(dirty_key) = encode_dirty_key(upper_target, upper_ts, metric) {
-                        batch.put(dirty_key, Vec::new());
-                    }
+                Ok((batch, deleted))
+            },
+            || {
+                #[cfg(test)]
+                if let Some(hook) = self.test_before_prune_commit.lock().take() {
+                    hook();
                 }
-            }
-            Ok((batch, deleted))
-        })
+            },
+        )
     }
 }
