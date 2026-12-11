@@ -475,8 +475,9 @@ struct MockLegacyTableServer {
 ///   exact pre-upgrade `Error::Corruption("unknown table RPC request tag")`,
 /// - handles `GetTableSchema` (14), `GetTableSchemaByName` (15), `ListTables` (24), and
 ///   `GetItem` (1) over the `schemas` seeded by the test, replying with v1 tags `13` / `20`.
-/// In V3 mode an enabled stream is visible in the schema, but PollCdc only returns
-/// records and the high watermark. The base node negotiates every version >= 3 down to V3.
+///
+/// In V3 mode the schema exposes enabled streams, and `PollCdc` returns only records
+/// and the high watermark. The base node negotiates requests for V3 or later down to V3.
 fn spawn_mock_legacy_mux_server(version: TableWireVersion) -> MockLegacyTableServer {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = listener.local_addr().unwrap();
