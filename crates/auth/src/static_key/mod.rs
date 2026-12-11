@@ -262,4 +262,6 @@ pub(crate) fn compile_policy_json(json: &str) -> Result<CompiledPolicy> {
 }
 
 #[cfg(test)]
+mod listing_tests;
+#[cfg(test)]
 mod tests;
