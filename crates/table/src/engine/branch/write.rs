@@ -35,6 +35,7 @@ use model::{
 };
 use parking_lot::Mutex;
 use std::hash::Hasher;
+use volume::Snapshot;
 
 const BRANCH_OVERLAY_LOCK_SHARDS: usize = 64;
 static BRANCH_OVERLAY_LOCKS: [CachePadded<Mutex<()>>; BRANCH_OVERLAY_LOCK_SHARDS] =
@@ -44,6 +45,13 @@ fn branch_lock_shard(branch_id: &BranchId) -> usize {
     let mut hasher = FxIntHasher::default();
     hasher.write(branch_id.as_str().as_bytes());
     (splitmix64(hasher.finish()) as usize) & (BRANCH_OVERLAY_LOCK_SHARDS - 1)
+}
+
+// Each captured table key adds a preimage and a generation-index entry.
+const HISTORY_OPS_PER_KEY: usize = 2;
+
+fn main_history_active(snap: &Snapshot) -> bool {
+    snap.may_contain_prefix(PIN) || snap.may_contain_prefix(TS)
 }
 
 struct BranchItemWrite<'a> {
@@ -203,13 +211,29 @@ impl TableEngine {
         self.bridge.after_commit(&ctx, self.store.generation()?)
     }
 
+    /// Reserve history operations before admitting table mutations into the write overlay.
+    pub(crate) fn limit_table_write_ops(&self, tx: &mut TableWriteTx) -> Result<()> {
+        let snap = tx
+            .snapshot_ref()
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+        let raw_limit = self.store.limits().write_limit().operations;
+        let table_limit = if main_history_active(snap) {
+            let overhead = 1 + usize::from(branch::should_stamp_ready_marker(snap)?);
+            raw_limit.saturating_sub(overhead) / (1 + HISTORY_OPS_PER_KEY)
+        } else {
+            raw_limit
+        };
+        tx.set_table_op_limit(table_limit);
+        Ok(())
+    }
+
     /// Stage COW pre-images and generation-ordered change index entries into `wtx` for mutated
     /// `main` keys when active branches or timestamps exist.
     pub(crate) fn stage_main_preimages_if_branched(&self, wtx: &mut TableWriteTx) -> Result<()> {
         let Some(snap) = wtx.snapshot_ref() else {
             return Ok(());
         };
-        if !snap.may_contain_prefix(PIN) && !snap.may_contain_prefix(TS) {
+        if !main_history_active(snap) {
             return Ok(());
         }
         let snap_gen = snap.generation();

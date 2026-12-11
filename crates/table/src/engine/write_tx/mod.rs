@@ -28,6 +28,12 @@ use std::{collections::BTreeMap, sync::Arc};
 use volume::Store;
 use volume::{Address, Snapshot, tree::MAX_VALUE_BYTES};
 
+const WRITE_OP_LIMIT_ERROR: &str = "table write exceeds the raw operation limit";
+
+pub(crate) fn is_write_op_limit_error(error: &Error) -> bool {
+    matches!(error, Error::InvalidArgument(message) if message.as_ref() == WRITE_OP_LIMIT_ERROR)
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum StagedValue {
     Put {
@@ -61,6 +67,7 @@ pub struct TableWriteTx {
     pub(super) staged: BTreeMap<Vec<u8>, StagedValue>,
     pub(super) estimated_bytes: usize,
     tx_ops: usize,
+    table_op_limit: Option<usize>,
     hybrid_extent_added: u64,
     hybrid_extent_removed: u64,
     touched_vec_deltas: Vec<(TableId, u32)>,
@@ -80,6 +87,7 @@ impl TableWriteTx {
             staged: BTreeMap::new(),
             estimated_bytes: 8,
             tx_ops: 0,
+            table_op_limit: None,
             hybrid_extent_added: 0,
             hybrid_extent_removed: 0,
             touched_vec_deltas: Vec::new(),
@@ -133,6 +141,22 @@ impl TableWriteTx {
 
     pub(crate) fn snapshot_ref(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref()
+    }
+
+    /// Evaluate an independent write against the same snapshot, discarding its staging.
+    pub(crate) fn probe_empty_overlay(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let snapshot = self
+            .snapshot
+            .take()
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+        let mut probe = Self::new(snapshot, Arc::clone(&self.slab_port));
+        probe.table_op_limit = self.table_op_limit;
+        let result = f(&mut probe);
+        self.snapshot = probe.snapshot.take();
+        result
     }
 
     pub(crate) fn record_vec_delta_touch(&mut self, table_id: TableId, vidx_id: u32) {
@@ -240,8 +264,7 @@ impl TableWriteTx {
                 bytes: value.into(),
                 cold_manifest_bytes: None,
             },
-        );
-        Ok(())
+        )
     }
 
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -254,8 +277,7 @@ impl TableWriteTx {
 
     pub(crate) fn delete_branch_kv(&mut self, key: &[u8]) -> Result<()> {
         validate_branch_key(key)?;
-        self.stage_entry(key, StagedValue::Delete);
-        Ok(())
+        self.stage_entry(key, StagedValue::Delete)
     }
 
     pub(crate) fn put_auto_rag_kv(&mut self, key: &[u8], value: Vec<u8>) -> Result<()> {
@@ -264,8 +286,7 @@ impl TableWriteTx {
 
     pub(crate) fn delete_auto_rag_kv(&mut self, key: &[u8]) -> Result<()> {
         validate_auto_rag_key(key)?;
-        self.stage_entry(key, StagedValue::Delete);
-        Ok(())
+        self.stage_entry(key, StagedValue::Delete)
     }
 
     /// Stages an owned `(key, value)` put without copying either buffer.
@@ -303,8 +324,7 @@ impl TableWriteTx {
                 bytes: value,
                 cold_manifest_bytes,
             },
-        );
-        Ok(())
+        )
     }
 
     /// Stages an owned value put for a borrowed key without copying the value buffer.
@@ -314,18 +334,33 @@ impl TableWriteTx {
 
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
         validate_table_key(key)?;
-        self.stage_entry(key, StagedValue::Delete);
-        Ok(())
+        self.stage_entry(key, StagedValue::Delete)
     }
 
     /// Stages an owned key deletion without cloning the key buffer.
     pub(crate) fn delete_owned(&mut self, key: Vec<u8>) -> Result<()> {
         validate_table_key(&key)?;
-        self.stage_entry_owned(key, StagedValue::Delete);
+        self.stage_entry_owned(key, StagedValue::Delete)
+    }
+
+    pub(crate) fn set_table_op_limit(&mut self, limit: usize) {
+        self.table_op_limit = Some(limit);
+    }
+
+    fn check_table_op_limit(&self, key: &[u8]) -> Result<()> {
+        if self
+            .table_op_limit
+            .is_some_and(|limit| self.tx_ops >= limit)
+            && key.starts_with(TABLE_KEY_PREFIX)
+            && !self.staged.contains_key(key)
+        {
+            return Err(Error::InvalidArgument(WRITE_OP_LIMIT_ERROR.into()));
+        }
         Ok(())
     }
 
-    fn stage_entry(&mut self, key: &[u8], next: StagedValue) {
+    fn stage_entry(&mut self, key: &[u8], next: StagedValue) -> Result<()> {
+        self.check_table_op_limit(key)?;
         let next_cost = entry_wire_len(key, &next);
         let next_ops = next.tx_ops();
         if let Some(old) = self.staged.get_mut(key) {
@@ -345,9 +380,11 @@ impl TableWriteTx {
             self.estimated_bytes += next_cost;
             self.tx_ops += next_ops;
         }
+        Ok(())
     }
 
-    fn stage_entry_owned(&mut self, key: Vec<u8>, next: StagedValue) {
+    fn stage_entry_owned(&mut self, key: Vec<u8>, next: StagedValue) -> Result<()> {
+        self.check_table_op_limit(&key)?;
         let key_len = key.len();
         let next_cost = entry_wire_len_parts(key_len, &next);
         let next_ops = next.tx_ops();
@@ -363,6 +400,7 @@ impl TableWriteTx {
         }
         self.estimated_bytes = self.estimated_bytes - prev_cost + next_cost;
         self.tx_ops = self.tx_ops - prev_ops + next_ops;
+        Ok(())
     }
 
     pub fn read_bytes(&self, address: Address, output: &mut [u8]) -> Result<()> {

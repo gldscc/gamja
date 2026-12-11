@@ -11,15 +11,15 @@ use crate::{
             validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
-        write_tx::TableWriteTx,
+        write_tx::{TableWriteTx, is_write_op_limit_error},
     },
     expr::CompiledProjection,
     keys,
 };
 use contracts::table::{
     BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
-    BatchWriteResp, Item, KeySchema, MAX_PLATFORM_ITEM_BYTES, TableId, TableKey, TableSchema,
-    validate_item_with_limit,
+    BatchWriteResp, BatchWriteTableOps, Item, KeySchema, MAX_PLATFORM_ITEM_BYTES, TableId,
+    TableKey, TableSchema, validate_item_with_limit,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -207,60 +207,23 @@ impl TableEngine {
         req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
         let exceeds_user_cap = req.validate().is_err();
         let mut any_platform = false;
+        let mut items = Vec::new();
         for table_ops in &req.tables {
             if exceeds_user_cap {
                 let schema = self.get_table_schema(table_ops.table_id)?;
-                if schema.is_platform_managed() {
-                    any_platform = true;
-                }
-                let max_item_bytes = schema.max_item_bytes();
+                any_platform |= schema.is_platform_managed();
                 for op in &table_ops.ops {
                     if let BatchWriteOp::Put(item) = op {
-                        validate_item_with_limit(item, max_item_bytes)?;
+                        validate_item_with_limit(item, schema.max_item_bytes())?;
                     }
                 }
-            } else if self.schema_catalog.peek_is_platform(table_ops.table_id) {
-                any_platform = true;
+            } else {
+                any_platform |= self.schema_catalog.peek_is_platform(table_ops.table_id);
             }
-            let ctx = WriteContext {
-                table_id: table_ops.table_id,
-                kind: WriteOpKind::BatchWrite,
-            };
-            self.bridge.before_write(&ctx)?;
+            items.extend(table_ops.ops.iter().map(|op| (table_ops.table_id, op)));
         }
 
-        let run = || {
-            let primary_tid = req.tables[0].table_id;
-            let primary_ctx = WriteContext {
-                table_id: primary_tid,
-                kind: WriteOpKind::BatchWrite,
-            };
-            let table_ids: Vec<TableId> = req.tables.iter().map(|t| t.table_id).collect();
-            self.execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
-                let now_ms = (self.now_ms)();
-                let mut seen_keys = BTreeSet::new();
-                for table_ops in &req.tables {
-                    let schema = self.get_table_schema_for_write(tx, table_ops.table_id)?;
-                    for op in &table_ops.ops {
-                        self.apply_batch_write_op(tx, &schema, op, &mut seen_keys, now_ms)?;
-                    }
-                }
-                Ok(())
-            })?;
-
-            let commit_gen = self.store.generation()?;
-            for table_ops in &req.tables {
-                self.record_write(table_ops.table_id);
-                let ctx = WriteContext {
-                    table_id: table_ops.table_id,
-                    kind: WriteOpKind::BatchWrite,
-                };
-                self.bridge.after_commit(&ctx, commit_gen)?;
-            }
-            Ok(BatchWriteResp {
-                unprocessed: Vec::new(),
-            })
-        };
+        let run = || self.commit_batch_write(&items);
         if any_platform {
             model::io::with_class(model::io::Class::Control, run)
         } else {
@@ -268,12 +231,119 @@ impl TableEngine {
         }
     }
 
+    fn commit_batch_write(&self, items: &[(TableId, &BatchWriteOp)]) -> Result<BatchWriteResp> {
+        let mut remaining = items;
+        while let Some(&(primary_tid, _)) = remaining.first() {
+            let ctx = batch_write_context(primary_tid);
+            let table_ids: Vec<_> = remaining
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let commit = || {
+                for &id in &table_ids {
+                    self.bridge.before_write(&batch_write_context(id))?;
+                }
+                self.execute_write_tx_multi(&table_ids, primary_tid, &ctx, |tx| {
+                    let first_chunk = remaining.len() == items.len();
+                    if first_chunk {
+                        self.validate_batch_write_keys(tx, items)?;
+                    }
+                    let staged = self.stage_batch_write_chunk(tx, remaining)?;
+                    if first_chunk {
+                        // Beyond the first cut, check for items that could never fit on their
+                        // own before committing any prefix of an invalid request.
+                        self.validate_single_item_sizes(tx, &remaining[staged..])?;
+                    }
+                    Ok(staged)
+                })
+            };
+            let count = match commit() {
+                Ok(count) => count,
+                Err(error)
+                    if remaining.len() < items.len()
+                        && !matches!(error, Error::OutcomeUnknown(_)) =>
+                {
+                    return Ok(BatchWriteResp {
+                        unprocessed: unprocessed_batch_items(remaining),
+                    });
+                }
+                Err(error) => return Err(error),
+            };
+
+            let commit_gen = self.store.generation()?;
+            let (committed, rest) = remaining.split_at(count);
+            let committed_tables: BTreeSet<_> = committed.iter().map(|(id, _)| *id).collect();
+            for id in committed_tables {
+                self.record_write(id);
+                self.bridge
+                    .after_commit(&batch_write_context(id), commit_gen)?;
+            }
+            remaining = rest;
+        }
+        Ok(BatchWriteResp {
+            unprocessed: Vec::new(),
+        })
+    }
+
+    fn validate_batch_write_keys(
+        &self,
+        tx: &TableWriteTx,
+        items: &[(TableId, &BatchWriteOp)],
+    ) -> Result<()> {
+        let mut seen_keys = BTreeSet::new();
+        for &(table_id, op) in items {
+            let schema = self.get_table_schema_for_write(tx, table_id)?;
+            let (key, new_item) = resolve_batch_op(op, &schema.key_schema)?;
+            if new_item.is_some() {
+                validate_platform_key_not_reserved(&schema, &key)?;
+            }
+            if !seen_keys.insert(keys::row_key(table_id, &key)?) {
+                return Err(Error::InvalidArgument(
+                    "duplicate key in single BatchWrite request".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_single_item_sizes(
+        &self,
+        tx: &mut TableWriteTx,
+        items: &[(TableId, &BatchWriteOp)],
+    ) -> Result<()> {
+        let now_ms = (self.now_ms)();
+        for &(table_id, op) in items {
+            let schema = self.get_table_schema_for_write(tx, table_id)?;
+            tx.probe_empty_overlay(|probe| self.apply_batch_write_op(probe, &schema, op, now_ms))?;
+        }
+        Ok(())
+    }
+
+    fn stage_batch_write_chunk(
+        &self,
+        tx: &mut TableWriteTx,
+        items: &[(TableId, &BatchWriteOp)],
+    ) -> Result<usize> {
+        self.limit_table_write_ops(tx)?;
+        let now_ms = (self.now_ms)();
+        for (idx, &(table_id, op)) in items.iter().enumerate() {
+            let schema = self.get_table_schema_for_write(tx, table_id)?;
+            match tx.with_savepoint(|tx| self.apply_batch_write_op(tx, &schema, op, now_ms)) {
+                // Roll back the entire item, then retry it against the next chunk's snapshot.
+                Err(error) if idx > 0 && is_write_op_limit_error(&error) => return Ok(idx),
+                result => result?,
+            }
+        }
+        Ok(items.len())
+    }
+
     fn apply_batch_write_op(
         &self,
         tx: &mut TableWriteTx,
         schema: &TableSchema,
         op: &BatchWriteOp,
-        seen_keys: &mut BTreeSet<Vec<u8>>,
         now_ms: u64,
     ) -> Result<()> {
         let table_id = schema.id;
@@ -285,14 +355,8 @@ impl TableEngine {
             validate_platform_key_not_reserved(schema, &key)?;
         }
         let r_key = keys::row_key(table_id, &key)?;
-        if seen_keys.contains(&r_key) {
-            return Err(Error::InvalidArgument(
-                "duplicate key in single BatchWrite request".into(),
-            ));
-        }
         enforce_split_range_tx(tx, table_id, &key.pk)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
-        seen_keys.insert(r_key);
         self.with_table_io_class(schema, || {
             let (old_item, old_bytes) =
                 load_existing_row(tx, table_id, &key, schema.max_item_bytes())?;
@@ -314,3 +378,23 @@ impl TableEngine {
         })
     }
 }
+
+fn batch_write_context(table_id: TableId) -> WriteContext {
+    WriteContext {
+        table_id,
+        kind: WriteOpKind::BatchWrite,
+    }
+}
+
+fn unprocessed_batch_items(items: &[(TableId, &BatchWriteOp)]) -> Vec<BatchWriteTableOps> {
+    items
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|group| BatchWriteTableOps {
+            table_id: group[0].0,
+            ops: group.iter().map(|(_, op)| (*op).clone()).collect(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod write_tests;
