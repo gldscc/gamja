@@ -4,21 +4,20 @@ import { cn } from '@/lib/utils';
 import type { QosPipeStats } from '../types';
 
 export function QosStackedPipe({ qos }: { qos: QosPipeStats }) {
-  const total = Math.max(1, qos.p0 + qos.p1 + qos.p2);
-  const p0W = (qos.p0 / total) * 320;
-  const p1W = (qos.p1 / total) * 320;
-  const p2W = Math.max(0, 320 - p0W - p1W);
+  const total = qos.p0 + qos.p1 + qos.p2;
+  const pipeWidth = 320;
 
   const lanes = [
     { label: t('telemetry.p0_control'), value: qos.p0, pct: percent(qos.p0, total), dotClass: 'bg-ink' },
     { label: t('telemetry.p1_data'), value: qos.p1, pct: percent(qos.p1, total), dotClass: 'bg-series-3' },
     { label: t('telemetry.p2_bulk'), value: qos.p2, pct: percent(qos.p2, total), dotClass: 'bg-series-5' },
   ];
+  const [p0W, p1W, p2W] = lanes.map((lane) => (lane.pct / 100) * pipeWidth);
 
   return (
     <div className="space-y-3">
-      <svg viewBox="0 0 320 22" className="h-5.5 w-full rounded-md" role="img" aria-label={t('telemetry.qos_pipe')}>
-        <rect x="0" y="2" width="320" height="18" rx="4" className="fill-soft" />
+      <svg viewBox={`0 0 ${pipeWidth} 22`} className="h-5.5 w-full rounded-md" role="img" aria-label={t('telemetry.qos_pipe')}>
+        <rect x="0" y="2" width={pipeWidth} height="18" rx="4" className="fill-soft" />
         <rect x="0" y="2" width={p0W} height="18" rx="4" className="fill-ink" />
         <rect x={p0W} y="2" width={p1W} height="18" className="fill-series-3" />
         <rect x={p0W + p1W} y="2" width={p2W} height="18" rx="3" className="fill-series-5" />
