@@ -49,18 +49,3 @@ export function normalizeTier2Mode(raw?: string | null): Tier2ApprovalMode {
   }
   return 'auto_approve';
 }
-
-/** Text color for a prescription or approval-card status. */
-export function prescriptionStatusClass(status: string): string {
-  if (status === 'pending_approval') return 'text-warn-strong';
-  if (
-    status === 'rolled_back' ||
-    status === 'failed' ||
-    status === 'denied_by_policy' ||
-    status === 'rejected'
-  ) {
-    return 'text-danger-strong';
-  }
-  if (status === 'executed' || status === 'approved') return 'text-ink-2';
-  return 'text-muted';
-}

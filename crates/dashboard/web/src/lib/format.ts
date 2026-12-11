@@ -159,9 +159,12 @@ const STATUS_LABELS: Record<string, string> = {
   growth_detected: 'Growth detected',
   pending: 'Pending',
   pending_approval: 'Pending approval',
+  in_flight: 'In flight',
   executed: 'Executed',
   rolled_back: 'Rolled back',
   denied_by_policy: 'Denied by policy',
+  suppressed_by_maintenance: 'Suppressed by maintenance',
+  advisory: 'Advisory',
   unavailable: 'Unavailable',
   disabled: 'Disabled',
   not_supported: 'Unsupported',
@@ -199,6 +202,8 @@ const DANGER_STATES = new Set([
   'critical',
   'tampered',
   'rejected',
+  'rolled_back',
+  'denied_by_policy',
   'error',
 ]);
 
@@ -212,6 +217,8 @@ const WARN_STATES = new Set([
   'pending',
   'provisioning',
   'pending_approval',
+  'in_flight',
+  'suppressed_by_maintenance',
 ]);
 
 const SUCCESS_STATES = new Set(['ready', 'active', 'online', 'verified', 'ok', 'mounted', 'attached', 'executed', 'approved']);
