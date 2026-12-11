@@ -26,9 +26,11 @@ pub mod attrs {
     pub const UPDATED_AT_MS: &str = "updated_at_ms";
     pub const CREATED_AT_MS: &str = "created_at_ms";
     pub const ROW_ETAG: &str = "row_etag";
+    pub const LEASE_EPOCH: &str = "lease_epoch";
     pub const OWNER_PRINCIPAL: &str = "owner_principal";
     pub const REGION: &str = "region";
     pub const MEMBERS_JSON: &str = "members_json";
+    pub const SHARD_CUTS_JSON: &str = "shard_cuts_json";
     pub const ERROR: &str = "error";
 }
 

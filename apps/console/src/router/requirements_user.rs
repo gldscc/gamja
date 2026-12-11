@@ -153,7 +153,7 @@ pub(super) const USER_ROUTES: &[RouteRule] = &[
         M::Get,
         "/console/api/user/branches",
         contracts::iam_actions::branch::LIST_BRANCHES,
-        B::BranchStackWildcard,
+        B::BodyScoped,
     ),
     exact_r(
         M::Post,

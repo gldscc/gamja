@@ -2410,6 +2410,94 @@ fn branch_store_history_index_tracks_drift_gc_and_open_backfill() -> model::Resu
 }
 
 #[test]
+fn anchor_snapshot_cut_retains_gc_roots_before_member_creation_and_releases_cleanly()
+-> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("anchor-gc-roots.img");
+    let payload_before = pattern_bytes(160_000, 901);
+    let payload_after = pattern_bytes(160_000, 902);
+    let pool = Pool::create_image(&img, 512 << 20, Limits::default())?;
+    let objects = pool.user_objects();
+    let branches = BranchStore::new(pool.raw_store());
+    let ds = DatasetId(42);
+
+    // Put pre-cut object on `main`.
+    let put_before = objects.put_object(
+        ds,
+        "keep.bin",
+        &mut Cursor::new(&payload_before),
+        ObjectCondition::Any,
+        &[],
+    )?;
+    let ObjectReference::Blob(before_rcpt) = put_before.into_info().reference else {
+        panic!("expected blob receipt");
+    };
+
+    // Establish shard snapshot anchor BEFORE any member branch exists.
+    let stack_id = "01JANCHORGCROOTSTEST000001";
+    let anchor =
+        branches.anchor_snapshot_cut(stack_id, AsOfPoint::Latest, Some(1_700_000_000_000), 1)?;
+    assert_eq!(anchor.lease_epoch, 1);
+    assert_eq!(anchor.phase, AnchorPhase::Active);
+    assert_eq!(active_pin_count(&pool.raw_store().snapshot()?)?, 1);
+
+    // Overwrite and delete on `main` while ONLY the anchor pin exists (0 member branches).
+    let _ = objects.put_object(
+        ds,
+        "keep.bin",
+        &mut Cursor::new(&payload_after),
+        ObjectCondition::Any,
+        &[],
+    )?;
+    objects.delete_object(ds, "keep.bin", ObjectCondition::Any)?;
+
+    // GC live-receipt traversal must retain `before_rcpt` solely via the anchor pin!
+    let mut live_rcpts = std::collections::HashSet::new();
+    visit_branch_live_receipts(&pool.raw_store().snapshot()?, &mut |r| {
+        live_rcpts.insert((
+            r.receipt.dataset_id,
+            r.receipt.operation_id,
+            r.receipt.content_hash,
+        ));
+        Ok(())
+    })?;
+    assert!(
+        live_rcpts.contains(&(
+            before_rcpt.dataset_id,
+            before_rcpt.operation_id,
+            before_rcpt.content_hash
+        )),
+        "anchor pin must retain pre-cut historical receipt before member branch creation"
+    );
+
+    // Stale lease epoch cannot create a member branch; valid epoch 1 pins at `anchor.base_generation`.
+    let member_id = BranchId::parse(format!("stk/{stack_id}/s3-0"))?;
+    let create_req = CreateBranchReq {
+        branch_id: member_id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Bucket("photos".into()),
+        as_of: Some(AsOfPoint::Generation(anchor.base_generation)),
+    };
+    assert!(matches!(
+        branches.fenced_create_branch(&create_req, stack_id, 2),
+        Err(model::Error::Conflict(_))
+    ));
+    let created = branches.fenced_create_branch(&create_req, stack_id, 1)?;
+    assert_eq!(created.base_generation, anchor.base_generation);
+    assert_eq!(created.base_timestamp_ms, anchor.base_timestamp_ms);
+
+    // Release anchor (simulating Ready), then fence+delete member -> exact zero residual.
+    branches.release_snapshot_anchor(stack_id, 1)?;
+    assert!(branches.get_snapshot_anchor(stack_id)?.is_none());
+    branches.delete_branch(&DeleteBranchReq {
+        branch_id: member_id,
+    })?;
+    assert_eq!(active_pin_count(&pool.raw_store().snapshot()?)?, 0);
+    assert!(branches.list_branches(None)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn branch_store_prune_scopes_to_pool_and_preserves_rdb_and_table_history() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("branch-owner-scope.img"), 64 << 20);
@@ -2458,5 +2546,190 @@ fn branch_store_prune_scopes_to_pool_and_preserves_rdb_and_table_history() -> mo
     assert!(snap.get(&rdb_hgk)?.is_some());
     assert_eq!(snap.get(&tbl_hk)?.as_deref(), Some(tbl_preimage.as_slice()));
     assert!(snap.get(&tbl_hgk)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn anchor_snapshot_cut_preserves_immutable_generation_across_epoch_bump_and_main_writes()
+-> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("anchor-immutable.img"), 128 << 20);
+    let branches = BranchStore::new(Arc::clone(&store));
+
+    branches.put_main(b"app/k", b"before-cut")?;
+    let stack_id = "01JANCHORIMMUTABLE00000001";
+    let anchor1 =
+        branches.anchor_snapshot_cut(stack_id, AsOfPoint::Latest, Some(1_700_000_005_000), 1)?;
+
+    // Concurrent main writes advance live generation after the anchor is persisted.
+    branches.put_main(b"app/k", b"after-cut-1")?;
+    branches.put_main(b"app/new", b"after-cut-2")?;
+
+    // Resuming under bumped lease_epoch=2 MUST preserve the exact original base_generation.
+    let anchor2 =
+        branches.anchor_snapshot_cut(stack_id, AsOfPoint::Latest, Some(1_700_000_099_000), 2)?;
+    assert_eq!(anchor2.base_generation, anchor1.base_generation);
+    assert_eq!(anchor2.base_timestamp_ms, anchor1.base_timestamp_ms);
+    assert_eq!(anchor2.lease_epoch, 2);
+
+    // Stale epoch=1 is now fenced on both re-anchor and member creation.
+    assert!(matches!(
+        branches.anchor_snapshot_cut(stack_id, AsOfPoint::Latest, Some(1_700_000_005_000), 1),
+        Err(model::Error::Conflict(_))
+    ));
+    let member_id = BranchId::parse(format!("stk/{stack_id}/s3-0"))?;
+    let req = CreateBranchReq {
+        branch_id: member_id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Generation(anchor1.base_generation)),
+    };
+    assert!(matches!(
+        branches.fenced_create_branch(&req, stack_id, 1),
+        Err(model::Error::Conflict(_))
+    ));
+
+    // Epoch 2 succeeds and sees ONLY pre-cut data.
+    branches.fenced_create_branch(&req, stack_id, 2)?;
+    let view = branches.open_view(&member_id, None)?;
+    assert_eq!(
+        view.get(b"app/k")?.as_deref(),
+        Some(b"before-cut".as_slice())
+    );
+    assert!(view.get(b"app/new")?.is_none());
+
+    // Compensating fence prevents further creates and allows fenced delete + release.
+    branches.fence_snapshot_anchor(stack_id, 3, AnchorPhase::Compensating)?;
+    assert!(matches!(
+        branches.fenced_create_branch(&req, stack_id, 3),
+        Err(model::Error::Conflict(_))
+    ));
+    branches.fenced_delete_branch(
+        &DeleteBranchReq {
+            branch_id: member_id,
+        },
+        stack_id,
+        3,
+        AnchorPhase::Compensating,
+    )?;
+    branches.release_snapshot_anchor(stack_id, 3)?;
+    assert_eq!(active_pin_count(&store.snapshot()?)?, 0);
+    Ok(())
+}
+
+#[test]
+fn all_pool_object_publication_paths_preserve_branch_cow_history() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("all-pub-paths.img");
+    let pool = Pool::create_image(&img, 512 << 20, Limits::default())?;
+    let objects = pool.user_objects();
+    let branches = BranchStore::new(pool.raw_store());
+    let ds = DatasetId(77);
+
+    // Seed keys across main before branching.
+    let seed = |key: &str, body: &[u8]| {
+        objects
+            .put_object_bytes(ds, key, body, ObjectCondition::Any, &[])
+            .unwrap()
+            .into_info()
+    };
+    let orig_small = seed("small.txt", b"small-v1");
+    let orig_prep = seed("prepared.txt", b"prepared-v1");
+    let orig_once = seed("once.txt", b"once-v1");
+    let orig_clone = seed("cloned.txt", b"cloned-v1");
+    let orig_comp = seed("composed.txt", b"composed-v1");
+    let orig_del = seed("deleted.txt", b"deleted-v1");
+    let orig_ren_src = seed("ren-src.txt", b"ren-src-v1");
+    let orig_ren_dst = seed("ren-dst.txt", b"ren-dst-v1");
+    let src_a = seed("src-a.txt", b"AAAA");
+    let src_b = seed("src-b.txt", b"BBBB");
+
+    // Pin branch at current cut.
+    let bid = BranchId::parse("all-paths-cut")?;
+    create_branch(&branches, &bid, None, BranchScope::Bucket("b".into()))?;
+
+    // 1. Direct small put overwrite.
+    objects.put_object_bytes(ds, "small.txt", b"small-v2", ObjectCondition::Any, &[])?;
+
+    // 2. Prepared streaming put (`prepare_put` -> `BufferedPut::publish` or fallback `put_object_bytes`).
+    let prep_body = b"prepared-v2-streaming";
+    match Arc::clone(&objects).prepare_put(ds, "prepared.txt", prep_body.len())? {
+        Some(contracts::puts::PutPreparation::Buffered(buf)) => {
+            buf.publish(prep_body.to_vec(), ObjectCondition::Any, &[])?;
+        }
+        _ => {
+            objects.put_object_bytes(ds, "prepared.txt", prep_body, ObjectCondition::Any, &[])?;
+        }
+    }
+
+    // 3. Idempotent publication (`put_object_once`) + replay.
+    let pub_svc = objects
+        .publication()
+        .expect("pool exposes ObjectPublication");
+    let pub_req = model::PublicationRequest {
+        dataset_id: ds,
+        request_id: model::ChunkId(*blake3::hash(b"once-req-5001").as_bytes()),
+        signature: model::ChunkId(*blake3::hash(b"once-sig-5001").as_bytes()),
+        key: "once.txt".into(),
+        condition: ObjectCondition::Any,
+        application_metadata: Vec::new(),
+    };
+    let mut once_cursor = Cursor::new(b"once-v2");
+    pub_svc.put_object_once(&pub_req, &mut once_cursor)?;
+    let mut once_replay = Cursor::new(b"once-v2");
+    let replay_out = pub_svc.put_object_once(&pub_req, &mut once_replay)?;
+    assert_eq!(
+        replay_out.info().mutation,
+        Some(model::ObjectMutation::Replayed)
+    );
+
+    // 4. Zero-copy `clone_object`.
+    let clone_svc = objects.cloning().expect("pool exposes ObjectCloning");
+    let domain = clone_svc.domain_id();
+    clone_svc.clone_object(domain, &src_a, "cloned.txt", ObjectCondition::Any, &[])?;
+
+    // 5. Multi-object `compose_objects`.
+    clone_svc.compose_objects(
+        domain,
+        &[src_a, src_b],
+        "composed.txt",
+        ObjectCondition::Any,
+        &[],
+    )?;
+
+    // 6. `delete_object` & `rename_object`.
+    objects.delete_object(ds, "deleted.txt", ObjectCondition::Any)?;
+    objects.rename_object(ds, "ren-src.txt", "ren-dst.txt")?;
+
+    // Verify EVERY single key on the branch still resolves to its exact pre-branch live receipt!
+    let view = branches.open_view(&bid, None)?;
+    let assert_branch_matches = |key: &str, expected: &model::ObjectInfo| {
+        let obj_key = contracts::branch_cow::branch_obj_key(ds, key).unwrap();
+        let raw = view
+            .get(&obj_key)
+            .unwrap()
+            .unwrap_or_else(|| panic!("expected branch key '{key}' to exist"));
+        let model::ObjectReference::Blob(receipt) = &expected.reference else {
+            panic!("expected Blob reference for '{key}'");
+        };
+        let expected_bytes = contracts::branch_cow::encode_object_preimage_bytes(Some((
+            receipt,
+            &expected.application_metadata,
+        )))
+        .unwrap();
+        assert_eq!(
+            raw, expected_bytes,
+            "branch view for '{key}' must preserve exact pre-branch committed object"
+        );
+    };
+
+    assert_branch_matches("small.txt", &orig_small);
+    assert_branch_matches("prepared.txt", &orig_prep);
+    assert_branch_matches("once.txt", &orig_once);
+    assert_branch_matches("cloned.txt", &orig_clone);
+    assert_branch_matches("composed.txt", &orig_comp);
+    assert_branch_matches("deleted.txt", &orig_del);
+    assert_branch_matches("ren-src.txt", &orig_ren_src);
+    assert_branch_matches("ren-dst.txt", &orig_ren_dst);
     Ok(())
 }

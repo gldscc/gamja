@@ -20,6 +20,8 @@ pub mod auto_rag;
 pub mod block;
 #[cfg(feature = "object")]
 pub mod branch;
+#[cfg(feature = "object")]
+pub mod branch_cow;
 #[cfg(all(feature = "object", feature = "block"))]
 pub mod branch_rpc;
 #[cfg(feature = "object")]

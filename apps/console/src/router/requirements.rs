@@ -74,8 +74,6 @@ pub(super) enum ResourceBinding {
     HookPathSegment,
     ProjectionPathSegment,
     AutoRagPathSegment,
-    #[cfg(feature = "user")]
-    BranchStackWildcard,
     #[cfg(feature = "admin")]
     AuthzNsSegment,
     #[cfg(feature = "admin")]
@@ -255,10 +253,6 @@ fn bind_resource(
             let bucket = query_val(query, "bucket")?;
             Some(Cow::Owned(Arn::s3_bucket(bucket).to_gamja_arn()))
         }
-        #[cfg(feature = "user")]
-        ResourceBinding::BranchStackWildcard => Some(Cow::Owned(
-            Arn::branch_stack("us-east-1", "root", "*").to_gamja_arn(),
-        )),
         ResourceBinding::TablePathSegment => {
             let table = extract_middle(matcher, path)?;
             Some(Cow::Owned(

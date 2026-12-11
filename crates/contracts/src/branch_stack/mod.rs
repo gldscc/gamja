@@ -82,6 +82,7 @@ impl fmt::Display for MemberService {
 pub enum StackState {
     Creating,
     Ready,
+    Compensating,
     Deleting,
     Failed,
 }
@@ -92,6 +93,7 @@ impl StackState {
         match self {
             Self::Creating => "Creating",
             Self::Ready => "Ready",
+            Self::Compensating => "Compensating",
             Self::Deleting => "Deleting",
             Self::Failed => "Failed",
         }
@@ -101,6 +103,7 @@ impl StackState {
         match raw {
             "Creating" => Ok(Self::Creating),
             "Ready" => Ok(Self::Ready),
+            "Compensating" => Ok(Self::Compensating),
             "Deleting" => Ok(Self::Deleting),
             "Failed" => Ok(Self::Failed),
             _ => Err(StackBranchError::Internal(format!(
@@ -159,11 +162,23 @@ impl MemberSpec {
     }
 }
 
+/// Durable per-shard snapshot cut persisted during stack anchoring so recovery never
+/// substitutes a later generation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackShardCut {
+    pub shard_id: u32,
+    pub anchored: bool,
+    pub base_generation: u64,
+    pub base_timestamp_ms: u64,
+}
+
 /// Materialized member branch entry stored inside a stack branch row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackMember {
     pub service: MemberService,
     pub resource: String,
+    pub shard_id: u32,
+    pub resource_id: String,
     pub branch_id: BranchId,
     pub base_timestamp_ms: u64,
     pub base_generation: u64,
@@ -556,6 +571,12 @@ pub fn stack_member_branch_id(
 ) -> StackBranchResult<BranchId> {
     let raw = format!("stk/{stack_id}/{}/{index:02}", service.as_str());
     BranchId::parse(raw).map_err(|e| StackBranchError::Internal(format!("member branch id: {e}")))
+}
+
+/// Derives the deterministic per-stack shard snapshot anchor pin ID: `stk/{stack_id}/_anchor`.
+pub fn stack_anchor_branch_id(stack_id: &str) -> StackBranchResult<BranchId> {
+    let raw = format!("stk/{stack_id}/_anchor");
+    BranchId::parse(raw).map_err(|e| StackBranchError::Internal(format!("anchor branch id: {e}")))
 }
 
 #[cfg(test)]

@@ -50,6 +50,54 @@ impl SharedObjects {
         crate::storage::check_condition(condition, current.as_ref())
     }
 
+    fn branch_cow_active(&self) -> Result<bool> {
+        let store = &self.runtime.bound.pool.store;
+        let pin_cache = crate::branch::pin_cache_for_store(store.id());
+        if pin_cache.is_present() {
+            return Ok(true);
+        }
+        let snap = store.snapshot()?;
+        if pin_cache.has_any_pins_snap(&snap)? {
+            return Ok(true);
+        }
+        if snap.may_contain_prefix(contracts::branch_cow::BRANCH_TS_PREFIX)
+            && !snap
+                .scan_prefix(contracts::branch_cow::BRANCH_TS_PREFIX, None, 1)?
+                .entries
+                .is_empty()
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn put_direct_native(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        body: &[u8],
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<model::PutOutcome> {
+        self.runtime.require_writable()?;
+        let footprint = self.runtime.object_footprint(dataset, key)?;
+        let _barrier = self.runtime.enter_barrier(footprint)?;
+        self.runtime.settle_pending(|| {
+            self.runtime
+                .bound
+                .shared
+                .objects
+                .has_pending_key(dataset, key)
+        })?;
+        let publisher = crate::objects::SmallObjects::new(
+            self.runtime.bound.pool.objects.clone(),
+            self.runtime.bound.pool.metadata.clone(),
+            self.runtime.bound.pool.blob.clone(),
+            crate::blob::MAX_SMALL_BYTES,
+        );
+        publisher.put_object(dataset, key, &mut Cursor::new(body), condition, metadata)
+    }
+
     fn put_approved(
         &self,
         dataset: DatasetId,
@@ -58,6 +106,12 @@ impl SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
+        // When any COW branch pin, stack snapshot anchor, or as_of timestamp anchor is active
+        // on this shard, bypass the uncheckpointed approval journal so the object mutation and
+        // its `\x82branch_hist/` pre-image commit atomically in `MetadataStore`.
+        if self.branch_cow_active()? {
+            return self.put_direct_native(dataset, key, &body, condition, metadata);
+        }
         for attempt in 0..3 {
             let completion = self
                 .runtime

@@ -4,8 +4,8 @@
 
 use contracts::{
     branch_stack::{
-        Page, PageReq, StackBranchError, StackBranchResult, StackMember, StackRef, StackState,
-        stack_arn,
+        Page, PageReq, StackBranchError, StackBranchResult, StackMember, StackRef, StackShardCut,
+        StackState, stack_arn,
     },
     table::{
         AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq,
@@ -23,11 +23,14 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-/// Registry row paired with its monotonic optimistic-concurrency `row_etag`.
+/// Registry row paired with its monotonic optimistic-concurrency `row_etag`,
+/// monotonic incarnation fence `lease_epoch`, and immutable per-shard snapshot cuts.
 #[derive(Clone, Debug)]
 pub(super) struct StackRow {
     pub(super) stack: StackRef,
     pub(super) row_etag: u64,
+    pub(super) lease_epoch: u64,
+    pub(super) shard_cuts: Vec<StackShardCut>,
 }
 
 /// Platform-table registry adapter for `_gamja.branch.stacks`.
@@ -95,10 +98,10 @@ impl StackRegistry {
 
     /// Atomically inserts a new `Creating` stack row (`attribute_not_exists(pk)`).
     /// Returns [`StackBranchError::StackExists`] if a row with the same `(account, name)` exists.
-    pub(super) fn insert_creating(&self, stack: &StackRef) -> StackBranchResult<u64> {
+    pub(super) fn insert_creating(&self, row: &StackRow) -> StackBranchResult<u64> {
         let table_id = self.table_id()?;
         let initial_etag = 1u64;
-        let item = encode_row(stack, initial_etag)?;
+        let item = encode_row(row, initial_etag)?;
         let req = PutItemReq {
             table_id,
             item,
@@ -111,30 +114,35 @@ impl StackRegistry {
         };
         match self.table.put_item(&req) {
             Ok(_) => Ok(initial_etag),
-            Err(Error::Conflict(_)) => Err(StackBranchError::StackExists(stack.name.clone())),
+            Err(Error::Conflict(_)) => Err(StackBranchError::StackExists(row.stack.name.clone())),
             Err(err) => Err(map_table_err(err)),
         }
     }
 
-    /// Optimistically updates an existing stack row guarded by `row_etag = :expected`.
-    pub(super) fn cas_update(
-        &self,
-        stack: &StackRef,
-        expected_etag: u64,
-    ) -> StackBranchResult<u64> {
+    /// Optimistically updates an existing stack row guarded by BOTH
+    /// `row_etag = :expected AND stack_id = :expected_stack_id` (incarnation-fenced CAS).
+    pub(super) fn cas_update(&self, row: &StackRow, expected_etag: u64) -> StackBranchResult<u64> {
         let table_id = self.table_id()?;
         let next_etag = expected_etag.saturating_add(1);
-        let item = encode_row(stack, next_etag)?;
+        let item = encode_row(row, next_etag)?;
         let mut values = BTreeMap::new();
         values.insert(
             ":expected".to_owned(),
             AttributeValue::N(expected_etag.to_string()),
         );
+        values.insert(
+            ":expected_stack_id".to_owned(),
+            AttributeValue::S(row.stack.stack_id.clone()),
+        );
         let req = PutItemReq {
             table_id,
             item,
             condition: Some(ConditionExpr {
-                expression: format!("{} = :expected", attrs::ROW_ETAG),
+                expression: format!(
+                    "{} = :expected AND {} = :expected_stack_id",
+                    attrs::ROW_ETAG,
+                    attrs::STACK_ID
+                ),
                 expr_attr_names: BTreeMap::new(),
                 expr_attr_values: values,
             }),
@@ -142,16 +150,20 @@ impl StackRegistry {
         };
         match self.table.put_item(&req) {
             Ok(_) => Ok(next_etag),
-            Err(Error::Conflict(_)) => Err(StackBranchError::StackBusy { state: stack.state }),
+            Err(Error::Conflict(_)) => Err(StackBranchError::StackBusy {
+                state: row.stack.state,
+            }),
             Err(err) => Err(map_table_err(err)),
         }
     }
 
-    /// Optimistically deletes a stack row guarded by `row_etag = :expected`.
+    /// Optimistically deletes a stack row guarded by BOTH
+    /// `row_etag = :expected AND stack_id = :expected_stack_id` (incarnation-fenced CAS).
     pub(super) fn cas_delete(
         &self,
         account: &str,
         name: &str,
+        expected_stack_id: &str,
         expected_etag: u64,
     ) -> StackBranchResult<()> {
         let table_id = self.table_id()?;
@@ -160,11 +172,19 @@ impl StackRegistry {
             ":expected".to_owned(),
             AttributeValue::N(expected_etag.to_string()),
         );
+        values.insert(
+            ":expected_stack_id".to_owned(),
+            AttributeValue::S(expected_stack_id.to_owned()),
+        );
         let req = DeleteItemReq {
             table_id,
             key: primary_key(account, name),
             condition: Some(ConditionExpr {
-                expression: format!("{} = :expected", attrs::ROW_ETAG),
+                expression: format!(
+                    "{} = :expected AND {} = :expected_stack_id",
+                    attrs::ROW_ETAG,
+                    attrs::STACK_ID
+                ),
                 expr_attr_names: BTreeMap::new(),
                 expr_attr_values: values,
             }),
@@ -307,9 +327,12 @@ fn map_table_err(err: Error) -> StackBranchError {
     StackBranchError::Internal(format!("stack registry error: {err}"))
 }
 
-fn encode_row(stack: &StackRef, row_etag: u64) -> StackBranchResult<Item> {
+fn encode_row(row: &StackRow, row_etag: u64) -> StackBranchResult<Item> {
+    let stack = &row.stack;
     let members_json = serde_json::to_string(&stack.members)
         .map_err(|e| StackBranchError::Internal(format!("encode stack members: {e}")))?;
+    let shard_cuts_json = serde_json::to_string(&row.shard_cuts)
+        .map_err(|e| StackBranchError::Internal(format!("encode stack shard cuts: {e}")))?;
     let mut item = Item::new();
     item.insert(
         attrs::PK.to_owned(),
@@ -356,12 +379,20 @@ fn encode_row(stack: &StackRef, row_etag: u64) -> StackBranchResult<Item> {
         AttributeValue::N(row_etag.to_string()),
     );
     item.insert(
+        attrs::LEASE_EPOCH.to_owned(),
+        AttributeValue::N(row.lease_epoch.to_string()),
+    );
+    item.insert(
         attrs::OWNER_PRINCIPAL.to_owned(),
         AttributeValue::S(stack.owner_principal.clone()),
     );
     item.insert(
         attrs::MEMBERS_JSON.to_owned(),
         AttributeValue::S(members_json),
+    );
+    item.insert(
+        attrs::SHARD_CUTS_JSON.to_owned(),
+        AttributeValue::S(shard_cuts_json),
     );
     if let Some(err) = &stack.error {
         item.insert(attrs::ERROR.to_owned(), AttributeValue::S(err.clone()));
@@ -376,6 +407,9 @@ fn decode_row(item: &Item) -> StackBranchResult<StackRow> {
     let members_raw = req_str(item, attrs::MEMBERS_JSON)?;
     let members: Vec<StackMember> = serde_json::from_str(&members_raw)
         .map_err(|e| StackBranchError::Internal(format!("decode stack members: {e}")))?;
+    let shard_cuts_raw = req_str(item, attrs::SHARD_CUTS_JSON)?;
+    let shard_cuts: Vec<StackShardCut> = serde_json::from_str(&shard_cuts_raw)
+        .map_err(|e| StackBranchError::Internal(format!("decode stack shard cuts: {e}")))?;
     let arn = stack_arn(&region, &account, &name);
     let stack = StackRef {
         stack_id: req_str(item, attrs::STACK_ID)?,
@@ -393,7 +427,13 @@ fn decode_row(item: &Item) -> StackBranchResult<StackRow> {
         error: opt_str(item, attrs::ERROR),
     };
     let row_etag = req_u64(item, attrs::ROW_ETAG)?;
-    Ok(StackRow { stack, row_etag })
+    let lease_epoch = req_u64(item, attrs::LEASE_EPOCH)?;
+    Ok(StackRow {
+        stack,
+        row_etag,
+        lease_epoch,
+        shard_cuts,
+    })
 }
 
 fn req_str(item: &Item, key: &str) -> StackBranchResult<String> {

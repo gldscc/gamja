@@ -1,20 +1,28 @@
 #![forbid(unsafe_code)]
-//! Point-in-time create saga, reverse compensation, crash resume, and idempotent delete saga.
+//! Point-in-time create saga, immutable shard snapshot anchoring, incarnation fencing,
+//! durable retryable compensation, crash resume, and idempotent delete saga.
 
 use super::{StackBranchService, registry::StackRow};
 use contracts::{
     branch::{AsOfPoint, BranchScope, CreateBranchReq, DeleteBranchReq},
     branch_stack::{
         CreateStackReq, MemberService, MemberSpec, STACK_SAGA_LEASE_MS, StackAuthContext,
-        StackBranchError, StackBranchResult, StackMember, StackRef, StackState, authorize_all,
-        generate_stack_ulid, required_create_permissions, stack_arn, stack_member_branch_id,
+        StackBranchError, StackBranchResult, StackMember, StackRef, StackShardCut, StackState,
+        authorize_all, generate_stack_ulid, required_create_permissions, stack_arn,
+        stack_member_branch_id,
     },
     containers::Directory,
     table::TableName,
 };
 use model::Error;
-use pool::MicroStoreShard;
-use std::{collections::BTreeMap, sync::Arc};
+use pool::{MicroStoreShard, branch::AnchorPhase};
+use std::{collections::BTreeSet, sync::Arc};
+
+/// Resolved pre-flight placement and stable resource identity for a stack member.
+struct ResolvedMember {
+    shard_id: u32,
+    resource_id: String,
+}
 
 impl StackBranchService {
     pub(super) fn execute_create(
@@ -30,17 +38,19 @@ impl StackBranchService {
         let mut sorted_specs = req.members;
         sorted_specs.sort();
 
-        // Pre-flight existence check for every member before touching the registry.
-        let mut unique_shards: BTreeMap<u32, Arc<MicroStoreShard>> = BTreeMap::new();
+        // Pre-flight existence & stable-identity resolution before touching the registry.
+        let mut resolved = Vec::with_capacity(sorted_specs.len());
+        let mut unique_shard_ids = BTreeSet::new();
         for spec in &sorted_specs {
-            let shard = self.resolve_existing_member_shard(spec)?;
-            unique_shards.entry(shard.shard_id).or_insert(shard);
+            let member = self.resolve_existing_member(spec)?;
+            unique_shard_ids.insert(member.shard_id);
+            resolved.push(member);
         }
 
         let now_ms = self.now_ms();
-        let (as_of_ms, anchor_latest) = match req.as_of {
-            AsOfPoint::Latest => (now_ms, true),
-            AsOfPoint::TimestampMs(ts) => (ts, false),
+        let (requested_ts_ms, initial_as_of_ms) = match req.as_of {
+            AsOfPoint::Latest => (0u64, now_ms),
+            AsOfPoint::TimestampMs(ts) => (ts, ts),
             AsOfPoint::Generation(_) => {
                 return Err(StackBranchError::InvalidArgument(
                     "stack branch requires AsOfPoint::Latest or AsOfPoint::TimestampMs".into(),
@@ -50,16 +60,28 @@ impl StackBranchService {
 
         let stack_id = generate_stack_ulid(now_ms)?;
         let mut members = Vec::with_capacity(sorted_specs.len());
-        for (idx, spec) in sorted_specs.into_iter().enumerate() {
+        for (idx, (spec, res)) in sorted_specs.into_iter().zip(resolved).enumerate() {
             let branch_id = stack_member_branch_id(&stack_id, spec.service, idx)?;
             members.push(StackMember {
                 service: spec.service,
                 resource: spec.resource,
+                shard_id: res.shard_id,
+                resource_id: res.resource_id,
                 branch_id,
-                base_timestamp_ms: as_of_ms,
+                base_timestamp_ms: initial_as_of_ms,
                 base_generation: 0,
             });
         }
+
+        let shard_cuts: Vec<StackShardCut> = unique_shard_ids
+            .into_iter()
+            .map(|shard_id| StackShardCut {
+                shard_id,
+                anchored: false,
+                base_generation: 0,
+                base_timestamp_ms: requested_ts_ms,
+            })
+            .collect();
 
         let stack = StackRef {
             stack_id,
@@ -67,7 +89,7 @@ impl StackBranchService {
             account: ctx.account.clone(),
             region: ctx.region.clone(),
             arn: stack_arn(&ctx.region, &ctx.account, &req.name),
-            as_of_ms,
+            as_of_ms: initial_as_of_ms,
             state: StackState::Creating,
             step: 0,
             members,
@@ -77,50 +99,139 @@ impl StackBranchService {
             error: None,
         };
 
-        // Atomically claim the stack name; concurrent duplicates lose here with `StackExists`
-        // before anchoring timestamps or touching any member shard.
-        let row_etag = self.registry.insert_creating(&stack)?;
+        let mut row = StackRow {
+            stack,
+            row_etag: 1,
+            lease_epoch: 1,
+            shard_cuts,
+        };
 
-        // Anchor the exact shared point-in-time timestamp on every owning shard before step 0
-        // so all members (and any crash-resumed later steps) resolve to the exact `as_of_ms`
-        // generation and capture `\x82branch_hist/` pre-images for intervening `main` writes.
-        if anchor_latest {
-            for shard in unique_shards.values() {
-                if let Err(err) = shard.branch_store().record_timestamp(as_of_ms) {
-                    let msg = format!(
-                        "anchor timestamp {as_of_ms} on shard {}: {err}",
-                        shard.shard_id
-                    );
-                    return self.fail_and_compensate(stack, row_etag, 0, "anchor", msg);
+        // Atomically claim the stack name; concurrent duplicates lose here with `StackExists`
+        // before anchoring or touching any member shard.
+        row.row_etag = self.registry.insert_creating(&row)?;
+        self.drive_create_saga(row)
+    }
+
+    pub(super) fn resume_creating_row(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
+        row.lease_epoch = row.lease_epoch.saturating_add(1);
+        row.stack.updated_at_ms = self.now_ms();
+        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+        self.drive_create_saga(row)
+    }
+
+    pub(super) fn resume_compensating_row(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
+        row.lease_epoch = row.lease_epoch.saturating_add(1);
+        row.stack.updated_at_ms = self.now_ms();
+        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+        self.drive_compensate_saga(row)
+    }
+
+    fn ensure_lease_active(&self, row: &StackRow) -> StackBranchResult<()> {
+        if self.now_ms() >= row.stack.updated_at_ms.saturating_add(STACK_SAGA_LEASE_MS) {
+            return Err(StackBranchError::StackBusy {
+                state: row.stack.state,
+            });
+        }
+        Ok(())
+    }
+
+    fn drive_create_saga(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
+        let total = row.stack.members.len();
+        let start = (row.stack.step as usize).min(total);
+
+        // Phase 1: Establish (or idempotently re-fence under the new lease_epoch) immutable
+        // shard snapshot cuts for every owning shard BEFORE creating any member branches.
+        if start < total {
+            for cut_idx in 0..row.shard_cuts.len() {
+                self.ensure_lease_active(&row)?;
+                let shard_id = row.shard_cuts[cut_idx].shard_id;
+
+                #[cfg(test)]
+                if let Some(hook) = &self.fault_hook {
+                    match hook(super::SagaFaultPoint::AnchorShard(shard_id)) {
+                        super::SagaFaultAction::Continue => {}
+                        super::SagaFaultAction::Fail(msg) => {
+                            return self.enter_compensation(row, "anchor", msg);
+                        }
+                        super::SagaFaultAction::SimulateCrash => {
+                            return Err(StackBranchError::Internal(
+                                "simulated process crash during stack anchor phase".into(),
+                            ));
+                        }
+                    }
+                }
+
+                let shard = match self.healthy_shard_by_id(shard_id) {
+                    Ok(s) => s,
+                    Err(msg) => return self.enter_compensation(row, "anchor", msg),
+                };
+                let cut = &row.shard_cuts[cut_idx];
+                let as_of = if cut.anchored {
+                    AsOfPoint::Generation(cut.base_generation)
+                } else if cut.base_timestamp_ms != 0 {
+                    AsOfPoint::TimestampMs(cut.base_timestamp_ms)
+                } else {
+                    AsOfPoint::Latest
+                };
+
+                match shard.branch_store().anchor_snapshot_cut(
+                    &row.stack.stack_id,
+                    as_of,
+                    Some(row.stack.as_of_ms),
+                    row.lease_epoch,
+                ) {
+                    Ok(anchor) => {
+                        let was_anchored = row.shard_cuts[cut_idx].anchored;
+                        let expected_gen = row.shard_cuts[cut_idx].base_generation;
+                        if was_anchored && anchor.base_generation != expected_gen {
+                            return self.enter_compensation(
+                                row,
+                                "anchor",
+                                format!(
+                                    "shard {shard_id} anchored generation mismatch ({} != {expected_gen})",
+                                    anchor.base_generation,
+                                ),
+                            );
+                        }
+                        row.shard_cuts[cut_idx].anchored = true;
+                        row.shard_cuts[cut_idx].base_generation = anchor.base_generation;
+                        row.shard_cuts[cut_idx].base_timestamp_ms = anchor.base_timestamp_ms;
+                        if !was_anchored {
+                            row.stack.updated_at_ms = self.now_ms();
+                            row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+                        }
+                    }
+                    Err(Error::Conflict(_)) => {
+                        return Err(StackBranchError::StackBusy {
+                            state: row.stack.state,
+                        });
+                    }
+                    Err(err) => {
+                        return self.enter_compensation(
+                            row,
+                            "anchor",
+                            format!("anchor shard {shard_id}: {err}"),
+                        );
+                    }
                 }
             }
         }
 
-        self.drive_create_saga(stack, row_etag)
-    }
-
-    pub(super) fn resume_creating_row(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
-        row.stack.updated_at_ms = self.now_ms();
-        let etag = self.registry.cas_update(&row.stack, row.row_etag)?;
-        self.drive_create_saga(row.stack, etag)
-    }
-
-    fn drive_create_saga(
-        &self,
-        mut stack: StackRef,
-        mut row_etag: u64,
-    ) -> StackBranchResult<StackRef> {
-        let total = stack.members.len();
-        let start = (stack.step as usize).min(total);
-
+        // Phase 2: Create each member branch fenced by `(stack_id, lease_epoch)` at its shard's
+        // immutable anchored generation, verifying stable `(resource_id, shard_id)` identity.
         for idx in start..total {
+            self.ensure_lease_active(&row)?;
+
             #[cfg(test)]
             if let Some(hook) = &self.fault_hook {
-                match hook(idx, &stack.members[idx]) {
+                match hook(super::SagaFaultPoint::CreateMember(
+                    idx,
+                    &row.stack.members[idx],
+                )) {
                     super::SagaFaultAction::Continue => {}
-                    super::SagaFaultAction::FailMember(msg) => {
-                        let label = member_label(&stack.members[idx]);
-                        return self.fail_and_compensate(stack, row_etag, idx, &label, msg);
+                    super::SagaFaultAction::Fail(msg) => {
+                        let label = member_label(&row.stack.members[idx]);
+                        return self.enter_compensation(row, &label, msg);
                     }
                     super::SagaFaultAction::SimulateCrash => {
                         return Err(StackBranchError::Internal(
@@ -130,51 +241,121 @@ impl StackBranchService {
                 }
             }
 
-            let created = self.create_member_branch_idempotent(&stack.members[idx], stack.as_of_ms);
-            match created {
+            let member = row.stack.members[idx].clone();
+            let label = member_label(&member);
+            if let Err(msg) = self.verify_member_identity(&member) {
+                return self.enter_compensation(row, &label, msg);
+            }
+            let Some(cut) = row
+                .shard_cuts
+                .iter()
+                .find(|c| c.shard_id == member.shard_id && c.anchored)
+            else {
+                return self.enter_compensation(
+                    row,
+                    &label,
+                    format!("missing anchored cut for shard {}", member.shard_id),
+                );
+            };
+            let cut_gen = cut.base_generation;
+
+            match self.create_member_branch_fenced(
+                &member,
+                &row.stack.stack_id,
+                row.lease_epoch,
+                cut_gen,
+            ) {
                 Ok((base_generation, base_timestamp_ms)) => {
-                    stack.members[idx].base_generation = base_generation;
-                    stack.members[idx].base_timestamp_ms = base_timestamp_ms;
-                    stack.step = (idx + 1) as u32;
-                    stack.updated_at_ms = self.now_ms();
-                    row_etag = self.registry.cas_update(&stack, row_etag)?;
+                    row.stack.members[idx].base_generation = base_generation;
+                    row.stack.members[idx].base_timestamp_ms = base_timestamp_ms;
+                    row.stack.step = (idx + 1) as u32;
+                    row.stack.updated_at_ms = self.now_ms();
+                    row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
                 }
-                Err(msg) => {
-                    let label = member_label(&stack.members[idx]);
-                    return self.fail_and_compensate(stack, row_etag, idx, &label, msg);
+                Err(MemberMutationErr::Fenced) => {
+                    return Err(StackBranchError::StackBusy {
+                        state: row.stack.state,
+                    });
+                }
+                Err(MemberMutationErr::Failed(msg)) => {
+                    return self.enter_compensation(row, &label, msg);
                 }
             }
         }
 
-        stack.state = StackState::Ready;
-        stack.updated_at_ms = self.now_ms();
-        stack.error = None;
-        let _ = self.registry.cas_update(&stack, row_etag)?;
-        Ok(stack)
+        // Phase 3: All member branches now hold their own `\x82branch_pin/` entries.
+        // Release shard anchors idempotently, then transition `Creating -> Ready`.
+        self.ensure_lease_active(&row)?;
+        self.release_all_anchors(&row)?;
+        row.stack.state = StackState::Ready;
+        row.stack.updated_at_ms = self.now_ms();
+        row.stack.error = None;
+        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+        Ok(row.stack)
     }
 
-    fn fail_and_compensate(
+    fn enter_compensation(
         &self,
-        mut stack: StackRef,
-        row_etag: u64,
-        failed_idx: usize,
+        mut row: StackRow,
         member: &str,
         message: String,
     ) -> StackBranchResult<StackRef> {
-        let upper = failed_idx.min(stack.members.len().saturating_sub(1));
-        for idx in (0..=upper).rev() {
-            if let Some(m) = stack.members.get(idx) {
-                let _ = self.delete_member_branch_idempotent(m);
-            }
-        }
-        stack.state = StackState::Failed;
-        stack.updated_at_ms = self.now_ms();
-        stack.error = Some(format!("{member}: {message}"));
-        let _ = self.registry.cas_update(&stack, row_etag);
+        row.stack.state = StackState::Compensating;
+        row.stack.error = Some(format!("{member}: {message}"));
+        row.lease_epoch = row.lease_epoch.saturating_add(1);
+        row.stack.updated_at_ms = self.now_ms();
+        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+
+        self.drive_compensate_saga(row)?;
         Err(StackBranchError::MemberCreateFailed {
             member: member.to_owned(),
             message,
         })
+    }
+
+    fn drive_compensate_saga(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
+        // Fence all shard anchors to `Compensating` at `row.lease_epoch` BEFORE deleting member
+        // branches so any slow in-flight `Creating` worker is rejected atomically.
+        self.fence_all_anchors(&row, AnchorPhase::Compensating)?;
+
+        for idx in (0..row.stack.members.len()).rev() {
+            self.ensure_lease_active(&row)?;
+            let member = &row.stack.members[idx];
+
+            #[cfg(test)]
+            if let Some(hook) = &self.fault_hook {
+                match hook(super::SagaFaultPoint::CompensateDelete(idx, member)) {
+                    super::SagaFaultAction::Continue => {}
+                    super::SagaFaultAction::Fail(msg) => {
+                        return Err(StackBranchError::Internal(format!(
+                            "compensation delete '{}': {msg}",
+                            member.branch_id
+                        )));
+                    }
+                    super::SagaFaultAction::SimulateCrash => {
+                        return Err(StackBranchError::Internal(
+                            "simulated process crash during stack compensation".into(),
+                        ));
+                    }
+                }
+            }
+
+            self.delete_member_branch_fenced(
+                member,
+                &row.stack.stack_id,
+                row.lease_epoch,
+                AnchorPhase::Compensating,
+            )?;
+        }
+
+        // Release shard anchors only after every member branch deletion is confirmed.
+        self.release_all_anchors(&row)?;
+
+        // Transition `Compensating -> Failed` only after all cleanup succeeded.
+        row.stack.state = StackState::Failed;
+        row.stack.updated_at_ms = self.now_ms();
+        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+        Ok(row.stack)
     }
 
     pub(super) fn execute_delete(&self, account: &str, name: &str) -> StackBranchResult<()> {
@@ -186,89 +367,180 @@ impl StackBranchService {
         match row.stack.state {
             StackState::Ready | StackState::Failed => {
                 row.stack.state = StackState::Deleting;
+                row.lease_epoch = row.lease_epoch.saturating_add(1);
                 row.stack.updated_at_ms = now;
-                let etag = self.registry.cas_update(&row.stack, row.row_etag)?;
-                self.drive_delete_saga(row.stack, etag)
+                row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+                self.drive_delete_saga(row)
             }
-            StackState::Deleting if lease_expired => {
-                row.stack.updated_at_ms = now;
-                let etag = self.registry.cas_update(&row.stack, row.row_etag)?;
-                self.drive_delete_saga(row.stack, etag)
-            }
-            StackState::Creating if lease_expired => {
+            StackState::Deleting | StackState::Creating | StackState::Compensating
+                if lease_expired =>
+            {
                 row.stack.state = StackState::Deleting;
+                row.lease_epoch = row.lease_epoch.saturating_add(1);
                 row.stack.updated_at_ms = now;
-                let etag = self.registry.cas_update(&row.stack, row.row_etag)?;
-                self.drive_delete_saga(row.stack, etag)
+                row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+                self.drive_delete_saga(row)
             }
             state => Err(StackBranchError::StackBusy { state }),
         }
     }
 
     pub(super) fn resume_deleting_row(&self, mut row: StackRow) -> StackBranchResult<()> {
+        row.lease_epoch = row.lease_epoch.saturating_add(1);
         row.stack.updated_at_ms = self.now_ms();
-        let etag = self.registry.cas_update(&row.stack, row.row_etag)?;
-        self.drive_delete_saga(row.stack, etag)
+        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+        self.drive_delete_saga(row)
     }
 
-    fn drive_delete_saga(&self, stack: StackRef, row_etag: u64) -> StackBranchResult<()> {
-        for member in stack.members.iter().rev() {
-            self.delete_member_branch_idempotent(member)?;
+    fn drive_delete_saga(&self, row: StackRow) -> StackBranchResult<()> {
+        self.fence_all_anchors(&row, AnchorPhase::Deleting)?;
+
+        for (idx, member) in row.stack.members.iter().enumerate().rev() {
+            #[cfg(not(test))]
+            let _ = idx;
+            self.ensure_lease_active(&row)?;
+
+            #[cfg(test)]
+            if let Some(hook) = &self.fault_hook {
+                match hook(super::SagaFaultPoint::DeleteMember(idx, member)) {
+                    super::SagaFaultAction::Continue => {}
+                    super::SagaFaultAction::Fail(msg) => {
+                        return Err(StackBranchError::Internal(format!(
+                            "delete member '{}': {msg}",
+                            member.branch_id
+                        )));
+                    }
+                    super::SagaFaultAction::SimulateCrash => {
+                        return Err(StackBranchError::Internal(
+                            "simulated process crash during stack delete saga".into(),
+                        ));
+                    }
+                }
+            }
+
+            self.delete_member_branch_fenced(
+                member,
+                &row.stack.stack_id,
+                row.lease_epoch,
+                AnchorPhase::Deleting,
+            )?;
         }
-        self.registry
-            .cas_delete(&stack.account, &stack.name, row_etag)
+
+        self.release_all_anchors(&row)?;
+        self.registry.cas_delete(
+            &row.stack.account,
+            &row.stack.name,
+            &row.stack.stack_id,
+            row.row_etag,
+        )
     }
 
-    fn create_member_branch_idempotent(
+    fn fence_all_anchors(&self, row: &StackRow, phase: AnchorPhase) -> StackBranchResult<()> {
+        for cut in &row.shard_cuts {
+            let shard = self
+                .healthy_shard_by_id(cut.shard_id)
+                .map_err(StackBranchError::Internal)?;
+            match shard.branch_store().fence_snapshot_anchor(
+                &row.stack.stack_id,
+                row.lease_epoch,
+                phase,
+            ) {
+                Ok(_) => {}
+                Err(Error::Conflict(_)) => {
+                    return Err(StackBranchError::StackBusy {
+                        state: row.stack.state,
+                    });
+                }
+                Err(err) => {
+                    return Err(StackBranchError::Internal(format!(
+                        "fence anchor shard {}: {err}",
+                        cut.shard_id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn release_all_anchors(&self, row: &StackRow) -> StackBranchResult<()> {
+        for cut in &row.shard_cuts {
+            let shard = self
+                .healthy_shard_by_id(cut.shard_id)
+                .map_err(StackBranchError::Internal)?;
+            match shard
+                .branch_store()
+                .release_snapshot_anchor(&row.stack.stack_id, row.lease_epoch)
+            {
+                Ok(()) => {}
+                Err(Error::Conflict(_)) => {
+                    return Err(StackBranchError::StackBusy {
+                        state: row.stack.state,
+                    });
+                }
+                Err(err) => {
+                    return Err(StackBranchError::Internal(format!(
+                        "release anchor shard {}: {err}",
+                        cut.shard_id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create_member_branch_fenced(
         &self,
         member: &StackMember,
-        as_of_ms: u64,
-    ) -> Result<(u64, u64), String> {
-        let scope = member_scope(member.service, &member.resource);
+        stack_id: &str,
+        lease_epoch: u64,
+        base_generation: u64,
+    ) -> Result<(u64, u64), MemberMutationErr> {
         let shard = self
-            .branch_router
-            .shard_for_scope(&scope)
-            .map_err(|e| format!("resolve shard: {e}"))?;
-        let store = shard.branch_store();
-        match store.get_branch(&member.branch_id) {
-            Ok(existing) => return Ok((existing.base_generation, existing.base_timestamp_ms)),
-            Err(Error::NotFound) => {}
-            Err(err) => return Err(format!("lookup member branch: {err}")),
-        }
+            .healthy_shard_by_id(member.shard_id)
+            .map_err(MemberMutationErr::Failed)?;
         let req = CreateBranchReq {
             branch_id: member.branch_id.clone(),
             parent_branch: None,
-            scope,
-            as_of: Some(AsOfPoint::TimestampMs(as_of_ms)),
+            scope: member_scope(member.service, &member.resource),
+            as_of: Some(AsOfPoint::Generation(base_generation)),
         };
-        match store.create_branch(&req) {
+        match shard
+            .branch_store()
+            .fenced_create_branch(&req, stack_id, lease_epoch)
+        {
             Ok(created) => Ok((created.base_generation, created.base_timestamp_ms)),
-            Err(Error::Conflict(_)) => {
-                let existing = store
-                    .get_branch(&member.branch_id)
-                    .map_err(|e| format!("re-read conflicting member branch: {e}"))?;
-                Ok((existing.base_generation, existing.base_timestamp_ms))
-            }
-            Err(err) => Err(format!("create member branch: {err}")),
+            Err(Error::Conflict(_)) => Err(MemberMutationErr::Fenced),
+            Err(err) => Err(MemberMutationErr::Failed(format!(
+                "create member branch: {err}"
+            ))),
         }
     }
 
-    fn delete_member_branch_idempotent(&self, member: &StackMember) -> StackBranchResult<()> {
-        let scope = member_scope(member.service, &member.resource);
-        let shard = match self.branch_router.shard_for_branch(&member.branch_id) {
-            Ok(s) => s,
-            Err(Error::NotFound) => match self.branch_router.shard_for_scope(&scope) {
-                Ok(s) => s,
-                Err(Error::NotFound) => return Ok(()),
-                Err(e) => return Err(StackBranchError::Internal(format!("resolve shard: {e}"))),
-            },
-            Err(e) => return Err(StackBranchError::Internal(format!("locate branch: {e}"))),
-        };
+    fn delete_member_branch_fenced(
+        &self,
+        member: &StackMember,
+        stack_id: &str,
+        lease_epoch: u64,
+        phase: AnchorPhase,
+    ) -> StackBranchResult<()> {
+        let shard = self
+            .healthy_shard_by_id(member.shard_id)
+            .map_err(StackBranchError::Internal)?;
         let req = DeleteBranchReq {
             branch_id: member.branch_id.clone(),
         };
-        match shard.branch_store().delete_branch(&req) {
-            Ok(()) | Err(Error::NotFound) => Ok(()),
+        match shard
+            .branch_store()
+            .fenced_delete_branch(&req, stack_id, lease_epoch, phase)
+        {
+            Ok(()) => Ok(()),
+            Err(Error::Conflict(_)) => Err(StackBranchError::StackBusy {
+                state: match phase {
+                    AnchorPhase::Compensating => StackState::Compensating,
+                    AnchorPhase::Deleting => StackState::Deleting,
+                    AnchorPhase::Active => StackState::Creating,
+                },
+            }),
             Err(err) => Err(StackBranchError::Internal(format!(
                 "delete member branch '{}': {err}",
                 member.branch_id
@@ -276,10 +548,39 @@ impl StackBranchService {
         }
     }
 
-    fn resolve_existing_member_shard(
-        &self,
-        spec: &MemberSpec,
-    ) -> StackBranchResult<Arc<MicroStoreShard>> {
+    fn healthy_shard_by_id(&self, shard_id: u32) -> Result<Arc<MicroStoreShard>, String> {
+        let shard = self
+            .branch_router
+            .router()
+            .shard_by_id(shard_id)
+            .ok_or_else(|| format!("persisted shard {shard_id} is missing from router"))?;
+        if shard.is_fenced() {
+            return Err(format!("persisted shard {shard_id} is fenced"));
+        }
+        Ok(shard)
+    }
+
+    fn verify_member_identity(&self, member: &StackMember) -> Result<(), String> {
+        let spec = MemberSpec::new(member.service, &member.resource);
+        let current = self
+            .resolve_existing_member(&spec)
+            .map_err(|e| format!("verify member '{}': {e}", member.resource))?;
+        if current.resource_id != member.resource_id {
+            return Err(format!(
+                "member '{}' identity changed (planned '{}', current '{}')",
+                member.resource, member.resource_id, current.resource_id
+            ));
+        }
+        if current.shard_id != member.shard_id {
+            return Err(format!(
+                "member '{}' shard routing changed (planned shard {}, current shard {})",
+                member.resource, member.shard_id, current.shard_id
+            ));
+        }
+        Ok(())
+    }
+
+    fn resolve_existing_member(&self, spec: &MemberSpec) -> StackBranchResult<ResolvedMember> {
         match spec.service {
             MemberService::S3 => {
                 let dataset = match self.catalog.bucket(&spec.resource) {
@@ -297,10 +598,15 @@ impl StackBranchService {
                         )));
                     }
                 };
-                self.branch_router
+                let shard = self
+                    .branch_router
                     .router()
                     .shard_for_dataset_healthy(dataset)
-                    .map_err(|e| StackBranchError::Internal(format!("bucket shard: {e}")))
+                    .map_err(|e| StackBranchError::Internal(format!("bucket shard: {e}")))?;
+                Ok(ResolvedMember {
+                    shard_id: shard.shard_id,
+                    resource_id: format!("dataset:{}", dataset.0),
+                })
             }
             MemberService::Table | MemberService::Vector => {
                 let table_name = TableName::parse(&spec.resource).map_err(|e| {
@@ -324,14 +630,24 @@ impl StackBranchService {
                         )));
                     }
                 };
-                self.branch_router
+                let shard = self
+                    .branch_router
                     .router()
                     .shard_for_key_healthy(&schema.id.0.to_be_bytes())
-                    .map_err(|e| StackBranchError::Internal(format!("table shard: {e}")))
+                    .map_err(|e| StackBranchError::Internal(format!("table shard: {e}")))?;
+                Ok(ResolvedMember {
+                    shard_id: shard.shard_id,
+                    resource_id: format!("table:{}", schema.id.0),
+                })
             }
             other => Err(StackBranchError::UnsupportedService(other)),
         }
     }
+}
+
+enum MemberMutationErr {
+    Fenced,
+    Failed(String),
 }
 
 fn member_scope(service: MemberService, resource: &str) -> BranchScope {

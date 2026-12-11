@@ -49,56 +49,6 @@ impl BranchStore {
         Ok(gen_num)
     }
 
-    /// Returns `true` when any active branch pin or `as_of` timestamp anchor exists on this shard.
-    pub fn has_active_pins_or_ts(&self) -> Result<bool> {
-        let snap = self.store.snapshot()?;
-        let has_pins = snap.may_contain_prefix(keys::PIN)
-            && !snap.scan_prefix(keys::PIN, None, 1)?.entries.is_empty();
-        if has_pins {
-            return Ok(true);
-        }
-        let has_ts = snap.may_contain_prefix(keys::TS)
-            && !snap.scan_prefix(keys::TS, None, 1)?.entries.is_empty();
-        Ok(has_ts)
-    }
-
-    /// Record an explicit COW pre-image in `\x82branch_hist/` for a non-KV-backed `main` mutation
-    /// (e.g. an S3 object write/delete on `main` whose live value lives in `MetadataStore`).
-    pub fn record_main_preimage_bytes(
-        &self,
-        user_key: &[u8],
-        preimage_value: &[u8],
-    ) -> Result<u64> {
-        if keys::is_internal_branch_key(user_key) {
-            return Err(Error::InvalidArgument(
-                "cannot record history for internal branch keyspace".into(),
-            ));
-        }
-        let now_ms = self.now_ms();
-        let _catalog_guard = lock_catalog();
-        let snap = self.store.snapshot()?;
-        let write_gen = snap
-            .generation()
-            .max(read_main_last_write_gen_snap(&snap)?)
-            .saturating_add(1);
-        let hist_key = keys::branch_hist_key(user_key, write_gen)?;
-        let encoded = keys::encode_live_value(preimage_value)?;
-        let ops = [
-            OwnedKvOp::Put(hist_key, encoded),
-            OwnedKvOp::Put(
-                keys::MAIN_LAST_GEN.to_vec(),
-                write_gen.to_be_bytes().to_vec(),
-            ),
-            OwnedKvOp::Put(
-                keys::branch_ts_key(now_ms, write_gen).to_vec(),
-                write_gen.to_be_bytes().to_vec(),
-            ),
-        ];
-        drop(snap);
-        commit_branch_ops(&self.store, self.bridge(), &ops, true)?;
-        Ok(write_gen)
-    }
-
     /// Write a key on `main`, saving a COW pre-image in `\x82branch_hist/` and a generation-ordered
     /// change entry in `\x82branch_hgen/` in the exact same atomic batch.
     pub fn put_main(&self, key: &[u8], value: &[u8]) -> Result<u64> {
@@ -160,27 +110,60 @@ impl BranchStore {
     /// Create a new branch in a single atomic metadata transaction (`O(1)`, 0 data bytes copied).
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
+        // Write-through fail-closed transition BEFORE settling pending approval-journal objects
+        // and committing the pin transaction so no concurrent small PUT or block write can ever
+        // observe stale `ABSENT` or bypass `MetadataStore` COW history.
+        self.pin_cache.note_pin_created();
+        if let Err(err) = self.settle_pending_before_snapshot() {
+            self.pin_cache.note_pin_deleted();
+            return Err(err);
+        }
         let now_ms = self.now_ms();
 
         let _catalog_guard = lock_catalog();
-        let snap = self.store.snapshot()?;
+        let snap = match self.store.snapshot() {
+            Ok(s) => s,
+            Err(err) => {
+                self.pin_cache.note_pin_deleted();
+                return Err(err);
+            }
+        };
         let resolved_as_of_gen = match req.as_of {
             Some(AsOfPoint::Generation(g)) => {
-                Some(resolve_as_of_snapshot(&snap, AsOfPoint::Generation(g))?)
+                match resolve_as_of_snapshot(&snap, AsOfPoint::Generation(g)) {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        self.pin_cache.note_pin_deleted();
+                        return Err(err);
+                    }
+                }
             }
             Some(AsOfPoint::TimestampMs(ts)) => {
-                Some(resolve_as_of_snapshot(&snap, AsOfPoint::TimestampMs(ts))?)
+                match resolve_as_of_snapshot(&snap, AsOfPoint::TimestampMs(ts)) {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        self.pin_cache.note_pin_deleted();
+                        return Err(err);
+                    }
+                }
             }
             Some(AsOfPoint::Latest) | None => None,
         };
         let meta_key = keys::branch_meta_key(&req.branch_id);
         if snap.get_with(&meta_key, |_| Ok(()))?.is_some() {
+            self.pin_cache.note_pin_deleted();
             return Err(Error::Conflict(
                 format!("branch '{}' already exists", req.branch_id).into(),
             ));
         }
         let (parent_base_gen, base_target_overlay_gen) =
-            validate_parent_chain_in_snap(&snap, req.parent_branch.as_ref())?;
+            match validate_parent_chain_in_snap(&snap, req.parent_branch.as_ref()) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.pin_cache.note_pin_deleted();
+                    return Err(err);
+                }
+            };
         let current_gen = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
         let base_generation = match resolved_as_of_gen {
             Some(g) => g,
@@ -232,9 +215,6 @@ impl BranchStore {
             ));
         }
 
-        // Write-through fail-closed transition BEFORE committing the pin transaction so no
-        // concurrent or subsequent block write can ever observe stale `ABSENT`.
-        self.pin_cache.note_pin_created();
         let result = commit_branch_ops(&self.store, self.bridge(), &ops, true);
         if result.is_err() {
             // Commit aborted after pre-marking `PRESENT`; invalidate to `UNKNOWN` so the next
@@ -336,7 +316,7 @@ impl BranchStore {
         Ok(finalized)
     }
 
-    fn finalize_fenced_branch_delete(&self, branch_ref: &BranchRef) -> Result<()> {
+    pub(super) fn finalize_fenced_branch_delete(&self, branch_ref: &BranchRef) -> Result<()> {
         let snap_check = self.store.snapshot()?;
         if crate::backup::is_branch_worm_locked(&snap_check, branch_ref.branch_id.as_str())? {
             return Err(Error::Unauthorized);

@@ -165,7 +165,7 @@ impl NamespacePublication for MetadataStore {
     ) -> Result<ObjectCommit> {
         let fingerprint = request.fingerprint()?;
         for _ in 0..crate::database::COUNTER_CAS_RETRIES {
-            let tx = self.database.begin_write_for(request.dataset_id.0)?;
+            let (tx, capture_cow) = self.begin_object_mutation_tx(request.dataset_id)?;
             let record = pending_in(&tx, request, fingerprint)?.ok_or(Error::NotFound)?;
             record.check_request(upload)?;
             match self.commit_object_record_in(
@@ -175,6 +175,7 @@ impl NamespacePublication for MetadataStore {
                 request.condition,
                 &request.application_metadata,
                 crate::operation::PreconditionRejectionPolicy::AbortPending,
+                capture_cow,
             )? {
                 crate::operation::CommitRecordOutcome::Committed(committed) => {
                     if tx.commit_checked()? {

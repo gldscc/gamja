@@ -1936,6 +1936,7 @@ name = "gamja-agent"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "auth",
  "blake3",
  "contracts",
  "erasure",

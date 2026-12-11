@@ -1,10 +1,12 @@
 #![forbid(unsafe_code)]
 //! O(1) COW Branch Catalog backed by `volume::Store`.
 
+mod anchor;
 mod mutate;
 mod pin_cache;
 mod query;
 
+pub use anchor::{AnchorPhase, ShardSnapshotAnchor};
 pub(crate) use mutate::record_main_preimage;
 pub(crate) use mutate::record_main_preimage_ops;
 pub(crate) use pin_cache::{
@@ -35,6 +37,7 @@ pub struct BranchStore {
     store: Arc<Store>,
     pin_cache: Arc<BranchPinPresenceCache>,
     bridge: Arc<dyn KvDurabilityPort>,
+    runtime: Option<Arc<Runtime>>,
     clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -44,9 +47,18 @@ impl BranchStore {
         Self::with_bridge(store, Arc::new(NoopKvDurabilityPort))
     }
 
-    /// Open a branch store wired to `pool::approval::Runtime` for Tier-1 fencing and replication.
+    /// Open a branch store wired to `pool::approval::Runtime` for Tier-1 fencing, replication,
+    /// and pre-snapshot approval-journal settlement.
     pub fn with_runtime(store: Arc<Store>, runtime: Arc<Runtime>) -> Self {
-        Self::with_bridge(store, runtime)
+        let pin_cache = pin_cache::for_store(store.id());
+        let bridge: Arc<dyn KvDurabilityPort> = Arc::clone(&runtime) as Arc<dyn KvDurabilityPort>;
+        Self {
+            store,
+            pin_cache,
+            bridge,
+            runtime: Some(runtime),
+            clock_ms: Arc::new(now_ms),
+        }
     }
 
     /// Open a branch store with an explicit [`KvDurabilityPort`].
@@ -56,6 +68,7 @@ impl BranchStore {
             store,
             pin_cache,
             bridge,
+            runtime: None,
             clock_ms: Arc::new(now_ms),
         };
         let _ = this.backfill_history_index_if_needed();
@@ -69,6 +82,7 @@ impl BranchStore {
             store,
             pin_cache,
             bridge: Arc::new(NoopKvDurabilityPort),
+            runtime: None,
             clock_ms,
         };
         let _ = this.backfill_history_index_if_needed();
@@ -81,9 +95,20 @@ impl BranchStore {
         self
     }
 
-    /// Attach a `pool::approval::Runtime` for Tier-1 fencing and replication (builder-style).
-    pub fn with_approval_runtime(self, runtime: Arc<Runtime>) -> Self {
-        self.with_durability(runtime)
+    /// Attach a `pool::approval::Runtime` for Tier-1 fencing, replication, and journal settlement.
+    pub fn with_approval_runtime(mut self, runtime: Arc<Runtime>) -> Self {
+        self.bridge = Arc::clone(&runtime) as Arc<dyn KvDurabilityPort>;
+        self.runtime = Some(runtime);
+        self
+    }
+
+    /// Materialize any pending approval-journal objects into `MetadataStore` before taking a
+    /// branch or stack snapshot cut.
+    pub(super) fn settle_pending_before_snapshot(&self) -> Result<()> {
+        if let Some(runtime) = &self.runtime {
+            runtime.settle_all_pending_objects()?;
+        }
+        Ok(())
     }
 
     /// Borrow the underlying `volume::Store`.
