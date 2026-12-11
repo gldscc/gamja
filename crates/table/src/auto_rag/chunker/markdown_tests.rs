@@ -1,4 +1,4 @@
-use super::segment_markdown;
+use super::{segment_json, segment_markdown};
 use crate::auto_rag::chunker::{ContentFormat, chunk_text};
 
 #[test]
@@ -298,4 +298,103 @@ fn thematic_break_precedes_list_indentation_so_indented_code_does_not_open_fence
         no_blank_slices,
         vec!["* * *\n", "    ~~~rust\n    literal\n", "# After\nBody\n",]
     );
+}
+
+#[test]
+fn json_array_preserves_strings_primitives_and_nested_containers() {
+    let doc = concat!(
+        r#"["alpha", {"k": 1}, "beta", 42, true, false, null, "#,
+        r#"[1, "nested"], "감자 🚀", "a, \"b\"]c", ""]"#,
+    );
+
+    let spans = segment_json(doc);
+    let slices: Vec<&str> = spans.iter().map(|&(s, e)| &doc[s..e]).collect();
+    let expected = vec![
+        r#""alpha""#,
+        r#"{"k": 1}"#,
+        r#""beta""#,
+        "42",
+        "true",
+        "false",
+        "null",
+        r#"[1, "nested"]"#,
+        r#""감자 🚀""#,
+        r#""a, \"b\"]c""#,
+        r#""""#,
+    ];
+    assert_eq!(slices, expected);
+
+    let chunks = chunk_text(doc, ContentFormat::Json, 6, 0);
+    assert!(chunks.len() >= 2);
+    for item in &expected {
+        assert!(
+            chunks.iter().any(|c| c.text.contains(item)),
+            "missing JSON array item {item} in chunks: {chunks:?}"
+        );
+    }
+}
+
+#[test]
+fn json_string_only_array_and_object_preserve_all_entries() {
+    let str_array = r#"  ["first", "second", "third"]  "#;
+    let arr_spans = segment_json(str_array);
+    let arr_slices: Vec<&str> = arr_spans.iter().map(|&(s, e)| &str_array[s..e]).collect();
+    assert_eq!(arr_slices, vec![r#""first""#, r#""second""#, r#""third""#]);
+
+    let obj = r#"{"a": "alpha", "b": [1, "two"], "c": {"flag": true}}"#;
+    let obj_spans = segment_json(obj);
+    let obj_slices: Vec<&str> = obj_spans.iter().map(|&(s, e)| &obj[s..e]).collect();
+    assert_eq!(
+        obj_slices,
+        vec![
+            r#""a": "alpha""#,
+            r#""b": [1, "two"]"#,
+            r#""c": {"flag": true}"#,
+        ]
+    );
+
+    assert_eq!(segment_json("[]"), vec![(0, 2)]);
+    assert_eq!(segment_json("{}"), vec![(0, 2)]);
+}
+
+#[test]
+fn ndjson_preserves_mixed_objects_arrays_strings_and_primitives() {
+    let doc = concat!(
+        r#"{"id": 1, "msg": "first line"}"#,
+        "\n",
+        r#"["alpha", {"k": 2}, "beta", 99]"#,
+        "\n",
+        r#""standalone string with spaces""#,
+        "\n",
+        "-3.14\n",
+        "true\n",
+        "false\n",
+        "null",
+    );
+
+    let spans = segment_json(doc);
+    let slices: Vec<&str> = spans.iter().map(|&(s, e)| &doc[s..e]).collect();
+    let expected = vec![
+        r#""id": 1"#,
+        r#""msg": "first line""#,
+        r#""alpha""#,
+        r#"{"k": 2}"#,
+        r#""beta""#,
+        "99",
+        r#""standalone string with spaces""#,
+        "-3.14",
+        "true",
+        "false",
+        "null",
+    ];
+    assert_eq!(slices, expected);
+
+    let chunks = chunk_text(doc, ContentFormat::Json, 8, 0);
+    assert!(chunks.len() >= 2);
+    for item in &expected {
+        assert!(
+            chunks.iter().any(|c| c.text.contains(item)),
+            "missing NDJSON value {item} in chunks: {chunks:?}"
+        );
+    }
 }
