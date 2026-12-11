@@ -40,6 +40,7 @@ use plane::{
 };
 use secret::{SecretResolver, resolve_and_verify_db_user, validate_secret_arn};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
 use tx_token::{decode_tx_token, encode_tx_token};
 use types::{
     AwsField, BatchExecuteStatementRequest, BatchExecuteStatementResponse, BeginTransactionRequest,
@@ -71,6 +72,7 @@ pub struct RdsDataApiApp {
     max_body_bytes: usize,
     body_read_timeout: Duration,
     request_timeout: Duration,
+    deferred_rollback: Arc<Mutex<()>>,
 }
 
 impl RdsDataApiApp {
@@ -94,6 +96,7 @@ impl RdsDataApiApp {
             max_body_bytes: options.max_body_bytes,
             body_read_timeout: options.body_read_timeout,
             request_timeout: options.request_timeout,
+            deferred_rollback: Arc::new(Mutex::new(())),
         })
     }
 
@@ -517,26 +520,36 @@ impl RdsDataApiApp {
                 namespace,
                 error,
             } => {
-                // IAM denied `RollbackTransaction` (denial already recorded above). Only when
-                // the authenticated transaction token's begin principal and namespace match this
-                // verified caller on the target cluster, abort it through the same `rollback_tx`
-                // path used by normal rollback and idle reaping so denied callers cannot pin
-                // bounded active transaction slots. Cleanup requires a control-plane permit
-                // and the original IAM denial is returned even when admission is saturated.
                 let caller = TxCallerIdentity {
                     principal: &principal,
                     namespace: &namespace,
                 };
-                if let Ok(tx_token) =
+                let Ok(tx_token) =
                     decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster, caller)
-                    && let Ok(_plane) = preauth.handoff(plane_class)
-                {
-                    let session = build_session(cluster, None, None, None, Some(&tx_token));
+                else {
+                    return Err(error);
+                };
+                let session = build_session(cluster, None, None, None, Some(&tx_token));
+                let backend = Arc::clone(&self.backend);
+                let request_timeout = self.request_timeout;
+                let rollback = async move {
                     let _ = tokio::time::timeout(
-                        self.request_timeout,
-                        self.backend.rollback_tx(&session, tx_token.tx_id),
+                        request_timeout,
+                        backend.rollback_tx(&session, tx_token.tx_id),
                     )
                     .await;
+                };
+                if let Ok(_plane) = preauth.handoff(plane_class) {
+                    rollback.await;
+                } else {
+                    // Reserve one background rollback at a time so owner cleanup can proceed
+                    // even when control requests fill the plane. The request retains its
+                    // body budget while waiting for this slot.
+                    let cleanup = Arc::clone(&self.deferred_rollback).lock_owned().await;
+                    tokio::spawn(async move {
+                        let _cleanup = cleanup;
+                        rollback.await;
+                    });
                 }
                 Err(error)
             }

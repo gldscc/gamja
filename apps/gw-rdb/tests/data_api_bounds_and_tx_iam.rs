@@ -28,7 +28,7 @@ use gamja_gw_rdb::{
         tx_token::encode_tx_token,
     },
 };
-use gateway_kit::{PlaneBudgetLimits, PlaneIsolation, PlaneIsolationLimits};
+use gateway_kit::{PlaneBudgetLimits, PlaneIsolation, PlaneIsolationLimits, plane::PlaneClass};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, SizeHint};
@@ -46,7 +46,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use zeroize::Zeroizing;
 
 struct NoopRdbPort;
@@ -920,6 +920,7 @@ struct BoundedSlotRdbPort {
     next_tx_id: AtomicU64,
     active: Mutex<BTreeSet<RdbTxId>>,
     rollback_calls: AtomicUsize,
+    rollback_done: Notify,
 }
 
 impl BoundedSlotRdbPort {
@@ -929,6 +930,7 @@ impl BoundedSlotRdbPort {
             next_tx_id: AtomicU64::new(1),
             active: Mutex::new(BTreeSet::new()),
             rollback_calls: AtomicUsize::new(0),
+            rollback_done: Notify::new(),
         }
     }
 
@@ -1017,6 +1019,7 @@ impl RdbPort for BoundedSlotRdbPort {
         Box::pin(async move {
             self.rollback_calls.fetch_add(1, Ordering::SeqCst);
             self.active.lock().remove(&tx_id);
+            self.rollback_done.notify_waiters();
             Ok(())
         })
     }
@@ -1054,7 +1057,7 @@ async fn read_json_body(resp: http::Response<Full<Bytes>>) -> serde_json::Value 
 
 #[tokio::test]
 async fn data_api_denied_rollback_aborts_owner_tx_only_and_releases_bounded_slot() {
-    let stack = LiveRdbStack::start().await;
+    let stack = LiveRdbStack::start_with_shards(None, 4).await;
     let authority = stack.authority();
     let resource_arn = "arn:aws:rds:us-east-1:000000000000:cluster:default";
     let secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:app-db";
@@ -1261,17 +1264,42 @@ async fn data_api_denied_rollback_aborts_owner_tx_only_and_releases_bounded_slot
         .await;
     assert_eq!(still_active.status(), StatusCode::OK);
 
-    // Release tx_2 via owner denied rollback so the single slot is free for case (c).
-    let cleanup_resp = Arc::clone(&app)
-        .handle_http_body(signed_data_api_request(
+    // Occupy every control permit until the denied owner's transaction is cleaned up.
+    let control = app.plane().snapshot().control;
+    let control_permits: Vec<_> = (0..control.capacity)
+        .map(|_| {
+            app.plane()
+                .try_acquire_post_auth(PlaneClass::Control)
+                .unwrap()
+        })
+        .collect();
+    let cleanup_done = backend.rollback_done.notified();
+    let cleanup_resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        Arc::clone(&app).handle_http_body(signed_data_api_request(
             "/RollbackTransaction",
             &rb_2,
             &owner_ak,
             &owner_sk,
-        ))
-        .await;
+        )),
+    )
+    .await
+    .expect("owner must receive the IAM denial while the control plane is full");
     assert_eq!(cleanup_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        cleanup_resp.headers().get("x-amzn-errortype").unwrap(),
+        "AccessDeniedException"
+    );
+    assert_eq!(
+        app.plane().snapshot().control.rejected_concurrency_total,
+        control.rejected_concurrency_total + 1
+    );
+    tokio::time::timeout(Duration::from_secs(5), cleanup_done)
+        .await
+        .expect("owner rollback cleanup must run while the control plane is full");
+    assert_eq!(backend.rollback_calls(), 2);
     assert_eq!(backend.active_len(), 0);
+    drop(control_permits);
 
     // (c) Allowed rollback by owner succeeds normally and releases the slot.
     let resp = Arc::clone(&app)
