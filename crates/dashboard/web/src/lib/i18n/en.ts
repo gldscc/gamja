@@ -458,6 +458,8 @@ export const en = {
   'files.delete_item_confirm': 'Permanently delete {name}?',
   'files.share_exists': 'Share already exists.',
   'files.share_invalid': 'Check share name and POSIX parameters.',
+  'files.share_id_invalid': '{field} must be a decimal integer from 0 to {max}.',
+  'files.share_mode_invalid': 'Mode must be an octal integer from 0000 to {max}.',
   'files.share_created': 'File share {name} created.',
   'files.share_deleted': 'Deleted share {name}.',
   'files.share_not_empty': 'Share must be empty before deleting.',
