@@ -146,9 +146,7 @@ describe('lib/format.ts SSOT formatters', () => {
       );
       expect(formatTableKey(skOnly, USER_TABLE_KEY_FORMAT)).toBe(JSON.stringify(skOnly));
       expect(formatTableKey({ pk: 'doc#1', sk: null }, USER_TABLE_KEY_FORMAT)).toBe('doc#1');
-      expect(formatTableKey({ partition_key: '' }, USER_TABLE_KEY_FORMAT)).toBe(
-        '{"partition_key":""}',
-      );
+      expect(formatTableKey({ partition_key: '' }, USER_TABLE_KEY_FORMAT)).toBe('""');
     });
 
     it('formats already-normalized vector result keys distinctly via formatNormalizedTableKey', () => {
@@ -163,7 +161,7 @@ describe('lib/format.ts SSOT formatters', () => {
       ).toBe('0 / 0');
       expect(
         formatNormalizedTableKey({ pk: 'doc#1', sk: '' }, USER_TABLE_KEY_FORMAT),
-      ).toBe('doc#1 / -');
+      ).toBe('doc#1 / ""');
     });
 
     it('formats document item keys using declared schema names without guessing aliases', () => {
@@ -268,6 +266,69 @@ describe('lib/format.ts SSOT formatters', () => {
       expect(formatTableItemKey(itemC, mixedCustomPkSk)).toBe('acme / row#1');
       expect(formatTableItemKey(itemD, mixedCustomPkSk)).toBe('beta / row#1');
       expect(formatTableItemKey(null, mixedCustomPkSk)).toBe(MISSING_VALUE);
+    });
+
+    it('quotes ambiguous components without conflating them with missing slots', () => {
+      const schema = {
+        partition_key: { name: 'tenant_id' },
+        sort_key: { name: 'record_id' },
+      };
+      const cases = [
+        { item: { tenant_id: 'a / b', record_id: 'c' }, label: '"a / b" / c' },
+        { item: { tenant_id: 'a', record_id: 'b / c' }, label: 'a / "b / c"' },
+        { item: { tenant_id: 'a /', record_id: 'c' }, label: '"a /" / c' },
+        { item: { tenant_id: 'a', record_id: '/ c' }, label: 'a / "/ c"' },
+        { item: { tenant_id: '"a / b"', record_id: 'c' }, label: String.raw`"\"a / b\"" / c` },
+        { item: { tenant_id: 'a', record_id: '' }, label: 'a / ""' },
+        { item: { tenant_id: 'a', record_id: '-' }, label: 'a / "-"' },
+        { item: { tenant_id: 'a' }, label: 'a / -' },
+        { item: { tenant_id: '', record_id: 'c' }, label: '"" / c' },
+        { item: { tenant_id: '-', record_id: 'c' }, label: '"-" / c' },
+        { item: { record_id: 'c' }, label: '- / c' },
+        { item: { tenant_id: '', record_id: '' }, label: '"" / ""' },
+      ];
+      const labels = cases.map(({ item, label }) => {
+        const actual = formatTableItemKey(item, schema);
+        expect(actual).toBe(label);
+        expect(formatSchemaTableKey(item, schema, USER_TABLE_KEY_FORMAT)).toBe(label);
+        return actual;
+      });
+      expect(new Set(labels).size).toBe(cases.length);
+
+      // Typed scalar wrappers and the default separator use the same component encoding.
+      expect(formatNormalizedTableKey({ pk: { S: '' }, sk: { String: '-' } })).toBe('"" · "-"');
+      expect(formatTableKey({ pk: 'a · b', sk: 'c' })).toBe('"a · b" · c');
+      const singleSchema = { partition_key: schema.partition_key };
+      expect(formatSchemaTableKey({ tenant_id: '' }, singleSchema)).toBe('""');
+      expect(formatSchemaTableKey({ tenant_id: '-' }, singleSchema)).toBe('"-"');
+      expect(formatSchemaTableKey({}, singleSchema)).toBe(MISSING_VALUE);
+    });
+
+    it.each([
+      { pkName: '__proto__', skName: 'constructor' },
+      { pkName: 'toString', skName: '__proto__' },
+    ])('preserves own data properties for $pkName and $skName', ({ pkName, skName }) => {
+      const schema = {
+        partition_key: { name: pkName },
+        sort_key: { name: skName },
+      };
+      const item = { [pkName]: { S: 'part' }, [skName]: 'sort', body: 'payload' };
+      const key = extractItemKey(item, schema);
+
+      expect(Object.getPrototypeOf(key)).toBe(Object.prototype);
+      expect(Object.keys(key)).toEqual([pkName, skName]);
+      for (const name of [pkName, skName]) {
+        expect(Object.getOwnPropertyDescriptor(key, name)).toEqual({
+          value: item[name],
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+      expect(JSON.stringify(key)).toBe(
+        JSON.stringify({ [pkName]: item[pkName], [skName]: item[skName] }),
+      );
+      expect(formatTableItemKey(item, schema)).toBe('part / sort');
     });
 
     it('re-exports the same SSOT formatTableKey reference in vectorQuery and tableUtils', () => {

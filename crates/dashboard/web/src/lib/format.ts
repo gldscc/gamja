@@ -121,6 +121,22 @@ function formatKeyFallback(
   return MISSING_VALUE;
 }
 
+function formatKeyPart(value: unknown, separator: string): string {
+  if (value == null) return MISSING_VALUE;
+  const text = formatKeyScalar(value);
+  // Reserve the missing marker and quote any text that could be mistaken for
+  // a delimiter or a quoted component (including overlapping delimiters).
+  if (
+    text === '' ||
+    text === MISSING_VALUE ||
+    /["\\\s]/u.test(text) ||
+    [...separator].some((char) => text.includes(char))
+  ) {
+    return JSON.stringify(text);
+  }
+  return text;
+}
+
 function formatKeyParts(
   pk: unknown,
   sk: unknown,
@@ -133,15 +149,11 @@ function formatKeyParts(
   const hasSk = sk != null;
   if (!hasPk && !hasSk) return formatKeyFallback(fallbackSource, options);
 
-  const pkText = hasPk ? formatKeyScalar(pk) : '';
-  const skText = hasSk ? formatKeyScalar(sk) : '';
-  if (!pkText && !skText) return formatKeyFallback(fallbackSource, options);
-
   if (hasDeclaredSortKey || hasSk) {
-    return `${pkText || MISSING_VALUE}${separator}${skText || MISSING_VALUE}`;
+    return `${formatKeyPart(pk, separator)}${separator}${formatKeyPart(sk, separator)}`;
   }
 
-  return pkText;
+  return formatKeyPart(pk, '');
 }
 
 function toNormalizedTableKey(key: Record<string, unknown>): NormalizedTableKey | null {

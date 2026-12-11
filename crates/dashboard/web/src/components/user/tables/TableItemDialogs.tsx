@@ -171,7 +171,7 @@ export function TableItemDialogs({
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t('tables.delete_item_title', undefined, locale)}</AlertDialogTitle>
-            <AlertDialogDescription>
+            <AlertDialogDescription className="whitespace-pre-wrap">
               {t(
                 'tables.delete_item_confirm',
                 {

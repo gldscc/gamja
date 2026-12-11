@@ -68,12 +68,13 @@ export function extractItemKey(
   item: TableItemRecord,
   table: TableKeySchema,
 ): Record<string, unknown> {
-  const pkName = table.partition_key.name;
-  const skName = table.sort_key?.name;
-  const out: Record<string, unknown> = {};
-  if (Object.hasOwn(item, pkName)) out[pkName] = item[pkName];
-  if (skName && Object.hasOwn(item, skName)) out[skName] = item[skName];
-  return Object.keys(out).length > 0 ? out : item;
+  const names = [table.partition_key.name, table.sort_key?.name].filter(
+    (name): name is string => name !== undefined && Object.hasOwn(item, name),
+  );
+  // fromEntries defines own data properties, even for names such as "__proto__".
+  return names.length > 0
+    ? Object.fromEntries(names.map((name) => [name, item[name]]))
+    : item;
 }
 
 export function formatTableItemKey(

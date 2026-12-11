@@ -52,6 +52,20 @@ function renderPanel(table: TableOverviewView, items: TableItemRecord[]) {
   return { onRunQuery };
 }
 
+type KeySchemaCase = Pick<TableOverviewView, 'partition_key' | 'sort_key'> & { label: string };
+
+interface DeleteCase extends KeySchemaCase {
+  items: TableItemRecord[];
+  expectedLabels: string[];
+  targetIndex: number;
+  expectedKeyPayload: TableItemRecord;
+}
+
+interface UpdateCase extends KeySchemaCase {
+  key: TableItemRecord;
+  otherKey: TableItemRecord;
+}
+
 describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -59,7 +73,7 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
     vi.mocked(api.updateUserTableItem).mockResolvedValue({ ok: true });
   });
 
-  it.each([
+  it.each<DeleteCase>([
     {
       label: 'pk + custom sort key',
       partition_key: { name: 'pk', kind: 'S' },
@@ -109,6 +123,70 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
       expectedKeyPayload: { sk: 'part-a', pk: 'sort-2' },
     },
     {
+      label: 'special property names as composite keys',
+      partition_key: { name: '__proto__', kind: 'S' },
+      sort_key: { name: 'constructor', kind: 'S' },
+      items: [
+        { ['__proto__']: 'part-a', constructor: 'sort', body: 'first' },
+        { ['__proto__']: 'part-b', constructor: 'sort', body: 'second' },
+      ],
+      expectedLabels: ['part-a / sort', 'part-b / sort'],
+      targetIndex: 1,
+      expectedKeyPayload: { ['__proto__']: 'part-b', constructor: 'sort' },
+    },
+    {
+      label: 'special property name as sort key',
+      partition_key: { name: 'toString', kind: 'S' },
+      sort_key: { name: '__proto__', kind: 'S' },
+      items: [
+        { toString: 'part', ['__proto__']: 'sort-a', body: 'first' },
+        { toString: 'part', ['__proto__']: 'sort-b', body: 'second' },
+      ],
+      expectedLabels: ['part / sort-a', 'part / sort-b'],
+      targetIndex: 0,
+      expectedKeyPayload: { toString: 'part', ['__proto__']: 'sort-a' },
+    },
+    {
+      label: 'delimiter-bearing components in wholly custom schemas',
+      partition_key: { name: 'tenant_id', kind: 'S' },
+      sort_key: { name: 'record_id', kind: 'S' },
+      items: [
+        { tenant_id: 'a / b', record_id: 'c' },
+        { tenant_id: 'a', record_id: 'b / c' },
+        { tenant_id: 'a /', record_id: 'c' },
+        { tenant_id: 'a', record_id: '/ c' },
+      ],
+      expectedLabels: ['"a / b" / c', 'a / "b / c"', '"a /" / c', 'a / "/ c"'],
+      targetIndex: 1,
+      expectedKeyPayload: { tenant_id: 'a', record_id: 'b / c' },
+    },
+    {
+      label: 'present-empty, literal dash, and missing sort slots',
+      partition_key: { name: 'tenant_id', kind: 'S' },
+      sort_key: { name: 'record_id', kind: 'S' },
+      items: [
+        { tenant_id: 'a', record_id: '' },
+        { tenant_id: 'a', record_id: '-' },
+        { tenant_id: 'a' },
+      ],
+      expectedLabels: ['a / ""', 'a / "-"', 'a / -'],
+      targetIndex: 0,
+      expectedKeyPayload: { tenant_id: 'a', record_id: '' },
+    },
+    {
+      label: 'present-empty, literal dash, and missing partition slots',
+      partition_key: { name: 'tenant_id', kind: 'S' },
+      sort_key: { name: 'record_id', kind: 'S' },
+      items: [
+        { tenant_id: '', record_id: 'c' },
+        { tenant_id: '-', record_id: 'c' },
+        { record_id: 'c' },
+      ],
+      expectedLabels: ['"" / c', '"-" / c', '- / c'],
+      targetIndex: 0,
+      expectedKeyPayload: { tenant_id: '', record_id: 'c' },
+    },
+    {
       label: 'single custom partition key ignoring decoy pk/sk attributes',
       partition_key: { name: 'tenant_id', kind: 'S' },
       sort_key: null,
@@ -133,17 +211,24 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
 
       const rows = screen.getAllByRole('row').slice(1);
       expect(rows).toHaveLength(items.length);
-      for (const [idx, expectedLabel] of expectedLabels.entries()) {
-        const keyCell = within(rows[idx]).getAllByRole('cell')[0];
-        expect(keyCell).toHaveTextContent(expectedLabel);
+      const actualLabels = rows.map((row) => within(row).getAllByRole('cell')[0].textContent);
+      expect(actualLabels).toEqual(expectedLabels);
+      expect(new Set(actualLabels).size).toBe(items.length);
+
+      // Verify the confirmation for every displayed identifier, not only the deleted row.
+      for (const [idx, row] of rows.entries()) {
+        if (idx === targetIndex) continue;
+        await user.click(within(row).getByRole('button', { name: 'Delete item' }));
+        const confirmation = await screen.findByRole('alertdialog');
+        expect(confirmation).toHaveAccessibleDescription(`Delete item ${expectedLabels[idx]}?`);
+        await user.click(within(confirmation).getByRole('button', { name: 'Cancel' }));
       }
-      expect(new Set(expectedLabels).size).toBe(items.length);
 
       const targetRow = rows[targetIndex];
       await user.click(within(targetRow).getByRole('button', { name: 'Delete item' }));
 
       const dialog = await screen.findByRole('alertdialog');
-      expect(dialog).toHaveTextContent(`Delete item ${expectedLabels[targetIndex]}?`);
+      expect(dialog).toHaveAccessibleDescription(`Delete item ${expectedLabels[targetIndex]}?`);
 
       await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
       expect(api.deleteUserTableItem).toHaveBeenCalledTimes(1);
@@ -153,37 +238,63 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
         'csrf-user',
         undefined,
       );
+      const actualKey = vi.mocked(api.deleteUserTableItem).mock.calls[0][1];
+      expect(Object.keys(actualKey)).toEqual(Object.keys(expectedKeyPayload));
+      expect(JSON.stringify(actualKey)).toBe(JSON.stringify(expectedKeyPayload));
     },
   );
 
-  it('preserves schema-named key payload on UpdateItem edits for mixed-naming schemas', async () => {
-    const user = userEvent.setup();
-    const table: TableOverviewView = {
-      ...SAMPLE_TABLE,
+  it.each<UpdateCase>([
+    {
+      label: 'mixed-naming schema',
       partition_key: { name: 'pk', kind: 'S' },
       sort_key: { name: 'version', kind: 'S' },
-    };
-    const items = [
-      { pk: 'doc#1', version: 'v1', body: 'before' },
-      { pk: 'doc#1', version: 'v2', body: 'other' },
-    ];
-    renderPanel(table, items);
+      key: { pk: 'doc#1', version: 'v1' },
+      otherKey: { pk: 'doc#1', version: 'v2' },
+    },
+    {
+      label: 'special partition and sort property names',
+      partition_key: { name: '__proto__', kind: 'S' },
+      sort_key: { name: 'constructor', kind: 'S' },
+      key: { ['__proto__']: 'part-a', constructor: 'sort' },
+      otherKey: { ['__proto__']: 'part-b', constructor: 'sort' },
+    },
+    {
+      label: 'special sort property name',
+      partition_key: { name: 'toString', kind: 'S' },
+      sort_key: { name: '__proto__', kind: 'S' },
+      key: { toString: 'part', ['__proto__']: 'sort-a' },
+      otherKey: { toString: 'part', ['__proto__']: 'sort-b' },
+    },
+  ])(
+    'preserves schema-named key payload on UpdateItem edits for $label',
+    async ({ partition_key, sort_key, key, otherKey }) => {
+      const user = userEvent.setup();
+      const table: TableOverviewView = { ...SAMPLE_TABLE, partition_key, sort_key };
+      const items = [{ ...key, body: 'before' }, { ...otherKey, body: 'other' }];
+      renderPanel(table, items);
 
-    const rows = screen.getAllByRole('row').slice(1);
-    await user.click(within(rows[0]).getByRole('button', { name: 'Edit item' }));
+      const rows = screen.getAllByRole('row').slice(1);
+      await user.click(within(rows[0]).getByRole('button', { name: 'Edit item' }));
 
-    const editor = await screen.findByRole('textbox', { name: 'Item JSON' });
-    await user.clear(editor);
-    await user.paste(JSON.stringify({ pk: 'doc#1', version: 'v1', body: 'after' }));
-    await user.click(screen.getByRole('button', { name: 'Save Item' }));
+      const editor = await screen.findByRole('textbox', { name: 'Item JSON' });
+      const updates = { ...key, body: 'after' };
+      await user.clear(editor);
+      await user.paste(JSON.stringify(updates));
+      await user.click(screen.getByRole('button', { name: 'Save Item' }));
 
-    expect(api.updateUserTableItem).toHaveBeenCalledTimes(1);
-    expect(api.updateUserTableItem).toHaveBeenCalledWith(
-      table.name,
-      { pk: 'doc#1', version: 'v1' },
-      { pk: 'doc#1', version: 'v1', body: 'after' },
-      'csrf-user',
-      undefined,
-    );
-  });
+      expect(api.updateUserTableItem).toHaveBeenCalledTimes(1);
+      expect(api.updateUserTableItem).toHaveBeenCalledWith(
+        table.name,
+        key,
+        updates,
+        'csrf-user',
+        undefined,
+      );
+      const [, actualKey, actualUpdates] = vi.mocked(api.updateUserTableItem).mock.calls[0];
+      expect(Object.keys(actualKey)).toEqual(Object.keys(key));
+      expect(JSON.stringify(actualKey)).toBe(JSON.stringify(key));
+      expect(JSON.stringify(actualUpdates)).toBe(JSON.stringify(updates));
+    },
+  );
 });

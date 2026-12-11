@@ -166,11 +166,12 @@ export function TableItemsPanel({
               />
             ) : (
               pagedItems.rows.map((item, idx) => {
-                const keyObj = extractItemKey(item, activeTable);
-                const keyLabel = formatTableItemKey(keyObj, activeTable);
+                const keyLabel = formatTableItemKey(item, activeTable);
                 return (
                   <TableRow key={`${pagedItems.window.start + idx}`}>
-                    <TableCell className="font-code text-xs font-medium">{keyLabel}</TableCell>
+                    <TableCell className="whitespace-pre-wrap font-code text-xs font-medium">
+                      {keyLabel}
+                    </TableCell>
                     <TableCell className="max-w-lg truncate font-code text-xs text-muted">
                       {JSON.stringify(item)}
                     </TableCell>
@@ -184,7 +185,7 @@ export function TableItemsPanel({
                             icon: FileJson,
                             onClick: () => {
                               setItemEditorMode('update');
-                              setEditingKey(keyObj);
+                              setEditingKey(extractItemKey(item, activeTable));
                               setItemJson(JSON.stringify(item, null, 2));
                               setItemEditorOpen(true);
                             },
