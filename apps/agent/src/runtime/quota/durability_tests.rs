@@ -1001,7 +1001,7 @@ fn promotion_reloads_durable_counters_before_serving_writes() -> Result<()> {
         local.register_container(replica, router.primary_shard().block_container());
         let target = placement::replication::ReplicaTarget {
             replica,
-            pool: "pool".into(),
+            pool: replica.to_hex(),
             node: node.into(),
             zone: None,
             rack: Some("r1".into()),
