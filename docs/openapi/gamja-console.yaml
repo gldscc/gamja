@@ -2854,3 +2854,49 @@ paths:
           description: Missing or invalid caller session
         '403':
           description: Missing `lambda:GetFunction` authorization on the requested function
+  /console/api/user/rdb:
+    get:
+      tags: [User Space]
+      summary: RDB browser base route (requires a sub-path such as /config)
+      security:
+        - SessionCookie: []
+      responses:
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Missing RDB sub-path (not found)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /console/api/user/rdb/config:
+    get:
+      tags: [User Space]
+      summary: Get User Space RDB browser configuration
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: RDB browser configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [configured, region, max_page_limit]
+                properties:
+                  configured:
+                    type: boolean
+                  region:
+                    type: string
+                  max_page_limit:
+                    type: integer
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
