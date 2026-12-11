@@ -1,6 +1,7 @@
 import { DecisionAiCardDrawer } from '@/components/pilot/DecisionAiCardDrawer';
 import { useDockFootprint } from '@/components/shared/notifications';
 import { t } from '@/lib/i18n';
+import type { AutopilotStatus } from '@/lib/types';
 import { Header, PilotDecisionBar } from './Header';
 import { InputBar } from './InputBar';
 import { MessageList } from './MessageList';
@@ -11,9 +12,24 @@ import { usePilotSession } from './usePilotSession';
 export { isAutopilotActive };
 
 export function PilotWidget(props: PilotWidgetProps) {
+  const { workspace, isAdmin, autopilotStatus, open } = props;
+  const visible =
+    workspace === 'admin' && isAdmin && isAutopilotActive(autopilotStatus) && Boolean(autopilotStatus);
+  useDockFootprint(!visible ? 'none' : open ? 'panel' : 'launcher');
+
+  if (!visible || !autopilotStatus) {
+    return null;
+  }
+
+  return <PilotWidgetSession {...props} autopilotStatus={autopilotStatus} />;
+}
+
+interface PilotWidgetSessionProps extends Omit<PilotWidgetProps, 'autopilotStatus'> {
+  autopilotStatus: AutopilotStatus;
+}
+
+function PilotWidgetSession(props: PilotWidgetSessionProps) {
   const {
-    workspace,
-    isAdmin,
     autopilotStatus,
     attachedTarget,
     open,
@@ -25,12 +41,6 @@ export function PilotWidget(props: PilotWidgetProps) {
   } = props;
 
   const session = usePilotSession(props);
-  const visible = workspace === 'admin' && isAdmin && session.isConnectedAndConfigured && Boolean(autopilotStatus);
-  useDockFootprint(!visible ? 'none' : open ? 'panel' : 'launcher');
-
-  if (!visible || !autopilotStatus) {
-    return null;
-  }
 
   const isLlmEnabled =
     autopilotStatus.llm_enabled !== undefined
@@ -116,10 +126,8 @@ export function PilotWidget(props: PilotWidgetProps) {
 
         <InputBar
           suggestedChips={session.suggestedChips}
-          input={session.input}
           disabled={session.busy || session.analyzing}
           locale={locale}
-          onInputChange={session.setInput}
           onSendPrompt={(text) => void session.sendPrompt(text)}
         />
       </section>
