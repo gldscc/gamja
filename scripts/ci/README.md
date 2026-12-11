@@ -89,11 +89,12 @@ mise run check changed
   | --- | --- |
   | `crates/dashboard/web/**` | `web` gate (including the `console_binary_audit.sh --dist` cross-leak scan) and `dashboard` runtime tests only, without reverse closure or clippy. Mixed diffs touching dashboard Rust/UI files keep the normal reverse closure; local crates still select `dashboard`. |
   | `docs/openapi/gamja-console.yaml` | `gamja-console` package |
-  | `deploy/**`, `scripts/ci/seccomp_profile.py` | `deploy` fixed unit and Compose smoke, with no crate tests, clippy, or metrics unit. |
-  | `scripts/ci/deploy.py` | `deploy` and `metrics` fixed units (it owns the manifest and CLI selection parser) plus Compose smoke. |
+  | `deploy/**` | `deploy` fixed unit, Compose smoke, and `contracts` + `id-vault` runtime tests (architecture/deploy hard-cut guards and Helm `idVaultHost` ingress verification), without clippy, reverse closure, or the `metrics` unit. |
+  | `scripts/ci/deploy.py` | `deploy` and `metrics` fixed units (it owns the manifest and CLI selection parser), Compose smoke, and `contracts` runtime tests (`edge_deployment_env_keys_are_registered_in_model`), without clippy or reverse closure. |
   | `scripts/ci/deploy_edge.py` | `deploy` fixed unit. |
   | `scripts/ci/metrics.py`, `scripts/ci/test_metrics.py` | `metrics` fixed unit. |
-  | `scripts/ci/smoke_edge.sh` | Compose smoke only |
+  | `scripts/ci/seccomp_profile.py` | `deploy` fixed unit and Compose smoke, with no crate tests, clippy, or metrics unit. |
+  | `scripts/ci/smoke_edge.sh` | Compose smoke and `contracts` runtime tests (`edge_deployment_env_keys_are_registered_in_model`), without clippy, reverse closure, `deploy`, or `metrics`. |
   | `scripts/ci/console_binary_audit.sh` | Console binary audit |
   | `drivers/**` | `gamja-csi`: `apps/csi/src/kernel_map.rs::kernel_decoder_matches_published_placement_and_relocated_lane` compiles `drivers/block/map.c` and `drivers/block/tests/map_check.c` with the driver headers. The CSI image also compiles the attach helper from `drivers/block/connect.c`, `map.c` and their headers (`deploy/docker/csi/Dockerfile`). The normal CSI reverse/spawn closure applies. |
   | `examples/**` | None: standalone RAG Python and TypeScript examples; no CI job invokes them. |

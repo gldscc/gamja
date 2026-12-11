@@ -15,20 +15,25 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import affected  # noqa: E402
+import pipeline  # noqa: E402
 
 ROOT = "/ws"
-# core <- mid <- leaf (including a dev edge); MSA packages have independent spawn edges.
+# contracts <- core <- mid <- leaf and contracts <- id-vault <- gamja-id; MSA packages have
+# independent spawn edges. This lets deploy/smoke runtime_tests prove no reverse closure.
 GRAPH = {
-    "core": ("crates/core", []),
+    "contracts": ("crates/contracts", []),
+    "core": ("crates/core", ["contracts"]),
     "mid": ("crates/mid", ["core", "serde"]),
     "leaf": ("apps/leaf", ["mid"]),
     "gamja-console": ("apps/console", ["dashboard"]),
-    "gamja-agent": ("apps/agent", []),
+    "gamja-agent": ("apps/agent", ["contracts"]),
     "gamja-csi": ("apps/csi", []),
     "gamja-gw-sqs": ("apps/gw-sqs", ["sqs"]),
+    "gamja-id": ("apps/id-vault", ["id-vault"]),
     "gamja": ("apps/cli", []),
     "bench": ("apps/bench", []),
     "dashboard": ("crates/dashboard", []),
+    "id-vault": ("crates/id-vault", ["contracts"]),
     "tool": ("crates/tool", []),
     "sqs": ("crates/sqs", []),
 }
@@ -72,7 +77,7 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(scope["test_packages"], ["gamja", "gamja-agent"])
         self.assertIn("clippy_scope=-p gamja-agent", affected.format_ci_scope(scope))
         self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
-        self.assertEqual(scope["build_packages"], ["gamja", "gamja-agent", "gamja-console"])
+        self.assertEqual(scope["build_packages"], ["gamja", "gamja-agent", "gamja-console", "gamja-id"])
         self.assertIn("metrics=true", affected.format_ci_scope(scope))
         # A bench change runs the metrics unit, but does not invent a Rust/E2E edge.
         metrics = self.scope("apps/bench/src/main.rs")
@@ -106,17 +111,17 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(self.scope("crates/tool/Cargo.toml")["packages"], ["tool"])
 
     def test_fixed_unit_own_inputs_select_only_their_consumers(self) -> None:
-        for path, expected in (
-            ("scripts/ci/deploy.py", ["deploy", "metrics"]),
-            ("scripts/ci/deploy_edge.py", ["deploy"]),
-            ("scripts/ci/metrics.py", ["metrics"]),
-            ("scripts/ci/test_metrics.py", ["metrics"]),
+        for path, expected, expected_pkgs in (
+            ("scripts/ci/deploy.py", ["deploy", "metrics"], ["contracts"]),
+            ("scripts/ci/deploy_edge.py", ["deploy"], []),
+            ("scripts/ci/metrics.py", ["metrics"], []),
+            ("scripts/ci/test_metrics.py", ["metrics"], []),
         ):
             scope = self.scope(path)
             self.assertFalse(scope["full"], path)
-            self.assertEqual(scope["packages"], [], path)
-            self.assertEqual(scope["test_packages"], [], path)
-            self.assertEqual(scope["build_packages"], [], path)
+            self.assertEqual(scope["packages"], expected_pkgs, path)
+            self.assertEqual(scope["test_packages"], expected_pkgs, path)
+            self.assertEqual(scope["build_packages"], expected_pkgs, path)
             self.assertEqual(scope["fixed_units"], expected, path)
             self.assertEqual(scope["deploy_binaries"], [], path)
             self.assertEqual(scope["metrics_binaries"], [], path)
@@ -130,33 +135,99 @@ class CiScopeTest(unittest.TestCase):
         # Deleted or moved crates no longer in metadata must fail safe.
         self.assertTrue(self.scope("crates/removed/src/lib.rs")["full"])
 
-    def test_deploy_inputs_select_only_deploy_binaries_and_smoke(self) -> None:
-        for path in ("deploy/helm/charts/agent/values.yaml", "deploy/docker/compose.yaml",
-                     "scripts/ci/seccomp_profile.py"):
+    def test_deploy_inputs_preserve_contract_checks_without_reverse_closure(self) -> None:
+        cases = [
+            ("deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"], ["deploy"]),
+            ("deploy/helm/charts/agent/values.yaml", ["contracts", "id-vault"], ["deploy"]),
+            ("deploy/docker/compose.yaml", ["contracts", "id-vault"], ["deploy"]),
+            ("scripts/ci/deploy.py", ["contracts"], ["deploy", "metrics"]),
+            ("scripts/ci/seccomp_profile.py", [], ["deploy"]),
+        ]
+        for path, expected_pkgs, expected_units in cases:
             scope = self.scope(path)
             self.assertFalse(scope["full"], path)
-            self.assertEqual(scope["packages"], [], path)
+            self.assertEqual(scope["packages"], expected_pkgs, path)
             self.assertEqual(scope["clippy_packages"], [], path)
-            self.assertEqual(scope["fixed_units"], ["deploy"], path)
-            self.assertEqual(scope["build_packages"], [], path)
+            self.assertEqual(scope["fixed_units"], expected_units, path)
+            self.assertEqual(scope["build_packages"], expected_pkgs, path)
             self.assertEqual(scope["deploy_binaries"], [], path)
             self.assertEqual(scope["metrics_binaries"], [], path)
             self.assertTrue(scope["smoke"], path)
+            self.assertTrue(scope["lint"], path)
             self.assertFalse(scope["console"], path)
             self.assertFalse(scope["web"], path)
             outputs = affected.format_ci_scope(scope)
-            for output in ("active=true", "lint=true", "clippy_scope=", "build=true", "metrics=false"):
+            metrics_flag = f"metrics={'true' if 'metrics' in expected_units else 'false'}"
+            for output in ("active=true", "lint=true", "clippy_scope=", "build=true", metrics_flag, "smoke=true"):
                 self.assertIn(output, outputs, path)
 
-    def test_smoke_script_has_no_rust_or_deploy_scope(self) -> None:
+    def test_smoke_script_preserves_contracts_without_deploy_binaries(self) -> None:
         scope = self.scope("scripts/ci/smoke_edge.sh")
-        self.assertEqual(scope["packages"], [])
-        self.assertEqual(scope["build_packages"], [])
+        self.assertFalse(scope["full"])
+        self.assertEqual(scope["packages"], ["contracts"])
+        self.assertEqual(scope["build_packages"], ["contracts"])
         self.assertEqual(scope["clippy_packages"], [])
         self.assertEqual(scope["fixed_units"], [])
         self.assertTrue(scope["smoke"])
         self.assertTrue(scope["lint"])
-        self.assertFalse(scope["full"])
+        self.assertFalse(scope["console"])
+        self.assertFalse(scope["web"])
+        outputs = affected.format_ci_scope(scope)
+        for output in ("active=true", "lint=true", "clippy_scope=", "build=true", "metrics=false", "smoke=true"):
+            self.assertIn(output, outputs)
+
+    def test_missing_runtime_test_owner_fails_closed(self) -> None:
+        for missing_pkg, path in (
+            ("contracts", "deploy/docker/compose.yaml"),
+            ("id-vault", "deploy/helm/templates/ingress.yaml"),
+            ("contracts", "scripts/ci/deploy.py"),
+            ("contracts", "scripts/ci/smoke_edge.sh"),
+        ):
+            metadata = _metadata()
+            metadata["packages"] = [p for p in metadata["packages"] if p["name"] != missing_pkg]
+            metadata["workspace_members"] = [p["id"] for p in metadata["packages"]]
+            scope = affected.ci_scope([path], metadata)
+            self.assertTrue(scope["full"], (missing_pkg, path))
+
+    def test_local_non_ci_deploy_and_smoke_select_runtime_tests_without_reverse_closure(self) -> None:
+        for path, expected in (
+            ("deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"]),
+            ("scripts/ci/deploy.py", ["contracts"]),
+            ("scripts/ci/smoke_edge.sh", ["contracts"]),
+            ("scripts/ci/seccomp_profile.py", []),
+        ):
+            fallback, direct, affected_pkgs, _all_names = affected.compute_affected(
+                [path], _metadata(), changed_only=False, ci=False,
+            )
+            self.assertFalse(fallback, path)
+            self.assertEqual(direct, expected, path)
+            self.assertEqual(affected_pkgs, expected, path)
+
+    def test_owner_table_deploy_and_smoke_scopes_validate_against_real_workspace_plan(self) -> None:
+        metadata = affected.load_workspace_metadata()
+        workspace_pkgs = affected.workspace_names(metadata)
+        for path, owner in affected.NON_RUST_PACKAGE_INPUTS.items():
+            for pkg in (*owner.packages, *owner.runtime_tests):
+                self.assertIn(pkg, workspace_pkgs, path)
+        timings = pipeline.load_timings()
+        for path, expected_pkgs, expected_fixed in (
+            ("deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"], ["deploy"]),
+            ("deploy/docker/compose.yaml", ["contracts", "id-vault"], ["deploy"]),
+            ("scripts/ci/deploy.py", ["contracts"], ["deploy", "metrics"]),
+            ("scripts/ci/seccomp_profile.py", [], ["deploy"]),
+            ("scripts/ci/smoke_edge.sh", ["contracts"], []),
+        ):
+            scope = affected.ci_scope([path], metadata)
+            self.assertFalse(scope["full"], path)
+            self.assertEqual(scope["packages"], expected_pkgs, path)
+            self.assertEqual(scope["fixed_units"], expected_fixed, path)
+            self.assertEqual(scope["clippy_packages"], [], path)
+            scoped = pipeline.scoped_timings(timings, scope)
+            plan = pipeline.plan_test_jobs(scoped)
+            errs = pipeline.verify_partitions(
+                plan, set(scope["packages"]), scoped, max_spread=1.0, fixed_units=set(scope["fixed_units"]),
+            )
+            self.assertEqual(errs, [], (path, errs))
 
     def test_declared_standalone_inputs_are_inactive(self) -> None:
         for path in ("apps/website/app/page.tsx", "apps/website/package-lock.json",
@@ -238,7 +309,7 @@ class CiScopeTest(unittest.TestCase):
             self.assertEqual(scope["clippy_packages"], ["dashboard", "gamja-console"], rust_path)
             self.assertEqual(
                 scope["build_packages"],
-                ["dashboard", "gamja", "gamja-agent", "gamja-console"],
+                ["dashboard", "gamja", "gamja-agent", "gamja-console", "gamja-id"],
                 rust_path,
             )
             self.assertEqual(scope["fixed_units"], ["deploy", "metrics"], rust_path)

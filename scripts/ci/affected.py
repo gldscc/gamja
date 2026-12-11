@@ -69,7 +69,7 @@ FIXED_CONSUMERS = frozenset({"deploy", "metrics"})
 class InputOwner:
     packages: tuple[str, ...] = ()
     units: tuple[str, ...] = ()
-    # These CI tests read rendered artifacts, not Rust source: no clippy or reverse closure.
+    # These CI tests read non-Rust or rendered artifacts, not Rust source: no clippy or reverse closure.
     runtime_tests: tuple[str, ...] = ()
 
 
@@ -78,14 +78,14 @@ class InputOwner:
 NON_RUST_PACKAGE_INPUTS = {
     "docs/openapi/gamja-console.yaml": InputOwner(packages=(CONSOLE_PACKAGE,)),
     "crates/dashboard/web/": InputOwner(units=("web",), runtime_tests=("dashboard",)),
-    "deploy/": InputOwner(units=("deploy", "smoke")),
+    "deploy/": InputOwner(units=("deploy", "smoke"), runtime_tests=("contracts", "id-vault")),
     # deploy.py also owns the manifest and CLI selection parser used by metrics.
-    "scripts/ci/deploy.py": InputOwner(units=("deploy", "metrics", "smoke")),
+    "scripts/ci/deploy.py": InputOwner(units=("deploy", "metrics", "smoke"), runtime_tests=("contracts",)),
     "scripts/ci/deploy_edge.py": InputOwner(units=("deploy",)),
     "scripts/ci/metrics.py": InputOwner(units=("metrics",)),
     "scripts/ci/test_metrics.py": InputOwner(units=("metrics",)),
     "scripts/ci/seccomp_profile.py": InputOwner(units=("deploy", "smoke")),
-    "scripts/ci/smoke_edge.sh": InputOwner(units=("smoke",)),
+    "scripts/ci/smoke_edge.sh": InputOwner(units=("smoke",), runtime_tests=("contracts",)),
     CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console",)),
     "apps/website/": InputOwner(),
     "drivers/": InputOwner(packages=("gamja-csi",)),
@@ -340,6 +340,7 @@ def compute_affected(
     workspace_fallback = not changed_only and any(map(is_workspace_trigger, changed_files))
 
     direct: set[str] = set()
+    runtime_direct: set[str] = set()
     for rel_path in changed_files:
         if rel_path == "Cargo.lock":
             if not changed_only and not workspace_fallback:
@@ -352,11 +353,18 @@ def compute_affected(
         owner = input_owner(rel_path)
         if owner is not None:
             mapped = set(owner.packages)
-            if not ci:
-                mapped.update(owner.runtime_tests)
-            if ci and not (mapped | set(owner.runtime_tests)) <= pkg_by_name.keys():
+            runtime = set(owner.runtime_tests)
+            if ci and not (mapped | runtime) <= pkg_by_name.keys():
                 workspace_fallback = True
             direct.update(mapped.intersection(pkg_by_name))
+            if not ci:
+                runtime_direct.update(runtime.intersection(pkg_by_name))
+                # Non-Rust directories nested inside a crate (e.g. crates/dashboard/web/)
+                # keep their enclosing crate's local reverse closure.
+                for rel_dir, name in dir_to_pkg:
+                    if rel_dir != "." and (rel_path == rel_dir or rel_path.startswith(f"{rel_dir}/")):
+                        direct.add(name)
+                        break
             continue
         for rel_dir, name in dir_to_pkg:
             if rel_dir == ".":
@@ -370,10 +378,10 @@ def compute_affected(
                 workspace_fallback = True
 
     if workspace_fallback:
-        return True, sorted(direct), all_names, all_names
+        return True, sorted(direct | runtime_direct), all_names, all_names
 
     if changed_only:
-        ordered = sorted(direct)
+        ordered = sorted(direct | runtime_direct)
         return False, ordered, ordered, all_names
 
     # Build reverse dependency graph across workspace packages (normal, dev, build deps).
@@ -394,7 +402,8 @@ def compute_affected(
                 affected.add(dependent)
                 queue.append(dependent)
 
-    return False, sorted(direct), sorted(affected), all_names
+    affected.update(runtime_direct)
+    return False, sorted(direct | runtime_direct), sorted(affected), all_names
 
 
 def ci_scope(
