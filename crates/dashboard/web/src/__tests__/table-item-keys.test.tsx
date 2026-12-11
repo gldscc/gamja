@@ -28,7 +28,9 @@ function Providers({ children }: PropsWithChildren) {
 }
 
 function renderPanel(table: TableOverviewView, items: TableItemRecord[]) {
-  const onRunQuery = vi.fn().mockResolvedValue(undefined);
+  const onRunQuery = vi.fn();
+  const onRefresh = vi.fn().mockResolvedValue(undefined);
+  const onItemsMutated = vi.fn().mockResolvedValue(undefined);
   render(
     <TableItemsPanel
       activeTable={table}
@@ -37,6 +39,8 @@ function renderPanel(table: TableOverviewView, items: TableItemRecord[]) {
       branchRequestOptions={undefined}
       items={items}
       itemsLoading={false}
+      itemsError={null}
+      itemsUpdatedAt={null}
       itemMode="scan"
       onItemModeChange={vi.fn()}
       queryPk=""
@@ -46,10 +50,12 @@ function renderPanel(table: TableOverviewView, items: TableItemRecord[]) {
       itemPage={1}
       onItemPageChange={vi.fn()}
       onRunQuery={onRunQuery}
+      onRefresh={onRefresh}
+      onItemsMutated={onItemsMutated}
     />,
     { wrapper: Providers },
   );
-  return { onRunQuery };
+  return { onRunQuery, onRefresh, onItemsMutated };
 }
 
 type KeySchemaCase = Pick<TableOverviewView, 'partition_key' | 'sort_key'> & { label: string };
@@ -207,7 +213,7 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
         partition_key,
         sort_key,
       };
-      renderPanel(table, items);
+      const { onRunQuery, onRefresh, onItemsMutated } = renderPanel(table, items);
 
       const rows = screen.getAllByRole('row').slice(1);
       expect(rows).toHaveLength(items.length);
@@ -232,6 +238,9 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
 
       await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
       expect(api.deleteUserTableItem).toHaveBeenCalledTimes(1);
+      expect(onItemsMutated).toHaveBeenCalledTimes(1);
+      expect(onRefresh).not.toHaveBeenCalled();
+      expect(onRunQuery).not.toHaveBeenCalled();
       expect(api.deleteUserTableItem).toHaveBeenCalledWith(
         table.name,
         expectedKeyPayload,
@@ -272,7 +281,7 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
       const user = userEvent.setup();
       const table: TableOverviewView = { ...SAMPLE_TABLE, partition_key, sort_key };
       const items = [{ ...key, body: 'before' }, { ...otherKey, body: 'other' }];
-      renderPanel(table, items);
+      const { onRunQuery, onRefresh, onItemsMutated } = renderPanel(table, items);
 
       const rows = screen.getAllByRole('row').slice(1);
       await user.click(within(rows[0]).getByRole('button', { name: 'Edit item' }));
@@ -284,6 +293,9 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
       await user.click(screen.getByRole('button', { name: 'Save Item' }));
 
       expect(api.updateUserTableItem).toHaveBeenCalledTimes(1);
+      expect(onItemsMutated).toHaveBeenCalledTimes(1);
+      expect(onRefresh).not.toHaveBeenCalled();
+      expect(onRunQuery).not.toHaveBeenCalled();
       expect(api.updateUserTableItem).toHaveBeenCalledWith(
         table.name,
         key,

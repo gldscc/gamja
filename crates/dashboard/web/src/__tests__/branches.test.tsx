@@ -1359,7 +1359,7 @@ describe('Browser request scopes reject invalid and superseded time-travel selec
       if (nextAsOf !== 'invalid') {
         await waitFor(() => expect(api.getCatalog).toHaveBeenLastCalledWith(
           expect.objectContaining({ bucket: 'ml-data' }),
-          { csrf: 'csrf-user', asOfMs: Number(nextAsOf) },
+          { csrf: 'csrf-user', asOfMs: Number(nextAsOf), signal: expect.any(AbortSignal) },
         ));
       }
       const calls = vi.mocked(api.getCatalog).mock.calls.length;

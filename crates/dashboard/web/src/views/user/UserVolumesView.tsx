@@ -33,7 +33,7 @@ export function UserVolumesView({
   const onVolumesLoadedRef = React.useRef(onVolumesLoaded);
   onVolumesLoadedRef.current = onVolumesLoaded;
 
-  const volumesResource = useResource<UserVolume[]>(() => loadUserVolumesInventory(), []);
+  const volumesResource = useResource(loadUserVolumesInventory, []);
 
   const snapshotsResource = useResource<VolumeSnapshot[] | null>(
     async () => {

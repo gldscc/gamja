@@ -1,7 +1,6 @@
 import * as React from 'react';
 import { ArrowLeft, RefreshCw } from 'lucide-react';
 import { BranchTimeTravelBar } from '@/components/shared/BranchTimeTravelBar';
-import { useToast } from '@/components/shared/notifications';
 import { CreateTableSheet } from '@/components/user/tables/CreateTableSheet';
 import { TableItemsPanel } from '@/components/user/tables/TableItemsPanel';
 import { TableListCard } from '@/components/user/tables/TableListCard';
@@ -10,16 +9,23 @@ import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useBranchRequestScope } from '@/hooks/useBranchRequestScope';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import { loadUserTablesCatalog } from '@/hooks/useUserInventory';
 import {
-  ApiError,
   getUserEndpoints,
   queryUserTableItems,
   settle,
   toError,
 } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type { Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
+import type {
+  Locale,
+  TableItemRecord,
+  TableItemsQueryRequest,
+  TableOverviewView,
+} from '@/lib/types';
+
+const INITIAL_ITEM_QUERY: TableItemsQueryRequest = { mode: 'scan', limit: 100 };
 
 export interface UserTablesViewProps {
   csrfToken: string;
@@ -36,8 +42,6 @@ export function UserTablesView({
   onSelectTableName,
   onTablesLoaded,
 }: UserTablesViewProps) {
-  const { toast } = useToast();
-
   const [tables, setTables] = React.useState<TableOverviewView[]>([]);
   const [canCreateTable, setCanCreateTable] = React.useState(false);
   const [tableEndpoint, setTableEndpoint] = React.useState<string>('');
@@ -58,12 +62,9 @@ export function UserTablesView({
   const [itemMode, setItemMode] = React.useState<'scan' | 'query' | 'get'>('scan');
   const [queryPk, setQueryPk] = React.useState('');
   const [querySk, setQuerySk] = React.useState('');
-  const [items, setItems] = React.useState<TableItemRecord[]>([]);
-  const [itemsLoading, setItemsLoading] = React.useState(false);
   const [itemPage, setItemPage] = React.useState(1);
 
   const tablesReq = useLatestRequest();
-  const itemsReq = useLatestRequest();
 
   const loadTables = React.useCallback(async () => {
     setLoading(true);
@@ -103,50 +104,54 @@ export function UserTablesView({
   const scope = useBranchRequestScope(activeTableName, selectedBranch, asOfInput);
   const branchRequestOptions = scope.options;
 
-  React.useLayoutEffect(() => {
-    itemsReq.invalidate();
-    setItems([]);
+  // Keep the submitted request separate from the editable query form. A new
+  // browser scope starts with a scan, just like the initial table selection.
+  const [submission, setSubmission] = React.useState({ scope, query: INITIAL_ITEM_QUERY });
+  if (submission.scope !== scope) {
+    setSubmission({ scope, query: INITIAL_ITEM_QUERY });
     setItemPage(1);
-    setItemsLoading(false);
-  }, [scope, itemsReq]);
+  }
+  const submittedQuery = submission.scope === scope ? submission.query : INITIAL_ITEM_QUERY;
+  const submittedKey = JSON.stringify(submittedQuery);
+  // The full key isolates query results; the prefix identifies the selection
+  // affected by item mutations, independent of which query is currently shown.
+  const itemsScopePrefix = `${scope.key}\0`;
+  const itemsKey = `${itemsScopePrefix}${submittedKey}`;
 
-  const loadItems = React.useCallback(
-    async (mode: 'scan' | 'query' | 'get', pk: string, sk: string) => {
+  const itemsResource = useResource<TableItemRecord[] | null>(
+    async () => {
       const options = scope.optionsForDispatch();
-      if (!activeTableName || options === null) return;
-      setItemsLoading(true);
-      await itemsReq.run(
-        () =>
-          queryUserTableItems(
-            activeTableName,
-            {
-              mode,
-              ...(pk.trim() ? { pk: pk.trim() } : {}),
-              ...(sk.trim() ? { sk: sk.trim() } : {}),
-              limit: 100,
-            },
-            csrfToken,
-            options,
-          ),
-        (res) => {
-          setItems(res.items ?? []);
-          setItemPage(1);
-        },
-        (err) => {
-          if (!(err instanceof ApiError && err.status === 404)) {
-            toast(t('tables.query_failed', undefined, locale), 'error');
-          }
-          setItems([]);
-        },
-        () => setItemsLoading(false),
-      );
+      if (!activeTableName || options === null) return null;
+      const res = await queryUserTableItems(activeTableName, submittedQuery, csrfToken, options);
+      return res.items ?? [];
     },
-    [activeTableName, csrfToken, itemsReq, scope, toast, locale],
+    [activeTableName, csrfToken, scope],
+    { key: itemsKey },
   );
 
-  React.useEffect(() => {
-    if (activeTable) void loadItems('scan', '', '');
-  }, [activeTable, loadItems]);
+  const items = itemsResource.data ?? [];
+  const itemsLoading =
+    itemsResource.refreshing && Boolean(activeTableName) && branchRequestOptions !== null;
+  const itemsError = itemsResource.error;
+  const itemsUpdatedAt = itemsResource.updatedAt;
+
+  const runQuery = () => {
+    if (!activeTableName || scope.optionsForDispatch() === null) return;
+    const pk = itemMode === 'scan' ? '' : queryPk.trim();
+    const sk = itemMode === 'scan' || !activeTable?.sort_key ? '' : querySk.trim();
+    const query: TableItemsQueryRequest = {
+      ...INITIAL_ITEM_QUERY,
+      mode: itemMode,
+      ...(pk ? { pk } : {}),
+      ...(sk ? { sk } : {}),
+    };
+    setItemPage(1);
+    if (JSON.stringify(query) === submittedKey) {
+      void itemsResource.reload();
+    } else {
+      setSubmission({ scope, query });
+    }
+  };
 
   if (!activeTable) {
     return (
@@ -192,7 +197,7 @@ export function UserTablesView({
         <Button
           variant="secondary"
           size="sm"
-          onClick={() => void loadItems(itemMode, queryPk, querySk)}
+          onClick={() => void itemsResource.reload()}
           disabled={itemsLoading || branchRequestOptions === null}
           icon={RefreshCw}
         >
@@ -225,6 +230,8 @@ export function UserTablesView({
             branchRequestOptions={branchRequestOptions}
             items={items}
             itemsLoading={itemsLoading}
+            itemsError={itemsError}
+            itemsUpdatedAt={itemsUpdatedAt}
             itemMode={itemMode}
             onItemModeChange={setItemMode}
             queryPk={queryPk}
@@ -233,7 +240,11 @@ export function UserTablesView({
             onQuerySkChange={setQuerySk}
             itemPage={itemPage}
             onItemPageChange={setItemPage}
-            onRunQuery={() => loadItems(itemMode, queryPk, querySk)}
+            onRunQuery={runQuery}
+            onRefresh={itemsResource.reload}
+            onItemsMutated={() =>
+              itemsResource.scope.invalidate((key) => key?.startsWith(itemsScopePrefix) ?? false)
+            }
           />
         </TabsContent>
 

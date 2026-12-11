@@ -1,5 +1,5 @@
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { RowActions } from '@/components/shared/RowActions';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import { FileJson, Play, Plus, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -34,6 +34,8 @@ export interface TableItemsPanelProps {
   branchRequestOptions: ValidatedBranchOptions;
   items: TableItemRecord[];
   itemsLoading: boolean;
+  itemsError: Error | null;
+  itemsUpdatedAt: number | null;
   itemMode: 'scan' | 'query' | 'get';
   onItemModeChange: (mode: 'scan' | 'query' | 'get') => void;
   queryPk: string;
@@ -42,7 +44,9 @@ export interface TableItemsPanelProps {
   onQuerySkChange: (sk: string) => void;
   itemPage: number;
   onItemPageChange: (page: number) => void;
-  onRunQuery: () => Promise<void>;
+  onRunQuery: () => void;
+  onRefresh: () => Promise<void>;
+  onItemsMutated: () => Promise<void>;
 }
 
 export function TableItemsPanel({
@@ -52,6 +56,8 @@ export function TableItemsPanel({
   branchRequestOptions,
   items,
   itemsLoading,
+  itemsError,
+  itemsUpdatedAt,
   itemMode,
   onItemModeChange,
   queryPk,
@@ -61,6 +67,8 @@ export function TableItemsPanel({
   itemPage,
   onItemPageChange,
   onRunQuery,
+  onRefresh,
+  onItemsMutated,
 }: TableItemsPanelProps) {
   const [itemPageSize, setItemPageSize] = React.useState(10);
   const [itemEditorOpen, setItemEditorOpen] = React.useState(false);
@@ -73,6 +81,16 @@ export function TableItemsPanel({
 
   return (
     <>
+      {items.length > 0 && itemsError && (
+        <StaleNotice
+          error={itemsError}
+          subject={t('tables.tab_items', undefined, locale)}
+          updatedAt={itemsUpdatedAt}
+          onRetry={() => void onRefresh()}
+          retrying={itemsLoading}
+        />
+      )}
+
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
           <CardTitle>{t('tables.items_explorer', undefined, locale)}</CardTitle>
@@ -123,7 +141,7 @@ export function TableItemsPanel({
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => void onRunQuery()}
+              onClick={onRunQuery}
               disabled={itemsLoading || branchRequestOptions === null}
               icon={Play}
             >
@@ -159,10 +177,13 @@ export function TableItemsPanel({
           </TableHeader>
           <TableBody>
             {pagedItems.rows.length === 0 ? (
-              <TableEmptyRow
+              <TableStateRow
                 colSpan={3}
-                message={t('empty.items', undefined, locale)}
+                subject={t('tables.tab_items', undefined, locale)}
+                emptyMessage={t('empty.items', undefined, locale)}
                 loading={itemsLoading}
+                error={items.length === 0 ? itemsError : null}
+                onRetry={() => void onRefresh()}
               />
             ) : (
               pagedItems.rows.map((item, idx) => {
@@ -230,7 +251,7 @@ export function TableItemsPanel({
         onItemJsonChange={setItemJson}
         deleteTarget={deleteItemTarget}
         onDeleteTargetChange={setDeleteItemTarget}
-        onRunQuery={onRunQuery}
+        onRunQuery={onItemsMutated}
       />
     </>
   );

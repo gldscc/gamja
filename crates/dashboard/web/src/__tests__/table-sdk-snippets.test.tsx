@@ -41,6 +41,8 @@ function ItemsPanel({ table }: { table: TableOverviewView }) {
       branchRequestOptions={undefined}
       items={[]}
       itemsLoading={false}
+      itemsError={null}
+      itemsUpdatedAt={null}
       itemMode="scan"
       onItemModeChange={vi.fn()}
       queryPk=""
@@ -49,7 +51,9 @@ function ItemsPanel({ table }: { table: TableOverviewView }) {
       onQuerySkChange={vi.fn()}
       itemPage={1}
       onItemPageChange={vi.fn()}
-      onRunQuery={vi.fn().mockResolvedValue(undefined)}
+      onRunQuery={vi.fn()}
+      onRefresh={vi.fn().mockResolvedValue(undefined)}
+      onItemsMutated={vi.fn().mockResolvedValue(undefined)}
     />
   );
 }
