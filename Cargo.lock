@@ -1867,8 +1867,6 @@ dependencies = [
  "bytes",
  "contracts",
  "ed25519-dalek",
- "gamja-edge",
- "gamja-id",
  "gateway-kit",
  "http",
  "http-body-util",
@@ -1886,7 +1884,6 @@ dependencies = [
  "transport",
  "url",
  "webdav",
- "xmltree",
  "zeroize",
 ]
 
@@ -1900,6 +1897,8 @@ dependencies = [
  "contracts",
  "gamja-agent",
  "gamja-controller",
+ "gamja-edge",
+ "gamja-gw-webdav",
  "gateway-kit",
  "http",
  "http-body-util",

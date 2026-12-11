@@ -26,9 +26,6 @@ use transport::{
     ServerConfig, TableServices, bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 
-#[path = "integration/edge.rs"]
-mod edge;
-
 /// Every `_gamja.auth.sessions` row (sessions, DAV credentials, static keys, counters).
 fn auth_session_rows(platform: &PlatformTableClient, mem: &MemTable) -> Vec<Item> {
     let table_id = platform.ensure_table(&auth_sessions_spec()).unwrap();
@@ -67,7 +64,6 @@ struct TestMtls {
     edge_cert: Vec<u8>,
     edge_key: Vec<u8>,
     client_tls_dir: std::path::PathBuf,
-    id_tls_dir: std::path::PathBuf,
 }
 
 impl TestMtls {
@@ -78,13 +74,6 @@ impl TestMtls {
             &self.edge_key,
             &self.ca,
         )
-    }
-
-    /// `PeerRole::Edge` cluster TLS slot a live `gamja-edge` dials the gateway with.
-    fn edge_slot(&self) -> gateway_kit::http::ClusterTlsSlot {
-        gateway_kit::http::ClusterTlsReloader::new()
-            .install_material(&self.edge_cert, &self.edge_key, &self.ca)
-            .unwrap()
     }
 }
 
@@ -114,9 +103,6 @@ fn test_mtls() -> Result<TestMtls> {
     let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
     let client_tls_dir = dir.path().join("client-tls");
     write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
-    let (id_cert, id_key) = issue(13, pki::PeerRole::IdVault, "id-vault-1")?;
-    let id_tls_dir = dir.path().join("id-tls");
-    write_pki_files_atomic(&id_tls_dir, &ca, &id_cert, &id_key)?;
     Ok(TestMtls {
         _dir: dir,
         ca,
@@ -127,7 +113,6 @@ fn test_mtls() -> Result<TestMtls> {
         edge_cert,
         edge_key,
         client_tls_dir,
-        id_tls_dir,
     })
 }
 

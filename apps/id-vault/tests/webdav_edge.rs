@@ -3,11 +3,14 @@
 //! Origin and CSRF checks exactly as over HTTP/1.1. The same dedicated public WebDAV host routes
 //! login, DAV credential issuance and static-key CRUD to the real (sealed) gamja-id listener.
 
-use super::{MemCatalog, mount_tables, test_mtls};
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+// This cross-binary test belongs to the credential authority, so WebDAV
+// can never link the vault, even in its test dependency graph.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
-    containers::{Container, Kind as ContainerKind},
+    containers::{Container, Create, Directory, Kind as ContainerKind},
     table::PlatformTableClient,
     test_support::{MemFiles, MemTable},
 };
@@ -18,10 +21,12 @@ use gamja_edge::{
 };
 use gamja_gw_webdav::{WebdavGatewayConfig, WebdavGatewayNode, config::BootstrapSettings};
 use gamja_id::{IdVaultNode, NodePhase, config::IdVaultAppConfig};
+use gateway_kit::http::test_support::ClusterTestPki;
 use http::{Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2::SendRequest;
-use model::{DatasetId, Result};
+use model::{DatasetId, Error, Result};
+use pki::PeerRole;
 use serde_json::{Value, json};
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -29,13 +34,43 @@ use std::{
     time::Duration,
 };
 use transport::{
-    CatalogServices, FilesServices, MultiplexServices, ServerConfig, start_multiplex_tls,
+    CatalogServices, FilesServices, MultiplexServices, ServerConfig, TableServices,
+    bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 use xmltree::Element;
 
 const DAV_HOST: &str = "dav.gamja.test";
 const ORIGIN: &str = "https://dav.gamja.test";
 const ADMIN_PW: &str = "Webdav-Edge-Pass-1234!";
+
+/// Test-only directory exposing the one pre-existing share exercised through DAV.
+struct DavShareCatalog(Container);
+
+impl Directory for DavShareCatalog {
+    fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
+        Ok(if kind == self.0.kind {
+            vec![self.0.clone()]
+        } else {
+            Vec::new()
+        })
+    }
+
+    fn create(&self, _: Create) -> Result<Container> {
+        Err(Error::Unauthorized)
+    }
+
+    fn delete(&self, _: ContainerKind, _: &str, _: u64) -> Result<()> {
+        Err(Error::Unauthorized)
+    }
+
+    fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
+        if dataset == DatasetId(self.0.dataset) {
+            Ok(Box::new(()))
+        } else {
+            Err(Error::NotFound)
+        }
+    }
+}
 
 struct Session {
     cookie: String,
@@ -295,15 +330,28 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
     seed_auth.quiesce(Duration::from_secs(2)).await?;
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(32), files))
-        .with_table(mount_tables(&mem_tables))
-        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
-    let mtls = test_mtls()?;
+        .with_table(
+            TableServices::new(mem_tables.clone())
+                .with_directory(mem_tables.clone())
+                .with_platform_ensure(mem_tables),
+        )
+        .with_catalog(CatalogServices::new(Arc::new(DavShareCatalog(share))));
+    let pki = ClusterTestPki::new();
+    let dir = tempfile::tempdir().map_err(Error::backend)?;
+    let ca = pki.ca_pem().as_bytes();
+    let (srv_cert, srv_key) = pki.leaf(PeerRole::Agent, "agent-1");
+    let (gw_cert, gw_key) = pki.leaf(PeerRole::GatewayWebdav, "gw-webdav-1");
+    let (id_cert, id_key) = pki.leaf(PeerRole::IdVault, "id-vault-1");
+    let gw_tls_dir = dir.path().join("gw-tls");
+    let id_tls_dir = dir.path().join("id-tls");
+    write_pki_files_atomic(&gw_tls_dir, ca, gw_cert.as_bytes(), gw_key.as_bytes())?;
+    write_pki_files_atomic(&id_tls_dir, ca, id_cert.as_bytes(), id_key.as_bytes())?;
     let agent = start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svcs,
-        &mtls.srv_cert,
-        &mtls.srv_key,
-        &mtls.ca,
+        srv_cert.as_bytes(),
+        srv_key.as_bytes(),
+        ca,
     )?;
     // The gateway trusts `X-Forwarded-*` only because the edge dials it as a verified
     // `PeerRole::Edge` mTLS peer (no proxy IP/CIDR trust); the h2c client plays the ingress.
@@ -317,7 +365,7 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
             pki_dir: None,
             node_id: None,
             agent_addr: Some(agent.address().to_string()),
-            tls_dir: Some(mtls.client_tls_dir.clone()),
+            tls_dir: Some(gw_tls_dir),
             cert_dns: Vec::new(),
             cert_ips: Vec::new(),
         }),
@@ -331,7 +379,7 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
         public_origin: ORIGIN.into(),
         bootstrap: Some(BootstrapSettings {
             agent_addr: Some(agent.address().to_string()),
-            tls_dir: Some(mtls.id_tls_dir.clone()),
+            tls_dir: Some(id_tls_dir),
             ..BootstrapSettings::default()
         }),
         ..IdVaultAppConfig::default()
@@ -350,7 +398,7 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
     let id_addr = id.http_addr().to_string();
     let edge = EdgeUnderTest::start_with_router(
         EdgeRole::Data,
-        mtls.edge_slot(),
+        pki.slot(PeerRole::Edge, "edge-1"),
         RouterConfig {
             webdav_host: Some(DAV_HOST.into()),
             ..RouterConfig::unified_default()
