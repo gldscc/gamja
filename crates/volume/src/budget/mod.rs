@@ -4,6 +4,7 @@
 
 mod escrow;
 mod reclaim;
+mod replacement;
 mod scoped;
 
 pub use scoped::with_shared_budget;
@@ -20,6 +21,7 @@ pub use model::sys_mem::SystemMemory;
 use crate::{Error, PAGE_BYTES, Result};
 
 pub(crate) use reclaim::Reclaimer;
+pub(crate) use replacement::ReplacementLease;
 
 /// Minimum automatic memory budget floor (20 MiB) unless a container cgroup enforces less.
 pub const MIN_AUTO_MEMORY_BYTES: usize = 20 * 1024 * 1024;

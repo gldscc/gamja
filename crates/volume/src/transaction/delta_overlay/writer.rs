@@ -142,7 +142,6 @@ impl Store {
             .ok_or(Error::InvalidArgument(
                 "overlay writer timeout overflow".into(),
             ))?;
-        let staging_lease = self.inner.reserve(0, crate::budget::Class::General)?;
         let mut admission = self.inner.lock_admission()?;
         if self.is_fenced() {
             return Err(fenced());
@@ -155,7 +154,6 @@ impl Store {
             return Ok(OverlayWriteGuard {
                 store: self,
                 active: true,
-                staging_lease,
             });
         }
         admission.overlay_waiters += 1;
@@ -180,7 +178,6 @@ impl Store {
                 return Ok(OverlayWriteGuard {
                     store: self,
                     active: true,
-                    staging_lease,
                 });
             }
             let remaining = deadline.saturating_duration_since(Instant::now());

@@ -1,7 +1,11 @@
 use std::sync::{Arc, Barrier};
 
+use super::{COMMIT_TIMEOUT, OverlayWriter};
 use crate::{Database, Error, database::WRITE_SHARDS};
-use volume::{Limits, Store, device::Group, transaction::OverlayWriteGuard, tree::MAX_VALUE_BYTES};
+use volume::{
+    KvCommitFailure, Limits, Store, device::Group, transaction::staging_entry_bytes,
+    tree::MAX_VALUE_BYTES,
+};
 
 fn test_store(path: std::path::PathBuf, memory_bytes: usize) -> Arc<Store> {
     let limits = Limits {
@@ -47,30 +51,27 @@ fn staging_put_overwrite_delete_and_abort_account_exact_budget() {
 
         // Initial put charges key + value + map entry overhead.
         tx.with_raw_kv(|raw| raw.put(k1, &v1_init)).unwrap();
-        let expected =
-            OverlayWriteGuard::staging_entry_bytes(k1.len(), Some(v1_init.len())).unwrap();
+        let expected = staging_entry_bytes(k1.len(), Some(v1_init.len())).unwrap();
         assert_eq!(store.budget_stats().used_bytes - tx_baseline, expected);
 
         // Growing overwrite adjusts delta without double-charging key or map overhead.
         tx.with_raw_kv(|raw| raw.put(k1, &v1_grow)).unwrap();
-        let expected =
-            OverlayWriteGuard::staging_entry_bytes(k1.len(), Some(v1_grow.len())).unwrap();
+        let expected = staging_entry_bytes(k1.len(), Some(v1_grow.len())).unwrap();
         assert_eq!(store.budget_stats().used_bytes - tx_baseline, expected);
 
         // Shrinking overwrite releases the excess bytes back to the owner budget.
         tx.with_raw_kv(|raw| raw.put(k1, &v1_shrink)).unwrap();
-        let expected =
-            OverlayWriteGuard::staging_entry_bytes(k1.len(), Some(v1_shrink.len())).unwrap();
+        let expected = staging_entry_bytes(k1.len(), Some(v1_shrink.len())).unwrap();
         assert_eq!(store.budget_stats().used_bytes - tx_baseline, expected);
 
         // Deleting a staged key drops its value charge while retaining tombstone overhead.
         tx.with_raw_kv(|raw| raw.delete(k1)).unwrap();
-        let k1_tombstone = OverlayWriteGuard::staging_entry_bytes(k1.len(), None).unwrap();
+        let k1_tombstone = staging_entry_bytes(k1.len(), None).unwrap();
         assert_eq!(store.budget_stats().used_bytes - tx_baseline, k1_tombstone);
 
         // Deleting an unstaged key reserves tombstone overhead once.
         tx.with_raw_kv(|raw| raw.delete(k2)).unwrap();
-        let k2_tombstone = OverlayWriteGuard::staging_entry_bytes(k2.len(), None).unwrap();
+        let k2_tombstone = staging_entry_bytes(k2.len(), None).unwrap();
         assert_eq!(
             store.budget_stats().used_bytes - tx_baseline,
             k1_tombstone + k2_tombstone
@@ -85,7 +86,7 @@ fn staging_put_overwrite_delete_and_abort_account_exact_budget() {
 
         // Putting over a staged tombstone adds only the new value bytes.
         tx.with_raw_kv(|raw| raw.put(k2, &v2)).unwrap();
-        let k2_put = OverlayWriteGuard::staging_entry_bytes(k2.len(), Some(v2.len())).unwrap();
+        let k2_put = staging_entry_bytes(k2.len(), Some(v2.len())).unwrap();
         assert_eq!(
             store.budget_stats().used_bytes - tx_baseline,
             k1_tombstone + k2_put
@@ -94,6 +95,147 @@ fn staging_put_overwrite_delete_and_abort_account_exact_budget() {
 
     // Abort (drop without commit) releases every staging and view reservation with zero leaks.
     assert_eq!(store.budget_stats().used_bytes, baseline);
+}
+
+#[test]
+fn overwrite_requires_headroom_for_the_full_new_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = test_store(dir.path().join("overwrite-peak.img"), 4 << 20);
+    let baseline = store.budget_stats().used_bytes;
+    let key = b"overwrite";
+
+    // Equal, shrinking and growing replacements each fit the final charge, but
+    // must also fit both live value buffers at the instant of copying.
+    for (old_len, new_len) in [
+        (32 << 10, 32 << 10),
+        (32 << 10, 16 << 10),
+        (16 << 10, 32 << 10),
+    ] {
+        for headroom in [new_len - 1, new_len] {
+            let old = vec![0x11; old_len];
+            let new = vec![0x22; new_len];
+            let guard = store.begin_overlay_write_wait(COMMIT_TIMEOUT).unwrap();
+            let mut writer = OverlayWriter::new(&store, store.snapshot().unwrap(), guard).unwrap();
+            let writer_baseline = store.budget_stats().used_bytes;
+            writer.put(key, &old).unwrap();
+            let after_old = store.budget_stats().used_bytes;
+            let available = store.limits().memory_bytes - after_old;
+            let held = store.reserve_memory(available - headroom).unwrap();
+            let before_replace = store.budget_stats().used_bytes;
+            let result = writer.put(key, &new);
+
+            if headroom < new_len {
+                assert!(matches!(result, Err(Error::ResourceExhausted(_))));
+                assert_eq!(store.budget_stats().used_bytes, before_replace);
+                assert_eq!(
+                    writer
+                        .staged
+                        .entries
+                        .get(key.as_slice())
+                        .unwrap()
+                        .as_deref(),
+                    Some(old.as_slice())
+                );
+                drop(held);
+                assert!(matches!(writer.commit(), Err(Error::Conflict(_))));
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    writer
+                        .staged
+                        .entries
+                        .get(key.as_slice())
+                        .unwrap()
+                        .as_deref(),
+                    Some(new.as_slice())
+                );
+                drop(held);
+                assert_eq!(
+                    store.budget_stats().used_bytes,
+                    writer_baseline + staging_entry_bytes(key.len(), Some(new_len)).unwrap()
+                );
+                drop(writer);
+            }
+            assert_eq!(store.budget_stats().used_bytes, baseline);
+        }
+    }
+}
+
+#[test]
+fn staged_charge_survives_consumed_guard_commit_and_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    for reject in [false, true] {
+        let store = test_store(
+            dir.path().join(format!("commit-boundary-{reject}.img")),
+            4 << 20,
+        );
+        let baseline = store.budget_stats().used_bytes;
+        let key = b"commit-boundary";
+        let value = vec![0xAB; 16 << 10];
+        let charge = staging_entry_bytes(key.len(), Some(value.len())).unwrap();
+        let guard = store.begin_overlay_write_wait(COMMIT_TIMEOUT).unwrap();
+        let mut writer = OverlayWriter::new(&store, store.snapshot().unwrap(), guard).unwrap();
+        writer.put(key, &value).unwrap();
+
+        // Exercise the same commit and cleanup boundary as OverlayWriter::commit.
+        // At this point the staged map is still live, even though commit consumes
+        // the Volume session guard and returns its durability classification.
+        let OverlayWriter {
+            snapshot,
+            overlay_guard,
+            staged,
+            ..
+        } = writer;
+        drop(snapshot);
+        assert_eq!(store.budget_stats().used_bytes, baseline + charge);
+        let held = reject.then(|| {
+            let available = store.limits().memory_bytes - store.budget_stats().used_bytes;
+            store.reserve_memory(available - 4096).unwrap()
+        });
+        let before_commit = store.budget_stats().used_bytes;
+        let wal_before = store.overlay_wal_used_bytes().unwrap();
+
+        let result = staged.commit_kv_ops(overlay_guard);
+        if reject {
+            assert!(matches!(
+                result,
+                Err(KvCommitFailure::RejectedBeforeDurability(
+                    Error::ResourceExhausted(_)
+                ))
+            ));
+            assert_eq!(store.overlay_wal_used_bytes().unwrap(), wal_before);
+            assert_eq!(store.overlay_pending_bytes(), 0);
+        } else {
+            result.unwrap();
+            assert!(store.overlay_wal_used_bytes().unwrap() > wal_before);
+            assert_eq!(store.overlay_pending_bytes(), charge);
+        }
+
+        // Inspect usage BEFORE dropping staged: a lease tied to the consumed
+        // session would already have released charge bytes here on both paths.
+        let committed = store.overlay_pending_bytes();
+        assert_eq!(store.budget_stats().used_bytes, before_commit + committed);
+        assert_eq!(
+            staged.entries.get(key.as_slice()).unwrap().as_deref(),
+            Some(value.as_slice())
+        );
+        drop(staged);
+        assert_eq!(
+            store.budget_stats().used_bytes,
+            before_commit + committed - charge
+        );
+        drop(held);
+
+        let snap = store.snapshot().unwrap();
+        if reject {
+            assert!(snap.get(key).unwrap().is_none());
+        } else {
+            assert_eq!(snap.get(key).unwrap().unwrap().as_slice(), value.as_slice());
+        }
+        drop(snap);
+        store.flush_delta_overlay().unwrap();
+        assert_eq!(store.budget_stats().used_bytes, baseline);
+    }
 }
 
 #[test]

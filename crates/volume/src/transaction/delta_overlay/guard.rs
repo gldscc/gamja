@@ -47,29 +47,6 @@ pub(super) fn validate_and_measure_ops(
 }
 
 impl<'a> OverlayWriteGuard<'a> {
-    /// Canonical per-entry staging memory charge (key + optional value + map node overhead).
-    pub fn staging_entry_bytes(key_len: usize, value_len: Option<usize>) -> Result<usize> {
-        super::ENTRY_OVERHEAD_BYTES
-            .checked_add(key_len)
-            .and_then(|bytes| bytes.checked_add(value_len.unwrap_or(0)))
-            .ok_or_else(crate::budget::exhausted)
-    }
-
-    /// Bytes currently reserved in this session guard's staging memory lease.
-    pub fn staging_bytes(&self) -> usize {
-        self.staging_lease.bytes()
-    }
-
-    /// Resize this session guard's staging memory lease against the Volume owner's budget.
-    pub fn resize_staging_lease(&mut self, bytes: usize) -> Result<()> {
-        if !self.active {
-            return Err(Error::InvalidArgument(
-                "overlay write guard is inactive".into(),
-            ));
-        }
-        self.staging_lease.resize(bytes)
-    }
-
     /// Commits staged KV operations using this active overlay session guard (without re-waiting
     /// on CoW writers), transparently upgrading to an exclusive CoW `Transaction` when the batch
     /// exceeds the formatted overlay WAL lane ([`overlay_wal::max_batch_body_len`]).

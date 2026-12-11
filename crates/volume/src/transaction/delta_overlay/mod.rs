@@ -174,8 +174,19 @@ pub(crate) fn default_flush_threshold_bytes(limits: &Limits) -> usize {
     (limits.memory_bytes / 16).clamp(64 * 1024, 16 * 1024 * 1024)
 }
 
+/// Canonical per-entry staging charge: key, optional value and map entry overhead.
+pub fn staging_entry_bytes(key_len: usize, value_len: Option<usize>) -> Result<usize> {
+    checked_entry_charge(key_len, value_len).ok_or_else(crate::budget::exhausted)
+}
+
+fn checked_entry_charge(key_len: usize, value_len: Option<usize>) -> Option<usize> {
+    ENTRY_OVERHEAD_BYTES
+        .checked_add(key_len)?
+        .checked_add(value_len.unwrap_or(0))
+}
+
 pub(super) fn entry_charge(key_len: usize, value: Option<&[u8]>) -> usize {
-    ENTRY_OVERHEAD_BYTES + key_len + value.map_or(0, <[u8]>::len)
+    checked_entry_charge(key_len, value.map(<[u8]>::len)).unwrap_or(usize::MAX)
 }
 
 pub(super) type OverlayMap = BTreeMap<Arc<[u8]>, Option<Arc<[u8]>>>;

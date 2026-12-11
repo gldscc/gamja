@@ -133,7 +133,7 @@ impl Database {
             .map_err(|_| Error::Conflict("native database shard write lock poisoned".into()))?;
         let overlay_guard = self.store.begin_overlay_write_wait(NATIVE_WRITE_WAIT)?;
         let snapshot = self.store.snapshot()?;
-        let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard);
+        let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard)?;
         Ok(WriteTransaction {
             writer: Box::new(RawWriter::new(WriterParts {
                 backend: WriterBackend::Overlay(overlay),
@@ -155,7 +155,7 @@ impl Database {
             .map_err(|_| Error::Conflict("native database write lock poisoned".into()))?;
         let overlay_guard = self.store.begin_overlay_write_wait(NATIVE_WRITE_WAIT)?;
         let snapshot = self.store.snapshot()?;
-        let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard);
+        let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard)?;
         Ok(WriteTransaction {
             writer: Box::new(RawWriter::new(WriterParts {
                 backend: WriterBackend::Overlay(overlay),
