@@ -373,6 +373,43 @@ pub struct ListMessageMoveTasksResp {
     pub results: Vec<MessageMoveTaskInfo>,
 }
 
+/// Internal non-destructive cursor-paginated queue inspection request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekMessagesReq {
+    pub queue_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_number_of_messages: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One non-destructively inspected queue message together with its opaque position cursor.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekedSqsMessage {
+    pub cursor: String,
+    pub message: SqsMessage,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekMessagesResp {
+    pub messages: Vec<PeekedSqsMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Internal race-safe deletion of a previously peeked message by exact cursor and `message_id`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteMessageByCursorReq {
+    pub queue_url: String,
+    pub cursor: String,
+    pub message_id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteMessageByCursorResp {
+    pub deleted: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueAuthzInfo {
     pub queue_arn: String,

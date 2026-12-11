@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use contracts::table::{
-    ConditionExpr, PlatformTableClient, PutItemReq, ReturnValues, TableId, TableKey,
-    TransactWriteAction, TransactWriteReq,
+    AttributeValue, ConditionExpr, Item, PlatformTableClient, PutItemReq, ReturnValues, TableId,
+    TableKey, TransactWriteAction, TransactWriteReq,
     platform_specs::{
         function_aliases_spec, function_event_invoke_configs_spec,
         function_event_source_mapping_claims_spec, function_event_source_mappings_spec,
@@ -14,7 +14,9 @@ use contracts::table::{
     },
 };
 
+pub(super) use super::children::FunctionKey;
 use super::{
+    invocations::{FUNCTION_INSTANCE_ID_ATTR, InFlightBlockingGate},
     rows::{Row, RowTable, conflict, not_found, retry_item_lock},
     service_error,
 };
@@ -40,54 +42,7 @@ pub struct PlatformFunctionMetadataStore {
     pub(super) event_source_mapping_claims: RowTable,
     pub(super) policies: RowTable,
     pub(super) invocations_table_id: TableId,
-}
-
-pub(super) struct FunctionKey {
-    pub namespace: String,
-    pub name: String,
-    pub child_partition: String,
-}
-
-impl FunctionKey {
-    pub(super) fn new(namespace: &str, name: &str) -> Self {
-        Self {
-            namespace: namespace.into(),
-            name: name.into(),
-            child_partition: format!("{namespace}/{name}"),
-        }
-    }
-
-    pub fn parent(&self, store: &PlatformFunctionMetadataStore) -> TableKey {
-        store.functions.key(&self.namespace, &self.name)
-    }
-
-    pub fn version(&self, store: &PlatformFunctionMetadataStore, version: u64) -> TableKey {
-        store
-            .versions
-            .key(&self.child_partition, &version_key(version))
-    }
-
-    pub fn alias(&self, store: &PlatformFunctionMetadataStore, alias: &str) -> TableKey {
-        store.aliases.key(&self.child_partition, alias)
-    }
-
-    pub fn event_invoke_config(
-        &self,
-        store: &PlatformFunctionMetadataStore,
-        qualifier: &str,
-    ) -> TableKey {
-        store
-            .event_invoke_configs
-            .key(&self.child_partition, qualifier)
-    }
-
-    pub fn policy(&self, store: &PlatformFunctionMetadataStore, qualifier: &str) -> TableKey {
-        store.policies.key(&self.child_partition, qualifier)
-    }
-}
-
-fn version_key(version: u64) -> String {
-    format!("{version:020}")
+    pub(super) invocation_write_gate: Arc<InFlightBlockingGate>,
 }
 
 impl PlatformFunctionMetadataStore {
@@ -106,8 +61,22 @@ impl PlatformFunctionMetadataStore {
             invocations_table_id: client
                 .ensure_table(&function_invocations_spec())
                 .map_err(service_error)?,
+            invocation_write_gate: Arc::new(InFlightBlockingGate::default()),
             client,
         })
+    }
+
+    pub(super) fn function_item(
+        &self,
+        key: TableKey,
+        record: &FunctionRecord,
+    ) -> FunctionResult<Item> {
+        let mut item = self.functions.item(key, record, &record.revision_id)?;
+        item.insert(
+            FUNCTION_INSTANCE_ID_ATTR.into(),
+            AttributeValue::S(record.instance_id.clone()),
+        );
+        Ok(item)
     }
 
     pub(super) async fn blocking<T: Send + 'static>(
@@ -139,9 +108,7 @@ impl PlatformFunctionMetadataStore {
     ) -> FunctionResult<TransactWriteAction> {
         Ok(TransactWriteAction::Put {
             table_id: self.functions.id,
-            item: self
-                .functions
-                .item(key.parent(self), next, &next.revision_id)?,
+            item: self.function_item(key.parent(self), next)?,
             condition: Some(previous.cas(&previous.record.revision_id)),
         })
     }
@@ -202,9 +169,7 @@ impl PlatformFunctionMetadataStore {
             }
             let mut record = previous.record.clone();
             let result = transition(&mut record)?;
-            let item = self
-                .functions
-                .item(key.parent(self), &record, &record.revision_id)?;
+            let item = self.function_item(key.parent(self), &record)?;
             let committed = self.put(
                 &self.functions,
                 item,
@@ -219,13 +184,9 @@ impl PlatformFunctionMetadataStore {
 impl FunctionMetadataStore for PlatformFunctionMetadataStore {
     async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()> {
         self.blocking(move |store| {
-            let table = &store.functions;
-            let item = table.item(
-                table.key(&record.namespace, &record.name),
-                &record,
-                &record.revision_id,
-            )?;
-            if store.put(table, item, table.existence(false))? {
+            let key = store.functions.key(&record.namespace, &record.name);
+            let item = store.function_item(key, &record)?;
+            if store.put(&store.functions, item, store.functions.existence(false))? {
                 Ok(())
             } else {
                 Err(conflict("Function", &record.name))
@@ -290,6 +251,8 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
                     function_name: key.name.clone(),
                     deleted_blob_keys: vec![previous.record.code.blob_key.clone()],
                     versions: Vec::new(),
+                    deleted_instance_id: None,
+                    deleted_invocation_partition: None,
                 };
                 Ok(store
                     .transact(
@@ -379,7 +342,7 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         max_items: usize,
     ) -> FunctionResult<Page<FunctionVersionRecord>> {
         let key = FunctionKey::new(namespace, name);
-        let marker = marker.map(version_key);
+        let marker = marker.map(|v| format!("{v:020}"));
         self.blocking(move |store| {
             store.require_function(&key)?;
             store.versions.page(
@@ -542,6 +505,12 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
 
     async fn ack_cleanup(&self, id: &str) -> FunctionResult<()> {
         self.remove_cleanup(id).await
+    }
+
+    async fn purge_invocation_partition(&self, partition: &str) -> FunctionResult<bool> {
+        let partition = partition.to_owned();
+        self.blocking(move |store| store.purge_invocation_partition_sync(&partition))
+            .await
     }
 
     async fn put_event_invoke_config(

@@ -35,7 +35,7 @@ pub struct Page<T> {
     pub has_more: bool,
 }
 
-/// Durable intent to reclaim bundles after the metadata transition becomes visible.
+/// Durable intent to reclaim bundles and deleted function invocation rows.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CleanupIntent {
     pub id: String,
@@ -43,6 +43,10 @@ pub struct CleanupIntent {
     pub function_name: String,
     pub deleted_blob_keys: Vec<String>,
     pub versions: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_invocation_partition: Option<String>,
 }
 
 /// Durable function, version, alias, and tag metadata.
@@ -194,8 +198,14 @@ pub trait FunctionMetadataStore:
     /// Check whether any of the targeted rows still references an intent's code.
     async fn cleanup_ready(&self, intent: &CleanupIntent) -> FunctionResult<bool>;
 
-    /// Acknowledge an intent only after successful idempotent object deletion.
+    /// Acknowledge an intent only after successful idempotent object and invocation deletion.
     async fn ack_cleanup(&self, id: &str) -> FunctionResult<()>;
+
+    /// Delete one bounded pass of invocation rows belonging to a deleted function's
+    /// `deleted_invocation_partition`. Returns `Ok(true)` if additional rows remain to be purged.
+    async fn purge_invocation_partition(&self, _partition: &str) -> FunctionResult<bool> {
+        Ok(false)
+    }
 
     /// Upsert an async event invoke config for `(namespace, function_name, qualifier)`.
     /// Returns `ResourceNotFound` if the target function or qualifier does not exist.
@@ -585,14 +595,12 @@ impl RuntimePolicyConfig {
             if bounds.contains(&value) {
                 return Ok(());
             }
-            Err(model::Error::InvalidArgument(
-                format!(
-                    "{name} must be between {} and {}",
-                    bounds.start(),
-                    bounds.end()
-                )
-                .into(),
-            ))
+            let msg = format!(
+                "{name} must be between {} and {}",
+                bounds.start(),
+                bounds.end()
+            );
+            Err(model::Error::InvalidArgument(msg.into()))
         }
         check("max_isolates", self.max_isolates, 1..=256)?;
         check("max_memory_mb", self.max_memory_mb, MIN_MEMORY_MB..=10_240)?;

@@ -131,6 +131,9 @@ pub struct FunctionRecord {
     /// `revision_id` left by the last publish. While it still equals `revision_id`, `$LATEST` is
     /// unchanged since `last_version`.
     pub published_revision_id: Option<String>,
+    /// Immutable unique generation assigned at `CreateFunction` to fence cross-replica
+    /// delete-and-recreate races for invocation records.
+    pub instance_id: String,
 }
 
 /// Immutable published version, keyed by `(namespace, name, version)`.
@@ -143,6 +146,7 @@ pub struct FunctionVersionRecord {
     pub code: CodeArtifact,
     pub revision_id: String,
     pub last_modified_ms: u64,
+    pub function_instance_id: String,
 }
 
 /// Named pointer to a version, keyed by `(namespace, function_name, name)`.
@@ -305,6 +309,7 @@ impl InvocationSource {
 pub struct InvocationRecord {
     pub namespace: String,
     pub function_name: String,
+    pub function_instance_id: String,
     pub started_ms: u64,
     pub request_id: String,
     pub status: InvocationStatus,
@@ -327,6 +332,8 @@ pub struct AsyncInvocationEnvelope {
     pub function_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qualifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_instance_id: Option<String>,
     /// Validated UTF-8 JSON event payload (`<= 256 KiB`).
     pub payload: String,
     pub enqueued_at_ms: u64,
@@ -408,6 +415,7 @@ impl FunctionRecord {
             code: publish.code,
             revision_id: publish.version_revision_id,
             last_modified_ms: publish.last_modified_ms,
+            function_instance_id: self.instance_id.clone(),
         })
     }
 

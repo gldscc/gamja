@@ -1,5 +1,6 @@
 //! Live stateless `gamja-gw-function` runtime (`:8087` HTTP/1.1 + `:9090` probes).
 
+mod async_destination;
 mod async_worker;
 mod handler;
 mod id_vault;

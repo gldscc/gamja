@@ -346,6 +346,7 @@ async fn seed_function(store: &PlatformFunctionMetadataStore, name: &str) {
             last_modified_ms: model::time::now_ms(),
             last_version: 0,
             published_revision_id: None,
+            instance_id: format!("inst-{name}"),
         })
         .await
         .unwrap();

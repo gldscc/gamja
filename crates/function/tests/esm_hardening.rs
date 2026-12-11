@@ -342,6 +342,7 @@ fn sample_fn_record(name: &str, role_arn: &str, timeout_secs: u32) -> FunctionRe
         last_version: 0,
         published_revision_id: None,
         last_modified_ms: now_ms(),
+        instance_id: format!("inst-{name}"),
     }
 }
 

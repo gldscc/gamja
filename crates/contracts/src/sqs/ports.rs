@@ -2,19 +2,20 @@
 //! and the storage-side `crates/sqs` engine over `:7000` `/v1/sqs/*`.
 
 use super::{
-    error::SqsResult,
+    error::{SqsError, SqsResult},
     types::{
         AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
         ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
         ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq,
-        DeleteMessageBatchResp, DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq,
-        GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq,
+        DeleteMessageBatchResp, DeleteMessageByCursorReq, DeleteMessageByCursorResp,
+        DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
+        GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq,
         ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq, ListMessageMoveTasksResp,
-        ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp, PurgeQueueReq,
-        QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq,
-        SendMessageBatchReq, SendMessageBatchResp, SendMessageReq, SendMessageResp,
-        SetQueueAttributesReq, StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq,
-        UntagQueueReq,
+        ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp, PeekMessagesReq,
+        PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp,
+        RemovePermissionReq, SendMessageBatchReq, SendMessageBatchResp, SendMessageReq,
+        SendMessageResp, SetQueueAttributesReq, StartMessageMoveTaskReq, StartMessageMoveTaskResp,
+        TagQueueReq, UntagQueueReq,
     },
 };
 use std::{future::Future, pin::Pin};
@@ -84,4 +85,27 @@ pub trait SqsPort: Send + Sync {
 
     /// Resolve a queue's ARN, owning namespace, and IAM resource policy for gateway authorization.
     fn get_queue_authz_info<'a>(&'a self, queue_url: &'a str) -> SqsFuture<'a, QueueAuthzInfo>;
+
+    /// Non-destructively scan durable messages in monotonic `(cell, seq)` cursor order without
+    /// modifying visibility timeouts or receive counts. Restricted to internal system callers.
+    fn peek_messages<'a>(&'a self, _req: &'a PeekMessagesReq) -> SqsFuture<'a, PeekMessagesResp> {
+        Box::pin(async {
+            Err(SqsError::internal(
+                "peek_messages is not implemented by this SqsPort",
+            ))
+        })
+    }
+
+    /// Race-safely delete one previously peeked message by exact `(cell, seq)` cursor and
+    /// `message_id` without modifying visibility of any other message. Restricted to internal callers.
+    fn delete_message_by_cursor<'a>(
+        &'a self,
+        _req: &'a DeleteMessageByCursorReq,
+    ) -> SqsFuture<'a, DeleteMessageByCursorResp> {
+        Box::pin(async {
+            Err(SqsError::internal(
+                "delete_message_by_cursor is not implemented by this SqsPort",
+            ))
+        })
+    }
 }

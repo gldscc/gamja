@@ -4,10 +4,11 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use contracts::sqs::{
-    ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, FUNCTION_ASYNC_QUEUE_NAME,
-    FUNCTION_DLQ_QUEUE_NAME, MAX_VISIBILITY_TIMEOUT_SECS, ReceiveMessageReq,
-    SYSTEM_QUEUE_NAMESPACE, SendMessageReq, SqsPort, StartMessageMoveTaskReq,
-    function_account_dlq_queue_name, queue_gamja_arn,
+    ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageByCursorReq, DeleteMessageReq,
+    FUNCTION_ASYNC_QUEUE_NAME, FUNCTION_DLQ_QUEUE_NAME, GetQueueUrlReq,
+    MAX_VISIBILITY_TIMEOUT_SECS, PeekMessagesReq, ReceiveMessageReq, SYSTEM_QUEUE_NAMESPACE,
+    SendMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsPort,
+    StartMessageMoveTaskReq, function_account_dlq_queue_name, queue_gamja_arn,
 };
 use model::{cache::ClockCache, time::now_ms};
 use parking_lot::Mutex;
@@ -20,7 +21,7 @@ use crate::{
         RedriveDeadLettersResponse,
     },
     ports::{AsyncInvocationDelivery, AsyncInvocationQueue},
-    record::AsyncInvocationEnvelope,
+    record::{AsyncInvocationEnvelope, DeadLetterFailure, FailureSource},
 };
 
 /// Internal SQS namespace isolating `_gamja.function.*` queues from tenant queues.
@@ -36,23 +37,70 @@ const DLQ_RETENTION_SECS: &str = "1209600";
 const ASYNC_QUEUE_REDRIVE_MAX_RECEIVE_COUNT: u32 = 100;
 /// Bounded cache size for lazily created per-account DLQ `(queue_url, queue_arn)` entries.
 const ACCOUNT_DLQ_CACHE_CAPACITY: usize = 4_096;
-/// Safety upper bound on messages scanned in one `ListDeadLetters` / filtered `RedriveDeadLetters` call.
+/// Safety upper bound on raw messages scanned per `ListDeadLetters` / `drain_safety_net_dlq` pass.
 const MAX_DLQ_SCAN_MESSAGES: usize = 1_000;
+/// Upper bound on raw messages scanned per filtered/capped `RedriveDeadLetters` pass.
+const MAX_DLQ_REDRIVE_SCAN_MESSAGES: usize = 10_000;
+/// Upper bound per `peek_messages` RPC batch.
+const PEEK_BATCH_SIZE: u32 = 100;
 
 /// [`AsyncInvocationQueue`] and [`DeadLetterQueue`] backed by Gamja's internal SQS engine
-/// (`_gamja.function.async` and per-account `_gamja.function.dlq.<account>`).
+/// (`_gamja.function.async`, safety-net `_gamja.function.dlq`, and per-account
+/// `_gamja.function.dlq.<account>`).
 #[derive(Clone)]
 pub struct SqsAsyncInvocationQueue {
     sqs: Arc<dyn SqsPort>,
     region: String,
     queue_url: String,
     async_queue_arn: String,
+    system_dlq_url: String,
     account_dlqs: Arc<Mutex<ClockCache<String, (String, String)>>>,
+}
+
+async fn ensure_queue_with_attributes(
+    sqs: &dyn SqsPort,
+    queue_name: &str,
+    attributes: BTreeMap<String, String>,
+) -> FunctionResult<String> {
+    match sqs
+        .create_queue(&CreateQueueReq {
+            namespace: FUNCTION_INTERNAL_SQS_NAMESPACE.into(),
+            queue_name: queue_name.into(),
+            attributes: attributes.clone(),
+            tags: BTreeMap::new(),
+        })
+        .await
+    {
+        Ok(resp) => Ok(resp.queue_url),
+        Err(SqsError {
+            code: SqsErrorCode::QueueNameExists,
+            ..
+        }) => {
+            let url = sqs
+                .get_queue_url(&GetQueueUrlReq {
+                    namespace: FUNCTION_INTERNAL_SQS_NAMESPACE.into(),
+                    queue_name: queue_name.into(),
+                    queue_owner_aws_account_id: None,
+                })
+                .await
+                .map_err(service_error)?
+                .queue_url;
+            sqs.set_queue_attributes(&SetQueueAttributesReq {
+                queue_url: url.clone(),
+                attributes,
+            })
+            .await
+            .map_err(service_error)?;
+            Ok(url)
+        }
+        Err(err) => Err(service_error(err)),
+    }
 }
 
 impl SqsAsyncInvocationQueue {
     /// Ensure `_gamja.function.dlq` and `_gamja.function.async` (with `RedrivePolicy` to
-    /// `_gamja.function.dlq`) exist via [`SqsPort`] and return a queue handle.
+    /// `_gamja.function.dlq`) exist with the required attributes via [`SqsPort`].
+    /// Upgrades pre-existing queues in place via `GetQueueUrl` + `SetQueueAttributes`.
     pub async fn ensure(sqs: Arc<dyn SqsPort>, region: impl Into<String>) -> FunctionResult<Self> {
         let region = region.into();
         let mut dlq_attrs = BTreeMap::new();
@@ -61,14 +109,8 @@ impl SqsAsyncInvocationQueue {
             ASYNC_QUEUE_MAX_MESSAGE_SIZE.into(),
         );
         dlq_attrs.insert("MessageRetentionPeriod".into(), DLQ_RETENTION_SECS.into());
-        sqs.create_queue(&CreateQueueReq {
-            namespace: FUNCTION_INTERNAL_SQS_NAMESPACE.into(),
-            queue_name: FUNCTION_DLQ_QUEUE_NAME.into(),
-            attributes: dlq_attrs,
-            tags: BTreeMap::new(),
-        })
-        .await
-        .map_err(service_error)?;
+        let system_dlq_url =
+            ensure_queue_with_attributes(sqs.as_ref(), FUNCTION_DLQ_QUEUE_NAME, dlq_attrs).await?;
 
         let system_dlq_arn = queue_gamja_arn(
             &region,
@@ -91,15 +133,9 @@ impl SqsAsyncInvocationQueue {
             ASYNC_QUEUE_RETENTION_SECS.into(),
         );
         attributes.insert("RedrivePolicy".into(), redrive_policy);
-        let resp = sqs
-            .create_queue(&CreateQueueReq {
-                namespace: FUNCTION_INTERNAL_SQS_NAMESPACE.into(),
-                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
-                attributes,
-                tags: BTreeMap::new(),
-            })
-            .await
-            .map_err(service_error)?;
+        let queue_url =
+            ensure_queue_with_attributes(sqs.as_ref(), FUNCTION_ASYNC_QUEUE_NAME, attributes)
+                .await?;
         let async_queue_arn = queue_gamja_arn(
             &region,
             FUNCTION_INTERNAL_SQS_NAMESPACE,
@@ -108,14 +144,19 @@ impl SqsAsyncInvocationQueue {
         Ok(Self {
             sqs,
             region,
-            queue_url: resp.queue_url,
+            queue_url,
             async_queue_arn,
+            system_dlq_url,
             account_dlqs: Arc::new(Mutex::new(ClockCache::new(ACCOUNT_DLQ_CACHE_CAPACITY))),
         })
     }
 
     pub fn queue_url(&self) -> &str {
         &self.queue_url
+    }
+
+    pub fn system_dlq_url(&self) -> &str {
+        &self.system_dlq_url
     }
 
     /// Lazily create (or return cached) per-account default DLQ `_gamja.function.dlq.<namespace>`.
@@ -130,18 +171,10 @@ impl SqsAsyncInvocationQueue {
             ASYNC_QUEUE_MAX_MESSAGE_SIZE.into(),
         );
         attributes.insert("MessageRetentionPeriod".into(), DLQ_RETENTION_SECS.into());
-        let resp = self
-            .sqs
-            .create_queue(&CreateQueueReq {
-                namespace: FUNCTION_INTERNAL_SQS_NAMESPACE.into(),
-                queue_name: queue_name.clone(),
-                attributes,
-                tags: BTreeMap::new(),
-            })
-            .await
-            .map_err(service_error)?;
+        let queue_url =
+            ensure_queue_with_attributes(self.sqs.as_ref(), &queue_name, attributes).await?;
         let arn = queue_gamja_arn(&self.region, FUNCTION_INTERNAL_SQS_NAMESPACE, &queue_name);
-        let entry = (resp.queue_url, arn);
+        let entry = (queue_url, arn);
         self.account_dlqs
             .lock()
             .insert(namespace.to_owned(), entry.clone());
@@ -159,6 +192,104 @@ impl SqsAsyncInvocationQueue {
                 })
                 .await;
         }
+    }
+
+    async fn drain_safety_net_dlq_impl(&self, max_messages: usize) -> FunctionResult<u64> {
+        let cap = max_messages.max(1);
+        let mut drained = 0u64;
+        let mut scanned = 0usize;
+        while scanned < cap {
+            let batch_size = (cap - scanned).clamp(1, 10) as u32;
+            let resp = self
+                .sqs
+                .receive_message(&ReceiveMessageReq {
+                    queue_url: self.system_dlq_url.clone(),
+                    max_number_of_messages: Some(batch_size),
+                    visibility_timeout: Some(30),
+                    wait_time_seconds: Some(0),
+                    attribute_names: vec![
+                        "ApproximateReceiveCount".into(),
+                        "SentTimestamp".into(),
+                        "ApproximateFirstReceiveTimestamp".into(),
+                    ],
+                    ..Default::default()
+                })
+                .await
+                .map_err(service_error)?;
+            if resp.messages.is_empty() {
+                break;
+            }
+            let mut msgs = resp.messages.into_iter();
+            while let Some(msg) = msgs.next() {
+                scanned += 1;
+                let mut envelope = match serde_json::from_str::<AsyncInvocationEnvelope>(&msg.body)
+                {
+                    Ok(env) => env,
+                    Err(err) => {
+                        model::log::error(
+                            "function",
+                            "dropping malformed message from internal safety-net DLQ",
+                            &[
+                                model::log::Field::str("message_id", &msg.message_id),
+                                model::log::Field::display("error", &err),
+                            ],
+                        );
+                        let _ = self
+                            .sqs
+                            .delete_message(&DeleteMessageReq {
+                                queue_url: self.system_dlq_url.clone(),
+                                receipt_handle: msg.receipt_handle,
+                            })
+                            .await;
+                        continue;
+                    }
+                };
+                if envelope.failure.is_none() {
+                    let first_receive_ms = msg
+                        .attributes
+                        .get("ApproximateFirstReceiveTimestamp")
+                        .and_then(|v| v.parse::<u64>().ok());
+                    let attempts = envelope.attempt.max(ASYNC_QUEUE_REDRIVE_MAX_RECEIVE_COUNT);
+                    envelope.failure = Some(DeadLetterFailure {
+                        attempts,
+                        last_error_type: "MaxReceiveCountExceeded".to_owned(),
+                        last_error_message: format!(
+                            "Async invocation exceeded internal queue safety-net maxReceiveCount ({ASYNC_QUEUE_REDRIVE_MAX_RECEIVE_COUNT}) and was moved to the system DLQ"
+                        ),
+                        first_attempt_ms: envelope
+                            .first_attempt_ms
+                            .or(first_receive_ms)
+                            .unwrap_or(envelope.enqueued_at_ms),
+                        last_attempt_ms: now_ms(),
+                        source: FailureSource::Async,
+                    });
+                }
+                let target_ns = envelope.namespace.clone();
+                if let Err(err) = self.enqueue_dead_letter(&target_ns, envelope).await {
+                    let mut restore = vec![msg.receipt_handle];
+                    restore.extend(msgs.map(|m| m.receipt_handle));
+                    self.restore_visibility(&self.system_dlq_url, &restore)
+                        .await;
+                    return Err(err);
+                }
+                if let Err(err) = self
+                    .sqs
+                    .delete_message(&DeleteMessageReq {
+                        queue_url: self.system_dlq_url.clone(),
+                        receipt_handle: msg.receipt_handle,
+                    })
+                    .await
+                {
+                    model::log::warn(
+                        "function",
+                        "failed to delete safety-net DLQ message after account DLQ enqueue",
+                        &[model::log::Field::display("error", &err)],
+                    );
+                }
+                drained += 1;
+            }
+        }
+        Ok(drained)
     }
 }
 
@@ -190,7 +321,11 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
                 max_number_of_messages: Some(max_messages.clamp(1, 10) as u32),
                 visibility_timeout: Some(visibility_timeout_secs.min(MAX_VISIBILITY_TIMEOUT_SECS)),
                 wait_time_seconds: Some(wait_time_secs.min(20)),
-                attribute_names: vec!["ApproximateReceiveCount".into(), "SentTimestamp".into()],
+                attribute_names: vec![
+                    "ApproximateReceiveCount".into(),
+                    "SentTimestamp".into(),
+                    "ApproximateFirstReceiveTimestamp".into(),
+                ],
                 ..Default::default()
             })
             .await
@@ -205,6 +340,10 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
                         .get("ApproximateReceiveCount")
                         .and_then(|v| v.parse::<u32>().ok())
                         .unwrap_or(1);
+                    let first_receive_ms = msg
+                        .attributes
+                        .get("ApproximateFirstReceiveTimestamp")
+                        .and_then(|v| v.parse::<u64>().ok());
                     envelope.attempt = receive_count.saturating_sub(1);
                     if envelope.failure.is_some() {
                         // Moved back from DLQ via SQS StartMessageMoveTask: start a fresh lifecycle.
@@ -214,8 +353,11 @@ impl AsyncInvocationQueue for SqsAsyncInvocationQueue {
                             .and_then(|v| v.parse::<u64>().ok())
                             .unwrap_or_else(now_ms);
                         envelope.enqueued_at_ms = sent_ms;
-                        envelope.first_attempt_ms = None;
+                        envelope.first_attempt_ms = first_receive_ms;
                         envelope.failure = None;
+                        envelope.function_instance_id = None;
+                    } else if envelope.first_attempt_ms.is_none() {
+                        envelope.first_attempt_ms = first_receive_ms;
                     }
                     deliveries.push(AsyncInvocationDelivery {
                         receipt_handle: msg.receipt_handle,
@@ -287,45 +429,43 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
         page: Option<&str>,
         page_size: usize,
     ) -> FunctionResult<ListDeadLettersResponse> {
-        let offset = match page {
-            None | Some("") => 0usize,
-            Some(raw) => raw
-                .parse::<usize>()
-                .map_err(|_| FunctionError::invalid("Invalid 'page' token"))?,
-        };
+        let _ = self.drain_safety_net_dlq_impl(MAX_DLQ_SCAN_MESSAGES).await;
         let limit = page_size.clamp(1, MAX_DLQ_PAGE_SIZE);
         let (dlq_url, _) = self.ensure_account_dlq(namespace).await?;
 
-        let mut received_handles = Vec::new();
-        let mut matched = Vec::new();
+        let mut cursor = page.filter(|s| !s.is_empty()).map(str::to_owned);
+        let mut dead_letters = Vec::with_capacity(limit);
         let mut scanned = 0usize;
-        let needed = offset.saturating_add(limit).saturating_add(1);
 
-        while scanned < MAX_DLQ_SCAN_MESSAGES && matched.len() < needed {
-            let batch_size = (MAX_DLQ_SCAN_MESSAGES - scanned).clamp(1, 10) as u32;
+        while scanned < MAX_DLQ_SCAN_MESSAGES && dead_letters.len() < limit {
+            let batch_size = (MAX_DLQ_SCAN_MESSAGES - scanned).min(PEEK_BATCH_SIZE as usize) as u32;
             let resp = self
                 .sqs
-                .receive_message(&ReceiveMessageReq {
+                .peek_messages(&PeekMessagesReq {
                     queue_url: dlq_url.clone(),
                     max_number_of_messages: Some(batch_size),
-                    visibility_timeout: Some(30),
-                    wait_time_seconds: Some(0),
-                    ..Default::default()
+                    cursor: cursor.clone(),
                 })
-                .await;
-            let resp = match resp {
-                Ok(resp) => resp,
-                Err(err) => {
-                    self.restore_visibility(&dlq_url, &received_handles).await;
-                    return Err(service_error(err));
-                }
-            };
+                .await
+                .map_err(|err| match err.code {
+                    SqsErrorCode::InvalidParameterValue => {
+                        FunctionError::invalid("Invalid 'page' token")
+                    }
+                    _ => service_error(err),
+                })?;
             if resp.messages.is_empty() {
-                break;
+                return Ok(ListDeadLettersResponse {
+                    dead_letters,
+                    next_page: None,
+                });
             }
-            for msg in resp.messages {
+            let batch_len = resp.messages.len();
+            let batch_has_more = resp.next_cursor.is_some();
+            for (idx, peeked) in resp.messages.into_iter().enumerate() {
                 scanned += 1;
-                received_handles.push(msg.receipt_handle);
+                let entry_cursor = peeked.cursor;
+                cursor = Some(entry_cursor.clone());
+                let msg = peeked.message;
                 let Ok(envelope) = serde_json::from_str::<AsyncInvocationEnvelope>(&msg.body)
                 else {
                     continue;
@@ -335,7 +475,7 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
                 {
                     continue;
                 }
-                matched.push(DeadLetterSummary {
+                dead_letters.push(DeadLetterSummary {
                     message_id: msg.message_id,
                     request_id: envelope.request_id,
                     function_name: envelope.function_name,
@@ -343,17 +483,27 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
                     enqueued_at_ms: envelope.enqueued_at_ms,
                     failure: envelope.failure,
                 });
+                if dead_letters.len() >= limit {
+                    let has_more = idx + 1 < batch_len || batch_has_more;
+                    return Ok(ListDeadLettersResponse {
+                        dead_letters,
+                        next_page: has_more.then_some(entry_cursor),
+                    });
+                }
+            }
+            if !batch_has_more {
+                return Ok(ListDeadLettersResponse {
+                    dead_letters,
+                    next_page: None,
+                });
             }
         }
-        self.restore_visibility(&dlq_url, &received_handles).await;
 
-        let has_more = matched.len() > offset.saturating_add(limit);
-        let dead_letters: Vec<DeadLetterSummary> =
-            matched.into_iter().skip(offset).take(limit).collect();
-        let next_page = has_more.then(|| (offset + dead_letters.len()).to_string());
+        // Scan budget hit with additional messages remaining in the queue: emit a resume cursor so
+        // callers scanning filtered backlogs larger than `MAX_DLQ_SCAN_MESSAGES` never truncate.
         Ok(ListDeadLettersResponse {
             dead_letters,
-            next_page,
+            next_page: cursor,
         })
     }
 
@@ -366,6 +516,7 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
         if max_messages == Some(0) {
             return Err(FunctionError::invalid("max_messages must be at least 1"));
         }
+        let _ = self.drain_safety_net_dlq_impl(MAX_DLQ_SCAN_MESSAGES).await;
         let (dlq_url, dlq_arn) = self.ensure_account_dlq(namespace).await?;
 
         // Unfiltered and uncapped redrive delegates directly to SQS StartMessageMoveTask.
@@ -385,82 +536,84 @@ impl DeadLetterQueue for SqsAsyncInvocationQueue {
             });
         }
 
-        // Filtered or capped redrive: receive, re-enqueue matching messages, delete ONLY after re-enqueue.
-        let limit = max_messages.unwrap_or(MAX_DLQ_SCAN_MESSAGES);
-        let mut restore_handles = Vec::new();
+        // Filtered or capped redrive: non-destructively peek matching messages, re-enqueue into
+        // `_gamja.function.async`, then delete by exact `(cursor, message_id)` ONLY after enqueue.
+        let limit = max_messages.unwrap_or(MAX_DLQ_REDRIVE_SCAN_MESSAGES);
+        let mut cursor = None;
         let mut redriven_count = 0u64;
         let mut scanned = 0usize;
 
-        while scanned < MAX_DLQ_SCAN_MESSAGES && (redriven_count as usize) < limit {
-            let batch_size = (MAX_DLQ_SCAN_MESSAGES - scanned).clamp(1, 10) as u32;
+        while scanned < MAX_DLQ_REDRIVE_SCAN_MESSAGES && (redriven_count as usize) < limit {
+            let batch_size =
+                (MAX_DLQ_REDRIVE_SCAN_MESSAGES - scanned).min(PEEK_BATCH_SIZE as usize) as u32;
             let resp = self
                 .sqs
-                .receive_message(&ReceiveMessageReq {
+                .peek_messages(&PeekMessagesReq {
                     queue_url: dlq_url.clone(),
                     max_number_of_messages: Some(batch_size),
-                    visibility_timeout: Some(30),
-                    wait_time_seconds: Some(0),
-                    ..Default::default()
+                    cursor: cursor.clone(),
                 })
-                .await;
-            let resp = match resp {
-                Ok(resp) => resp,
-                Err(err) => {
-                    self.restore_visibility(&dlq_url, &restore_handles).await;
-                    return Err(service_error(err));
-                }
-            };
+                .await
+                .map_err(service_error)?;
             if resp.messages.is_empty() {
                 break;
             }
-            for msg in resp.messages {
+            let batch_has_more = resp.next_cursor.is_some();
+            for peeked in resp.messages {
                 scanned += 1;
+                let entry_cursor = peeked.cursor;
+                cursor = Some(entry_cursor.clone());
                 if (redriven_count as usize) >= limit {
-                    restore_handles.push(msg.receipt_handle);
-                    continue;
+                    break;
                 }
+                let msg = peeked.message;
                 let Ok(mut envelope) = serde_json::from_str::<AsyncInvocationEnvelope>(&msg.body)
                 else {
-                    restore_handles.push(msg.receipt_handle);
                     continue;
                 };
                 if let Some(fn_name) = function
                     && envelope.function_name != fn_name
                 {
-                    restore_handles.push(msg.receipt_handle);
                     continue;
                 }
                 envelope.attempt = 0;
                 envelope.enqueued_at_ms = now_ms();
                 envelope.first_attempt_ms = None;
                 envelope.failure = None;
-                if let Err(err) = self.enqueue(envelope).await {
-                    restore_handles.push(msg.receipt_handle);
-                    self.restore_visibility(&dlq_url, &restore_handles).await;
-                    return Err(err);
-                }
-                if let Err(err) = self
+                envelope.function_instance_id = None;
+                self.enqueue(envelope).await?;
+                match self
                     .sqs
-                    .delete_message(&DeleteMessageReq {
+                    .delete_message_by_cursor(&DeleteMessageByCursorReq {
                         queue_url: dlq_url.clone(),
-                        receipt_handle: msg.receipt_handle,
+                        cursor: entry_cursor,
+                        message_id: msg.message_id,
                     })
                     .await
                 {
-                    model::log::warn(
-                        "function",
-                        "failed to delete dead-letter message after redrive enqueue",
-                        &[model::log::Field::display("error", &err)],
-                    );
+                    Ok(_) => {}
+                    Err(err) => {
+                        model::log::warn(
+                            "function",
+                            "failed to delete dead-letter message after redrive enqueue",
+                            &[model::log::Field::display("error", &err)],
+                        );
+                    }
                 }
                 redriven_count += 1;
             }
+            if !batch_has_more {
+                break;
+            }
         }
-        self.restore_visibility(&dlq_url, &restore_handles).await;
 
         Ok(RedriveDeadLettersResponse {
             task_handle: None,
             redriven_count: Some(redriven_count),
         })
+    }
+
+    async fn drain_safety_net_dlq(&self, max_messages: usize) -> FunctionResult<u64> {
+        self.drain_safety_net_dlq_impl(max_messages).await
     }
 }

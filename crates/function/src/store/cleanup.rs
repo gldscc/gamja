@@ -23,6 +23,8 @@ impl FunctionKey {
         &self,
         deleted_blob_keys: Vec<String>,
         versions: Vec<u64>,
+        deleted_instance_id: Option<String>,
+        deleted_invocation_partition: Option<String>,
     ) -> FunctionResult<CleanupIntent> {
         Ok(CleanupIntent {
             id: crate::new_uuid_v4()?,
@@ -30,6 +32,8 @@ impl FunctionKey {
             function_name: self.name.clone(),
             deleted_blob_keys,
             versions,
+            deleted_instance_id,
+            deleted_invocation_partition,
         })
     }
 }
@@ -102,7 +106,15 @@ impl PlatformFunctionMetadataStore {
                 }
                 for item in table.items {
                     let code = if table.table_id == store.functions.id {
-                        decode::<FunctionRecord>(item)?.record.code
+                        let record = decode::<FunctionRecord>(item)?.record;
+                        if intent
+                            .deleted_instance_id
+                            .as_deref()
+                            .is_some_and(|id| id == record.instance_id)
+                        {
+                            return Ok(false);
+                        }
+                        record.code
                     } else if table.table_id == store.versions.id {
                         decode::<FunctionVersionRecord>(item)?.record.code
                     } else {

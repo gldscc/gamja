@@ -176,6 +176,71 @@ impl QueueRuntime {
         }
     }
 
+    /// Publish a committed durable delete performed by cursor (without a receipt generation check).
+    /// Also reconciles approximate counters when the deleted message was spilled outside RAM.
+    pub(in crate::cell) fn forget_deleted_by_cursor(
+        &self,
+        queue: &QueueRecord,
+        cell_idx: usize,
+        seq: u64,
+        visible_at_ms: u64,
+    ) {
+        let mut shard = self.cells[cell_idx].lock();
+        if let Some(idx) = shard.msgs.remove(&seq) {
+            match idx.state {
+                MsgState::Ready => {
+                    let _ =
+                        self.ready_count
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                                Some(v.saturating_sub(1))
+                            });
+                }
+                MsgState::Inflight => {
+                    let _ =
+                        self.inflight_count
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                                Some(v.saturating_sub(1))
+                            });
+                    if queue.fifo
+                        && let Some(ref g) = idx.group_id
+                        && let Some(lane) = shard.fifo_groups.get_mut(g)
+                    {
+                        lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                        if lane.inflight_count == 0
+                            && (!lane.ready.is_empty()
+                                || shard.spill_cursor_seq.is_some()
+                                || shard.delayed_retry_seq.is_some())
+                        {
+                            self.waiters.notify_waiters();
+                        }
+                    }
+                }
+                MsgState::Delayed => {
+                    let _ =
+                        self.delayed_count
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                                Some(v.saturating_sub(1))
+                            });
+                }
+            }
+            if let Some(tid) = idx.visibility_timer_id {
+                self.wheel.lock().cancel(tid);
+            }
+        } else if visible_at_ms > self.clock.now_ms() {
+            let _ = self
+                .delayed_count
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        } else {
+            let _ = self
+                .ready_count
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        }
+    }
+
     /// Publish a committed visibility change under the cell lock (canonical cell -> wheel order):
     /// swap the visibility timer, or return the message to Ready for a zero timeout.
     fn publish_visibility(

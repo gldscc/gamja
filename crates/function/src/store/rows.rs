@@ -183,6 +183,18 @@ impl RowTable {
         }
     }
 
+    pub fn check_attr_eq(&self, key: TableKey, attr: &str, value: &str) -> TransactWriteAction {
+        TransactWriteAction::ConditionCheck {
+            table_id: self.id,
+            key,
+            condition: ConditionExpr {
+                expression: "attribute_exists(#pk) AND #attr = :val".into(),
+                expr_attr_names: [("#pk".into(), self.pk()), ("#attr".into(), attr.into())].into(),
+                expr_attr_values: [(":val".into(), AttributeValue::S(value.into()))].into(),
+            },
+        }
+    }
+
     pub fn delete(&self, key: TableKey, condition: Option<ConditionExpr>) -> TransactWriteAction {
         TransactWriteAction::Delete {
             table_id: self.id,

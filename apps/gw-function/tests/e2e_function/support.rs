@@ -982,10 +982,13 @@ pub fn json_body(response: &HttpResponse) -> Value {
 }
 
 struct StoredMsg {
+    seq: u64,
     id: String,
     receipt_handle: String,
     body: String,
     receive_count: u32,
+    first_receive_ms: Option<u64>,
+    sent_ts_ms: u64,
     visible_at: tokio::time::Instant,
 }
 
@@ -1022,10 +1025,13 @@ impl SqsPort for InMemorySqsPort {
                 .entry(req.queue_url.clone())
                 .or_default()
                 .push(StoredMsg {
+                    seq: id,
                     id: format!("msg-{id}"),
                     receipt_handle: format!("rh-{id}"),
                     body: req.message_body.clone(),
                     receive_count: 0,
+                    first_receive_ms: None,
+                    sent_ts_ms: model::time::now_ms(),
                     visible_at: tokio::time::Instant::now(),
                 });
             self.notify.notify_waiters();
@@ -1058,14 +1064,19 @@ impl SqsPort for InMemorySqsPort {
                         }
                         if msg.visible_at <= now {
                             msg.receive_count += 1;
+                            let now_wall = model::time::now_ms();
+                            let first = *msg.first_receive_ms.get_or_insert(now_wall);
                             msg.visible_at = now + vis;
                             let mut attributes = std::collections::BTreeMap::new();
                             attributes.insert(
                                 "ApproximateReceiveCount".into(),
                                 msg.receive_count.to_string(),
                             );
-                            attributes
-                                .insert("SentTimestamp".into(), model::time::now_ms().to_string());
+                            attributes.insert("SentTimestamp".into(), msg.sent_ts_ms.to_string());
+                            attributes.insert(
+                                "ApproximateFirstReceiveTimestamp".into(),
+                                first.to_string(),
+                            );
                             out.push(SqsMessage {
                                 message_id: msg.id.clone(),
                                 receipt_handle: msg.receipt_handle.clone(),
@@ -1124,9 +1135,13 @@ impl SqsPort for InMemorySqsPort {
     }
     fn get_queue_url<'a>(
         &'a self,
-        _: &'a contracts::sqs::GetQueueUrlReq,
+        req: &'a contracts::sqs::GetQueueUrlReq,
     ) -> SqsFuture<'a, contracts::sqs::GetQueueUrlResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
+        Box::pin(async move {
+            Ok(contracts::sqs::GetQueueUrlResp {
+                queue_url: format!("/{}/{}", req.namespace, req.queue_name),
+            })
+        })
     }
     fn get_queue_attributes<'a>(
         &'a self,
@@ -1138,7 +1153,7 @@ impl SqsPort for InMemorySqsPort {
         &'a self,
         _: &'a contracts::sqs::SetQueueAttributesReq,
     ) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
+        Box::pin(async { Ok(()) })
     }
     fn list_queues<'a>(
         &'a self,
@@ -1212,9 +1227,12 @@ impl SqsPort for InMemorySqsPort {
             let dest = queues.entry(dst_url).or_default();
             for mut msg in moved {
                 let id = self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                msg.seq = id;
                 msg.id = format!("msg-{id}");
                 msg.receipt_handle = format!("rh-{id}");
                 msg.receive_count = 0;
+                msg.first_receive_ms = None;
+                msg.sent_ts_ms = model::time::now_ms();
                 msg.visible_at = tokio::time::Instant::now();
                 dest.push(msg);
             }
@@ -1244,6 +1262,79 @@ impl SqsPort for InMemorySqsPort {
         _: &'a str,
     ) -> SqsFuture<'a, contracts::sqs::QueueAuthzInfo> {
         Box::pin(async { Err(SqsError::internal("unused")) })
+    }
+    fn peek_messages<'a>(
+        &'a self,
+        req: &'a contracts::sqs::PeekMessagesReq,
+    ) -> SqsFuture<'a, contracts::sqs::PeekMessagesResp> {
+        Box::pin(async move {
+            let after_seq = match req.cursor.as_deref() {
+                None => 0u64,
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map_err(|_| SqsError::invalid_param("Invalid peek cursor"))?,
+            };
+            let max = req.max_number_of_messages.unwrap_or(10).clamp(1, 100) as usize;
+            let queues = self.queues.lock();
+            let msgs = queues.get(&req.queue_url);
+            let mut out = Vec::new();
+            let mut has_more = false;
+            if let Some(msgs) = msgs {
+                for msg in msgs.iter().filter(|m| m.seq > after_seq) {
+                    if out.len() >= max {
+                        has_more = true;
+                        break;
+                    }
+                    let mut attributes = std::collections::BTreeMap::new();
+                    attributes.insert("SentTimestamp".into(), msg.sent_ts_ms.to_string());
+                    attributes.insert(
+                        "ApproximateReceiveCount".into(),
+                        msg.receive_count.to_string(),
+                    );
+                    if let Some(first) = msg.first_receive_ms {
+                        attributes
+                            .insert("ApproximateFirstReceiveTimestamp".into(), first.to_string());
+                    }
+                    out.push(contracts::sqs::PeekedSqsMessage {
+                        cursor: msg.seq.to_string(),
+                        message: SqsMessage {
+                            message_id: msg.id.clone(),
+                            receipt_handle: String::new(),
+                            body: msg.body.clone(),
+                            attributes,
+                            ..Default::default()
+                        },
+                    });
+                }
+            }
+            let next_cursor = has_more
+                .then(|| out.last().map(|m| m.cursor.clone()))
+                .flatten();
+            Ok(contracts::sqs::PeekMessagesResp {
+                messages: out,
+                next_cursor,
+            })
+        })
+    }
+    fn delete_message_by_cursor<'a>(
+        &'a self,
+        req: &'a contracts::sqs::DeleteMessageByCursorReq,
+    ) -> SqsFuture<'a, contracts::sqs::DeleteMessageByCursorResp> {
+        Box::pin(async move {
+            let seq = req
+                .cursor
+                .parse::<u64>()
+                .map_err(|_| SqsError::invalid_param("Invalid peek cursor"))?;
+            let mut queues = self.queues.lock();
+            let Some(msgs) = queues.get_mut(&req.queue_url) else {
+                return Ok(contracts::sqs::DeleteMessageByCursorResp { deleted: false });
+            };
+            let before = msgs.len();
+            msgs.retain(|m| !(m.seq == seq && m.id == req.message_id));
+            Ok(contracts::sqs::DeleteMessageByCursorResp {
+                deleted: msgs.len() < before,
+            })
+        })
     }
 }
 

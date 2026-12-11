@@ -18,9 +18,10 @@ use std::collections::BTreeMap;
 /// Enforce complete bidirectional queue-scope isolation on `:7000` `/v1/sqs/*` RPCs before dispatch.
 ///
 /// - [`PeerRole::GatewayFunction`] may invoke only the minimal operations required by the internal
-///   async invocation queue and default DLQ (`CreateQueue`, `GetQueueUrl`, `SendMessage`,
-///   `ReceiveMessage`, `DeleteMessage`, `ChangeMessageVisibility`, and `StartMessageMoveTask`
-///   with explicit source and destination), strictly within `(namespace = "_gamja",
+///   async invocation queue and default DLQ (`CreateQueue`, `GetQueueUrl`, `SetQueueAttributes`,
+///   `SendMessage`, `ReceiveMessage`, `DeleteMessage`, `ChangeMessageVisibility`,
+///   `StartMessageMoveTask` with explicit source and destination, `PeekMessages`, and
+///   `DeleteMessageByCursor`), strictly within `(namespace = "_gamja",
 ///   queue_name = "_gamja.function.*")` and with no cross-queue redrive associations.
 /// - [`PeerRole::GatewaySqs`] and [`PeerRole::GatewayS3`] are strictly denied access to any
 ///   reserved system queue (`namespace == "_gamja"` or `queue_name` starting with `"_gamja."`),
@@ -140,9 +141,24 @@ fn authorize_gateway_function(req: &SqsRpcRequest) -> Result<()> {
             let (dst_ns, dst_name) = parse_arn_identity(dest_arn)?;
             require_function_queue(&dst_ns, &dst_name)
         }
+        SqsRpcRequest::SetQueueAttributes(r) => {
+            let (ns, name) = parse_url_identity(&r.queue_url)?;
+            require_function_queue(&ns, &name)?;
+            for (assoc_ns, assoc_name) in extract_redrive_targets(&r.attributes)? {
+                require_function_queue(&assoc_ns, &assoc_name)?;
+            }
+            Ok(())
+        }
+        SqsRpcRequest::PeekMessages(r) => {
+            let (ns, name) = parse_url_identity(&r.queue_url)?;
+            require_function_queue(&ns, &name)
+        }
+        SqsRpcRequest::DeleteMessageByCursor(r) => {
+            let (ns, name) = parse_url_identity(&r.queue_url)?;
+            require_function_queue(&ns, &name)
+        }
         SqsRpcRequest::DeleteQueue(_)
         | SqsRpcRequest::GetQueueAttributes(_)
-        | SqsRpcRequest::SetQueueAttributes(_)
         | SqsRpcRequest::ListQueues(_)
         | SqsRpcRequest::PurgeQueue(_)
         | SqsRpcRequest::SendMessageBatch(_)
@@ -247,6 +263,9 @@ fn authorize_tenant_gateway(engine: &SqsEngine, req: &SqsRpcRequest) -> Result<(
                 require_tenant_queue(&dst_ns, &dst_name)?;
             }
             Ok(())
+        }
+        SqsRpcRequest::PeekMessages(_) | SqsRpcRequest::DeleteMessageByCursor(_) => {
+            Err(Error::Unauthorized)
         }
     }
 }

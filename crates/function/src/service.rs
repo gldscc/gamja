@@ -70,6 +70,7 @@ pub struct FunctionService<M, C, R> {
 /// Code and settings of `$LATEST` or one published version.
 pub(crate) struct FunctionSnapshot {
     version: VersionRef,
+    pub(crate) instance_id: String,
     pub(crate) settings: FunctionSettings,
     code: CodeArtifact,
     revision_id: String,
@@ -77,25 +78,27 @@ pub(crate) struct FunctionSnapshot {
 }
 
 impl From<FunctionRecord> for FunctionSnapshot {
-    fn from(record: FunctionRecord) -> Self {
+    fn from(r: FunctionRecord) -> Self {
         Self {
             version: VersionRef::Latest,
-            settings: record.settings,
-            code: record.code,
-            revision_id: record.revision_id,
-            last_modified_ms: record.last_modified_ms,
+            instance_id: r.instance_id,
+            settings: r.settings,
+            code: r.code,
+            revision_id: r.revision_id,
+            last_modified_ms: r.last_modified_ms,
         }
     }
 }
 
 impl From<FunctionVersionRecord> for FunctionSnapshot {
-    fn from(record: FunctionVersionRecord) -> Self {
+    fn from(r: FunctionVersionRecord) -> Self {
         Self {
-            version: VersionRef::Published(record.version),
-            settings: record.settings,
-            code: record.code,
-            revision_id: record.revision_id,
-            last_modified_ms: record.last_modified_ms,
+            version: VersionRef::Published(r.version),
+            instance_id: r.function_instance_id,
+            settings: r.settings,
+            code: r.code,
+            revision_id: r.revision_id,
+            last_modified_ms: r.last_modified_ms,
         }
     }
 }
@@ -190,6 +193,7 @@ where
         };
 
         let revision_id = crate::new_uuid_v4()?;
+        let instance_id = crate::new_uuid_v4()?;
         let mut record = FunctionRecord {
             code: CodeArtifact {
                 blob_key: code_blob_key(ns, &name, &revision_id),
@@ -204,6 +208,7 @@ where
             last_modified_ms: now_ms(),
             last_version: 0,
             published_revision_id: None,
+            instance_id,
         };
         record.apply_tags(tags)?;
         record.code = self.store_bundle(record.code.blob_key, bundle).await?;
@@ -306,6 +311,8 @@ where
             function_name: name.to_owned(),
             deleted_blob_keys: vec![replaced],
             versions: Vec::new(),
+            deleted_instance_id: None,
+            deleted_invocation_partition: None,
         })
         .await;
         if request.publish {
@@ -516,41 +523,6 @@ where
             sha256_base64: meta.sha256_base64,
             code_size: meta.code_size,
         })
-    }
-
-    /// Remove a freshly written bundle if its metadata commit was rejected. After an ambiguous
-    /// failure the commit may have landed, so the bundle is kept.
-    async fn discard_if_rejected<T>(
-        &self,
-        result: FunctionResult<T>,
-        blob_key: String,
-    ) -> FunctionResult<T> {
-        if let Err(error) = &result
-            && error.is_definite_rejection()
-        {
-            self.reclaim(&[blob_key]).await;
-        }
-        result
-    }
-
-    /// Delete unreferenced bundles. The metadata commit already decided the request's outcome, so a
-    /// persistent failure is logged with the leaked keys rather than returned.
-    async fn reclaim(&self, blob_keys: &[String]) {
-        let mut attempt = 1;
-        while let Err(error) = self.bundles.delete_bundles(blob_keys).await {
-            if attempt == RECLAIM_ATTEMPTS {
-                model::log::error(
-                    "function",
-                    "unreferenced code bundles were not deleted",
-                    &[
-                        model::log::Field::str("blob_keys", &blob_keys.join(",")),
-                        model::log::Field::str("error", error.detail()),
-                    ],
-                );
-                return;
-            }
-            attempt += 1;
-        }
     }
 
     fn configuration(

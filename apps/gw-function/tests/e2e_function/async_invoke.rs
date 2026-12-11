@@ -200,6 +200,7 @@ async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
             namespace: "root".into(),
             function_name: "async-expired".into(),
             qualifier: None,
+            function_instance_id: None,
             payload: r#"{"stale":true}"#.into(),
             enqueued_at_ms: model::time::now_ms().saturating_sub(120_000),
             attempt: 0,
@@ -654,6 +655,7 @@ async fn filtered_redrive_only_moves_matching_function_and_leaves_others_in_dlq(
             namespace: "root".into(),
             function_name: name.into(),
             qualifier: None,
+            function_instance_id: None,
             payload: "{}".into(),
             enqueued_at_ms: now,
             attempt: 1,
@@ -713,4 +715,160 @@ async fn filtered_redrive_only_moves_matching_function_and_leaves_others_in_dlq(
     let remaining = json_body(&list)["dead_letters"].as_array().unwrap().clone();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0]["function_name"], "fn-beta");
+}
+
+#[tokio::test]
+async fn async_invoke_resource_not_found_routes_immediately_to_dlq_without_retry() {
+    let fixture = Fixture::start(PassRole::Lambda).await;
+
+    fixture
+        .async_queue
+        .enqueue(AsyncInvocationEnvelope {
+            request_id: "req-missing-fn".into(),
+            namespace: "root".into(),
+            function_name: "deleted-before-delivery".into(),
+            qualifier: None,
+            function_instance_id: Some("inst-deleted".into()),
+            payload: r#"{"gone":true}"#.into(),
+            enqueued_at_ms: model::time::now_ms(),
+            attempt: 0,
+            first_attempt_ms: None,
+            failure: None,
+        })
+        .await
+        .unwrap();
+
+    let mut dlq_item = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let resp = fixture
+            .request(
+                Method::POST,
+                "/",
+                Some(json!({ "function": "deleted-before-delivery" })),
+                &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
+            )
+            .await;
+        assert_status(&resp, StatusCode::OK);
+        let items = json_body(&resp)["dead_letters"].as_array().unwrap().clone();
+        if let Some(first) = items.into_iter().next() {
+            dlq_item = Some(first);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let item = dlq_item.expect("ResourceNotFound async event must dead-letter immediately");
+    assert_eq!(item["request_id"], "req-missing-fn");
+    assert_eq!(
+        item["failure"]["attempts"], 1,
+        "ResourceNotFound must dead-letter on the first delivery without consuming retry attempts"
+    );
+    assert_eq!(
+        item["failure"]["last_error_type"],
+        "ResourceNotFoundException"
+    );
+}
+
+#[tokio::test]
+async fn async_invoke_preserves_first_attempt_ms_across_retries_and_resets_on_redrive() {
+    let fixture = Fixture::start(PassRole::Lambda).await;
+
+    assert_status(
+        &fixture
+            .create(
+                "fn-first-attempt",
+                ROLE,
+                5,
+                &[(
+                    "index.js",
+                    "exports.handler = async () => { throw new Error('always fails'); };",
+                )],
+            )
+            .await,
+        StatusCode::CREATED,
+    );
+    assert_status(
+        &fixture
+            .request(
+                Method::PUT,
+                &format!("{EVENT_INVOKE_FUNCTIONS}/fn-first-attempt/event-invoke-config"),
+                Some(json!({ "MaximumRetryAttempts": 1 })),
+                &[],
+            )
+            .await,
+        StatusCode::OK,
+    );
+
+    // Enqueue with an enqueued_at_ms 30s in the past so any fallback to enqueued_at_ms is obvious.
+    let enqueued_at_ms = model::time::now_ms().saturating_sub(30_000);
+    fixture
+        .async_queue
+        .enqueue(AsyncInvocationEnvelope {
+            request_id: "req-first-attempt".into(),
+            namespace: "root".into(),
+            function_name: "fn-first-attempt".into(),
+            qualifier: None,
+            function_instance_id: None,
+            payload: r#"{"check":"ts"}"#.into(),
+            enqueued_at_ms,
+            attempt: 0,
+            first_attempt_ms: None,
+            failure: None,
+        })
+        .await
+        .unwrap();
+
+    let wait_for_dlq = || async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let resp = fixture
+                .request(
+                    Method::POST,
+                    "/",
+                    Some(json!({ "function": "fn-first-attempt" })),
+                    &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
+                )
+                .await;
+            assert_status(&resp, StatusCode::OK);
+            let items = json_body(&resp)["dead_letters"].as_array().unwrap().clone();
+            if let Some(first) = items.into_iter().next() {
+                return first;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out waiting for dead-lettered event");
+    };
+
+    let first_dlq = wait_for_dlq().await;
+    assert_eq!(first_dlq["failure"]["attempts"], 2);
+    let first_attempt_ms = first_dlq["failure"]["first_attempt_ms"].as_u64().unwrap();
+    let last_attempt_ms = first_dlq["failure"]["last_attempt_ms"].as_u64().unwrap();
+    assert!(
+        first_attempt_ms >= enqueued_at_ms + 25_000,
+        "first_attempt_ms ({first_attempt_ms}) must come from ApproximateFirstReceiveTimestamp, not enqueued_at_ms ({enqueued_at_ms})"
+    );
+    assert!(
+        last_attempt_ms > first_attempt_ms,
+        "last_attempt_ms ({last_attempt_ms}) must be after first_attempt_ms ({first_attempt_ms}) across 1s retry backoff"
+    );
+
+    // Redrive and let it fail again: first_attempt_ms must reset to the new lifecycle.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let redrive = fixture
+        .request(
+            Method::POST,
+            "/",
+            Some(json!({ "function": "fn-first-attempt", "max_messages": 1 })),
+            &[("x-amz-target", "GamjaFunction_20260101.RedriveDeadLetters")],
+        )
+        .await;
+    assert_status(&redrive, StatusCode::OK);
+
+    let second_dlq = wait_for_dlq().await;
+    let redriven_first_ms = second_dlq["failure"]["first_attempt_ms"].as_u64().unwrap();
+    assert!(
+        redriven_first_ms > first_attempt_ms,
+        "redriven first_attempt_ms ({redriven_first_ms}) must reset past original ({first_attempt_ms})"
+    );
 }

@@ -33,6 +33,7 @@ pub enum FailureRouteOutcome {
 pub struct RecordInvocationInput<'a> {
     pub namespace: &'a str,
     pub function_name: &'a str,
+    pub function_instance_id: &'a str,
     pub request_id: &'a str,
     pub started_ms: u64,
     pub duration_ms: u64,
@@ -108,6 +109,7 @@ where
         self.invocation_writer.try_record(InvocationRecord {
             namespace: input.namespace.to_owned(),
             function_name: input.function_name.to_owned(),
+            function_instance_id: input.function_instance_id.to_owned(),
             started_ms: input.started_ms,
             request_id: input.request_id.to_owned(),
             status: input.status,
@@ -118,6 +120,24 @@ where
             payload_digest: payload_digest(input.payload),
             ttl,
         })
+    }
+
+    /// Look up the live `instance_id` for `(namespace, function_name)` if the function still exists.
+    pub async fn get_function_instance_id(
+        &self,
+        namespace: &str,
+        function_name: &str,
+    ) -> FunctionResult<Option<String>> {
+        Ok(self
+            .metadata
+            .get_function(namespace, function_name)
+            .await?
+            .map(|r| r.instance_id))
+    }
+
+    /// Drain safety-net dead-lettered messages from `_gamja.function.dlq` into per-account DLQs.
+    pub async fn drain_safety_net_dlq(&self, max_messages: usize) -> FunctionResult<u64> {
+        self.async_queue.drain_safety_net_dlq(max_messages).await
     }
 
     /// Query persisted invocation records for `(namespace, function_name)`.

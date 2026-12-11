@@ -5,6 +5,7 @@ pub mod codec;
 pub mod fifo_order;
 pub(crate) use fifo_order::enqueue_ready_in_shard;
 mod msg_gate;
+mod peek;
 pub mod receive;
 mod refill;
 pub mod store;

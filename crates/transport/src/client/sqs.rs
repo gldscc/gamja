@@ -5,10 +5,11 @@ use contracts::sqs::{
     AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
     ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp, ChangeMessageVisibilityReq,
     CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq, DeleteMessageBatchResp,
-    DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
-    GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp,
-    ListMessageMoveTasksReq, ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp,
-    ListQueuesReq, ListQueuesResp, MAX_SQS_WIRE_FRAME_BYTES, PurgeQueueReq, QueueAuthzInfo,
+    DeleteMessageByCursorReq, DeleteMessageByCursorResp, DeleteMessageReq, DeleteQueueReq,
+    GetQueueAttributesReq, GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp,
+    ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq,
+    ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp,
+    MAX_SQS_WIRE_FRAME_BYTES, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
     ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
     SendMessageBatchResp, SendMessageReq, SendMessageResp, SetQueueAttributesReq, SqsError,
     SqsFuture, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse, StartMessageMoveTaskReq,
@@ -41,6 +42,8 @@ pub const PATH_SQS_LIST_DLQ_SOURCES: &str = "/v1/sqs/list_dlq_sources";
 pub const PATH_SQS_START_MOVE_TASK: &str = "/v1/sqs/start_move_task";
 pub const PATH_SQS_CANCEL_MOVE_TASK: &str = "/v1/sqs/cancel_move_task";
 pub const PATH_SQS_LIST_MOVE_TASKS: &str = "/v1/sqs/list_move_tasks";
+pub const PATH_SQS_PEEK_MESSAGES: &str = "/v1/sqs/peek_messages";
+pub const PATH_SQS_DELETE_MESSAGE_BY_CURSOR: &str = "/v1/sqs/delete_message_by_cursor";
 pub const PATH_SQS_AUTHZ_INFO: &str = "/v1/sqs/authz_info";
 
 #[derive(Clone)]
@@ -194,6 +197,8 @@ fn request_queue_url(req: &SqsRpcRequest) -> Option<&str> {
         SqsRpcRequest::UntagQueue(r) => Some(&r.queue_url),
         SqsRpcRequest::ListQueueTags(r) => Some(&r.queue_url),
         SqsRpcRequest::ListDeadLetterSourceQueues(r) => Some(&r.queue_url),
+        SqsRpcRequest::PeekMessages(r) => Some(&r.queue_url),
+        SqsRpcRequest::DeleteMessageByCursor(r) => Some(&r.queue_url),
         SqsRpcRequest::GetQueueAuthzInfo { queue_url } => Some(queue_url),
         _ => None,
     }
@@ -420,6 +425,20 @@ impl SqsPort for SqsRpcClient {
         ListMessageMoveTasksResp,
         PATH_SQS_LIST_MOVE_TASKS,
         ListMessageMoveTasks
+    );
+    sqs_unary!(
+        peek_messages,
+        PeekMessagesReq,
+        PeekMessagesResp,
+        PATH_SQS_PEEK_MESSAGES,
+        PeekMessages
+    );
+    sqs_unary!(
+        delete_message_by_cursor,
+        DeleteMessageByCursorReq,
+        DeleteMessageByCursorResp,
+        PATH_SQS_DELETE_MESSAGE_BY_CURSOR,
+        DeleteMessageByCursor
     );
 
     fn get_queue_authz_info<'a>(&'a self, queue_url: &'a str) -> SqsFuture<'a, QueueAuthzInfo> {

@@ -1,17 +1,26 @@
 //! `_gamja.function.invocations` TTL table persistence over `PlatformTableClient`.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use contracts::table::{
-    AttributeValue, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, QueryReq, TableKey,
-    TransactWriteAction, platform_specs::FUNCTION_INVOCATIONS_TTL_ATTR,
+    AttributeValue, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS,
+    QueryReq, TableKey, TransactWriteAction, TransactWriteReq,
+    platform_specs::FUNCTION_INVOCATIONS_TTL_ATTR,
 };
+use parking_lot::{Condvar, Mutex};
+use tokio::sync::Notify;
 
 use super::{
     metadata::{FunctionKey, PlatformFunctionMetadataStore},
-    rows::not_found,
+    rows::{not_found, retry_item_lock},
     service_error,
 };
 use crate::{
@@ -29,9 +38,69 @@ const DURATION_MS_ATTR: &str = "duration_ms";
 const SOURCE_ATTR: &str = "source";
 const ERROR_TYPE_ATTR: &str = "error_type";
 const PAYLOAD_DIGEST_ATTR: &str = "payload_digest";
+pub(super) const FUNCTION_INSTANCE_ID_ATTR: &str = "instance_id";
+/// Maximum single-table delete batches per `purge_invocation_partition` pass (`10 * 100 = 1_000` rows).
+const MAX_PURGE_BATCHES_PER_PASS: usize = 10;
 
-pub(super) fn invocation_pk(namespace: &str, function_name: &str) -> String {
-    format!("{namespace}/{function_name}")
+/// Tracks active `tokio::task::spawn_blocking` invocation persistence calls so shutdown and
+/// synchronous `Drop` (including on `current_thread` runtimes) can deterministically wait for
+/// blocking threads to release their cloned `PlatformFunctionMetadataStore` handles.
+#[derive(Default)]
+pub(super) struct InFlightBlockingGate {
+    active: Mutex<usize>,
+    cv: Condvar,
+    notify: Notify,
+}
+
+pub(super) struct InFlightBlockingGuard {
+    gate: Arc<InFlightBlockingGate>,
+}
+
+impl InFlightBlockingGate {
+    pub(super) fn enter(self: &Arc<Self>) -> InFlightBlockingGuard {
+        let mut active = self.active.lock();
+        *active += 1;
+        InFlightBlockingGuard {
+            gate: Arc::clone(self),
+        }
+    }
+
+    pub(super) fn wait_blocking(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut active = self.active.lock();
+        while *active > 0 {
+            if self.cv.wait_until(&mut active, deadline).timed_out() {
+                break;
+            }
+        }
+    }
+
+    pub(super) async fn wait_async(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if *self.active.lock() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for InFlightBlockingGuard {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock();
+        *active = active.saturating_sub(1);
+        if *active == 0 {
+            self.gate.cv.notify_all();
+            self.gate.notify.notify_waiters();
+        }
+    }
+}
+
+pub(super) fn invocation_pk(namespace: &str, function_name: &str, instance_id: &str) -> String {
+    format!("{namespace}/{function_name}/{instance_id}")
 }
 
 pub(super) fn invocation_sk(started_ms: u64, request_id: &str) -> String {
@@ -42,7 +111,11 @@ fn encode_record(record: &InvocationRecord) -> Item {
     let mut item: Item = BTreeMap::new();
     item.insert(
         PK_ATTR.into(),
-        AttributeValue::S(invocation_pk(&record.namespace, &record.function_name)),
+        AttributeValue::S(invocation_pk(
+            &record.namespace,
+            &record.function_name,
+            &record.function_instance_id,
+        )),
     );
     item.insert(
         SK_ATTR.into(),
@@ -94,9 +167,12 @@ fn decode_record(item: &Item) -> FunctionResult<InvocationRecord> {
         }
     };
     let pk = get_s(PK_ATTR)?;
-    let (namespace, function_name) = pk
-        .split_once('/')
-        .ok_or_else(|| service_error("malformed invocation pk"))?;
+    let mut parts = pk.splitn(3, '/');
+    let (Some(namespace), Some(function_name), Some(function_instance_id)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(service_error("malformed invocation pk"));
+    };
     let sk = get_s(SK_ATTR)?;
     let (started_raw, request_id) = sk
         .split_once('#')
@@ -119,6 +195,7 @@ fn decode_record(item: &Item) -> FunctionResult<InvocationRecord> {
     Ok(InvocationRecord {
         namespace: namespace.to_owned(),
         function_name: function_name.to_owned(),
+        function_instance_id: function_instance_id.to_owned(),
         started_ms,
         request_id: request_id.to_owned(),
         status,
@@ -182,29 +259,95 @@ impl PlatformFunctionMetadataStore {
             }
         }
     }
+
+    pub(super) fn put_invocation_record_sync(
+        &self,
+        record: InvocationRecord,
+    ) -> FunctionResult<()> {
+        if record.function_instance_id.is_empty() {
+            return Err(not_found("Function", &record.function_name));
+        }
+        let key = FunctionKey::new(&record.namespace, &record.function_name);
+        let item = encode_record(&record);
+        let committed = self.transact(
+            vec![TransactWriteAction::Put {
+                table_id: self.invocations_table_id,
+                item,
+                condition: None,
+            }],
+            self.functions.check_attr_eq(
+                key.parent(self),
+                FUNCTION_INSTANCE_ID_ATTR,
+                &record.function_instance_id,
+            ),
+        )?;
+        if committed {
+            Ok(())
+        } else {
+            Err(not_found("Function", &record.function_name))
+        }
+    }
+
+    /// Delete up to `MAX_PURGE_BATCHES_PER_PASS * MAX_TRANSACT_WRITE_ITEMS` invocation rows in
+    /// `partition` via single-table transactions. Returns `Ok(true)` if more rows remain.
+    pub(super) fn purge_invocation_partition_sync(&self, partition: &str) -> FunctionResult<bool> {
+        for _ in 0..MAX_PURGE_BATCHES_PER_PASS {
+            let page = self.page_invocation_keys(partition, MAX_TRANSACT_WRITE_ITEMS)?;
+            if page.items.is_empty() {
+                return Ok(false);
+            }
+            let items: Vec<TransactWriteAction> = page
+                .items
+                .into_iter()
+                .map(|key| TransactWriteAction::Delete {
+                    table_id: self.invocations_table_id,
+                    key,
+                    condition: None,
+                })
+                .collect();
+            let req = TransactWriteReq {
+                client_request_token: None,
+                items,
+            };
+            retry_item_lock(|| self.client.tables().transact_write(&req))?;
+            if !page.has_more {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn spawn_put_invocation_record(
+        &self,
+        record: InvocationRecord,
+    ) -> impl Future<Output = FunctionResult<()>> + Send + 'static {
+        let guard = self.invocation_write_gate.enter();
+        let store = self.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            // `_guard` is declared before `store` so `store` (holding backing table/device
+            // handles) is guaranteed to drop BEFORE `_guard` notifies shutdown/Drop waiters,
+            // even on panic.
+            let _guard = guard;
+            let store = store;
+            store.put_invocation_record_sync(record)
+        });
+        async move { handle.await.map_err(service_error)? }
+    }
 }
 
 #[async_trait]
 impl InvocationRecordStore for PlatformFunctionMetadataStore {
     async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()> {
-        self.blocking(move |store| {
-            let key = FunctionKey::new(&record.namespace, &record.function_name);
-            let item = encode_record(&record);
-            let committed = store.transact(
-                vec![TransactWriteAction::Put {
-                    table_id: store.invocations_table_id,
-                    item,
-                    condition: None,
-                }],
-                store.functions.check_exists(key.parent(&store)),
-            )?;
-            if committed {
-                Ok(())
-            } else {
-                Err(not_found("Function", &record.function_name))
-            }
-        })
-        .await
+        self.spawn_put_invocation_record(record).await
+    }
+
+    fn begin_put_invocation_record(
+        self: Arc<Self>,
+        record: InvocationRecord,
+    ) -> Pin<Box<dyn Future<Output = FunctionResult<()>> + Send + 'static>> {
+        let fut = self.spawn_put_invocation_record(record);
+        drop(self);
+        Box::pin(fut)
     }
 
     async fn list_invocation_records(
@@ -213,8 +356,17 @@ impl InvocationRecordStore for PlatformFunctionMetadataStore {
         function_name: &str,
         limit: usize,
     ) -> FunctionResult<Vec<InvocationRecord>> {
-        let pk = invocation_pk(namespace, function_name);
+        let ns = namespace.to_owned();
+        let name = function_name.to_owned();
         self.blocking(move |store| {
+            let key = FunctionKey::new(&ns, &name);
+            let Some(parent) = store
+                .functions
+                .read::<crate::record::FunctionRecord>(&store.client, key.parent(&store))?
+            else {
+                return Ok(Vec::new());
+            };
+            let pk = invocation_pk(&ns, &name, &parent.record.instance_id);
             let page = store
                 .client
                 .tables()
@@ -238,5 +390,13 @@ impl InvocationRecordStore for PlatformFunctionMetadataStore {
             page.items.iter().map(decode_record).collect()
         })
         .await
+    }
+
+    async fn wait_in_flight(&self) {
+        self.invocation_write_gate.wait_async().await;
+    }
+
+    fn wait_in_flight_blocking(&self, timeout: Duration) {
+        self.invocation_write_gate.wait_blocking(timeout);
     }
 }

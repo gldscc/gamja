@@ -49,6 +49,7 @@ pub enum InvokeOutput {
 #[derive(Clone, Debug)]
 pub struct ResolvedAsyncTarget {
     pub function_arn: String,
+    pub function_instance_id: String,
     pub executed_version: String,
     pub role_arn: String,
     pub timeout_secs: u32,
@@ -101,7 +102,7 @@ where
             return Ok(InvokeOutput::Validated);
         }
         if input.invocation_type == InvocationType::Event {
-            self.resolve(ns, target).await?;
+            let snapshot = self.resolve(ns, target).await?;
             let payload_str = std::str::from_utf8(&payload)
                 .map_err(|e| FunctionError::invalid(format!("Payload must be valid UTF-8: {e}")))?
                 .to_owned();
@@ -110,6 +111,7 @@ where
                 namespace: ns.to_owned(),
                 function_name: target.name.clone(),
                 qualifier: target.qualifier.as_ref().map(ToString::to_string),
+                function_instance_id: Some(snapshot.instance_id),
                 payload: payload_str,
                 enqueued_at_ms: now_ms(),
                 attempt: 0,
@@ -171,6 +173,7 @@ where
     ) -> FunctionResult<InvokeOutput> {
         let max_payload = self.policy.max_payload_bytes;
         let settings = snapshot.settings;
+        let instance_id = snapshot.instance_id;
         let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
         let started_ms = now_ms();
         let started_at = Instant::now();
@@ -207,6 +210,7 @@ where
                 self.record_invocation(RecordInvocationInput {
                     namespace: ns,
                     function_name: &target.name,
+                    function_instance_id: &instance_id,
                     request_id: &req_id_for_record,
                     started_ms,
                     duration_ms: started_at.elapsed().as_millis() as u64,
@@ -241,6 +245,7 @@ where
         self.record_invocation(RecordInvocationInput {
             namespace: ns,
             function_name: &target.name,
+            function_instance_id: &instance_id,
             request_id: &req_id_for_record,
             started_ms,
             duration_ms: started_at.elapsed().as_millis() as u64,
@@ -273,6 +278,7 @@ where
         Ok(ResolvedAsyncTarget {
             function_arn: function_arn(&self.region, &envelope.namespace, &target.name, qualifier)
                 .to_aws_arn(),
+            function_instance_id: snapshot.instance_id,
             executed_version: snapshot.version.to_string(),
             role_arn: snapshot.settings.role_arn,
             timeout_secs: snapshot.settings.timeout_secs,
@@ -293,6 +299,7 @@ where
             function_arn(&self.region, &envelope.namespace, &target.name, qualifier).to_aws_arn();
         let resolved = ResolvedAsyncTarget {
             function_arn: function_arn.clone(),
+            function_instance_id: snapshot.instance_id,
             executed_version: snapshot.version.to_string(),
             role_arn: settings.role_arn.clone(),
             timeout_secs: settings.timeout_secs,

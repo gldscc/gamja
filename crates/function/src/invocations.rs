@@ -3,6 +3,8 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -39,6 +41,25 @@ pub trait InvocationRecordStore: Send + Sync + 'static {
         function_name: &str,
         limit: usize,
     ) -> FunctionResult<Vec<InvocationRecord>>;
+
+    /// Begin persisting one invocation record and return an owned `'static` future so the
+    /// caller does not hold an `Arc<dyn InvocationRecordStore>` across `.await`.
+    fn begin_put_invocation_record(
+        self: Arc<Self>,
+        record: InvocationRecord,
+    ) -> Pin<Box<dyn Future<Output = FunctionResult<()>> + Send + 'static>> {
+        Box::pin(async move { self.put_invocation_record(record).await })
+    }
+
+    /// Wait asynchronously for any in-flight background blocking work spawned by
+    /// [`Self::put_invocation_record`] (e.g. `tokio::task::spawn_blocking`) to finish and release
+    /// its store handles, even after the outer async task was cancelled/aborted.
+    async fn wait_in_flight(&self) {}
+
+    /// Wait synchronously (up to `timeout`) for any in-flight background blocking work spawned by
+    /// [`Self::put_invocation_record`] to finish and release its store handles. Safe to call from
+    /// `Drop` even on a `current_thread` Tokio runtime because blocking work runs off-reactor.
+    fn wait_in_flight_blocking(&self, _timeout: Duration) {}
 }
 
 struct WriterState {
@@ -280,13 +301,12 @@ impl BoundedInvocationWriter {
             return;
         };
         if tokio::time::timeout(timeout, &mut handle).await.is_err() {
-            let dropped_store = {
+            let store_for_wait = {
                 let mut state = self.shared.state.lock();
                 state.drain_on_close = false;
                 state.queue.clear();
-                state.store.take()
+                state.store.clone()
             };
-            drop(dropped_store);
             self.shared.wake.notify_one();
             if tokio::time::timeout(SHUTDOWN_IN_FLIGHT_GRACE, &mut handle)
                 .await
@@ -294,27 +314,31 @@ impl BoundedInvocationWriter {
             {
                 handle.abort();
                 let _ = handle.await;
+                if let Some(store) = store_for_wait {
+                    store.wait_in_flight().await;
+                    drop(store);
+                }
             }
+            let dropped_store = self.shared.state.lock().store.take();
+            drop(dropped_store);
         }
     }
 }
 
 impl Drop for BoundedInvocationWriter {
     fn drop(&mut self) {
-        let (dropped_store, was_in_flight) = {
+        let (store, was_in_flight) = {
             let mut state = self.shared.state.lock();
             state.closed = true;
             state.drain_on_close = false;
             state.queue.clear();
             (state.store.take(), state.in_flight.is_some())
         };
-        drop(dropped_store);
         self.shared.wake.notify_one();
         self.shared.idle_notify.notify_waiters();
 
         // When a single write is actively in flight and we are not blocking a current_thread
-        // executor that must drive the task, wait for the in-flight write to release its store
-        // handle before returning so device/store locks are released deterministically.
+        // executor that must drive the task, wait for the async consumer to exit cleanly.
         let can_block = tokio::runtime::Handle::try_current()
             .map(|h| h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread)
             .unwrap_or(true);
@@ -335,6 +359,13 @@ impl Drop for BoundedInvocationWriter {
 
         if let Some(handle) = self.task.lock().take() {
             handle.abort();
+        }
+        // Even on a `current_thread` runtime (or after task abort), wait synchronously for any
+        // already-spawned blocking persistence thread to finish and drop its store clone before
+        // releasing our final `Arc` reference.
+        if let Some(store) = store {
+            store.wait_in_flight_blocking(DROP_IN_FLIGHT_WAIT);
+            drop(store);
         }
     }
 }
@@ -405,13 +436,13 @@ async fn run_consumer(shared: Arc<WriterShared>) {
             };
 
             if let Some((record, store)) = next {
-                // `_guard` is declared before `store` so Rust drops `store` (and the
-                // `put_invocation_record` future) before clearing `in_flight` and notifying
-                // waiters, even on panic or task cancellation.
+                // `_guard` is declared before `fut` so `fut` drops before clearing `in_flight`
+                // and notifying waiters, even on panic or task cancellation. `store` is consumed
+                // synchronously by `begin_put_invocation_record` so `run_consumer` holds zero
+                // strong store references across `.await`.
                 let _guard = InFlightGuard { shared: &shared };
-                let store = store;
-                let result = store.put_invocation_record(record).await;
-                drop(store);
+                let fut = store.begin_put_invocation_record(record);
+                let result = fut.await;
                 drop(_guard);
                 match result {
                     Ok(()) | Err(FunctionError::ResourceNotFound(_)) => {}

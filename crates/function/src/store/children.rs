@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
-use contracts::table::{MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction};
+use contracts::table::{MAX_TRANSACT_WRITE_ITEMS, TableKey, TransactWriteAction};
 
 use super::{
-    metadata::{FunctionKey, PlatformFunctionMetadataStore},
+    invocations::invocation_pk,
+    metadata::PlatformFunctionMetadataStore,
     rows::{Row, conflict, not_found},
 };
 use crate::{
@@ -14,6 +15,50 @@ use crate::{
         FunctionVersionRecord, VersionRef,
     },
 };
+
+pub(super) struct FunctionKey {
+    pub namespace: String,
+    pub name: String,
+    pub child_partition: String,
+}
+
+impl FunctionKey {
+    pub(super) fn new(namespace: &str, name: &str) -> Self {
+        Self {
+            namespace: namespace.into(),
+            name: name.into(),
+            child_partition: format!("{namespace}/{name}"),
+        }
+    }
+
+    pub fn parent(&self, store: &PlatformFunctionMetadataStore) -> TableKey {
+        store.functions.key(&self.namespace, &self.name)
+    }
+
+    pub fn version(&self, store: &PlatformFunctionMetadataStore, version: u64) -> TableKey {
+        store
+            .versions
+            .key(&self.child_partition, &format!("{version:020}"))
+    }
+
+    pub fn alias(&self, store: &PlatformFunctionMetadataStore, alias: &str) -> TableKey {
+        store.aliases.key(&self.child_partition, alias)
+    }
+
+    pub fn event_invoke_config(
+        &self,
+        store: &PlatformFunctionMetadataStore,
+        qualifier: &str,
+    ) -> TableKey {
+        store
+            .event_invoke_configs
+            .key(&self.child_partition, qualifier)
+    }
+
+    pub fn policy(&self, store: &PlatformFunctionMetadataStore, qualifier: &str) -> TableKey {
+        store.policies.key(&self.child_partition, qualifier)
+    }
+}
 
 impl PlatformFunctionMetadataStore {
     pub(super) fn write_alias(
@@ -75,7 +120,12 @@ impl PlatformFunctionMetadataStore {
             )));
         }
         // A concurrent alias write changes the parent etag and invalidates the index read.
-        let intent = key.cleanup_intent(vec![row.record.code.blob_key.clone()], vec![version])?;
+        let intent = key.cleanup_intent(
+            vec![row.record.code.blob_key.clone()],
+            vec![version],
+            None,
+            None,
+        )?;
         let version_str = version.to_string();
         let cfg_key = key.event_invoke_config(self, &version_str);
         let pol_key = key.policy(self, &version_str);
@@ -144,23 +194,10 @@ impl PlatformFunctionMetadataStore {
             capacity - versions.items.len() - aliases.items.len() - configs.items.len(),
             |_| true,
         )?;
-        let invocations = self.page_invocation_keys(
-            &key.child_partition,
-            capacity
-                - versions.items.len()
-                - aliases.items.len()
-                - configs.items.len()
-                - policies.items.len(),
-        )?;
-        if versions.has_more
-            || aliases.has_more
-            || configs.has_more
-            || policies.has_more
-            || invocations.has_more
-        {
+        if versions.has_more || aliases.has_more || configs.has_more || policies.has_more {
             // A series of independent deletes cannot fulfill the one-commit port contract.
             return Err(FunctionError::ResourceConflict(format!(
-                "Delete published versions or aliases (or event invoke configs / policies / invocations) before deleting a function with more than {capacity} children"
+                "Delete published versions or aliases (or event invoke configs / policies) before deleting a function with more than {capacity} children"
             )));
         }
 
@@ -169,7 +206,6 @@ impl PlatformFunctionMetadataStore {
                 + aliases.items.len()
                 + configs.items.len()
                 + policies.items.len()
-                + invocations.items.len()
                 + 1,
         );
         let mut deleted_blob_keys = vec![parent.record.code.blob_key.clone()];
@@ -197,14 +233,17 @@ impl PlatformFunctionMetadataStore {
                     .delete(key.policy(self, &policy.qualifier), None),
             );
         }
-        for invocation_key in invocations.items {
-            actions.push(TransactWriteAction::Delete {
-                table_id: self.invocations_table_id,
-                key: invocation_key,
-                condition: None,
-            });
-        }
-        let intent = key.cleanup_intent(deleted_blob_keys, deleted_versions)?;
+        // Invocation rows are isolated under `{ns}/{name}/{instance_id}` and purged asynchronously
+        // in bounded batches via the durable CleanupIntent so high-volume functions never exceed
+        // MAX_TRANSACT_WRITE_ITEMS on DeleteFunction.
+        let invocation_partition =
+            invocation_pk(&key.namespace, &key.name, &parent.record.instance_id);
+        let intent = key.cleanup_intent(
+            deleted_blob_keys,
+            deleted_versions,
+            Some(parent.record.instance_id.clone()),
+            Some(invocation_partition),
+        )?;
         actions.push(self.enqueue_cleanup(&intent)?);
         let delete_parent = self.functions.delete(
             key.parent(self),

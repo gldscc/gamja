@@ -8,6 +8,9 @@ use super::{
 };
 use contracts::sqs::{SqsError, SqsResult};
 
+/// One page of scanned durable messages in ascending `(cell, seq)` order plus a `has_more` flag.
+pub type MessageScanPage = (Vec<((u16, u64), StoredMessageRecord)>, bool);
+
 impl CellDurableStore {
     /// Stream all durable messages for `qhash` without materializing the full queue in RAM.
     pub fn visit_queue_messages<F>(&self, qhash: &[u8; 8], mut f: F) -> SqsResult<()>
@@ -108,6 +111,34 @@ impl CellDurableStore {
                 decode_cell_record(value).map_err(SqsError::from_model_error)?
             {
                 out.push(*m);
+            }
+        }
+        Ok((out, page.next_cursor.is_some()))
+    }
+
+    /// Non-destructive cursor-paginated scan of durable messages across all cells of `qhash`
+    /// in strict ascending `(cell, seq)` order.
+    pub fn scan_queue_messages_page(
+        &self,
+        qhash: &[u8; 8],
+        after: Option<(u16, u64)>,
+        limit: usize,
+    ) -> SqsResult<MessageScanPage> {
+        if limit == 0 {
+            return Ok((Vec::new(), true));
+        }
+        let snap = self.store.snapshot().map_err(SqsError::from_model_error)?;
+        let mpref = msg_prefix(qhash);
+        let after_key = after.map(|(cell, seq)| msg_key(qhash, cell, seq));
+        let page = snap
+            .scan_prefix(&mpref, after_key.as_deref(), limit)
+            .map_err(SqsError::from_model_error)?;
+        let mut out = Vec::with_capacity(page.entries.len());
+        for (_, value) in &page.entries {
+            if let CellKvRecord::Message(m) =
+                decode_cell_record(value).map_err(SqsError::from_model_error)?
+            {
+                out.push(((m.cell, m.seq), *m));
             }
         }
         Ok((out, page.next_cursor.is_some()))

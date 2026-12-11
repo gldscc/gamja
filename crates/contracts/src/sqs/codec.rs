@@ -7,14 +7,15 @@ use super::{
         AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
         ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
         ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq,
-        DeleteMessageBatchResp, DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq,
-        GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq,
+        DeleteMessageBatchResp, DeleteMessageByCursorReq, DeleteMessageByCursorResp,
+        DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
+        GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq,
         ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq, ListMessageMoveTasksResp,
-        ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp, PurgeQueueReq,
-        QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq,
-        SendMessageBatchReq, SendMessageBatchResp, SendMessageReq, SendMessageResp,
-        SetQueueAttributesReq, SqsMessage, SqsMessageAttributeValue, StartMessageMoveTaskReq,
-        StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
+        ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp, PeekMessagesReq,
+        PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp,
+        RemovePermissionReq, SendMessageBatchReq, SendMessageBatchResp, SendMessageReq,
+        SendMessageResp, SetQueueAttributesReq, SqsMessage, SqsMessageAttributeValue,
+        StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
     },
 };
 use model::{
@@ -258,6 +259,8 @@ pub enum SqsRpcRequest {
     StartMessageMoveTask(StartMessageMoveTaskReq),
     CancelMessageMoveTask(CancelMessageMoveTaskReq),
     ListMessageMoveTasks(ListMessageMoveTasksReq),
+    PeekMessages(PeekMessagesReq),
+    DeleteMessageByCursor(DeleteMessageByCursorReq),
     GetQueueAuthzInfo { queue_url: String },
 }
 
@@ -278,6 +281,8 @@ pub enum SqsRpcResponse {
     StartMessageMoveTask(StartMessageMoveTaskResp),
     CancelMessageMoveTask(CancelMessageMoveTaskResp),
     ListMessageMoveTasks(ListMessageMoveTasksResp),
+    PeekMessages(PeekMessagesResp),
+    DeleteMessageByCursor(DeleteMessageByCursorResp),
     GetQueueAuthzInfo(QueueAuthzInfo),
     SqsErr(SqsError),
 }

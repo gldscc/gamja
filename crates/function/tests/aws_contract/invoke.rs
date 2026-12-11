@@ -382,6 +382,7 @@ async fn failure_routing_ssot_handles_on_failure_fallback_truncation_and_dlq_los
         namespace: NS.into(),
         function_name: "fn".into(),
         qualifier: None,
+        function_instance_id: Some("inst-fn".into()),
         payload: r#"{"k":"v"}"#.into(),
         enqueued_at_ms: 1_000,
         attempt: 2,

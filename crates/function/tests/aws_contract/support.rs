@@ -117,10 +117,13 @@ impl function::invocations::InvocationRecordStore for MemMetadata {
         record: function::record::InvocationRecord,
     ) -> FunctionResult<()> {
         let mut t = self.0.lock();
-        if !t
+        let Some(func) = t
             .functions
-            .contains_key(&key(&record.namespace, &record.function_name))
-        {
+            .get(&key(&record.namespace, &record.function_name))
+        else {
+            return Err(missing("function"));
+        };
+        if func.instance_id != record.function_instance_id {
             return Err(missing("function"));
         }
         t.invocations.push(record);
@@ -133,12 +136,18 @@ impl function::invocations::InvocationRecordStore for MemMetadata {
         function_name: &str,
         limit: usize,
     ) -> FunctionResult<Vec<function::record::InvocationRecord>> {
-        Ok(self
-            .0
-            .lock()
-            .invocations
+        let t = self.0.lock();
+        let Some(func) = t.functions.get(&key(namespace, function_name)) else {
+            return Ok(Vec::new());
+        };
+        let instance_id = func.instance_id.as_str();
+        Ok(t.invocations
             .iter()
-            .filter(|r| r.namespace == namespace && r.function_name == function_name)
+            .filter(|r| {
+                r.namespace == namespace
+                    && r.function_name == function_name
+                    && r.function_instance_id == instance_id
+            })
             .take(limit)
             .cloned()
             .collect())
@@ -461,6 +470,8 @@ impl FunctionMetadataStore for MemMetadata {
                     function_name: name.into(),
                     deleted_blob_keys: vec![replaced],
                     versions: Vec::new(),
+                    deleted_instance_id: None,
+                    deleted_invocation_partition: None,
                 },
             );
             if std::mem::take(&mut t.ambiguous_code_commit) {
@@ -636,12 +647,18 @@ impl FunctionMetadataStore for MemMetadata {
             }
             deleted_blob_keys.extend(t.versions.remove(&row).map(|v| v.code.blob_key));
         } else {
-            let record = t.functions.remove(&function);
-            deleted_blob_keys.push(record.ok_or_else(|| missing("function"))?.code.blob_key);
+            let record = t
+                .functions
+                .remove(&function)
+                .ok_or_else(|| missing("function"))?;
+            deleted_blob_keys.push(record.code.blob_key);
             t.aliases.retain(|(f, _), _| *f != function);
             t.policies.retain(|(f, _), _| *f != function);
-            t.invocations
-                .retain(|r| !(r.namespace == ns && r.function_name == name));
+            t.invocations.retain(|r| {
+                !(r.namespace == ns
+                    && r.function_name == name
+                    && r.function_instance_id == record.instance_id)
+            });
             t.versions.retain(|(f, _), v| {
                 if *f == function {
                     deleted_blob_keys.push(v.code.blob_key.clone());
@@ -656,6 +673,8 @@ impl FunctionMetadataStore for MemMetadata {
             function_name: name.into(),
             deleted_blob_keys,
             versions: version.into_iter().collect(),
+            deleted_instance_id: None,
+            deleted_invocation_partition: None,
         };
         t.cleanups.insert(id, intent.clone());
         Ok(intent)

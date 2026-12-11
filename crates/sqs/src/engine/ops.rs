@@ -6,10 +6,11 @@ use contracts::sqs::{
     ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
     ChangeMessageVisibilityBatchResultEntry, ChangeMessageVisibilityReq, CreateQueueReq,
     CreateQueueResp, DeleteMessageBatchReq, DeleteMessageBatchResp, DeleteMessageBatchResultEntry,
-    DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
-    GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp,
-    ListMessageMoveTasksReq, ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp,
-    ListQueuesReq, ListQueuesResp, MAX_BATCH_ENTRIES, PurgeQueueReq, QueueAuthzInfo,
+    DeleteMessageByCursorReq, DeleteMessageByCursorResp, DeleteMessageReq, DeleteQueueReq,
+    GetQueueAttributesReq, GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp,
+    ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq,
+    ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp,
+    MAX_BATCH_ENTRIES, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
     ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
     SendMessageBatchResp, SendMessageBatchResultEntry, SendMessageReq, SendMessageResp,
     SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture, SqsPort, SqsResult,
@@ -378,6 +379,23 @@ impl SqsPort for SqsEngine {
                 namespace: queue.namespace,
                 policy_json: queue.policy,
             })
+        })
+    }
+
+    fn peek_messages<'a>(&'a self, req: &'a PeekMessagesReq) -> SqsFuture<'a, PeekMessagesResp> {
+        Box::pin(async move {
+            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+            rt.peek_messages(&queue, req)
+        })
+    }
+
+    fn delete_message_by_cursor<'a>(
+        &'a self,
+        req: &'a DeleteMessageByCursorReq,
+    ) -> SqsFuture<'a, DeleteMessageByCursorResp> {
+        Box::pin(async move {
+            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+            rt.delete_message_by_cursor(&queue, req)
         })
     }
 }

@@ -93,4 +93,10 @@ pub trait DeadLetterQueue: Send + Sync + 'static {
         function: Option<&str>,
         max_messages: Option<usize>,
     ) -> FunctionResult<RedriveDeadLettersResponse>;
+
+    /// Drain up to `max_messages` safety-net dead-lettered events from the shared system DLQ
+    /// (`_gamja.function.dlq`) into their respective per-account DLQs (`_gamja.function.dlq.<ns>`).
+    async fn drain_safety_net_dlq(&self, _max_messages: usize) -> FunctionResult<u64> {
+        Ok(0)
+    }
 }
