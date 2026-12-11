@@ -3,8 +3,10 @@
 use crate::{Error, Result};
 use std::{collections::BTreeMap, ops::Bound, sync::Arc, time::Duration};
 use volume::{
-    CommitGuard, CommitGuards, KvCommitFailure, KvOp, Snapshot, Store, Value, budget::WriteCost,
-    transaction::OverlayWriteGuard, tree,
+    CommitGuard, CommitGuards, KvCommitFailure, KvOp, Snapshot, Store, Value,
+    budget::{MemoryLease, WriteCost},
+    transaction::{OverlayWriteGuard, staging_entry_bytes},
+    tree,
 };
 
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -34,8 +36,8 @@ pub(crate) struct OverlayWriter<'db> {
     snapshot: Option<Snapshot>,
     store_id: [u8; 16],
     snapshot_generation: u64,
+    staged: StagedMutations,
     overlay_guard: OverlayWriteGuard<'db>,
-    staged: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     operations: usize,
     logical_bytes: usize,
     write_limit: WriteCost,
@@ -45,23 +47,31 @@ pub(crate) struct OverlayWriter<'db> {
 }
 
 impl<'db> OverlayWriter<'db> {
-    pub fn new(store: &Store, snapshot: Snapshot, overlay_guard: OverlayWriteGuard<'db>) -> Self {
+    pub fn new(
+        store: &Store,
+        snapshot: Snapshot,
+        overlay_guard: OverlayWriteGuard<'db>,
+    ) -> Result<Self> {
         let limits = store.limits();
         let write_limit = limits.write_limit();
         let store_id = snapshot.id();
         let snapshot_generation = snapshot.generation();
-        Self {
+        let staged = StagedMutations {
+            entries: BTreeMap::new(),
+            lease: snapshot.reserve_memory(0)?,
+        };
+        Ok(Self {
             snapshot: Some(snapshot),
             store_id,
             snapshot_generation,
+            staged,
             overlay_guard,
-            staged: BTreeMap::new(),
             operations: 0,
             logical_bytes: 0,
             write_limit,
             failed: false,
             commit_guards: CommitGuards::new(),
-        }
+        })
     }
 
     pub fn attach_commit_guard(&mut self, guard: Box<dyn CommitGuard>) {
@@ -103,7 +113,7 @@ impl<'db> OverlayWriter<'db> {
                 return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
             }
             let snap = writer.snapshot_ref()?;
-            match writer.staged.get(key) {
+            match writer.staged.entries.get(key) {
                 Some(Some(value)) => Ok(Some(snap.retain_bytes(value)?)),
                 Some(None) => Ok(None),
                 None => snap.get(key),
@@ -120,7 +130,7 @@ impl<'db> OverlayWriter<'db> {
             if key.len() > tree::MAX_KEY_BYTES {
                 return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
             }
-            match writer.staged.get(key) {
+            match writer.staged.entries.get(key) {
                 Some(Some(value)) => f(value).map(Some),
                 Some(None) => Ok(None),
                 None => writer.snapshot_ref()?.get_with(key, f),
@@ -129,13 +139,16 @@ impl<'db> OverlayWriter<'db> {
     }
 
     pub fn load_shard_deltas(&mut self, delta_prefix: &[u8]) -> Result<(i128, Vec<Vec<u8>>)> {
+        if self.failed {
+            return Err(Error::Conflict("raw transaction is already failed".into()));
+        }
         let mut sum = 0i128;
         let mut keys = Vec::new();
         {
             let snap = self.snapshot_ref()?;
             snap.scan_prefix_iter(delta_prefix, crate::database::WRITE_SHARDS)
                 .visit(|key, val| {
-                    if !self.staged.contains_key(key) {
+                    if !self.staged.entries.contains_key(key) {
                         sum += crate::encoding::decode_shard_delta(val)? as i128;
                         keys.push(key.to_vec());
                     }
@@ -143,7 +156,7 @@ impl<'db> OverlayWriter<'db> {
                 })?;
         }
         let end = crate::encoding::successor(delta_prefix)?;
-        for (key, value) in self.staged.range::<[u8], _>((
+        for (key, value) in self.staged.entries.range::<[u8], _>((
             Bound::Included(delta_prefix),
             Bound::Excluded(end.as_slice()),
         )) {
@@ -162,16 +175,14 @@ impl<'db> OverlayWriter<'db> {
             .ok_or_else(|| Error::InvalidArgument("raw mutation length overflow".into()))?;
         self.run(bytes, |writer| {
             validate_kv_bounds(key, Some(value))?;
-            writer.staged.insert(key.to_vec(), Some(value.to_vec()));
-            Ok(())
+            writer.staged.stage_mutation(key, Some(value))
         })
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
         self.run(key.len(), |writer| {
             validate_kv_bounds(key, None)?;
-            writer.staged.insert(key.to_vec(), None);
-            Ok(())
+            writer.staged.stage_mutation(key, None)
         })
     }
 
@@ -185,7 +196,7 @@ impl<'db> OverlayWriter<'db> {
     ) -> Result<volume::Scan> {
         self.run(cursor.map_or(0, <[u8]>::len), |writer| {
             writer.snapshot_ref()?.scan_with_staged(
-                &writer.staged,
+                &writer.staged.entries,
                 prefix,
                 cursor,
                 opposite,
@@ -209,21 +220,19 @@ impl<'db> OverlayWriter<'db> {
         // Release the read view pin and memory lease before acquiring WAL commit resources.
         drop(snapshot);
         if failed {
+            drop(staged);
             drop(overlay_guard);
             return Err(Error::Conflict("native facade transaction failed".into()));
         }
-        if staged.is_empty() {
+        if staged.entries.is_empty() {
+            drop(staged);
+            drop(overlay_guard);
             commit_guards.disarm_all();
             return Ok(false);
         }
-        let ops: Vec<KvOp<'_>> = staged
-            .iter()
-            .map(|(key, value)| match value {
-                Some(bytes) => KvOp::Put(key.as_slice(), bytes.as_slice()),
-                None => KvOp::Delete(key.as_slice()),
-            })
-            .collect();
-        match overlay_guard.commit_kv_ops(&ops, COMMIT_TIMEOUT) {
+        let result = staged.commit_kv_ops(overlay_guard);
+        drop(staged);
+        match result {
             Ok(()) => {
                 commit_guards.disarm_all();
                 Ok(true)
@@ -274,6 +283,49 @@ impl<'db> OverlayWriter<'db> {
     }
 }
 
+/// Staged key/value allocations own their budget independently of write admission.
+/// Field order releases the lease only after the map and its buffers drop.
+struct StagedMutations {
+    entries: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    lease: MemoryLease,
+}
+
+impl StagedMutations {
+    fn stage_mutation(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        if let Some(slot) = self.entries.get_mut(key) {
+            let old_bytes = slot.as_ref().map_or(0, Vec::len);
+            let new_bytes = value.map_or(0, <[u8]>::len);
+            // The existing key and map entry stay allocated; only the value is replaced.
+            self.lease.replace_allocations(new_bytes, old_bytes, || {
+                *slot = value.map(<[u8]>::to_vec);
+                Ok(())
+            })
+        } else {
+            let charge = staging_entry_bytes(key.len(), value.map(<[u8]>::len))?;
+            self.lease.replace_allocations(charge, 0, || {
+                self.entries.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+                Ok(())
+            })
+        }
+    }
+
+    /// Borrow the staged map across the consumed session's commit return boundary.
+    fn commit_kv_ops(
+        &self,
+        overlay_guard: OverlayWriteGuard<'_>,
+    ) -> std::result::Result<(), KvCommitFailure> {
+        let ops: Vec<KvOp<'_>> = self
+            .entries
+            .iter()
+            .map(|(key, value)| match value {
+                Some(bytes) => KvOp::Put(key.as_slice(), bytes.as_slice()),
+                None => KvOp::Delete(key.as_slice()),
+            })
+            .collect();
+        overlay_guard.commit_kv_ops(&ops, COMMIT_TIMEOUT)
+    }
+}
+
 fn validate_kv_bounds(key: &[u8], value: Option<&[u8]>) -> Result<()> {
     if key.len() > tree::MAX_KEY_BYTES {
         return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
@@ -285,3 +337,7 @@ fn validate_kv_bounds(key: &[u8], value: Option<&[u8]>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "overlay_tx_tests.rs"]
+mod tests;

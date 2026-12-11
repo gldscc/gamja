@@ -6,7 +6,7 @@ use super::snapshot::{OverlayRawIter, OverlaySnapshot};
 use super::{HOT_CLONE_CAP, KvOp, MAX_RUNS, OverlayMap, RUN_FANOUT, entry_charge};
 use crate::{
     Result,
-    budget::{Budget, Class, Lease, io_budget_class},
+    budget::{Budget, Class, Lease, ReplacementLease, io_budget_class},
     transaction::overlay_wal::OverlayWal,
 };
 
@@ -85,6 +85,23 @@ impl OverlayLease {
     pub(super) fn merge(&mut self, other: Self) {
         self.general.merge(other.general);
         self.control.merge(other.control);
+    }
+}
+
+impl ReplacementLease for OverlayLease {
+    fn reserve_like(&self, bytes: usize) -> Result<Self> {
+        let mut growth =
+            Self::from_leases(self.general.reserve_like(0)?, self.control.reserve_like(0)?);
+        growth.resize(bytes)?;
+        Ok(growth)
+    }
+
+    fn split(&mut self, bytes: usize) -> Self {
+        OverlayLease::split(self, bytes)
+    }
+
+    fn merge(&mut self, other: Self) {
+        OverlayLease::merge(self, other);
     }
 }
 

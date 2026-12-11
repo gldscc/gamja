@@ -10,7 +10,7 @@ use std::sync::{
 use super::{KvCommitFailure, KvOp, state::OverlayLease};
 use crate::{
     Error, Limits, Result,
-    budget::{Budget, exhausted},
+    budget::{Budget, ReplacementLease, exhausted},
     transaction::{Inner, Store, fenced, lock_error},
 };
 
@@ -76,30 +76,33 @@ impl ArenaBatch {
             return Ok(());
         }
 
-        // Reserve both replacements while the old buffers are still charged.
-        // Allocation failure leaves the prior batch, its capacity and charge intact.
-        let mut growth_lease = OverlayLease::empty(budget)?;
-        growth_lease.resize(new_bytes)?;
-        let mut arena = allocate(arena_capacity)?;
-        let mut slices = allocate(slice_capacity)?;
-        let mut released = 0;
-        if arena_capacity != 0 {
-            arena.extend_from_slice(&self.arena);
-            released += self.arena.capacity();
-            self.arena = arena;
-        }
-        if slice_capacity != 0 {
-            slices.extend_from_slice(&self.slices);
-            released += self.slices.capacity() * slice_size;
-            self.slices = slices;
-        }
-        if let Some(lease) = &mut self.lease {
-            drop(lease.split(released));
-            lease.merge(growth_lease);
+        let released = (if arena_capacity != 0 {
+            self.arena.capacity()
         } else {
-            self.lease = Some(growth_lease);
-        }
-        Ok(())
+            0
+        }) + if slice_capacity != 0 {
+            self.slices.capacity() * slice_size
+        } else {
+            0
+        };
+        let lease = match &mut self.lease {
+            Some(lease) => lease,
+            slot @ None => slot.insert(OverlayLease::empty(budget)?),
+        };
+        lease.replace_allocations(new_bytes, released, || {
+            // Allocate both replacements before modifying either old buffer.
+            let mut arena = allocate(arena_capacity)?;
+            let mut slices = allocate(slice_capacity)?;
+            if arena_capacity != 0 {
+                arena.extend_from_slice(&self.arena);
+                self.arena = arena;
+            }
+            if slice_capacity != 0 {
+                slices.extend_from_slice(&self.slices);
+                self.slices = slices;
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn iter_ops(&self) -> impl Iterator<Item = KvOp<'_>> + '_ {
