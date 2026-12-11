@@ -656,8 +656,8 @@ mod files_delegate_tests {
     use crate::files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
         FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort,
-        FilesResult, FilesTreePort, PropertyChange, TreeEditKind, TreeEditRequest, TreeEntrySpec,
-        WriteGroupError, WriteOp, WriteSlice,
+        FilesResult, FilesTreePort, NameDirPage, PropertyChange, TreeEditKind, TreeEditRequest,
+        TreeEntrySpec, WriteGroupError, WriteOp, WriteSlice,
     };
     use std::{
         io::Read,
@@ -715,11 +715,15 @@ mod files_delegate_tests {
         }
         fn readdir_names(
             &self,
-            _directory: u64,
+            directory: u64,
             _after_name: Option<&str>,
             _limit: usize,
-        ) -> FilesResult<DirPage> {
-            Ok(DirPage {
+        ) -> FilesResult<NameDirPage> {
+            Ok(NameDirPage {
+                directory: FileAttributes {
+                    kind: FileKind::Directory,
+                    ..dummy_attrs(directory)
+                },
                 entries: Vec::new(),
                 eof: true,
             })

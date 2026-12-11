@@ -295,7 +295,6 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
     ) -> Result<ListingDir> {
         self.with_share(share, |a, _, _| {
             let inode = a.resolve(path)?;
-            let before = a.files.getattr(inode)?;
             let page = a.files.readdir_names(inode, after, limit)?;
             let next_cursor = if page.eof {
                 None
@@ -305,14 +304,15 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
             let entries = page
                 .entries
                 .into_iter()
-                .map(|e| Ok(to_node(e.name, a.files.getattr(e.inode)?)))
+                .map(|e| {
+                    let attrs = e
+                        .attrs
+                        .ok_or_else(|| FilesError::io("name page missing entry attributes"))?;
+                    Ok(to_node(e.name, attrs))
+                })
                 .collect::<Result<Vec<_>>>()?;
-            let after_attrs = a.files.getattr(inode)?;
-            if before.change != after_attrs.change {
-                return Err(Error::Conflict("directory changed while listing".into()));
-            }
             Ok(ListingDir {
-                version: format_version(&before),
+                version: format_version(&page.directory),
                 entries,
                 next_cursor,
             })

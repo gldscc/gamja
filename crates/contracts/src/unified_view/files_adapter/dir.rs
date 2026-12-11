@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 //! Directory paging (`select_nth_unstable_by` O(N + K log K) and bounded `ShardedCache` cursor paging).
 
-use super::ProjectedFilesAdapter;
+use super::{ProjectedFilesAdapter, helpers::to_file_attributes};
 use crate::{
-    files::{DirEntry, DirPage, FilesError, FilesResult, MAX_DIR_PAGE_LIMIT},
+    files::{DirEntry, DirPage, FilesError, FilesResult, MAX_DIR_PAGE_LIMIT, NameDirPage},
     unified_view::{ProjectedDirPage, ProjectedInode},
 };
 use model::cache::ShardedCache;
@@ -122,7 +122,7 @@ impl ProjectedFilesAdapter {
         let mut cursor: Option<String> = None;
         while skipped < skip_count {
             let remaining = (skip_count - skipped).min(MAX_DIR_PAGE_LIMIT as u64) as usize;
-            let page = self
+            let mut page = self
                 .port
                 .readdir_page(
                     &self.projection_id,
@@ -134,10 +134,9 @@ impl ProjectedFilesAdapter {
                 )
                 .map_err(FilesError::from)?;
             if page.entries.is_empty() || page.eof {
-                return Ok(ProjectedDirPage {
-                    entries: Vec::new(),
-                    eof: true,
-                });
+                page.entries.clear();
+                page.eof = true;
+                return Ok(page);
             }
             skipped += page.entries.len() as u64;
             cursor = page.entries.last().map(|node| node.name.clone());
@@ -159,7 +158,7 @@ impl ProjectedFilesAdapter {
         directory: u64,
         after_name: Option<&str>,
         limit: usize,
-    ) -> FilesResult<DirPage> {
+    ) -> FilesResult<NameDirPage> {
         if limit == 0 {
             return Err(FilesError::invalid("readdir_names limit must be positive"));
         }
@@ -180,12 +179,13 @@ impl ProjectedFilesAdapter {
             .into_iter()
             .map(|node| DirEntry {
                 cookie: node.inode,
+                attrs: Some(to_file_attributes(&node)),
                 name: node.name,
                 inode: node.inode,
-                attrs: None,
             })
             .collect();
-        Ok(DirPage {
+        Ok(NameDirPage {
+            directory: to_file_attributes(&page.directory),
             entries,
             eof: page.eof,
         })

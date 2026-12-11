@@ -168,7 +168,7 @@ mod tests {
         files::{
             DirEntry, DirPage, EntryCondition, FileAttributes, FileSetAttributes, FilesError,
             FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult,
-            FilesTreePort, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
+            FilesTreePort, NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
         },
     };
     use model::Error;
@@ -286,8 +286,18 @@ mod tests {
                 .collect();
             Ok(DirPage { entries, eof: true })
         }
-        fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<DirPage> {
-            Ok(DirPage {
+        fn readdir_names(
+            &self,
+            directory: u64,
+            _: Option<&str>,
+            _: usize,
+        ) -> FilesResult<NameDirPage> {
+            Ok(NameDirPage {
+                directory: self
+                    .attrs
+                    .get(&directory)
+                    .cloned()
+                    .ok_or(FilesError::NotFound)?,
                 entries: vec![],
                 eof: true,
             })

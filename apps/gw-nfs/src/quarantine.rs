@@ -7,7 +7,7 @@ use contracts::{
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
         FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult, FilesTreePort,
-        PropertyChange, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
+        NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
     },
 };
 use gateway_kit::security::SecuritySyncTracker;
@@ -142,7 +142,7 @@ impl<F: FilesMetaPort> FilesMetaPort for QuarantineFilesDecorator<F> {
         directory: u64,
         after_name: Option<&str>,
         limit: usize,
-    ) -> FilesResult<DirPage> {
+    ) -> FilesResult<NameDirPage> {
         self.ensure_not_quarantined(false)?;
         self.inner.readdir_names(directory, after_name, limit)
     }
@@ -411,6 +411,9 @@ mod tests {
 
         assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
         assert_eq!(d.readdir(1, 0, 8).unwrap().entries.len(), 1);
+        let page = d.readdir_names(1, None, 8).unwrap();
+        assert_eq!(page.directory, d.getattr(1).unwrap());
+        assert_eq!(page.entries[0].attrs, Some(d.getattr(2).unwrap()));
 
         q.quarantine(quarantine_record("mallory")).unwrap();
         assert_eq!(d.write(2, 0, b"nope"), Err(FilesError::Permission));
@@ -431,6 +434,7 @@ mod tests {
         assert_eq!(d.getattr(2), Err(FilesError::Permission));
         assert_eq!(d.readdir(1, 0, 8), Err(FilesError::Permission));
         assert_eq!(d.readdir_plus(1, 0, 8), Err(FilesError::Permission));
+        assert_eq!(d.readdir_names(1, None, 8), Err(FilesError::Permission));
 
         q.unquarantine("mallory");
         assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);

@@ -343,12 +343,12 @@ pub(crate) mod tests {
         }
         fn readdir_page(
             &self,
-            _: &ProjectionId,
-            _: u64,
+            id: &ProjectionId,
+            dir: u64,
             after: Option<&str>,
             lim: usize,
-            _: &str,
-            _: &[String],
+            p: &str,
+            roles: &[String],
         ) -> model::Result<ProjectedDirPage> {
             let entries = self
                 .file
@@ -357,7 +357,11 @@ pub(crate) mod tests {
                 .filter(|f| after.is_none_or(|c| f.name.as_str() > c))
                 .take(lim)
                 .collect();
-            Ok(ProjectedDirPage { entries, eof: true })
+            Ok(ProjectedDirPage {
+                directory: self.getattr(id, dir, p, roles)?,
+                entries,
+                eof: true,
+            })
         }
         fn read_range(
             &self,

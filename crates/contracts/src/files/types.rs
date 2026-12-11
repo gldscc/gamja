@@ -130,6 +130,17 @@ pub struct DirPage {
     pub eof: bool,
 }
 
+/// Name-ordered page from one admitted filesystem snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NameDirPage {
+    /// Directory attributes (including its version) from the same snapshot as the entries.
+    pub directory: FileAttributes,
+    /// Every entry must carry attributes from that snapshot; missing nodes fail the page.
+    pub entries: Vec<DirEntry>,
+    pub eof: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilesExportInfo {

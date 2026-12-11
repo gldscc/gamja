@@ -19,7 +19,7 @@ use contracts::{
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
         FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult,
-        FilesTreePort, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
+        FilesTreePort, NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
     },
     projection_rpc::{
         PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
@@ -233,7 +233,7 @@ impl FilesMetaPort for RecordingFiles {
         _dir: u64,
         _after: Option<&str>,
         _limit: usize,
-    ) -> FilesResult<DirPage> {
+    ) -> FilesResult<NameDirPage> {
         Err(FilesError::NotFound)
     }
     fn create(

@@ -5,7 +5,7 @@ use crate::client::{
 use contracts::files::{
     DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes, FilesError,
     FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult, FilesTreePort,
-    PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
+    NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
 };
 use model::DatasetId;
 use std::{
@@ -52,7 +52,7 @@ impl FilesMetaPort for PooledFilesClient {
             directory: u64,
             after_name: Option<&str>,
             limit: usize,
-        ) -> FilesResult<DirPage>;
+        ) -> FilesResult<NameDirPage>;
         fn create(
             &self,
             directory: u64,

@@ -1,5 +1,5 @@
 use crate::{FileSystem, format::*, model::*};
-use contracts::files::{DirEntry, DirPage, FileKind};
+use contracts::files::{DirEntry, DirPage, FileKind, MAX_DIR_PAGE_LIMIT, NameDirPage};
 use contracts::{BlobPort, NamespacePort};
 
 pub(crate) fn decode_named_entry(key: &[u8], value: &[u8]) -> Result<DirEntry> {
@@ -19,15 +19,27 @@ pub(crate) fn decode_named_entry(key: &[u8], value: &[u8]) -> Result<DirEntry> {
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub fn readdir_names(&self, inode: u64, after: Option<&str>, limit: usize) -> Result<DirPage> {
-        self.require_approval_healthy()?;
-        if limit == 0 || limit > 128 || after.is_some_and(|s| s.len() > 255 || s.contains('/')) {
+    pub fn readdir_names(
+        &self,
+        inode: u64,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<NameDirPage> {
+        if limit == 0
+            || limit > MAX_DIR_PAGE_LIMIT
+            || after.is_some_and(|s| s.len() > 255 || s.contains('/'))
+        {
+            // Preserve fenced-owner error precedence without capturing a snapshot for invalid input.
+            self.require_approval_healthy()?;
             return Err(Error::Invalid);
         }
-        if self.node(inode)?.attrs.kind != FileKind::Directory {
+        let (tx, pending) = self.read_transaction_for_dataset()?;
+        let directory = self
+            .projected_node_ref_at(&tx, inode, pending.as_ref())?
+            .attrs;
+        if directory.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
-        let tx = self.database.begin_read().map_err(backend)?;
         let table = tx.open_table(ENTRIES).map_err(backend)?;
         let mut start = inode.to_be_bytes().to_vec();
         if let Some(after) = after {
@@ -56,7 +68,17 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if !eof {
             entries.pop();
         }
-        Ok(DirPage { entries, eof })
+        for entry in &mut entries {
+            entry.attrs = Some(
+                self.projected_node_ref_at(&tx, entry.inode, pending.as_ref())?
+                    .attrs,
+            );
+        }
+        Ok(NameDirPage {
+            directory,
+            entries,
+            eof,
+        })
     }
     pub fn lookup(&self, parent: u64, name: &str) -> Result<u64> {
         self.require_approval_healthy()?;

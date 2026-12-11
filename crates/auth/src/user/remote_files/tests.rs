@@ -3,9 +3,9 @@ use contracts::{
     FileProperty,
     containers::{Container, Create, Kind as ContainerKind},
     files::{
-        DirPage, FileAttributes, FileTime, FilesExportInfo, FilesIoPort, FilesMetaPort,
-        FilesPropertyPort, FilesResult, FilesTreePort, PropertyChange, TreeEditRequest,
-        WriteGroupError, WriteOp,
+        DirEntry, DirPage, FileAttributes, FileTime, FilesExportInfo, FilesIoPort, FilesMetaPort,
+        FilesPropertyPort, FilesResult, FilesTreePort, NameDirPage, PropertyChange,
+        TreeEditRequest, WriteGroupError, WriteOp,
     },
 };
 use parking_lot::RwLock;
@@ -111,6 +111,9 @@ struct CountingFiles {
     exports: AtomicUsize,
     mkdirs: AtomicUsize,
     uploads: AtomicUsize,
+    getattrs: AtomicUsize,
+    name_pages: AtomicUsize,
+    listing: RwLock<FilesResult<NameDirPage>>,
 }
 
 impl CountingFiles {
@@ -123,6 +126,13 @@ impl CountingFiles {
             exports: 0.into(),
             mkdirs: 0.into(),
             uploads: 0.into(),
+            getattrs: 0.into(),
+            name_pages: 0.into(),
+            listing: RwLock::new(Ok(NameDirPage {
+                directory: dir_attrs(root),
+                entries: vec![],
+                eof: true,
+            })),
         })
     }
 }
@@ -162,9 +172,38 @@ impl FilesMetaPort for CountingFiles {
     }
 
     fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
+        self.getattrs.fetch_add(1, Ordering::AcqRel);
         (inode == self.root)
             .then(|| dir_attrs(inode))
             .ok_or(FilesError::NotFound)
+    }
+
+    fn readdir_names(
+        &self,
+        directory: u64,
+        after: Option<&str>,
+        limit: usize,
+    ) -> FilesResult<NameDirPage> {
+        self.name_pages.fetch_add(1, Ordering::AcqRel);
+        if directory != self.root {
+            return Err(FilesError::NotFound);
+        }
+        let listing = self.listing.read();
+        let listing = listing.as_ref().map_err(Clone::clone)?;
+        let mut entries = listing
+            .entries
+            .iter()
+            .filter(|e| after.is_none_or(|a| e.name.as_str() > a));
+        let page = entries
+            .by_ref()
+            .take(limit.clamp(1, contracts::files::MAX_DIR_PAGE_LIMIT))
+            .cloned()
+            .collect();
+        Ok(NameDirPage {
+            directory: listing.directory.clone(),
+            entries: page,
+            eof: entries.next().is_none(),
+        })
     }
 
     fn create(
@@ -183,7 +222,6 @@ impl FilesMetaPort for CountingFiles {
         fn lookup(u64, &str) -> FilesResult<u64> = Err(FilesError::NotFound);
         fn parent(u64) -> FilesResult<u64> = Err(FilesError::NotFound);
         fn readdir(u64, u64, usize) -> FilesResult<DirPage> = Ok(DirPage { entries: vec![], eof: true });
-        fn readdir_names(u64, Option<&str>, usize) -> FilesResult<DirPage> = Ok(DirPage { entries: vec![], eof: true });
         fn remove(u64, &str) -> FilesResult<()> = Err(FilesError::NotFound);
         fn remove_checked(u64, &str, EntryCondition) -> FilesResult<()> = Err(FilesError::NotFound);
         fn rename(u64, &str, u64, &str) -> FilesResult<()> = Err(FilesError::NotFound);
@@ -265,6 +303,120 @@ fn share(name: &str, dataset: u64, slot: u32) -> Container {
         read_only: false,
         creation_token: None,
     }
+}
+
+#[test]
+fn name_listing_uses_one_page_rpc_with_snapshot_version_and_no_getattrs() {
+    let cat = Arc::new(CountingCatalog::new(vec![share("docs", 30, 1)]));
+    let files = CountingFiles::new(30, 100);
+    let factory = files.clone();
+    let storage = RemoteFilesStorage::new(
+        cat.clone(),
+        Arc::new(move |_| factory.clone()),
+        "localhost".into(),
+        2049,
+        false,
+    );
+    storage.bind("docs").unwrap(); // Warm share binding; count only listing RPCs.
+
+    let mut directory = dir_attrs(100);
+    directory.change = 77;
+    let entries = (0..133u64)
+        .map(|i| {
+            let attrs = FileAttributes {
+                kind: FileKind::File,
+                size: (i + 1) * 10,
+                generation: 9,
+                change: i + 2,
+                ..dir_attrs(101 + i)
+            };
+            DirEntry {
+                cookie: i + 1,
+                name: format!("file-{i:03}"),
+                inode: attrs.inode,
+                attrs: Some(attrs),
+            }
+        })
+        .collect::<Vec<_>>();
+    *files.listing.write() = Ok(NameDirPage {
+        directory: directory.clone(),
+        entries: entries.clone(),
+        eof: true,
+    });
+
+    // A backend that cannot getattr any child must still serve the entire bounded listing.
+    // Requesting more than the wire cap returns only the bounded first page.
+    let first = storage.list("docs", "", None, 200).unwrap();
+    assert_eq!(first.version, format_version(&directory));
+    assert_eq!(first.entries.len(), contracts::files::MAX_DIR_PAGE_LIMIT);
+    assert_eq!(first.next_cursor.as_deref(), Some("file-127"));
+    for (node, entry) in first.entries.iter().zip(&entries) {
+        let attrs = entry.attrs.as_ref().unwrap();
+        assert_eq!(node.name, entry.name);
+        assert_eq!(node.size, attrs.size);
+        assert_eq!(node.version, format_version(attrs));
+    }
+    assert_eq!(files.name_pages.load(Ordering::Acquire), 1);
+    assert_eq!(files.getattrs.load(Ordering::Acquire), 0);
+
+    let second = storage
+        .list("docs", "", first.next_cursor.as_deref(), 5)
+        .unwrap();
+    assert_eq!(second.version, first.version);
+    assert_eq!(second.entries.len(), 5);
+    assert_eq!(second.entries.first().unwrap().name, "file-128");
+    assert_eq!(second.next_cursor, None);
+    let empty = storage.list("docs", "", Some("file-132"), 5).unwrap();
+    assert_eq!(empty.version, first.version);
+    assert!(empty.entries.is_empty() && empty.next_cursor.is_none());
+    assert_eq!(files.name_pages.load(Ordering::Acquire), 3);
+    assert_eq!(files.getattrs.load(Ordering::Acquire), 0);
+
+    // A later snapshot carries a different directory version; never synthesize it from getattr.
+    directory.change += 1;
+    *files.listing.write() = Ok(NameDirPage {
+        directory: directory.clone(),
+        entries: vec![],
+        eof: true,
+    });
+    assert_eq!(
+        storage.list("docs", "", None, 1).unwrap().version,
+        format_version(&directory)
+    );
+
+    // Missing attrs or owner errors fail closed without a per-entry retry or partial page.
+    let mut missing = entries[0].clone();
+    missing.attrs = None;
+    *files.listing.write() = Ok(NameDirPage {
+        directory,
+        entries: vec![missing],
+        eof: true,
+    });
+    assert!(matches!(
+        storage.list("docs", "", None, 1),
+        Err(Error::Io(_))
+    ));
+    *files.listing.write() = Err(FilesError::Access);
+    assert!(matches!(
+        storage.list("docs", "", None, 1),
+        Err(Error::Unauthorized)
+    ));
+    *files.listing.write() = Err(FilesError::Stale);
+    assert!(matches!(
+        storage.list("docs", "", None, 1),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(files.name_pages.load(Ordering::Acquire), 7);
+    assert_eq!(files.getattrs.load(Ordering::Acquire), 0);
+    assert_eq!(files.exports.load(Ordering::Acquire), 1);
+
+    // Failed catalog admission never reaches the file listing.
+    cat.conflicts.write().push(30);
+    assert!(matches!(
+        storage.list("docs", "", None, 1),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(files.name_pages.load(Ordering::Acquire), 7);
 }
 
 #[derive(Default)]

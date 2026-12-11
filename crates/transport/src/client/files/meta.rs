@@ -3,7 +3,7 @@ use crate::wire::files as files_wire;
 use contracts::files::{
     DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes, FilesError,
     FilesExportInfo, FilesMetaPort, FilesPropertyPort, FilesResult, FilesTreePort,
-    MAX_DIR_PAGE_LIMIT, PropertyChange, TreeEditRequest,
+    MAX_DIR_PAGE_LIMIT, NameDirPage, PropertyChange, TreeEditRequest,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -66,7 +66,7 @@ impl FilesMetaPort for FilesClient {
         directory: u64,
         after_name: Option<&str>,
         limit: usize,
-    ) -> FilesResult<DirPage> {
+    ) -> FilesResult<NameDirPage> {
         self.call_json(
             files_wire::CMD_READDIR,
             &files_wire::ReaddirReq {
@@ -74,7 +74,7 @@ impl FilesMetaPort for FilesClient {
                 after_cookie: None,
                 after_name: after_name.map(str::to_owned),
                 limit: limit.clamp(1, MAX_DIR_PAGE_LIMIT),
-                include_attrs: false,
+                include_attrs: true,
             },
         )
     }

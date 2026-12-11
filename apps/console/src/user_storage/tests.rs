@@ -195,8 +195,18 @@ impl FilesMetaPort for StubFiles {
         }
         Ok(DirPage { entries, eof })
     }
+    fn readdir_names(&self, directory: u64, _: Option<&str>, _: usize) -> FilesResult<NameDirPage> {
+        Ok(NameDirPage {
+            directory: self
+                .attrs
+                .get(&directory)
+                .cloned()
+                .ok_or(FilesError::NotFound)?,
+            entries: vec![],
+            eof: true,
+        })
+    }
     ret_stub! {
-        fn readdir_names(u64, Option<&str>, usize) -> FilesResult<DirPage> = DirPage { entries: vec![], eof: true };
         fn open(u64) -> FilesResult<()> = (); fn close(u64) -> FilesResult<()> = ();
     }
     stub_err! { FilesError::NotFound; fn lookup(u64, &str) -> FilesResult<u64>; fn parent(u64) -> FilesResult<u64>; fn readlink(u64) -> FilesResult<String>; }

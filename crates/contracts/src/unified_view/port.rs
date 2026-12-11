@@ -37,9 +37,11 @@ pub struct ProjectedInode {
 }
 
 /// Bounded page of virtual POSIX directory entries ordered lexicographically by entry name.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectedDirPage {
+    /// Directory inode from the same snapshot as the child inodes.
+    pub directory: ProjectedInode,
     pub entries: Vec<ProjectedInode>,
     pub eof: bool,
 }
@@ -149,7 +151,8 @@ pub trait ProjectionPort: Send + Sync {
         principal: &str,
         roles: &[String],
     ) -> Result<Vec<ProjectedInode>>;
-    /// List up to `limit` child inodes of `dir_inode` strictly after `after` in lexicographic name order.
+    /// List up to `limit` child inodes of `dir_inode` strictly after `after` in lexicographic name order,
+    /// including the directory inode from that same snapshot.
     fn readdir_page(
         &self,
         projection_id: &ProjectionId,
@@ -158,25 +161,7 @@ pub trait ProjectionPort: Send + Sync {
         limit: usize,
         principal: &str,
         roles: &[String],
-    ) -> Result<ProjectedDirPage> {
-        if limit == 0 {
-            return Err(Error::InvalidArgument(
-                "readdir_page limit must be positive".into(),
-            ));
-        }
-        let mut entries = self.readdir(projection_id, dir_inode, principal, roles)?;
-        if let Some(cursor) = after {
-            entries.retain(|node| node.name.as_str() > cursor);
-        }
-        if entries.len() > limit + 1 {
-            entries.select_nth_unstable_by(limit, |a, b| a.name.cmp(&b.name));
-            entries.truncate(limit + 1);
-        }
-        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        let eof = entries.len() <= limit;
-        entries.truncate(limit);
-        Ok(ProjectedDirPage { entries, eof })
-    }
+    ) -> Result<ProjectedDirPage>;
     fn read_range(
         &self,
         projection_id: &ProjectionId,

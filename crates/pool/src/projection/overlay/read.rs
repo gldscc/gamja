@@ -288,7 +288,11 @@ pub(in crate::projection) fn list_dir_page(
     for child_id in child_ids {
         entries.push(reader.load_inode(&record.projection_id, child_id)?);
     }
-    Ok(ProjectedDirPage { entries, eof })
+    Ok(ProjectedDirPage {
+        directory: dir,
+        entries,
+        eof,
+    })
 }
 
 fn collect_dentries_page(

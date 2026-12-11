@@ -3,7 +3,7 @@
 use super::{MemFiles, State};
 use crate::files::{
     DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
-    FilesExportInfo, FilesMetaPort, FilesResult,
+    FilesExportInfo, FilesMetaPort, FilesResult, NameDirPage,
 };
 
 impl FilesMetaPort for MemFiles {
@@ -96,30 +96,44 @@ impl FilesMetaPort for MemFiles {
         directory: u64,
         after_name: Option<&str>,
         limit: usize,
-    ) -> FilesResult<DirPage> {
+    ) -> FilesResult<NameDirPage> {
         if limit == 0 {
             return Err(FilesError::invalid("readdir_names limit must be positive"));
         }
         let state = self.lock();
         state.ensure_dir(directory)?;
-        let mut children: Vec<DirEntry> = state
-            .entries
-            .iter()
-            .filter(|((parent, name), _)| {
-                *parent == directory && after_name.is_none_or(|a| name.as_str() > a)
+        let directory_attrs = state
+            .inodes
+            .get(&directory)
+            .ok_or(FilesError::NotFound)?
+            .attrs
+            .clone();
+        let mut children = state.entries.iter().filter(|((parent, name), _)| {
+            *parent == directory && after_name.is_none_or(|a| name.as_str() > a)
+        });
+        let entries = children
+            .by_ref()
+            .take(limit)
+            .map(|((_, name), child)| {
+                Ok(DirEntry {
+                    cookie: *child,
+                    name: name.clone(),
+                    inode: *child,
+                    attrs: Some(
+                        state
+                            .inodes
+                            .get(child)
+                            .ok_or(FilesError::NotFound)?
+                            .attrs
+                            .clone(),
+                    ),
+                })
             })
-            .map(|((_, name), child)| DirEntry {
-                cookie: *child,
-                name: name.clone(),
-                inode: *child,
-                attrs: None,
-            })
-            .collect();
-        let eof = children.len() <= limit;
-        children.truncate(limit);
-        Ok(DirPage {
-            entries: children,
-            eof,
+            .collect::<FilesResult<Vec<_>>>()?;
+        Ok(NameDirPage {
+            directory: directory_attrs,
+            entries,
+            eof: children.next().is_none(),
         })
     }
 
