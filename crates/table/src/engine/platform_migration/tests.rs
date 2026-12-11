@@ -230,16 +230,14 @@ fn legacy_sqs_move_tasks_schema(id: TableId) -> TableSchema {
 
 fn open_disk_engine(dir: &tempfile::TempDir, slab: Arc<TrackingSlab>) -> TableEngine {
     let img = dir.path().join("mig-test.img");
+    let limits = Limits {
+        max_write_operations: 21,
+        ..Limits::default()
+    };
     let store = if img.exists() {
-        Arc::new(Store::new(Group::open(&[img]).unwrap(), Limits::default()).unwrap())
+        Arc::new(Store::new(Group::open(&[img]).unwrap(), limits).unwrap())
     } else {
-        Arc::new(
-            Store::new(
-                Group::create_image(img, 32 << 20).unwrap(),
-                Limits::default(),
-            )
-            .unwrap(),
-        )
+        Arc::new(Store::new(Group::create_image(img, 32 << 20).unwrap(), limits).unwrap())
     };
     TableEngine::new(store, slab)
 }
@@ -325,7 +323,7 @@ fn assert_migrated_state(
     move_id: TableId,
     slab: &TrackingSlab,
 ) {
-    let dlq_arn = "arn:aws:sqs:us-east-1:root:orders-dlq";
+    let dlq_arn = "arn:gamja:sqs:us-east-1:root:orders-dlq";
     // Composite key reads on `_gamja.sqs.queues`.
     let got_q1 = engine
         .get_item(&GetItemReq {
@@ -344,7 +342,7 @@ fn assert_migrated_state(
     assert_eq!(
         got_q1.get("queue_arn"),
         Some(&AttributeValue::S(
-            "arn:aws:sqs:us-east-1:root:orders".into()
+            "arn:gamja:sqs:us-east-1:root:orders".into()
         ))
     );
     let got_q2 = engine
@@ -374,13 +372,13 @@ fn assert_migrated_state(
     let by_arn = engine
         .query(&QueryReq {
             table_id: queues_id,
-            index_name: Some("by_arn".into()),
+            index_name: Some("by_canonical_arn".into()),
             key_condition: KeyCondition {
                 expression: "queue_arn = :a".into(),
                 expr_attr_names: BTreeMap::new(),
                 expr_attr_values: BTreeMap::from([(
                     ":a".into(),
-                    AttributeValue::S("arn:aws:sqs:us-east-1:tenant-a:alerts".into()),
+                    AttributeValue::S("arn:gamja:sqs:us-east-1:tenant-a:alerts".into()),
                 )]),
             },
             filter: None,
@@ -397,7 +395,7 @@ fn assert_migrated_state(
     let by_dlq = engine
         .query(&QueryReq {
             table_id: queues_id,
-            index_name: Some("by_dlq_target".into()),
+            index_name: Some("by_canonical_dlq_target".into()),
             key_condition: KeyCondition {
                 expression: "dlq_target_arn = :d".into(),
                 expr_attr_names: BTreeMap::new(),
@@ -459,7 +457,7 @@ fn assert_migrated_state(
     let by_handle = engine
         .query(&QueryReq {
             table_id: move_id,
-            index_name: Some("by_handle".into()),
+            index_name: Some("by_canonical_handle".into()),
             key_condition: KeyCondition {
                 expression: "task_handle = :h".into(),
                 expr_attr_names: BTreeMap::new(),
@@ -533,6 +531,8 @@ fn migration_state_codec_contract() {
         MigrationKind::SqsQueuesV1ToV2,
         MigrationKind::SqsMoveTasksV1ToV2,
         MigrationKind::FunctionAliasesV1ToV2,
+        MigrationKind::SqsQueuesCanonicalArn,
+        MigrationKind::SqsMoveTasksCanonicalArn,
     ] {
         for phase in [
             MigrationPhase::Staging,
@@ -597,6 +597,317 @@ fn sqs_tables_migration_preserves_rows_gsis_and_leaves_zero_residuals() {
         engine.ensure_platform_tables(&bad_req),
         Err(Error::Conflict(_))
     ));
+}
+
+#[test]
+fn sqs_canonical_arn_upgrade_resumes_prior_schema_and_checkpoint() {
+    use super::sqs_arns::previous_sqs_spec;
+
+    for stop_after_phase in [
+        None,
+        Some(MigrationPhase::Staging),
+        Some(MigrationPhase::Switching),
+        Some(MigrationPhase::Applying),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let slab = Arc::new(TrackingSlab::default());
+        let (queues_id, move_id) = {
+            let engine = open_disk_engine(&dir, Arc::clone(&slab));
+            let ids = seed_legacy_sqs_tables(&engine);
+            // Simulate the pre-ARN release, including any incomplete checkpoint.
+            for spec in platform_table_specs().tables {
+                let (previous, kind) = previous_sqs_spec(&spec).unwrap();
+                let existing = engine
+                    .get_table_schema_by_name(&TableName::parse(&spec.name).unwrap())
+                    .unwrap();
+                engine
+                    .ensure_one_platform_migration(
+                        &existing,
+                        &previous,
+                        Some(kind),
+                        MigrationControl {
+                            stop_after_phase,
+                            ..MigrationControl::default()
+                        },
+                    )
+                    .unwrap();
+            }
+            ids
+        };
+        let reopened = open_disk_engine(&dir, Arc::clone(&slab));
+        reopened
+            .ensure_platform_tables(&platform_table_specs())
+            .unwrap();
+        assert_migrated_state(&reopened, queues_id, move_id, &slab);
+        // The prior AWS partition key no longer exists, even after another restart.
+        drop(reopened);
+        let reopened = open_disk_engine(&dir, Arc::clone(&slab));
+        reopened
+            .ensure_platform_tables(&platform_table_specs())
+            .unwrap();
+        let old = reopened
+            .get_item(&GetItemReq {
+                table_id: move_id,
+                key: TableKey {
+                    pk: KeyScalar::String("arn:aws:sqs:us-east-1:root:orders-dlq".into()),
+                    sk: Some(KeyScalar::String("handle-1".into())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap();
+        assert!(old.item.is_none());
+        assert_migrated_state(&reopened, queues_id, move_id, &slab);
+    }
+}
+
+#[test]
+fn sqs_arn_upgrade_replays_old_checkpoint_with_already_released_extent() {
+    use super::sqs_arns::previous_sqs_spec;
+    let dir = tempfile::tempdir().unwrap();
+    let slab = Arc::new(TrackingSlab::default());
+    let (queues_id, move_id, holder) = {
+        let engine = open_disk_engine(&dir, Arc::clone(&slab));
+        let (queues_id, move_id) = seed_legacy_sqs_tables(&engine);
+        let holder = TrackingSlab::pin_row_extent(
+            &engine,
+            queues_id,
+            &TableKey {
+                pk: KeyScalar::String("root/orders".into()),
+                sk: None,
+            },
+            &slab,
+        );
+        let canonical = &platform_table_specs().tables[0];
+        let (previous, kind) = previous_sqs_spec(canonical).unwrap();
+        let existing = engine
+            .get_table_schema_by_name(&TableName::parse(&canonical.name).unwrap())
+            .unwrap();
+        engine
+            .ensure_one_platform_migration(
+                &existing,
+                &previous,
+                Some(kind),
+                MigrationControl {
+                    stop_before_drain: Some(MigrationPhase::Switching),
+                    ..MigrationControl::default()
+                },
+            )
+            .unwrap();
+
+        // Reproduce the exact old binary's per-extent intent shape and a crash
+        // after its idempotent release was approved but before deleting the key.
+        let snap = engine.store.snapshot().unwrap();
+        let mut pending = Vec::new();
+        store_io::scan_snapshot_prefix(
+            &snap,
+            &keys::mig_release_prefix(queues_id).unwrap(),
+            None,
+            true,
+            |key, raw| {
+                let ptrs = codec::decode_slab_row_ptrs(raw)?;
+                assert_eq!(ptrs.len(), 1);
+                pending.push((key.to_vec(), ptrs[0]));
+                Ok(true)
+            },
+        )
+        .unwrap();
+        drop(snap);
+        assert_eq!(pending.len(), 1);
+        for (key, ptr) in &pending {
+            let encoded = ptr.encode().unwrap();
+            engine
+                .store
+                .commit_kv_ops(
+                    &[volume::KvOp::Put(key, &encoded)],
+                    std::time::Duration::from_secs(5),
+                )
+                .unwrap();
+            let seq = keys::decode_mig_release_key(queues_id, key).unwrap();
+            slab.release_idempotent_batch(&[(
+                mig_release_token(queues_id, MigrationKind::SqsQueuesV1ToV2, seq, None),
+                *ptr,
+            )])
+            .unwrap();
+        }
+        (queues_id, move_id, holder)
+    };
+    let engine = open_disk_engine(&dir, Arc::clone(&slab));
+    engine
+        .ensure_platform_tables(&platform_table_specs())
+        .unwrap();
+    assert_eq!(slab.total_refcount(), 2);
+    slab.release(&holder).unwrap();
+    assert_migrated_state(&engine, queues_id, move_id, &slab);
+}
+
+#[test]
+fn sqs_arn_rekey_collision_is_rejected_before_any_source_row_is_deleted() {
+    use super::sqs_arns::previous_sqs_spec;
+    let dir = tempfile::tempdir().unwrap();
+    let slab = Arc::new(TrackingSlab::default());
+    let table_id = TableId(20);
+    let spec = &platform_table_specs().tables[1];
+    let (previous, _) = previous_sqs_spec(spec).unwrap();
+    let sources = [
+        "arn:aws:sqs:us-east-1:root:dlq",
+        "arn:gamja:sqs:us-east-1:root:dlq",
+    ];
+    {
+        let engine = open_disk_engine(&dir, Arc::clone(&slab));
+        engine
+            .create_table(&previous.to_table_schema(table_id, 100).unwrap())
+            .unwrap();
+        for (i, source) in sources.iter().enumerate() {
+            engine
+                .put_item(&PutItemReq {
+                    table_id,
+                    item: BTreeMap::from([
+                        ("source_arn".into(), AttributeValue::S((*source).into())),
+                        (
+                            "task_handle".into(),
+                            AttributeValue::S("same-handle".into()),
+                        ),
+                        ("task_id".into(), AttributeValue::S(format!("task-{i}"))),
+                        ("status".into(), AttributeValue::S("COMPLETED".into())),
+                    ]),
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })
+                .unwrap();
+        }
+        let existing = engine
+            .get_table_schema_by_name(&TableName::parse(&spec.name).unwrap())
+            .unwrap();
+        assert!(matches!(
+            engine.ensure_platform_table_migrated(&existing, spec),
+            Err(Error::Corruption(_))
+        ));
+    }
+    let engine = open_disk_engine(&dir, Arc::clone(&slab));
+    for (i, source) in sources.iter().enumerate() {
+        let row = engine
+            .get_item(&GetItemReq {
+                table_id,
+                key: TableKey {
+                    pk: KeyScalar::String((*source).into()),
+                    sk: Some(KeyScalar::String("same-handle".into())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap()
+            .item
+            .unwrap();
+        assert_eq!(row["task_id"], AttributeValue::S(format!("task-{i}")));
+    }
+    assert_eq!(slab.total_refcount(), 0);
+}
+
+#[test]
+fn sqs_arn_migration_reclaims_multi_extent_rows_within_21_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let slab = Arc::new(TrackingSlab::default());
+    let table_id = TableId(20);
+    let large_policy = format!("{{\"Statement\":\"{}\"}}", "x".repeat(6 * 1024 * 1024));
+    {
+        let engine = open_disk_engine(&dir, Arc::clone(&slab));
+        engine
+            .create_table(&legacy_sqs_queues_schema(table_id))
+            .unwrap();
+        engine
+            .put_item(&PutItemReq {
+                table_id,
+                item: BTreeMap::from([
+                    ("pk".into(), AttributeValue::S("root/large".into())),
+                    (
+                        "queue_arn".into(),
+                        AttributeValue::S("arn:aws:sqs:us-east-1:000000000000:large".into()),
+                    ),
+                    (
+                        "queue_url".into(),
+                        AttributeValue::S("http://sqs.local/root/large".into()),
+                    ),
+                    ("policy".into(), AttributeValue::S(large_policy.clone())),
+                ]),
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+        // Original row spans >21 extents; individual per-extent intents cannot
+        // be committed atomically with deletion under this volume op limit.
+        assert!(slab.total_refcount() > 21);
+        let spec = &platform_table_specs().tables[0];
+        let existing = engine
+            .get_table_schema_by_name(&TableName::parse(&spec.name).unwrap())
+            .unwrap();
+        engine
+            .ensure_platform_table_migrated_with_control(
+                &existing,
+                spec,
+                MigrationControl {
+                    stop_before_drain: Some(MigrationPhase::Switching),
+                    ..MigrationControl::default()
+                },
+            )
+            .unwrap();
+    }
+    let engine = open_disk_engine(&dir, Arc::clone(&slab));
+    engine
+        .ensure_platform_tables(&platform_table_specs())
+        .unwrap();
+    let row = engine
+        .get_item(&GetItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String("root".into()),
+                sk: Some(KeyScalar::String("large".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    assert_eq!(
+        row["queue_arn"],
+        AttributeValue::S("arn:gamja:sqs:us-east-1:root:large".into())
+    );
+    assert_eq!(row["policy"], AttributeValue::S(large_policy));
+    let snap = engine.store.snapshot().unwrap();
+    for prefix in [
+        keys::mig_prefix(table_id).unwrap(),
+        keys::mig_release_prefix(table_id).unwrap(),
+    ] {
+        let mut residual = 0;
+        store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_, _| {
+            residual += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(residual, 0);
+    }
+    // Exact live row extent count, not a loose upper bound.
+    let rk = keys::row_key(
+        table_id,
+        &TableKey {
+            pk: KeyScalar::String("root".into()),
+            sk: Some(KeyScalar::String("large".into())),
+        },
+    )
+    .unwrap();
+    let ptrs = codec::decode_slab_row_ptrs(&snap.get(&rk).unwrap().unwrap()).unwrap();
+    assert_eq!(slab.total_refcount(), ptrs.len());
+    assert_eq!(
+        slab.live_blob_count(),
+        ptrs.iter()
+            .map(|ptr| ptr.content_id)
+            .collect::<HashSet<_>>()
+            .len()
+    );
 }
 
 #[test]
@@ -842,7 +1153,7 @@ fn sqs_tables_migration_streams_multiple_pages_with_slab_spilled_rows() {
             .get_item(&GetItemReq {
                 table_id: move_id,
                 key: TableKey {
-                    pk: KeyScalar::String(dlq_arn.into()),
+                    pk: KeyScalar::String(contracts::sqs::canonical_queue_arn(dlq_arn).unwrap()),
                     sk: Some(KeyScalar::String(expected_handle)),
                 },
                 consistent_read: true,
@@ -954,8 +1265,9 @@ fn sqs_tables_migration_intent_drain_crash_and_error_preserve_shared_extent() {
             .unwrap();
         assert_eq!(reply.tables[0].table_id, queues_id);
         assert_eq!(reply.tables[1].table_id, move_id);
-        // Live refcount must be exactly 2 (1 migrated queue + 1 external holder).
-        assert_eq!(slab.live_blob_count(), 1);
+        // The canonical ARN changes the row content ID: exactly one new row and
+        // one old externally pinned extent remain.
+        assert_eq!(slab.live_blob_count(), 2);
         assert_eq!(slab.total_refcount(), 2);
 
         // Release the external holder -> exact rc == 1, and migrated queue remains intact.
@@ -1013,7 +1325,7 @@ fn sqs_tables_migration_intent_drain_crash_and_error_preserve_shared_extent() {
             .unwrap();
         assert_eq!(reply.tables[0].table_id, queues_id);
         assert_eq!(reply.tables[1].table_id, move_id);
-        assert_eq!(slab.live_blob_count(), 1);
+        assert_eq!(slab.live_blob_count(), 2);
         assert_eq!(slab.total_refcount(), 2);
 
         slab.release(&shared_ptr).unwrap();

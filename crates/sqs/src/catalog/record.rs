@@ -1,33 +1,17 @@
 //! Queue & DLQ move-task record models, attribute parsing, and DynamoDB Item conversions.
 
+pub use contracts::sqs::{RedriveAllowPolicy, RedrivePolicy};
 use contracts::{
     sqs::{
         DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MESSAGE_RETENTION_SECS, DEFAULT_VISIBILITY_TIMEOUT_SECS,
-        EXTENDED_MAX_MESSAGE_SIZE, MAX_DELAY_SECS, MAX_RECEIVE_COUNT, MAX_VISIBILITY_TIMEOUT_SECS,
-        MAX_WAIT_TIME_SECS, MIN_MESSAGE_SIZE, MIN_RETENTION_SECS, MessageMoveTaskInfo, SqsError,
-        SqsResult, canonical_queue_arn,
+        EXTENDED_MAX_MESSAGE_SIZE, MAX_DELAY_SECS, MAX_VISIBILITY_TIMEOUT_SECS, MAX_WAIT_TIME_SECS,
+        MIN_MESSAGE_SIZE, MIN_RETENTION_SECS, MessageMoveTaskInfo, SqsError, SqsResult,
+        canonical_queue_arn,
     },
     table::{AttributeValue, ConditionExpr, Item},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RedrivePolicy {
-    #[serde(rename = "deadLetterTargetArn")]
-    pub dead_letter_target_arn: String,
-    #[serde(rename = "maxReceiveCount")]
-    pub max_receive_count: u32,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RedriveAllowPolicy {
-    #[serde(rename = "redrivePermission")]
-    pub redrive_permission: String,
-    #[serde(rename = "sourceQueueArns", default)]
-    pub source_queue_arns: Vec<String>,
-}
 
 /// Persisted SQS queue metadata in `_gamja.sqs.queues`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +55,23 @@ impl QueueRecord {
             .and_then(|s| serde_json::from_str(s).ok())
     }
 
+    pub(crate) fn render_redrive_attributes(
+        &self,
+        attrs: &mut BTreeMap<String, String>,
+    ) -> SqsResult<()> {
+        if let Some(raw) = &self.redrive_policy {
+            let policy: RedrivePolicy = serde_json::from_str(raw)
+                .map_err(|_| SqsError::internal("invalid stored RedrivePolicy"))?;
+            attrs.insert("RedrivePolicy".into(), policy.wire_json()?);
+        }
+        if let Some(raw) = &self.redrive_allow_policy {
+            let policy: RedriveAllowPolicy = serde_json::from_str(raw)
+                .map_err(|_| SqsError::internal("invalid stored RedriveAllowPolicy"))?;
+            attrs.insert("RedriveAllowPolicy".into(), policy.wire_json()?);
+        }
+        Ok(())
+    }
+
     pub fn allows_redrive_from(&self, source_arn: &str) -> bool {
         let Some(allow) = self.parsed_redrive_allow_policy() else {
             return true;
@@ -82,10 +83,7 @@ impl QueueRecord {
                 let Ok(source) = canonical_queue_arn(source_arn) else {
                     return false;
                 };
-                allow
-                    .source_queue_arns
-                    .iter()
-                    .any(|a| canonical_queue_arn(a).is_ok_and(|a| a == source))
+                allow.source_queue_arns.iter().any(|a| a == &source)
             }
             _ => false,
         }
@@ -375,36 +373,17 @@ pub(crate) fn apply_attributes(
                     rec.redrive_policy = None;
                     rec.dlq_target_arn = None;
                 } else {
-                    let rp: RedrivePolicy = serde_json::from_str(v)
-                        .map_err(|_| SqsError::invalid_attr_val("Invalid RedrivePolicy JSON"))?;
-                    if rp.max_receive_count == 0 || rp.max_receive_count > MAX_RECEIVE_COUNT {
-                        return Err(SqsError::invalid_attr_val(
-                            "maxReceiveCount must be 1..=1000",
-                        ));
-                    }
-                    rec.dlq_target_arn = Some(canonical_queue_arn(&rp.dead_letter_target_arn)?);
-                    rec.redrive_policy = Some(v.clone());
+                    let rp = RedrivePolicy::parse_canonical(v)?;
+                    rec.dlq_target_arn = Some(rp.dead_letter_target_arn.clone());
+                    rec.redrive_policy = Some(rp.canonical_json()?);
                 }
             }
             "RedriveAllowPolicy" => {
                 if v.trim().is_empty() {
                     rec.redrive_allow_policy = None;
                 } else {
-                    let rap: RedriveAllowPolicy = serde_json::from_str(v).map_err(|_| {
-                        SqsError::invalid_attr_val("Invalid RedriveAllowPolicy JSON")
-                    })?;
-                    if !matches!(
-                        rap.redrive_permission.as_str(),
-                        "allowAll" | "denyAll" | "byQueue"
-                    ) {
-                        return Err(SqsError::invalid_attr_val(
-                            "redrivePermission must be allowAll, denyAll, or byQueue",
-                        ));
-                    }
-                    for source in &rap.source_queue_arns {
-                        canonical_queue_arn(source)?;
-                    }
-                    rec.redrive_allow_policy = Some(v.clone());
+                    let rap = RedriveAllowPolicy::parse_canonical(v)?;
+                    rec.redrive_allow_policy = Some(rap.canonical_json()?);
                 }
             }
             "FifoQueue" => {

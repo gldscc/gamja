@@ -214,6 +214,8 @@ impl Authority {
             .persist_issued_credentials(Issued {
                 identity: next_identity,
                 role_arn: validated.role_arn.to_owned(),
+                wire_role: None,
+                principal_id: None,
                 session_name: validated.role_session_name.to_owned(),
                 expires,
                 revoked: false,
@@ -340,6 +342,8 @@ impl Authority {
             .persist_issued_credentials(Issued {
                 identity: next_identity,
                 role_arn: validated.role_arn.to_owned(),
+                wire_role: None,
+                principal_id: None,
                 session_name: validated.role_session_name.to_owned(),
                 expires,
                 revoked: false,
@@ -1086,7 +1090,7 @@ mod tests {
             payload: Arc::new(crate::sts::SigningSessionPayload {
                 inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#.into()),
                 session_policy_json: None, identity: None, authz_principal: None, chain_depth: 0, role_arn: String::new(),
-                account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None,
+                caller_arn: None, account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None,
             }),
             cached_at: Instant::now(),
         }), auth.sts_cache.epoch());

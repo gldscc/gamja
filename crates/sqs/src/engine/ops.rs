@@ -108,7 +108,7 @@ impl SqsPort for SqsEngine {
             self.drive_wheel_once();
             let (queue, rt) = self.resolve_queue(&req.queue_url)?;
             Ok(GetQueueAttributesResp {
-                attributes: self.queue_attributes_map(&queue, &rt, &req.attribute_names),
+                attributes: self.queue_attributes_map(&queue, &rt, &req.attribute_names)?,
             })
         })
     }

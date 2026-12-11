@@ -10,6 +10,12 @@ pub const SQS_QUEUES_TABLE: &str = "_gamja.sqs.queues";
 /// Canonical SQS DLQ message move tasks table name.
 pub const SQS_MOVE_TASKS_TABLE: &str = "_gamja.sqs.move_tasks";
 
+// Index identities distinguish the canonical ARN schema from the pre-hard-cut
+// AWS-key schema, ensuring durable re-keying completes before readers go live.
+pub const SQS_QUEUE_ARN_INDEX: &str = "by_canonical_arn";
+pub const SQS_DLQ_TARGET_INDEX: &str = "by_canonical_dlq_target";
+pub const SQS_MOVE_HANDLE_INDEX: &str = "by_canonical_handle";
+
 /// Canonical SQS queue catalog table (`_gamja.sqs.queues`) keyed by `(namespace, queue_name)`
 /// so `ListQueues` executes as a tenant-scoped `O(log N + K)` `QueryReq`.
 pub fn sqs_queues_spec() -> EnsurePlatformTableSpec {
@@ -20,7 +26,7 @@ pub fn sqs_queues_spec() -> EnsurePlatformTableSpec {
         Some(("queue_name", AttributeType::String)),
         vec![
             GlobalSecondaryIndex {
-                name: "by_arn".to_owned(),
+                name: SQS_QUEUE_ARN_INDEX.to_owned(),
                 key_schema: KeySchema {
                     partition_key: key_attr("queue_arn", AttributeType::String),
                     sort_key: None,
@@ -28,7 +34,7 @@ pub fn sqs_queues_spec() -> EnsurePlatformTableSpec {
                 projection: Projection::All,
             },
             GlobalSecondaryIndex {
-                name: "by_dlq_target".to_owned(),
+                name: SQS_DLQ_TARGET_INDEX.to_owned(),
                 key_schema: KeySchema {
                     partition_key: key_attr("dlq_target_arn", AttributeType::String),
                     sort_key: Some(key_attr("pk", AttributeType::String)),
@@ -49,7 +55,7 @@ pub fn sqs_move_tasks_spec() -> EnsurePlatformTableSpec {
         ("source_arn", AttributeType::String),
         Some(("task_handle", AttributeType::String)),
         vec![GlobalSecondaryIndex {
-            name: "by_handle".to_owned(),
+            name: SQS_MOVE_HANDLE_INDEX.to_owned(),
             key_schema: KeySchema {
                 partition_key: key_attr("task_handle", AttributeType::String),
                 sort_key: None,

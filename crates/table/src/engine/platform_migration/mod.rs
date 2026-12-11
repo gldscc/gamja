@@ -9,17 +9,22 @@
 //! rewrite batch so crashes before reclamation leak zero slab extents.
 
 mod adoption;
+mod entry;
 mod specs;
+mod sqs_arns;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use contracts::table::EnsurePlatformTableSpec;
+#[cfg(test)]
+use specs::{MIGRATION_META_SUFFIX, MIGRATION_REL_SEQ_SUFFIX, MigrationControl};
 
 use self::specs::{
-    MIGRATION_META_SUFFIX, MIGRATION_REL_SEQ_SUFFIX, MigrationControl, MigrationPhase,
-    MigrationRun, MigrationState, detect_migration, mig_release_token, transform_item,
+    MigrationPhase, MigrationRun, MigrationState, mig_release_token, transform_item,
 };
 use crate::{
     engine::{
-        TableEngine, WriteContext, WriteOpKind,
+        TableEngine,
         codec::{self, TableCounters},
         platform::project_gsis_sync,
         projection::project_lsis,
@@ -30,111 +35,14 @@ use crate::{
 };
 use contracts::{
     slab::ExtentPtr,
-    table::{EnsurePlatformTableSpec, Item, TableId, TableKey, TableSchema, encode_table_schema},
+    table::{Item, TableId, TableKey, TableSchema, encode_table_schema},
 };
 use model::{Error, Result};
 
 /// Maximum decoded rows buffered per streaming migration page.
 const DEFAULT_MAX_PAGE_ROWS: usize = 64;
+const MAX_MIGRATION_WRITE_OPS: usize = 21;
 impl TableEngine {
-    /// Verifies that an existing platform table matches `spec`, executing any registered
-    /// recoverable schema migration (or completing an interrupted cleanup) in place on the
-    /// same `TableId`.
-    pub fn ensure_platform_table_migrated(
-        &self,
-        existing: &TableSchema,
-        spec: &EnsurePlatformTableSpec,
-    ) -> Result<TableSchema> {
-        self.ensure_platform_table_migrated_with_control(
-            existing,
-            spec,
-            MigrationControl::default(),
-        )
-    }
-
-    pub(crate) fn ensure_platform_table_migrated_with_control(
-        &self,
-        existing: &TableSchema,
-        spec: &EnsurePlatformTableSpec,
-        control: MigrationControl,
-    ) -> Result<TableSchema> {
-        let meta_key = keys::meta_key(existing.id, MIGRATION_META_SUFFIX)?;
-        if spec.matches_existing(existing) {
-            let snap = self.store.snapshot()?;
-            let Some(raw_state) = snap.get(&meta_key)? else {
-                return Ok(existing.clone());
-            };
-            drop(snap);
-            let state = MigrationState::decode_bytes(&raw_state)?;
-            if state.phase != MigrationPhase::Cleanup {
-                return Err(Error::Corruption(
-                    format!(
-                        "platform table '{}' matches target schema but migration state is {:?}",
-                        spec.name, state.phase
-                    )
-                    .into(),
-                ));
-            }
-            let ctx = WriteContext {
-                table_id: existing.id,
-                kind: WriteOpKind::MigrateTable,
-            };
-            self.bridge.before_write(&ctx)?;
-            {
-                let _ddl_guard = self.schema_catalog.lock_ddl();
-                let _write_guard = self.lock_write_shard(existing.id);
-                let rel_seq_key = keys::meta_key(existing.id, MIGRATION_REL_SEQ_SUFFIX)?;
-                let mut run = MigrationRun {
-                    table_id: existing.id,
-                    kind: state.kind,
-                    ctx: ctx.clone(),
-                    meta_key,
-                    next_rel_seq: self.next_mig_release_seq(existing.id, &rel_seq_key)?,
-                    rel_seq_key,
-                    control,
-                };
-                self.cleanup_migration_staging(&mut run)?;
-            }
-            self.bridge.after_commit(&ctx, self.store.generation()?)?;
-            return Ok(existing.clone());
-        }
-
-        let Some(kind) = detect_migration(existing, spec) else {
-            return Err(Error::Conflict(
-                format!(
-                    "platform table '{}' exists with conflicting schema",
-                    spec.name
-                )
-                .into(),
-            ));
-        };
-
-        let target_schema = spec.to_table_schema(existing.id, existing.created_at_ms)?;
-        let ctx = WriteContext {
-            table_id: existing.id,
-            kind: WriteOpKind::MigrateTable,
-        };
-        self.bridge.before_write(&ctx)?;
-
-        {
-            let _ddl_guard = self.schema_catalog.lock_ddl();
-            let _write_guard = self.lock_write_shard(existing.id);
-            let rel_seq_key = keys::meta_key(existing.id, MIGRATION_REL_SEQ_SUFFIX)?;
-            let mut run = MigrationRun {
-                table_id: existing.id,
-                kind,
-                ctx: ctx.clone(),
-                meta_key,
-                next_rel_seq: self.next_mig_release_seq(existing.id, &rel_seq_key)?,
-                rel_seq_key,
-                control,
-            };
-            self.run_platform_migration_locked(existing, &target_schema, &mut run)?;
-        }
-        self.bridge.after_commit(&ctx, self.store.generation()?)?;
-        Ok(target_schema)
-    }
-
     fn run_platform_migration_locked(
         &self,
         existing: &TableSchema,
@@ -153,6 +61,11 @@ impl TableEngine {
                                 existing.name, state.kind
                             )
                             .into(),
+                        ));
+                    }
+                    if state.phase == MigrationPhase::Cleanup {
+                        return Err(Error::Corruption(
+                            "migration cleanup checkpoint without the target schema".into(),
                         ));
                     }
                     state.phase
@@ -194,7 +107,7 @@ impl TableEngine {
 
     fn migration_page_budget(&self) -> (usize, usize) {
         let max_ops =
-            (self.store.limits().write_limit().operations / 2).clamp(16, volume::tree::MAX_SCAN);
+            (self.store.limits().write_limit().operations / 2).clamp(16, MAX_MIGRATION_WRITE_OPS);
         let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
         (max_ops, max_bytes)
     }
@@ -238,31 +151,52 @@ impl TableEngine {
         let batch_cap = run.control.apply_row_cap(max_ops.saturating_sub(2).max(1));
         loop {
             let snap = self.store.snapshot()?;
-            let mut batch: Vec<(Vec<u8>, [u8; 32], ExtentPtr)> = Vec::new();
+            let mut keys = Vec::new();
+            let mut items = Vec::new();
             let mut has_more = false;
             store_io::scan_snapshot_prefix(&snap, &rel_pfx, None, true, |k, v| {
-                if batch.len() >= batch_cap {
+                if keys.len() >= batch_cap {
                     has_more = true;
                     return Ok(false);
                 }
                 let seq = keys::decode_mig_release_key(run.table_id, k)?;
-                let token = mig_release_token(run.table_id, run.kind, seq);
-                batch.push((k.to_vec(), token, ExtentPtr::decode(v)?));
+                // Old checkpoint intents each hold a single ExtentPtr. New
+                // writers persist a row pointer list atomically with deletion.
+                if v.starts_with(&model::binary::Magic::SlabExtentPtr.as_4()) {
+                    items.push((
+                        mig_release_token(run.table_id, run.kind, seq, None),
+                        ExtentPtr::decode(v)?,
+                    ));
+                } else {
+                    let ptrs = codec::decode_slab_row_ptrs(v)?;
+                    if ptrs.is_empty() {
+                        return Err(Error::Corruption(
+                            "empty migration slab release intent".into(),
+                        ));
+                    }
+                    for (ordinal, ptr) in ptrs.into_iter().enumerate() {
+                        items.push((
+                            mig_release_token(run.table_id, run.kind, seq, Some(ordinal)),
+                            ptr,
+                        ));
+                    }
+                }
+                keys.push(k.to_vec());
                 Ok(true)
             })?;
             drop(snap);
 
             let is_final = !has_more;
-            if batch.is_empty() && !(is_final && delete_meta_key) {
+            if keys.is_empty() && !(is_final && delete_meta_key) {
                 break;
             }
 
-            if !batch.is_empty() {
-                let items: Vec<([u8; 32], ExtentPtr)> =
-                    batch.iter().map(|(_, tok, ptr)| (*tok, *ptr)).collect();
-                self.cold_runtime
-                    .slab_port()
-                    .release_idempotent_batch(&items)?;
+            if !items.is_empty() {
+                for chunk in items.chunks(batch_cap) {
+                    self.cold_runtime
+                        .slab_port()
+                        .release_idempotent_batch(chunk)?;
+                }
                 if run.control.should_stop_after_release_before_delete() {
                     return Ok(true);
                 }
@@ -270,7 +204,7 @@ impl TableEngine {
 
             let snap = self.store.snapshot()?;
             let mut wtx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
-            for (k, _, _) in &batch {
+            for k in &keys {
                 wtx.delete(k)?;
             }
             if is_final && delete_meta_key {
@@ -334,12 +268,19 @@ impl TableEngine {
                 let mut consumed = 0usize;
                 let mut persisted_intents = false;
                 for k in &page_keys {
-                    let ptrs = match wtx.get(k)? {
-                        Some(raw) => codec::decode_slab_row_ptrs(&raw)?,
-                        None => Vec::new(),
-                    };
-                    let needed_ops = 1usize.saturating_add(ptrs.len());
-                    let est_bytes = k.len() + ptrs.len() * 96 + 16;
+                    let raw = wtx.get(k)?;
+                    let has_release = raw
+                        .as_deref()
+                        .map(codec::decode_slab_row_ptrs)
+                        .transpose()?
+                        .is_some_and(|ptrs| !ptrs.is_empty());
+                    let needed_ops = 1 + usize::from(has_release);
+                    let est_bytes = k.len()
+                        + if has_release {
+                            raw.as_ref().map_or(0, Vec::len) + 16
+                        } else {
+                            0
+                        };
                     if wtx.staged_len() > 0
                         && (wtx.staged_len() + needed_ops >= max_ops.saturating_sub(1)
                             || wtx.estimated_tkv1_bytes() + est_bytes >= max_bytes)
@@ -347,8 +288,11 @@ impl TableEngine {
                         has_more = true;
                         break;
                     }
-                    if !ptrs.is_empty() {
-                        run.persist_slab_releases(&mut wtx, &ptrs)?;
+                    if has_release {
+                        let raw = raw
+                            .as_deref()
+                            .ok_or_else(|| Error::Corruption("missing migration row".into()))?;
+                        run.persist_slab_release(&mut wtx, raw)?;
                         persisted_intents = true;
                     }
                     wtx.delete(k)?;
@@ -443,15 +387,12 @@ impl TableEngine {
 
             let snap = self.store.snapshot()?;
             let mut wtx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
-            let mut persisted_intents = false;
             for (key, item) in &page {
                 let mk = keys::mig_key(run.table_id, key)?;
-                if let Some(old_raw) = wtx.get(&mk)? {
-                    let ptrs = codec::decode_slab_row_ptrs(&old_raw)?;
-                    if !ptrs.is_empty() {
-                        run.persist_slab_releases(&mut wtx, &ptrs)?;
-                        persisted_intents = true;
-                    }
+                if wtx.get(&mk)?.is_some() {
+                    return Err(Error::Corruption(
+                        "platform migration would merge two distinct rows".into(),
+                    ));
                 }
                 let encoded =
                     codec::encode_row_for_write_tx_with_limit(&mut wtx, item, None, new_max)?;
@@ -463,14 +404,6 @@ impl TableEngine {
             let pending = self.commit_write_tx_locked_deferred(run.table_id, &run.ctx, wtx)?;
             pending.flush();
 
-            if persisted_intents
-                && (run
-                    .control
-                    .should_stop_before_drain(MigrationPhase::Staging)
-                    || self.drain_migration_slab_releases(run, false)?)
-            {
-                return Ok(true);
-            }
             if !has_more {
                 break;
             }
@@ -560,12 +493,11 @@ impl TableEngine {
             let mut persisted_intents = false;
             for (key, item) in &page {
                 let rk = keys::row_key(run.table_id, key)?;
-                if let Some(old_raw) = wtx.get(&rk)? {
-                    let ptrs = codec::decode_slab_row_ptrs(&old_raw)?;
-                    if !ptrs.is_empty() {
-                        run.persist_slab_releases(&mut wtx, &ptrs)?;
-                        persisted_intents = true;
-                    }
+                if let Some(old_raw) = wtx.get(&rk)?
+                    && !codec::decode_slab_row_ptrs(&old_raw)?.is_empty()
+                {
+                    run.persist_slab_release(&mut wtx, &old_raw)?;
+                    persisted_intents = true;
                 }
                 let encoded =
                     codec::encode_row_for_write_tx_with_limit(&mut wtx, item, None, new_max)?;

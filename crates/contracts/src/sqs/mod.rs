@@ -5,6 +5,7 @@ mod budget_de;
 pub mod codec;
 pub mod error;
 pub mod ports;
+mod redrive;
 pub mod types;
 pub mod validation;
 
@@ -17,6 +18,7 @@ pub use codec::{
 };
 pub use error::{SqsError, SqsErrorCode, SqsResult};
 pub use ports::{SqsFuture, SqsPort};
+pub use redrive::{RedriveAllowPolicy, RedrivePolicy};
 pub use types::*;
 pub use validation::{
     DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MESSAGE_RETENTION_SECS, DEFAULT_VISIBILITY_TIMEOUT_SECS,

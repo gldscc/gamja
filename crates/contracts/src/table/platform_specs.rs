@@ -32,8 +32,8 @@ pub use function::{
     function_versions_spec,
 };
 pub use sqs::{
-    SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE, sqs_move_tasks_spec, sqs_platform_table_specs,
-    sqs_queues_spec,
+    SQS_DLQ_TARGET_INDEX, SQS_MOVE_HANDLE_INDEX, SQS_MOVE_TASKS_TABLE, SQS_QUEUE_ARN_INDEX,
+    SQS_QUEUES_TABLE, sqs_move_tasks_spec, sqs_platform_table_specs, sqs_queues_spec,
 };
 
 fn spec(

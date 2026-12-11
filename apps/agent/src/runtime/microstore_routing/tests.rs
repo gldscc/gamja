@@ -1386,8 +1386,8 @@ fn microstore_router_migrates_legacy_sqs_platform_tables_across_four_shards() ->
     table_router.create_table_with_id(&legacy_queues)?;
     table_router.create_table_with_id(&legacy_move_tasks)?;
 
-    // Legacy table schemas still store canonical internal ARN keys after the ARN hard cut.
-    let dlq_arn = "arn:gamja:sqs:us-east-1:root:multi-dlq";
+    // Seed the AWS-form partition key as persisted before the ARN hard cut.
+    let dlq_arn = "arn:aws:sqs:us-east-1:root:multi-dlq";
     let dlq_wire_arn = "arn:aws:sqs:us-east-1:000000000000:multi-dlq";
     let q_url = "http://sqs.local/000000000000/multi-dlq";
     table_router.put_item(&PutItemReq {

@@ -19,7 +19,10 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub(crate) const PREFIX: &str = "auth/v1/";
 pub(crate) const MASTER: &str = "auth/v1/master";
-pub(crate) const MAX_RECORD: usize = 60 * 1024;
+// The STS role-key transition adds a bounded wire identity and stable
+// principal ID to existing records. Reserve metadata headroom so a record at
+// the old 60 KiB limit can be upgraded without dropping a live credential.
+pub(crate) const MAX_RECORD: usize = 61 * 1024;
 const MAX_COUNTER_RETRIES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +160,7 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value).map_err(Error::backend)?;
     if bytes.len() > MAX_RECORD {
         return Err(Error::InvalidArgument(
-            "authority record exceeds60KiB".into(),
+            "authority record exceeds 61 KiB".into(),
         ));
     }
     Ok(bytes)

@@ -1576,3 +1576,58 @@ async fn static_key_bootstrap_rejects_legacy_aliases_and_uses_canonical_error_st
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn sts_get_caller_identity_xml_preserves_requested_partition_and_account() -> Result<()> {
+    let handle = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x5au8; 32]))).await?;
+    let svc = &handle.svc;
+    svc.bootstrap_auto_unseal()?;
+    crate::tests_peer_rpc::seed_lambda_exec_role(&svc.authority);
+    for (requested, arn) in [
+        (
+            "arn:aws:iam::000000000000:role/lambda-exec",
+            "arn:aws:sts::000000000000:assumed-role/lambda-exec/wire-test",
+        ),
+        (
+            "arn:gamja:iam::root:role/lambda-exec",
+            "arn:gamja:sts::root:assumed-role/lambda-exec/wire-test",
+        ),
+    ] {
+        let issued = svc
+            .authority
+            .assume_role_as_service(
+                "lambda.amazonaws.com",
+                auth::sts::assume::AssumeRoleRequest {
+                    role_arn: requested,
+                    role_session_name: "wire-test",
+                    duration_seconds: Some(900),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let (status, body) = call_sigv4(
+            svc,
+            "sts",
+            "/sts",
+            None,
+            &issued.credentials.access_key_id,
+            issued.credentials.secret_access_key.expose_secret(),
+            Some(&issued.credentials.session_token),
+            b"Action=GetCallerIdentity&Version=2011-06-15".to_vec(),
+            &[("content-type", "application/x-www-form-urlencoded")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let xml = std::str::from_utf8(&body).unwrap();
+        assert!(xml.contains(&format!("<Arn>{arn}</Arn>")), "{xml}");
+        assert!(xml.contains("<Account>000000000000</Account>"), "{xml}");
+        assert!(
+            xml.contains(&format!(
+                "<UserId>{}:wire-test</UserId>",
+                issued.credentials.access_key_id
+            )),
+            "{xml}"
+        );
+    }
+    Ok(())
+}

@@ -14,7 +14,9 @@ use contracts::{
         parse_queue_arn, parse_queue_url_parts, platform_table_specs, queue_gamja_arn,
         validate_queue_name,
     },
-    table::platform_specs::{SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE},
+    table::platform_specs::{
+        SQS_DLQ_TARGET_INDEX, SQS_MOVE_TASKS_TABLE, SQS_QUEUE_ARN_INDEX, SQS_QUEUES_TABLE,
+    },
     table::{
         AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, KeyCondition, KeyScalar,
         PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TablePort,
@@ -360,7 +362,7 @@ impl SqsCatalog {
             .table
             .query(&QueryReq {
                 table_id: tables.queues_id,
-                index_name: Some("by_arn".to_owned()),
+                index_name: Some(SQS_QUEUE_ARN_INDEX.to_owned()),
                 key_condition: KeyCondition {
                     expression: "queue_arn = :arn".to_owned(),
                     expr_attr_names: BTreeMap::new(),
@@ -510,7 +512,7 @@ impl SqsCatalog {
             .table
             .query(&QueryReq {
                 table_id: tables.queues_id,
-                index_name: Some("by_dlq_target".to_owned()),
+                index_name: Some(SQS_DLQ_TARGET_INDEX.to_owned()),
                 key_condition: KeyCondition {
                     expression: "dlq_target_arn = :arn".to_owned(),
                     expr_attr_names: BTreeMap::new(),

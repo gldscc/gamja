@@ -517,7 +517,7 @@ impl SqsEngine {
         queue: &QueueRecord,
         rt: &QueueRuntime,
         wanted: &[String],
-    ) -> std::collections::BTreeMap<String, String> {
+    ) -> SqsResult<std::collections::BTreeMap<String, String>> {
         let (ready, inflight, delayed) = rt.approximate_counts();
         let mut all = std::collections::BTreeMap::new();
         let wire_arn = queue_aws_arn(&self.config.region, &queue.namespace, &queue.queue_name);
@@ -557,12 +557,7 @@ impl SqsEngine {
         if let Some(ref p) = queue.policy {
             all.insert("Policy".into(), p.clone());
         }
-        if let Some(ref rp) = queue.redrive_policy {
-            all.insert("RedrivePolicy".into(), rp.clone());
-        }
-        if let Some(ref rap) = queue.redrive_allow_policy {
-            all.insert("RedriveAllowPolicy".into(), rap.clone());
-        }
+        queue.render_redrive_attributes(&mut all)?;
         if queue.fifo {
             all.insert("FifoQueue".into(), "true".into());
             all.insert(
@@ -576,10 +571,10 @@ impl SqsEngine {
             );
         }
         if wanted.is_empty() || wanted.iter().any(|w| w == "All") {
-            return all;
+            return Ok(all);
         }
         all.retain(|k, _| wanted.iter().any(|w| w == k));
-        all
+        Ok(all)
     }
 }
 

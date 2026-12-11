@@ -181,6 +181,8 @@ impl Authority {
             .persist_issued_credentials(Issued {
                 identity,
                 role_arn: role_arn.clone(),
+                wire_role: None,
+                principal_id: None,
                 session_name: session_name.clone(),
                 expires,
                 revoked: false,
