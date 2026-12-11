@@ -606,12 +606,14 @@ fn unit_config_tls_and_preauth_memory_budget() {
     let budget = Arc::new(PreAuthMemoryBudget::new(1024));
     let mut l1 = budget.lease();
     let mut l2 = budget.lease();
-    assert!(l1.try_reserve(600));
-    assert!(l2.try_reserve(424));
+    assert!(l1.try_resize(600));
+    assert!(l2.try_resize(424));
     assert_eq!(budget.used(), 1024);
-    assert!(!l2.try_reserve(1), "budget must fail closed above limit");
+    assert!(!l2.try_resize(425), "budget must fail closed above limit");
+    l2.shrink_to(100);
+    assert_eq!(budget.used(), 700);
     drop(l1);
-    assert_eq!(budget.used(), 424);
+    assert_eq!(budget.used(), 100);
     l2.release_all();
     assert_eq!(budget.used(), 0);
 }

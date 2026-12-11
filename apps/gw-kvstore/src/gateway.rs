@@ -3,7 +3,7 @@
 use crate::{
     auth::{KvAuthVerifier, KvAuthVerifierConfig},
     config::KvGatewayConfig,
-    resp_server::{RespServer, RespServerLimits, serve_resp},
+    resp_server::{PreAuthMemoryBudget, RespServer, RespServerLimits, serve_resp},
     tls::resolve_tls_acceptor,
 };
 use contracts::table::platform_specs::kvstore_platform_table_specs;
@@ -39,6 +39,7 @@ pub struct KvGatewayNode {
     task: Option<JoinHandle<Result<()>>>,
     sync_task: Option<JoinHandle<()>>,
     pubsub: Arc<PubSubBroker>,
+    preauth_budget: Arc<PreAuthMemoryBudget>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -121,6 +122,7 @@ impl KvGatewayNode {
             Duration::from_secs(config.handshake_timeout_seconds),
             Duration::from_secs(config.idle_timeout_seconds),
         );
+        let preauth_budget = Arc::clone(&limits.preauth_memory_budget);
         let resp_server = RespServer::new(
             engine,
             Arc::clone(&pubsub),
@@ -166,6 +168,7 @@ impl KvGatewayNode {
             task: Some(task),
             sync_task,
             pubsub,
+            preauth_budget,
             authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -182,6 +185,11 @@ impl KvGatewayNode {
 
     pub fn pubsub(&self) -> &Arc<PubSubBroker> {
         &self.pubsub
+    }
+
+    /// Process-wide pre-auth memory budget shared by every unauthenticated connection.
+    pub fn preauth_budget(&self) -> &Arc<PreAuthMemoryBudget> {
+        &self.preauth_budget
     }
 
     pub fn authority(&self) -> Option<&Arc<auth::Authority>> {

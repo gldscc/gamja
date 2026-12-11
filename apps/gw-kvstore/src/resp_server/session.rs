@@ -1,15 +1,15 @@
-//! Per-connection RESP2/RESP3 state machine: pre-auth gate, immutable tenant binding,
-//! bounded pipelining, and multiplexed Pub/Sub delivery with slow-consumer disconnect.
+//! Per-connection RESP2/RESP3 state machine: lease-accounted pre-auth buffers with an
+//! end-to-end auth deadline, immutable tenant binding, ordered and output-bounded
+//! pipelining, and multiplexed Pub/Sub delivery with deadline-bounded socket writes.
 
 use super::{
-    PreAuthLease, RespServer,
-    commands::{handle_auth, handle_hello, handle_publish, handle_subscribe, handle_unsubscribe},
+    RespServer,
+    pipeline::{PipelineEntry, run_step},
+    preauth::{PREAUTH_MAX_FRAME_NODES, PreAuthBuffers, PreAuthDenied},
 };
-use bytes::{Bytes, BytesMut};
-use kvstore::{
-    RespDecoder, RespValue, SessionState, SubscriberHandle, encode_frame, engine::ERR_NOAUTH,
-};
-use std::{net::IpAddr, sync::Arc};
+use bytes::BytesMut;
+use kvstore::{RespDecoder, RespValue, SessionState, SubscriberHandle, encode_frame, encoded_len};
+use std::{collections::VecDeque, net::IpAddr, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
@@ -19,39 +19,16 @@ use tokio::{
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_PUSH_DRAIN_BATCH: usize = 64;
 
-enum SessionAction {
+pub(super) enum SessionAction {
     Continue,
     Close,
 }
 
-enum CommandKind {
-    Auth,
-    Hello,
-    Ping,
-    Quit,
-    Publish,
-    Subscribe,
-    Unsubscribe,
-    Psubscribe,
-    Punsubscribe,
-    Engine,
-}
-
-fn classify_command(cmd: &[Bytes]) -> Option<CommandKind> {
-    let raw = cmd.first()?;
-    let name = std::str::from_utf8(raw).ok()?;
-    Some(match name.to_ascii_uppercase().as_str() {
-        "AUTH" => CommandKind::Auth,
-        "HELLO" => CommandKind::Hello,
-        "PING" => CommandKind::Ping,
-        "QUIT" => CommandKind::Quit,
-        "PUBLISH" => CommandKind::Publish,
-        "SUBSCRIBE" => CommandKind::Subscribe,
-        "UNSUBSCRIBE" => CommandKind::Unsubscribe,
-        "PSUBSCRIBE" => CommandKind::Psubscribe,
-        "PUNSUBSCRIBE" => CommandKind::Punsubscribe,
-        _ => CommandKind::Engine,
-    })
+enum Wake {
+    Stop,
+    Timeout,
+    Push(Option<RespValue>),
+    Read(std::io::Result<usize>),
 }
 
 pub(super) struct ConnState {
@@ -59,90 +36,252 @@ pub(super) struct ConnState {
     pub(super) session: SessionState,
     pub(super) peer_ip: Option<IpAddr>,
     pub(super) is_tls: bool,
-    pub(super) preauth_lease: PreAuthLease,
+    preauth: Option<PreAuthBuffers>,
     preauth_deadline: Instant,
+    preauth_denied: Option<PreAuthDenied>,
     pub(super) sub_handle: Option<SubscriberHandle>,
     pub(super) sub_count: usize,
+    pub(super) pending: VecDeque<PipelineEntry>,
+    pub(super) write_buf: BytesMut,
     read_buf: BytesMut,
-    write_buf: BytesMut,
     decoder: RespDecoder,
 }
 
 impl ConnState {
-    fn new(server: Arc<RespServer>, client_id: u64, peer_ip: Option<IpAddr>, is_tls: bool) -> Self {
-        let preauth_lease = server.limits.preauth_memory_budget.lease();
+    fn new(
+        server: Arc<RespServer>,
+        client_id: u64,
+        peer_ip: Option<IpAddr>,
+        is_tls: bool,
+    ) -> Result<Self, PreAuthDenied> {
+        let (preauth, read_buf, write_buf) = PreAuthBuffers::open(server.preauth_budget())?;
         let preauth_deadline = Instant::now() + server.limits.handshake_timeout;
         let session = SessionState::new(client_id, "", server.cluster.clone(), true);
-        Self {
+        let mut decoder = RespDecoder::new();
+        decoder.set_max_frame_nodes(PREAUTH_MAX_FRAME_NODES);
+        Ok(Self {
             server,
             session,
             peer_ip,
             is_tls,
-            preauth_lease,
+            preauth: Some(preauth),
             preauth_deadline,
+            preauth_denied: None,
             sub_handle: None,
             sub_count: 0,
-            read_buf: BytesMut::with_capacity(READ_CHUNK_BYTES),
-            write_buf: BytesMut::with_capacity(READ_CHUNK_BYTES),
-            decoder: RespDecoder::new(),
-        }
+            pending: VecDeque::new(),
+            write_buf,
+            read_buf,
+            decoder,
+        })
     }
 
-    fn read_deadline(&self) -> Instant {
-        if !self.session.authenticated {
-            self.preauth_deadline
-        } else {
-            Instant::now() + self.server.limits.idle_timeout
-        }
+    /// Auth deadline that bounds every read, dispatch, and write until authentication.
+    pub(super) fn preauth_deadline(&self) -> Option<Instant> {
+        self.preauth.as_ref().map(|_| self.preauth_deadline)
     }
 
+    /// Release every pre-auth charge once the connection is bound to a tenant.
+    pub(super) fn end_preauth(&mut self) {
+        self.preauth = None;
+        self.decoder.set_max_frame_nodes(usize::MAX);
+    }
+
+    /// Encode a reply/push frame; pre-auth growth is charged to the lease before allocating.
     pub(super) fn push_frame(&mut self, value: &RespValue) {
-        encode_frame(value, self.session.resp_version, &mut self.write_buf);
+        if self.preauth_denied.is_some() {
+            return;
+        }
+        let version = self.session.resp_version;
+        if let Some(pre) = self.preauth.as_mut()
+            && let Err(denied) = pre.reserve_write(&mut self.write_buf, encoded_len(value, version))
+        {
+            self.preauth_denied = Some(denied);
+            return;
+        }
+        encode_frame(value, version, &mut self.write_buf);
     }
 
+    /// Move already-queued Pub/Sub frames into the outbound buffer, stopping at
+    /// `max_frames` or the outbound high-water mark.
+    pub(super) fn drain_pushes(&mut self, max_frames: usize) {
+        let high_water = self.server.limits.max_output_buffer_bytes;
+        for _ in 0..max_frames {
+            if self.write_buf.len() >= high_water {
+                return;
+            }
+            let Some(Ok(frame)) = self.sub_handle.as_mut().map(SubscriberHandle::try_recv) else {
+                return;
+            };
+            self.push_frame(&frame);
+        }
+    }
+
+    /// Move every queued Pub/Sub frame into the outbound buffer (bounded by the broker's
+    /// per-subscriber queue byte cap) so they precede subsequent acknowledgements.
+    pub(super) fn drain_all_pushes(&mut self) {
+        while let Some(Ok(frame)) = self.sub_handle.as_mut().map(SubscriberHandle::try_recv) {
+            self.push_frame(&frame);
+        }
+    }
+
+    /// Drop the subscriber registration once the last subscription is gone.
+    pub(super) async fn release_idle_subscriber(&mut self) {
+        if self.sub_count == 0
+            && let Some(sub) = self.sub_handle.take()
+        {
+            self.server.pubsub.disconnect(sub.id()).await;
+        }
+    }
+
+    fn write_deadline(&self) -> Instant {
+        self.preauth_deadline()
+            .unwrap_or_else(|| Instant::now() + self.server.limits.idle_timeout)
+    }
+
+    fn output_full(&self) -> bool {
+        self.preauth.is_some() || self.write_buf.len() >= self.server.limits.max_output_buffer_bytes
+    }
+
+    /// Write buffered output under a deadline that applies whether or not the connection
+    /// is subscribed; eviction of a subscribed slow consumer aborts the write early.
     async fn flush_out<S: AsyncWrite + Unpin>(
         &mut self,
         stream: &mut S,
-        deadline: Instant,
         stopping: &mut watch::Receiver<bool>,
     ) -> bool {
         if self.write_buf.is_empty() {
             return true;
         }
-        let buf = &self.write_buf;
-        let ok = if let Some(sub) = self.sub_handle.as_mut() {
-            tokio::select! {
-                biased;
-                res = stopping.changed() => {
-                    let _ = res;
-                    false
-                }
-                _ = sub.wait_disconnected() => false,
-                write_res = async {
-                    stream.write_all(buf).await?;
-                    stream.flush().await
-                } => write_res.is_ok(),
-            }
-        } else {
-            tokio::select! {
-                biased;
-                res = stopping.changed() => {
-                    let _ = res;
-                    false
-                }
-                _ = sleep_until(deadline) => false,
-                write_res = async {
-                    stream.write_all(buf).await?;
-                    stream.flush().await
-                } => write_res.is_ok(),
+        let deadline = self.write_deadline();
+        let Self {
+            write_buf,
+            sub_handle,
+            ..
+        } = self;
+        let evicted = async {
+            match sub_handle.as_mut() {
+                Some(sub) => sub.wait_disconnected().await,
+                None => std::future::pending().await,
             }
         };
+        let ok = tokio::select! {
+            biased;
+            _ = stopping.changed() => false,
+            () = evicted => false,
+            () = sleep_until(deadline) => false,
+            res = async {
+                stream.write_all(&write_buf[..]).await?;
+                stream.flush().await
+            } => res.is_ok(),
+        };
         self.write_buf.clear();
+        if self.preauth.is_none()
+            && self.write_buf.capacity() > self.server.limits.max_output_buffer_bytes * 2
+        {
+            self.write_buf = BytesMut::with_capacity(READ_CHUNK_BYTES);
+        }
         ok
     }
 
+    /// Decode buffered request bytes into ordered entries (one frame at a time pre-auth).
+    fn fill_pending(&mut self) {
+        let max_entries = if self.preauth.is_some() {
+            1
+        } else {
+            self.server.limits.max_pipeline_commands
+        };
+        while self.pending.len() < max_entries && !self.read_buf.is_empty() {
+            match self.decoder.decode(&mut self.read_buf) {
+                Ok(Some(frame)) => self.pending.push_back(match frame.into_command_args() {
+                    Some(args) => PipelineEntry::Command(args),
+                    None => PipelineEntry::Invalid,
+                }),
+                Ok(None) => return,
+                Err(err) => {
+                    self.pending
+                        .push_back(PipelineEntry::Fatal(RespValue::error(format!(
+                            "ERR protocol error: {err}"
+                        ))));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Provision read capacity: exact lease-charged growth pre-auth, bounded by the
+    /// pipeline byte cap afterwards. Returns the maximum bytes the next read may append.
+    fn prepare_read(&mut self) -> Result<usize, &'static [u8]> {
+        if let Some(pre) = self.preauth.as_mut() {
+            pre.prepare_read(&mut self.read_buf)
+                .map_err(PreAuthDenied::wire_error)?;
+            return Ok(self.read_buf.capacity() - self.read_buf.len());
+        }
+        let room = self
+            .server
+            .limits
+            .max_pipeline_bytes
+            .saturating_sub(self.read_buf.len());
+        if room == 0 {
+            return Err(b"-ERR pipeline byte limit exceeded\r\n");
+        }
+        let want = room.min(READ_CHUNK_BYTES);
+        self.read_buf.reserve(want);
+        Ok(want)
+    }
+
+    async fn wait_input<S: AsyncRead + Unpin>(
+        &mut self,
+        stream: &mut S,
+        want: usize,
+        stopping: &mut watch::Receiver<bool>,
+    ) -> SessionAction {
+        let idle_deadline = self.write_deadline();
+        let read_timeout = self.preauth.is_some() || self.sub_count == 0;
+        let Self {
+            sub_handle,
+            read_buf,
+            ..
+        } = self;
+        let pushed = async {
+            match sub_handle.as_mut() {
+                Some(sub) => sub.recv_or_disconnected().await,
+                None => std::future::pending().await,
+            }
+        };
+        let mut limited = (&mut *stream).take(want as u64);
+        let wake = tokio::select! {
+            biased;
+            _ = stopping.changed() => Wake::Stop,
+            frame = pushed => Wake::Push(frame),
+            () = sleep_until(idle_deadline), if read_timeout => Wake::Timeout,
+            res = limited.read_buf(read_buf) => Wake::Read(res),
+        };
+        match wake {
+            Wake::Stop | Wake::Timeout | Wake::Push(None) | Wake::Read(Err(_) | Ok(0)) => {
+                SessionAction::Close
+            }
+            Wake::Push(Some(frame)) => {
+                self.push_frame(&frame);
+                self.drain_pushes(MAX_PUSH_DRAIN_BATCH - 1);
+                SessionAction::Continue
+            }
+            Wake::Read(Ok(_)) => SessionAction::Continue,
+        }
+    }
+
+    async fn write_static<S: AsyncWrite + Unpin>(&mut self, stream: &mut S, wire: &[u8]) {
+        let deadline = self.write_deadline();
+        let _ = tokio::time::timeout_at(deadline, async {
+            stream.write_all(wire).await?;
+            stream.flush().await
+        })
+        .await;
+    }
+
     async fn cleanup(&mut self) {
-        self.preauth_lease.release_all();
+        self.preauth = None;
+        self.pending.clear();
         if let Some(sub) = self.sub_handle.take() {
             self.server.pubsub.disconnect(sub.id()).await;
         }
@@ -159,295 +298,71 @@ pub(super) async fn run_session<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let mut conn = ConnState::new(server, client_id, peer_ip, is_tls);
-    let mut scratch = vec![0u8; READ_CHUNK_BYTES];
+    let handshake_timeout = server.limits.handshake_timeout;
+    let mut conn = match ConnState::new(server, client_id, peer_ip, is_tls) {
+        Ok(conn) => conn,
+        Err(denied) => {
+            let _ = tokio::time::timeout(handshake_timeout, async {
+                stream.write_all(denied.wire_error()).await?;
+                stream.flush().await
+            })
+            .await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+    };
 
+    let mut fatal_wire: Option<&'static [u8]> = None;
     loop {
         if *stopping.borrow() || conn.session.quit_requested {
             break;
         }
-        let deadline = conn.read_deadline();
-        let action = if conn.sub_handle.is_some() {
-            step_with_pubsub(
-                &mut stream,
-                &mut conn,
-                &mut scratch,
-                deadline,
-                &mut stopping,
-            )
-            .await
-        } else {
-            step_without_pubsub(
-                &mut stream,
-                &mut conn,
-                &mut scratch,
-                deadline,
-                &mut stopping,
-            )
-            .await
+        if conn.pending.is_empty() {
+            conn.fill_pending();
+        }
+        if !conn.pending.is_empty() {
+            let action = run_step(&mut conn).await;
+            if let Some(denied) = conn.preauth_denied {
+                fatal_wire = Some(denied.wire_error());
+                break;
+            }
+            if matches!(action, SessionAction::Close) {
+                break;
+            }
+            conn.drain_pushes(MAX_PUSH_DRAIN_BATCH);
+            if conn.output_full() && !conn.flush_out(&mut stream, &mut stopping).await {
+                break;
+            }
+            continue;
+        }
+        if !conn.flush_out(&mut stream, &mut stopping).await {
+            break;
+        }
+        let want = match conn.prepare_read() {
+            Ok(want) => want,
+            Err(wire) => {
+                fatal_wire = Some(wire);
+                break;
+            }
         };
-        if !conn.flush_out(&mut stream, deadline, &mut stopping).await
-            || matches!(action, SessionAction::Close)
-        {
+        if matches!(
+            conn.wait_input(&mut stream, want, &mut stopping).await,
+            SessionAction::Close
+        ) {
+            break;
+        }
+        if let Some(denied) = conn.preauth_denied {
+            fatal_wire = Some(denied.wire_error());
             break;
         }
     }
 
+    if !*stopping.borrow()
+        && conn.flush_out(&mut stream, &mut stopping).await
+        && let Some(wire) = fatal_wire
+    {
+        conn.write_static(&mut stream, wire).await;
+    }
     conn.cleanup().await;
     let _ = stream.shutdown().await;
-}
-
-async fn step_without_pubsub<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    conn: &mut ConnState,
-    scratch: &mut [u8],
-    deadline: Instant,
-    stopping: &mut watch::Receiver<bool>,
-) -> SessionAction {
-    tokio::select! {
-        biased;
-        res = stopping.changed() => {
-            let _ = res;
-            SessionAction::Close
-        }
-        _ = sleep_until(deadline) => SessionAction::Close,
-        read_res = stream.read(scratch) => {
-            handle_read(conn, read_res, scratch).await
-        }
-    }
-}
-
-async fn step_with_pubsub<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    conn: &mut ConnState,
-    scratch: &mut [u8],
-    deadline: Instant,
-    stopping: &mut watch::Receiver<bool>,
-) -> SessionAction {
-    let Some(sub) = conn.sub_handle.as_mut() else {
-        return SessionAction::Close;
-    };
-    tokio::select! {
-        biased;
-        res = stopping.changed() => {
-            let _ = res;
-            SessionAction::Close
-        }
-        pushed = sub.recv_or_disconnected() => {
-            let Some(first) = pushed else {
-                return SessionAction::Close;
-            };
-            let mut batch = Vec::with_capacity(MAX_PUSH_DRAIN_BATCH);
-            batch.push(first);
-            for _ in 1..MAX_PUSH_DRAIN_BATCH {
-                match sub.try_recv() {
-                    Ok(frame) => batch.push(frame),
-                    Err(_) => break,
-                }
-            }
-            for frame in &batch {
-                conn.push_frame(frame);
-            }
-            SessionAction::Continue
-        }
-        _ = sleep_until(deadline), if conn.sub_count == 0 => SessionAction::Close,
-        read_res = stream.read(scratch) => {
-            handle_read(conn, read_res, scratch).await
-        }
-    }
-}
-
-async fn handle_read(
-    conn: &mut ConnState,
-    read_res: std::io::Result<usize>,
-    scratch: &[u8],
-) -> SessionAction {
-    let Ok(n) = read_res else {
-        return SessionAction::Close;
-    };
-    if n == 0 {
-        return SessionAction::Close;
-    }
-
-    if !conn.session.authenticated && !conn.preauth_lease.try_reserve(n) {
-        conn.push_frame(&RespValue::error("ERR pre-auth memory budget exceeded"));
-        return SessionAction::Close;
-    }
-    if conn.read_buf.len().saturating_add(n) > conn.server.limits.max_pipeline_bytes {
-        conn.push_frame(&RespValue::error("ERR pipeline byte limit exceeded"));
-        return SessionAction::Close;
-    }
-    conn.read_buf.extend_from_slice(&scratch[..n]);
-
-    decode_and_dispatch(conn).await
-}
-
-async fn decode_and_dispatch(conn: &mut ConnState) -> SessionAction {
-    let max_cmds = conn.server.limits.max_pipeline_commands;
-    let mut commands: Vec<Vec<Bytes>> = Vec::new();
-    let mut bytes_processed = 0usize;
-
-    while !conn.read_buf.is_empty() {
-        let before = conn.read_buf.len();
-        match conn.decoder.decode(&mut conn.read_buf) {
-            Ok(Some(frame)) => {
-                let consumed = before.saturating_sub(conn.read_buf.len());
-                bytes_processed = bytes_processed.saturating_add(consumed);
-                if !conn.session.authenticated {
-                    conn.preauth_lease.release(consumed);
-                }
-                if commands.len() >= max_cmds {
-                    conn.push_frame(&RespValue::error("ERR pipeline command limit exceeded"));
-                    return SessionAction::Close;
-                }
-                if bytes_processed > conn.server.limits.max_pipeline_bytes {
-                    conn.push_frame(&RespValue::error("ERR pipeline byte limit exceeded"));
-                    return SessionAction::Close;
-                }
-                let Some(args) = frame.into_command_args() else {
-                    conn.push_frame(&RespValue::error("ERR invalid command frame"));
-                    continue;
-                };
-                commands.push(args);
-            }
-            Ok(None) => break,
-            Err(err) => {
-                conn.push_frame(&RespValue::error(format!("ERR protocol error: {err}")));
-                return SessionAction::Close;
-            }
-        }
-    }
-
-    let mut sync_batch: Vec<Vec<Bytes>> = Vec::new();
-    for cmd in commands {
-        let kind = classify_command(&cmd);
-        let is_sync_engine = matches!(kind, Some(CommandKind::Engine))
-            && conn.session.authenticated
-            && conn.sub_count == 0;
-        if is_sync_engine {
-            sync_batch.push(cmd);
-            continue;
-        }
-        if !sync_batch.is_empty() && !run_sync_batch(conn, std::mem::take(&mut sync_batch)).await {
-            return SessionAction::Close;
-        }
-        if matches!(
-            dispatch_async_cmd(conn, kind, &cmd).await,
-            SessionAction::Close
-        ) {
-            return SessionAction::Close;
-        }
-    }
-
-    if !sync_batch.is_empty() && !run_sync_batch(conn, sync_batch).await {
-        return SessionAction::Close;
-    }
-    if conn.session.quit_requested {
-        SessionAction::Close
-    } else {
-        SessionAction::Continue
-    }
-}
-
-async fn run_sync_batch(conn: &mut ConnState, batch: Vec<Vec<Bytes>>) -> bool {
-    let engine = Arc::clone(&conn.server.engine);
-    let mut session_copy = conn.session.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let mut replies = Vec::with_capacity(batch.len());
-        for cmd in &batch {
-            replies.push(engine.execute(&mut session_copy, cmd));
-        }
-        (session_copy, replies)
-    })
-    .await;
-
-    match res {
-        Ok((updated_session, replies)) => {
-            conn.session = updated_session;
-            for reply in &replies {
-                conn.push_frame(reply);
-            }
-            true
-        }
-        Err(_) => {
-            conn.push_frame(&RespValue::error("ERR command worker failed"));
-            false
-        }
-    }
-}
-
-async fn dispatch_async_cmd(
-    conn: &mut ConnState,
-    kind: Option<CommandKind>,
-    cmd: &[Bytes],
-) -> SessionAction {
-    let args = cmd.get(1..).unwrap_or(&[]);
-    match kind {
-        None => {
-            conn.push_frame(&RespValue::error("ERR empty or invalid command"));
-            SessionAction::Continue
-        }
-        Some(CommandKind::Quit) => {
-            if !args.is_empty() {
-                conn.push_frame(&RespValue::error(
-                    "ERR wrong number of arguments for 'QUIT' command",
-                ));
-                return SessionAction::Continue;
-            }
-            conn.session.quit_requested = true;
-            conn.push_frame(&RespValue::ok());
-            SessionAction::Close
-        }
-        Some(CommandKind::Ping) => {
-            let reply = match args.len() {
-                0 => RespValue::pong(),
-                1 => RespValue::BulkString(args[0].clone()),
-                _ => RespValue::error("ERR wrong number of arguments for 'PING' command"),
-            };
-            conn.push_frame(&reply);
-            SessionAction::Continue
-        }
-        Some(CommandKind::Auth) => {
-            handle_auth(conn, args).await;
-            SessionAction::Continue
-        }
-        Some(CommandKind::Hello) => {
-            handle_hello(conn, args).await;
-            SessionAction::Continue
-        }
-        _ if !conn.session.authenticated => {
-            conn.push_frame(&RespValue::error(ERR_NOAUTH));
-            SessionAction::Continue
-        }
-        Some(CommandKind::Subscribe) => {
-            handle_subscribe(conn, args, false).await;
-            SessionAction::Continue
-        }
-        Some(CommandKind::Psubscribe) => {
-            handle_subscribe(conn, args, true).await;
-            SessionAction::Continue
-        }
-        Some(CommandKind::Unsubscribe) => {
-            handle_unsubscribe(conn, args, false).await;
-            SessionAction::Continue
-        }
-        Some(CommandKind::Punsubscribe) => {
-            handle_unsubscribe(conn, args, true).await;
-            SessionAction::Continue
-        }
-        _ if conn.sub_count > 0 => {
-            conn.push_frame(&RespValue::error(
-                "ERR only (P)SUBSCRIBE / (P)UNSUBSCRIBE / PING / QUIT allowed in this context",
-            ));
-            SessionAction::Continue
-        }
-        Some(CommandKind::Publish) => {
-            handle_publish(conn, args).await;
-            SessionAction::Continue
-        }
-        Some(CommandKind::Engine) => {
-            conn.push_frame(&RespValue::error("ERR unexpected engine command state"));
-            SessionAction::Continue
-        }
-    }
 }

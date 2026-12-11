@@ -148,7 +148,7 @@ async fn verify_and_bind(
     }
     conn.session.namespace = identity.namespace;
     conn.session.authenticated = true;
-    conn.preauth_lease.release_all();
+    conn.end_preauth();
     Ok(())
 }
 
@@ -176,15 +176,16 @@ pub(super) async fn handle_subscribe(conn: &mut ConnState, args: &[Bytes], is_pa
     } else {
         conn.server.pubsub.subscribe(sub_id, args).await
     };
+    conn.sub_count = conn.server.pubsub.subscription_count(sub_id).await;
     match res {
         Ok(frames) => {
-            conn.sub_count = conn.server.pubsub.subscription_count(sub_id).await;
             for frame in &frames {
                 conn.push_frame(frame);
             }
         }
         Err(err) => conn.push_frame(&err),
     }
+    conn.release_idle_subscriber().await;
 }
 
 pub(super) async fn handle_unsubscribe(conn: &mut ConnState, args: &[Bytes], is_pattern: bool) {
@@ -217,15 +218,18 @@ pub(super) async fn handle_unsubscribe(conn: &mut ConnState, args: &[Bytes], is_
     } else {
         conn.server.pubsub.unsubscribe(sub_id, args).await
     };
+    conn.sub_count = conn.server.pubsub.subscription_count(sub_id).await;
+    // Messages queued before the unsubscribe precede its acknowledgements on the wire.
+    conn.drain_all_pushes();
     match res {
         Ok(frames) => {
-            conn.sub_count = conn.server.pubsub.subscription_count(sub_id).await;
             for frame in &frames {
                 conn.push_frame(frame);
             }
         }
         Err(err) => conn.push_frame(&err),
     }
+    conn.release_idle_subscriber().await;
 }
 
 pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes]) {

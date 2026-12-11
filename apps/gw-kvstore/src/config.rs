@@ -330,7 +330,7 @@ impl KvGatewayConfig {
         self.auth.to_auth_config()?;
         if self.max_connections == 0
             || self.max_connections > HARD_MAX_CONNECTIONS
-            || self.preauth_memory_budget_bytes < 4096
+            || self.preauth_memory_budget_bytes < crate::resp_server::PREAUTH_MIN_CONN_CHARGE
             || self.preauth_memory_budget_bytes > MAX_PREAUTH_BUDGET_BYTES
             || self.max_pipeline_commands == 0
             || self.max_pipeline_commands > DEFAULT_MAX_PIPELINE_COMMANDS

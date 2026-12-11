@@ -11,12 +11,10 @@ use contracts::table::{TableId, TablePort};
 use model::jitter::DEFAULT_JITTER_BPS;
 use model::pattern::glob_match;
 use model::time::Clock;
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{RwLock, Semaphore, mpsc, watch};
 
-use super::ddb_fanout::{
-    DEFAULT_POLL_INTERVAL, PUBSUB_STRIPES, StripePollerSpec, WriteEventArgs, channel_stripe,
-    initial_cursor_sk, spawn_stripe_poller, write_pubsub_event,
-};
+use super::ddb_fanout::{DEFAULT_POLL_INTERVAL, PUBSUB_STRIPES, PubSubRow, channel_stripe};
+use super::poller::{StripePollerSpec, spawn_stripe_poller};
 use super::state::{BrokerState, PubSubScope, SubscriberHandle, SubscriberSlot};
 use crate::resp::RespValue;
 
@@ -32,8 +30,8 @@ pub const MAX_SUBSCRIPTIONS_PER_CONN: usize = 1_024;
 /// Maximum UTF-8 byte length for a Pub/Sub channel or pattern name.
 pub const MAX_CHANNEL_BYTES: usize = 512;
 
-/// Fixed frame overhead bytes accounted per queued Pub/Sub message.
-const FRAME_OVERHEAD_BYTES: usize = 32;
+/// Default broker-wide cap on outstanding (queued or executing) blocking poll queries.
+pub const DEFAULT_MAX_INFLIGHT_POLLS: usize = 16;
 
 /// Configuration for [`PubSubBroker`].
 #[derive(Debug, Clone)]
@@ -52,6 +50,9 @@ pub struct PubSubConfig {
     pub poll_interval: Duration,
     /// Jitter amplitude in basis points (`0..=5_000`, default `2_000` = ±20%).
     pub poll_jitter_bps: u16,
+    /// Broker-wide cap on outstanding blocking poll queries across all stripe pollers,
+    /// including queries of stopped pollers that are still executing.
+    pub max_inflight_polls: usize,
 }
 
 impl PubSubConfig {
@@ -64,6 +65,7 @@ impl PubSubConfig {
             max_subscriptions_per_conn: MAX_SUBSCRIPTIONS_PER_CONN,
             poll_interval: DEFAULT_POLL_INTERVAL,
             poll_jitter_bps: DEFAULT_JITTER_BPS,
+            max_inflight_polls: DEFAULT_MAX_INFLIGHT_POLLS,
         }
     }
 }
@@ -78,6 +80,7 @@ pub struct PubSubBroker {
     next_sub_id: AtomicU64,
     next_seq: AtomicU32,
     ddb_polls: Arc<AtomicU64>,
+    query_permits: Arc<Semaphore>,
 }
 
 impl PubSubBroker {
@@ -93,6 +96,8 @@ impl PubSubBroker {
         config.max_subscriptions_per_conn = config
             .max_subscriptions_per_conn
             .clamp(1, MAX_SUBSCRIPTIONS_PER_CONN);
+        config.max_inflight_polls = config.max_inflight_polls.max(1);
+        let query_permits = Arc::new(Semaphore::new(config.max_inflight_polls));
         Arc::new(Self {
             config,
             table,
@@ -101,6 +106,7 @@ impl PubSubBroker {
             next_sub_id: AtomicU64::new(1),
             next_seq: AtomicU32::new(1),
             ddb_polls: Arc::new(AtomicU64::new(0)),
+            query_permits,
         })
     }
 
@@ -111,6 +117,19 @@ impl PubSubBroker {
     /// Total number of `_gamja.kvstore.pubsub` poll queries executed by this broker.
     pub fn ddb_poll_count(&self) -> u64 {
         self.ddb_polls.load(Ordering::Relaxed)
+    }
+
+    /// Number of blocking poll queries currently queued or executing (bounded by
+    /// `max_inflight_polls`, including queries outliving a stopped poller).
+    pub fn inflight_poll_queries(&self) -> usize {
+        self.config
+            .max_inflight_polls
+            .saturating_sub(self.query_permits.available_permits())
+    }
+
+    /// Number of registered subscriber connections.
+    pub async fn subscriber_count(&self) -> usize {
+        self.state.read().await.subscribers.len()
     }
 
     /// Number of currently running active-stripe background pollers (`0` when no subscribers exist).
@@ -127,10 +146,11 @@ impl PubSubBroker {
         let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(self.config.max_subscriber_queue_msgs);
         let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
         let slot = SubscriberSlot {
             scope: scope.clone(),
             tx,
-            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            queued_bytes: Arc::clone(&queued_bytes),
             max_bytes: self.config.max_subscriber_queue_bytes,
             disconnect_tx,
             channels: BTreeSet::new(),
@@ -140,6 +160,7 @@ impl PubSubBroker {
         Ok(SubscriberHandle {
             id,
             scope,
+            queued_bytes,
             rx,
             disconnect_rx,
         })
@@ -403,8 +424,9 @@ impl PubSubBroker {
         Ok(frames)
     }
 
-    /// Publish a message locally (microsecond fast path) AND persist 1 short-TTL row
-    /// to `_gamja.kvstore.pubsub` for cross-pod fan-out.
+    /// Publish a message: validate the complete fan-out row first, then deliver locally
+    /// (microsecond fast path) and persist 1 short-TTL row to `_gamja.kvstore.pubsub`
+    /// for cross-pod fan-out. A rejected publish never touches subscriber queues.
     pub async fn publish(
         &self,
         scope: &PubSubScope,
@@ -413,34 +435,21 @@ impl PubSubBroker {
     ) -> Result<i64, RespValue> {
         scope.validate()?;
         let channel_str = parse_single_name(channel, "channel")?;
-        let delivered = self
-            .deliver_local(scope, channel_str, payload.clone())
-            .await;
+        let row = PubSubRow::build(
+            scope,
+            channel_str,
+            &payload,
+            self.clock.now_ms(),
+            self.allocate_seq(),
+            &self.config.pod_id,
+        )?;
+        let delivered = self.deliver_local(scope, channel_str, payload).await;
 
-        let ts_ms = self.clock.now_ms();
-        let seq = self.allocate_seq();
         let table = Arc::clone(&self.table);
         let table_id = self.config.pubsub_table_id;
-        let scope_owned = scope.clone();
-        let ch_owned = channel_str.to_owned();
-        let pod_id = self.config.pod_id.clone();
-
-        tokio::task::spawn_blocking(move || {
-            write_pubsub_event(
-                table.as_ref(),
-                &WriteEventArgs {
-                    table_id,
-                    scope: &scope_owned,
-                    channel: &ch_owned,
-                    payload: &payload,
-                    ts_ms,
-                    seq,
-                    pod_id: &pod_id,
-                },
-            )
-        })
-        .await
-        .map_err(|_| RespValue::error("ERR pubsub fanout worker failed"))??;
+        tokio::task::spawn_blocking(move || row.put(table.as_ref(), table_id))
+            .await
+            .map_err(|_| RespValue::error("ERR pubsub fanout worker failed"))??;
 
         Ok(delivered as i64)
     }
@@ -475,9 +484,6 @@ impl PubSubBroker {
         let mut delivered = 0usize;
         let mut overflowed = Vec::new();
         let ch_bytes = Bytes::copy_from_slice(channel.as_bytes());
-        let exact_approx = FRAME_OVERHEAD_BYTES
-            .saturating_add(channel.len())
-            .saturating_add(payload.len());
 
         {
             let st = self.state.read().await;
@@ -489,7 +495,7 @@ impl PubSubBroker {
                             RespValue::BulkString(ch_bytes.clone()),
                             RespValue::BulkString(payload.clone()),
                         ]);
-                        if slot.try_enqueue(frame, exact_approx) {
+                        if slot.try_enqueue(frame) {
                             delivered += 1;
                         } else {
                             overflowed.push(sub_id);
@@ -506,7 +512,6 @@ impl PubSubBroker {
                         continue;
                     };
                     let pat_bytes = Bytes::copy_from_slice(pat.as_bytes());
-                    let pat_approx = exact_approx.saturating_add(pat.len());
                     for &sub_id in sub_ids {
                         if overflowed.contains(&sub_id) {
                             continue;
@@ -518,7 +523,7 @@ impl PubSubBroker {
                                 RespValue::BulkString(ch_bytes.clone()),
                                 RespValue::BulkString(payload.clone()),
                             ]);
-                            if slot.try_enqueue(frame, pat_approx) {
+                            if slot.try_enqueue(frame) {
                                 delivered += 1;
                             } else {
                                 overflowed.push(sub_id);
@@ -551,14 +556,15 @@ impl PubSubBroker {
         let handle = spawn_stripe_poller(StripePollerSpec {
             broker: Arc::downgrade(self),
             table: Arc::clone(&self.table),
+            clock: Arc::clone(&self.clock),
             table_id: self.config.pubsub_table_id,
             scope: scope.clone(),
             stripe,
             pod_id: self.config.pod_id.clone(),
-            initial_sk: initial_cursor_sk(self.clock.now_ms()),
             poll_interval: self.config.poll_interval,
             jitter_bps: self.config.poll_jitter_bps,
             poll_counter: Arc::clone(&self.ddb_polls),
+            query_permits: Arc::clone(&self.query_permits),
         });
         st.active_pollers.insert(key, handle);
     }

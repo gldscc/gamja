@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::sync::{mpsc, watch};
 
-use super::ddb_fanout::{PUBSUB_STRIPES, StripePollerHandle, channel_stripe};
+use super::ddb_fanout::{PUBSUB_STRIPES, channel_stripe};
+use super::poller::StripePollerHandle;
 use crate::engine::schema::MAX_TENANT_SEGMENT_BYTES;
-use crate::resp::RespValue;
+use crate::resp::{RespValue, RespVersion, encoded_len};
 
 /// Tenant & cluster isolation scope for Pub/Sub channels and patterns.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -42,6 +43,21 @@ impl PubSubScope {
     }
 }
 
+/// Exact conservative byte charge for one queued push frame: the larger of its RESP2 and
+/// RESP3 wire encodings (the bytes the session materializes when transferring it to the
+/// socket, whatever version is negotiated by then) plus the heap the queue entry owns
+/// (the entry itself and the frame's element vector). Payload `Bytes` are shared
+/// zero-copy across subscribers and are covered by the wire term.
+pub fn queued_frame_charge(frame: &RespValue) -> usize {
+    let wire = encoded_len(frame, RespVersion::Resp2).max(encoded_len(frame, RespVersion::Resp3));
+    let elements = match frame {
+        RespValue::Push(items) | RespValue::Array(items) => items.len(),
+        _ => 0,
+    };
+    wire.saturating_add(elements.saturating_mul(std::mem::size_of::<RespValue>()))
+        .saturating_add(std::mem::size_of::<QueuedPubSubFrame>())
+}
+
 /// RAII-accounted Pub/Sub frame held inside a subscriber's bounded `mpsc` channel.
 pub(crate) struct QueuedPubSubFrame {
     frame: Option<RespValue>,
@@ -67,6 +83,7 @@ impl Drop for QueuedPubSubFrame {
 pub struct SubscriberHandle {
     pub(crate) id: u64,
     pub(crate) scope: PubSubScope,
+    pub(crate) queued_bytes: Arc<AtomicUsize>,
     pub(crate) rx: mpsc::Receiver<QueuedPubSubFrame>,
     pub(crate) disconnect_rx: watch::Receiver<bool>,
 }
@@ -120,6 +137,11 @@ impl SubscriberHandle {
         }
     }
 
+    /// Bytes currently charged against this subscriber's outbound queue cap.
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Acquire)
+    }
+
     /// Returns `true` if this subscriber was disconnected due to queue overflow.
     pub fn is_disconnected(&self) -> bool {
         *self.disconnect_rx.borrow()
@@ -141,10 +163,11 @@ impl SubscriberSlot {
         self.channels.len().saturating_add(self.patterns.len())
     }
 
-    /// Non-blocking bounded enqueue enforcing both message-count and byte caps.
-    /// Returns `false` if the subscriber overflowed either cap or already closed.
-    pub(crate) fn try_enqueue(&self, frame: RespValue, approx_bytes: usize) -> bool {
-        let charge = approx_bytes.max(1);
+    /// Non-blocking bounded enqueue enforcing both message-count and exact byte caps
+    /// ([`queued_frame_charge`]). Returns `false` if the subscriber overflowed either cap
+    /// or already closed.
+    pub(crate) fn try_enqueue(&self, frame: RespValue) -> bool {
+        let charge = queued_frame_charge(&frame);
         let reserved = self
             .queued_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {

@@ -122,19 +122,43 @@ enum OpenContainer {
 ///
 /// Retains parse progress across fragmented reads so previously parsed prefix
 /// elements are never re-scanned or rebuilt, while enforcing per-frame byte
-/// (`MAX_FRAME_BYTES`) and total node (`MAX_FRAME_NODES`) budgets before allocation.
-#[derive(Default)]
+/// (`MAX_FRAME_BYTES`) and total node (`max_frame_nodes() <= MAX_FRAME_NODES`) budgets
+/// before allocation.
 pub struct RespDecoder {
     pos: usize,
     nodes_reserved: usize,
+    max_nodes: usize,
     pending_bulk: Option<PendingBulk>,
     stack: Vec<OpenContainer>,
+}
+
+impl Default for RespDecoder {
+    fn default() -> Self {
+        Self {
+            pos: 0,
+            nodes_reserved: 0,
+            max_nodes: MAX_FRAME_NODES,
+            pending_bulk: None,
+            stack: Vec::new(),
+        }
+    }
 }
 
 impl RespDecoder {
     /// Create a fresh incremental decoder.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Tighten (or restore) the per-frame decoded node budget, clamped to `1..=MAX_FRAME_NODES`.
+    /// Inline commands count one node for the command array plus one per argument.
+    pub fn set_max_frame_nodes(&mut self, max_nodes: usize) {
+        self.max_nodes = max_nodes.clamp(1, MAX_FRAME_NODES);
+    }
+
+    /// Current per-frame decoded node budget.
+    pub const fn max_frame_nodes(&self) -> usize {
+        self.max_nodes
     }
 
     /// Reset all in-progress frame state (called automatically after completing a frame or on error).
@@ -167,7 +191,8 @@ impl RespDecoder {
                 return Ok(None);
             }
             if !is_resp_prefix(buf[0]) {
-                let Some((span, consumed)) = scan_inline(buf)? else {
+                let max_args = self.max_nodes.saturating_sub(1).min(MAX_ARRAY_LEN);
+                let Some((span, consumed)) = scan_inline(buf, max_args)? else {
                     check_incomplete_frame_bound(buf.len())?;
                     return Ok(None);
                 };
@@ -263,13 +288,13 @@ impl RespDecoder {
         let Some(total) = self.nodes_reserved.checked_add(extra) else {
             return Err(RespDecodeError::TooManyNodes {
                 count: usize::MAX,
-                max: MAX_FRAME_NODES,
+                max: self.max_nodes,
             });
         };
-        if total > MAX_FRAME_NODES {
+        if total > self.max_nodes {
             return Err(RespDecodeError::TooManyNodes {
                 count: total,
-                max: MAX_FRAME_NODES,
+                max: self.max_nodes,
             });
         }
         self.nodes_reserved = total;

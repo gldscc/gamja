@@ -139,6 +139,82 @@ pub fn encode_frame(value: &RespValue, version: RespVersion, out: &mut BytesMut)
     }
 }
 
+/// Exact wire byte length [`encode_frame`] produces for `value` under `version`,
+/// computed without allocating (used for strict outbound byte budgets).
+pub fn encoded_len(value: &RespValue, version: RespVersion) -> usize {
+    match value {
+        RespValue::SimpleString(s) | RespValue::SimpleError(s) => 3 + s.len(),
+        RespValue::Integer(n) => 3 + decimal_len_i64(*n),
+        RespValue::BulkString(b) => bulk_len(b.len()),
+        RespValue::Null | RespValue::NullArray => match version {
+            RespVersion::Resp2 => 5,
+            RespVersion::Resp3 => 3,
+        },
+        RespValue::Array(items) | RespValue::Set(items) | RespValue::Push(items) => {
+            aggregate_header_len(items.len())
+                + items
+                    .iter()
+                    .map(|item| encoded_len(item, version))
+                    .sum::<usize>()
+        }
+        RespValue::Boolean(_) => 4,
+        RespValue::Double(d) => {
+            let text = format_resp_double(*d).len();
+            match version {
+                RespVersion::Resp2 => bulk_len(text),
+                RespVersion::Resp3 => 3 + text,
+            }
+        }
+        RespValue::BigNumber(n) => match version {
+            RespVersion::Resp2 => bulk_len(n.len()),
+            RespVersion::Resp3 => 3 + n.len(),
+        },
+        RespValue::BulkError(e) => match version {
+            RespVersion::Resp2 => 3 + e.len(),
+            RespVersion::Resp3 => bulk_len(e.len()),
+        },
+        RespValue::VerbatimString { data, .. } => match version {
+            RespVersion::Resp2 => bulk_len(data.len()),
+            RespVersion::Resp3 => bulk_len(4 + data.len()),
+        },
+        RespValue::Map(pairs) => {
+            let header = match version {
+                RespVersion::Resp2 => aggregate_header_len(pairs.len() * 2),
+                RespVersion::Resp3 => aggregate_header_len(pairs.len()),
+            };
+            header
+                + pairs
+                    .iter()
+                    .map(|(k, v)| encoded_len(k, version) + encoded_len(v, version))
+                    .sum::<usize>()
+        }
+    }
+}
+
+const fn decimal_len_usize(mut n: usize) -> usize {
+    let mut len = 1;
+    while n >= 10 {
+        n /= 10;
+        len += 1;
+    }
+    len
+}
+
+const fn decimal_len_i64(n: i64) -> usize {
+    let sign = if n < 0 { 1 } else { 0 };
+    sign + decimal_len_usize(n.unsigned_abs() as usize)
+}
+
+/// `$<len>\r\n<data>\r\n`
+const fn bulk_len(data_len: usize) -> usize {
+    1 + decimal_len_usize(data_len) + 2 + data_len + 2
+}
+
+/// `<tag><count>\r\n`
+const fn aggregate_header_len(count: usize) -> usize {
+    1 + decimal_len_usize(count) + 2
+}
+
 /// Convenience helper returning an encoded `Bytes` buffer.
 pub fn encode_to_bytes(value: &RespValue, version: RespVersion) -> Bytes {
     let mut out = BytesMut::new();

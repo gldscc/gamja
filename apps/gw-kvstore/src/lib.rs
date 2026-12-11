@@ -11,7 +11,8 @@ pub mod tls;
 pub use config::{KvGatewayConfig, KvTlsMode, KvTlsSettings};
 pub use gateway::KvGatewayNode;
 pub use resp_server::{
-    DEFAULT_MAX_PIPELINE_BYTES, DEFAULT_MAX_PIPELINE_COMMANDS, DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES,
+    DEFAULT_MAX_OUTPUT_BUFFER_BYTES, DEFAULT_MAX_PIPELINE_BYTES, DEFAULT_MAX_PIPELINE_COMMANDS,
+    DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES, PREAUTH_MAX_REQUEST_BYTES, PREAUTH_MIN_CONN_CHARGE,
     PreAuthLease, PreAuthMemoryBudget, RespServer, RespServerLimits,
 };
 

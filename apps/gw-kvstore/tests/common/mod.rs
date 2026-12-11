@@ -177,6 +177,11 @@ pub struct LiveKvStoreStack {
 
 impl LiveKvStoreStack {
     pub async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    /// Start the stack applying `tune` to both gateway pod configs before launch.
+    pub async fn start_with(tune: impl Fn(&mut KvGatewayConfig)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let img = dir.path().join("agent-kv-k4.img");
         drop(pool::Pool::create_image(&img, 128 << 20, Limits::default()).unwrap());
@@ -282,6 +287,7 @@ impl LiveKvStoreStack {
             ..Default::default()
         };
         cfg_a.auth.allow_insecure_loopback = true;
+        tune(&mut cfg_a);
         let pod_a = KvGatewayNode::start(cfg_a).await.unwrap();
 
         // Pod B: EdgeMtls mode (:6379 mTLS behind edge).
@@ -305,6 +311,7 @@ impl LiveKvStoreStack {
             ..Default::default()
         };
         cfg_b.auth.allow_insecure_loopback = true;
+        tune(&mut cfg_b);
         let pod_b = KvGatewayNode::start(cfg_b).await.unwrap();
 
         let stack = Self {
@@ -522,6 +529,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RespTestClient<S> {
             encode_frame(&frame, RespVersion::Resp2, &mut out);
         }
         self.stream.write_all(&out).await.unwrap();
+        self.stream.flush().await.unwrap();
+    }
+
+    /// Write raw protocol bytes (for malformed/mixed pipelines and partial frames).
+    pub async fn write_raw(&mut self, raw: &[u8]) {
+        self.stream.write_all(raw).await.unwrap();
         self.stream.flush().await.unwrap();
     }
 

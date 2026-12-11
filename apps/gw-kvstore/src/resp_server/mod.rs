@@ -2,7 +2,11 @@
 //! pipelining caps, and graceful connection drain.
 
 mod commands;
+mod pipeline;
+mod preauth;
 mod session;
+
+pub use preauth::{PREAUTH_MAX_REQUEST_BYTES, PREAUTH_MIN_CONN_CHARGE};
 
 use crate::{
     auth::KvAuthVerifier,
@@ -32,6 +36,12 @@ pub const DEFAULT_MAX_PIPELINE_COMMANDS: usize = 64;
 
 /// Default maximum pipelined request bytes buffered per connection (`1 MiB`).
 pub const DEFAULT_MAX_PIPELINE_BYTES: usize = 1024 * 1024;
+
+/// Default per-connection outbound buffer high-water mark (`256 KiB`): replies and pushed
+/// frames are flushed (with backpressure) once buffered output reaches it, and the engine
+/// worker stops executing a pipeline chunk once its encoded replies reach it, so buffered
+/// output never exceeds this mark plus one reply.
+pub const DEFAULT_MAX_OUTPUT_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Lock-free process-wide memory budget for in-flight unauthenticated RESP buffers.
 #[derive(Debug)]
@@ -76,35 +86,42 @@ impl PreAuthLease {
         self.reserved
     }
 
-    pub fn try_reserve(&mut self, bytes: usize) -> bool {
-        if bytes == 0 {
+    /// Resize this lease's reservation to exactly `target` bytes. Growth fails closed
+    /// (returning `false`, reservation unchanged) if it would exceed the shared limit;
+    /// shrinking always succeeds.
+    #[must_use]
+    pub fn try_resize(&mut self, target: usize) -> bool {
+        if target <= self.reserved {
+            self.shrink_to(target);
             return true;
         }
+        let delta = target - self.reserved;
         let updated = self
             .budget
             .used
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                cur.checked_add(bytes)
+                cur.checked_add(delta)
                     .filter(|&next| next <= self.budget.limit)
             });
         if updated.is_ok() {
-            self.reserved += bytes;
+            self.reserved = target;
             true
         } else {
             false
         }
     }
 
-    pub fn release(&mut self, bytes: usize) {
-        let to_release = bytes.min(self.reserved);
-        if to_release > 0 {
-            self.reserved -= to_release;
+    /// Release reservation down to `target` bytes (no-op if already at or below it).
+    pub fn shrink_to(&mut self, target: usize) {
+        if target < self.reserved {
+            let to_release = self.reserved - target;
+            self.reserved = target;
             self.budget.used.fetch_sub(to_release, Ordering::AcqRel);
         }
     }
 
     pub fn release_all(&mut self) {
-        self.release(self.reserved);
+        self.shrink_to(0);
     }
 }
 
@@ -120,6 +137,7 @@ pub struct RespServerLimits {
     pub preauth_memory_budget: Arc<PreAuthMemoryBudget>,
     pub max_pipeline_commands: usize,
     pub max_pipeline_bytes: usize,
+    pub max_output_buffer_bytes: usize,
     pub handshake_timeout: Duration,
     pub idle_timeout: Duration,
 }
@@ -136,6 +154,7 @@ impl RespServerLimits {
             preauth_memory_budget: Arc::new(PreAuthMemoryBudget::new(preauth_budget_bytes.max(1))),
             max_pipeline_commands: max_pipeline_commands.max(1),
             max_pipeline_bytes: max_pipeline_bytes.max(1024),
+            max_output_buffer_bytes: DEFAULT_MAX_OUTPUT_BUFFER_BYTES,
             handshake_timeout,
             idle_timeout,
         }

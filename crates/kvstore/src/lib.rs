@@ -15,4 +15,6 @@ pub use pubsub::{
     MAX_SUBSCRIPTIONS_PER_CONN, PUBSUB_QUERY_LIMIT, PUBSUB_STRIPES, PUBSUB_TTL_SECS, PubSubBroker,
     PubSubConfig, PubSubScope, SubscriberHandle,
 };
-pub use resp::{RespDecodeError, RespDecoder, RespValue, RespVersion, decode_frame, encode_frame};
+pub use resp::{
+    RespDecodeError, RespDecoder, RespValue, RespVersion, decode_frame, encode_frame, encoded_len,
+};
