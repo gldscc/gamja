@@ -10,7 +10,7 @@ use crate::{
     ports::{CodeBundleStore, FunctionMetadataStore, FunctionRuntime},
     record::{FunctionPolicyRecord, VersionRef},
 };
-use contracts::authz::{POLICY_VERSION, PolicyKind, compile_policy};
+use contracts::authz::{Arn, POLICY_VERSION, PolicyKind, compile_policy, parse_arn};
 use model::time::now_ms;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -64,10 +64,11 @@ where
                 .qualifier
                 .as_ref()
                 .map(|q| q as &dyn std::fmt::Display),
-        )
-        .to_gamja_arn();
-        let statement = build_statement(&request, &resource_arn);
-        let statement_json = serde_json::to_string(&statement)
+        );
+        let statement = build_statement(&request, &resource_arn.to_gamja_arn());
+        let mut wire_statement = statement.clone();
+        render_resource(&mut wire_statement, &resource_arn)?;
+        let statement_json = serde_json::to_string(&wire_statement)
             .map_err(|e| FunctionError::Service(format!("serialize policy statement: {e}")))?;
 
         for _ in 0..COMMIT_ATTEMPTS {
@@ -153,8 +154,22 @@ where
             .ok_or_else(|| {
                 FunctionError::ResourceNotFound("The resource you requested does not exist.".into())
             })?;
+        let resource_arn = function_arn(
+            &self.region,
+            ns,
+            &target.name,
+            target
+                .qualifier
+                .as_ref()
+                .map(|q| q as &dyn std::fmt::Display),
+        );
+        let mut doc = parse_policy_doc(&record.policy_json)?;
+        for statement in &mut doc.statement {
+            render_resource(statement, &resource_arn)?;
+        }
         Ok(GetPolicyResponse {
-            policy: record.policy_json,
+            policy: serde_json::to_string(&doc)
+                .map_err(|e| FunctionError::Service(format!("serialize policy document: {e}")))?,
             revision_id: record.revision_id,
         })
     }
@@ -354,4 +369,19 @@ fn build_statement(request: &AddPermissionRequest, resource_arn: &str) -> Value 
 fn parse_policy_doc(json: &str) -> FunctionResult<PolicyDocument> {
     serde_json::from_str(json)
         .map_err(|e| FunctionError::Service(format!("corrupt stored function policy: {e}")))
+}
+
+/// Only generated function Resources are translated; caller-supplied Principals and
+/// SourceArn conditions retain their original spelling.
+fn render_resource(statement: &mut Value, expected: &Arn) -> FunctionResult<()> {
+    let resource = statement
+        .get_mut("Resource")
+        .ok_or_else(|| FunctionError::Service("corrupt stored function policy Resource".into()))?;
+    let parsed = resource
+        .as_str()
+        .and_then(|raw| parse_arn(raw).ok())
+        .filter(|arn| arn.to_gamja_arn() == expected.to_gamja_arn())
+        .ok_or_else(|| FunctionError::Service("corrupt stored function policy Resource".into()))?;
+    *resource = Value::String(parsed.to_aws_arn());
+    Ok(())
 }

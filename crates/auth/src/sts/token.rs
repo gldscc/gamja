@@ -10,6 +10,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
+use contracts::authz::parse_arn;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -74,11 +75,8 @@ impl SigningSession {
         self.payload.authz_principal.as_ref()
     }
 
-    /// Internal caller identity ARN; fails closed when the stored role ARN is unparseable.
+    /// Validated canonical caller identity, independent of the cached wire presentation.
     pub fn caller_arn(&self) -> Result<String> {
-        if let Some(arn) = &self.payload.caller_arn {
-            return Ok(arn.clone());
-        }
         assume::build_caller_identity_arn(
             &self.payload.account_id,
             &self.payload.role_arn,
@@ -88,15 +86,30 @@ impl SigningSession {
     }
 
     /// STS `GetCallerIdentity` wire ARN: user identities render in the AWS partition via
-    /// `Arn::to_aws_arn`; role sessions keep their issued presentation.
-    pub(crate) fn caller_identity_wire_arn(&self) -> Result<String> {
-        if self.payload.caller_arn.is_none() && self.payload.role_arn.is_empty() {
-            return Ok(
-                assume::caller_user_arn(&self.payload.account_id, &self.payload.user_id)
-                    .to_aws_arn(),
-            );
+    /// `Arn::to_aws_arn`; role sessions keep their issued presentation only if it
+    /// describes the validated internal identity.
+    pub fn caller_identity_wire_arn(&self) -> Result<String> {
+        let canonical = self.caller_arn()?;
+        let wire = match self.payload.wire_caller_arn.as_deref() {
+            Some(wire) => wire,
+            None if self.payload.role_arn.is_empty() => {
+                return Ok(parse_arn(&canonical)?.to_aws_arn());
+            }
+            None if self.payload.session_name.is_none() => &self.payload.role_arn,
+            None => {
+                return Err(Error::Corruption(
+                    "missing STS caller identity presentation".into(),
+                ));
+            }
+        };
+        let parsed = parse_arn(wire)
+            .map_err(|_| Error::Corruption("invalid STS caller identity presentation".into()))?;
+        if parsed.to_gamja_arn() != canonical {
+            return Err(Error::Corruption(
+                "inconsistent STS caller identity presentation".into(),
+            ));
         }
-        self.caller_arn()
+        Ok(wire.to_owned())
     }
 
     /// Wait-free check whether this signing identity or its subject is quarantined.

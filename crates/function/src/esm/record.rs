@@ -1,6 +1,10 @@
 //! Persisted Event Source Mapping (ESM) records and lease types.
 
 use crate::aws::error::{FunctionError, FunctionResult};
+use contracts::{
+    authz::{Arn, parse_arn},
+    sqs::{is_system_queue, parse_queue_arn},
+};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_ESM_BATCH_SIZE: u32 = 10;
@@ -74,6 +78,25 @@ pub struct EventSourceMappingRecord {
 }
 
 impl EventSourceMappingRecord {
+    /// Parse both stored identities and verify they agree with the record, irrespective of
+    /// the ARN partition/service spelling used by the writer.
+    pub(crate) fn parsed_arns(&self) -> FunctionResult<(Arn, Arn)> {
+        let target = parse_arn(&self.function_arn)
+            .map_err(|_| FunctionError::Service("corrupt stored FunctionArn".into()))?;
+        let expected = Arn::function(
+            &target.region,
+            &self.namespace,
+            &self.function_name,
+            self.qualifier.as_deref(),
+        );
+        if target.region.is_empty() || target.to_gamja_arn() != expected.to_gamja_arn() {
+            return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
+        }
+        let source = scoped_queue_arn(&self.event_source_arn, &target.region, &self.namespace)
+            .map_err(|_| FunctionError::Service("corrupt stored EventSourceArn".into()))?;
+        Ok((source, target))
+    }
+
     pub fn check_revision(&self, expected: &str) -> FunctionResult<()> {
         if self.revision_id == expected {
             Ok(())
@@ -92,6 +115,26 @@ impl EventSourceMappingRecord {
     pub fn is_fifo_sqs(&self) -> bool {
         self.event_source_arn.ends_with(".fifo")
     }
+}
+
+/// An ESM source must be an ordinary SQS queue in the target's region and namespace.
+pub(crate) fn scoped_queue_arn(raw: &str, region: &str, namespace: &str) -> FunctionResult<Arn> {
+    let (arn_region, arn_ns, queue_name) = parse_queue_arn(raw).map_err(|_| {
+        FunctionError::invalid(
+            "Invalid EventSourceArn: only Gamja SQS queue ARNs (arn:{aws,gamja}:sqs:{region}:{account}:{queue}) are supported",
+        )
+    })?;
+    if arn_region != region || arn_ns != namespace {
+        return Err(FunctionError::invalid(
+            "EventSourceArn must belong to the caller's region and namespace",
+        ));
+    }
+    if is_system_queue(&arn_ns, &queue_name) {
+        return Err(FunctionError::invalid(
+            "EventSourceArn cannot reference an internal Gamja system queue",
+        ));
+    }
+    Ok(Arn::sqs_queue(&arn_region, &arn_ns, &queue_name))
 }
 
 /// Multi-replica coordination lease stored alongside an ESM row.

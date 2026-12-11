@@ -117,6 +117,10 @@ where
                 .get_event_source_mapping(ns, uuid)
                 .await?
                 .ok_or_else(|| esm_not_found(uuid))?;
+            let (source_arn, current_target) = current.parsed_arns()?;
+            if current_target.region != self.region {
+                return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
+            }
             let enabled = request.enabled.unwrap_or(current.enabled);
             let batch_size = request.batch_size.unwrap_or(current.batch_size);
             let batching_window = request
@@ -146,7 +150,7 @@ where
                 None => (
                     current.function_name.clone(),
                     current.qualifier.clone(),
-                    current.function_arn.clone(),
+                    current_target.to_gamja_arn(),
                 ),
             };
             let (state, reason) = if enabled {
@@ -163,7 +167,7 @@ where
             let next = EventSourceMappingRecord {
                 uuid: current.uuid.clone(),
                 namespace: current.namespace.clone(),
-                event_source_arn: current.event_source_arn.clone(),
+                event_source_arn: source_arn.to_gamja_arn(),
                 function_name,
                 qualifier,
                 function_arn: fn_arn,

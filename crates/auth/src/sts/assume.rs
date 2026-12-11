@@ -2,7 +2,7 @@
 
 use super::{
     DEFAULT_ACCOUNT_ID, Issued, SigningSession, TemporaryCredentials, ValidatedAssumeRoleInput,
-    trust,
+    trust, validate_session_name,
 };
 use crate::{
     Authority,
@@ -504,6 +504,7 @@ pub(super) fn canonical_session_role_arn(role_arn: &str) -> Result<String> {
 /// Fails closed when `role_arn` is not a parseable IAM role ARN.
 pub(super) fn build_assumed_role_arn(role_arn: &str, session_name: &str) -> Result<String> {
     let (namespace, role_name) = canonical_role_key(role_arn)?;
+    validate_session_name(session_name)?;
     Ok(Arn::sts_assumed_role(&namespace, &role_name, session_name).to_gamja_arn())
 }
 
@@ -528,9 +529,15 @@ pub(super) fn build_caller_identity_arn(
         if let Some(session_name) = session_name {
             return build_assumed_role_arn(role_arn, session_name);
         }
-        return Ok(role_arn.to_owned());
+        return canonical_session_role_arn(role_arn);
     }
-    Ok(caller_user_arn(account_id, user_id).to_gamja_arn())
+    if session_name.is_some() {
+        return Err(Error::Corruption(
+            "missing STS session role identity".into(),
+        ));
+    }
+    let user = caller_user_arn(account_id, user_id).to_gamja_arn();
+    Ok(parse_arn(&user)?.to_gamja_arn())
 }
 
 fn single_optional_header_detailed<'a>(
@@ -1100,7 +1107,7 @@ mod tests {
             payload: Arc::new(crate::sts::SigningSessionPayload {
                 inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#.into()),
                 session_policy_json: None, identity: None, authz_principal: None, chain_depth: 0, role_arn: String::new(),
-                caller_arn: None, account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None,
+                wire_caller_arn: None, account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None,
             }),
             cached_at: Instant::now(),
         }), auth.sts_cache.epoch());

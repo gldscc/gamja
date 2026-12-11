@@ -422,7 +422,7 @@ impl Authority {
             Some(role) => trust::build_sts_authz_principal(access, &issued, role, true)?,
             None => build_inline_sts_principal(access, &issued)?,
         };
-        let caller_arn = issued.wire_caller_arn()?;
+        let wire_caller_arn = issued.wire_caller_arn()?;
         let account_id = issued
             .wire_role
             .as_ref()
@@ -443,7 +443,7 @@ impl Authority {
                 authz_principal: Some(authz_principal),
                 chain_depth: issued.chain_depth,
                 role_arn: issued.role_arn,
-                caller_arn: Some(caller_arn),
+                wire_caller_arn: Some(wire_caller_arn),
                 account_id,
                 user_id,
                 session_name: Some(issued.session_name),

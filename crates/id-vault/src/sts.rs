@@ -245,7 +245,7 @@ impl StsService {
             .signing_session
             .as_ref()
             .filter(|_| caller.principal.kind() == contracts::authz::PrincipalKind::RoleSession)
-            .map(|session| session.caller_arn())
+            .map(|session| session.caller_identity_wire_arn())
             .transpose()?;
         let arn = wire_arn.as_deref().unwrap_or(caller.principal.arn());
         Ok(format!(

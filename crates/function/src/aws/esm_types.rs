@@ -4,12 +4,9 @@ use super::error::{FunctionError, FunctionResult};
 use crate::esm::record::{
     EventSourceMappingRecord, FunctionResponseType, MAX_ESM_BATCH_SIZE,
     MAX_ESM_BATCHING_WINDOW_SECS, MAX_ESM_MAX_CONCURRENCY, MIN_ESM_BATCH_SIZE,
-    MIN_ESM_MAX_CONCURRENCY,
+    MIN_ESM_MAX_CONCURRENCY, scoped_queue_arn,
 };
-use contracts::{
-    authz::{Arn, parse_arn},
-    sqs::{is_system_queue, parse_queue_arn, queue_gamja_arn, wire_queue_arn},
-};
+use contracts::authz::Arn;
 use serde::{Deserialize, Serialize};
 
 /// Scaling configuration for an Event Source Mapping.
@@ -78,22 +75,18 @@ impl EventSourceMappingConfiguration {
     /// Render a stored ESM record on the AWS Lambda wire.
     ///
     /// Stored ARNs are canonical `arn:gamja:` (records written before #634 carry `arn:aws:`);
-    /// both are read only through `parse_arn`/`wire_queue_arn`, and an unparseable stored ARN
-    /// fails closed instead of being echoed.
+    /// both are parsed and checked against the record and serving region before rendering.
     pub fn from_record(region: &str, record: EventSourceMappingRecord) -> FunctionResult<Self> {
         let arn = Arn::function_event_source_mapping(region, &record.namespace, &record.uuid)
             .to_aws_arn();
-        let event_source_arn = wire_queue_arn(&record.event_source_arn)
-            .map_err(|_| FunctionError::Service("corrupt stored EventSourceArn".into()))?;
-        let function_arn = parse_arn(&record.function_arn)
-            .ok()
-            .filter(|parsed| parsed.canonical_service() == "function")
-            .ok_or_else(|| FunctionError::Service("corrupt stored FunctionArn".into()))?
-            .to_aws_arn();
+        let (source, target) = record.parsed_arns()?;
+        if target.region != region {
+            return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
+        }
         Ok(Self {
             uuid: record.uuid,
-            event_source_arn,
-            function_arn,
+            event_source_arn: source.to_aws_arn(),
+            function_arn: target.to_aws_arn(),
             batch_size: record.batch_size,
             maximum_batching_window_in_seconds: record.maximum_batching_window_in_seconds,
             state: record.state.as_str().to_owned(),
@@ -139,23 +132,7 @@ pub fn validate_sqs_event_source_arn(
     region: &str,
     namespace: &str,
 ) -> FunctionResult<String> {
-    let (arn_region, arn_ns, queue_name) = parse_queue_arn(raw).map_err(|_| {
-        FunctionError::invalid(
-            "Invalid EventSourceArn: only Gamja SQS queue ARNs (arn:{aws,gamja}:sqs:{region}:{account}:{queue}) are supported",
-        )
-    })?;
-    if arn_region != region || arn_ns != namespace {
-        return Err(FunctionError::invalid(
-            "EventSourceArn must belong to the caller's region and namespace",
-        ));
-    }
-    if is_system_queue(&arn_ns, &queue_name) {
-        return Err(FunctionError::invalid(
-            "EventSourceArn cannot reference an internal Gamja system queue",
-        ));
-    }
-    // Stored and compared canonically; rendered with `wire_queue_arn` at the response edge.
-    Ok(queue_gamja_arn(&arn_region, &arn_ns, &queue_name))
+    Ok(scoped_queue_arn(raw, region, namespace)?.to_gamja_arn())
 }
 
 /// Validate `BatchSize`, `MaximumBatchingWindowInSeconds`, and `ScalingConfig.MaximumConcurrency`.

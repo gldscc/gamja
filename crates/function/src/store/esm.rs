@@ -2,9 +2,14 @@
 #![forbid(unsafe_code)]
 
 use async_trait::async_trait;
-use contracts::table::{
-    AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, PutItemReq, QueryReq,
-    ReturnValues, TransactWriteAction, TransactWriteReq, platform_specs::ESM_BY_POLL_STATE_INDEX,
+use contracts::{
+    authz::{Partition, parse_arn},
+    sqs::canonical_queue_arn,
+    table::{
+        AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, PutItemReq, QueryReq,
+        ReturnValues, TransactWriteAction, TransactWriteReq,
+        platform_specs::ESM_BY_POLL_STATE_INDEX,
+    },
 };
 
 use super::{
@@ -26,8 +31,19 @@ const LEASE_EXPIRES_ATTR: &str = "lease_expires_at_ms";
 const CLAIM_OWNER_ATTR: &str = "owner_uuid";
 const MAX_QUERY_LIMIT: usize = 512;
 
-fn esm_pair_key(event_source_arn: &str, function_arn: &str) -> String {
-    format!("{event_source_arn}|{function_arn}")
+fn esm_pair_key(record: &EventSourceMappingRecord) -> FunctionResult<String> {
+    let (source, mut target) = record.parsed_arns()?;
+    // The claim's durable key encoding predates canonical record ARNs. Keep exactly
+    // one key per identity: SQS used the AWS account alias, Lambda the namespace.
+    // Re-encoding parsed identities (rather than trying two keys) preserves existing
+    // claims and their transactional uniqueness even when a record's spelling changes.
+    target.partition = Partition::Aws;
+    target.service = target.aws_wire_service().to_owned();
+    Ok(format!(
+        "{}|{}",
+        source.to_aws_arn(),
+        target.canonical_string()
+    ))
 }
 
 fn claim_owner_condition(owner_uuid: &str) -> ConditionExpr {
@@ -70,12 +86,12 @@ fn decode_esm_row(item: Item) -> FunctionResult<EsmRow> {
 
 fn matches_filter(record: &EventSourceMappingRecord, query: &EsmListQuery<'_>) -> bool {
     if let Some(src) = query.event_source_arn
-        && record.event_source_arn != src
+        && !canonical_queue_arn(&record.event_source_arn).is_ok_and(|stored| stored == src)
     {
         return false;
     }
     if let Some(arn) = query.function_arn
-        && record.function_arn != arn
+        && !parse_arn(&record.function_arn).is_ok_and(|stored| stored.to_gamja_arn() == arn)
     {
         return false;
     }
@@ -164,7 +180,7 @@ impl PlatformFunctionMetadataStore {
         record: &EventSourceMappingRecord,
     ) -> FunctionResult<EventSourceMappingRecord> {
         let fn_key = FunctionKey::new(&record.namespace, &record.function_name);
-        let pair_key = esm_pair_key(&record.event_source_arn, &record.function_arn);
+        let pair_key = esm_pair_key(record)?;
         self.retry(|| {
             let parent = self.require_function(&fn_key)?;
             if self.claim_exists(&record.namespace, &pair_key)? {
@@ -202,12 +218,9 @@ impl PlatformFunctionMetadataStore {
         // Preserve lease ownership across disable so a running batch finishes draining
         // and explicitly releases the lease before another owner can take over.
         let item = self.esm_item(record, &old.lease)?;
-        if record.function_arn != old.row.record.function_arn {
-            let old_pair = esm_pair_key(
-                &old.row.record.event_source_arn,
-                &old.row.record.function_arn,
-            );
-            let new_pair = esm_pair_key(&record.event_source_arn, &record.function_arn);
+        let old_pair = esm_pair_key(&old.row.record)?;
+        let new_pair = esm_pair_key(record)?;
+        if old_pair != new_pair {
             if self.claim_exists(&record.namespace, &new_pair)? {
                 return Err(duplicate_esm_error(
                     &record.event_source_arn,
@@ -274,10 +287,7 @@ impl PlatformFunctionMetadataStore {
             let old = self
                 .read_esm_row(namespace, uuid)?
                 .ok_or_else(|| not_found("EventSourceMapping", uuid))?;
-            let pair_key = esm_pair_key(
-                &old.row.record.event_source_arn,
-                &old.row.record.function_arn,
-            );
+            let pair_key = esm_pair_key(&old.row.record)?;
             let req = TransactWriteReq {
                 client_request_token: None,
                 items: vec![
@@ -490,8 +500,16 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
         query: EsmListQuery<'_>,
     ) -> FunctionResult<Page<EventSourceMappingRecord>> {
         let ns = query.namespace.to_owned();
-        let src = query.event_source_arn.map(str::to_owned);
-        let fn_arn = query.function_arn.map(str::to_owned);
+        // Normalize filters once, independently of the stored record's spelling.
+        let src = query
+            .event_source_arn
+            .map(canonical_queue_arn)
+            .transpose()
+            .map_err(|_| FunctionError::invalid("Invalid EventSourceArn"))?;
+        let fn_arn = query
+            .function_arn
+            .map(|raw| parse_arn(raw).map(|arn| arn.to_gamja_arn()))
+            .transpose()?;
         let fn_name = query.function_name.map(str::to_owned);
         let marker = query.marker.map(str::to_owned);
         let max_items = query.max_items;
