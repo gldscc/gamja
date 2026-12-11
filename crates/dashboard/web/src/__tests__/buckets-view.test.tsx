@@ -9,6 +9,7 @@ import type { BucketQuotaIlmSummary, UploadSession } from '@/lib/types';
 import { resumableUpload } from '@/lib/upload';
 import { BucketsView } from '@/views/user/BucketsView';
 import { useBucketUploads } from '@/views/user/useBucketUploads';
+import { storageListWireResponse } from './storageListWireFixture';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -321,6 +322,58 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
       ),
     );
     expect(await screen.findByText('Bucket temp-data deleted.')).toBeInTheDocument();
+  });
+
+  it('loads object pages and capabilities through the strict server listing wire contract', async () => {
+    const { getCatalog } = await vi.importActual<typeof api>('@/lib/api');
+    vi.mocked(api.getCatalog).mockImplementation(getCatalog);
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
+    const cursor = 'object/opaque+==';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (path, init) => {
+      expect(path).toBe('/console/api/user/catalog');
+      if (init?.method !== 'POST') return Response.json({ buckets: ['ml-data'] });
+      return storageListWireResponse(init, (after) => ({
+        objects: [{
+          key: after === null ? 'first.txt' : 'second.txt',
+          size: 1,
+          modified_unix_seconds: 1,
+        }],
+        next_cursor: after === null ? cursor : null,
+        can_upload: true,
+        can_mkdir: true,
+      }));
+    });
+
+    try {
+      const { unmount } = wrap(
+        <BucketsView
+          csrfToken="csrf-user"
+          locale="en"
+          selectedBucket="ml-data"
+          onSelectBucket={vi.fn()}
+        />,
+      );
+      expect(await screen.findByText('first.txt')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'New folder' })).toBeEnabled();
+      const pagination = screen.getByRole('navigation', { name: 'Objects pagination' });
+      fireEvent.click(within(pagination).getByRole('button', { name: 'Next page' }));
+      expect(await screen.findByText('second.txt')).toBeInTheDocument();
+      expect(screen.queryByText('first.txt')).not.toBeInTheDocument();
+      expect(within(pagination).getByRole('button', { name: 'Next page' })).toBeDisabled();
+      expect(
+        fetchMock.mock.calls
+          .filter(([, init]) => init?.method === 'POST')
+          .map(([, init]) => JSON.parse(String(init?.body))),
+      ).toEqual([
+        { bucket: 'ml-data', prefix: '', after: null, limit: 20, folders: true },
+        { bucket: 'ml-data', prefix: '', after: cursor, limit: 20, folders: true },
+      ]);
+      unmount();
+    } finally {
+      fetchMock.mockRestore();
+      vi.mocked(api.getCatalog).mockReset();
+    }
   });
 
   it('navigates folders, prefix search form, and breadcrumbs inside a selected bucket', async () => {

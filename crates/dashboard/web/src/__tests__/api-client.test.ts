@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   ApiError,
   RequestTimeoutError,
@@ -14,6 +14,7 @@ import {
   jsonPost,
   jsonPut,
   listAdminAutoRag,
+  listFiles,
   listAdminBranches,
   listAdminProjections,
   listUserAutoRag,
@@ -31,6 +32,7 @@ import {
   userMultiVecSearchTable,
   withNotFoundFallback,
 } from '@/lib/api';
+import { storageListWireResponse } from './storageListWireFixture';
 
 function makeJsonResponse(body: unknown, status = 200): Response {
   return {
@@ -45,6 +47,7 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
   const fetchMock = vi.fn<typeof fetch>();
 
   beforeEach(() => {
+    fetchMock.mockReset();
     vi.clearAllMocks();
     vi.stubGlobal('fetch', fetchMock);
   });
@@ -326,6 +329,57 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
     expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/user/autorag');
   });
 
+  it.each([
+    [0, 400],
+    [1, 200],
+    [64, 200],
+    [65, 400],
+    [200, 400],
+    [1.5, 400],
+  ])('enforces the Rust listing wire contract for limit %s', (limit, status) => {
+    const page = vi.fn(() => ({}));
+    const response = storageListWireResponse(
+      { method: 'POST', body: JSON.stringify({ limit }) },
+      page,
+    );
+    expect(response.status).toBe(status);
+    expect(page).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+  });
+
+  it('owns the object and file page size at the API boundary, including continuation requests', async () => {
+    expectTypeOf<NonNullable<Parameters<typeof getCatalog>[0]>>().not.toHaveProperty('limit');
+    expectTypeOf<Parameters<typeof listFiles>[0]>().not.toHaveProperty('limit');
+
+    const cursor = 'opaque/cursor+==';
+    const objectPage = { objects: [], next_cursor: cursor, can_upload: true };
+    const filePage = { entries: [], next_cursor: cursor, can_mkdir: true };
+    fetchMock.mockImplementation(async (path, init) =>
+      storageListWireResponse(init, () =>
+        path === '/console/api/user/catalog' ? objectPage : filePage,
+      ),
+    );
+
+    // Extra fields on structurally typed objects must not overwrite the wire limit.
+    for (const limit of [0, 1, 64, 65, 200, 1.5]) {
+      const catalog = { bucket: 'b1', prefix: 'logs/', after: cursor, limit };
+      const directory = { share: 's1', path: 'logs', after: cursor, limit };
+      await expect(getCatalog(catalog, { csrf: 'csrf-c' })).resolves.toEqual(objectPage);
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        '/console/api/user/catalog',
+        expect.objectContaining({
+          body: JSON.stringify({ bucket: 'b1', prefix: 'logs/', after: cursor, limit: 20, folders: true }),
+        }),
+      );
+      await expect(listFiles(directory, { csrf: 'csrf-c' })).resolves.toEqual(filePage);
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        '/console/api/user/files/list',
+        expect.objectContaining({
+          body: JSON.stringify({ share: 's1', path: 'logs', after: cursor, limit: 20 }),
+        }),
+      );
+    }
+  });
+
   it('storage APIs handle pagination params, 404 command fallbacks, and empty list guards', async () => {
     // getCatalog GET vs POST pagination
     fetchMock.mockResolvedValueOnce(makeJsonResponse({ buckets: ['b1'], prefixes: [], objects: [] }));
@@ -337,7 +391,7 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
 
     fetchMock.mockResolvedValueOnce(makeJsonResponse({ buckets: ['b1'], prefixes: [], objects: [] }));
     await getCatalog(
-      { bucket: 'b1', prefix: 'logs/', after: 'logs/a.txt', limit: 50, folders: false },
+      { bucket: 'b1', prefix: 'logs/', after: 'logs/a.txt', folders: false },
       { csrf: 'csrf-c' },
     );
     expect(fetchMock).toHaveBeenLastCalledWith(
@@ -348,7 +402,7 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
           bucket: 'b1',
           prefix: 'logs/',
           after: 'logs/a.txt',
-          limit: 50,
+          limit: 20,
           folders: false,
         }),
       }),
