@@ -51,5 +51,9 @@ required-features = ["scim-admin"]
 name = "scim_revocation"
 required-features = ["scim-admin"]
 
+[[bench]]
+name = "authorize_throughput"
+harness = false
+
 [lints]
 workspace = true

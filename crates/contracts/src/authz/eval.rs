@@ -19,6 +19,66 @@ struct MatchScope {
     stage: EvalStage,
 }
 
+const INLINE_BOUNDARY_MEMO_CAP: usize = 8;
+
+/// Stack-first per-evaluation memo for authoring namespace boundaries.
+///
+/// Avoids heap allocation for the common cases (0, 1, or up to 8 distinct boundaries)
+/// and spills lazily to a `Vec` only when more than 8 distinct boundaries are evaluated
+/// within a single `evaluate` call.
+enum BoundaryMemo<'a> {
+    Empty,
+    One(&'a str, bool),
+    Inline {
+        entries: [(&'a str, bool); INLINE_BOUNDARY_MEMO_CAP],
+        len: usize,
+    },
+    Heap(Vec<(&'a str, bool)>),
+}
+
+impl<'a> BoundaryMemo<'a> {
+    #[inline]
+    fn get(&self, namespace: &str) -> Option<bool> {
+        match self {
+            Self::Empty => None,
+            Self::One(ns, allowed) => (*ns == namespace).then_some(*allowed),
+            Self::Inline { entries, len } => entries[..*len]
+                .iter()
+                .find(|&&(ns, _)| ns == namespace)
+                .map(|&(_, allowed)| allowed),
+            Self::Heap(entries) => entries
+                .iter()
+                .find(|&&(ns, _)| ns == namespace)
+                .map(|&(_, allowed)| allowed),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, namespace: &'a str, allowed: bool) {
+        match self {
+            Self::Empty => *self = Self::One(namespace, allowed),
+            Self::One(first_ns, first_allowed) => {
+                let mut entries = [("", false); INLINE_BOUNDARY_MEMO_CAP];
+                entries[0] = (*first_ns, *first_allowed);
+                entries[1] = (namespace, allowed);
+                *self = Self::Inline { entries, len: 2 };
+            }
+            Self::Inline { entries, len } => {
+                if *len < INLINE_BOUNDARY_MEMO_CAP {
+                    entries[*len] = (namespace, allowed);
+                    *len += 1;
+                } else {
+                    let mut heap = Vec::with_capacity(INLINE_BOUNDARY_MEMO_CAP * 2);
+                    heap.extend_from_slice(&entries[..*len]);
+                    heap.push((namespace, allowed));
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(entries) => entries.push((namespace, allowed)),
+        }
+    }
+}
+
 /// Phase-1 pre-flight check reporting lazy-loaded resource context keys needed for `action`.
 pub fn needs(effective: &EffectiveSet, action: &str) -> ContextNeeds {
     let action_lower = crate::iam_actions::normalize_action_service(action).to_ascii_lowercase();
@@ -112,7 +172,7 @@ pub fn evaluate<T: Tracer>(
     //    and same-account resource policy (matching Principal).
     let mut has_allow = false;
     let mut blocked_by_authoring_boundary = false;
-    let mut boundary_cache: Vec<(&str, bool)> = Vec::new();
+    let mut boundary_memo = BoundaryMemo::Empty;
 
     for indexed in &effective.identity_docs {
         let scope = MatchScope {
@@ -126,11 +186,7 @@ pub fn evaluate<T: Tracer>(
                 &indexed.doc.authoring_namespace,
                 &action_lower,
                 req,
-                if T::ENABLED {
-                    Some(&mut boundary_cache)
-                } else {
-                    None
-                },
+                &mut boundary_memo,
                 tracer,
             ) {
                 has_allow = true;
@@ -157,11 +213,7 @@ pub fn evaluate<T: Tracer>(
                 &res_doc.doc.authoring_namespace,
                 &action_lower,
                 req,
-                if T::ENABLED {
-                    Some(&mut boundary_cache)
-                } else {
-                    None
-                },
+                &mut boundary_memo,
                 tracer,
             ) {
                 has_allow = true;
@@ -232,17 +284,18 @@ fn check_authoring_boundary<'a, T: Tracer>(
     namespace: &'a str,
     action_lower: &str,
     req: &RequestContext<'_>,
-    cache: Option<&mut Vec<(&'a str, bool)>>,
+    memo: &mut BoundaryMemo<'a>,
     tracer: &mut T,
 ) -> bool {
+    if effective.namespace_boundaries.is_empty() {
+        return true;
+    }
+    if let Some(allowed) = memo.get(namespace) {
+        return allowed;
+    }
     let Some(boundary) = effective.namespace_boundaries.get(namespace) else {
         return true;
     };
-    if let Some(ref entries) = cache
-        && let Some(&(_, allowed)) = entries.iter().find(|&&(ns, _)| ns == namespace)
-    {
-        return allowed;
-    }
     let scope = MatchScope {
         effect: Effect::Allow,
         source: PolicySource::Scp,
@@ -256,8 +309,10 @@ fn check_authoring_boundary<'a, T: Tracer>(
             namespace,
         );
     }
-    if let Some(entries) = cache {
-        entries.push((namespace, allowed));
+    // Under `!T::ENABLED`, an eligible allow immediately short-circuits the candidate loop,
+    // so only blocked boundaries (or traced evaluations that continue scanning) need memoization.
+    if T::ENABLED || !allowed {
+        memo.insert(namespace, allowed);
     }
     allowed
 }

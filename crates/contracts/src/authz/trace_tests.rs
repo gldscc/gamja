@@ -1115,3 +1115,362 @@ fn deny_reason_wire_serde_preserves_compact_string_and_detailed_trace_forms() {
     assert_eq!(roundtrip_detailed, detailed);
     assert_eq!(roundtrip_detailed.trace(), Some(&trace));
 }
+
+#[derive(Default)]
+struct CountingBoundaryTracer<const ENABLED_FLAG: bool> {
+    blocked_boundaries: BTreeMap<String, usize>,
+    scp_source_opens: BTreeMap<String, usize>,
+    authoring_boundary_stmt_evals: usize,
+}
+
+impl<const ENABLED_FLAG: bool> Tracer for CountingBoundaryTracer<ENABLED_FLAG> {
+    const ENABLED: bool = ENABLED_FLAG;
+
+    fn on_source(&mut self, source: PolicySource, policy_arn: &str) {
+        if source == PolicySource::Scp {
+            *self
+                .scp_source_opens
+                .entry(policy_arn.to_owned())
+                .or_default() += 1;
+        }
+    }
+
+    fn on_condition(&mut self, _trace: ConditionTrace) {}
+
+    fn record_statement(&mut self, event: StatementTraceEvent<'_>) {
+        if event.stage == EvalStage::AuthoringBoundary {
+            self.authoring_boundary_stmt_evals += 1;
+        }
+    }
+
+    fn record_stage(&mut self, stage: EvalStage, outcome: StageOutcome, detail: &str) {
+        if stage == EvalStage::AuthoringBoundary && outcome == StageOutcome::Blocked {
+            *self
+                .blocked_boundaries
+                .entry(detail.to_owned())
+                .or_default() += 1;
+        }
+    }
+}
+
+#[test]
+fn shared_authoring_boundary_evaluates_once_per_call_for_both_tracers() {
+    let allow_data_json = format!(
+        r#"{{
+            "Version": "2012-10-17",
+            "Statement": [{{
+                "Sid": "AllowDataRead",
+                "Effect": "Allow",
+                "Action": "{}",
+                "Resource": "arn:aws:s3:::data-bucket/*"
+            }}]
+        }}"#,
+        s3::GET_OBJECT
+    );
+    let restricted_boundary_json = format!(
+        r#"{{
+            "Version": "2012-10-17",
+            "Statement": [
+                {{
+                    "Sid": "AllowSandboxOnly",
+                    "Effect": "Allow",
+                    "Action": "s3:*",
+                    "Resource": "arn:aws:s3:::sandbox-bucket/*"
+                }},
+                {{
+                    "Sid": "AllowArchiveOnly",
+                    "Effect": "Allow",
+                    "Action": "{}",
+                    "Resource": "arn:aws:s3:::archive-bucket/*"
+                }}
+            ]
+        }}"#,
+        s3::GET_OBJECT
+    );
+
+    let restricted_boundary_arn = Arn::iam_namespace("restricted").to_gamja_arn();
+    let acme_boundary_arn = Arn::iam_namespace("acme").to_gamja_arn();
+
+    // 1. Multiple candidate allows sharing a blocking boundary, followed by an allowing policy
+    //    in another namespace (plus a trailing duplicate in `acme` to verify early short-circuit
+    //    under `!T::ENABLED` and single SCP evaluation under `T::ENABLED`).
+    let mut identity_docs = (0..8)
+        .map(|i| {
+            doc(
+                &Arn::iam_policy("restricted", &format!("allow-{i}")).to_gamja_arn(),
+                "restricted",
+                PolicyKind::Managed,
+                &allow_data_json,
+            )
+        })
+        .collect::<Vec<_>>();
+    identity_docs.push(doc(
+        &Arn::iam_policy("acme", "allow-primary").to_gamja_arn(),
+        "acme",
+        PolicyKind::Managed,
+        &allow_data_json,
+    ));
+    identity_docs.push(doc(
+        &Arn::iam_policy("acme", "allow-secondary").to_gamja_arn(),
+        "acme",
+        PolicyKind::Managed,
+        &allow_data_json,
+    ));
+
+    let shared_then_allow = EffectiveSet::build(EffectiveSetInput {
+        identity_docs,
+        namespace_boundaries: BTreeMap::from([
+            (
+                "restricted".into(),
+                doc(
+                    &restricted_boundary_arn,
+                    "restricted",
+                    PolicyKind::Boundary,
+                    &restricted_boundary_json,
+                ),
+            ),
+            (
+                "acme".into(),
+                doc(
+                    &acme_boundary_arn,
+                    "acme",
+                    PolicyKind::Boundary,
+                    &allow_data_json,
+                ),
+            ),
+        ]),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let principal = role_principal("acme", "reader", BTreeMap::new());
+    let req = RequestContext::new(
+        &principal,
+        s3::GET_OBJECT,
+        "arn:aws:s3:::data-bucket/item.parquet",
+        1_750_000_000,
+    );
+
+    assert_eq!(
+        evaluate(&shared_then_allow, &req, &mut NoTrace),
+        Decision::Allow
+    );
+    let mut rec = Recorder::new();
+    assert_eq!(
+        evaluate(&shared_then_allow, &req, &mut rec),
+        Decision::Allow
+    );
+
+    let mut fast_counter = CountingBoundaryTracer::<false>::default();
+    assert_eq!(
+        evaluate(&shared_then_allow, &req, &mut fast_counter),
+        Decision::Allow
+    );
+    assert_eq!(fast_counter.blocked_boundaries.get("restricted"), Some(&1));
+    assert_eq!(fast_counter.blocked_boundaries.len(), 1);
+
+    let mut traced_counter = CountingBoundaryTracer::<true>::default();
+    assert_eq!(
+        evaluate(&shared_then_allow, &req, &mut traced_counter),
+        Decision::Allow
+    );
+    assert_eq!(
+        traced_counter.blocked_boundaries.get("restricted"),
+        Some(&1)
+    );
+    assert_eq!(
+        traced_counter
+            .scp_source_opens
+            .get(&restricted_boundary_arn),
+        Some(&1)
+    );
+    assert_eq!(
+        traced_counter.scp_source_opens.get(&acme_boundary_arn),
+        Some(&1)
+    );
+    // 2 statements in restricted boundary + 1 statement in acme boundary.
+    assert_eq!(traced_counter.authoring_boundary_stmt_evals, 3);
+
+    // 2. Shared blocking boundary across identity docs and resource policy still evaluates once.
+    let all_blocked = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: (0..3)
+            .map(|i| {
+                doc(
+                    &Arn::iam_policy("restricted", &format!("allow-{i}")).to_gamja_arn(),
+                    "restricted",
+                    PolicyKind::Managed,
+                    &allow_data_json,
+                )
+            })
+            .collect(),
+        resource_policy: Some(doc(
+            &Arn::s3_bucket("data-bucket").to_gamja_arn(),
+            "restricted",
+            PolicyKind::Resource,
+            &format!(
+                r#"{{
+                    "Version": "2012-10-17",
+                    "Statement": [{{
+                        "Sid": "BucketAllow",
+                        "Effect": "Allow",
+                        "Principal": "*",
+                        "Action": "{}",
+                        "Resource": "arn:aws:s3:::data-bucket/*"
+                    }}]
+                }}"#,
+                s3::GET_OBJECT
+            ),
+        )),
+        namespace_boundaries: BTreeMap::from([(
+            "restricted".into(),
+            doc(
+                &restricted_boundary_arn,
+                "restricted",
+                PolicyKind::Boundary,
+                &restricted_boundary_json,
+            ),
+        )]),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut fast_blocked = CountingBoundaryTracer::<false>::default();
+    assert_eq!(
+        evaluate(&all_blocked, &req, &mut fast_blocked),
+        Decision::Deny(DenyReason::AUTHORING_BOUNDARY)
+    );
+    assert_eq!(fast_blocked.blocked_boundaries.get("restricted"), Some(&1));
+
+    let mut traced_blocked = CountingBoundaryTracer::<true>::default();
+    assert_eq!(
+        evaluate(&all_blocked, &req, &mut traced_blocked),
+        Decision::Deny(DenyReason::AUTHORING_BOUNDARY)
+    );
+    assert_eq!(
+        traced_blocked.blocked_boundaries.get("restricted"),
+        Some(&1)
+    );
+    assert_eq!(
+        traced_blocked
+            .scp_source_opens
+            .get(&restricted_boundary_arn),
+        Some(&1)
+    );
+
+    // 3. Spill past the inline memo capacity (10 distinct blocking namespaces, 2 policies each)
+    //    followed by an allowing policy: every distinct boundary evaluates once.
+    let mut spill_docs = Vec::new();
+    let mut spill_boundaries = BTreeMap::new();
+    for ns_idx in 0..10 {
+        let ns = format!("ns-{ns_idx}");
+        spill_boundaries.insert(
+            ns.clone(),
+            doc(
+                &Arn::iam_namespace(&ns).to_gamja_arn(),
+                &ns,
+                PolicyKind::Boundary,
+                &restricted_boundary_json,
+            ),
+        );
+        for pol_idx in 0..2 {
+            spill_docs.push(doc(
+                &Arn::iam_policy(&ns, &format!("p-{pol_idx}")).to_gamja_arn(),
+                &ns,
+                PolicyKind::Managed,
+                &allow_data_json,
+            ));
+        }
+    }
+    spill_docs.push(doc(
+        &Arn::iam_policy("acme", "allow-final").to_gamja_arn(),
+        "acme",
+        PolicyKind::Managed,
+        &allow_data_json,
+    ));
+    spill_boundaries.insert(
+        "acme".into(),
+        doc(
+            &acme_boundary_arn,
+            "acme",
+            PolicyKind::Boundary,
+            &allow_data_json,
+        ),
+    );
+    let spill_set = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: spill_docs,
+        namespace_boundaries: spill_boundaries,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut fast_spill = CountingBoundaryTracer::<false>::default();
+    assert_eq!(evaluate(&spill_set, &req, &mut fast_spill), Decision::Allow);
+    assert_eq!(fast_spill.blocked_boundaries.len(), 10);
+    assert!(fast_spill.blocked_boundaries.values().all(|&c| c == 1));
+
+    let mut traced_spill = CountingBoundaryTracer::<true>::default();
+    assert_eq!(
+        evaluate(&spill_set, &req, &mut traced_spill),
+        Decision::Allow
+    );
+    assert_eq!(traced_spill.blocked_boundaries.len(), 10);
+    assert!(traced_spill.blocked_boundaries.values().all(|&c| c == 1));
+    assert_eq!(traced_spill.scp_source_opens.len(), 11);
+    assert!(traced_spill.scp_source_opens.values().all(|&c| c == 1));
+
+    // 4. Explicit deny precedence remains intact with shared boundaries present.
+    let explicit_deny_json = format!(
+        r#"{{
+            "Version": "2012-10-17",
+            "Statement": [{{
+                "Sid": "ExplicitDenyData",
+                "Effect": "Deny",
+                "Action": "{}",
+                "Resource": "arn:aws:s3:::data-bucket/*"
+            }}]
+        }}"#,
+        s3::GET_OBJECT
+    );
+    let deny_set = EffectiveSet::build(EffectiveSetInput {
+        identity_docs: vec![
+            doc(
+                &Arn::iam_policy("restricted", "allow-0").to_gamja_arn(),
+                "restricted",
+                PolicyKind::Managed,
+                &allow_data_json,
+            ),
+            doc(
+                &Arn::iam_policy("acme", "allow-1").to_gamja_arn(),
+                "acme",
+                PolicyKind::Managed,
+                &allow_data_json,
+            ),
+            doc(
+                &Arn::iam_policy("acme", "deny-2").to_gamja_arn(),
+                "acme",
+                PolicyKind::Managed,
+                &explicit_deny_json,
+            ),
+        ],
+        namespace_boundaries: BTreeMap::from([(
+            "restricted".into(),
+            doc(
+                &restricted_boundary_arn,
+                "restricted",
+                PolicyKind::Boundary,
+                &restricted_boundary_json,
+            ),
+        )]),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        evaluate(&deny_set, &req, &mut NoTrace),
+        Decision::Deny(DenyReason::EXPLICIT_DENY)
+    );
+    let mut deny_rec = Recorder::new();
+    assert_eq!(
+        evaluate(&deny_set, &req, &mut deny_rec),
+        Decision::Deny(DenyReason::EXPLICIT_DENY)
+    );
+}
