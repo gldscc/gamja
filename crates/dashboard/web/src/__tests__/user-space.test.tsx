@@ -5,6 +5,10 @@ import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { PendingUploadsCard } from '@/components/user/buckets/PendingUploadsCard';
 import { parseSharePosix, ShareActionDialogs } from '@/components/user/files/ShareActionDialogs';
+import {
+  buildUpdateItemPatch,
+  extractNonKeyAttributes,
+} from '@/components/user/tables/TableItemDialogs';
 import * as api from '@/lib/api';
 import type {
   BranchRef,
@@ -207,6 +211,323 @@ describe('Share creation POSIX input', () => {
     );
     await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
     expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+  });
+});
+
+describe('UpdateItem SET patch editor', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.getUserTables).mockResolvedValue({ tables: [SAMPLE_TABLE], can_create: true });
+    vi.mocked(api.getUserEndpoints).mockResolvedValue({ table: 'https://table.gamja.local' });
+    vi.mocked(api.updateUserTableItem).mockResolvedValue({ ok: true });
+  });
+
+  it('extracts only non-key attributes and emits only explicit SET changes', () => {
+    const item = {
+      pk: 'doc#1',
+      sk: 'v1',
+      body: 'before',
+      status: 'draft',
+      meta: { a: 1, b: [2, 3] },
+    };
+    expect(extractNonKeyAttributes(item, SAMPLE_TABLE)).toEqual({
+      body: 'before',
+      status: 'draft',
+      meta: { a: 1, b: [2, 3] },
+    });
+
+    // Unchanged nested object with reordered keys is not emitted; only changed/added fields are sent.
+    expect(
+      buildUpdateItemPatch(
+        { body: 'after', status: 'draft', meta: { b: [2, 3], a: 1 }, priority: 2 },
+        item,
+        SAMPLE_TABLE,
+      ),
+    ).toEqual({
+      ok: true,
+      key: { pk: 'doc#1', sk: 'v1' },
+      updates: { body: 'after', priority: 2 },
+      updatedFields: ['body', 'priority'],
+    });
+
+    // Setting an attribute explicitly to null is a valid SET update, distinct from omission.
+    expect(
+      buildUpdateItemPatch(
+        { body: null, status: 'draft', meta: { a: 1, b: [2, 3] } },
+        item,
+        SAMPLE_TABLE,
+      ),
+    ).toEqual({
+      ok: true,
+      key: { pk: 'doc#1', sk: 'v1' },
+      updates: { body: null },
+      updatedFields: ['body'],
+    });
+  });
+
+  it('rejects key changes, included read-only keys, omitted attributes, no-ops, and missing targets', () => {
+    const item = { pk: 'doc#1', sk: 'v1', body: 'before', status: 'draft' };
+
+    expect(
+      buildUpdateItemPatch({ pk: 'doc#2', body: 'before', status: 'draft' }, item, SAMPLE_TABLE),
+    ).toEqual({ ok: false, reason: 'key_change', fields: ['pk'] });
+
+    expect(
+      buildUpdateItemPatch({ sk: 'v2', body: 'before', status: 'draft' }, item, SAMPLE_TABLE),
+    ).toEqual({ ok: false, reason: 'key_change', fields: ['sk'] });
+
+    expect(
+      buildUpdateItemPatch({ pk: 'doc#1', body: 'after', status: 'draft' }, item, SAMPLE_TABLE),
+    ).toEqual({ ok: false, reason: 'key_included', fields: ['pk'] });
+
+    expect(buildUpdateItemPatch({ body: 'after' }, item, SAMPLE_TABLE)).toEqual({
+      ok: false,
+      reason: 'omitted_attributes',
+      fields: ['status'],
+    });
+
+    expect(buildUpdateItemPatch({}, item, SAMPLE_TABLE)).toEqual({
+      ok: false,
+      reason: 'omitted_attributes',
+      fields: ['body', 'status'],
+    });
+
+    expect(buildUpdateItemPatch({ body: 'before', status: 'draft' }, item, SAMPLE_TABLE)).toEqual({
+      ok: false,
+      reason: 'no_changes',
+      fields: [],
+    });
+
+    expect(buildUpdateItemPatch({ body: 'after' }, null, SAMPLE_TABLE)).toEqual({
+      ok: false,
+      reason: 'missing_target',
+      fields: [],
+    });
+
+    // Key-only item rejects empty patch and allows adding a new non-key attribute.
+    const keyOnly = { pk: 'doc#1', sk: 'v1' };
+    expect(buildUpdateItemPatch({}, keyOnly, SAMPLE_TABLE)).toEqual({
+      ok: false,
+      reason: 'no_changes',
+      fields: [],
+    });
+    expect(buildUpdateItemPatch({ note: 'new' }, keyOnly, SAMPLE_TABLE)).toEqual({
+      ok: true,
+      key: { pk: 'doc#1', sk: 'v1' },
+      updates: { note: 'new' },
+      updatedFields: ['note'],
+    });
+  });
+
+  it('handles numeric keys and special prototype-named key schemas safely', () => {
+    const numericTable: TableOverviewView = {
+      ...SAMPLE_TABLE,
+      partition_key: { name: 'tenant_id', kind: 'S' },
+      sort_key: { name: 'revision', kind: 'N' },
+    };
+    const numericItem = { tenant_id: 'acme', revision: 0, body: 'v0' };
+    // String "0" mismatches numeric key 0 -> rejected as key_change.
+    expect(
+      buildUpdateItemPatch({ revision: '0', body: 'v1' }, numericItem, numericTable),
+    ).toEqual({ ok: false, reason: 'key_change', fields: ['revision'] });
+
+    const protoTable: TableOverviewView = {
+      ...SAMPLE_TABLE,
+      partition_key: { name: '__proto__', kind: 'S' },
+      sort_key: { name: 'constructor', kind: 'S' },
+    };
+    const protoItem = Object.fromEntries([
+      ['__proto__', 'part-a'],
+      ['constructor', 'sort-1'],
+      ['body', 'before'],
+    ]);
+    expect(
+      buildUpdateItemPatch(
+        JSON.parse('{"__proto__":"part-b","body":"after"}') as Record<string, unknown>,
+        protoItem,
+        protoTable,
+      ),
+    ).toEqual({ ok: false, reason: 'key_change', fields: ['__proto__'] });
+    expect(
+      buildUpdateItemPatch(
+        JSON.parse('{"body":"after"}') as Record<string, unknown>,
+        protoItem,
+        protoTable,
+      ),
+    ).toEqual({
+      ok: true,
+      key: Object.fromEntries([
+        ['__proto__', 'part-a'],
+        ['constructor', 'sort-1'],
+      ]),
+      updates: { body: 'after' },
+      updatedFields: ['body'],
+    });
+  });
+
+  it('renders read-only keys, rejects omitted attributes and key edits, and submits only explicit SET updates', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.queryUserTableItems).mockResolvedValue({
+      items: [{ pk: 'doc#1', sk: 'v1', body: 'nvme latency', status: 'draft' }],
+      count: 1,
+      next_cursor: null,
+    });
+
+    wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName="docs_rag"
+        onSelectTableName={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('doc#1 / v1')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Edit item' }));
+
+    const dialog = within(await screen.findByRole('dialog'));
+    expect(dialog.getByRole('heading', { name: 'UpdateItem (SET Patch)' })).toBeInTheDocument();
+
+    const pkInput = dialog.getByLabelText('pk');
+    const skInput = dialog.getByLabelText('sk');
+    expect(pkInput).toHaveAttribute('readonly');
+    expect(pkInput).toHaveValue('doc#1');
+    expect(skInput).toHaveAttribute('readonly');
+    expect(skInput).toHaveValue('v1');
+
+    const editor = dialog.getByRole('textbox', { name: 'Attribute Patch JSON (SET only)' });
+    expect(JSON.parse((editor as HTMLTextAreaElement).value)).toEqual({
+      body: 'nvme latency',
+      status: 'draft',
+    });
+
+    // 1. Submitting without changes is rejected instead of reporting a false save.
+    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    expect(dialog.getByRole('alert')).toHaveTextContent(/No attribute changes to save/i);
+    expect(editor).toHaveAttribute('aria-invalid', 'true');
+    expect(api.updateUserTableItem).not.toHaveBeenCalled();
+
+    // 2. Omitting an existing attribute ("status") is rejected so omission is not mistaken for deletion.
+    fireEvent.change(editor, { target: { value: JSON.stringify({ body: 'updated' }) } });
+    expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    expect(dialog.getByRole('alert')).toHaveTextContent(/Cannot remove attributes \(status\)/i);
+    expect(dialog.getByRole('alert')).toHaveTextContent(/omitting an attribute will not delete it/i);
+    expect(api.updateUserTableItem).not.toHaveBeenCalled();
+
+    // 3. Attempting to change a key attribute in the JSON is rejected.
+    fireEvent.change(editor, {
+      target: { value: JSON.stringify({ pk: 'doc#2', body: 'updated', status: 'draft' }) },
+    });
+    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    expect(dialog.getByRole('alert')).toHaveTextContent(/Key attributes \(pk\) are immutable/i);
+    expect(api.updateUserTableItem).not.toHaveBeenCalled();
+
+    // 4. Including an unchanged read-only key in the patch JSON is also rejected.
+    fireEvent.change(editor, {
+      target: { value: JSON.stringify({ pk: 'doc#1', body: 'updated', status: 'draft' }) },
+    });
+    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    expect(dialog.getByRole('alert')).toHaveTextContent(/Key attributes \(pk\) are read-only/i);
+    expect(api.updateUserTableItem).not.toHaveBeenCalled();
+
+    // 5. Keeping unchanged attributes and modifying/adding attributes sends only explicit SET updates.
+    fireEvent.change(editor, {
+      target: {
+        value: JSON.stringify({ body: 'updated', status: 'draft', priority: 2 }),
+      },
+    });
+    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    await waitFor(() => expect(api.updateUserTableItem).toHaveBeenCalledTimes(1));
+    expect(api.updateUserTableItem).toHaveBeenCalledWith(
+      'docs_rag',
+      { pk: 'doc#1', sk: 'v1' },
+      { body: 'updated', priority: 2 },
+      'csrf-user',
+      undefined,
+    );
+    expect(await screen.findByText('Applied SET patch (2 updated).')).toBeInTheDocument();
+  });
+
+  it('localizes UpdateItem SET patch validation errors in Korean', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.queryUserTableItems).mockResolvedValue({
+      items: [{ pk: 'doc#1', sk: 'v1', body: 'nvme latency', status: 'draft' }],
+      count: 1,
+      next_cursor: null,
+    });
+
+    wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="ko"
+        selectedTableName="docs_rag"
+        onSelectTableName={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('doc#1 / v1')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '항목 편집' }));
+
+    const dialog = within(await screen.findByRole('dialog'));
+    expect(dialog.getByRole('heading', { name: 'UpdateItem (SET 패치)' })).toBeInTheDocument();
+    const editor = dialog.getByRole('textbox', { name: '속성 패치 JSON (SET 전용)' });
+
+    fireEvent.change(editor, { target: { value: JSON.stringify({ body: 'nvme latency' }) } });
+    await user.click(dialog.getByRole('button', { name: 'SET 패치 적용' }));
+    expect(dialog.getByRole('alert')).toHaveTextContent('UpdateItem에서는 속성(status)을 삭제할 수 없습니다.');
+    expect(api.updateUserTableItem).not.toHaveBeenCalled();
+  });
+
+  it('preserves distinct escaped string keys with line breaks and submits the exact unchanged key payload', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.queryUserTableItems).mockResolvedValue({
+      items: [
+        { pk: 'doc\n1', sk: 'v\\n1', body: 'with newline' },
+        { pk: 'doc1', sk: 'v\n1', body: 'without newline' },
+      ],
+      count: 2,
+      next_cursor: null,
+    });
+
+    wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName="docs_rag"
+        onSelectTableName={vi.fn()}
+      />,
+    );
+
+    const editButtons = await screen.findAllByRole('button', { name: 'Edit item' });
+    expect(editButtons).toHaveLength(2);
+    expect(screen.getByText('"doc\\n1" / "v\\\\n1"')).toBeInTheDocument();
+    expect(screen.getByText('doc1 / "v\\n1"')).toBeInTheDocument();
+
+    // First item: pk has an actual LF, sk has a literal backslash + 'n'.
+    await user.click(editButtons[0]);
+    let dialog = within(await screen.findByRole('dialog'));
+    expect(dialog.getByLabelText('pk')).toHaveValue('"doc\\n1"');
+    expect(dialog.getByLabelText('sk')).toHaveValue('"v\\\\n1"');
+
+    const editor = dialog.getByRole('textbox', { name: 'Attribute Patch JSON (SET only)' });
+    fireEvent.change(editor, { target: { value: JSON.stringify({ body: 'patched' }) } });
+    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    await waitFor(() => expect(api.updateUserTableItem).toHaveBeenCalledTimes(1));
+    expect(api.updateUserTableItem).toHaveBeenCalledWith(
+      'docs_rag',
+      { pk: 'doc\n1', sk: 'v\\n1' },
+      { body: 'patched' },
+      'csrf-user',
+      undefined,
+    );
+
+    // Second item: pk has no LF, sk has an actual LF. Both differ from the first item.
+    const refreshedEditButtons = await screen.findAllByRole('button', { name: 'Edit item' });
+    await user.click(refreshedEditButtons[1]);
+    dialog = within(await screen.findByRole('dialog'));
+    expect(dialog.getByLabelText('pk')).toHaveValue('doc1');
+    expect(dialog.getByLabelText('sk')).toHaveValue('"v\\n1"');
   });
 });
 

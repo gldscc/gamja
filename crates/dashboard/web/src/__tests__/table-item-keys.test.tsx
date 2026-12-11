@@ -75,6 +75,7 @@ interface DeleteCase extends KeySchemaCase {
 interface UpdateCase extends KeySchemaCase {
   key: TableItemRecord;
   otherKey: TableItemRecord;
+  expectedKeyFields: Record<string, string>;
 }
 
 describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () => {
@@ -265,6 +266,7 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
       sort_key: { name: 'version', kind: 'S' },
       key: { pk: 'doc#1', version: 'v1' },
       otherKey: { pk: 'doc#1', version: 'v2' },
+      expectedKeyFields: { pk: 'doc#1', version: 'v1' },
     },
     {
       label: 'special partition and sort property names',
@@ -272,6 +274,7 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
       sort_key: { name: 'constructor', kind: 'S' },
       key: { ['__proto__']: 'part-a', constructor: 'sort' },
       otherKey: { ['__proto__']: 'part-b', constructor: 'sort' },
+      expectedKeyFields: { ['__proto__']: 'part-a', constructor: 'sort' },
     },
     {
       label: 'special sort property name',
@@ -279,23 +282,60 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
       sort_key: { name: '__proto__', kind: 'S' },
       key: { toString: 'part', ['__proto__']: 'sort-a' },
       otherKey: { toString: 'part', ['__proto__']: 'sort-b' },
+      expectedKeyFields: { toString: 'part', ['__proto__']: 'sort-a' },
+    },
+    {
+      label: 'delimiter-bearing string and numeric sort keys',
+      partition_key: { name: 'tenant_id', kind: 'S' },
+      sort_key: { name: 'revision', kind: 'N' },
+      key: { tenant_id: 'a / b', revision: 0 },
+      otherKey: { tenant_id: 'a / b', revision: 7 },
+      expectedKeyFields: { tenant_id: '"a / b"', revision: '0' },
+    },
+    {
+      label: 'control characters and literal escapes in string keys',
+      partition_key: { name: 'pk', kind: 'S' },
+      sort_key: { name: 'sk', kind: 'S' },
+      key: { pk: 'doc\u00001', sk: 'doc\\u00001' },
+      otherKey: { pk: 'doc1', sk: 'doc\u00001' },
+      expectedKeyFields: { pk: '"doc\\u00001"', sk: '"doc\\\\u00001"' },
+    },
+    {
+      label: 'single partition key containing a slash',
+      partition_key: { name: 'tenant_id', kind: 'S' },
+      sort_key: null,
+      key: { tenant_id: 'a/b' },
+      otherKey: { tenant_id: 'a / b' },
+      expectedKeyFields: { tenant_id: 'a/b' },
     },
   ])(
     'preserves schema-named key payload on UpdateItem edits for $label',
-    async ({ partition_key, sort_key, key, otherKey }) => {
+    async ({ partition_key, sort_key, key, otherKey, expectedKeyFields }) => {
       const user = userEvent.setup();
       const table: TableOverviewView = { ...SAMPLE_TABLE, partition_key, sort_key };
       const items = [{ ...key, body: 'before' }, { ...otherKey, body: 'other' }];
       const { onRunQuery, onRefresh, onItemsMutated } = renderPanel(table, items);
 
       const rows = screen.getAllByRole('row').slice(1);
+      expect(within(rows[0]).getAllByRole('cell')[0].textContent).toBe(
+        Object.values(expectedKeyFields).join(' / '),
+      );
       await user.click(within(rows[0]).getByRole('button', { name: 'Edit item' }));
 
-      const editor = await screen.findByRole('textbox', { name: 'Item JSON' });
-      const updates = { ...key, body: 'after' };
+      const dialog = within(await screen.findByRole('dialog'));
+      expect(Object.keys(expectedKeyFields)).toEqual(Object.keys(key));
+      for (const [keyName, expectedValue] of Object.entries(expectedKeyFields)) {
+        const keyInput = dialog.getByLabelText(keyName);
+        expect(keyInput).toHaveAttribute('readonly');
+        expect(keyInput).toHaveValue(expectedValue);
+      }
+
+      const editor = dialog.getByRole('textbox', { name: 'Attribute Patch JSON (SET only)' });
+      expect(JSON.parse((editor as HTMLTextAreaElement).value)).toEqual({ body: 'before' });
+      const updates = { body: 'after' };
       await user.clear(editor);
       await user.paste(JSON.stringify(updates));
-      await user.click(screen.getByRole('button', { name: 'Save Item' }));
+      await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
 
       expect(api.updateUserTableItem).toHaveBeenCalledTimes(1);
       expect(onItemsMutated).toHaveBeenCalledTimes(1);

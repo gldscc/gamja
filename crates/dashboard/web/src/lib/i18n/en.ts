@@ -633,13 +633,30 @@ export const en = {
   'tables.item_json_object': 'Item JSON must be an object.',
   'tables.invalid_json': 'Invalid JSON.',
   'tables.item_saved': 'Item saved.',
-  'tables.item_updated': 'Item updated.',
+  'tables.item_patch_applied': 'Applied SET patch ({count} updated).',
   'tables.save_failed_status': 'Save failed ({status}).',
   'tables.save_failed': 'Save failed.',
   'tables.item_deleted': 'Item deleted.',
   'tables.delete_failed_status': 'Delete failed ({status}).',
   'tables.delete_failed': 'Delete failed.',
-  'tables.edit_item_desc': 'Edit item JSON for {table}.',
+  'tables.put_item_desc': 'Write or replace a full item in {table}. Include all key attributes.',
+  'tables.update_item_title': 'UpdateItem (SET Patch)',
+  'tables.update_item_desc':
+    'Patch non-key attributes on {table} with SET operations only. Key fields are read-only, and omitting an attribute does not delete it.',
+  'tables.update_key_label': 'Target key (read-only)',
+  'tables.update_patch_json_label': 'Attribute Patch JSON (SET only)',
+  'tables.update_patch_hint':
+    'Only modified or added non-key attributes are sent as SET updates. Attribute deletion and key changes are not supported here.',
+  'tables.apply_patch': 'Apply SET Patch',
+  'tables.update_missing_target': 'No target item selected for update.',
+  'tables.update_key_change_rejected':
+    'Key attributes ({fields}) are immutable and cannot be changed with UpdateItem.',
+  'tables.update_key_included_rejected':
+    'Key attributes ({fields}) are read-only and must not be included in the SET patch JSON.',
+  'tables.update_omitted_rejected':
+    'Cannot remove attributes ({fields}) with UpdateItem. UpdateItem only runs SET updates, so omitting an attribute will not delete it. Keep existing attributes or use PutItem to replace the item.',
+  'tables.update_no_changes':
+    'No attribute changes to save. Modify an existing attribute or add a new non-key attribute.',
   'tables.item_json_aria': 'Item JSON',
   'tables.save_item': 'Save Item',
   'tables.delete_item_title': 'Delete item',
