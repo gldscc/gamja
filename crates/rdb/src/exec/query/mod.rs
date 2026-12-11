@@ -10,29 +10,27 @@ mod join;
 use super::{
     RdbEngine,
     pg_catalog::scan_virtual_table,
-    plan::{PlanExecSpec, PlanRequest, plan_table_access},
+    plan::{PlanExecSpec, PlanRequest, StreamCapConfig, order_by_matches_pk, plan_table_access},
     table_eval_columns,
     transaction::StatementSession,
 };
 use crate::{
     catalog::DatabaseMeta,
-    expr::{
-        EvalContext, EvalRow,
-        cast::{compare_values, to_i64},
-        eval_expr, is_truthy,
-    },
+    expr::{EvalContext, EvalRow, cast::to_i64, eval_expr, is_truthy},
     sql::ast::{Expr, JoinKind, SelectStmt, TableRef},
 };
-use agg::{eval_grouped_select, eval_plain_select, expr_has_agg, select_item_has_agg};
+use agg::{
+    eval_grouped_select, eval_plain_select, expr_has_agg, select_item_has_agg, sort_projected_rows,
+};
 use contracts::{
     branch::AsOfPoint,
     rdb::{
         RdbColumnType, RdbCommandTag, RdbError, RdbOutboxMessage, RdbQueryResult, RdbResult,
-        RdbRow, RdbSessionContext, RdbValue,
+        RdbResultCap, RdbRow, RdbSessionContext, RdbValue, apply_rdb_result_cap,
     },
 };
 use join::{JoinEvalCtx, apply_join};
-use std::{cmp::Ordering, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 pub(super) struct MaterializedRelation {
     pub(super) columns: Vec<(Option<String>, String)>,
@@ -53,15 +51,19 @@ pub(super) struct SelectExecCtx<'a> {
 struct TableScanOpts<'a> {
     plan_selection: Option<&'a Expr>,
     inline_filter: Option<&'a Expr>,
-    skip_offset: usize,
-    take_limit: Option<usize>,
+    can_pushdown_order_limit: bool,
+    sql_offset: usize,
+    sql_limit: Option<usize>,
+    result_cap: Option<RdbResultCap>,
     allow_vector_topk: bool,
 }
 
 struct TableScanOutcome {
     rel: MaterializedRelation,
     filter_applied: bool,
+    order_applied: bool,
     offset_limit_applied: bool,
+    truncated: bool,
 }
 
 impl RdbEngine {
@@ -70,6 +72,7 @@ impl RdbEngine {
         session: &StatementSession<'_>,
         stmt: SelectStmt,
         params: &[RdbValue],
+        result_cap: Option<RdbResultCap>,
     ) -> RdbResult<RdbQueryResult> {
         let mut outbox_collected = Vec::new();
         let mut ctes: BTreeMap<String, MaterializedRelation> = BTreeMap::new();
@@ -80,6 +83,7 @@ impl RdbEngine {
                 &cte.query,
                 params,
                 &ctes,
+                None,
                 &mut outbox_collected,
             ))
             .await?;
@@ -103,7 +107,14 @@ impl RdbEngine {
             );
         }
         let result = self
-            .exec_select_with_ctes(session, &stmt, params, &ctes, &mut outbox_collected)
+            .exec_select_with_ctes(
+                session,
+                &stmt,
+                params,
+                &ctes,
+                result_cap,
+                &mut outbox_collected,
+            )
             .await?;
         session.check_timeout()?;
         if !outbox_collected.is_empty() {
@@ -127,6 +138,7 @@ impl RdbEngine {
         stmt: &SelectStmt,
         params: &[RdbValue],
         ctes: &BTreeMap<String, MaterializedRelation>,
+        result_cap: Option<RdbResultCap>,
         outbox_collected: &mut Vec<RdbOutboxMessage>,
     ) -> RdbResult<RdbQueryResult> {
         session.check_timeout()?;
@@ -141,15 +153,18 @@ impl RdbEngine {
         let has_aggs = !stmt.group_by.is_empty()
             || stmt.projection.iter().any(select_item_has_agg)
             || stmt.having.as_ref().is_some_and(expr_has_agg);
-        let can_short_circuit =
-            stmt.joins.is_empty() && !has_aggs && stmt.order_by.is_empty() && !stmt.distinct;
+        let can_pushdown_single_table = stmt.from.len() == 1
+            && stmt.joins.is_empty()
+            && !has_aggs
+            && stmt.having.is_none()
+            && !stmt.distinct;
 
-        let pushed_offset = if can_short_circuit {
+        let sql_offset = if can_pushdown_single_table {
             eval_opt_usize(stmt.offset.as_ref(), session, params, &self.config.region)?.unwrap_or(0)
         } else {
             0
         };
-        let pushed_limit = if can_short_circuit {
+        let sql_limit = if can_pushdown_single_table {
             eval_opt_usize(stmt.limit.as_ref(), session, params, &self.config.region)?
         } else {
             None
@@ -165,7 +180,9 @@ impl RdbEngine {
 
         // 1. Materialize FROM + JOINs using unified `RdbAccessPlan` pushdown & indexed joins.
         let mut filter_applied = false;
+        let mut order_applied = false;
         let mut offset_limit_applied = false;
+        let mut scan_truncated = false;
         let mut rel = if stmt.from.is_empty() {
             MaterializedRelation {
                 columns: Vec::new(),
@@ -185,15 +202,19 @@ impl RdbEngine {
                     .is_empty()
                     .then_some(stmt.selection.as_ref())
                     .flatten(),
-                skip_offset: pushed_offset,
-                take_limit: pushed_limit,
+                can_pushdown_order_limit: can_pushdown_single_table,
+                sql_offset,
+                sql_limit,
+                result_cap: can_pushdown_single_table.then_some(result_cap).flatten(),
                 allow_vector_topk: stmt.joins.is_empty()
                     && stmt.selection.is_none()
                     && session.tx_id.is_none(),
             };
             let outcome = self.scan_table_ref(&sctx, base_ref, &base_opts, outbox_collected)?;
             filter_applied = outcome.filter_applied;
+            order_applied = outcome.order_applied;
             offset_limit_applied = outcome.offset_limit_applied;
+            scan_truncated = outcome.truncated;
             let mut cur = outcome.rel;
 
             for join in &stmt.joins {
@@ -205,8 +226,10 @@ impl RdbEngine {
                 let rhs_opts = TableScanOpts {
                     plan_selection: None,
                     inline_filter: None,
-                    skip_offset: 0,
-                    take_limit: None,
+                    can_pushdown_order_limit: false,
+                    sql_offset: 0,
+                    sql_limit: None,
+                    result_cap: None,
                     allow_vector_topk: false,
                 };
                 let rhs = self
@@ -280,73 +303,15 @@ impl RdbEngine {
             )?
         };
 
-        // 6. ORDER BY
-        if !stmt.order_by.is_empty() {
-            let mut order_keys: Vec<Vec<RdbValue>> = Vec::with_capacity(proj_rows.len());
-            let out_col_names: Vec<(Option<String>, String)> =
-                proj_cols.iter().map(|c| (None, c.name.clone())).collect();
-            for (idx, row) in proj_rows.iter().enumerate() {
-                session.check_timeout()?;
-                let mut combined_cols = sort_rows
-                    .as_ref()
-                    .map_or_else(|| out_col_names.clone(), |(sc, _)| sc.clone());
-                let mut combined_vals = sort_rows
-                    .as_ref()
-                    .map_or_else(|| row.clone(), |(_, sr)| sr[idx].clone());
-                combined_cols.extend(out_col_names.iter().cloned());
-                combined_vals.extend(row.iter().cloned());
-                let erow = EvalRow {
-                    columns: &combined_cols,
-                    values: &combined_vals,
-                };
-                let mut keys = Vec::with_capacity(stmt.order_by.len());
-                let mut dummy_outbox = Vec::new();
-                for item in &stmt.order_by {
-                    let mut ctx = EvalContext {
-                        session,
-                        params,
-                        region: &self.config.region,
-                        outbox: &mut dummy_outbox,
-                    };
-                    keys.push(eval_expr(&item.expr, &erow, &mut ctx)?);
-                }
-                order_keys.push(keys);
-            }
-            let mut perm: Vec<usize> = (0..proj_rows.len()).collect();
-            perm.sort_by(|&a, &b| {
-                for (i, item) in stmt.order_by.iter().enumerate() {
-                    let va = &order_keys[a][i];
-                    let vb = &order_keys[b][i];
-                    let ord = match (va.is_null(), vb.is_null()) {
-                        (true, true) => Ordering::Equal,
-                        (true, false) => {
-                            let nf = item.nulls_first.unwrap_or(item.desc);
-                            if nf {
-                                Ordering::Less
-                            } else {
-                                Ordering::Greater
-                            }
-                        }
-                        (false, true) => {
-                            let nf = item.nulls_first.unwrap_or(item.desc);
-                            if nf {
-                                Ordering::Greater
-                            } else {
-                                Ordering::Less
-                            }
-                        }
-                        (false, false) => {
-                            let raw = compare_values(va, vb);
-                            if item.desc { raw.reverse() } else { raw }
-                        }
-                    };
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                Ordering::Equal
-            });
-            proj_rows = perm.iter().map(|&i| proj_rows[i].clone()).collect();
+        // 6. ORDER BY (skipped when already satisfied by ascending PK pushdown scan).
+        if !order_applied && !stmt.order_by.is_empty() {
+            proj_rows = sort_projected_rows(
+                &sctx,
+                &proj_cols,
+                proj_rows,
+                sort_rows.as_ref(),
+                &self.config.region,
+            )?;
             let _ = sort_rows.take();
         }
 
@@ -386,13 +351,18 @@ impl RdbEngine {
             .into_iter()
             .map(|values| RdbRow { values })
             .collect();
-        Ok(RdbQueryResult {
+        let mut result = RdbQueryResult {
             columns: proj_cols,
             rows,
             command_tag: RdbCommandTag::Select(count),
             rows_affected: count,
             tx_id: session.tx_id,
-        })
+            truncated: scan_truncated,
+        };
+        if let Some(cap) = result_cap {
+            apply_rdb_result_cap(&mut result, cap);
+        }
+        Ok(result)
     }
 
     fn scan_table_ref(
@@ -418,7 +388,9 @@ impl RdbEngine {
                     rows: cte.rows.clone(),
                 },
                 filter_applied: false,
+                order_applied: false,
                 offset_limit_applied: false,
+                truncated: false,
             });
         }
         if let Some(virt) = scan_virtual_table(
@@ -440,7 +412,9 @@ impl RdbEngine {
                     rows: virt.rows.into_iter().map(|r| r.values).collect(),
                 },
                 filter_applied: false,
+                order_applied: false,
                 offset_limit_applied: false,
+                truncated: false,
             });
         }
         let s = tref.schema.as_deref().unwrap_or(&sctx.session.schema);
@@ -474,7 +448,31 @@ impl RdbEngine {
             params: sctx.params,
             region: &self.config.region,
         })?;
-        let scanned = self.execute_access_plan(
+        let pk_order_matched = !sctx.stmt.order_by.is_empty()
+            && order_by_matches_pk(&sctx.stmt.order_by, &tbl, Some(alias))
+            && plan.scans_in_pk_order();
+        let pushdown_order_limit =
+            opts.can_pushdown_order_limit && (sctx.stmt.order_by.is_empty() || pk_order_matched);
+        let (skip_offset, take_limit, stream_cap) = if pushdown_order_limit {
+            if let Some(cap) = opts.result_cap.filter(|c| !c.is_empty()) {
+                let (take_limit, cap_rows) =
+                    StreamCapConfig::resolve_row_limits(opts.sql_limit, cap.max_rows);
+                let cfg = StreamCapConfig::for_select(
+                    &tbl,
+                    Some(alias),
+                    &sctx.stmt.projection,
+                    sctx.session.tx_id,
+                    cap_rows,
+                    cap,
+                );
+                (opts.sql_offset, take_limit, Some(cfg))
+            } else {
+                (opts.sql_offset, opts.sql_limit, None)
+            }
+        } else {
+            (0, None, None)
+        };
+        let (scanned, truncated) = self.execute_access_plan(
             &plan,
             &PlanExecSpec {
                 tx_id: sctx.session.tx_id,
@@ -484,8 +482,9 @@ impl RdbEngine {
                 alias: Some(alias),
                 as_of,
                 filter: opts.inline_filter,
-                skip_offset: opts.skip_offset,
-                take_limit: opts.take_limit,
+                skip_offset,
+                take_limit,
+                stream_cap,
                 session: sctx.session,
                 params: sctx.params,
             },
@@ -508,7 +507,9 @@ impl RdbEngine {
                 rows,
             },
             filter_applied: opts.inline_filter.is_some(),
-            offset_limit_applied: opts.skip_offset > 0 || opts.take_limit.is_some(),
+            order_applied: pk_order_matched && pushdown_order_limit,
+            offset_limit_applied: pushdown_order_limit,
+            truncated,
         })
     }
 }

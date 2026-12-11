@@ -52,11 +52,12 @@ impl CopyTestBackend {
 }
 
 impl RdbPort for CopyTestBackend {
-    fn execute_statement<'a>(
+    fn execute_statement_capped<'a>(
         &'a self,
         session: &'a RdbSessionContext,
         sql: &'a str,
         _params: &'a [RdbValue],
+        _result_cap: Option<contracts::rdb::RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
         let upper = sql.trim().to_ascii_uppercase();
         let tx_id = if upper.starts_with("BEGIN") {
@@ -69,15 +70,7 @@ impl RdbPort for CopyTestBackend {
         } else {
             RdbCommandTag::Select(1)
         };
-        Box::pin(async move {
-            Ok(RdbQueryResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                rows_affected: 0,
-                command_tag: tag,
-                tx_id,
-            })
-        })
+        Box::pin(async move { Ok(RdbQueryResult::empty(tag, tx_id)) })
     }
 
     fn batch_execute<'a>(
@@ -124,15 +117,7 @@ impl RdbPort for CopyTestBackend {
         _payload: &'a [u8],
     ) -> RdbFuture<'a, RdbQueryResult> {
         let tx_id = session.tx_id;
-        Box::pin(async move {
-            Ok(RdbQueryResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                rows_affected: 0,
-                command_tag: RdbCommandTag::Copy(0),
-                tx_id,
-            })
-        })
+        Box::pin(async move { Ok(RdbQueryResult::empty(RdbCommandTag::Copy(0), tx_id)) })
     }
 
     fn copy_out<'a>(

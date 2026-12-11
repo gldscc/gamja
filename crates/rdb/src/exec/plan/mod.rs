@@ -2,12 +2,16 @@
 //! `UPDATE`, `DELETE`, `EXPLAIN`, and `FOREIGN KEY` parent-key existence lookups.
 
 mod analyze;
+mod cap;
 mod execute;
 mod explain;
+mod keyset;
 mod scan;
 
 pub(crate) use analyze::is_order_pushdown_type;
+pub(crate) use cap::StreamCapConfig;
 pub(crate) use execute::{PlanExecSpec, estimate_row_bytes};
+pub(crate) use keyset::order_by_matches_pk;
 pub(crate) use scan::ParentKeyLookup;
 
 use crate::{
@@ -20,6 +24,7 @@ use analyze::{
     resolve_index_col_indices, resolve_lhs_col, resolve_rhs_col, try_plan_vector_topk,
 };
 use contracts::rdb::{RdbColumnType, RdbResult, RdbSessionContext, RdbValue};
+use keyset::{ByteRange, extract_pk_tuple_bounds};
 use std::collections::BTreeMap;
 
 /// Single canonical physical access path across `SELECT`, `UPDATE`, `DELETE`, indexed joins,
@@ -63,6 +68,17 @@ pub(crate) enum RdbAccessPlan {
 }
 
 impl RdbAccessPlan {
+    /// Returns `true` when this plan yields rows strictly in ascending primary-key order.
+    pub(crate) fn scans_in_pk_order(&self) -> bool {
+        matches!(
+            self,
+            Self::PkPoint { .. }
+                | Self::PkRange { .. }
+                | Self::StreamingSeqScan
+                | Self::BTreeIndexPoint { unique: true, .. }
+        )
+    }
+
     pub(crate) fn describe(&self) -> String {
         match self {
             Self::PkPoint { .. } => "PkPoint".into(),
@@ -113,10 +129,13 @@ pub(crate) enum JoinLookupPlan {
 
 /// Select the lowest-cost [`RdbAccessPlan`] for `req`.
 pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPlan> {
-    let bounds = req
+    let mut bounds = req
         .selection
         .map(|sel| extract_column_bounds(sel, req))
         .unwrap_or_default();
+    let pk_tuple_range = req
+        .selection
+        .and_then(|sel| extract_pk_tuple_bounds(sel, req, &mut bounds));
 
     if bounds.values().any(ColBounds::is_empty) {
         let pfx = table_row_prefix(req.root_db_id, req.tbl.table_oid);
@@ -136,21 +155,75 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
         });
     }
 
-    for want_unique in [true, false] {
-        for ix in req
-            .indexes
-            .iter()
-            .filter(|ix| ix.method == IndexMethod::BTree && ix.unique == want_unique)
+    let pk_range = if !req.tbl.primary_key_cols.is_empty() {
+        let base_pfx = table_row_prefix(req.root_db_id, req.tbl.table_oid);
+        let prefix_range = ByteRange::full_prefix(&base_pfx);
+        let col_range = build_key_range(&base_pfx, &req.tbl.primary_key_cols, &bounds)
+            .map(ByteRange::from_tuple)
+            .map(|r| r.intersect(&prefix_range));
+        match (col_range, pk_tuple_range) {
+            (Some(a), Some(b)) => Some(a.intersect(&b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(r) = &pk_range
+        && r.is_empty()
+    {
+        let pfx = table_row_prefix(req.root_db_id, req.tbl.table_oid);
+        return Ok(RdbAccessPlan::PkRange {
+            start_key: pfx.clone(),
+            start_inclusive: false,
+            end_key: Some(pfx),
+            end_inclusive: false,
+        });
+    }
+
+    // Unique secondary index point lookup returns at most 1 row (always PK-ordered).
+    for ix in req
+        .indexes
+        .iter()
+        .filter(|ix| ix.method == IndexMethod::BTree && ix.unique)
+    {
+        if let Some(cols) = resolve_index_col_indices(req.tbl, ix)
+            && let Some(vals) = collect_all_eq(&cols, &bounds)
         {
-            if let Some(cols) = resolve_index_col_indices(req.tbl, ix)
-                && let Some(vals) = collect_all_eq(&cols, &bounds)
-            {
-                return Ok(RdbAccessPlan::BTreeIndexPoint {
-                    index_oid: ix.index_oid,
-                    unique: ix.unique,
-                    encoded_prefix: encode_order_key(&vals),
-                });
-            }
+            return Ok(RdbAccessPlan::BTreeIndexPoint {
+                index_oid: ix.index_oid,
+                unique: true,
+                encoded_prefix: encode_order_key(&vals),
+            });
+        }
+    }
+
+    // When ORDER BY matches PK ASC and a PK keyset/range bound exists, prefer PkRange over
+    // non-unique secondary index lookups so LIMIT pushdown & sort elision stay active.
+    let pk_ordered_query = order_by_matches_pk(req.order_by, req.tbl, req.alias);
+    if pk_ordered_query && let Some(r) = pk_range.clone() {
+        return Ok(RdbAccessPlan::PkRange {
+            start_key: r.start_key,
+            start_inclusive: r.start_inclusive,
+            end_key: r.end_key,
+            end_inclusive: r.end_inclusive,
+        });
+    }
+
+    for ix in req
+        .indexes
+        .iter()
+        .filter(|ix| ix.method == IndexMethod::BTree && !ix.unique)
+    {
+        if let Some(cols) = resolve_index_col_indices(req.tbl, ix)
+            && let Some(vals) = collect_all_eq(&cols, &bounds)
+        {
+            return Ok(RdbAccessPlan::BTreeIndexPoint {
+                index_oid: ix.index_oid,
+                unique: false,
+                encoded_prefix: encode_order_key(&vals),
+            });
         }
     }
 
@@ -161,18 +234,13 @@ pub(crate) fn plan_table_access(req: &PlanRequest<'_>) -> RdbResult<RdbAccessPla
         return Ok(plan);
     }
 
-    if !req.tbl.primary_key_cols.is_empty() {
-        let base_pfx = table_row_prefix(req.root_db_id, req.tbl.table_oid);
-        if let Some((start_key, start_inclusive, end_key, end_inclusive)) =
-            build_key_range(&base_pfx, &req.tbl.primary_key_cols, &bounds)
-        {
-            return Ok(RdbAccessPlan::PkRange {
-                start_key,
-                start_inclusive,
-                end_key,
-                end_inclusive,
-            });
-        }
+    if let Some(r) = pk_range {
+        return Ok(RdbAccessPlan::PkRange {
+            start_key: r.start_key,
+            start_inclusive: r.start_inclusive,
+            end_key: r.end_key,
+            end_inclusive: r.end_inclusive,
+        });
     }
 
     for ix in req

@@ -12,13 +12,7 @@ use contracts::rdb::{
 };
 
 pub(crate) fn empty_result(tag: RdbCommandTag, tx_id: Option<RdbTxId>) -> RdbQueryResult {
-    RdbQueryResult {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        command_tag: tag,
-        rows_affected: 0,
-        tx_id,
-    }
+    RdbQueryResult::empty(tag, tx_id)
 }
 
 pub(crate) fn table_eval_columns(

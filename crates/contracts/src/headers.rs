@@ -16,6 +16,9 @@ pub const TABLE_WIRE_VERSION: &str = "x-gamja-table-wire-version";
 pub const REQUEST_ID: &str = "x-gamja-request-id";
 pub const CLIENT_REQUEST_ID: &str = "x-gamja-client-request-id";
 pub const AMZN_REQUEST_ID: &str = "x-amzn-requestid";
+pub const RDB_RESULT_MAX_ROWS: &str = "x-gamja-result-max-rows";
+pub const RDB_RESULT_MAX_BYTES: &str = "x-gamja-result-max-bytes";
+pub const RDB_RESULT_TRUNCATED: &str = "x-gamja-result-truncated";
 
 /// Shared AWS SigV4 / S3 `x-amz-*` HTTP header names (canonical lowercase).
 pub mod amz {

@@ -24,7 +24,7 @@ pub(super) struct ColBounds {
 }
 
 impl ColBounds {
-    fn add_eq(&mut self, val: RdbValue) {
+    pub(super) fn add_eq(&mut self, val: RdbValue) {
         if let Some(prev) = &self.eq {
             if compare_values(prev, &val) != Ordering::Equal {
                 self.contradiction = true;
@@ -93,7 +93,7 @@ fn is_const_expr(expr: &Expr) -> bool {
             is_const_expr(expr)
         }
         Expr::Binary { left, right, .. } => is_const_expr(left) && is_const_expr(right),
-        Expr::Array(elems) => elems.iter().all(is_const_expr),
+        Expr::Array(elems) | Expr::Row(elems) => elems.iter().all(is_const_expr),
         _ => false,
     }
 }
@@ -101,11 +101,14 @@ fn is_const_expr(expr: &Expr) -> bool {
 pub(crate) fn is_order_pushdown_type(ty: &RdbColumnType) -> bool {
     !matches!(
         ty,
-        RdbColumnType::Numeric | RdbColumnType::Jsonb | RdbColumnType::Array(_)
+        RdbColumnType::Numeric
+            | RdbColumnType::Jsonb
+            | RdbColumnType::Array(_)
+            | RdbColumnType::Vector(_)
     )
 }
 
-fn eval_const_for_col(
+pub(super) fn eval_const_for_col(
     expr: &Expr,
     col_ty: &RdbColumnType,
     req: &PlanRequest<'_>,
@@ -131,7 +134,7 @@ fn eval_const_for_col(
     Some(casted)
 }
 
-fn resolve_table_col(
+pub(super) fn resolve_table_col(
     tbl: &TableMeta,
     alias: Option<&str>,
     qualifier: Option<&str>,
@@ -238,7 +241,7 @@ pub(super) fn extract_column_bounds(
     out
 }
 
-fn flip_comparison(op: BinaryOp) -> Option<BinaryOp> {
+pub(super) fn flip_comparison(op: BinaryOp) -> Option<BinaryOp> {
     match op {
         BinaryOp::Eq => Some(BinaryOp::Eq),
         BinaryOp::Lt => Some(BinaryOp::Gt),

@@ -1,6 +1,6 @@
 //! Projection, `GROUP BY`, `HAVING`, and aggregate evaluation (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
 
-use super::{MaterializedRelation, default_expr_name};
+use super::{MaterializedRelation, SelectExecCtx, default_expr_name};
 use crate::{
     expr::{
         EvalContext, EvalRow,
@@ -394,6 +394,78 @@ pub(super) fn expr_has_agg(expr: &Expr) -> bool {
                     .any(|(c, r)| expr_has_agg(c) || expr_has_agg(r))
                 || else_expr.as_deref().is_some_and(expr_has_agg)
         }
+        Expr::Array(elems) | Expr::Row(elems) => elems.iter().any(expr_has_agg),
         _ => false,
     }
+}
+
+pub(super) type SortSourceRows = (Vec<(Option<String>, String)>, Vec<Vec<RdbValue>>);
+
+pub(super) fn sort_projected_rows(
+    sctx: &SelectExecCtx<'_>,
+    proj_cols: &[RdbColumnMeta],
+    proj_rows: Vec<Vec<RdbValue>>,
+    sort_rows: Option<&SortSourceRows>,
+    region: &str,
+) -> RdbResult<Vec<Vec<RdbValue>>> {
+    let mut order_keys: Vec<Vec<RdbValue>> = Vec::with_capacity(proj_rows.len());
+    let out_col_names: Vec<(Option<String>, String)> =
+        proj_cols.iter().map(|c| (None, c.name.clone())).collect();
+    for (idx, row) in proj_rows.iter().enumerate() {
+        sctx.session.check_timeout()?;
+        let mut combined_cols =
+            sort_rows.map_or_else(|| out_col_names.clone(), |(sc, _)| sc.clone());
+        let mut combined_vals = sort_rows.map_or_else(|| row.clone(), |(_, sr)| sr[idx].clone());
+        combined_cols.extend(out_col_names.iter().cloned());
+        combined_vals.extend(row.iter().cloned());
+        let erow = EvalRow {
+            columns: &combined_cols,
+            values: &combined_vals,
+        };
+        let mut keys = Vec::with_capacity(sctx.stmt.order_by.len());
+        let mut dummy_outbox = Vec::new();
+        for item in &sctx.stmt.order_by {
+            let mut ctx = EvalContext {
+                session: sctx.session,
+                params: sctx.params,
+                region,
+                outbox: &mut dummy_outbox,
+            };
+            keys.push(eval_expr(&item.expr, &erow, &mut ctx)?);
+        }
+        order_keys.push(keys);
+    }
+    let mut perm: Vec<usize> = (0..proj_rows.len()).collect();
+    perm.sort_by(|&a, &b| {
+        for (i, item) in sctx.stmt.order_by.iter().enumerate() {
+            let va = &order_keys[a][i];
+            let vb = &order_keys[b][i];
+            let ord = match (va.is_null(), vb.is_null()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => {
+                    if item.nulls_first.unwrap_or(item.desc) {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                (false, true) => {
+                    if item.nulls_first.unwrap_or(item.desc) {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+                (false, false) => {
+                    let raw = compare_values(va, vb);
+                    if item.desc { raw.reverse() } else { raw }
+                }
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    });
+    Ok(perm.iter().map(|&i| proj_rows[i].clone()).collect())
 }

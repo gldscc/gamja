@@ -5,7 +5,7 @@ use contracts::rdb::{
     MAX_RDB_WIRE_FRAME_BYTES, PATH_RDB_BATCH, PATH_RDB_BEGIN, PATH_RDB_COMMIT, PATH_RDB_COPY_IN,
     PATH_RDB_COPY_OUT, PATH_RDB_EXECUTE, PATH_RDB_ROLE_INFO, PATH_RDB_ROLLBACK,
     RdbBatchExecuteResp, RdbBeginTxResp, RdbCopyOutResp, RdbError, RdbFuture, RdbIsolationLevel,
-    RdbPort, RdbQueryResult, RdbRequest, RdbResponse, RdbResult, RdbRoleAuthInfo,
+    RdbPort, RdbQueryResult, RdbRequest, RdbResponse, RdbResult, RdbResultCap, RdbRoleAuthInfo,
     RdbSessionContext, RdbTxId, RdbValue, decode_rdb_response, encode_rdb_request,
 };
 use model::{Result, cache::ShardedCache};
@@ -166,11 +166,12 @@ fn unexpected_resp() -> RdbError {
 }
 
 impl RdbPort for RdbPeerClient {
-    fn execute_statement<'a>(
+    fn execute_statement_capped<'a>(
         &'a self,
         session: &'a RdbSessionContext,
         sql: &'a str,
         params: &'a [RdbValue],
+        result_cap: Option<RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
         Box::pin(async move {
             match self
@@ -180,6 +181,7 @@ impl RdbPort for RdbPeerClient {
                         session: session.clone(),
                         sql: sql.to_owned(),
                         params: params.to_vec(),
+                        result_cap,
                     },
                 )
                 .await?
