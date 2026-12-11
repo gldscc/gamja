@@ -544,10 +544,10 @@ impl Running {
                     if action == "s3:ListAllMyBuckets" && resource == "*" {
                         return Ok(true);
                     }
-                    Ok(self.0.iter().any(|b| {
-                        resource == format!("arn:aws:s3:::{b}")
-                            || resource.starts_with(&format!("arn:aws:s3:::{b}/"))
-                    }))
+                    let Ok(s3) = contracts::authz::parse_s3_arn(resource) else {
+                        return Ok(false);
+                    };
+                    Ok(self.0.contains(&s3.bucket))
                 }
             }
             let buckets = cfg

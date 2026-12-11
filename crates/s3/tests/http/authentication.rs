@@ -49,10 +49,13 @@ impl s3::CredentialProvider for Provider {
         {
             return Ok(false);
         }
-        let in_b =
-            res == "arn:aws:s3:::test-bucket" || res.starts_with("arn:aws:s3:::test-bucket/");
-        let priv_get =
-            act == "s3:GetObject" && res.starts_with("arn:aws:s3:::test-bucket/private/");
+        let s3 = contracts::authz::parse_s3_arn(res).ok();
+        let in_b = s3.as_ref().is_some_and(|s3| s3.bucket == "test-bucket");
+        let priv_get = act == "s3:GetObject"
+            && s3
+                .as_ref()
+                .and_then(|s3| s3.key.as_deref())
+                .is_some_and(|k| k.starts_with("private/"));
         Ok((act == "s3:ListAllMyBuckets" && res == "*") || (in_b && !priv_get))
     }
 }

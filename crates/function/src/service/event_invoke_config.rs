@@ -216,7 +216,8 @@ where
                 ns,
                 &record.function_name,
                 Some(&record.qualifier),
-            ),
+            )
+            .to_aws_arn(),
             maximum_retry_attempts: record.maximum_retry_attempts,
             maximum_event_age_in_seconds: record.maximum_event_age_in_seconds,
             destination_config: record.destination_config,
@@ -226,7 +227,7 @@ where
     fn config_not_found(&self, ns: &str, name: &str, qualifier: &str) -> FunctionError {
         FunctionError::ResourceNotFound(format!(
             "The function {} doesn't have an EventInvokeConfig",
-            function_arn(&self.region, ns, name, Some(&qualifier))
+            function_arn(&self.region, ns, name, Some(&qualifier)).to_aws_arn()
         ))
     }
 }

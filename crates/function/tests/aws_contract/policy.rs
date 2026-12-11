@@ -49,7 +49,7 @@ async fn policy_add_get_remove_cas_and_delete_function_cleanup() {
     assert_eq!(classified.authorization().action, action::ADD_PERMISSION);
     assert_eq!(
         classified.authorization().resource_arn,
-        "arn:aws:lambda:us-east-1:acme:function:thumb"
+        "arn:gamja:function:us-east-1:acme:function:thumb"
     );
 
     // AddPermission -> 201 Created.
@@ -71,6 +71,19 @@ async fn policy_add_get_remove_cas_and_delete_function_cleanup() {
     assert_eq!(stmt["Sid"], "s3-allow");
     assert_eq!(stmt["Principal"]["Service"], "s3.amazonaws.com");
     assert_eq!(stmt["Action"], "lambda:InvokeFunction");
+    assert_eq!(
+        stmt["Resource"],
+        "arn:aws:lambda:us-east-1:acme:function:thumb"
+    );
+    {
+        let tables = h.metadata.0.lock();
+        let stored = tables.policies.values().next().unwrap();
+        let internal: Value = serde_json::from_str(&stored.policy_json).unwrap();
+        assert_eq!(
+            internal["Statement"][0]["Resource"],
+            "arn:gamja:function:us-east-1:acme:function:thumb"
+        );
+    }
     assert_eq!(
         stmt["Condition"]["ArnLike"]["AWS:SourceArn"],
         "arn:aws:s3:::photos"
@@ -101,6 +114,7 @@ async fn policy_add_get_remove_cas_and_delete_function_cleanup() {
     let rev1 = got["RevisionId"].as_str().unwrap().to_owned();
     let doc: Value = serde_json::from_str(got["Policy"].as_str().unwrap()).unwrap();
     assert_eq!(doc["Statement"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["Statement"][0], stmt);
 
     // AddPermission with wrong RevisionId -> 412 PreconditionFailedException.
     h.expect_error(
@@ -192,25 +206,36 @@ async fn policy_add_get_remove_cas_and_delete_function_cleanup() {
     .await;
 
     // Qualified policy on alias `prod` + DeleteFunction cleans up all policy rows (zero residual).
-    h.call(
-        Method::POST,
-        &format!("{policy_url}?Qualifier=prod"),
-        json!({
-            "StatementId": "prod-s3",
-            "Action": "lambda:InvokeFunction",
-            "Principal": "s3.amazonaws.com",
-            "SourceArn": "arn:aws:s3:::photos"
-        }),
-        201,
-    )
-    .await;
-    h.call(
-        Method::GET,
-        &format!("{policy_url}?Qualifier=prod"),
-        json!({}),
-        200,
-    )
-    .await;
+    let qualified_added = h
+        .call(
+            Method::POST,
+            &format!("{policy_url}?Qualifier=prod"),
+            json!({
+                "StatementId": "prod-s3",
+                "Action": "lambda:InvokeFunction",
+                "Principal": "s3.amazonaws.com",
+                "SourceArn": "arn:aws:s3:::photos"
+            }),
+            201,
+        )
+        .await;
+    let qualified_got = h
+        .call(
+            Method::GET,
+            &format!("{policy_url}?Qualifier=prod"),
+            json!({}),
+            200,
+        )
+        .await;
+    let qualified_stmt: Value =
+        serde_json::from_str(qualified_added["Statement"].as_str().unwrap()).unwrap();
+    let qualified_doc: Value =
+        serde_json::from_str(qualified_got["Policy"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        qualified_stmt["Resource"],
+        "arn:aws:lambda:us-east-1:acme:function:thumb:prod"
+    );
+    assert_eq!(qualified_doc["Statement"][0], qualified_stmt);
 
     h.call(
         Method::DELETE,

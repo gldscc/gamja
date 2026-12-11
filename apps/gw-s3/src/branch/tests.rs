@@ -441,7 +441,7 @@ impl s3::CredentialProvider for BranchTestProvider {
         action: &str,
         resource: &str,
     ) -> Result<bool> {
-        let in_demo = resource == "arn:aws:s3:::demo" || resource.starts_with("arn:aws:s3:::demo/");
+        let in_demo = contracts::authz::parse_s3_arn(resource).is_ok_and(|s3| s3.bucket == "demo");
         if !in_demo {
             return Ok(false);
         }

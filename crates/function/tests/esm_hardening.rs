@@ -26,19 +26,22 @@ use bytes::Bytes;
 use contracts::{
     slab::{CompactReport, ExtentPtr, SlabPort},
     table::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PartitionId, PlatformTableClient,
-        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, TableId, TableMetricsSnapshot, TablePort, TransactId,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyScalar, PartitionId,
+        PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
+        PutItemReq, PutItemResp, QueryReq, QueryResp, TableId, TableKey, TableMetricsSnapshot,
+        TablePort, TransactId, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
         platform_specs::function_platform_table_specs,
     },
     test_support::MemTable,
 };
 use function::{
     FunctionError, FunctionResult, FunctionService,
-    aws::types::{Architecture, SupportedRuntime},
+    aws::{
+        esm_types::EventSourceMappingConfiguration,
+        types::{Architecture, SupportedRuntime},
+    },
     esm::{
         EsmSupervisor, EsmSupervisorConfig, EventSourceMappingRecord, EventSourceMappingState,
         EventSourcePoller, LeasedEventSourceMapping, PollOutcome, SqsEventSourcePoller,
@@ -332,6 +335,51 @@ fn sample_esm(uuid: &str, fn_name: &str) -> EventSourceMappingRecord {
     }
 }
 
+#[test]
+fn esm_renderer_rejects_wrong_resource_and_inconsistent_stored_scope() {
+    let valid = sample_esm("mapping", "fn-a");
+    assert!(EventSourceMappingConfiguration::from_record(REGION, valid.clone()).is_ok());
+    for target in [
+        "arn:gamja:function:us-east-1:acme:event-source-mapping:mapping",
+        "arn:gamja:function:us-west-2:acme:function:fn-a",
+        "arn:gamja:function:us-east-1:other:function:fn-a",
+        "arn:gamja:function:us-east-1:acme:function:fn-b",
+        "arn:gamja:function:us-east-1:acme:function:fn-a:prod",
+    ] {
+        let mut invalid = valid.clone();
+        invalid.function_arn = target.into();
+        assert!(
+            matches!(
+                EventSourceMappingConfiguration::from_record(REGION, invalid),
+                Err(FunctionError::Service(_))
+            ),
+            "{target}"
+        );
+    }
+    for source in [
+        "arn:gamja:sqs:us-west-2:acme:orders",
+        "arn:gamja:sqs:us-east-1:other:orders",
+    ] {
+        let mut invalid = valid.clone();
+        invalid.event_source_arn = source.into();
+        assert!(
+            matches!(
+                EventSourceMappingConfiguration::from_record(REGION, invalid),
+                Err(FunctionError::Service(_))
+            ),
+            "{source}"
+        );
+    }
+    // Even an internally consistent pair must belong to the serving region.
+    let mut wrong_region = valid;
+    wrong_region.event_source_arn = "arn:aws:sqs:us-west-2:acme:orders".into();
+    wrong_region.function_arn = "arn:aws:lambda:us-west-2:acme:function:fn-a".into();
+    assert!(matches!(
+        EventSourceMappingConfiguration::from_record(REGION, wrong_region),
+        Err(FunctionError::Service(_))
+    ));
+}
+
 #[tokio::test]
 async fn findings_2_and_10_four_shard_durable_restart_failover_uniqueness_and_zero_residual() {
     let dir = tempfile::tempdir().unwrap();
@@ -356,6 +404,19 @@ async fn findings_2_and_10_four_shard_durable_restart_failover_uniqueness_and_ze
         .await
         .unwrap();
 
+    // Before the canonical record format, Lambda used the namespace spelling
+    // while SQS used the AWS numeric root account alias in the durable claim.
+    let mut root_fn = sample_fn_record("root-fn", ROLE_V1, 3);
+    root_fn.namespace = "root".into();
+    store.create_function(root_fn).await.unwrap();
+    let mut old_root = sample_esm("root-mapping", "root-fn");
+    old_root.namespace = "root".into();
+    old_root.event_source_arn = "arn:aws:sqs:us-east-1:000000000000:orders".into();
+    old_root.function_arn = "arn:aws:lambda:us-east-1:root:function:root-fn".into();
+    old_root.enabled = false;
+    old_root.state = EventSourceMappingState::Disabled;
+    let old_root = store.create_event_source_mapping(old_root).await.unwrap();
+
     // Primary acquires lease on esm1.
     let t0 = now_ms();
     let leased = store
@@ -375,6 +436,86 @@ async fn findings_2_and_10_four_shard_durable_restart_failover_uniqueness_and_ze
     let reopened = ShardedEsmTables::open(dir.path());
     let client2 = PlatformTableClient::new(Arc::new(reopened.clone()), Arc::new(reopened.clone()));
     let store2 = PlatformFunctionMetadataStore::new(client2).unwrap();
+
+    // The exact pre-migration claim key must still exist after restart.
+    let historical_claim = reopened
+        .get_item(&GetItemReq {
+            table_id: ESM_CLAIMS_TABLE,
+            key: TableKey {
+                pk: KeyScalar::String("root".into()),
+                sk: Some(KeyScalar::String(format!(
+                    "{}|{}",
+                    old_root.event_source_arn, old_root.function_arn
+                ))),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    assert_eq!(
+        historical_claim.get("owner_uuid"),
+        Some(&AttributeValue::S(old_root.uuid.clone()))
+    );
+
+    // Both filter spellings identify the exact same legacy row. Wire output is AWS
+    // while the claim remains stable even when an update changes the record spelling.
+    let canonical_queue = "arn:gamja:sqs:us-east-1:root:orders";
+    let canonical_function = "arn:gamja:function:us-east-1:root:function:root-fn";
+    for source in [
+        None,
+        Some(old_root.event_source_arn.as_str()),
+        Some(canonical_queue),
+    ] {
+        for target in [
+            None,
+            Some(old_root.function_arn.as_str()),
+            Some(canonical_function),
+        ] {
+            let page = store2
+                .list_event_source_mappings(EsmListQuery {
+                    namespace: "root",
+                    event_source_arn: source,
+                    function_arn: target,
+                    function_name: None,
+                    marker: None,
+                    max_items: 10,
+                })
+                .await
+                .unwrap();
+            assert_eq!(page.items, vec![old_root.clone()]);
+            let rendered = EventSourceMappingConfiguration::from_record(
+                REGION,
+                page.items.into_iter().next().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(rendered.event_source_arn, old_root.event_source_arn);
+            assert_eq!(
+                rendered.function_arn,
+                "arn:aws:lambda:us-east-1:000000000000:function:root-fn"
+            );
+        }
+    }
+    let mut canonical_root = old_root.clone();
+    canonical_root.event_source_arn = canonical_queue.into();
+    canonical_root.function_arn = canonical_function.into();
+    let mut duplicate = canonical_root.clone();
+    duplicate.uuid = "duplicate-root-mapping".into();
+    assert!(matches!(
+        store2.create_event_source_mapping(duplicate).await,
+        Err(FunctionError::ResourceConflict(_))
+    ));
+    canonical_root.revision_id = "rev-canonical-root".into();
+    store2
+        .update_event_source_mapping(canonical_root, &old_root.revision_id)
+        .await
+        .unwrap();
+    store2
+        .delete_event_source_mapping("root", &old_root.uuid)
+        .await
+        .unwrap();
 
     // Verify base rows & enabled-index entries survived restart.
     assert!(
@@ -420,7 +561,8 @@ async fn findings_2_and_10_four_shard_durable_restart_failover_uniqueness_and_ze
     // Finding 2: concurrent retarget race (esm1 -> fn-c vs esm2 -> fn-c) on durable 4-shard store.
     let mut r1 = esm1.clone();
     r1.function_name = "fn-c".into();
-    r1.function_arn = format!("arn:aws:lambda:{REGION}:{NS}:function:fn-c");
+    r1.event_source_arn = format!("arn:gamja:sqs:{REGION}:{NS}:orders");
+    r1.function_arn = format!("arn:gamja:function:{REGION}:{NS}:function:fn-c");
     r1.revision_id = "rev-retarget-1".into();
     let mut r2 = esm2.clone();
     r2.function_name = "fn-c".into();

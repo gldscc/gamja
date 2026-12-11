@@ -1605,6 +1605,16 @@ async fn sts_get_caller_identity_xml_preserves_requested_partition_and_account()
                 },
             )
             .await?;
+        let cached_session = svc
+            .authority
+            .signing_session(&issued.credentials.access_key_id)
+            .await?
+            .expect("issued session must resolve");
+        assert_eq!(
+            cached_session.caller_arn()?,
+            "arn:gamja:sts::root:assumed-role/lambda-exec/wire-test"
+        );
+        assert_eq!(cached_session.caller_identity_wire_arn()?, arn);
         let (status, body) = call_sigv4(
             svc,
             "sts",

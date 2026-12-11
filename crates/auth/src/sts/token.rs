@@ -10,6 +10,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
+use contracts::authz::parse_arn;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -74,16 +75,41 @@ impl SigningSession {
         self.payload.authz_principal.as_ref()
     }
 
-    pub fn caller_arn(&self) -> String {
-        if let Some(arn) = &self.payload.caller_arn {
-            return arn.clone();
-        }
+    /// Validated canonical caller identity, independent of the cached wire presentation.
+    pub fn caller_arn(&self) -> Result<String> {
         assume::build_caller_identity_arn(
             &self.payload.account_id,
             &self.payload.role_arn,
             self.payload.session_name.as_deref(),
             &self.payload.user_id,
         )
+    }
+
+    /// STS `GetCallerIdentity` wire ARN: user identities render in the AWS partition via
+    /// `Arn::to_aws_arn`; role sessions keep their issued presentation only if it
+    /// describes the validated internal identity.
+    pub fn caller_identity_wire_arn(&self) -> Result<String> {
+        let canonical = self.caller_arn()?;
+        let wire = match self.payload.wire_caller_arn.as_deref() {
+            Some(wire) => wire,
+            None if self.payload.role_arn.is_empty() => {
+                return Ok(parse_arn(&canonical)?.to_aws_arn());
+            }
+            None if self.payload.session_name.is_none() => &self.payload.role_arn,
+            None => {
+                return Err(Error::Corruption(
+                    "missing STS caller identity presentation".into(),
+                ));
+            }
+        };
+        let parsed = parse_arn(wire)
+            .map_err(|_| Error::Corruption("invalid STS caller identity presentation".into()))?;
+        if parsed.to_gamja_arn() != canonical {
+            return Err(Error::Corruption(
+                "inconsistent STS caller identity presentation".into(),
+            ));
+        }
+        Ok(wire.to_owned())
     }
 
     /// Wait-free check whether this signing identity or its subject is quarantined.
@@ -177,19 +203,6 @@ pub(crate) fn key(access: &str) -> Result<String> {
     Ok(parsed.storage_key(CREDENTIAL_PREFIX))
 }
 
-pub(crate) fn validate_session_name(session_name: &str) -> Result<()> {
-    if !(2..=64).contains(&session_name.len())
-        || !session_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_+=,.@-".contains(&b))
-    {
-        return Err(Error::InvalidArgument(
-            "invalid STS duration or role session name".into(),
-        ));
-    }
-    Ok(())
-}
-
 impl Authority {
     /// Delete an STS session that [`Self::assume_role_as_service`] minted for
     /// `service_principal` and release its authority quota. A missing session is already
@@ -243,6 +256,9 @@ impl Authority {
         mut issued: Issued,
     ) -> Result<TemporaryCredentials> {
         issued.canonicalize_role()?;
+        // Reject unparseable canonical or wire identities before creating the credential.
+        assume::build_assumed_role_arn(&issued.role_arn, &issued.session_name)?;
+        issued.wire_caller_arn()?;
         let access = crate::access_key::AccessKey::generate(crate::access_key::AccessKeyKind::Sts)?;
         let principal = issued.identity.principal(&issued.role_arn);
         issued.principal_id = Some(principal.clone());

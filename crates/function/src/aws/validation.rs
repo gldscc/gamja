@@ -8,7 +8,7 @@ use crate::{ports::RuntimePolicyConfig, record::VersionRef};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
-    authz::{canonical_role_key, normalize_account_to_namespace, parse_arn},
+    authz::{Arn, canonical_role_key, normalize_account_to_namespace, parse_arn},
     validation::{validate_bucket_name, validate_object_key},
 };
 use std::{collections::BTreeMap, fmt};
@@ -126,17 +126,18 @@ pub fn validate_alias_name(name: &str) -> FunctionResult<()> {
     Ok(())
 }
 
-/// Format `arn:aws:lambda:{region}:{namespace}:function:{name}[:{qualifier}]`.
+/// Canonical function [`Arn`] for `name[:qualifier]`, built by `contracts::authz::Arn::function`.
+///
+/// Internal authorization and storage use [`Arn::to_gamja_arn`]; AWS Lambda wire fields
+/// (`FunctionArn`, `AliasArn`, `invokedFunctionArn`) use [`Arn::to_aws_arn`].
 pub fn function_arn(
     region: &str,
     namespace: &str,
     name: &str,
     qualifier: Option<&dyn fmt::Display>,
-) -> String {
-    match qualifier {
-        Some(q) => format!("arn:aws:lambda:{region}:{namespace}:function:{name}:{q}"),
-        None => format!("arn:aws:lambda:{region}:{namespace}:function:{name}"),
-    }
+) -> Arn {
+    let qualifier = qualifier.map(ToString::to_string);
+    Arn::function(region, namespace, name, qualifier.as_deref())
 }
 
 /// Parse a `FunctionName` parameter: `name`, `account:function:name`, or a full ARN, each with an
@@ -147,8 +148,10 @@ pub fn parse_function_target(
     namespace: &str,
 ) -> FunctionResult<FunctionTarget> {
     let tail = if raw.starts_with("arn:") {
+        // `parse_arn` is the only ARN authority: it accepts both `arn:gamja:function:` and
+        // `arn:aws:lambda:`; anything unparseable or non-function fails closed.
         let arn = parse_arn(raw)?;
-        if arn.service != "lambda" {
+        if arn.canonical_service() != "function" {
             return Err(FunctionError::invalid("Expected a Lambda function ARN"));
         }
         if arn.region != region {
@@ -160,7 +163,7 @@ pub fn parse_function_target(
         require_namespace(&arn.namespace, namespace)?;
         arn.resource
             .strip_prefix("function:")
-            .unwrap_or_default()
+            .ok_or_else(|| FunctionError::invalid("Expected a Lambda function ARN"))?
             .to_owned()
     } else if let Some((account, tail)) = raw.split_once(":function:") {
         require_namespace(normalize_account_to_namespace(account), namespace)?;

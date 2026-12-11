@@ -134,7 +134,7 @@ pub(super) fn build_sigv4_trust_caller(
     let arn = if caller.role_arn().is_empty() {
         format!("arn:gamja:iam::{ns}:static/{access}")
     } else {
-        caller.caller_arn()
+        caller.caller_arn()?
     };
     Principal::authenticated(AuthenticatedPrincipalSpec {
         kind: if caller.role_arn().is_empty() {
@@ -145,9 +145,7 @@ pub(super) fn build_sigv4_trust_caller(
         arn,
         namespace: ns,
         userid: caller.user_id().to_owned(),
-        role_name: parse_role_account_and_name(caller.role_arn())
-            .1
-            .map(str::to_owned),
+        role_name: parse_role_account_and_name(caller.role_arn()).1,
         role_session_name: caller.payload.session_name.clone(),
         source_identity: source_identity.map(str::to_owned),
         issuer: None,

@@ -10,7 +10,7 @@ use crate::{
     identity::{Identity, IdentityProvider},
     sigv4::{SigV4PresignedRequest, SigV4Request, SigV4Verifier},
 };
-use contracts::authz::{Arn, canonical_role_key};
+use contracts::authz::{Arn, canonical_role_key, parse_arn, validate_sts_session_name};
 use http::HeaderMap;
 use model::{Error, Result, crypto::ct_eq};
 use std::collections::BTreeMap;
@@ -382,7 +382,7 @@ impl Authority {
             .await?;
         Ok(CallerIdentity {
             account_id: session.account_id().to_owned(),
-            arn: session.caller_arn(),
+            arn: session.caller_identity_wire_arn()?,
             user_id: session.user_id().to_owned(),
         })
     }
@@ -471,19 +471,25 @@ impl Authority {
     }
 }
 
-pub(super) fn parse_role_account_and_name(role_arn: &str) -> (Option<&str>, Option<&str>) {
-    let rest = role_arn
-        .strip_prefix("arn:aws:iam::")
-        .or_else(|| role_arn.strip_prefix("arn:gamja:iam::"));
-    let Some(rest) = rest else {
+/// Raw account section and leaf role name of an IAM role ARN in either partition, parsed by the
+/// canonical `contracts::authz::parse_arn`; unparseable or non-role ARNs yield `(None, None)`.
+pub(super) fn parse_role_account_and_name(role_arn: &str) -> (Option<String>, Option<String>) {
+    let Ok(parsed) = parse_arn(role_arn) else {
         return (None, None);
     };
-    let Some((account, tail)) = rest.split_once(":role/") else {
+    if parsed.canonical_service() != "iam" {
+        return (None, None);
+    }
+    let Some(tail) = parsed.resource.strip_prefix("role/") else {
         return (None, None);
     };
-    let account_opt = (!account.is_empty()).then_some(account);
-    let role_name = tail.rsplit('/').next().filter(|name| !name.is_empty());
-    (account_opt, role_name)
+    let role_name = tail
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let account = (!parsed.account.is_empty()).then_some(parsed.account);
+    (account, role_name)
 }
 
 /// Canonical STS session role key (`arn:gamja:iam::{ns}:role/{name}`) for a role ARN in any
@@ -494,33 +500,45 @@ pub(super) fn canonical_session_role_arn(role_arn: &str) -> Result<String> {
 }
 
 /// Canonical assumed-role session ARN (`arn:gamja:sts::{ns}:assumed-role/{role}/{session}`).
-pub(super) fn build_assumed_role_arn(role_arn: &str, session_name: &str) -> String {
-    match canonical_role_key(role_arn) {
-        Ok((namespace, role_name)) => {
-            Arn::sts_assumed_role(&namespace, &role_name, session_name).to_gamja_arn()
-        }
-        Err(_) => role_arn.to_owned(),
-    }
+///
+/// Validate the complete constructed identity through the canonical ARN parser.
+pub(super) fn build_assumed_role_arn(role_arn: &str, session_name: &str) -> Result<String> {
+    let (namespace, role_name) = canonical_role_key(role_arn)?;
+    validate_sts_session_name(session_name)?;
+    let canonical = Arn::sts_assumed_role(&namespace, &role_name, session_name).to_gamja_arn();
+    Ok(parse_arn(&canonical)?.to_gamja_arn())
 }
 
-pub(super) fn build_caller_identity_arn(
-    account_id: &str,
-    role_arn: &str,
-    session_name: Option<&str>,
-    user_id: &str,
-) -> String {
-    if !role_arn.is_empty() {
-        if let Some(session_name) = session_name {
-            return build_assumed_role_arn(role_arn, session_name);
-        }
-        return role_arn.to_owned();
-    }
+/// IAM user identity of a static-key / user caller (`{DEFAULT_ACCOUNT_ID}` when unset).
+pub(super) fn caller_user_arn(account_id: &str, user_id: &str) -> Arn {
     let account = if account_id.is_empty() {
         DEFAULT_ACCOUNT_ID
     } else {
         account_id
     };
-    format!("arn:aws:iam::{account}:user/{user_id}")
+    Arn::iam_user(account, user_id)
+}
+
+/// Internal canonical caller identity ARN (`arn:gamja:`); wire rendering happens at the STS edge.
+pub(super) fn build_caller_identity_arn(
+    account_id: &str,
+    role_arn: &str,
+    session_name: Option<&str>,
+    user_id: &str,
+) -> Result<String> {
+    if !role_arn.is_empty() {
+        if let Some(session_name) = session_name {
+            return build_assumed_role_arn(role_arn, session_name);
+        }
+        return canonical_session_role_arn(role_arn);
+    }
+    if session_name.is_some() {
+        return Err(Error::Corruption(
+            "missing STS session role identity".into(),
+        ));
+    }
+    let user = caller_user_arn(account_id, user_id).to_gamja_arn();
+    Ok(parse_arn(&user)?.to_gamja_arn())
 }
 
 fn single_optional_header_detailed<'a>(
@@ -1090,7 +1108,7 @@ mod tests {
             payload: Arc::new(crate::sts::SigningSessionPayload {
                 inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#.into()),
                 session_policy_json: None, identity: None, authz_principal: None, chain_depth: 0, role_arn: String::new(),
-                caller_arn: None, account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None,
+                wire_caller_arn: None, account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None,
             }),
             cached_at: Instant::now(),
         }), auth.sts_cache.epoch());
@@ -1473,7 +1491,7 @@ mod tests {
                 duration_seconds: Some(900),
                 policy_json: None,
                 assume_expected_msg: "invalid STS RoleArn",
-                web_expected_msg: "unsupported IAM ARN resource",
+                web_expected_msg: "expected IAM role/<name> ARN",
             },
             InvalidCase {
                 role_arn: "arn:gamja:iam::root:policy/read-only",

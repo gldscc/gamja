@@ -59,7 +59,8 @@ where
                 .qualifier
                 .as_ref()
                 .map(|q| q as &dyn std::fmt::Display),
-        );
+        )
+        .to_gamja_arn();
         let state = if enabled {
             EventSourceMappingState::Enabled
         } else {
@@ -84,10 +85,7 @@ where
             revision_id: crate::new_uuid_v4()?,
         };
         let saved = self.metadata.create_event_source_mapping(record).await?;
-        Ok(EventSourceMappingConfiguration::from_record(
-            &self.region,
-            saved,
-        ))
+        EventSourceMappingConfiguration::from_record(&self.region, saved)
     }
 
     pub(crate) async fn get_event_source_mapping(
@@ -100,10 +98,7 @@ where
             .get_event_source_mapping(ns, uuid)
             .await?
             .ok_or_else(|| esm_not_found(uuid))?;
-        Ok(EventSourceMappingConfiguration::from_record(
-            &self.region,
-            record,
-        ))
+        EventSourceMappingConfiguration::from_record(&self.region, record)
     }
 
     pub(crate) async fn update_event_source_mapping(
@@ -122,6 +117,10 @@ where
                 .get_event_source_mapping(ns, uuid)
                 .await?
                 .ok_or_else(|| esm_not_found(uuid))?;
+            let (source_arn, current_target) = current.parsed_arns()?;
+            if current_target.region != self.region {
+                return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
+            }
             let enabled = request.enabled.unwrap_or(current.enabled);
             let batch_size = request.batch_size.unwrap_or(current.batch_size);
             let batching_window = request
@@ -145,12 +144,13 @@ where
                         ns,
                         &t.name,
                         t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
-                    ),
+                    )
+                    .to_gamja_arn(),
                 ),
                 None => (
                     current.function_name.clone(),
                     current.qualifier.clone(),
-                    current.function_arn.clone(),
+                    current_target.to_gamja_arn(),
                 ),
             };
             let (state, reason) = if enabled {
@@ -167,7 +167,7 @@ where
             let next = EventSourceMappingRecord {
                 uuid: current.uuid.clone(),
                 namespace: current.namespace.clone(),
-                event_source_arn: current.event_source_arn.clone(),
+                event_source_arn: source_arn.to_gamja_arn(),
                 function_name,
                 qualifier,
                 function_arn: fn_arn,
@@ -188,10 +188,7 @@ where
                 .await
             {
                 Ok(saved) => {
-                    return Ok(EventSourceMappingConfiguration::from_record(
-                        &self.region,
-                        saved,
-                    ));
+                    return EventSourceMappingConfiguration::from_record(&self.region, saved);
                 }
                 Err(FunctionError::PreconditionFailed(_)) => {}
                 Err(error) => return Err(error),
@@ -209,10 +206,7 @@ where
         deleted.state = EventSourceMappingState::Deleting;
         deleted.state_transition_reason = ESM_STATE_REASON_USER.to_owned();
         deleted.last_modified_ms = now_ms();
-        Ok(EventSourceMappingConfiguration::from_record(
-            &self.region,
-            deleted,
-        ))
+        EventSourceMappingConfiguration::from_record(&self.region, deleted)
     }
 
     pub(crate) async fn list_event_source_mappings(
@@ -227,6 +221,7 @@ where
                 &t.name,
                 t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
             )
+            .to_gamja_arn()
         });
         let target_fn_name = filter
             .function_target
@@ -250,7 +245,7 @@ where
                 .items
                 .into_iter()
                 .map(|r| EventSourceMappingConfiguration::from_record(&self.region, r))
-                .collect(),
+                .collect::<FunctionResult<_>>()?,
             next_marker,
         })
     }

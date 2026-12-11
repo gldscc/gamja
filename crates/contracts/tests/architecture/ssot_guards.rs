@@ -37,6 +37,10 @@
 //!      client calls never use JSON codecs.
 //!    - `periodic_sync_loops_use_jitter_schedule_ssot`: audited sync loops draw every wait from
 //!      `model::JitterSchedule`; fixed `tokio::time::interval*` timers are banned outside an allowlist.
+//!
+//! J. #634 canonical ARN guard:
+//!    - `internal_arns_use_canonical_contracts_authz_arn_ssot`: forbids raw `arn:aws:` literals and
+//!      `strip_prefix("arn:...")` in production code outside `contracts::authz::arn`.
 
 use super::{
     MAX_SOURCE_BYTES, collect_production_rs_files, collect_rs_files, extract_production_lines,
@@ -8633,4 +8637,68 @@ fn forwarded_header_trust_is_edge_pinned_ssot() {
         violations.len(),
         violations.join("\n  - ")
     );
+}
+
+/// Sole owner of ARN parsing/building (#634): `contracts::authz::arn`.
+const CANONICAL_ARN_OWNER_REL: &str = "crates/contracts/src/authz/arn.rs";
+
+/// #634: internal ARNs are built and parsed only through `contracts::authz::arn`. Production code
+/// outside that module must never spell a raw `"arn:aws:..."` literal or hand-strip an ARN prefix
+/// with `strip_prefix("arn:...")`; wire output uses `Arn::to_aws_arn()` at the response edge.
+fn scan_raw_aws_arn_literals(rel: &str, content: &str) -> Vec<String> {
+    if rel == CANONICAL_ARN_OWNER_REL {
+        return Vec::new();
+    }
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        if code.contains("arn:aws:") {
+            violations.push(format!(
+                "{rel}:{line_no}: raw `arn:aws:` literal (build via `contracts::authz::Arn` and render with `to_aws_arn()`)"
+            ));
+        }
+        if code.contains("strip_prefix(\"arn:") {
+            violations.push(format!(
+                "{rel}:{line_no}: hand-rolled ARN prefix stripping (parse via `contracts::authz::parse_arn`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn internal_arns_use_canonical_contracts_authz_arn_ssot() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_raw_aws_arn_literals(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "#634 canonical ARN SSOT violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn raw_aws_arn_detector_catches_synthetic_violations_and_ignores_comments_and_tests() {
+    let synthetic = r#"
+        fn bucket(raw: &str) -> Option<&str> {
+            let _ = format!("arn:aws:s3:::{b}");
+            raw.strip_prefix("arn:aws:s3:::")
+        }
+        fn other(raw: &str) -> Option<&str> { raw.strip_prefix("arn:gamja:") }
+        // "arn:aws:iam::123:role/x" strip_prefix("arn:aws:")
+        #[cfg(test)]
+        mod tests {
+            fn t() { let _ = "arn:aws:lambda:us-east-1:1:function:f"; }
+        }
+    "#;
+    let hits = scan_raw_aws_arn_literals("crates/s3/src/demo.rs", synthetic);
+    assert_eq!(hits.len(), 4, "unexpected synthetic hits: {hits:?}");
+    assert!(scan_raw_aws_arn_literals(CANONICAL_ARN_OWNER_REL, synthetic).is_empty());
 }

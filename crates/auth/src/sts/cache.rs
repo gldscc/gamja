@@ -51,7 +51,7 @@ pub(crate) struct SigningSessionPayload {
     pub(crate) chain_depth: u8,
     pub(crate) role_arn: String,
     /// Presentation-only assumed-role ARN; never used as a role cache key.
-    pub(crate) caller_arn: Option<String>,
+    pub(crate) wire_caller_arn: Option<String>,
     pub(crate) account_id: String,
     pub(crate) user_id: String,
     pub(crate) session_name: Option<String>,
@@ -72,8 +72,7 @@ impl CachedSigningSession {
     pub(crate) fn from_static_key(input: CachedStaticKeyInput) -> Self {
         let account_id = assume::parse_role_account_and_name(&input.role_arn)
             .0
-            .unwrap_or(DEFAULT_ACCOUNT_ID)
-            .to_owned();
+            .unwrap_or_else(|| DEFAULT_ACCOUNT_ID.to_owned());
         let user_id = input.access_key;
         Self {
             secret_key: input.secret_key,
@@ -87,7 +86,7 @@ impl CachedSigningSession {
                 authz_principal: input.authz_principal,
                 chain_depth: 0,
                 role_arn: input.role_arn,
-                caller_arn: None,
+                wire_caller_arn: None,
                 account_id,
                 user_id,
                 session_name: None,
@@ -110,7 +109,7 @@ impl CachedSigningSession {
             payload.inline_policy_json.as_ref(),
             payload.session_policy_json.as_ref(),
             Some(&payload.role_arn),
-            payload.caller_arn.as_ref(),
+            payload.wire_caller_arn.as_ref(),
             Some(&payload.account_id),
             Some(&payload.user_id),
             payload.session_name.as_ref(),
@@ -424,7 +423,7 @@ mod tests {
             authz_principal: None,
             chain_depth: 0,
             role_arn: role.into(),
-            caller_arn: None,
+            wire_caller_arn: None,
             account_id: DEFAULT_ACCOUNT_ID.into(),
             user_id: ak.into(),
             session_name: None,

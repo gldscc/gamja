@@ -85,6 +85,15 @@ impl FunctionEventDispatcher for RecordingFunctionDispatcher {
     }
 }
 
+/// Canonical internal `(function ARN, source bucket ARN)` pair the S3 gateway hands to the
+/// function dispatcher; AWS wire spellings appear only in XML/JSON responses and event payloads.
+fn internal_pair(fn_arn: &str, bucket: &str) -> (String, String) {
+    (
+        contracts::authz::parse_arn(fn_arn).unwrap().to_gamja_arn(),
+        contracts::authz::Arn::s3_bucket(bucket).to_gamja_arn(),
+    )
+}
+
 fn notification_xml(fn_arn: &str, queue_arn: Option<&str>) -> Vec<u8> {
     let queue_block = queue_arn
         .map(|q| {
@@ -144,7 +153,7 @@ async fn put_bucket_notification_validates_function_permission_over_http() {
     fn_disp
         .allowed_pairs
         .lock()
-        .insert((fn_arn.to_owned(), "arn:aws:s3:::test-bucket".to_owned()));
+        .insert(internal_pair(fn_arn, "test-bucket"));
     let xml_both = notification_xml(fn_arn, Some("arn:aws:sqs:us-east-1:root:events"));
     let ok = srv
         .call("PUT", "/test-bucket?notification", &xml_both, &[])
@@ -154,8 +163,10 @@ async fn put_bucket_notification_validates_function_permission_over_http() {
     let got = srv.get("/test-bucket?notification").await;
     assert_eq!(got.status, 200);
     let body_str = String::from_utf8_lossy(&got.body);
-    assert!(body_str.contains(fn_arn));
-    assert!(body_str.contains("arn:aws:sqs:us-east-1:root:events"));
+    // Wire output renders the `root` namespace as the AWS default account.
+    assert!(body_str.contains("arn:aws:lambda:us-east-1:000000000000:function:thumb"));
+    assert!(body_str.contains("arn:aws:sqs:us-east-1:000000000000:events"));
+    assert!(!body_str.contains("arn:gamja:"));
 
     srv.stop().await;
 }
@@ -168,7 +179,7 @@ async fn all_five_commit_hooks_invoke_function_with_v21_json_and_preserve_sqs() 
     fn_disp
         .allowed_pairs
         .lock()
-        .insert((fn_arn.to_owned(), "arn:aws:s3:::test-bucket".to_owned()));
+        .insert(internal_pair(fn_arn, "test-bucket"));
     let store = Arc::new(MemoryStore::default());
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
         cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
@@ -287,9 +298,11 @@ async fn all_five_commit_hooks_invoke_function_with_v21_json_and_preserve_sqs() 
         ("ObjectRemoved:Delete", "in/a.jpg"),
         ("ObjectRemoved:Delete", "in/copy.jpg"),
     ];
+    let (internal_fn_arn, internal_bucket_arn) = internal_pair(fn_arn, "test-bucket");
+    assert_eq!(internal_bucket_arn, "arn:gamja:s3:::test-bucket");
     for ((arn, bucket_arn, ns, payload), (exp_event, exp_key)) in fn_events.iter().zip(expected) {
-        assert_eq!(arn, fn_arn);
-        assert_eq!(bucket_arn, "arn:aws:s3:::test-bucket");
+        assert_eq!(*arn, internal_fn_arn);
+        assert_eq!(*bucket_arn, internal_bucket_arn);
         assert_eq!(ns, "root");
         let parsed: Value = serde_json::from_str(payload).unwrap();
         let rec = &parsed["Records"][0];
@@ -339,7 +352,7 @@ async fn quiet_and_verbose_batch_deletes_both_emit_function_events() {
     fn_disp
         .allowed_pairs
         .lock()
-        .insert((fn_arn.to_owned(), "arn:aws:s3:::test-bucket".to_owned()));
+        .insert(internal_pair(fn_arn, "test-bucket"));
     let store = Arc::new(MemoryStore::default());
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
         cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
@@ -530,7 +543,7 @@ async fn delete_and_recreate_bucket_invalidates_stale_function_subscription_pres
     fn_disp
         .allowed_pairs
         .lock()
-        .insert((fn_arn.to_owned(), "arn:aws:s3:::test-bucket".to_owned()));
+        .insert(internal_pair(fn_arn, "test-bucket"));
     let dir = Arc::new(MutableBucketDirectory::new("test-bucket"));
     let store = Arc::new(MemoryStore::default());
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
@@ -562,8 +575,11 @@ async fn delete_and_recreate_bucket_invalidates_stale_function_subscription_pres
     let got = srv.get("/test-bucket?notification").await;
     assert_eq!(got.status, 200);
     let body = String::from_utf8_lossy(&got.body);
-    assert!(!body.contains(fn_arn), "stale function rule leaked on GET");
-    assert!(body.contains("arn:aws:sqs:us-east-1:root:events"));
+    assert!(
+        !body.contains(":function:thumb"),
+        "stale function rule leaked on GET"
+    );
+    assert!(body.contains("arn:aws:sqs:us-east-1:000000000000:events"));
 
     // Writing to the recreated bucket must NOT invoke the deleted bucket's Function trigger,
     // while existing SQS behavior is preserved.
@@ -595,7 +611,7 @@ async fn unverified_bucket_ownership_rejects_validation_and_skips_write_notifica
     fn_disp
         .allowed_pairs
         .lock()
-        .insert((fn_arn.to_owned(), "arn:aws:s3:::test-bucket".to_owned()));
+        .insert(internal_pair(fn_arn, "test-bucket"));
     let dir = Arc::new(MutableBucketDirectory::new("test-bucket"));
     let store = Arc::new(MemoryStore::default());
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
@@ -899,7 +915,7 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
     );
     let queued = dispatcher.invocation_queue.lock().clone();
     assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0].0, fn_arn);
+    assert_eq!(queued[0].0, internal_pair(fn_arn, "allowed-bucket").0);
     let rec = &queued[0].1["Records"][0];
     assert_eq!(rec["eventVersion"], "2.1");
     assert_eq!(rec["eventName"], "ObjectCreated:Put");

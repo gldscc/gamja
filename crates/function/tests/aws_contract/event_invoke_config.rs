@@ -175,31 +175,31 @@ async fn event_invoke_config_iam_classification_matches_aws_actions() {
             Method::PUT,
             "/2019-09-25/functions/fn/event-invoke-config?Qualifier=prod",
             action::PUT_FUNCTION_EVENT_INVOKE_CONFIG,
-            "arn:aws:lambda:us-east-1:acme:function:fn:prod",
+            "arn:gamja:function:us-east-1:acme:function:fn:prod",
         ),
         (
             Method::GET,
             "/2019-09-25/functions/fn/event-invoke-config",
             action::GET_FUNCTION_EVENT_INVOKE_CONFIG,
-            "arn:aws:lambda:us-east-1:acme:function:fn",
+            "arn:gamja:function:us-east-1:acme:function:fn",
         ),
         (
             Method::POST,
             "/2019-09-25/functions/fn/event-invoke-config?Qualifier=1",
             action::UPDATE_FUNCTION_EVENT_INVOKE_CONFIG,
-            "arn:aws:lambda:us-east-1:acme:function:fn:1",
+            "arn:gamja:function:us-east-1:acme:function:fn:1",
         ),
         (
             Method::DELETE,
             "/2019-09-25/functions/fn/event-invoke-config",
             action::DELETE_FUNCTION_EVENT_INVOKE_CONFIG,
-            "arn:aws:lambda:us-east-1:acme:function:fn",
+            "arn:gamja:function:us-east-1:acme:function:fn",
         ),
         (
             Method::GET,
             "/2019-09-25/functions/fn/event-invoke-config/list",
             action::LIST_FUNCTION_EVENT_INVOKE_CONFIGS,
-            "arn:aws:lambda:us-east-1:acme:function:fn",
+            "arn:gamja:function:us-east-1:acme:function:fn",
         ),
     ];
     for (method, uri, expected_action, expected_arn) in cases {

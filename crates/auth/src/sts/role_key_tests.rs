@@ -1,12 +1,17 @@
 //! Regression: STS sessions are keyed by the canonical `arn:gamja:iam::{ns}:role/{name}` role ARN,
 //! so a role update/deletion invalidates sessions issued from every partition/account spelling.
 
-use super::{AssumeRoleRequest, build_assumed_role_arn, canonical_session_role_arn};
+use super::{
+    AssumeRoleRequest, build_assumed_role_arn, build_caller_identity_arn, caller_user_arn,
+    canonical_session_role_arn, parse_role_account_and_name,
+};
 use crate::{
     Authority,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    sts::{SigningCredential, SigningSession, SigningSessionPayload},
     test_support::{loopback_cfg, mem_tables, signed_sts_headers},
 };
+use std::sync::Arc;
 
 const CANONICAL_ROLE: &str = "arn:gamja:iam::root:role/lambda-exec";
 const ROLE_SPELLINGS: [&str; 4] = [
@@ -73,8 +78,274 @@ fn canonical_session_role_arn_normalizes_every_partition_and_account_spelling() 
         assert!(canonical_session_role_arn(invalid).is_err(), "{invalid}");
     }
     assert_eq!(
-        build_assumed_role_arn("arn:aws:iam::000000000000:role/lambda-exec", "s1"),
+        build_assumed_role_arn("arn:aws:iam::000000000000:role/lambda-exec", "s1").unwrap(),
         "arn:gamja:sts::root:assumed-role/lambda-exec/s1"
+    );
+}
+
+#[test]
+fn assumed_role_and_caller_identity_arns_are_canonical_internally_and_fail_closed() {
+    for spelling in ROLE_SPELLINGS {
+        assert_eq!(
+            build_assumed_role_arn(spelling, "s1").unwrap(),
+            "arn:gamja:sts::root:assumed-role/lambda-exec/s1",
+            "{spelling}"
+        );
+        assert_eq!(
+            build_caller_identity_arn("", spelling, Some("s1"), "u").unwrap(),
+            "arn:gamja:sts::root:assumed-role/lambda-exec/s1",
+            "{spelling}"
+        );
+        assert_eq!(
+            build_caller_identity_arn("", spelling, None, "u").unwrap(),
+            CANONICAL_ROLE,
+            "{spelling}"
+        );
+    }
+    // Malformed, wrong-service, and foreign-partition role ARNs never fall back to the raw input.
+    for invalid in [
+        "not-an-arn",
+        "arn:aws:s3:::bucket/role/x",
+        "arn:aws:iam::root:user/alice",
+        "arn:other:iam::root:role/x",
+        "arn:aws:iam::root:role/../x",
+    ] {
+        assert!(build_assumed_role_arn(invalid, "s1").is_err(), "{invalid}");
+        assert!(
+            build_caller_identity_arn("", invalid, Some("s1"), "u").is_err(),
+            "{invalid}"
+        );
+        assert!(
+            build_caller_identity_arn("", invalid, None, "u").is_err(),
+            "{invalid}"
+        );
+        assert_eq!(
+            parse_role_account_and_name(invalid),
+            (None, None),
+            "{invalid}"
+        );
+    }
+    // Static-key / user callers: canonical internally, AWS partition only on the STS wire.
+    assert_eq!(
+        build_caller_identity_arn("000000000000", "", None, "AKIA1").unwrap(),
+        "arn:gamja:iam::root:user/AKIA1"
+    );
+    assert_eq!(
+        build_caller_identity_arn("", "", None, "AKIA1").unwrap(),
+        "arn:gamja:iam::root:user/AKIA1"
+    );
+    assert_eq!(
+        caller_user_arn("tenant-a", "AKIA2").to_gamja_arn(),
+        "arn:gamja:iam::tenant-a:user/AKIA2"
+    );
+    assert_eq!(
+        caller_user_arn("", "AKIA1").to_aws_arn(),
+        "arn:aws:iam::000000000000:user/AKIA1"
+    );
+    // Role account/name extraction preserves the requested account spelling in either partition.
+    assert_eq!(
+        parse_role_account_and_name("arn:gamja:iam::tenant-a:role/path/reader"),
+        (Some("tenant-a".to_owned()), Some("reader".to_owned()))
+    );
+    assert_eq!(
+        parse_role_account_and_name("arn:aws:iam::000000000000:role/reader"),
+        (Some("000000000000".to_owned()), Some("reader".to_owned()))
+    );
+}
+
+fn signing_session(role: &str, session: Option<&str>, wire: Option<&str>) -> SigningSession {
+    SigningSession {
+        credential: SigningCredential {
+            secret_key: contracts::SecretString::new("test"),
+            session_token: None,
+            expires_at: None,
+            principal: "test".into(),
+        },
+        payload: Arc::new(SigningSessionPayload {
+            inline_policy_json: None,
+            session_policy_json: None,
+            identity: None,
+            authz_principal: None,
+            chain_depth: 0,
+            role_arn: role.into(),
+            wire_caller_arn: wire.map(str::to_owned),
+            account_id: "000000000000".into(),
+            user_id: "test-user".into(),
+            session_name: session.map(str::to_owned),
+            email_verified: None,
+        }),
+        authorizer: None,
+        quarantine: Arc::new(contracts::QuarantineSet::default()),
+    }
+}
+
+#[test]
+fn signing_identity_is_independent_of_validated_wire_presentation() {
+    let canonical = "arn:gamja:sts::root:assumed-role/lambda-exec/s1";
+    let wire = "arn:aws:sts::000000000000:assumed-role/lambda-exec/s1";
+    let cached = signing_session(CANONICAL_ROLE, Some("s1"), Some(wire));
+    assert_eq!(cached.caller_arn().unwrap(), canonical);
+    assert_eq!(cached.caller_identity_wire_arn().unwrap(), wire);
+
+    for role in ROLE_SPELLINGS {
+        let no_session = signing_session(role, None, None);
+        assert_eq!(no_session.caller_arn().unwrap(), CANONICAL_ROLE);
+        assert_eq!(no_session.caller_identity_wire_arn().unwrap(), role);
+    }
+    for session in [
+        signing_session("not-a-role", None, None),
+        signing_session("not-a-role", Some("s1"), Some(wire)),
+        signing_session("", Some("s1"), Some(wire)),
+        signing_session(CANONICAL_ROLE, Some(""), Some(wire)),
+    ] {
+        assert!(session.caller_arn().is_err());
+        assert!(session.caller_identity_wire_arn().is_err());
+    }
+    for invalid_wire in [
+        "not-an-arn",
+        "arn:aws:sts::acme:assumed-role/lambda-exec/s1",
+    ] {
+        let session = signing_session(CANONICAL_ROLE, Some("s1"), Some(invalid_wire));
+        assert_eq!(session.caller_arn().unwrap(), canonical);
+        assert!(session.caller_identity_wire_arn().is_err());
+    }
+    let missing_wire = signing_session(CANONICAL_ROLE, Some("s1"), None);
+    assert_eq!(missing_wire.caller_arn().unwrap(), canonical);
+    assert!(missing_wire.caller_identity_wire_arn().is_err());
+}
+
+#[tokio::test]
+async fn issuance_and_both_caller_identity_accessors_share_sts_validation() {
+    use crate::{
+        identity::{Identity, IdentityProvider},
+        sts::{Issued, token::CREDENTIAL_PREFIX},
+    };
+    use contracts::authz::parse_arn;
+
+    let auth = Authority::new(mem_tables(), loopback_cfg()).await.unwrap();
+    seed_lambda_role(&auth);
+    let max_name = "s".repeat(64);
+    let oversized_name = "s".repeat(65);
+    let role = ROLE_SPELLINGS[0];
+    let direct_issued = |role: &str, name: &str| Issued {
+        identity: Identity {
+            provider: IdentityProvider::Local,
+            issuer: "lambda.amazonaws.com".into(),
+            subject: "test-subject".into(),
+            ..Identity::default()
+        },
+        role_arn: role.into(),
+        wire_role: None,
+        principal_id: None,
+        session_name: name.into(),
+        expires: crate::now().unwrap() + 900,
+        revoked: false,
+        inline_policy_json: None,
+        session_policy_json: None,
+        chain_depth: 0,
+        revocation_epoch: None,
+        email_verified: None,
+    };
+    for (name, valid) in [
+        ("ab", true),
+        ("a_+=,.@-9", true),
+        ("a..b", true),
+        (max_name.as_str(), true),
+        ("", false),
+        (".", false),
+        ("..", false),
+        ("a/../b", false),
+        ("a//b", false),
+        ("a/.", false),
+        ("a/b", false),
+        ("a", false),
+        ("bad name", false),
+        ("bad\nname", false),
+        (oversized_name.as_str(), false),
+    ] {
+        let canonical = format!("arn:gamja:sts::root:assumed-role/lambda-exec/{name}");
+        let wire = format!("arn:aws:sts::000000000000:assumed-role/lambda-exec/{name}");
+        let cached = signing_session(CANONICAL_ROLE, Some(name), Some(&wire));
+        assert_eq!(cached.caller_arn().is_ok(), valid, "{name:?}");
+        assert_eq!(cached.caller_identity_wire_arn().is_ok(), valid, "{name:?}");
+
+        let before = auth
+            .records
+            .list(CREDENTIAL_PREFIX, None, 128)
+            .unwrap()
+            .keys;
+        let issued = auth
+            .assume_role_as_service(
+                "lambda.amazonaws.com",
+                AssumeRoleRequest {
+                    role_arn: role,
+                    role_session_name: name,
+                    duration_seconds: Some(900),
+                    ..AssumeRoleRequest::default()
+                },
+            )
+            .await;
+        if valid {
+            let issued = issued.unwrap();
+            assert_eq!(issued.assumed_role_arn, wire);
+            let session = auth
+                .signing_session(&issued.credentials.access_key_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(session.caller_arn().unwrap(), canonical);
+            assert_eq!(session.caller_identity_wire_arn().unwrap(), wire);
+            assert_eq!(parse_arn(&wire).unwrap().to_gamja_arn(), canonical);
+        } else {
+            assert!(
+                matches!(issued, Err(model::Error::InvalidArgument(_))),
+                "{name:?}"
+            );
+            // The shared persistence boundary must independently reject invalid identity
+            // inputs, even if a caller bypasses its entry point preflight.
+            let direct = auth
+                .persist_issued_credentials(direct_issued(role, name))
+                .await;
+            assert!(
+                matches!(direct, Err(model::Error::InvalidArgument(_))),
+                "{name:?}"
+            );
+            assert_eq!(
+                auth.records
+                    .list(CREDENTIAL_PREFIX, None, 128)
+                    .unwrap()
+                    .keys,
+                before
+            );
+        }
+    }
+
+    // Name and IAM role validate individually, but the complete session ARN exceeds
+    // the canonical parser limit. Neither accessor nor persistence may accept it.
+    let huge_role_name = "r".repeat(4050);
+    let huge_role = format!("arn:gamja:iam::root:role/{huge_role_name}");
+    let huge_session = format!("arn:gamja:sts::root:assumed-role/{huge_role_name}/{max_name}");
+    assert!(parse_arn(&huge_role).is_ok());
+    assert!(contracts::authz::validate_sts_session_name(&max_name).is_ok());
+    assert!(parse_arn(&huge_session).is_err());
+    let cached = signing_session(&huge_role, Some(&max_name), Some(&huge_session));
+    assert!(cached.caller_arn().is_err());
+    assert!(cached.caller_identity_wire_arn().is_err());
+    let before = auth
+        .records
+        .list(CREDENTIAL_PREFIX, None, 128)
+        .unwrap()
+        .keys;
+    let direct = auth
+        .persist_issued_credentials(direct_issued(&huge_role, &max_name))
+        .await;
+    assert!(matches!(direct, Err(model::Error::InvalidArgument(_))));
+    assert_eq!(
+        auth.records
+            .list(CREDENTIAL_PREFIX, None, 128)
+            .unwrap()
+            .keys,
+        before
     );
 }
 
@@ -114,6 +385,14 @@ async fn role_invalidation_evicts_sessions_issued_from_all_four_role_arn_spellin
             .unwrap()
             .expect("issued session must resolve");
         assert_eq!(session.role_arn(), CANONICAL_ROLE, "{spelling}");
+        assert_eq!(
+            session.caller_arn().unwrap(),
+            "arn:gamja:sts::root:assumed-role/lambda-exec/inv-1"
+        );
+        assert_eq!(
+            session.caller_identity_wire_arn().unwrap(),
+            assumed.assumed_role_arn
+        );
         assert!(
             session
                 .allows("s3:GetObject", "arn:gamja:s3:::allowed-bucket/a.txt")

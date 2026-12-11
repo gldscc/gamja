@@ -92,7 +92,7 @@ fn classify_extracts_s3_code_arn_and_validates_dto_exclusivity() {
     assert_eq!(create.authorization().pass_role_arn.as_deref(), Some(ROLE));
     assert_eq!(
         create.authorization().s3_code_arn.as_deref(),
-        Some("arn:aws:s3:::deploy-bucket/releases/v1/fn.zip")
+        Some("arn:gamja:s3:::deploy-bucket/releases/v1/fn.zip")
     );
 
     let update = classify_request(
@@ -111,7 +111,7 @@ fn classify_extracts_s3_code_arn_and_validates_dto_exclusivity() {
     assert_eq!(update.authorization().action, "lambda:UpdateFunctionCode");
     assert_eq!(
         update.authorization().s3_code_arn.as_deref(),
-        Some("arn:aws:s3:::deploy-bucket/releases/v2/fn.zip")
+        Some("arn:gamja:s3:::deploy-bucket/releases/v2/fn.zip")
     );
 
     let zip_create = classify_request(
@@ -286,7 +286,7 @@ async fn s3_code_create_update_publish_and_error_handling() {
         |authz| async move {
             assert_eq!(
                 authz.s3_code_arn.as_deref(),
-                Some("arn:aws:s3:::code-bucket/v1.zip")
+                Some("arn:gamja:s3:::code-bucket/v1.zip")
             );
             Ok(())
         },
@@ -328,7 +328,7 @@ async fn s3_code_create_update_publish_and_error_handling() {
         |authz| async move {
             assert_eq!(
                 authz.s3_code_arn.as_deref(),
-                Some("arn:aws:s3:::code-bucket/v2.zip")
+                Some("arn:gamja:s3:::code-bucket/v2.zip")
             );
             Ok(())
         },

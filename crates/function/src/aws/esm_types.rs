@@ -4,9 +4,9 @@ use super::error::{FunctionError, FunctionResult};
 use crate::esm::record::{
     EventSourceMappingRecord, FunctionResponseType, MAX_ESM_BATCH_SIZE,
     MAX_ESM_BATCHING_WINDOW_SECS, MAX_ESM_MAX_CONCURRENCY, MIN_ESM_BATCH_SIZE,
-    MIN_ESM_MAX_CONCURRENCY,
+    MIN_ESM_MAX_CONCURRENCY, scoped_queue_arn,
 };
-use contracts::sqs::{is_system_queue, parse_queue_arn};
+use contracts::authz::Arn;
 use serde::{Deserialize, Serialize};
 
 /// Scaling configuration for an Event Source Mapping.
@@ -72,12 +72,21 @@ pub struct EventSourceMappingConfiguration {
 }
 
 impl EventSourceMappingConfiguration {
-    pub fn from_record(region: &str, record: EventSourceMappingRecord) -> Self {
-        let arn = esm_arn(region, &record.namespace, &record.uuid);
-        Self {
+    /// Render a stored ESM record on the AWS Lambda wire.
+    ///
+    /// Stored ARNs are canonical `arn:gamja:` (records written before #634 carry `arn:aws:`);
+    /// both are parsed and checked against the record and serving region before rendering.
+    pub fn from_record(region: &str, record: EventSourceMappingRecord) -> FunctionResult<Self> {
+        let arn = Arn::function_event_source_mapping(region, &record.namespace, &record.uuid)
+            .to_aws_arn();
+        let (source, target) = record.parsed_arns()?;
+        if target.region != region {
+            return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
+        }
+        Ok(Self {
             uuid: record.uuid,
-            event_source_arn: record.event_source_arn,
-            function_arn: record.function_arn,
+            event_source_arn: source.to_aws_arn(),
+            function_arn: target.to_aws_arn(),
             batch_size: record.batch_size,
             maximum_batching_window_in_seconds: record.maximum_batching_window_in_seconds,
             state: record.state.as_str().to_owned(),
@@ -89,7 +98,7 @@ impl EventSourceMappingConfiguration {
                 maximum_concurrency: Some(n),
             }),
             event_source_mapping_arn: arn,
-        }
+        })
     }
 }
 
@@ -99,11 +108,6 @@ pub struct ListEventSourceMappingsResponse {
     pub event_source_mappings: Vec<EventSourceMappingConfiguration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_marker: Option<String>,
-}
-
-/// Canonical AWS Lambda Event Source Mapping ARN.
-pub fn esm_arn(region: &str, namespace: &str, uuid: &str) -> String {
-    format!("arn:aws:lambda:{region}:{namespace}:event-source-mapping:{uuid}")
 }
 
 /// Validate an ESM UUID path/marker identifier.
@@ -128,27 +132,7 @@ pub fn validate_sqs_event_source_arn(
     region: &str,
     namespace: &str,
 ) -> FunctionResult<String> {
-    let (arn_region, arn_ns, queue_name) = parse_queue_arn(raw).map_err(|_| {
-        FunctionError::invalid(
-            "Invalid EventSourceArn: only Gamja SQS queue ARNs (arn:aws:sqs:{region}:{account}:{queue}) are supported",
-        )
-    })?;
-    if arn_region != region || arn_ns != namespace {
-        return Err(FunctionError::invalid(
-            "EventSourceArn must belong to the caller's region and namespace",
-        ));
-    }
-    if is_system_queue(&arn_ns, &queue_name) {
-        return Err(FunctionError::invalid(
-            "EventSourceArn cannot reference an internal Gamja system queue",
-        ));
-    }
-    // `EventSourceArn` is echoed on the AWS Lambda wire.
-    Ok(contracts::sqs::queue_aws_arn(
-        &arn_region,
-        &arn_ns,
-        &queue_name,
-    ))
+    Ok(scoped_queue_arn(raw, region, namespace)?.to_gamja_arn())
 }
 
 /// Validate `BatchSize`, `MaximumBatchingWindowInSeconds`, and `ScalingConfig.MaximumConcurrency`.

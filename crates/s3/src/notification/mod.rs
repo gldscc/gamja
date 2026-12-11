@@ -194,7 +194,7 @@ pub(crate) async fn get_bucket_notification_configuration(
         cfg.function_configurations
             .retain(|r| r.bucket_generation.is_some() && r.bucket_generation == current_gen);
     }
-    Ok(S3Response::new(wire::to_s3s_output(&cfg)))
+    Ok(S3Response::new(wire::to_s3s_output(&cfg)?))
 }
 
 pub(crate) async fn put_bucket_notification_configuration(
@@ -208,12 +208,8 @@ pub(crate) async fn put_bucket_notification_configuration(
             "Bucket notification configuration store is not configured"
         ));
     };
+    // Destination ARNs are canonicalized (or rejected) by `wire::from_s3s_input`.
     let mut cfg = wire::from_s3s_input(&req.input.notification_configuration)?;
-    for rule in &cfg.queue_configurations {
-        contracts::sqs::parse_queue_arn(&rule.queue_arn).map_err(|e| {
-            s3s::S3Error::with_message(s3s::S3ErrorCode::InvalidArgument, e.message)
-        })?;
-    }
     if !cfg.function_configurations.is_empty() {
         let Some(dispatcher) = &gateway.state.config.security.function_dispatcher else {
             return Err(s3s::S3Error::with_message(
@@ -238,13 +234,12 @@ pub(crate) async fn put_bucket_notification_configuration(
                 ));
             }
         };
-        let bucket_arn = format!("arn:aws:s3:::{}", req.input.bucket);
+        let bucket_arn = contracts::authz::Arn::s3_bucket(&req.input.bucket).to_gamja_arn();
         for rule in &mut cfg.function_configurations {
-            if !rule.function_arn.starts_with("arn:")
-                || dispatcher
-                    .validate_s3_trigger(&rule.function_arn, &bucket_arn, &verified.owner_namespace)
-                    .await
-                    .is_err()
+            if dispatcher
+                .validate_s3_trigger(&rule.function_arn, &bucket_arn, &verified.owner_namespace)
+                .await
+                .is_err()
             {
                 return Err(s3s::S3Error::with_message(
                     s3s::S3ErrorCode::InvalidArgument,
@@ -362,7 +357,7 @@ pub(crate) async fn emit_object_event(
                 return;
             }
         };
-        let bucket_arn = format!("arn:aws:s3:::{bucket}");
+        let bucket_arn = contracts::authz::Arn::s3_bucket(bucket).to_gamja_arn();
         for rule in cfg.function_configurations {
             if rule.bucket_generation.as_deref() != Some(verified.bucket_generation.as_str()) {
                 continue;

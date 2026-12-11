@@ -8,6 +8,23 @@ fn has_unsafe_path_segments(path: &str) -> bool {
         .any(|seg| matches!(seg, "" | "." | "..") || seg.chars().any(char::is_control))
 }
 
+/// Validate a credential-issued STS RoleSessionName. Generic ARN resources also
+/// represent non-credential principals, so only issued credentials require the
+/// AWS 2..=64 byte alphabet in addition to the shared ARN path-segment rules.
+pub fn validate_sts_session_name(session_name: &str) -> Result<()> {
+    if !(2..=64).contains(&session_name.len())
+        || !session_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_+=,.@-".contains(&b))
+        || has_unsafe_path_segments(session_name)
+    {
+        return Err(Error::InvalidArgument(
+            "invalid STS duration or role session name".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate the resource segment of an ARN according to its canonical service.
 pub(super) fn validate_resource_by_service(
     service: &str,
@@ -22,6 +39,10 @@ pub(super) fn validate_resource_by_service(
             if let Some(role) = resource.strip_prefix("role/") {
                 if role.is_empty() || has_unsafe_path_segments(role) {
                     return Err(Error::InvalidArgument("invalid IAM role ARN".into()));
+                }
+            } else if let Some(user) = resource.strip_prefix("user/") {
+                if user.is_empty() || has_unsafe_path_segments(user) {
+                    return Err(Error::InvalidArgument("invalid IAM user ARN".into()));
                 }
             } else if let Some(key) = resource.strip_prefix("static/") {
                 if namespace != "root" || key.is_empty() || key.contains('/') {
@@ -268,9 +289,22 @@ pub(super) fn validate_resource_by_service(
             }
         }
         "function" => {
+            if let Some(uuid) = resource.strip_prefix("event-source-mapping:") {
+                if uuid.is_empty()
+                    || uuid.len() > 128
+                    || !uuid
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return Err(Error::InvalidArgument(
+                        "invalid Function/Lambda event source mapping ARN".into(),
+                    ));
+                }
+                return Ok(());
+            }
             let Some(tail) = resource.strip_prefix("function:") else {
                 return Err(Error::InvalidArgument(
-                    "Function/Lambda ARN requires function:<name>[:<qualifier>]".into(),
+                    "Function/Lambda ARN requires function:<name>[:<qualifier>] or event-source-mapping:<uuid>".into(),
                 ));
             };
             let (name, qualifier) = match tail.split_once(':') {

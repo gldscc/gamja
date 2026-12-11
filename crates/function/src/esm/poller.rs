@@ -21,7 +21,7 @@ pub enum PollOutcome {
 /// Source-agnostic pull poller supervised by [`crate::esm::EsmSupervisor`].
 #[async_trait]
 pub trait EventSourcePoller: Send + Sync + 'static {
-    /// Whether this poller handles `event_source_arn` (e.g. `arn:aws:sqs:...`).
+    /// Whether this poller handles `event_source_arn` (e.g. `arn:gamja:sqs:...`).
     fn supports(&self, event_source_arn: &str) -> bool;
 
     /// Execute one poll-invoke-settle cycle for `mapping`, respecting `cancel`.

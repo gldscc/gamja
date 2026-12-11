@@ -6,7 +6,9 @@ use function::{
 use http::Method;
 use serde_json::{Value, json};
 
-const FN_ARN: &str = "arn:aws:lambda:us-east-1:acme:function:fn";
+/// Canonical internal authz resource for `fn`; requests may still name the AWS wire form.
+const FN_ARN: &str = "arn:gamja:function:us-east-1:acme:function:fn";
+const WIRE_FN_ARN: &str = "arn:aws:lambda:us-east-1:acme:function:fn";
 
 fn authorization(method: Method, uri: &str, body: Value) -> RouteAuthorization {
     classify_request(&request(method, uri, body), REGION, NS)
@@ -133,7 +135,10 @@ fn every_route_maps_to_its_iam_action_resource_and_pass_role() {
     for uri in [FUNCTIONS.to_owned(), format!("{FUNCTIONS}/")] {
         let got = authorization(Method::GET, &uri, Value::Null);
         assert_eq!(got.action, "lambda:ListFunctions");
-        assert_eq!(got.resource_arn, "arn:aws:lambda:us-east-1:acme:function:*");
+        assert_eq!(
+            got.resource_arn,
+            "arn:gamja:function:us-east-1:acme:function:*"
+        );
     }
 }
 
@@ -160,6 +165,7 @@ fn function_references_accept_names_and_arns_in_scope_only() {
         "fn:prod",
         "acme:function:fn:prod",
         &format!("{FN_ARN}:prod"),
+        &format!("{WIRE_FN_ARN}:prod"),
     ] {
         let uri = format!("{FUNCTIONS}/{reference}/invocations");
         let got = authorization(Method::POST, &uri, Value::Null);
@@ -174,6 +180,10 @@ fn function_references_accept_names_and_arns_in_scope_only() {
     assert_eq!(rejection(Method::GET, &repeated, Value::Null).status(), 400);
     for (reference, status) in [
         ("arn:aws:lambda:us-east-1:other:function:fn", 403),
+        ("arn:gamja:function:us-east-1:other:function:fn", 403),
+        ("arn:gamja:function:eu-west-1:acme:function:fn", 404),
+        ("arn:gamja:sqs:us-east-1:acme:fn", 400),
+        ("arn:aws:lambda:us-east-1:acme:layer:fn", 400),
         ("other:function:fn", 403),
         ("arn:aws:lambda:eu-west-1:acme:function:fn", 404),
         ("arn:aws:s3:::bucket", 400),
