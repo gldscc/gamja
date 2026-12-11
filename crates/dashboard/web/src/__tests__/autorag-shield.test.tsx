@@ -4,7 +4,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ShieldSection } from '@/components/admin/ShieldSection';
 import {
   DEFAULT_SHIELD_POLICY,
-  buildShieldGuardedPreview,
+  SHIELD_LOCAL_ACK_TIMEOUT_MS,
+  buildShieldLocalAcknowledgement,
   normalizeShieldPolicy,
   parseExemptList,
 } from '@/components/admin/shield/shieldTypes';
@@ -573,7 +574,7 @@ describe('ShieldSection & shieldTypes helpers', () => {
     vi.clearAllMocks();
   });
 
-  it('parseExemptList deduplicates comma/newline entries, normalizeShieldPolicy fills arrays, and buildShieldGuardedPreview builds previews', () => {
+  it('parseExemptList deduplicates comma/newline entries, normalizeShieldPolicy fills arrays, and buildShieldLocalAcknowledgement builds local-only acknowledgements', () => {
     expect(parseExemptList(' svc:a, svc:b\nsvc:a ,  , svc:c\n')).toEqual([
       'svc:a',
       'svc:b',
@@ -588,7 +589,7 @@ describe('ShieldSection & shieldTypes helpers', () => {
     expect(normalized.exempt_principals).toEqual([]);
     expect(normalized.exempt_buckets).toEqual([]);
 
-    expect(buildShieldGuardedPreview(null)).toBeNull();
+    expect(buildShieldLocalAcknowledgement(null)).toBeNull();
 
     const lock: WormLockRecord = {
       lock_id: 'lock-99',
@@ -602,9 +603,15 @@ describe('ShieldSection & shieldTypes helpers', () => {
       principal_id: 'user:eve',
       sealed_by: 'engine',
     };
-    const restorePrev = buildShieldGuardedPreview({ kind: 'restore_worm', lock });
-    expect(restorePrev?.action).toBe('RestoreWormSnapshot');
-    expect(restorePrev?.expected_confirmation).toBe('lock-99');
+    const restoreAck = buildShieldLocalAcknowledgement({ kind: 'restore_worm', lock });
+    expect(restoreAck?.action).toBe('RestoreWormSnapshot');
+    expect(restoreAck?.target).toBe('lock-99');
+    expect(restoreAck?.expectedText).toBe('lock-99');
+    expect(restoreAck?.localTimeoutMs).toBe(SHIELD_LOCAL_ACK_TIMEOUT_MS);
+    expect(restoreAck).not.toHaveProperty('confirmation_digest');
+    expect(restoreAck).not.toHaveProperty('confirmation_token');
+    expect(restoreAck).not.toHaveProperty('expires_at');
+    expect(restoreAck).not.toHaveProperty('ttl_seconds');
 
     const principal: QuarantinedPrincipal = {
       principal_id: 'user:eve',
@@ -614,9 +621,15 @@ describe('ShieldSection & shieldTypes helpers', () => {
       quarantined_at_ms: 1_700_000_000_000,
       quarantined_by: 'engine',
     };
-    const releasePrev = buildShieldGuardedPreview({ kind: 'release_quarantine', principal });
-    expect(releasePrev?.action).toBe('UnquarantinePrincipal');
-    expect(releasePrev?.expected_confirmation).toBe('user:eve');
+    const releaseAck = buildShieldLocalAcknowledgement({ kind: 'release_quarantine', principal });
+    expect(releaseAck?.action).toBe('UnquarantinePrincipal');
+    expect(releaseAck?.target).toBe('user:eve');
+    expect(releaseAck?.expectedText).toBe('user:eve');
+    expect(releaseAck?.localTimeoutMs).toBe(SHIELD_LOCAL_ACK_TIMEOUT_MS);
+    expect(releaseAck).not.toHaveProperty('confirmation_digest');
+    expect(releaseAck).not.toHaveProperty('confirmation_token');
+    expect(releaseAck).not.toHaveProperty('expires_at');
+    expect(releaseAck).not.toHaveProperty('ttl_seconds');
   });
 
   it('edits Shield numeric thresholds, toggles switches, and reports save error toast on failure', async () => {

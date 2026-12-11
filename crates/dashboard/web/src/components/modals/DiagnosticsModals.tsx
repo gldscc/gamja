@@ -74,14 +74,17 @@ export function DiagnosticsModals({
             }
           />
 
-          <GuardedAdminDialog
-            open={overlays.guardedOpen}
-            onOpenChange={overlays.setGuardedOpen}
-            op={overlays.pendingOp}
-            preview={overlays.pendingPreview}
-            csrfToken={session.csrf_token}
-            onExecuted={onOpExecuted}
-          />
+          {overlays.pendingOp && overlays.pendingPreview && (
+            <GuardedAdminDialog
+              kind="server_confirmation"
+              open={overlays.guardedOpen}
+              onOpenChange={overlays.setGuardedOpen}
+              op={overlays.pendingOp}
+              preview={overlays.pendingPreview}
+              csrfToken={session.csrf_token}
+              onExecuted={onOpExecuted}
+            />
+          )}
 
           <PilotWidget
             workspace="admin"

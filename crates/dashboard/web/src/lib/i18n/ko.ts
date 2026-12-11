@@ -1244,6 +1244,14 @@ export const ko = {
   'op.type_target': '확인을 위해 대상 ID를 입력하세요',
   'op.token_ttl': '확인 토큰 유효시간',
   'op.token_expired': '확인 토큰이 만료되었습니다. 창을 다시 열어 미리보기를 갱신하세요.',
+  'op.assurance_server':
+    '서버 검증 감사 미리보기입니다. 일회용 서버 확인 토큰으로 실행됩니다.',
+  'op.assurance_local':
+    '로컬 확인 전용입니다. 서버 미리보기나 확인 토큰은 발급되지 않으며 제출 시 백엔드 권한이 검증됩니다.',
+  'op.local_timeout': '로컬 확인 제한 시간',
+  'op.local_timeout_expired': '로컬 확인 시간이 만료되었습니다. 창을 다시 열어 시도하세요.',
+  'op.err_local_permission': '권한이 없습니다.',
+  'op.err_local_failed': '작업을 완료하지 못했습니다. 다시 시도하세요.',
   'tables.title': '테이블 및 벡터 엔진',
   'tables.split': '파티션 분할',
   'tables.compact': '벡터 컴팩션',

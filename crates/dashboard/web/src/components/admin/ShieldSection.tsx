@@ -3,7 +3,10 @@ import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
 import { QuarantinedPrincipalsCard } from './shield/QuarantinedPrincipalsCard';
 import { ShieldPolicyCard } from './shield/ShieldPolicyCard';
 import { ShieldSummaryCards } from './shield/ShieldSummaryCards';
-import { buildShieldGuardedPreview, type GuardedShieldAction } from './shield/shieldTypes';
+import {
+  buildShieldLocalAcknowledgement,
+  type GuardedShieldAction,
+} from './shield/shieldTypes';
 import { useShieldState } from './shield/useShieldState';
 import { WormLocksTableCard } from './shield/WormLocksTableCard';
 
@@ -27,12 +30,12 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
 
   const [pendingAction, setPendingAction] = React.useState<GuardedShieldAction | null>(null);
 
-  const guardedPreview = React.useMemo(
-    () => buildShieldGuardedPreview(pendingAction),
+  const localAcknowledgement = React.useMemo(
+    () => buildShieldLocalAcknowledgement(pendingAction),
     [pendingAction],
   );
 
-  async function handleConfirmOverride() {
+  async function handleAcknowledge() {
     if (!pendingAction) return;
     await executeGuardedAction(pendingAction);
   }
@@ -68,16 +71,21 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
         }
       />
 
-      <GuardedAdminDialog
-        open={pendingAction !== null}
-        onOpenChange={(open) => {
-          if (!open) setPendingAction(null);
-        }}
-        op={null}
-        preview={guardedPreview}
-        csrfToken={csrfToken}
-        onConfirmOverride={handleConfirmOverride}
-      />
+      {localAcknowledgement && (
+        <GuardedAdminDialog
+          kind="local_acknowledgement"
+          open
+          onOpenChange={(open) => {
+            if (!open) setPendingAction(null);
+          }}
+          action={localAcknowledgement.action}
+          target={localAcknowledgement.target}
+          impact={localAcknowledgement.impact}
+          expectedText={localAcknowledgement.expectedText}
+          localTimeoutMs={localAcknowledgement.localTimeoutMs}
+          onAcknowledge={handleAcknowledge}
+        />
+      )}
     </div>
   );
 }

@@ -1,10 +1,5 @@
 import { t } from '@/lib/i18n';
-import type {
-  AdminOpPreviewReply,
-  QuarantinedPrincipal,
-  ShieldPolicy,
-  WormLockRecord,
-} from '@/lib/types';
+import type { QuarantinedPrincipal, ShieldPolicy, WormLockRecord } from '@/lib/types';
 
 export const DEFAULT_SHIELD_POLICY: ShieldPolicy = {
   enabled: true,
@@ -19,9 +14,19 @@ export const DEFAULT_SHIELD_POLICY: ShieldPolicy = {
   exempt_buckets: [],
 };
 
+export const SHIELD_LOCAL_ACK_TIMEOUT_MS = 60_000;
+
 export type GuardedShieldAction =
   | { kind: 'restore_worm'; lock: WormLockRecord }
   | { kind: 'release_quarantine'; principal: QuarantinedPrincipal };
+
+export interface ShieldLocalAcknowledgement {
+  action: 'RestoreWormSnapshot' | 'UnquarantinePrincipal';
+  target: string;
+  impact: string;
+  expectedText: string;
+  localTimeoutMs: number;
+}
 
 export function parseExemptList(raw: string): string[] {
   const seen = new Set<string>();
@@ -44,11 +49,10 @@ export function normalizeShieldPolicy(policy: ShieldPolicy): ShieldPolicy {
   };
 }
 
-export function buildShieldGuardedPreview(
+export function buildShieldLocalAcknowledgement(
   action: GuardedShieldAction | null,
-): AdminOpPreviewReply | null {
+): ShieldLocalAcknowledgement | null {
   if (!action) return null;
-  const expiresAt = Math.floor(Date.now() / 1000) + 60;
   if (action.kind === 'restore_worm') {
     const { lock } = action;
     return {
@@ -60,11 +64,8 @@ export function buildShieldGuardedPreview(
         snapshot: lock.snapshot_id,
         gen: lock.base_generation,
       }),
-      confirmation_digest: `${lock.lock_id}:${lock.base_generation}`,
-      confirmation_token: `shield-restore-${lock.lock_id}`,
-      expected_confirmation: lock.lock_id,
-      expires_at: expiresAt,
-      ttl_seconds: 60,
+      expectedText: lock.lock_id,
+      localTimeoutMs: SHIELD_LOCAL_ACK_TIMEOUT_MS,
     };
   }
   const { principal } = action;
@@ -75,10 +76,7 @@ export function buildShieldGuardedPreview(
       principal: principal.principal_id,
       incident: principal.incident_id,
     }),
-    confirmation_digest: `${principal.principal_id}:${principal.incident_id}`,
-    confirmation_token: `shield-release-${principal.principal_id}`,
-    expected_confirmation: principal.principal_id,
-    expires_at: expiresAt,
-    ttl_seconds: 60,
+    expectedText: principal.principal_id,
+    localTimeoutMs: SHIELD_LOCAL_ACK_TIMEOUT_MS,
   };
 }

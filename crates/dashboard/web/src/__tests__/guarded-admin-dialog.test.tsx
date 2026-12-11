@@ -1,0 +1,526 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ShieldSection } from '@/components/admin/ShieldSection';
+import {
+  DEFAULT_SHIELD_POLICY,
+  SHIELD_LOCAL_ACK_TIMEOUT_MS,
+} from '@/components/admin/shield/shieldTypes';
+import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
+import {
+  GuardedAdminDialog,
+  type GuardedAdminDialogProps,
+} from '@/components/shared/GuardedAdminDialog';
+import { NotificationProvider } from '@/components/shared/notifications';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import * as api from '@/lib/api';
+import type {
+  AdminOpExecuteReply,
+  AdminOpPreviewReply,
+  ConsoleAdminOp,
+} from '@/lib/types';
+import { ADMIN_SESSION, FULL_CLUSTER_SNAPSHOT } from './fixtures';
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...actual,
+    previewAdminOp: vi.fn(),
+    executeAdminOp: vi.fn(),
+    getShieldStatus: vi.fn(),
+    restoreShieldWorm: vi.fn(),
+    unquarantineShieldPrincipal: vi.fn(),
+  };
+});
+
+const SERVER_OP: ConsoleAdminOp = {
+  action: 'node_drain',
+  target_node_id: 'node-7',
+  reason: 'operator maintenance',
+};
+
+const SERVER_PREVIEW: AdminOpPreviewReply = {
+  action: 'node_drain',
+  target: 'node-7',
+  expected_confirmation: 'node-7',
+  impact: 'Drain shards from node-7 before maintenance.',
+  confirmation_token: 'srv-token-abc123',
+  confirmation_digest: '0123456789abcdef9876543210fedcba',
+  expires_at: 0,
+  ttl_seconds: 45,
+};
+
+const SERVER_EXEC_REPLY: AdminOpExecuteReply = {
+  ok: true,
+  audit_seq: 91,
+  outcome: 'ok',
+  detail: 'Drained node-7',
+};
+
+// Compile-time type contract checks: the discriminated union makes it impossible
+// to supply server confirmation metadata on a local acknowledgement or mix branches.
+function _typeContractAssertions() {
+  const baseLocal = {
+    kind: 'local_acknowledgement' as const,
+    open: true,
+    onOpenChange: (_open: boolean) => {},
+    action: 'RestoreWormSnapshot',
+    target: 'worm-lock-42',
+    impact: 'Restore snapshot',
+    expectedText: 'worm-lock-42',
+    localTimeoutMs: SHIELD_LOCAL_ACK_TIMEOUT_MS,
+    onAcknowledge: async () => {},
+  };
+
+  const validLocal: GuardedAdminDialogProps = baseLocal;
+
+  const invalidLocalDigest: GuardedAdminDialogProps = {
+    ...baseLocal,
+    // @ts-expect-error local_acknowledgement cannot carry confirmation_digest
+    confirmation_digest: 'fabricated-digest',
+  };
+
+  const invalidLocalToken: GuardedAdminDialogProps = {
+    ...baseLocal,
+    // @ts-expect-error local_acknowledgement cannot carry confirmation_token
+    confirmation_token: 'fabricated-token',
+  };
+
+  const invalidLocalExpiry: GuardedAdminDialogProps = {
+    ...baseLocal,
+    // @ts-expect-error local_acknowledgement cannot carry server expires_at
+    expires_at: 1_900_000_000,
+  };
+
+  const invalidLocalTtl: GuardedAdminDialogProps = {
+    ...baseLocal,
+    // @ts-expect-error local_acknowledgement cannot carry server ttl_seconds
+    ttl_seconds: 60,
+  };
+
+  const invalidLocalPreview: GuardedAdminDialogProps = {
+    ...baseLocal,
+    // @ts-expect-error local_acknowledgement cannot carry AdminOpPreviewReply
+    preview: SERVER_PREVIEW,
+  };
+
+  const invalidRemovedOverride: GuardedAdminDialogProps = {
+    kind: 'server_confirmation',
+    open: true,
+    onOpenChange: (_open: boolean) => {},
+    op: SERVER_OP,
+    preview: SERVER_PREVIEW,
+    csrfToken: 'csrf-token',
+    // @ts-expect-error onConfirmOverride was removed from GuardedAdminDialogProps
+    onConfirmOverride: async () => {},
+  };
+
+  const invalidServerLocalTimeout: GuardedAdminDialogProps = {
+    kind: 'server_confirmation',
+    open: true,
+    onOpenChange: (_open: boolean) => {},
+    op: SERVER_OP,
+    preview: SERVER_PREVIEW,
+    csrfToken: 'csrf-token',
+    // @ts-expect-error server_confirmation cannot carry localTimeoutMs
+    localTimeoutMs: 60_000,
+  };
+
+  return [
+    validLocal,
+    invalidLocalDigest,
+    invalidLocalToken,
+    invalidLocalExpiry,
+    invalidLocalTtl,
+    invalidLocalPreview,
+    invalidRemovedOverride,
+    invalidServerLocalTimeout,
+  ];
+}
+void _typeContractAssertions;
+
+function DiagnosticsHarness({
+  onOpExecuted,
+}: {
+  onOpExecuted: (reply: AdminOpExecuteReply) => void;
+}) {
+  const overlays = useAdminOverlays({
+    session: ADMIN_SESSION,
+    enabled: true,
+    onToast: vi.fn(),
+  });
+
+  return (
+    <>
+      <button type="button" onClick={() => void overlays.triggerAdminOp(SERVER_OP)}>
+        Trigger drain op
+      </button>
+      <DiagnosticsModals
+        session={ADMIN_SESSION}
+        pageTitle="Overview"
+        locale="en"
+        clusterSnapshot={FULL_CLUSTER_SNAPSHOT}
+        autopilotStatus={null}
+        overlays={overlays}
+        onNavigate={vi.fn()}
+        onOpExecuted={onOpExecuted}
+        onRefreshAdminState={vi.fn()}
+      />
+    </>
+  );
+}
+
+describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.previewAdminOp).mockResolvedValue(SERVER_PREVIEW);
+    vi.mocked(api.executeAdminOp).mockResolvedValue(SERVER_EXEC_REPLY);
+    vi.mocked(api.getShieldStatus).mockResolvedValue({
+      policy: DEFAULT_SHIELD_POLICY,
+      active_worm_locks: [
+        {
+          lock_id: 'worm-lock-42',
+          scope: 'bucket:finance',
+          snapshot_id: 'pre-attack-42',
+          branch_id: null,
+          base_generation: 42,
+          retain_until_ms: 1_800_000_000_000,
+          sealed_at_ms: 1_700_000_000_000,
+          reason: 'ransomware suspected',
+          principal_id: 'user:mallory',
+          sealed_by: 'native-decision-engine',
+        },
+      ],
+      quarantined_principals: [
+        {
+          principal_id: 'user:mallory',
+          reason: 'high-entropy overwrite burst',
+          incident_id: 'inc-rw-1',
+          worm_lock_id: 'worm-lock-42',
+          quarantined_at_ms: 1_700_000_000_100,
+          quarantined_by: 'native-decision-engine',
+        },
+      ],
+      suspected_alerts_total: 1,
+    });
+    vi.mocked(api.restoreShieldWorm).mockResolvedValue({
+      restored: true,
+      lock: {
+        lock_id: 'worm-lock-42',
+        scope: 'bucket:finance',
+        snapshot_id: 'pre-attack-42',
+        branch_id: null,
+        base_generation: 42,
+        retain_until_ms: 1_800_000_000_000,
+        sealed_at_ms: 1_700_000_000_000,
+        reason: 'ransomware suspected',
+        principal_id: 'user:mallory',
+        sealed_by: 'native-decision-engine',
+      },
+      target_scope: 'bucket:finance',
+      target_generation: 42,
+      restored_at_ms: 1_700_000_010_000,
+    });
+    vi.mocked(api.unquarantineShieldPrincipal).mockResolvedValue({
+      unquarantined: true,
+      principal: {
+        principal_id: 'user:mallory',
+        reason: 'high-entropy overwrite burst',
+        incident_id: 'inc-rw-1',
+        worm_lock_id: 'worm-lock-42',
+        quarantined_at_ms: 1_700_000_000_100,
+        quarantined_by: 'native-decision-engine',
+      },
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it('renders server-backed assurance, digest, and token TTL for server_confirmation', () => {
+    render(
+      <GuardedAdminDialog
+        kind="server_confirmation"
+        open
+        onOpenChange={vi.fn()}
+        op={SERVER_OP}
+        preview={SERVER_PREVIEW}
+        csrfToken="csrf-admin"
+        onExecuted={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(
+      within(dialog).getByText(/Server-backed audited preview/i),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText('Digest')).toBeInTheDocument();
+    expect(within(dialog).getByText('0123456789abcdef...')).toBeInTheDocument();
+    expect(within(dialog).getByText('Confirmation token TTL')).toBeInTheDocument();
+    expect(within(dialog).getByText('45s')).toBeInTheDocument();
+
+    expect(within(dialog).queryByText(/Local check only/i)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('Local acknowledgement timeout')).not.toBeInTheDocument();
+  });
+
+  it('renders local-only assurance and timeout without digest or token TTL for local_acknowledgement', () => {
+    render(
+      <GuardedAdminDialog
+        kind="local_acknowledgement"
+        open
+        onOpenChange={vi.fn()}
+        action="RestoreWormSnapshot"
+        target="worm-lock-42"
+        impact="Restore bucket:finance to generation 42."
+        expectedText="worm-lock-42"
+        localTimeoutMs={SHIELD_LOCAL_ACK_TIMEOUT_MS}
+        onAcknowledge={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(within(dialog).getByText(/Local check only/i)).toBeInTheDocument();
+    expect(within(dialog).getByText('Local acknowledgement timeout')).toBeInTheDocument();
+    expect(within(dialog).getByText('60s')).toBeInTheDocument();
+
+    expect(within(dialog).queryByText(/Server-backed audited preview/i)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('Digest')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText('Confirmation token TTL')).not.toBeInTheDocument();
+  });
+
+  it('expires local_acknowledgement with local timeout messaging and blocks submission', () => {
+    vi.useFakeTimers();
+    const onAcknowledge = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <GuardedAdminDialog
+        kind="local_acknowledgement"
+        open
+        onOpenChange={vi.fn()}
+        action="RestoreWormSnapshot"
+        target="worm-lock-42"
+        impact="Restore bucket:finance to generation 42."
+        expectedText="worm-lock-42"
+        localTimeoutMs={2_000}
+        onAcknowledge={onAcknowledge}
+      />,
+    );
+
+    const dialog = screen.getByRole('alertdialog');
+    const input = within(dialog).getByPlaceholderText('worm-lock-42');
+    const executeBtn = within(dialog).getByRole('button', { name: 'Execute' });
+    fireEvent.change(input, { target: { value: 'worm-lock-42' } });
+    expect(executeBtn).toBeEnabled();
+
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+
+    expect(within(dialog).getByText('0s')).toBeInTheDocument();
+    expect(executeBtn).toBeDisabled();
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Local acknowledgement timed out. Reopen to try again.',
+    );
+    expect(within(dialog).queryByText(/Confirmation token expired/i)).not.toBeInTheDocument();
+    fireEvent.click(executeBtn);
+    expect(onAcknowledge).not.toHaveBeenCalled();
+  });
+
+  it('starts expired when localTimeoutMs is non-positive and blocks submission', () => {
+    const onAcknowledge = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <GuardedAdminDialog
+        kind="local_acknowledgement"
+        open
+        onOpenChange={vi.fn()}
+        action="RestoreWormSnapshot"
+        target="worm-lock-42"
+        impact="Restore bucket:finance to generation 42."
+        expectedText="worm-lock-42"
+        localTimeoutMs={0}
+        onAcknowledge={onAcknowledge}
+      />,
+    );
+
+    const dialog = screen.getByRole('alertdialog');
+    fireEvent.change(within(dialog).getByPlaceholderText('worm-lock-42'), {
+      target: { value: 'worm-lock-42' },
+    });
+    const executeBtn = within(dialog).getByRole('button', { name: 'Execute' });
+    expect(within(dialog).getByText('0s')).toBeInTheDocument();
+    expect(executeBtn).toBeDisabled();
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Local acknowledgement timed out. Reopen to try again.',
+    );
+    fireEvent.click(executeBtn);
+    expect(onAcknowledge).not.toHaveBeenCalled();
+  });
+
+  it('expires server_confirmation with token expiry messaging and blocks execution', () => {
+    vi.useFakeTimers();
+
+    render(
+      <GuardedAdminDialog
+        kind="server_confirmation"
+        open
+        onOpenChange={vi.fn()}
+        op={SERVER_OP}
+        preview={{ ...SERVER_PREVIEW, ttl_seconds: 2 }}
+        csrfToken="csrf-admin"
+        onExecuted={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole('alertdialog');
+    fireEvent.change(within(dialog).getByPlaceholderText('node-7'), {
+      target: { value: 'node-7' },
+    });
+    const executeBtn = within(dialog).getByRole('button', { name: 'Execute' });
+    expect(executeBtn).toBeEnabled();
+
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+
+    expect(within(dialog).getByText('0s')).toBeInTheDocument();
+    expect(executeBtn).toBeDisabled();
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Confirmation token expired. Reopen to refresh preview.',
+    );
+    expect(within(dialog).queryByText(/Local acknowledgement timed out/i)).not.toBeInTheDocument();
+    fireEvent.click(executeBtn);
+    expect(api.executeAdminOp).not.toHaveBeenCalled();
+  });
+
+  it('maps local_acknowledgement permission and server errors without referencing confirmation tokens', async () => {
+    const onOpenChange = vi.fn();
+    const onAcknowledge = vi
+      .fn()
+      .mockRejectedValueOnce(new api.ApiError(403))
+      .mockRejectedValueOnce(new api.ApiError(500));
+
+    render(
+      <GuardedAdminDialog
+        kind="local_acknowledgement"
+        open
+        onOpenChange={onOpenChange}
+        action="UnquarantinePrincipal"
+        target="user:mallory"
+        impact="Release quarantine for user:mallory."
+        expectedText="user:mallory"
+        localTimeoutMs={60_000}
+        onAcknowledge={onAcknowledge}
+      />,
+    );
+
+    const dialog = screen.getByRole('alertdialog');
+    fireEvent.change(within(dialog).getByPlaceholderText('user:mallory'), {
+      target: { value: 'user:mallory' },
+    });
+    const executeBtn = within(dialog).getByRole('button', { name: 'Execute' });
+
+    fireEvent.click(executeBtn);
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent('Permission denied.');
+    expect(within(dialog).getByRole('alert')).not.toHaveTextContent(/token/i);
+    expect(onOpenChange).not.toHaveBeenCalled();
+
+    fireEvent.click(executeBtn);
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Action failed. Please try again.',
+    );
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it('dispatch boundary: Shield calls only its action endpoint and never admin ops preview/execute', async () => {
+    render(
+      <TooltipProvider>
+        <NotificationProvider>
+          <ShieldSection csrfToken="csrf-admin" />
+        </NotificationProvider>
+      </TooltipProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Restore' }));
+    const restoreDialog = await screen.findByRole('alertdialog');
+    expect(within(restoreDialog).getByText(/Local check only/i)).toBeInTheDocument();
+    expect(within(restoreDialog).queryByText('Digest')).not.toBeInTheDocument();
+    expect(api.previewAdminOp).not.toHaveBeenCalled();
+
+    fireEvent.change(within(restoreDialog).getByPlaceholderText('worm-lock-42'), {
+      target: { value: 'worm-lock-42' },
+    });
+    fireEvent.click(within(restoreDialog).getByRole('button', { name: 'Execute' }));
+
+    await waitFor(() =>
+      expect(api.restoreShieldWorm).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          lock_id: 'worm-lock-42',
+          target_scope: 'bucket:finance',
+          target_generation: 42,
+        }),
+        'csrf-admin',
+      ),
+    );
+    expect(api.previewAdminOp).not.toHaveBeenCalled();
+    expect(api.executeAdminOp).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Release' }));
+    const releaseDialog = await screen.findByRole('alertdialog');
+    expect(within(releaseDialog).getByText(/Local check only/i)).toBeInTheDocument();
+    fireEvent.change(within(releaseDialog).getByPlaceholderText('user:mallory'), {
+      target: { value: 'user:mallory' },
+    });
+    fireEvent.click(within(releaseDialog).getByRole('button', { name: 'Execute' }));
+
+    await waitFor(() =>
+      expect(api.unquarantineShieldPrincipal).toHaveBeenCalledExactlyOnceWith(
+        'user:mallory',
+        'csrf-admin',
+      ),
+    );
+    expect(api.previewAdminOp).not.toHaveBeenCalled();
+    expect(api.executeAdminOp).not.toHaveBeenCalled();
+  });
+
+  it('dispatch boundary: Diagnostics calls previewAdminOp then executeAdminOp with backend preview token', async () => {
+    const onOpExecuted = vi.fn();
+
+    render(
+      <TooltipProvider>
+        <NotificationProvider>
+          <DiagnosticsHarness onOpExecuted={onOpExecuted} />
+        </NotificationProvider>
+      </TooltipProvider>,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Trigger drain op' }));
+    const dialog = await screen.findByRole('alertdialog');
+
+    expect(api.previewAdminOp).toHaveBeenCalledExactlyOnceWith(
+      SERVER_OP,
+      ADMIN_SESSION.csrf_token,
+    );
+    expect(within(dialog).getByText(/Server-backed audited preview/i)).toBeInTheDocument();
+    expect(within(dialog).getByText('Digest')).toBeInTheDocument();
+    expect(within(dialog).getByText('0123456789abcdef...')).toBeInTheDocument();
+
+    fireEvent.change(within(dialog).getByPlaceholderText('node-7'), {
+      target: { value: 'node-7' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Execute' }));
+
+    await waitFor(() =>
+      expect(api.executeAdminOp).toHaveBeenCalledExactlyOnceWith(
+        SERVER_OP,
+        SERVER_PREVIEW.confirmation_token,
+        'node-7',
+        ADMIN_SESSION.csrf_token,
+      ),
+    );
+    expect(onOpExecuted).toHaveBeenCalledExactlyOnceWith(SERVER_EXEC_REPLY);
+    expect(api.restoreShieldWorm).not.toHaveBeenCalled();
+    expect(api.unquarantineShieldPrincipal).not.toHaveBeenCalled();
+  });
+});
