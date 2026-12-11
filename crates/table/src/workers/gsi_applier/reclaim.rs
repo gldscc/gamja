@@ -11,12 +11,19 @@ use crate::{
         codec::{decode_cdc_from_snapshot_with_limit, release_slab_blob_tx},
         projection::{load_counters_tx, save_counters_tx},
         store_io::scan_snapshot_range,
+        stream_gen::{find_prunable_stream_gen_labels, prune_stream_gens_tx},
     },
     keys,
 };
-use contracts::table::{TableId, TableSchema, TableStreamRecord};
+use contracts::table::{TableId, TableSchema, TableStreamRecord, encoded_cdc_record_wire_bytes};
 use model::{Error, Result};
 use volume::Snapshot;
+
+/// Maximum serialized CDC record payload returned in a single `PollCdcResp` (2 MiB).
+///
+/// Stays strictly below `MAX_WIRE_FRAME_BYTES` (8 MiB) even when polling large `MODIFY`
+/// records with two 400 KiB images.
+pub(crate) const MAX_CDC_POLL_WIRE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Outcome of one bounded CDC retention reclamation step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,7 +65,15 @@ impl GsiApplier<'_> {
             high
         };
         if eligible_upper == 0 {
+            drop(snap);
             self.engine.clear_cdc_reclaim_cursor(table_id);
+            let now = (self.engine.now_ms)();
+            self.prune_expired_stream_generations(
+                table_id,
+                incarnation_fp,
+                now,
+                self.engine.cdc_retention_ms,
+            )?;
             return Ok(CdcReclaimStep::default());
         }
         let now = (self.engine.now_ms)();
@@ -128,6 +143,9 @@ impl GsiApplier<'_> {
         }
 
         if candidates.is_empty() {
+            if completed_full_pass {
+                self.prune_expired_stream_generations(table_id, incarnation_fp, now, retention)?;
+            }
             return Ok(CdcReclaimStep {
                 deleted: 0,
                 has_more: false,
@@ -170,10 +188,46 @@ impl GsiApplier<'_> {
                 .bridge
                 .after_commit(&ctx, self.engine.store.generation()?)?;
         }
+        if completed_full_pass {
+            self.prune_expired_stream_generations(table_id, incarnation_fp, now, retention)?;
+        }
         Ok(CdcReclaimStep {
             deleted,
             has_more: deleted != 0 && !completed_full_pass,
         })
+    }
+
+    fn prune_expired_stream_generations(
+        &self,
+        table_id: TableId,
+        incarnation_fp: u64,
+        now_ms: u64,
+        retention_ms: u64,
+    ) -> Result<()> {
+        let snap = self.engine.store.snapshot()?;
+        let prunable = find_prunable_stream_gen_labels(&snap, table_id, now_ms, retention_ms)?;
+        drop(snap);
+        if prunable.is_empty() {
+            return Ok(());
+        }
+        let ctx = WriteContext {
+            table_id,
+            kind: WriteOpKind::CdcAck,
+        };
+        self.engine.bridge.before_write(&ctx)?;
+        let pruned = self.engine.execute_write_tx(table_id, &ctx, |tx| {
+            let current = self.engine.get_table_schema_for_write(tx, table_id)?;
+            if current.incarnation_fingerprint() != incarnation_fp {
+                return Ok(false);
+            }
+            prune_stream_gens_tx(tx, table_id, &prunable)
+        })?;
+        if pruned {
+            self.engine
+                .bridge
+                .after_commit(&ctx, self.engine.store.generation()?)?;
+        }
+        Ok(())
     }
 }
 
@@ -191,8 +245,14 @@ pub(super) fn scan_cdc_after_snap(
     let end = keys::prefix_end(&keys::cdc_prefix(schema.id)?);
     let max_item_bytes = schema.max_item_bytes();
     let mut records = Vec::new();
+    let mut wire_bytes = 0usize;
     scan_snapshot_range(snap, &start, end.as_deref(), None, true, |_, v| {
         let rec = decode_cdc_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
+        let rec_bytes = encoded_cdc_record_wire_bytes(&rec)?;
+        if !records.is_empty() && wire_bytes.saturating_add(rec_bytes) > MAX_CDC_POLL_WIRE_BYTES {
+            return Ok(false);
+        }
+        wire_bytes = wire_bytes.saturating_add(rec_bytes);
         records.push(rec);
         Ok(records.len() < limit)
     })?;

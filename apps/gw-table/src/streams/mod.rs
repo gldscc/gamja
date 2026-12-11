@@ -9,12 +9,14 @@ mod records;
 pub(crate) mod token;
 
 #[cfg(test)]
+mod regression_tests;
+#[cfg(test)]
 mod tests;
 
 pub use projection::MAX_GET_RECORDS_BYTES;
 pub use records::{handle_get_records, handle_get_shard_iterator};
 pub use token::{
-    STREAM_ITERATOR_DOMAIN, StreamIteratorToken, decode_iterator_token, encode_iterator_token,
+    STREAM_ITERATOR_DOMAIN, StreamIteratorToken, encode_iterator_token, resolve_iterator_token,
 };
 
 use self::projection::format_sequence_number;
@@ -26,11 +28,12 @@ use crate::{
 use contracts::{
     authz::{Arn, parse_arn},
     table::{
-        PartitionId, PollCdcReq, StreamSpecification, TableName, TableSchema,
+        PartitionId, PollCdcReq, StreamGeneration, TableName, TableSchema, format_stream_label,
         is_platform_table_name,
     },
 };
 use serde_json::{Map, Value, json};
+use std::collections::BTreeSet;
 use transport::ListTablesRequest;
 
 const MAX_LIST_STREAMS_LIMIT: usize = 100;
@@ -77,13 +80,22 @@ pub fn format_shard_id(partition: PartitionId, label: &str) -> String {
     format!("{SHARD_ID_PREFIX}{:020}-{label}", partition.0)
 }
 
-/// Parse and validate a DynamoDB Stream ARN.
-pub fn parse_stream_arn(raw: &str) -> Result<ParsedStreamArn, DynamoError> {
+/// Resolve and validate a DynamoDB Stream ARN against `gateway_region`.
+///
+/// Single ARN resolver shared by `streams/authz.rs` and all Stream ARN handlers so IAM
+/// authorization and handler resolution always evaluate the exact same resource.
+pub fn resolve_stream_arn(raw: &str, gateway_region: &str) -> Result<ParsedStreamArn, DynamoError> {
     let arn = parse_arn(raw)
         .map_err(|e| DynamoError::validation(format!("invalid StreamArn '{raw}': {e}")))?;
     if arn.canonical_service() != "table" || arn.region.is_empty() {
         return Err(DynamoError::validation(format!(
             "invalid DynamoDB StreamArn '{raw}'"
+        )));
+    }
+    if arn.region != gateway_region {
+        return Err(DynamoError::validation(format!(
+            "StreamArn region '{}' does not match gateway region '{gateway_region}'",
+            arn.region
         )));
     }
     let Some(tail) = arn.resource.strip_prefix("table/") else {
@@ -104,9 +116,10 @@ pub fn parse_stream_arn(raw: &str) -> Result<ParsedStreamArn, DynamoError> {
     if label.is_empty() {
         return Err(DynamoError::validation("StreamArn label must not be empty"));
     }
-    let canonical_arn = format_canonical_stream_arn(&arn.region, &arn.namespace, table_name, label);
+    let canonical_arn =
+        format_canonical_stream_arn(gateway_region, &arn.namespace, table_name, label);
     Ok(ParsedStreamArn {
-        region: arn.region,
+        region: gateway_region.to_owned(),
         namespace: arn.namespace,
         table_name: table_name.to_owned(),
         label: label.to_owned(),
@@ -163,29 +176,49 @@ fn parse_optional_limit(body: &Value, default: usize, max: usize) -> Result<usiz
     Ok(n as usize)
 }
 
-fn require_stream_spec<'a>(
-    schema: &'a TableSchema,
+pub(super) fn resolve_generation(
+    schema: &TableSchema,
     expected_label: &str,
-) -> Result<&'a StreamSpecification, DynamoError> {
-    let Some(spec) = schema.stream_specification.as_ref() else {
-        return Err(DynamoError::not_found(format!(
-            "table '{}' does not have a stream",
-            schema.name
-        )));
-    };
-    if spec.label_ms == 0 || spec.label() != expected_label {
-        return Err(DynamoError::not_found(format!(
-            "stream '{expected_label}' not found for table '{}'",
-            schema.name
-        )));
+    generations: &[StreamGeneration],
+) -> Result<StreamGeneration, DynamoError> {
+    if let Some(found) = generations.iter().find(|g| g.label() == expected_label) {
+        found
+            .validate()
+            .map_err(DynamoErrorMapper::from_model_error)?;
+        return Ok(found.clone());
     }
-    Ok(spec)
+    if generations.is_empty()
+        && let Some(spec) = schema.stream_specification.as_ref()
+        && spec.enabled
+        && spec.label_ms != 0
+        && spec.label() == expected_label
+        && let Some(view_type) = spec.view_type
+    {
+        return Ok(StreamGeneration {
+            label_ms: spec.label_ms,
+            view_type,
+            enabled: true,
+            activation_seq: 1,
+            closure_seq: None,
+        });
+    }
+    Err(DynamoError::not_found(format!(
+        "stream '{expected_label}' not found for table '{}'",
+        schema.name
+    )))
+}
+
+pub(super) fn effective_generation_hwm(generation: &StreamGeneration, partition_hwm: u64) -> u64 {
+    generation
+        .closure_seq
+        .map_or(partition_hwm, |closure| closure.min(partition_hwm))
 }
 
 /// Handle `DynamoDBStreams_20120810.ListStreams`.
 pub fn handle_list_streams(
     body: &Value,
     control: &dyn TableControlPlane,
+    executor: &dyn PartitionExecutor,
     streams_ctx: &StreamDispatchContext<'_>,
 ) -> Result<Value, DynamoError> {
     let limit = parse_optional_limit(body, MAX_LIST_STREAMS_LIMIT, MAX_LIST_STREAMS_LIMIT)?;
@@ -247,16 +280,45 @@ pub fn handle_list_streams(
         let Some(spec) = schema.stream_specification.as_ref() else {
             continue;
         };
-        if spec.label_ms == 0 {
-            continue;
-        }
         let table_ns = control.stream_namespace(&schema.name);
         if table_ns != streams_ctx.caller_namespace {
             continue;
         }
-        let label = spec.label();
-        let arn = format_stream_arn(region, table_ns, &schema.name, &label);
-        entries.push((arn, schema.name, label));
+        let partitions: Vec<PartitionId> = match control.describe_table(&schema.name) {
+            Ok(reply) if !reply.directory.partitions.is_empty() => {
+                let mut ids: Vec<PartitionId> =
+                    reply.directory.partitions.iter().map(|p| p.id).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            }
+            Ok(_) => vec![PartitionId(1)],
+            Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException => continue,
+            Err(err) => return Err(err),
+        };
+        let mut retained_labels: BTreeSet<u64> = BTreeSet::new();
+        for partition_id in partitions {
+            let port = executor.stream_port_for_partition(schema.id, partition_id)?;
+            let meta = port
+                .poll_cdc(&PollCdcReq {
+                    table_id: schema.id,
+                    partition_id,
+                    after_sequence: u64::MAX,
+                    limit: 1,
+                })
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            for generation in meta.stream_generations {
+                retained_labels.insert(generation.label_ms);
+            }
+        }
+        if retained_labels.is_empty() && spec.enabled && spec.label_ms != 0 {
+            retained_labels.insert(spec.label_ms);
+        }
+        for label_ms in retained_labels {
+            let label = format_stream_label(label_ms);
+            let arn = format_stream_arn(region, table_ns, &schema.name, &label);
+            entries.push((arn, schema.name.clone(), label));
+        }
     }
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
@@ -302,7 +364,7 @@ pub fn handle_describe_stream(
     streams_ctx: &StreamDispatchContext<'_>,
 ) -> Result<Value, DynamoError> {
     let stream_arn_raw = require_str_field(body, "StreamArn")?;
-    let parsed = parse_stream_arn(stream_arn_raw)?;
+    let parsed = resolve_stream_arn(stream_arn_raw, control.region())?;
     if parsed.namespace != streams_ctx.caller_namespace {
         return Err(DynamoError::access_denied(
             "cross-namespace stream access is forbidden",
@@ -324,7 +386,6 @@ pub fn handle_describe_stream(
             "cross-namespace stream access is forbidden",
         ));
     }
-    let spec = require_stream_spec(schema, &parsed.label)?;
 
     let mut partitions: Vec<PartitionId> =
         reply.directory.partitions.iter().map(|p| p.id).collect();
@@ -333,6 +394,7 @@ pub fn handle_describe_stream(
     }
     partitions.sort_unstable();
     partitions.dedup();
+    let probe_partition = partitions[0];
 
     let mut all_shards: Vec<(String, PartitionId)> = partitions
         .into_iter()
@@ -350,39 +412,82 @@ pub fn handle_describe_stream(
         None
     };
 
+    let mut resolved_gen: Option<StreamGeneration> = None;
+    let mut any_enabled = false;
     let mut shards_json = Vec::with_capacity(page.len());
     for (shard_id, partition_id) in page {
         let port = executor.stream_port_for_partition(schema.id, partition_id)?;
-        let bounds = port
+        let meta = port
             .poll_cdc(&PollCdcReq {
                 table_id: schema.id,
                 partition_id,
-                after_sequence: 0,
+                after_sequence: u64::MAX,
                 limit: 1,
             })
             .map_err(DynamoErrorMapper::from_model_error)?;
-
-        let oldest_retained = bounds.records.first().map(|r| r.sequence);
-        let starting_seq = match oldest_retained {
+        let generation = resolve_generation(schema, &parsed.label, &meta.stream_generations)?;
+        any_enabled |= generation.enabled;
+        let effective_hwm = effective_generation_hwm(&generation, meta.high_watermark);
+        let oldest_in_gen = if effective_hwm >= generation.activation_seq {
+            let first = port
+                .poll_cdc(&PollCdcReq {
+                    table_id: schema.id,
+                    partition_id,
+                    after_sequence: generation.activation_seq.saturating_sub(1),
+                    limit: 1,
+                })
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            first
+                .records
+                .first()
+                .map(|r| r.sequence)
+                .filter(|&seq| seq >= generation.activation_seq && seq <= effective_hwm)
+        } else {
+            None
+        };
+        let starting_seq = match oldest_in_gen {
             Some(min_seq) => min_seq,
-            None => bounds.high_watermark.saturating_add(1),
+            None if generation.enabled => effective_hwm
+                .max(generation.activation_seq.saturating_sub(1))
+                .saturating_add(1),
+            None => generation.activation_seq,
         };
         let mut seq_range = Map::new();
         seq_range.insert(
             "StartingSequenceNumber".to_owned(),
             Value::String(format_sequence_number(starting_seq)),
         );
-        if !spec.enabled && bounds.high_watermark > 0 {
+        if let Some(closure) = generation.closure_seq {
             seq_range.insert(
                 "EndingSequenceNumber".to_owned(),
-                Value::String(format_sequence_number(bounds.high_watermark)),
+                Value::String(format_sequence_number(closure.max(starting_seq))),
             );
         }
         shards_json.push(json!({
             "ShardId": shard_id,
             "SequenceNumberRange": Value::Object(seq_range),
         }));
+        if resolved_gen.is_none() {
+            resolved_gen = Some(generation);
+        }
     }
+    let generation = match resolved_gen {
+        Some(generation) => generation,
+        None => {
+            let port = executor.stream_port_for_partition(schema.id, probe_partition)?;
+            let meta = port
+                .poll_cdc(&PollCdcReq {
+                    table_id: schema.id,
+                    partition_id: probe_partition,
+                    after_sequence: u64::MAX,
+                    limit: 1,
+                })
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            let generation = resolve_generation(schema, &parsed.label, &meta.stream_generations)?;
+            any_enabled = generation.enabled;
+            generation
+        }
+    };
 
     let mut key_schema = vec![json!({
         "AttributeName": schema.key_schema.partition_key.name,
@@ -396,7 +501,7 @@ pub fn handle_describe_stream(
     }
 
     let wire_arn = format_stream_arn(
-        control.region(),
+        &parsed.region,
         &parsed.namespace,
         &schema.name,
         &parsed.label,
@@ -406,22 +511,20 @@ pub fn handle_describe_stream(
     desc.insert("StreamLabel".to_owned(), Value::String(parsed.label));
     desc.insert(
         "StreamStatus".to_owned(),
-        Value::String(if spec.enabled { "ENABLED" } else { "DISABLED" }.to_owned()),
+        Value::String(if any_enabled { "ENABLED" } else { "DISABLED" }.to_owned()),
     );
-    if let Some(vt) = spec.view_type {
-        desc.insert(
-            "StreamViewType".to_owned(),
-            serde_json::to_value(vt).map_err(|e| {
-                DynamoError::new(
-                    DynamoErrorCode::InternalServerError,
-                    format!("failed to encode StreamViewType: {e}"),
-                )
-            })?,
-        );
-    }
+    desc.insert(
+        "StreamViewType".to_owned(),
+        serde_json::to_value(generation.view_type).map_err(|e| {
+            DynamoError::new(
+                DynamoErrorCode::InternalServerError,
+                format!("failed to encode StreamViewType: {e}"),
+            )
+        })?,
+    );
     desc.insert(
         "CreationRequestDateTime".to_owned(),
-        json!(spec.label_ms as f64 / 1000.0),
+        json!(generation.label_ms as f64 / 1000.0),
     );
     desc.insert("TableName".to_owned(), Value::String(schema.name.clone()));
     desc.insert("KeySchema".to_owned(), Value::Array(key_schema));

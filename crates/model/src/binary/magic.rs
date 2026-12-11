@@ -158,6 +158,8 @@ define_magics! {
     TableLockRecord => b"GJTL01",
     /// Table CDC record (`crates/table/src/engine/codec/tx_cdc.rs`).
     TableCdcRecord => b"GJCD01",
+    /// Table stream generation metadata (`crates/table/src/engine/stream_gen.rs`).
+    TableStreamGenerations => b"GJSG01",
     /// Table hybrid multi-vector document record (`crates/table/src/engine/hybrid/codec/multivec.rs`).
     TableMultivecDoc => b"GJMV01",
     /// Table hybrid payload document record (`crates/table/src/engine/hybrid/codec/payload.rs`).
@@ -405,7 +407,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 118);
+        assert_eq!(Magic::ALL.len(), 119);
     }
 
     #[test]

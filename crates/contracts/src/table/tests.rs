@@ -496,6 +496,7 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
                 new_image: Some(item.clone()),
             }],
             high_watermark: 11,
+            stream_generations: vec![],
         }),
         TableRpcResponse::Metrics(TableMetricsSnapshot {
             table_id: tid,

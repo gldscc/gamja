@@ -54,7 +54,7 @@ pub use codec::{
     encode_platform_rpc_request_versioned, encode_platform_rpc_response,
     encode_platform_rpc_response_versioned, encode_rpc_request, encode_rpc_request_versioned,
     encode_rpc_response, encode_rpc_response_versioned, encode_table_schema,
-    encode_transact_action_into, hash_transact_write_req,
+    encode_transact_action_into, encoded_cdc_record_wire_bytes, hash_transact_write_req,
 };
 pub use conflict::{
     ConditionCheck, PARTITION_OUT_OF_SPLIT_RANGE, TABLE_ID_CONFLICT, TableConflict,
@@ -117,15 +117,15 @@ pub use schema::{
     KeySchema, LocalSecondaryIndex, MAX_BOUNDARY_BYTES, MAX_ENSURE_PLATFORM_TABLES,
     MAX_GENERATION_FINGERPRINT_BYTES, MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE,
     MAX_MULTI_VECTOR_DIMENSION, MAX_MULTIVEC_IDX, MAX_PARTITIONS_PER_TABLE, MAX_PAYLOAD_IDX,
-    MAX_PROJECTION_ATTRS, MAX_SCHEMA_ATTR_NAME_BYTES, MAX_SPARSE_IDX, MAX_TABLE_NAME_BYTES,
-    MAX_VECTOR_DIMENSION, MAX_VECTOR_IDX, MAX_VECTOR_NLIST, MultiVectorIndexSpec,
-    PLATFORM_TABLE_PREFIX, PayloadFieldType, PayloadIndexSpec, PlatformService, Projection,
-    ProvisionedThroughput, QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode,
-    StreamSpecification, StreamViewType, TABLE_GENERATION_MAGIC, TableGeneration, TableId,
-    TableName, TableOwnership, TableSchema, TableSchemaUpdate, TableSpec, TtlSpec,
-    VectorCompression, VectorIndexSpec, allocate_table_incarnation, is_platform_table_name,
-    platform_table_arn, validate_platform_table_name, validate_table_selector,
-    validate_table_selector_str,
+    MAX_PROJECTION_ATTRS, MAX_SCHEMA_ATTR_NAME_BYTES, MAX_SPARSE_IDX, MAX_STREAM_GENERATIONS,
+    MAX_TABLE_NAME_BYTES, MAX_VECTOR_DIMENSION, MAX_VECTOR_IDX, MAX_VECTOR_NLIST,
+    MultiVectorIndexSpec, PLATFORM_TABLE_PREFIX, PayloadFieldType, PayloadIndexSpec,
+    PlatformService, Projection, ProvisionedThroughput, QuantizationKind, SparseIndexSpec,
+    SparseMetric, SparseTokenizerMode, StreamGeneration, StreamSpecification, StreamViewType,
+    TABLE_GENERATION_MAGIC, TableGeneration, TableId, TableName, TableOwnership, TableSchema,
+    TableSchemaUpdate, TableSpec, TtlSpec, VectorCompression, VectorIndexSpec,
+    allocate_table_incarnation, format_stream_label, is_platform_table_name, platform_table_arn,
+    validate_platform_table_name, validate_table_selector, validate_table_selector_str,
 };
 pub use telemetry::TableTelemetrySummary;
 pub use tkv1::{

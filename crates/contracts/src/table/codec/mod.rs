@@ -1,5 +1,6 @@
 //! Compact deterministic binary wire codecs (`GJTB01`) for internal `:7000` Table RPCs.
 
+mod cdc;
 mod hybrid;
 mod platform;
 mod req_dec;
@@ -7,6 +8,7 @@ mod req_enc;
 mod resp;
 mod schema;
 
+pub use cdc::encoded_cdc_record_wire_bytes;
 pub use platform::{
     decode_ensure_platform_tables_reply, decode_ensure_platform_tables_request,
     decode_platform_rpc_request, decode_platform_rpc_response, encode_ensure_platform_tables_reply,

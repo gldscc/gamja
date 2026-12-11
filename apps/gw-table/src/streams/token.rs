@@ -4,6 +4,7 @@
 //! master secret (`Authority::derive_domain_key(STREAM_ITERATOR_DOMAIN)`) with
 //! zero additional key material or pod-local state.
 
+use super::format_canonical_stream_arn;
 use crate::error::{DynamoError, DynamoErrorCode};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::{PartitionId, TableId};
@@ -35,9 +36,16 @@ pub struct StreamIteratorToken {
     pub issued_ms: u64,
     pub table_name: String,
     pub namespace: String,
+    pub region: String,
 }
 
 impl StreamIteratorToken {
+    /// Canonical Gamja Stream ARN authorized and resolved for this iterator.
+    #[must_use]
+    pub fn canonical_arn(&self) -> String {
+        format_canonical_stream_arn(&self.region, &self.namespace, &self.table_name, &self.label)
+    }
+
     /// Fail closed with `ExpiredIteratorException` when the iterator is older than 15 minutes.
     pub fn check_expiry(&self, now_ms: u64) -> Result<(), DynamoError> {
         if now_ms.saturating_sub(self.issued_ms) > ITERATOR_TTL_MS {
@@ -72,10 +80,14 @@ pub fn encode_iterator_token(
     key: &[u8; 32],
     token: &StreamIteratorToken,
 ) -> Result<String, DynamoError> {
-    if token.label.is_empty() || token.table_name.is_empty() || token.namespace.is_empty() {
+    if token.label.is_empty()
+        || token.table_name.is_empty()
+        || token.namespace.is_empty()
+        || token.region.is_empty()
+    {
         return Err(DynamoError::validation("invalid shard iterator metadata"));
     }
-    let mut w = BinaryWriter::with_capacity(128);
+    let mut w = BinaryWriter::with_capacity(144);
     w.write_u8(TOKEN_VERSION);
     w.write_u64_be(token.table_id.0);
     w.write_u64_be(token.partition.0);
@@ -84,6 +96,7 @@ pub fn encode_iterator_token(
     write_str(&mut w, &token.label)?;
     write_str(&mut w, &token.table_name)?;
     write_str(&mut w, &token.namespace)?;
+    write_str(&mut w, &token.region)?;
     let payload = w.into_bytes();
     let mac = hmac_sha256(key, &payload);
     Ok(format!(
@@ -94,10 +107,7 @@ pub fn encode_iterator_token(
 }
 
 /// Verify the HMAC-SHA256 tag in constant time and decode `raw` into a [`StreamIteratorToken`].
-pub fn decode_iterator_token(
-    key: &[u8; 32],
-    raw: &str,
-) -> Result<StreamIteratorToken, DynamoError> {
+fn decode_iterator_token(key: &[u8; 32], raw: &str) -> Result<StreamIteratorToken, DynamoError> {
     if raw.is_empty() || raw.len() > MAX_TOKEN_CHARS {
         return Err(DynamoError::validation("Invalid ShardIterator"));
     }
@@ -141,9 +151,10 @@ pub fn decode_iterator_token(
     let label = read_str(&mut r)?;
     let table_name = read_str(&mut r)?;
     let namespace = read_str(&mut r)?;
+    let region = read_str(&mut r)?;
     r.finish()
         .map_err(|_| DynamoError::validation("Invalid ShardIterator"))?;
-    if label.is_empty() || table_name.is_empty() || namespace.is_empty() {
+    if label.is_empty() || table_name.is_empty() || namespace.is_empty() || region.is_empty() {
         return Err(DynamoError::validation("Invalid ShardIterator"));
     }
     Ok(StreamIteratorToken {
@@ -154,5 +165,24 @@ pub fn decode_iterator_token(
         issued_ms,
         table_name,
         namespace,
+        region,
     })
+}
+
+/// Decode, authenticate, and region-validate a `ShardIterator` token against `gateway_region`.
+///
+/// Single resolver shared by `streams/authz.rs` and `handle_get_records`.
+pub fn resolve_iterator_token(
+    key: &[u8; 32],
+    raw: &str,
+    gateway_region: &str,
+) -> Result<StreamIteratorToken, DynamoError> {
+    let token = decode_iterator_token(key, raw)?;
+    if token.region != gateway_region {
+        return Err(DynamoError::validation(format!(
+            "ShardIterator region '{}' does not match gateway region '{gateway_region}'",
+            token.region
+        )));
+    }
+    Ok(token)
 }

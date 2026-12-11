@@ -5,6 +5,7 @@ mod generation_binding;
 mod gsi_batch;
 mod hybrid;
 mod split_durability;
+mod stream_generations;
 mod vector_migration;
 mod wave16b_cdc_and_split;
 mod wave18b_sentinel_rejector;

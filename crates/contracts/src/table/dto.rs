@@ -536,6 +536,8 @@ impl PollCdcReq {
 pub struct PollCdcResp {
     pub records: Vec<TableStreamRecord>,
     pub high_watermark: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stream_generations: Vec<crate::table::schema::StreamGeneration>,
 }
 
 /// Optional branch & point-in-time selector wrapping a table RPC request.

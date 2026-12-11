@@ -22,8 +22,8 @@ use contracts::{
     table::{
         AttributeValue, CdcEventKind, Item, KeyScalar, PartitionDirectorySnapshot, PartitionId,
         PartitionRange, PlatformTableClient, PollCdcReq, PollCdcResp, StreamConsumerPort,
-        StreamSpecification, StreamViewType, TableId, TableKey, TablePort, TableSchema,
-        TableSchemaUpdate, TableStreamRecord, VectorSearchPort,
+        StreamGeneration, StreamSpecification, StreamViewType, TableId, TableKey, TablePort,
+        TableSchema, TableSchemaUpdate, TableStreamRecord, VectorSearchPort,
     },
     test_support::MemTable,
 };
@@ -47,13 +47,13 @@ use transport::{
 };
 use zeroize::Zeroizing;
 
-struct ManualClock(AtomicU64);
+pub(super) struct ManualClock(AtomicU64);
 
 impl ManualClock {
-    fn new(ms: u64) -> Self {
+    pub(super) fn new(ms: u64) -> Self {
         Self(AtomicU64::new(ms))
     }
-    fn advance(&self, delta_ms: u64) {
+    pub(super) fn advance(&self, delta_ms: u64) {
         self.0.fetch_add(delta_ms, Ordering::SeqCst);
     }
 }
@@ -64,9 +64,10 @@ impl Clock for ManualClock {
     }
 }
 
-struct PartitionCdcLog {
-    records: Vec<TableStreamRecord>,
-    high_watermark: u64,
+pub(super) struct PartitionCdcLog {
+    pub(super) records: Vec<TableStreamRecord>,
+    pub(super) high_watermark: u64,
+    pub(super) generations: Vec<StreamGeneration>,
 }
 
 struct MockStreamPort {
@@ -81,6 +82,7 @@ impl StreamConsumerPort for MockStreamPort {
             return Ok(PollCdcResp {
                 records: Vec::new(),
                 high_watermark: 0,
+                stream_generations: Vec::new(),
             });
         };
         let records = log
@@ -93,34 +95,53 @@ impl StreamConsumerPort for MockStreamPort {
         Ok(PollCdcResp {
             records,
             high_watermark: log.high_watermark,
+            stream_generations: log.generations.clone(),
         })
     }
 }
 
-struct MockStreamCluster {
+pub(super) struct MockStreamCluster {
     region: String,
     tables: Mutex<BTreeMap<String, (TableSchema, PartitionDirectorySnapshot)>>,
     logs: Arc<Mutex<BTreeMap<(TableId, PartitionId), PartitionCdcLog>>>,
 }
 
 impl MockStreamCluster {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
+        Self::new_in_region("us-east-1")
+    }
+
+    pub(super) fn new_in_region(region: &str) -> Arc<Self> {
         Arc::new(Self {
-            region: "us-east-1".to_owned(),
+            region: region.to_owned(),
             tables: Mutex::new(BTreeMap::new()),
             logs: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
-    fn insert_table(&self, schema: TableSchema, partitions: Vec<u64>) {
+    pub(super) fn insert_table(&self, schema: TableSchema, partitions: Vec<u64>) {
+        let table_id = schema.id;
+        let initial_gen = schema
+            .stream_specification
+            .as_ref()
+            .filter(|s| s.enabled)
+            .and_then(|s| {
+                s.view_type.map(|vt| StreamGeneration {
+                    label_ms: s.label_ms,
+                    view_type: vt,
+                    enabled: true,
+                    activation_seq: 1,
+                    closure_seq: None,
+                })
+            });
         let dir = PartitionDirectorySnapshot {
-            table_id: schema.id,
+            table_id,
             epoch: 1,
             partitions: partitions
-                .into_iter()
-                .map(|p| PartitionRange {
+                .iter()
+                .map(|&p| PartitionRange {
                     id: PartitionId(p),
-                    table_id: schema.id,
+                    table_id,
                     start_key: Vec::new(),
                     end_key: None,
                     group_id: contracts::table::ReplicaGroupId([(p + 1) as u8; 16]),
@@ -128,35 +149,113 @@ impl MockStreamCluster {
                 })
                 .collect(),
         };
+        if let Some(generation) = initial_gen {
+            let mut logs = self.logs.lock();
+            for p in partitions {
+                logs.entry((table_id, PartitionId(p)))
+                    .or_insert_with(|| PartitionCdcLog {
+                        records: Vec::new(),
+                        high_watermark: 0,
+                        generations: vec![generation.clone()],
+                    });
+            }
+        }
         self.tables
             .lock()
             .insert(schema.name.clone(), (schema, dir));
     }
 
-    fn push_record(&self, rec: TableStreamRecord) {
+    pub(super) fn push_record(&self, rec: TableStreamRecord) {
         let mut logs = self.logs.lock();
         let entry = logs
             .entry((rec.table_id, rec.partition_id))
             .or_insert_with(|| PartitionCdcLog {
                 records: Vec::new(),
                 high_watermark: 0,
+                generations: Vec::new(),
             });
         entry.high_watermark = entry.high_watermark.max(rec.sequence);
         entry.records.push(rec);
     }
 
-    fn trim_before(&self, table_id: TableId, partition_id: PartitionId, min_retained_seq: u64) {
+    pub(super) fn trim_before(
+        &self,
+        table_id: TableId,
+        partition_id: PartitionId,
+        min_retained_seq: u64,
+    ) {
         if let Some(entry) = self.logs.lock().get_mut(&(table_id, partition_id)) {
             entry.records.retain(|r| r.sequence >= min_retained_seq);
         }
     }
 
-    fn disable_stream(&self, table_name: &str) {
+    pub(super) fn delete_sequence(&self, table_id: TableId, partition_id: PartitionId, seq: u64) {
+        if let Some(entry) = self.logs.lock().get_mut(&(table_id, partition_id)) {
+            entry.records.retain(|r| r.sequence != seq);
+        }
+    }
+
+    pub(super) fn disable_stream(&self, table_name: &str) {
         let mut guard = self.tables.lock();
-        let (schema, _) = guard.get_mut(table_name).unwrap();
+        let (schema, dir) = guard.get_mut(table_name).unwrap();
+        let table_id = schema.id;
+        let part_ids: Vec<PartitionId> = dir.partitions.iter().map(|p| p.id).collect();
         if let Some(spec) = schema.stream_specification.as_mut() {
             spec.enabled = false;
             spec.view_type = None;
+        }
+        let mut logs = self.logs.lock();
+        for pid in part_ids {
+            let entry = logs
+                .entry((table_id, pid))
+                .or_insert_with(|| PartitionCdcLog {
+                    records: Vec::new(),
+                    high_watermark: 0,
+                    generations: Vec::new(),
+                });
+            let hwm = entry.high_watermark;
+            for generation in &mut entry.generations {
+                if generation.enabled {
+                    generation.enabled = false;
+                    generation.closure_seq = Some(hwm);
+                }
+            }
+        }
+    }
+
+    pub(super) fn enable_stream(&self, table_name: &str, view_type: StreamViewType, label_ms: u64) {
+        let mut guard = self.tables.lock();
+        let (schema, dir) = guard.get_mut(table_name).unwrap();
+        let table_id = schema.id;
+        let part_ids: Vec<PartitionId> = dir.partitions.iter().map(|p| p.id).collect();
+        schema.stream_specification = Some(StreamSpecification {
+            enabled: true,
+            view_type: Some(view_type),
+            label_ms,
+        });
+        let mut logs = self.logs.lock();
+        for pid in part_ids {
+            let entry = logs
+                .entry((table_id, pid))
+                .or_insert_with(|| PartitionCdcLog {
+                    records: Vec::new(),
+                    high_watermark: 0,
+                    generations: Vec::new(),
+                });
+            let hwm = entry.high_watermark;
+            for generation in &mut entry.generations {
+                if generation.enabled {
+                    generation.enabled = false;
+                    generation.closure_seq = Some(hwm);
+                }
+            }
+            entry.generations.push(StreamGeneration {
+                label_ms,
+                view_type,
+                enabled: true,
+                activation_seq: hwm.saturating_add(1),
+                closure_seq: None,
+            });
         }
     }
 }
@@ -274,14 +373,19 @@ impl VectorGatewayBackend for MockStreamCluster {
     }
 }
 
-fn item_with(pk: &str, val: &str) -> Item {
+pub(super) fn item_with(pk: &str, val: &str) -> Item {
     let mut item = Item::new();
     item.insert("pk".to_owned(), AttributeValue::S(pk.to_owned()));
     item.insert("v".to_owned(), AttributeValue::S(val.to_owned()));
     item
 }
 
-fn stream_schema(id: u64, name: &str, view_type: StreamViewType, label_ms: u64) -> TableSchema {
+pub(super) fn stream_schema(
+    id: u64,
+    name: &str,
+    view_type: StreamViewType,
+    label_ms: u64,
+) -> TableSchema {
     let mut s = make_schema(id, name, false, 0, 0);
     s.stream_specification = Some(StreamSpecification {
         enabled: true,
@@ -291,7 +395,7 @@ fn stream_schema(id: u64, name: &str, view_type: StreamViewType, label_ms: u64) 
     s
 }
 
-fn make_record(
+pub(super) fn make_record(
     table_id: u64,
     partition_id: u64,
     seq: u64,
@@ -378,7 +482,8 @@ fn sdk_conformance_insert_modify_remove_per_shard_across_all_four_view_types() {
             Some("z"),
         ));
 
-        let listed = handle_list_streams(&json!({}), cluster.as_ref(), &sctx).unwrap();
+        let listed =
+            handle_list_streams(&json!({}), cluster.as_ref(), cluster.as_ref(), &sctx).unwrap();
         let stream_arn = listed["Streams"][0]["StreamArn"].as_str().unwrap();
         assert_eq!(
             stream_arn,
@@ -789,7 +894,7 @@ fn iterator_expiry_15m_tamper_limit_bounds_and_one_mb_cap() {
         2,
         "2 x 350 KiB fits under 1 MB, 3rd exceeds 1 MB"
     );
-    assert!(serde_json::to_vec(&page1["Records"]).unwrap().len() <= MAX_GET_RECORDS_BYTES);
+    assert!(serde_json::to_vec(&page1).unwrap().len() <= MAX_GET_RECORDS_BYTES);
 
     let page2 = handle_get_records(
         &json!({ "ShardIterator": page1["NextShardIterator"], "Limit": 1000 }),

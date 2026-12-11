@@ -265,7 +265,7 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
                     "streams dispatch context unavailable",
                 )
             })?;
-            handle_list_streams(body, ctx.control, sctx)
+            handle_list_streams(body, ctx.control, ctx.executor, sctx)
         },
     },
     TableOpSpec {

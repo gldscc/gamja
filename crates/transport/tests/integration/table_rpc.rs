@@ -334,6 +334,7 @@ impl StreamConsumerPort for MockTable {
                 new_image: Some(item("pk-1", "sk-1", "v1")),
             }],
             high_watermark: r.after_sequence + 1,
+            stream_generations: vec![],
         })
     }
 }

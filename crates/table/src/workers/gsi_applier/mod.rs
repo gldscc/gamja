@@ -8,6 +8,7 @@ use crate::{
         cdc_gate::{GSI_CURSOR_META, has_async_gsi, read_u64_meta_snap, read_u64_meta_tx},
         codec::{encode_lsi_value, encode_lsi_value_with_limit},
         projection::{extract_gsi_keys, project_gsi_item},
+        stream_gen::load_stream_gens_for_poll,
         write_tx::TableWriteTx,
     },
     keys,
@@ -37,6 +38,7 @@ impl<'a> GsiApplier<'a> {
         let schema = self.engine.get_table_schema(req.table_id)?;
         let snap = self.engine.store.snapshot()?;
         let high_watermark = read_u64_meta_snap(&snap, req.table_id, b"cdc_seq", INVALID_CDC_SEQ)?;
+        let stream_generations = load_stream_gens_for_poll(&snap, &schema)?;
         let records = scan_cdc_after_snap(
             &snap,
             self.engine.slab_port().as_ref(),
@@ -47,6 +49,7 @@ impl<'a> GsiApplier<'a> {
         Ok(PollCdcResp {
             records,
             high_watermark,
+            stream_generations,
         })
     }
 

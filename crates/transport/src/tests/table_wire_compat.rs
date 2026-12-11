@@ -158,6 +158,7 @@ impl StreamConsumerPort for InMemoryTableBackend {
         Ok(PollCdcResp {
             records: vec![],
             high_watermark: 0,
+            stream_generations: vec![],
         })
     }
 }

@@ -1,6 +1,6 @@
 //! SigV4 + IAM authorization and namespace isolation for DynamoDB Streams operations.
 
-use super::{decode_iterator_token, format_canonical_stream_arn, parse_stream_arn};
+use super::{resolve_iterator_token, resolve_stream_arn};
 use crate::{
     auth_sigv4::{SigV4Request, SigV4Verifier, TableAuthContext},
     error::{DynamoError, DynamoErrorCode},
@@ -69,7 +69,7 @@ pub(crate) async fn authorize_stream_op(
                 .get("StreamArn")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
-            let parsed = match raw_arn.map(parse_stream_arn) {
+            let parsed = match raw_arn.map(|raw| resolve_stream_arn(raw, region)) {
                 Some(Ok(p)) => p,
                 Some(Err(err)) => {
                     let _ = verifier
@@ -119,7 +119,7 @@ pub(crate) async fn authorize_stream_op(
                 .get("ShardIterator")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
-            let token = match raw_iter.map(|raw| decode_iterator_token(key, raw)) {
+            let token = match raw_iter.map(|raw| resolve_iterator_token(key, raw, region)) {
                 Some(Ok(tok)) => tok,
                 Some(Err(err)) => {
                     let _ = verifier
@@ -142,12 +142,7 @@ pub(crate) async fn authorize_stream_op(
                     token.table_name
                 )));
             }
-            let resource_arn = format_canonical_stream_arn(
-                region,
-                &token.namespace,
-                &token.table_name,
-                &token.label,
-            );
+            let resource_arn = token.canonical_arn();
             let id = verifier
                 .verify_and_authorize_resource_arn_ctx(
                     request,

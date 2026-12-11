@@ -66,6 +66,8 @@ publish = false
 arc-swap = "1.9.5"
 argon2 = "0.6"
 async-trait = "0.1"
+aws-sdk-dynamodbstreams = { version = "1.129.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-smithy-runtime-api = { version = "1.23.0", default-features = false, features = ["client", "http-1x"] }
 base64 = "0.22"
 blake3 = "1.8.7"
 bytes = "1.12.1"
