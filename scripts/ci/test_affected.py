@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -15,7 +17,7 @@ GRAPH = {
     "core": ("crates/core", []),
     "mid": ("crates/mid", ["core", "serde"]),
     "leaf": ("apps/leaf", ["mid"]),
-    "gamja-console": ("apps/console", []),
+    "gamja-console": ("apps/console", ["dashboard"]),
     "gamja-agent": ("apps/agent", []),
     "gamja": ("apps/cli", []),
     "bench": ("apps/bench", []),
@@ -94,7 +96,7 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(scope["build_packages"], [])
         self.assertEqual(scope["fixed_units"], [])
         outputs = affected.format_ci_scope(scope)
-        for line in ("clippy_scope=", "active=false", "build=false", "web=false", "metrics=false",
+        for line in ("clippy_scope=", "active=false", "lint=false", "build=false", "web=false", "metrics=false",
                      "console=false", "smoke=false"):
             self.assertIn(line, outputs)
 
@@ -102,9 +104,124 @@ class CiScopeTest(unittest.TestCase):
         scope = self.scope(affected.CONSOLE_AUDIT_SCRIPT)
         self.assertEqual(scope["packages"], [])
         self.assertTrue(scope["console"])
+        self.assertTrue(scope["lint"])
         self.assertIn("active=true", affected.format_ci_scope(scope))
+        self.assertIn("lint=true", affected.format_ci_scope(scope))
         mapped = self.scope("docs/openapi/gamja-console.yaml")
         self.assertIn("gamja-console", mapped["packages"])
+
+    def test_console_web_only_diff_narrows_to_web_and_dashboard_tests(self) -> None:
+        scope = self.scope("crates/dashboard/web/src/views/user/BucketsView.tsx")
+        self.assertFalse(scope["full"])
+        self.assertEqual(scope["packages"], ["dashboard"])
+        self.assertEqual(scope["clippy_packages"], [])
+        self.assertEqual(scope["build_packages"], ["dashboard"])
+        self.assertEqual(scope["fixed_units"], [])
+        self.assertFalse(scope["lint"])
+        self.assertFalse(scope["console"])
+        self.assertTrue(scope["web"])
+        self.assertFalse(scope["smoke"])
+        outputs = affected.format_ci_scope(scope)
+        for line in (
+            "clippy_scope=",
+            "active=true",
+            "lint=false",
+            "build=true",
+            "metrics=false",
+            "console=false",
+            "web=true",
+            "smoke=false",
+        ):
+            self.assertIn(line, outputs)
+
+    def test_console_web_plus_dashboard_rust_diff_keeps_full_closure(self) -> None:
+        for rust_path in (
+            "crates/dashboard/src/lib.rs",
+            "crates/dashboard/build.rs",
+            "crates/dashboard/ui/favicon.svg",
+        ):
+            scope = self.scope("crates/dashboard/web/src/App.tsx", rust_path)
+            self.assertFalse(scope["full"], rust_path)
+            self.assertEqual(scope["packages"], ["dashboard", "gamja", "gamja-console"], rust_path)
+            self.assertEqual(scope["clippy_packages"], ["dashboard", "gamja", "gamja-console"], rust_path)
+            self.assertEqual(
+                scope["build_packages"],
+                ["bench", "dashboard", "gamja", "gamja-agent", "gamja-console"],
+                rust_path,
+            )
+            self.assertEqual(scope["fixed_units"], ["deploy", "metrics"], rust_path)
+            self.assertTrue(scope["lint"], rust_path)
+            self.assertTrue(scope["console"], rust_path)
+            self.assertTrue(scope["web"], rust_path)
+            outputs = affected.format_ci_scope(scope)
+            self.assertIn("clippy_scope=-p dashboard -p gamja -p gamja-console", outputs, rust_path)
+            self.assertIn("lint=true", outputs, rust_path)
+            self.assertIn("metrics=true", outputs, rust_path)
+
+
+class ConsoleDistAuditTest(unittest.TestCase):
+    SCRIPT = pathlib.Path(__file__).resolve().parent / "console_binary_audit.sh"
+
+    def _run_dist(self, dist_root: pathlib.Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(self.SCRIPT), "--dist", str(dist_root)],
+            text=True,
+            capture_output=True,
+        )
+
+    def test_clean_dist_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "dist-user" / "assets").mkdir(parents=True)
+            (root / "dist-admin" / "assets").mkdir(parents=True)
+            (root / "dist-user" / "assets" / "app.js").write_text(
+                'export const routes = ["/console/api/user/objects/", "BucketsView"];\n',
+                encoding="utf-8",
+            )
+            (root / "dist-admin" / "assets" / "app.js").write_text(
+                'export const routes = ["/console/api/admin/", "OverviewView", "TableOverviewView"];\n',
+                encoding="utf-8",
+            )
+            res = self._run_dist(root)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("Console dist 0-byte cross-leak audit PASSED.", res.stdout)
+
+    def test_admin_string_in_user_dist_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "dist-user").mkdir()
+            (root / "dist-admin").mkdir()
+            (root / "dist-user" / "index.js").write_text('const p = "/console/api/admin/overview";\n', encoding="utf-8")
+            (root / "dist-admin" / "index.js").write_text('const p = "/console/api/admin/overview";\n', encoding="utf-8")
+            res = self._run_dist(root)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("dist-user dist", res.stderr)
+            self.assertIn("/console/api/admin/", res.stderr)
+
+    def test_user_string_in_admin_dist_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "dist-user").mkdir()
+            (root / "dist-admin").mkdir()
+            (root / "dist-user" / "index.js").write_text('const v = "BucketsView";\n', encoding="utf-8")
+            (root / "dist-admin" / "index.js").write_text('const v = "BucketsView";\n', encoding="utf-8")
+            res = self._run_dist(root)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("dist-admin dist", res.stderr)
+            self.assertIn("BucketsView", res.stderr)
+
+    def test_missing_or_empty_dist_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            res_missing = self._run_dist(root)
+            self.assertNotEqual(res_missing.returncode, 0)
+            self.assertIn("dist directory missing", res_missing.stderr)
+
+            (root / "dist-user").mkdir()
+            (root / "dist-admin").mkdir()
+            res_empty = self._run_dist(root)
+            self.assertNotEqual(res_empty.returncode, 0)
+            self.assertIn("is empty", res_empty.stderr)
 
 
 

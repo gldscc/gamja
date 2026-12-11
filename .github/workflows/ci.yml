@@ -68,6 +68,7 @@ jobs:
       scope: ${{ steps.scope.outputs.scope }}
       clippy_scope: ${{ steps.scope.outputs.clippy_scope }}
       active: ${{ steps.scope.outputs.active }}
+      lint: ${{ steps.scope.outputs.lint }}
       build: ${{ steps.scope.outputs.build }}
       metrics: ${{ steps.scope.outputs.metrics }}
       console: ${{ steps.scope.outputs.console }}
@@ -150,6 +151,10 @@ jobs:
           wait "$pid_audit" || fail=1
           exit "$fail"
 
+      - name: Scan Console Web dist for cross-surface leaks
+        if: needs.fmt.outputs.web == 'true'
+        run: bash scripts/ci/console_binary_audit.sh --dist crates/dashboard/ui
+
 
   lint:
     name: Lint (DAG + clippy)
@@ -164,16 +169,16 @@ jobs:
       GAMJA_SMOKE_SCCACHE_DIR: /home/runner/.cache/sccache-smoke
     steps:
       - name: No lint work in scope
-        if: needs.fmt.outputs.active != 'true'
+        if: needs.fmt.outputs.lint != 'true'
         run: echo "Lint not in scope"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.fmt.outputs.active == 'true'
+        if: needs.fmt.outputs.lint == 'true'
         with:
           fetch-depth: 1
 
       - id: ui-cache
-        if: needs.fmt.outputs.active == 'true'
+        if: needs.fmt.outputs.lint == 'true'
         name: Restore dashboard UI dist (cached)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -183,7 +188,7 @@ jobs:
           key: ui-dist-${{ runner.os }}-${{ hashFiles('crates/dashboard/web/**') }}
 
       - name: Setup Node.js (on UI dist cache miss)
-        if: ${{ needs.fmt.outputs.active == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
+        if: ${{ needs.fmt.outputs.lint == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
@@ -191,31 +196,31 @@ jobs:
           cache-dependency-path: crates/dashboard/web/package-lock.json
 
       - name: Build & verify dashboard UI dist (on cache miss)
-        if: ${{ needs.fmt.outputs.active == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
+        if: ${{ needs.fmt.outputs.lint == 'true' && (steps.ui-cache.outputs.cache-hit != 'true') }}
         run: |
           npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
           npm --prefix crates/dashboard/web run build:verify
 
       - name: Install and verify mold linker
-        if: needs.fmt.outputs.active == 'true'
+        if: needs.fmt.outputs.lint == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mold
           mold --version
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
-        if: needs.fmt.outputs.active == 'true'
+        if: needs.fmt.outputs.lint == 'true'
         with:
           components: clippy
 
       - name: Install cargo-audit and cargo-deny
-        if: needs.fmt.outputs.active == 'true'
+        if: needs.fmt.outputs.lint == 'true'
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit,cargo-deny
 
       - id: cargo-cache
-        if: needs.fmt.outputs.active == 'true'
+        if: needs.fmt.outputs.lint == 'true'
         name: Restore Cargo registry and git dependencies
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -230,7 +235,7 @@ jobs:
       # Main writes an immutable snapshot per successful revision. PRs prefer their base
       # revision and may restore only older snapshots with the identical compile fingerprint.
       - id: compiler-cache-key
-        if: needs.fmt.outputs.active == 'true'
+        if: needs.fmt.outputs.lint == 'true'
         name: Resolve and log compiler cache restore keys
         env:
           CI_CACHE_FINGERPRINT: ${{ needs.fmt.outputs.compiler_cache_fingerprint }}
@@ -238,7 +243,7 @@ jobs:
         run: python3 scripts/ci/pipeline.py compiler-cache-key
 
       - id: sccache-cache
-        if: needs.fmt.outputs.active == 'true'
+        if: needs.fmt.outputs.lint == 'true'
         name: Restore sccache (main scope, read-only off main)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -249,14 +254,14 @@ jobs:
           restore-keys: ${{ steps.compiler-cache-key.outputs.restore_prefix }}
 
       - name: Configure sccache
-        if: needs.fmt.outputs.active == 'true'
+        if: needs.fmt.outputs.lint == 'true'
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
       # One fan-out, no serial tail (#976): the feature-isolated console audit builds in its own
       # target dir and the path-filtered Compose smoke runs alongside clippy instead of after it,
       # using an isolated CARGO_HOME seeded before the fan-out so it never races with host cargo.
       - name: Scoped clippy, DAG, workflow SSOT, nextest filter sync, supply-chain, console audit and Compose smoke (concurrent)
-        if: needs.fmt.outputs.active == 'true'
+        if: needs.fmt.outputs.lint == 'true'
         env:
           GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home
           CLIPPY_SCOPE: ${{ needs.fmt.outputs.clippy_scope }}
@@ -293,7 +298,7 @@ jobs:
           python3 scripts/ci/pipeline.py parallel "${cmds[@]}"
 
       - name: Show sccache statistics
-        if: ${{ needs.fmt.outputs.active == 'true' && (always()) }}
+        if: ${{ needs.fmt.outputs.lint == 'true' && (always()) }}
         run: |
           if command -v sccache >/dev/null 2>&1; then
             sccache --show-stats | tee -a "$GITHUB_STEP_SUMMARY"
@@ -301,7 +306,7 @@ jobs:
           fi
 
       - name: Save sccache (main push only)
-        if: ${{ needs.fmt.outputs.active == 'true' && (success() && env.CI_CACHE_WRITE == 'true' && steps.sccache-cache.outputs.cache-hit != 'true') }}
+        if: ${{ needs.fmt.outputs.lint == 'true' && (success() && env.CI_CACHE_WRITE == 'true' && steps.sccache-cache.outputs.cache-hit != 'true') }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

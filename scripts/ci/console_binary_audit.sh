@@ -6,18 +6,30 @@
 # build, then a byte scan proving the compiled binary contains zero bytes of the other surface's
 # route strings and UI component names. Fails closed when a binary is missing or empty.
 #
-# Usage: bash scripts/ci/console_binary_audit.sh
+# Usage:
+#   bash scripts/ci/console_binary_audit.sh              # binary build, clippy & cross-leak audit
+#   bash scripts/ci/console_binary_audit.sh --dist <dir> # dist-user / dist-admin cross-leak audit
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-cd "${REPO_ROOT}"
-
-PKG="gamja-console"
-# Dedicated target dir: CI runs this audit concurrently with the workspace-wide clippy in the
-# lint fan-out (#976), and the shared `target/` build lock would serialize the two.
-export CARGO_TARGET_DIR="${REPO_ROOT}/target/console-audit"
-TARGET_DIR="${CARGO_TARGET_DIR}"
-CI_PROFILE="$(python3 scripts/ci/pipeline.py ci-profile)"
+MODE="binary"
+DIST_ROOT=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dist)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "ERROR: --dist requires a directory argument" >&2
+        exit 2
+      fi
+      MODE="dist"
+      DIST_ROOT="$2"
+      shift 2
+      ;;
+    *)
+      echo "Usage: bash scripts/ci/console_binary_audit.sh [--dist <dir>]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 # Admin Console route strings and UI components that must never ship in `gamja-console-user`.
 USER_FORBIDDEN=(
@@ -51,6 +63,59 @@ leaks() {
     LC_ALL=C grep -Fq -a -- "${needle}" "${path}"
   fi
 }
+
+audit_dist() {
+  local surface="$1"
+  local dir="$2"
+  shift 2
+  local forbidden=("$@")
+
+  if [[ ! -d "${dir}" ]]; then
+    echo "ERROR: ${surface} dist directory missing at ${dir}" >&2
+    exit 1
+  fi
+
+  local files=()
+  while IFS= read -r -d '' file; do
+    files+=("${file}")
+  done < <(find "${dir}" -type f -print0)
+  if [[ "${#files[@]}" -eq 0 ]]; then
+    echo "ERROR: ${surface} dist directory at ${dir} is empty" >&2
+    exit 1
+  fi
+
+  local failed=0
+  for needle in "${forbidden[@]}"; do
+    for file in "${files[@]}"; do
+      if leaks "${file}" "${needle}"; then
+        echo "ERROR: ${surface} dist (${file}) leaks forbidden bytes: '${needle}'" >&2
+        failed=1
+      fi
+    done
+  done
+  if [[ "${failed}" -ne 0 ]]; then
+    exit 1
+  fi
+  printf '  OK  %-20s (%d files, 0/%d forbidden strings)\n' \
+    "${surface}" "${#files[@]}" "${#forbidden[@]}"
+}
+
+if [[ "${MODE}" == "dist" ]]; then
+  audit_dist dist-user "${DIST_ROOT}/dist-user" "${USER_FORBIDDEN[@]}"
+  audit_dist dist-admin "${DIST_ROOT}/dist-admin" "${ADMIN_FORBIDDEN[@]}"
+  echo "Console dist 0-byte cross-leak audit PASSED."
+  exit 0
+fi
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "${REPO_ROOT}"
+
+PKG="gamja-console"
+# Dedicated target dir: CI runs this audit concurrently with the workspace-wide clippy in the
+# lint fan-out (#976), and the shared `target/` build lock would serialize the two.
+export CARGO_TARGET_DIR="${REPO_ROOT}/target/console-audit"
+TARGET_DIR="${CARGO_TARGET_DIR}"
+CI_PROFILE="$(python3 scripts/ci/pipeline.py ci-profile)"
 
 audit_binary() {
   local feature="$1"

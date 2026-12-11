@@ -593,7 +593,7 @@ class WorkflowTests(unittest.TestCase):
         dropped = CI_YML.replace('  CARGO_INCREMENTAL: "0"\n', "", 1)
         self.assertIn("compile fingerprint `CARGO_INCREMENTAL", self._errors(dropped))
         toolchain = CI_YML.replace(
-            "dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1\n        if: needs.fmt.outputs.active == 'true'\n        with:\n          components: clippy",
+            "dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1\n        if: needs.fmt.outputs.lint == 'true'\n        with:\n          components: clippy",
             "dtolnay/rust-toolchain@0000000000000000000000000000000000000000 # 1.98.0\n        with:\n          components: clippy",
         )
         self.assertIn("exactly one Rust toolchain", self._errors(toolchain))
@@ -630,6 +630,10 @@ class WorkflowTests(unittest.TestCase):
             1,
         )
         self.assertIn("exactly one clippy", self._errors(twice))
+        no_dist_scan = CI_YML.replace("bash scripts/ci/console_binary_audit.sh --dist crates/dashboard/ui", "true", 1)
+        self.assertIn("console_binary_audit.sh --dist crates/dashboard/ui", self._errors(no_dist_scan))
+        active_lint = CI_YML.replace("needs.fmt.outputs.lint == 'true'", "needs.fmt.outputs.active == 'true'", 1)
+        self.assertIn("must gate on `needs.fmt.outputs.lint`, not `needs.fmt.outputs.active`", self._errors(active_lint))
 
     def test_smoke_container_isolates_cargo_registry_from_host(self) -> None:
         self.assertEqual(pipeline.validate_smoke_isolation(CI_YML, SMOKE_EDGE), [])

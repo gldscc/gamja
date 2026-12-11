@@ -1131,9 +1131,17 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         errors.append("ci.yml `review-signal` must keep its stale-head guard")
 
     fmt = blocks.get("fmt", "")
-    for needle in (SCOPE_PR, SCOPE_FULL, "scope: ${{ steps.scope.outputs.scope }}"):
+    for needle in (
+        SCOPE_PR,
+        SCOPE_FULL,
+        "scope: ${{ steps.scope.outputs.scope }}",
+        "lint: ${{ steps.scope.outputs.lint }}",
+    ):
         if needle not in fmt:
             errors.append(f"ci.yml `fmt` must produce shared scope: `{needle}`")
+    web = blocks.get("web", "")
+    if "bash scripts/ci/console_binary_audit.sh --dist crates/dashboard/ui" not in web:
+        errors.append("ci.yml `web` must run `bash scripts/ci/console_binary_audit.sh --dist crates/dashboard/ui`")
     if ci_yml_text.count("scripts/ci/affected.py ci-scope") != 2 or "git diff" in build or "git diff" in test:
         errors.append("ci.yml must compute affected scope once, in fmt")
     if "needs.build.outputs.active_jobs" not in test:
@@ -1159,6 +1167,10 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
             errors.append(f"ci.yml `lint` must run `{needle}`")
     if not re.search(r"^    needs:\s*\[fmt\]\s*$", lint, re.MULTILINE) or "git diff" in lint:
         errors.append("ci.yml `lint` must consume the shared scope, not re-derive it")
+    if "needs.fmt.outputs.lint != 'true'" not in lint or "needs.fmt.outputs.lint == 'true'" not in lint:
+        errors.append("ci.yml `lint` must gate on `needs.fmt.outputs.lint`")
+    if "needs.fmt.outputs.active" in lint:
+        errors.append("ci.yml `lint` must gate on `needs.fmt.outputs.lint`, not `needs.fmt.outputs.active`")
     for token in ("cargo build", "cargo test", "cargo nextest list", "cargo nextest archive"):
         if token in lint:
             errors.append(f"ci.yml `lint` must not add an unscoped compile command: `{token}`")

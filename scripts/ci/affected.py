@@ -57,6 +57,10 @@ MSA_BIN_PACKAGES = {
 FIXED_CONSUMERS = frozenset({"deploy", "metrics"})
 # Non-Rust inputs with a known owner. All other unowned CI paths select full scope.
 NON_RUST_PACKAGE_INPUTS = {"docs/openapi/gamja-console.yaml": CONSOLE_PACKAGE}
+# Non-Rust prefix inputs owned by a non-Rust gate rather than their enclosing Cargo package.
+# Each entry maps a prefix to (gate_name, runtime_test_packages) where runtime_test_packages
+# run against the built artifacts without triggering Cargo reverse closure, clippy, or spawn edges.
+NON_RUST_GATE_PREFIX_INPUTS = {"crates/dashboard/web/": ("web", ("dashboard",))}
 DOC_FILES = frozenset({
     "README.md", "AGENTS.md", "SECURITY.md", "LICENSE", "LICENSE.md", "CONTRIBUTING.md",
     "CHANGELOG.md", "scripts/ci/README.md", ".github/pull_request_template.md",
@@ -70,8 +74,11 @@ SMOKE_PREFIXES = (
 
 def is_non_rust_input(path: str) -> bool:
     return (
-        path in NON_RUST_PACKAGE_INPUTS or path == CONSOLE_AUDIT_SCRIPT
-        or path in DOC_FILES or (path.startswith(("docs/", "apps/website/")) and path.endswith((".md", ".mdx")))
+        path in NON_RUST_PACKAGE_INPUTS
+        or any(path.startswith(prefix) for prefix in NON_RUST_GATE_PREFIX_INPUTS)
+        or path == CONSOLE_AUDIT_SCRIPT
+        or path in DOC_FILES
+        or (path.startswith(("docs/", "apps/website/")) and path.endswith((".md", ".mdx")))
     )
 
 
@@ -170,6 +177,8 @@ def compute_affected(
         if mapped in pkg_by_name:
             direct.add(mapped)
             continue
+        if any(rel_path.startswith(prefix) for prefix in NON_RUST_GATE_PREFIX_INPUTS):
+            continue
         for rel_dir, name in dir_to_pkg:
             if rel_dir == ".":
                 direct.add(name)
@@ -221,31 +230,46 @@ def ci_scope(changed_files: list[str], metadata: dict, *, full: bool = False) ->
         changed_files, metadata, changed_only=False, ci=True,
     )
     full = full or fallback
-    packages = set(all_names if full else affected)
+    all_set = set(all_names)
+    rust_packages = set(all_names if full else affected)
+    gate_hits = [
+        spec for prefix, spec in NON_RUST_GATE_PREFIX_INPUTS.items()
+        if any(p.startswith(prefix) for p in changed_files)
+    ]
+    gates = {gate for gate, _ in gate_hits}
+    runtime_test_packages = {pkg for _, pkgs in gate_hits for pkg in pkgs if pkg in all_set}
+    packages = rust_packages | runtime_test_packages
     fixed = set(FIXED_CONSUMERS) if full else {
-        c for pkg in packages for c in MSA_BIN_PACKAGES.get(pkg, ()) if c in FIXED_CONSUMERS
+        c for pkg in rust_packages for c in MSA_BIN_PACKAGES.get(pkg, ()) if c in FIXED_CONSUMERS
     }
-    build = packages | spawn_build_packages(packages | fixed)
+    build = packages | spawn_build_packages(rust_packages | fixed)
+    console = full or CONSOLE_PACKAGE in rust_packages or CONSOLE_AUDIT_SCRIPT in changed_files
+    smoke = full or any(p.startswith(SMOKE_PREFIXES) or p == "scripts/ci/smoke_edge.sh" for p in changed_files)
+    lint = full or bool(rust_packages) or console or smoke
     return {
         "full": full,
         "packages": sorted(packages),
-        "build_packages": sorted(build & set(all_names)),
+        "clippy_packages": sorted(rust_packages),
+        "build_packages": sorted(build & all_set),
         "fixed_units": sorted(fixed),
-        "console": full or CONSOLE_PACKAGE in packages or CONSOLE_AUDIT_SCRIPT in changed_files,
-        "web": full or "dashboard" in packages,
-        "smoke": full or any(p.startswith(SMOKE_PREFIXES) or p == "scripts/ci/smoke_edge.sh" for p in changed_files),
+        "lint": lint,
+        "console": console,
+        "web": full or "dashboard" in rust_packages or "web" in gates,
+        "smoke": smoke,
     }
 
 
 def format_ci_scope(scope: dict[str, object]) -> list[str]:
     """Serialize the sole scope for GitHub job outputs, plus gates for individual steps."""
     packages = scope["packages"]
-    clippy = "--workspace" if scope["full"] else " ".join(f"-p {name}" for name in packages)
+    clippy_packages = scope.get("clippy_packages", packages)
+    clippy = "--workspace" if scope["full"] else " ".join(f"-p {name}" for name in clippy_packages)
     active = bool(packages or scope["console"] or scope["smoke"] or scope["web"])
     return [
         f"scope={json.dumps(scope, separators=(',', ':'))}",
         f"clippy_scope={clippy}",
         f"active={str(active).lower()}",
+        f"lint={str(scope['lint']).lower()}",
         f"build={str(bool(scope['build_packages'])).lower()}",
         f"metrics={str('metrics' in scope['fixed_units']).lower()}",
         *(f"{key}={str(scope[key]).lower()}" for key in ("console", "web", "smoke")),
