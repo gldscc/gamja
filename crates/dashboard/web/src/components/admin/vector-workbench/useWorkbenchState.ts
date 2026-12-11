@@ -68,7 +68,7 @@ export function useWorkbenchState({
   selectedTableName?: string;
   csrfToken: string;
 }): VectorWorkbenchState {
-  const [mode, setMode] = React.useState<WorkbenchPresetMode>('dense_rabitq4');
+  const [mode, setModeValue] = React.useState<WorkbenchPresetMode>('dense_rabitq4');
   const [tableName, setTableName] = React.useState<string>(
     selectedTableName || tables[0]?.name || '',
   );
@@ -129,11 +129,14 @@ export function useWorkbenchState({
     );
   }, [activeTable]);
 
-  React.useEffect(() => {
-    if (mode === 'payload_prefilter' && payloadOp === 'none') {
-      setPayloadOp('eq');
+  function setMode(nextMode: WorkbenchPresetMode) {
+    // All modes share the same filter. The prefilter preset initializes an
+    // inactive operator on entry, without overriding explicit operator edits.
+    if (mode !== nextMode && nextMode === 'payload_prefilter') {
+      setPayloadOp((prev) => (prev === 'none' ? 'eq' : prev));
     }
-  }, [mode, payloadOp]);
+    setModeValue(nextMode);
+  }
 
   // Raw form values are part of the identity too, so even an invalid edit
   // supersedes the previous query. Table metadata refreshes alone do not.

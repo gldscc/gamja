@@ -122,6 +122,14 @@ describe('components/shared/vectorQuery helpers', () => {
 });
 
 describe('Admin VectorWorkbench interactive modes, validation, pagination, and errors', () => {
+  const tableWithPayloads: TableOverviewView = {
+    ...SAMPLE_TABLE,
+    payload_indexes: [
+      ...SAMPLE_TABLE.payload_indexes,
+      { name: 'category_idx', attribute: 'category', field_type: 'Keyword' },
+    ],
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -218,6 +226,161 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
         'csrf-admin',
         { signal: expect.any(AbortSignal) },
       ),
+    );
+  });
+
+  it.each(['Dense RaBitQ4', 'BM25 RRF', 'Payload PreFilterExact', 'ColBERT MaxSim'])(
+    'exposes and submits each selected payload attribute in %s',
+    async (mode) => {
+      const user = userEvent.setup();
+      const response = {
+        table: tableWithPayloads.name,
+        table_id: tableWithPayloads.table_id,
+        items: [],
+        plan: null,
+      };
+      vi.mocked(api.hybridSearchTable).mockResolvedValue(response);
+      vi.mocked(api.multiVecSearchTable).mockResolvedValue(response);
+      const search = mode === 'ColBERT MaxSim' ? api.multiVecSearchTable : api.hybridSearchTable;
+      wrap(<VectorWorkbench tables={[tableWithPayloads]} csrfToken="csrf-admin" />);
+
+      if (mode !== 'Dense RaBitQ4') {
+        await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+        await user.click(await screen.findByRole('option', { name: mode }));
+      }
+
+      const attribute = screen.getByRole('combobox', { name: 'Payload attribute' });
+      const operator = screen.getByRole('combobox', { name: 'Payload filter operator' });
+      const value = screen.getByPlaceholderText('acme / 100 / true');
+      const run = screen.getByRole('button', { name: 'Run Search' });
+      expect(attribute).toBeVisible();
+      expect(attribute).toBeEnabled();
+      expect(attribute).toHaveTextContent('tenant (Keyword)');
+      expect(operator).toBeVisible();
+      expect(value).toBeVisible();
+      if (mode !== 'Payload PreFilterExact') {
+        await user.click(operator);
+        await user.click(await screen.findByRole('option', { name: 'Eq' }));
+      }
+      expect(operator).toHaveTextContent('Eq');
+      fireEvent.change(value, { target: { value: 'acme' } });
+
+      await user.click(run);
+      expect(search).toHaveBeenLastCalledWith(
+        tableWithPayloads.name,
+        expect.objectContaining({ payload_filter: { Eq: { attribute: 'tenant', value: 'acme' } } }),
+        'csrf-admin',
+        { signal: expect.any(AbortSignal) },
+      );
+
+      await user.click(attribute);
+      await user.click(await screen.findByRole('option', { name: 'category (Keyword)' }));
+      expect(attribute).toHaveTextContent('category (Keyword)');
+      expect(operator).toHaveTextContent('Eq');
+      expect(value).toHaveValue('acme');
+      await user.click(run);
+      expect(search).toHaveBeenLastCalledWith(
+        tableWithPayloads.name,
+        expect.objectContaining({ payload_filter: { Eq: { attribute: 'category', value: 'acme' } } }),
+        'csrf-admin',
+        { signal: expect.any(AbortSignal) },
+      );
+
+      await user.click(operator);
+      await user.click(await screen.findByRole('option', { name: 'No filter' }));
+      expect(operator).toHaveTextContent('No filter');
+      expect(value).toBeDisabled();
+      await user.click(run);
+      expect(search).toHaveBeenLastCalledWith(
+        tableWithPayloads.name,
+        expect.objectContaining({ payload_filter: null }),
+        'csrf-admin',
+        { signal: expect.any(AbortSignal) },
+      );
+      expect(search).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it('retains the visible filter across mode transitions and defaults an inactive filter on entering PreFilterExact', async () => {
+    const user = userEvent.setup();
+    wrap(<VectorWorkbench tables={[tableWithPayloads]} csrfToken="csrf-admin" />);
+
+    const switchMode = async (mode: string) => {
+      await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+      await user.click(await screen.findByRole('option', { name: mode }));
+    };
+
+    await user.click(screen.getByRole('combobox', { name: 'Payload attribute' }));
+    await user.click(await screen.findByRole('option', { name: 'category (Keyword)' }));
+    await user.click(screen.getByRole('combobox', { name: 'Payload filter operator' }));
+    await user.click(await screen.findByRole('option', { name: 'Eq' }));
+    fireEvent.change(screen.getByPlaceholderText('acme / 100 / true'), {
+      target: { value: 'docs' },
+    });
+
+    for (const mode of ['BM25 RRF', 'ColBERT MaxSim', 'Payload PreFilterExact', 'Dense RaBitQ4']) {
+      await switchMode(mode);
+      expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toHaveTextContent(
+        'category (Keyword)',
+      );
+      expect(screen.getByRole('combobox', { name: 'Payload filter operator' })).toHaveTextContent('Eq');
+      expect(screen.getByPlaceholderText('acme / 100 / true')).toHaveValue('docs');
+    }
+
+    await user.click(screen.getByRole('combobox', { name: 'Payload filter operator' }));
+    await user.click(await screen.findByRole('option', { name: 'No filter' }));
+    for (const mode of ['BM25 RRF', 'ColBERT MaxSim']) {
+      await switchMode(mode);
+      expect(screen.getByRole('combobox', { name: 'Payload filter operator' })).toHaveTextContent(
+        'No filter',
+      );
+    }
+
+    await switchMode('Payload PreFilterExact');
+    expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toHaveTextContent(
+      'category (Keyword)',
+    );
+    expect(screen.getByRole('combobox', { name: 'Payload filter operator' })).toHaveTextContent('Eq');
+    expect(screen.getByPlaceholderText('acme / 100 / true')).toHaveValue('docs');
+  });
+
+  it('does not submit the previous attribute when switching to a table with no payload indexes', async () => {
+    const user = userEvent.setup();
+    const table: TableOverviewView = {
+      ...SAMPLE_TABLE,
+      name: 'without_payloads',
+      table_id: SAMPLE_TABLE.table_id + 1,
+      payload_indexes: [],
+    };
+    vi.mocked(api.multiVecSearchTable).mockResolvedValue({
+      table: table.name,
+      table_id: table.table_id,
+      items: [],
+      plan: null,
+    });
+    wrap(<VectorWorkbench tables={[tableWithPayloads, table]} csrfToken="csrf-admin" />);
+
+    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+    await user.click(await screen.findByRole('option', { name: 'Payload PreFilterExact' }));
+    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+    await user.click(await screen.findByRole('option', { name: 'ColBERT MaxSim' }));
+
+    await user.click(screen.getByRole('combobox', { name: 'Payload attribute' }));
+    await user.click(await screen.findByRole('option', { name: 'category (Keyword)' }));
+    fireEvent.change(screen.getByPlaceholderText('acme / 100 / true'), {
+      target: { value: 'docs' },
+    });
+    await user.click(screen.getByRole('combobox', { name: 'Target table' }));
+    await user.click(await screen.findByRole('option', { name: table.name }));
+
+    expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toBeDisabled();
+    expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toHaveTextContent('None');
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    expect(api.multiVecSearchTable).toHaveBeenCalledWith(
+      table.name,
+      expect.objectContaining({ payload_filter: null }),
+      'csrf-admin',
+      { signal: expect.any(AbortSignal) },
     );
   });
 
