@@ -347,7 +347,7 @@ describe('useUserInventory Quick Open preload error observability', () => {
       expect(result.current.inv.inventory.buckets).toEqual(['page-a', 'page-b']);
     });
 
-    // Older startup preload resolves after the page update — must NOT overwrite Quick Open.
+    // Older startup preload resolves after the page update; it must NOT overwrite Quick Open.
     await act(async () => {
       startupCatalog.resolve({ buckets: ['stale-startup'] });
       await Promise.resolve();
