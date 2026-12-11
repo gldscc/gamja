@@ -1,4 +1,4 @@
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import {
   ArrowLeft,
@@ -37,6 +37,7 @@ export interface ShareDirectoryPanelProps {
   onNavigatePath: (nextPath: string) => void;
   fileList: FileListResponse | null;
   loadingEntries: boolean;
+  entriesError: Error | null;
   entryPage: number;
   onEntryPageChange: (page: number) => void;
   uploadProgress: number | null;
@@ -60,6 +61,7 @@ export function ShareDirectoryPanel({
   onNavigatePath,
   fileList,
   loadingEntries,
+  entriesError,
   entryPage,
   onEntryPageChange,
   uploadProgress,
@@ -157,10 +159,13 @@ export function ShareDirectoryPanel({
           </TableHeader>
           <TableBody>
             {pagedEntries.rows.length === 0 ? (
-              <TableEmptyRow
+              <TableStateRow
                 colSpan={5}
-                message={t('empty.directory', undefined, locale)}
+                subject={t('user.files', undefined, locale)}
+                emptyMessage={t('empty.directory', undefined, locale)}
                 loading={loadingEntries}
+                error={entriesError}
+                onRetry={() => void onRefresh()}
               />
             ) : (
               pagedEntries.rows.map((entry) => {

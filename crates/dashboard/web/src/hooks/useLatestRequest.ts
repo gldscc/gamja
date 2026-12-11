@@ -1,5 +1,34 @@
 import * as React from 'react';
 
+export interface RequestScope {
+  key: string;
+  isCurrent: () => boolean;
+}
+
+/**
+ * Bind delayed dispatch to a committed selection, including a new visit to the
+ * same key after navigating away. Response ordering remains useLatestRequest's job.
+ */
+export function useRequestScope(key: string): RequestScope {
+  const current = React.useRef<RequestScope | null>(null);
+  const scope = React.useMemo<RequestScope>(() => {
+    const selection: RequestScope = {
+      key,
+      isCurrent: () => current.current === selection,
+    };
+    return selection;
+  }, [key]);
+
+  React.useLayoutEffect(() => {
+    current.current = scope;
+    return () => {
+      current.current = null;
+    };
+  }, [scope]);
+
+  return scope;
+}
+
 export interface LatestRequestGuard {
   begin: () => number;
   isCurrent: (token: number) => boolean;
@@ -23,7 +52,7 @@ export function useLatestRequest(): LatestRequestGuard {
   const seqRef = React.useRef(0);
   const mountedRef = React.useRef(true);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -43,7 +72,7 @@ export function useLatestRequest(): LatestRequestGuard {
       seqRef.current += 1;
     };
 
-    const run = async <T,>(
+    const run = async <T>(
       fn: () => Promise<T>,
       onSuccess: (value: T) => void,
       onError?: (err: unknown) => void,
