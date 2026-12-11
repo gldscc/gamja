@@ -183,6 +183,7 @@ fn control_role_mounts_only_control_services_and_denies_data() {
 fn unified_console_denial_routing_preserves_s3_precedence() {
     use crate::proxy::request_meta;
     use contracts::headers::CONSOLE_SESSION_COOKIE;
+    use contracts::table::denial::MAX_REQUEST_ID_LEN;
     use http::header::{AUTHORIZATION, COOKIE, HOST};
     use pingora_http::RequestHeader;
 
@@ -229,7 +230,15 @@ fn unified_console_denial_routing_preserves_s3_precedence() {
         }
     }
 
-    check("/auth/v1/denials-other/report", &[&session], None, true, s3);
+    let oversized_id = "a".repeat(MAX_REQUEST_ID_LEN + 1);
+    for path in [
+        "/auth/v1/denials/reports/latest.json",
+        "/auth/v1/denials/",
+        &format!("/auth/v1/denials/{oversized_id}"),
+        "/auth/v1/denials-other/report",
+    ] {
+        check(path, &[&session], None, true, s3);
+    }
     check("/my-bucket/report", &[&session], None, true, s3);
     check(
         "/console/api/user/profile",

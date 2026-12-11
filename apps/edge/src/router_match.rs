@@ -1,4 +1,5 @@
 use contracts::public_api::{STS_PATH, ServiceId};
+use contracts::table::denial::validate_request_id;
 use std::borrow::Cow;
 
 use super::{RequestMeta, RouteTarget, RouterConfig, UpstreamService};
@@ -47,9 +48,9 @@ pub(super) fn route_data_by_host(
         return Some(RouteTarget::Proxy(UpstreamService::IdVault));
     }
 
-    // On the unified origin, a denial URL can also be a path-style S3 object.
-    // Dispatch cookie-bearing GETs to Console for session verification, while
-    // keeping Authorization, presign, and X-Amz-Target signals on their usual routes.
+    // On the unified origin, denial API paths can also be path-style S3 objects.
+    // Dispatch cookie-bearing GETs for the denial endpoints to Console for session
+    // verification, preserving the usual Authorization, presign, and X-Amz-Target routing.
     if cfg.console_host.is_none()
         && req.console_session_present
         && req.method.eq_ignore_ascii_case("GET")
@@ -239,7 +240,12 @@ pub(super) fn is_user_auth_front_door_path(path: &str) -> bool {
 }
 
 fn is_access_denial_path(path: &str) -> bool {
-    path_is_or_under(path, "/auth/v1/denials")
+    const LIST_PATH: &str = "/auth/v1/denials";
+    path == LIST_PATH
+        || path
+            .strip_prefix(LIST_PATH)
+            .and_then(|suffix| suffix.strip_prefix('/'))
+            .is_some_and(|request_id| validate_request_id(request_id).is_ok())
 }
 
 fn is_shared_auth_session_path(path: &str) -> bool {
