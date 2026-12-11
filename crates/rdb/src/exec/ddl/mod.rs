@@ -4,7 +4,7 @@
 mod index;
 mod reclaim;
 
-use super::{RdbEngine, empty_result};
+use super::{RdbEngine, empty_result, transaction::StatementSession};
 use crate::{
     catalog::{
         ColumnDef, DatabaseMeta, RoleMeta, SchemaMeta, TableConstraint, TableMeta,
@@ -22,11 +22,12 @@ use model::time::now_ms;
 impl RdbEngine {
     pub(super) fn exec_ddl(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         stmt: Statement,
     ) -> RdbResult<RdbQueryResult> {
         let cluster = &session.cluster;
         self.catalog.ensure_bootstrap(cluster)?;
+        session.check_timeout()?;
         match stmt {
             Statement::CreateDatabase {
                 name,
@@ -416,7 +417,7 @@ impl RdbEngine {
 
     fn exec_create_table(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         schema: Option<String>,
         name: String,
         if_not_exists: bool,
@@ -476,14 +477,20 @@ impl RdbEngine {
             schema_version: 1,
             created_at_ms: now_ms(),
         };
+        let indexes = self.synthesize_unique_indexes_for_table(session, &db, &meta)?;
+        session.check_timeout()?;
+        // Publish the table and its empty backing indexes as one
+        // non-interruptible DDL section.
         self.catalog.put_table(cluster, &meta)?;
-        self.synthesize_unique_indexes_for_table(cluster, &db, &meta)?;
+        for ix in indexes {
+            self.catalog.put_index(cluster, &ix)?;
+        }
         Ok(empty_result(RdbCommandTag::CreateTable, session.tx_id))
     }
 
     fn exec_alter_table(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         schema: Option<String>,
         name: String,
         action: AlterTableAction,
@@ -545,8 +552,9 @@ impl RdbEngine {
                 tbl.constraints.push(con);
             }
         }
+        session.check_timeout()?;
         if let Some((hint_name, cols)) = pending_unique {
-            self.create_backing_unique_index(cluster, &db, &tbl, hint_name.as_deref(), cols)?;
+            self.create_backing_unique_index(session, &db, &tbl, hint_name.as_deref(), cols)?;
         }
         tbl.schema_version = tbl.schema_version.saturating_add(1);
         if tbl.name != old_name {

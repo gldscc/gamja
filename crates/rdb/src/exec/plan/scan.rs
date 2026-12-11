@@ -4,7 +4,7 @@
 use super::is_order_pushdown_type;
 use crate::{
     catalog::{DatabaseMeta, IndexMethod, TableMeta},
-    exec::RdbEngine,
+    exec::{RdbEngine, transaction::StatementSession},
     expr::cast::cast_value,
     storage::{
         branch_io::{RangeScanSpec, visit_prefix_stream, visit_range_stream},
@@ -49,16 +49,18 @@ type TxWriteEntry = (Vec<u8>, Option<Vec<u8>>);
 
 impl RdbEngine {
     /// Stream decoded rows of `tbl` via `volume::Snapshot::scan_prefix_iter` merged with active
-    /// TX writes (used by bounded `COPY TO STDOUT` and unindexed FK fallback).
+    /// TX writes (used by bounded `COPY TO STDOUT`, unindexed FK fallback and DDL backfill).
     pub(crate) fn visit_table_rows_stream(
         &self,
+        session: &StatementSession<'_>,
         tx_id: Option<RdbTxId>,
         db: &DatabaseMeta,
-        root_db_id: u32,
         tbl: &TableMeta,
         as_of: Option<AsOfPoint>,
         mut visit: impl FnMut(&[u8], &[RdbValue]) -> RdbResult<ControlFlow<()>>,
     ) -> RdbResult<()> {
+        session.check_timeout()?;
+        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let pfx = table_row_prefix(root_db_id, tbl.table_oid);
         let col_types: Vec<RdbColumnType> =
             tbl.columns.iter().map(|c| c.col_type.clone()).collect();
@@ -69,15 +71,23 @@ impl RdbEngine {
             as_of,
         };
         self.visit_prefix_in_tx(&target, &pfx, volume::tree::MAX_SCAN, |k, raw| {
+            session.check_timeout()?;
             let vals = decode_tuple(raw, &col_types, self.slab.as_ref())
                 .map_err(RdbError::from_model_error)?;
+            session.check_timeout()?;
             visit(k, &vals)
-        })
+        })?;
+        session.check_timeout()
     }
 
     /// Check whether a parent row exists in `lookup.target_tbl` matching `(target_indices, vals)`
     /// using `O(1)` PK / unique B-tree index point lookup (0 tuple decodes, 0 TOAST reads!).
-    pub(crate) fn check_parent_key_exists(&self, lookup: &ParentKeyLookup<'_>) -> RdbResult<bool> {
+    pub(crate) fn check_parent_key_exists(
+        &self,
+        session: &StatementSession<'_>,
+        lookup: &ParentKeyLookup<'_>,
+    ) -> RdbResult<bool> {
+        session.check_timeout()?;
         let ParentKeyLookup {
             tx_id,
             db,
@@ -120,6 +130,7 @@ impl RdbEngine {
             for ix in target_indexes.iter().filter(|ix| {
                 ix.method == IndexMethod::BTree && ix.columns.len() == target_indices.len()
             }) {
+                session.check_timeout()?;
                 let Some(ix_cols) = ix
                     .columns
                     .iter()
@@ -159,7 +170,7 @@ impl RdbEngine {
         }
 
         let mut found = false;
-        self.visit_table_rows_stream(tx_id, db, root_db_id, target_tbl, None, |_, row| {
+        self.visit_table_rows_stream(session, tx_id, db, target_tbl, None, |_, row| {
             if target_indices
                 .iter()
                 .zip(casted_vals.iter())

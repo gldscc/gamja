@@ -3,7 +3,7 @@
 use super::{DmlTableCtx, ReplaceRowInput};
 use crate::{
     catalog::{IndexMeta, IndexMethod, TableConstraint},
-    exec::{RdbEngine, plan::ParentKeyLookup, table_eval_columns},
+    exec::{RdbEngine, plan::ParentKeyLookup, table_eval_columns, transaction::StatementSession},
     expr::{EvalContext, EvalRow, eval_expr, is_truthy},
     mvcc::{ReservationMode, UniqueConflictPolicy},
     sql::parse_expr_str,
@@ -12,7 +12,7 @@ use crate::{
         tuple::{decode_tuple, encode_tuple},
     },
 };
-use contracts::rdb::{RdbError, RdbResult, RdbSessionContext, RdbValue};
+use contracts::rdb::{RdbError, RdbResult, RdbValue};
 use std::collections::BTreeSet;
 
 pub(super) type ConflictRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<RdbValue>);
@@ -107,11 +107,12 @@ impl RdbEngine {
 
     pub(super) fn validate_row_constraints(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         dctx: &DmlTableCtx<'_>,
         values: &[RdbValue],
         params: &[RdbValue],
     ) -> RdbResult<()> {
+        session.check_timeout()?;
         for (col, val) in dctx.tbl.columns.iter().zip(values.iter()) {
             if !col.nullable && val.is_null() {
                 return Err(RdbError::not_null_violation(format!(
@@ -126,6 +127,7 @@ impl RdbEngine {
             values,
         };
         for con in &dctx.tbl.constraints {
+            session.check_timeout()?;
             match con {
                 TableConstraint::Check { name, expr_sql } => {
                     let expr = parse_expr_str(expr_sql)?;
@@ -137,6 +139,7 @@ impl RdbEngine {
                         outbox: &mut outbox,
                     };
                     let val = eval_expr(&expr, &erow, &mut ctx)?;
+                    session.check_timeout()?;
                     if !val.is_null() && !is_truthy(&val) {
                         return Err(RdbError::check_violation(format!(
                             "new row for relation \"{}\" violates check constraint \"{name}\"",
@@ -158,10 +161,11 @@ impl RdbEngine {
                     if vals.iter().any(RdbValue::is_null) {
                         continue;
                     }
-                    let Some(target_tbl) =
+                    let target_tbl =
                         self.catalog
-                            .get_table(dctx.db.db_id, ref_schema, ref_table)?
-                    else {
+                            .get_table(dctx.db.db_id, ref_schema, ref_table)?;
+                    session.check_timeout()?;
+                    let Some(target_tbl) = target_tbl else {
                         return Err(RdbError::foreign_key_violation(format!(
                             "referenced table \"{ref_schema}.{ref_table}\" does not exist"
                         )));
@@ -174,14 +178,18 @@ impl RdbEngine {
                             .filter_map(|c| target_tbl.column_index(c))
                             .collect()
                     };
-                    let found = self.check_parent_key_exists(&ParentKeyLookup {
-                        tx_id: Some(dctx.tx_id),
-                        db: dctx.db,
-                        root_db_id: dctx.root_db_id,
-                        target_tbl: &target_tbl,
-                        target_indices: &target_indices,
-                        vals: &vals,
-                    })?;
+                    let found = self.check_parent_key_exists(
+                        session,
+                        &ParentKeyLookup {
+                            tx_id: Some(dctx.tx_id),
+                            db: dctx.db,
+                            root_db_id: dctx.root_db_id,
+                            target_tbl: &target_tbl,
+                            target_indices: &target_indices,
+                            vals: &vals,
+                        },
+                    )?;
+                    session.check_timeout()?;
                     if !found {
                         return Err(RdbError::foreign_key_violation(format!(
                             "insert or update on table \"{}\" violates foreign key constraint referencing \"{ref_table}\"",

@@ -54,6 +54,7 @@ struct PgSession {
     ctx: PgConnContext,
     session: RdbSessionContext,
     in_failed_tx: bool,
+    extended_failed: bool,
     fatal_close: bool,
     is_superuser: bool,
     extended: ExtendedState,
@@ -93,6 +94,7 @@ pub async fn run_session<S: AsyncRead + AsyncWrite + Unpin>(
         ctx,
         session: sess_ctx,
         in_failed_tx: false,
+        extended_failed: false,
         fatal_close: false,
         is_superuser: false,
         extended: ExtendedState::default(),
@@ -203,6 +205,12 @@ impl PgSession {
         frame: PgFrame,
     ) -> RdbResult<()> {
         let msg = frame.message;
+        // PostgreSQL discards the rest of a failed extended-query cycle until
+        // Sync. In particular, a pipelined Execute must not replace a Describe
+        // cancellation with a subsequent failed-transaction error.
+        if self.extended_failed && !matches!(msg, FrontendMessage::Sync | FrontendMessage::Flush) {
+            return Ok(());
+        }
         match msg {
             FrontendMessage::Query(sql) => {
                 self.handle_simple_query(stream, &sql).await?;
@@ -215,7 +223,7 @@ impl PgSession {
                 param_oids,
             } => match self.extended.parse(name, sql, param_oids) {
                 Ok(()) => self.out.parse_complete(),
-                Err(err) => self.record_error(&err),
+                Err(err) => self.record_extended_error(&err),
             },
             FrontendMessage::Bind {
                 portal,
@@ -231,11 +239,11 @@ impl PgSession {
                 result_formats,
             ) {
                 Ok(()) => self.out.bind_complete(),
-                Err(err) => self.record_error(&err),
+                Err(err) => self.record_extended_error(&err),
             },
             FrontendMessage::Describe { kind, name } => {
                 if let Err(err) = self.handle_describe(kind, &name).await {
-                    self.record_error(&err);
+                    self.record_extended_error(&err);
                 }
             }
             FrontendMessage::Execute { portal, max_rows } => {
@@ -243,7 +251,7 @@ impl PgSession {
                     if self.fatal_close {
                         return Err(err);
                     }
-                    self.record_error(&err);
+                    self.record_extended_error(&err);
                 }
             }
             FrontendMessage::Close { kind, name } => {
@@ -254,6 +262,7 @@ impl PgSession {
                 self.out.flush_to(stream).await?;
             }
             FrontendMessage::Sync => {
+                self.extended_failed = false;
                 self.out.ready_for_query(self.tx_status_byte());
                 self.out.flush_to(stream).await?;
             }
@@ -326,12 +335,21 @@ impl PgSession {
         self.session.tx_id = res.tx_id;
         if matches!(
             res.command_tag,
-            RdbCommandTag::Rollback | RdbCommandTag::Commit
+            RdbCommandTag::Rollback
+                | RdbCommandTag::Commit
+                | RdbCommandTag::CommitWithStatementTimeout(_)
         ) {
             self.in_failed_tx = false;
         }
-        if matches!(res.command_tag, RdbCommandTag::Set) {
-            apply_set_statement(sql, &mut self.session);
+        match res.command_tag {
+            RdbCommandTag::Set => apply_set_statement(sql, &mut self.session),
+            RdbCommandTag::SetStatementTimeout(Some(ms))
+            | RdbCommandTag::CommitWithStatementTimeout(ms) => {
+                self.session
+                    .params
+                    .insert("statement_timeout".into(), ms.to_string());
+            }
+            _ => {}
         }
         Ok(res)
     }
@@ -441,14 +459,9 @@ impl PgSession {
                 let oids = stmt.param_oids.clone();
                 let sql = stmt.sql.clone();
                 self.out.parameter_description(&oids);
-                if oids.is_empty()
-                    && is_describable_query(&sql)
-                    && let Ok(res) = self
-                        .ctx
-                        .backend
-                        .execute_statement(&self.session, &sql, &[])
-                        .await
-                {
+                if oids.is_empty() && is_describable_query(&sql) {
+                    self.check_failed_tx_gate(&sql)?;
+                    let res = self.execute_and_update_session(&sql, &[]).await?;
                     if res.columns.is_empty() {
                         self.out.no_data();
                     } else {
@@ -489,11 +502,11 @@ impl PgSession {
         max_rows: i32,
     ) -> RdbResult<()> {
         let mut portal = self.extended.take_portal(portal_name)?;
+        self.check_failed_tx_gate(&portal.sql)?;
         let limit = (max_rows > 0).then_some(max_rows as usize);
         let (res, already_described) = match portal.buffered.take() {
             Some(r) => (r, true),
             None => {
-                self.check_failed_tx_gate(&portal.sql)?;
                 if let Some(dir) = classify_copy(&portal.sql) {
                     return match dir {
                         CopyDirection::FromStdin => self.handle_copy_in(stream, &portal.sql).await,
@@ -552,9 +565,19 @@ impl PgSession {
         err
     }
 
+    fn record_extended_error(&mut self, err: &RdbError) {
+        self.extended_failed = true;
+        self.record_error(err);
+    }
+
     fn record_error(&mut self, err: &RdbError) {
         if self.session.tx_id.is_some() {
             self.in_failed_tx = true;
+            if err.code == RdbErrorCode::QueryCanceled {
+                // The engine has already rolled back the transaction. Keep
+                // the protocol failed-transaction state, not its stale ID.
+                self.session.tx_id = None;
+            }
         }
         self.out.error_response(err);
     }

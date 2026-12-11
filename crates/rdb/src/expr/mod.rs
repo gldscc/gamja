@@ -356,6 +356,14 @@ fn eval_function(
     ctx: &mut EvalContext<'_>,
 ) -> RdbResult<RdbValue> {
     let lname = name.to_ascii_lowercase();
+    // Sequence advancement is a write even when invoked from SELECT. Explicit
+    // sequence calls remain unsupported for writable sessions.
+    if ctx.session.read_only
+        && matches!(lname.as_str(), "nextval" | "setval")
+        && schema.is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog"))
+    {
+        return Err(RdbError::read_only_transaction());
+    }
     if let Some(s) = schema {
         let lschema = s.to_ascii_lowercase();
         if lschema == "aws_commons" && lname == "create_sqs_queue_arn" {
@@ -382,6 +390,9 @@ fn eval_function(
             )));
         }
         if lschema == "aws_sqs" && lname == "send_message" {
+            if ctx.session.read_only {
+                return Err(RdbError::read_only_transaction());
+            }
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
                 vals.push(eval_expr(a, row, ctx)?);

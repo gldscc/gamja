@@ -6,8 +6,10 @@ pub mod pg_catalog;
 pub(crate) mod plan;
 mod projection;
 pub mod query;
+mod transaction;
 
 pub(crate) use projection::{empty_result, eval_projection_row, table_eval_columns};
+pub(crate) use transaction::check_statement_deadline;
 
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, RdbCatalog, TableMeta},
@@ -21,9 +23,9 @@ use crate::{
 use contracts::{
     branch::AsOfPoint,
     rdb::{
-        RdbBatchExecuteResp, RdbBeginTxResp, RdbColumnMeta, RdbColumnType, RdbCommandTag,
-        RdbCopyOutResp, RdbError, RdbFuture, RdbIsolationLevel, RdbOutboxMessage, RdbPort,
-        RdbQueryResult, RdbResult, RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+        RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbError, RdbFuture,
+        RdbIsolationLevel, RdbOutboxMessage, RdbPort, RdbQueryResult, RdbResult, RdbRoleAuthInfo,
+        RdbSessionContext, RdbTxId, RdbValue,
     },
     slab::SlabPort,
     sqs::SqsPort,
@@ -317,12 +319,20 @@ impl RdbEngine {
                 isolation,
                 read_only,
             } => {
+                if let Some(tx_id) = session.tx_id {
+                    self.tx_manager.with_tx_mut(tx_id, |_| Ok(()))?;
+                    return Ok(empty_result(RdbCommandTag::Begin, Some(tx_id)));
+                }
                 let iso = isolation.unwrap_or(session.isolation);
                 let resp = self.begin_tx_sync(session, iso, read_only)?;
                 Ok(empty_result(RdbCommandTag::Begin, Some(resp.tx_id)))
             }
             Statement::Commit => {
+                let mut tag = RdbCommandTag::Commit;
                 if let Some(tx_id) = session.tx_id {
+                    let pending = self
+                        .tx_manager
+                        .with_tx_mut(tx_id, |tx| Ok(tx.pending_session_timeout_ms))?;
                     self.tx_manager
                         .commit(
                             tx_id,
@@ -331,8 +341,11 @@ impl RdbEngine {
                             &self.vector_indexes,
                         )
                         .await?;
+                    if let Some(ms) = pending {
+                        tag = RdbCommandTag::CommitWithStatementTimeout(ms);
+                    }
                 }
-                Ok(empty_result(RdbCommandTag::Commit, None))
+                Ok(empty_result(tag, None))
             }
             Statement::Rollback => {
                 if let Some(tx_id) = session.tx_id {
@@ -365,55 +378,16 @@ impl RdbEngine {
                 self.tx_manager.rollback_to_savepoint(tx_id, &name)?;
                 Ok(empty_result(RdbCommandTag::Rollback, Some(tx_id)))
             }
-            Statement::Insert(ins) => self.exec_insert(session, ins, params).await,
-            Statement::Update(upd) => self.exec_update(session, upd, params).await,
-            Statement::Delete(del) => self.exec_delete(session, del, params).await,
-            Statement::Select(sel) => self.exec_select(session, *sel, params).await,
-            Statement::Explain(inner) => {
-                let plan_line = self.explain_statement(session, &inner, params)?;
-                Ok(RdbQueryResult {
-                    columns: vec![RdbColumnMeta::simple(
-                        "QUERY PLAN",
-                        RdbColumnType::Text,
-                        false,
-                    )],
-                    rows: vec![RdbRow {
-                        values: vec![RdbValue::Text(plan_line)],
-                    }],
-                    command_tag: RdbCommandTag::Explain,
-                    rows_affected: 1,
-                    tx_id: session.tx_id,
-                })
+            Statement::SetTransactionReadOnly(read_only) => {
+                self.set_transaction_mode(session, read_only)
+            }
+            Statement::Set { name, value, local }
+                if name.eq_ignore_ascii_case("statement_timeout") =>
+            {
+                self.set_statement_timeout(session, &value, local)
             }
             Statement::Set { .. } => Ok(empty_result(RdbCommandTag::Set, session.tx_id)),
-            Statement::Show(name) => {
-                let val = match name.to_ascii_lowercase().as_str() {
-                    "server_version" => "16.4".into(),
-                    "server_encoding" | "client_encoding" => "UTF8".into(),
-                    "standard_conforming_strings" => "on".into(),
-                    "timezone" => "UTC".into(),
-                    "transaction_isolation" => session.isolation.as_str().to_owned(),
-                    "search_path" => session.search_path.join(", "),
-                    other => session
-                        .params
-                        .get(other)
-                        .cloned()
-                        .unwrap_or_else(|| "default".into()),
-                };
-                Ok(RdbQueryResult {
-                    columns: vec![RdbColumnMeta::simple(&name, RdbColumnType::Text, false)],
-                    rows: vec![RdbRow {
-                        values: vec![RdbValue::Text(val)],
-                    }],
-                    command_tag: RdbCommandTag::Show,
-                    rows_affected: 1,
-                    tx_id: session.tx_id,
-                })
-            }
-            Statement::Copy { .. } => Err(RdbError::feature_not_supported(
-                "use RdbPort::copy_in or copy_out for COPY statements",
-            )),
-            ddl_stmt => self.exec_ddl(session, ddl_stmt),
+            stmt => self.execute_data_statement(session, stmt, params).await,
         }
     }
 
@@ -428,6 +402,7 @@ impl RdbEngine {
             .catalog
             .require_database(&session.cluster, &session.database)?;
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+        let read_only = read_only || session.read_only;
         let store = if read_only {
             self.store_for_database(root_db_id)?
         } else {
@@ -531,8 +506,11 @@ impl RdbPort for RdbEngine {
                     from_stdin: true,
                     delimiter,
                 } => {
-                    self.exec_copy_in(session, schema, table, columns, delimiter, payload)
-                        .await
+                    let stmt_session = self.statement_session(session, true, true)?;
+                    let result = self
+                        .exec_copy_in(&stmt_session, schema, table, columns, delimiter, payload)
+                        .await;
+                    self.abort_on_timeout(session.tx_id, result)
                 }
                 _ => Err(RdbError::syntax("expected COPY ... FROM STDIN")),
             }
@@ -553,7 +531,12 @@ impl RdbPort for RdbEngine {
                     columns,
                     from_stdin: false,
                     delimiter,
-                } => self.exec_copy_out(session, schema, table, columns, delimiter),
+                } => {
+                    let stmt_session = self.statement_session(session, false, true)?;
+                    let result =
+                        self.exec_copy_out(&stmt_session, schema, table, columns, delimiter);
+                    self.abort_on_timeout(session.tx_id, result)
+                }
                 _ => Err(RdbError::syntax("expected COPY ... TO STDOUT")),
             }
         })

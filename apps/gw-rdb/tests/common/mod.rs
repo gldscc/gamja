@@ -63,9 +63,18 @@ impl LiveRdbStack {
     }
 
     pub async fn start_with_id_vault(id_vault_url: Option<String>) -> Self {
+        Self::start_with_shards(id_vault_url, 1).await
+    }
+
+    pub async fn start_with_shards(id_vault_url: Option<String>, shard_count: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let img = dir.path().join("agent-rdb-e2e.img");
-        drop(pool::Pool::create_image(&img, 64 << 20, Limits::default()).unwrap());
+        let img = if shard_count == 1 {
+            let img = dir.path().join("agent-rdb-e2e.img");
+            drop(pool::Pool::create_image(&img, 64 << 20, Limits::default()).unwrap());
+            img
+        } else {
+            dir.path().join("agent-rdb-shards")
+        };
 
         let now = now_secs();
         let (_, ca) = CaAuthority::generate("rdb-e2e-ca", now).unwrap();
@@ -81,10 +90,14 @@ impl LiveRdbStack {
             "GAMJA_AGENT_BIND" => Some("127.0.0.1:0".into()),
             "GAMJA_METRICS_BIND" => Some("off".into()),
             "GAMJA_TLS_DIR" => Some(agent_tls_dir.to_str().unwrap().into()),
+            "GAMJA_MEDIA_CLASS" if shard_count > 1 => Some("nvme".into()),
+            "GAMJA_NVME_SHARDS_PER_DISK" if shard_count > 1 => Some(shard_count.to_string()),
+            "GAMJA_MEMORY_BYTES" if shard_count > 1 => Some((64 * 1024 * 1024).to_string()),
             _ => None,
         })
         .unwrap();
         let agent = AgentNode::start(agent_cfg).unwrap();
+        assert_eq!(agent.microstore_router().shards().len(), shard_count);
         let rpc_addr = agent.rpc_addr();
 
         let (gc, gk) = sign_leaf(
@@ -803,6 +816,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgTestClient<S> {
         self.write_frame(b'C', &c).await;
 
         // Sync
+        self.write_frame(b'S', &[]).await;
+        self.collect_until_ready().await
+    }
+
+    /// Pipeline a parameterless statement Describe with Bind and Execute.
+    /// If Describe errors, the server must discard the remaining frames until Sync.
+    pub async fn describe_statement_pipeline(&mut self, sql: &str) -> PgQueryResp {
+        let mut p = BytesMut::new();
+        p.put_slice(b"describe_stmt\0");
+        p.put_slice(sql.as_bytes());
+        p.put_u8(0);
+        p.put_i16(0);
+        self.write_frame(b'P', &p).await;
+        self.write_frame(b'D', b"Sdescribe_stmt\0").await;
+        let mut b = BytesMut::new();
+        b.put_slice(b"describe_portal\0describe_stmt\0");
+        b.put_i16(0);
+        b.put_i16(0);
+        b.put_i16(0);
+        self.write_frame(b'B', &b).await;
+        let mut e = BytesMut::new();
+        e.put_slice(b"describe_portal\0");
+        e.put_i32(0);
+        self.write_frame(b'E', &e).await;
         self.write_frame(b'S', &[]).await;
         self.collect_until_ready().await
     }

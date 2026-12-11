@@ -995,7 +995,7 @@ fn config_env_overrides_and_validation_rules() {
 
 #[tokio::test]
 async fn data_api_stateless_cross_pod_transaction_conformance() {
-    let stack = LiveRdbStack::start().await;
+    let stack = LiveRdbStack::start_with_shards(None, 4).await;
     let gw_b = stack.start_replica_gw().await;
     let pod_a_addr = stack.gw.data_api_addr();
     let pod_b_addr = gw_b.data_api_addr();
@@ -1171,6 +1171,76 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
     .await;
     assert_eq!(st, 200);
 
+    // Engine-owned settings must follow the transactionId across stateless gateways.
+    let (st, _, readonly_begin) = send_rds_data_request(
+        &stack,
+        pod_a_addr,
+        "/BeginTransaction",
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "database": "crosspod"}),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{readonly_begin}");
+    let readonly = readonly_begin["transactionId"].as_str().unwrap();
+    for (addr, sql) in [
+        (pod_a_addr, "SET TRANSACTION READ ONLY"),
+        (pod_b_addr, "SET LOCAL statement_timeout = '1s'"),
+    ] {
+        let (st, _, response) = send_rds_data_request(
+            &stack, addr, "/Execute",
+            &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly, "sql": sql}),
+            &ak, &sk, None,
+        ).await;
+        assert_eq!(st, 200, "{sql}: {response}");
+    }
+    let (st, _, response) = send_rds_data_request(
+        &stack, pod_a_addr, "/Execute",
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly, "sql": "SHOW statement_timeout"}),
+        &ak, &sk, None,
+    ).await;
+    assert_eq!(st, 200, "{response}");
+    assert_eq!(response["records"][0][0]["stringValue"], "1000");
+    let (st, kind, response) = send_rds_data_request(
+        &stack, pod_b_addr, "/Execute",
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly, "sql": "DELETE FROM ledger"}),
+        &ak, &sk, None,
+    ).await;
+    assert_eq!(st, 400, "{response}");
+    assert_eq!(kind.as_deref(), Some("DatabaseErrorException"));
+    assert!(response.to_string().contains("25006"), "{response}");
+    let (st, _, response) = send_rds_data_request(
+        &stack,
+        pod_b_addr,
+        "/RollbackTransaction",
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly}),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{response}");
+    let read = cp_conn.simple_query("SELECT count(*) FROM ledger").await;
+    assert_eq!(read.rows, vec![vec![Some("3".into())]]);
+
+    // PG wire applies only the engine's validated connection setting; LOCAL is not
+    // leaked into the connection and a plain SET in a rolled-back transaction is discarded.
+    let res = cp_conn.simple_query("SET statement_timeout = '2s'; BEGIN; SET LOCAL statement_timeout = 0; SHOW statement_timeout").await;
+    assert_eq!(res.rows, vec![vec![Some("0".into())]], "{res:?}");
+    let res = cp_conn
+        .simple_query("ROLLBACK; SHOW statement_timeout")
+        .await;
+    assert_eq!(res.rows, vec![vec![Some("2000".into())]], "{res:?}");
+    let res = cp_conn
+        .simple_query("BEGIN; SET statement_timeout = '3s'; COMMIT; SHOW statement_timeout")
+        .await;
+    assert_eq!(res.rows, vec![vec![Some("3000".into())]], "{res:?}");
+    let res = cp_conn
+        .simple_query("BEGIN; SET statement_timeout = '4s'; ROLLBACK; SHOW statement_timeout")
+        .await;
+    assert_eq!(res.rows, vec![vec![Some("3000".into())]], "{res:?}");
+
     // Tampered transactionId MUST fail closed with 400 BadRequestException.
     let mut tampered = tx_token.clone();
     let last = tampered.pop().unwrap();
@@ -1194,6 +1264,66 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
     assert_eq!(err_type.as_deref(), Some("BadRequestException"));
 
     gw_b.shutdown().await.unwrap();
+    stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn pgwire_statement_describe_cancellation_enters_failed_transaction() {
+    let stack = LiveRdbStack::start_with_shards(None, 4).await;
+    let mut client = stack.connect_postgres_iam("postgres").await;
+    let ddl = client
+        .simple_query("CREATE TABLE cancellation_docs (id INT PRIMARY KEY)")
+        .await;
+    assert!(ddl.error_sqlstate.is_none(), "{ddl:?}");
+    let values = (1..=512)
+        .map(|id| format!("({id})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let insert = client
+        .simple_query(&format!("INSERT INTO cancellation_docs VALUES {values}"))
+        .await;
+    assert!(insert.error_sqlstate.is_none(), "{insert:?}");
+    let begin = client
+        .simple_query(
+            "BEGIN; INSERT INTO cancellation_docs VALUES (999); SET LOCAL statement_timeout = 1",
+        )
+        .await;
+    assert!(begin.error_sqlstate.is_none(), "{begin:?}");
+    assert_eq!(begin.tx_status, b'T');
+
+    // No pair can satisfy the non-indexable predicate. Its quadratic
+    // candidate evaluation crosses the 1 ms deadline without large output.
+    let canceled = client
+        .describe_statement_pipeline(
+            "SELECT a.id FROM cancellation_docs a JOIN cancellation_docs b ON a.id + b.id = 0",
+        )
+        .await;
+    assert_eq!(
+        canceled.error_sqlstate.as_deref(),
+        Some("57014"),
+        "{canceled:?}"
+    );
+    assert_eq!(canceled.tx_status, b'E');
+    assert!(canceled.columns.is_empty() && canceled.rows.is_empty() && canceled.tags.is_empty());
+    let failed = client.extended_query("SELECT 1", &[], &[], &[], &[]).await;
+    assert_eq!(
+        failed.error_sqlstate.as_deref(),
+        Some("25P02"),
+        "{failed:?}"
+    );
+    assert_eq!(failed.tx_status, b'E');
+    let rolled_back = client.simple_query("ROLLBACK").await;
+    assert!(rolled_back.error_sqlstate.is_none(), "{rolled_back:?}");
+    assert_eq!(rolled_back.tx_status, b'I');
+    let recovered = client
+        .simple_query("SELECT count(*) FROM cancellation_docs")
+        .await;
+    assert!(recovered.error_sqlstate.is_none(), "{recovered:?}");
+    assert_eq!(recovered.rows, vec![vec![Some("512".into())]]);
+    assert_eq!(recovered.tx_status, b'I');
+    let dropped = client.simple_query("DROP TABLE cancellation_docs").await;
+    assert!(dropped.error_sqlstate.is_none(), "{dropped:?}");
+    drop(client);
     stack.shutdown().await;
 }
 

@@ -93,6 +93,7 @@ impl DataApiError {
             | RdbErrorCode::DatatypeMismatch
             | RdbErrorCode::InvalidTextRepresentation
             | RdbErrorCode::FeatureNotSupported => DataApiErrorKind::BadRequestException,
+            RdbErrorCode::QueryCanceled => DataApiErrorKind::StatementTimeoutException,
             RdbErrorCode::InternalError => DataApiErrorKind::InternalServerErrorException,
             _ => DataApiErrorKind::DatabaseErrorException,
         };
