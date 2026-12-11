@@ -9,7 +9,7 @@ use super::{
 use crate::auto_rag::{
     chunker::{self, ContentFormat},
     diff::{self, SourceChunk},
-    schema::{ResolvedRagTableAttrs, resolve_table_attrs},
+    schema::{ResolvedRagTableAttrs, SYSTEM_CHUNK_HASH_ATTR, resolve_table_attrs},
 };
 use contracts::{
     auto_rag::DocChunkIndexRecord,
@@ -227,15 +227,11 @@ impl ResolvedRagTableAttrs {
         (self.writes_body() && attr == self.body_attr)
             || self.vec_attr_dim.as_ref().is_some_and(|(v, _)| v == attr)
     }
-
-    fn has_independent_chunk_hash(&self) -> bool {
-        !self.payload_overrides("chunk_hash")
-    }
 }
 
 fn expected_item_attr_count(attrs: &ResolvedRagTableAttrs) -> usize {
     let writes_body = attrs.writes_body();
-    let mut keys = [""; 10];
+    let mut keys = [""; 7];
     let mut count = 0usize;
     let mut insert = |key: &'static str| {
         if !keys[..count].contains(&key) {
@@ -249,6 +245,7 @@ fn expected_item_attr_count(attrs: &ResolvedRagTableAttrs) -> usize {
     insert("chunk_index");
     insert("chunk_hash");
     insert("source_chunk_hash");
+    insert(SYSTEM_CHUNK_HASH_ATTR);
 
     let mut extra = 0usize;
     let dyn_keys: [Option<&str>; 4] = [
@@ -367,7 +364,12 @@ fn fast_path_matches_target(
         {
             return false;
         }
-        if attrs.has_independent_chunk_hash() && !has_chunk_hash(item, &expected.chunk_hash) {
+        if !has_system_chunk_hash(item, &expected.chunk_hash) {
+            return false;
+        }
+        if !attrs.payload_overrides("chunk_hash")
+            && !matches!(item.get("chunk_hash"), Some(AttributeValue::S(hash)) if hash == &*expected.chunk_hash)
+        {
             return false;
         }
         if !attrs.payload_overrides("source_chunk_hash")
@@ -388,8 +390,8 @@ fn fast_path_matches_target(
     true
 }
 
-fn has_chunk_hash(item: &Item, expected_hash: &str) -> bool {
-    matches!(item.get("chunk_hash"), Some(AttributeValue::S(hash)) if hash == expected_hash)
+fn has_system_chunk_hash(item: &Item, expected_hash: &str) -> bool {
+    matches!(item.get(SYSTEM_CHUNK_HASH_ATTR), Some(AttributeValue::S(hash)) if hash == expected_hash)
 }
 
 type CachedBodies = HashMap<Rc<String>, Option<Rc<Vec<f32>>>>;
@@ -400,9 +402,7 @@ fn index_existing_items(
     planned: &[PlannedChunk<'_>],
 ) -> (BTreeMap<String, ExistingItem>, CachedBodies) {
     // A row may move to another slot after editing. Reuse payloads by exact planned
-    // text, requiring the stored chunk hash to match whenever the resolved schema keeps
-    // an independent `chunk_hash` attribute.
-    let has_independent_hash = attrs.has_independent_chunk_hash();
+    // text only when the system-owned chunk hash attribute also identifies that text.
     let expected_hashes_by_body: HashMap<_, _> = planned
         .iter()
         .map(|chunk| (chunk.text.as_str(), chunk.chunk_hash.as_str()))
@@ -419,7 +419,7 @@ fn index_existing_items(
             item.get(&attrs.body_attr),
             Some(AttributeValue::S(body)) if expected_hashes_by_body
                 .get(body.as_str())
-                .is_some_and(|hash| !has_independent_hash || has_chunk_hash(&item, hash))
+                .is_some_and(|hash| has_system_chunk_hash(&item, hash))
         );
         let vec_attr_dim = attrs.vec_attr_dim.as_ref();
         let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);

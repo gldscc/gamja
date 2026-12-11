@@ -112,6 +112,12 @@ pub fn ensure_rag_table(
     }
 }
 
+/// Reserved system-owned chunk-hash attribute written to every Auto-RAG chunk row.
+///
+/// Rejected as a user-configured key, body, or vector attribute by [`resolve_table_attrs`]
+/// so cached vector identity is always verified against a non-colliding system field.
+pub(crate) const SYSTEM_CHUNK_HASH_ATTR: &str = "_gamja.autorag.chunk_hash";
+
 pub(crate) struct ResolvedRagTableAttrs {
     pub(crate) pk_attr: String,
     pub(crate) sk_attr: String,
@@ -169,9 +175,22 @@ pub(crate) fn resolve_table_attrs(
     } else {
         None
     };
+    let pk_attr = schema.key_schema.partition_key.name.clone();
+    let sk_attr = sk.name.clone();
+    if pk_attr == SYSTEM_CHUNK_HASH_ATTR
+        || sk_attr == SYSTEM_CHUNK_HASH_ATTR
+        || body_attr == SYSTEM_CHUNK_HASH_ATTR
+        || vec_attr_dim
+            .as_ref()
+            .is_some_and(|(attr, _)| attr == SYSTEM_CHUNK_HASH_ATTR)
+    {
+        return Err(Error::InvalidArgument(
+            "Auto-RAG target table attribute must not use reserved system attribute _gamja.autorag.chunk_hash".into(),
+        ));
+    }
     Ok(ResolvedRagTableAttrs {
-        pk_attr: schema.key_schema.partition_key.name.clone(),
-        sk_attr: sk.name.clone(),
+        pk_attr,
+        sk_attr,
         body_attr,
         vec_attr_dim,
     })

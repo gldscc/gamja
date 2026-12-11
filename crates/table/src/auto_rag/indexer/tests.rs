@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    auto_rag::{schema::resolve_table_attrs, store::idx_key},
+    auto_rag::{
+        schema::{SYSTEM_CHUNK_HASH_ATTR, resolve_table_attrs},
+        store::idx_key,
+    },
     engine::TableEngine,
 };
 use contracts::{
@@ -925,42 +928,55 @@ fn exact_match_recovers_missing_and_extra_rows_in_sparse_and_dense_modes() -> Re
 
 #[test]
 fn exact_match_repairs_corrupted_body_without_reusing_its_vector() -> Result<()> {
-    let policy = recovery_policy(Some(4))?;
-    let chunks = exact_chunks(2);
-    let req = exact_chunk_request(&policy, &chunks);
-    let target = PartialAckTarget::new(&policy, None)?;
-    let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
-    let pk = object_partition_key(req.bucket, req.object_key);
-    let embedder = CountingDenseEmbedder::new(4);
-    let indexer = AutoRagIndexer::new(&target, &embedder, FastCdcParams::default());
+    for vector_attr in ["emb", "chunk_hash"] {
+        let policy = recovery_policy(Some(4))?;
+        let mut schema = default_rag_table_schema(TableId(910), &policy)?;
+        schema.vector_indexes[0].vector_attr = vector_attr.into();
+        let chunks = exact_chunks(2);
+        let req = exact_chunk_request(&policy, &chunks);
+        let target = PartialAckTarget::with_schema(&schema, None)?;
+        let pk = object_partition_key(req.bucket, req.object_key);
+        let embedder = CountingDenseEmbedder::new(4);
+        let indexer = AutoRagIndexer::new(&target, &embedder, FastCdcParams::default());
 
-    let fresh = indexer.index_object(req)?;
-    let expected_rows = batch::query_object_items(&target, &schema, &pk)?;
-    embedder.take_embedded_texts();
-    assert_ne!(expected_rows[0]["emb"], expected_rows[1]["emb"]);
+        let fresh = indexer.index_object(req)?;
+        let expected_rows = batch::query_object_items(&target, &schema, &pk)?;
+        embedder.take_embedded_texts();
+        assert_ne!(
+            expected_rows[0][vector_attr], expected_rows[1][vector_attr],
+            "vector_attr={vector_attr}"
+        );
 
-    let mut corrupted = expected_rows[0].clone();
-    corrupted.insert("body".into(), expected_rows[1]["body"].clone());
-    target.table.put_item(&PutItemReq {
-        table_id: schema.id,
-        item: corrupted,
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
+        let mut corrupted = expected_rows[0].clone();
+        corrupted.insert("body".into(), expected_rows[1]["body"].clone());
+        target.table.put_item(&PutItemReq {
+            table_id: schema.id,
+            item: corrupted,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
 
-    let repaired = indexer.index_object(IndexObjectRequest {
-        prev_record: Some(&fresh.record),
-        ..req
-    })?;
-    assert_eq!(repaired.indexed_chunks, 1);
-    assert_eq!(repaired.skipped_unchanged_chunks, 1);
-    let repaired_rows = batch::query_object_items(&target, &schema, &pk)?;
-    assert_eq!(repaired_rows[1]["emb"], expected_rows[1]["emb"]);
-    assert_eq!(repaired_rows, expected_rows);
-    assert_eq!(
-        embedder.take_embedded_texts(),
-        ["Distinct document chunk 0."]
-    );
+        let repaired = indexer.index_object(IndexObjectRequest {
+            prev_record: Some(&fresh.record),
+            ..req
+        })?;
+        assert_eq!(repaired.indexed_chunks, 1, "vector_attr={vector_attr}");
+        assert_eq!(
+            repaired.skipped_unchanged_chunks, 1,
+            "vector_attr={vector_attr}"
+        );
+        let repaired_rows = batch::query_object_items(&target, &schema, &pk)?;
+        assert_eq!(
+            repaired_rows[1][vector_attr], expected_rows[1][vector_attr],
+            "vector_attr={vector_attr}"
+        );
+        assert_eq!(repaired_rows, expected_rows, "vector_attr={vector_attr}");
+        assert_eq!(
+            embedder.take_embedded_texts(),
+            ["Distinct document chunk 0."],
+            "vector_attr={vector_attr}"
+        );
+    }
     Ok(())
 }
 
@@ -1192,5 +1208,27 @@ fn deletion_reuses_cached_vector_when_vector_attr_is_chunk_hash() -> Result<()> 
         batch::query_object_items(&target, &schema, &pk)?,
         vec![initial_rows[0].clone()]
     );
+    Ok(())
+}
+
+#[test]
+fn resolve_table_attrs_rejects_reserved_system_chunk_hash_attr() -> Result<()> {
+    let policy = recovery_policy(Some(4))?;
+    let base = default_rag_table_schema(TableId(912), &policy)?;
+    for mutate in [
+        |s: &mut TableSchema| s.key_schema.partition_key.name = SYSTEM_CHUNK_HASH_ATTR.into(),
+        |s: &mut TableSchema| {
+            s.key_schema.sort_key.as_mut().unwrap().name = SYSTEM_CHUNK_HASH_ATTR.into();
+        },
+        |s: &mut TableSchema| s.sparse_indexes[0].attribute = SYSTEM_CHUNK_HASH_ATTR.into(),
+        |s: &mut TableSchema| s.vector_indexes[0].vector_attr = SYSTEM_CHUNK_HASH_ATTR.into(),
+    ] {
+        let mut schema = base.clone();
+        mutate(&mut schema);
+        assert!(matches!(
+            resolve_table_attrs(&schema, &policy),
+            Err(model::Error::InvalidArgument(_))
+        ));
+    }
     Ok(())
 }

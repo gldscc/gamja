@@ -5,7 +5,7 @@ use super::{
     AutoRagIndexer, AutoRagTableTarget, IndexObjectRequest, PlannedChunk, chunk_sort_key,
     object_partition_key,
 };
-use crate::auto_rag::schema::ResolvedRagTableAttrs;
+use crate::auto_rag::schema::{ResolvedRagTableAttrs, SYSTEM_CHUNK_HASH_ATTR};
 use contracts::{
     auto_rag::{AutoRagPolicy, DocChunkIndexRecord},
     table::{
@@ -157,6 +157,10 @@ fn build_chunk_fields(
     item.insert(
         "source_chunk_hash".to_owned(),
         AttributeValue::S(chunk.source_chunk_hash.to_owned()),
+    );
+    item.insert(
+        SYSTEM_CHUNK_HASH_ATTR.to_owned(),
+        AttributeValue::S((*chunk.chunk_hash).clone()),
     );
     // Preserve the insertion precedence of payload attributes on custom schemas.
     item.remove(&attrs.body_attr);
