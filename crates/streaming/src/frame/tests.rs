@@ -299,3 +299,97 @@ fn direct_fill_copy_fallback_and_body_admission_lifetime() {
         assert_eq!(live.load(Ordering::SeqCst), 0);
     }
 }
+
+#[test]
+fn lazy_copy_payload_charges_match_estimator_and_enforce_admission_before_allocation() {
+    let cfg = crate::Config {
+        buffer_bytes: 4096,
+        buffer_count: 4,
+    };
+
+    // Verify lazy copy-payload charges match the public estimator across length regimes:
+    // single truncated buffer, multi-buffer with truncated final buffer, and normal full-pool.
+    let cases = [
+        (1500u64, 256 + 4096, 1500 + 256 + 4096),
+        (4096 + 500, 2 * 256 + 4096, 2 * (4096 + 256) + 4096),
+        (16 * 4096, 4 * 256 + 4096, 4 * (4096 + 256) + 4096),
+    ];
+    for (expected_bytes, expected_credits, expected_payload) in cases {
+        assert_eq!(
+            cfg.reservation_bytes_for(expected_bytes).unwrap(),
+            expected_payload
+        );
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let charges = Arc::new(Mutex::new(Vec::new()));
+        let res = reserve_hook(&live, Some(charges.clone()));
+        let (mut w, _rx) = crate::frame_channel(cfg, expected_bytes, Some(&res)).unwrap();
+        assert!(w.copy_pool.is_none());
+        assert_eq!(charges.lock().unwrap().as_slice(), &[expected_credits]);
+
+        // First copy triggers lazy copy-payload reservation with exact estimator charge.
+        let first_len = (expected_bytes as usize).min(4096);
+        let c1 = w.reserve_credit().unwrap();
+        w.push_copy(c1, &vec![0xAB; first_len]).unwrap();
+        assert!(w.copy_pool.is_some());
+        assert_eq!(
+            charges.lock().unwrap().as_slice(),
+            &[expected_credits, expected_payload]
+        );
+
+        // Subsequent copy reuses the allocated copy_pool without charging again.
+        if expected_bytes > first_len as u64 {
+            let second_len = ((expected_bytes as usize) - first_len).min(4096);
+            w.try_fill_frame(second_len, &mut |out| {
+                out.fill(0xCD);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                charges.lock().unwrap().as_slice(),
+                &[expected_credits, expected_payload]
+            );
+        }
+    }
+
+    // Admission-before-allocation: denied lazy copy-payload reservation must not allocate copy_pool
+    // or invoke the fill closure.
+    let expected_bytes = 4096 + 500;
+    let expected_credits = 2 * 256 + 4096;
+    let expected_payload = cfg.reservation_bytes_for(expected_bytes).unwrap();
+    let charges = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ch = charges.clone();
+    let cl = calls.clone();
+    let deny_lazy: Arc<crate::MemoryReserve> = Arc::new(move |bytes| {
+        ch.lock().unwrap().push(bytes);
+        if cl.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(Box::new(()))
+        } else {
+            Err(Error::ResourceExhausted("copy pool quota".into()))
+        }
+    });
+
+    let (mut w, _rx) = crate::frame_channel(cfg, expected_bytes, Some(&deny_lazy)).unwrap();
+    let credit = w.reserve_credit().unwrap();
+    assert!(matches!(
+        w.push_copy(credit, &[1; 500]),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(w.copy_pool.is_none());
+    assert_eq!(w.remaining_bytes(), expected_bytes);
+
+    let fill_res = w
+        .try_fill_frame(500, &mut |_| {
+            panic!("fill closure must not run when admission is denied")
+        })
+        .unwrap();
+    assert!(matches!(fill_res, Err(Error::ResourceExhausted(_))));
+    assert!(w.copy_pool.is_none());
+    assert_eq!(w.remaining_bytes(), expected_bytes);
+    assert_eq!(
+        charges.lock().unwrap().as_slice(),
+        &[expected_credits, expected_payload, expected_payload]
+    );
+}
