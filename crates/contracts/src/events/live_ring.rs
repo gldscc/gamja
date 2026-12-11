@@ -116,14 +116,54 @@ pub fn decode_live_events_resp(bytes: &[u8]) -> Result<LiveEventsRpcResp> {
     decode_rpc_wire(Magic::LiveEventsRpcWire, bytes)
 }
 
+const LIVE_EVENT_SEGMENT_SIZE: usize = 128;
+type EventSegment = Vec<Arc<SequencedTraceEvent>>;
+type CompletedSegments = BoundedRing<Arc<EventSegment>>;
+
 struct LiveEventRingInner {
     next_seq: u64,
-    ring: BoundedRing<Arc<SequencedTraceEvent>>,
+    completed: Arc<CompletedSegments>,
+    tail: Arc<EventSegment>,
 }
 
-/// Non-blocking, drop-oldest, bounded per-node live CloudEvent ring backed by [`BoundedRing`].
+impl LiveEventRingInner {
+    fn push(&mut self, event: TraceCloudEvent, segment_size: usize) -> u64 {
+        if self.tail.len() == segment_size {
+            let tail =
+                std::mem::replace(&mut self.tail, Arc::new(Vec::with_capacity(segment_size)));
+            Arc::make_mut(&mut self.completed).push_back(tail);
+        }
+        let seq = self.next_seq;
+        self.next_seq = seq.saturating_add(1);
+        Arc::make_mut(&mut self.tail).push(Arc::new(SequencedTraceEvent { seq, event }));
+        seq
+    }
+}
+
+struct RingSnapshot {
+    latest_seq: u64,
+    dropped_total: u64,
+    completed: Arc<CompletedSegments>,
+    tail: Arc<EventSegment>,
+}
+
+impl RingSnapshot {
+    fn events_after(&self, seq: u64) -> impl Iterator<Item = &SequencedTraceEvent> {
+        self.completed
+            .iter()
+            .chain(std::iter::once(&self.tail))
+            .skip_while(move |segment| segment.last().is_some_and(|entry| entry.seq <= seq))
+            .flat_map(|segment| segment.iter().map(Arc::as_ref))
+            // Boundary segments may still contain logically evicted entries.
+            .skip_while(move |entry| entry.seq <= seq)
+    }
+}
+
+/// Drop-oldest, bounded per-node live CloudEvent ring backed by [`BoundedRing`].
 pub struct LiveEventRing {
     id: String,
+    capacity: usize,
+    segment_size: usize,
     inner: Mutex<LiveEventRingInner>,
     dropped_total: AtomicU64,
 }
@@ -131,11 +171,16 @@ pub struct LiveEventRing {
 impl LiveEventRing {
     /// Create a ring with capacity `capacity.max(1)`.
     pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        let segment_size = capacity.min(LIVE_EVENT_SEGMENT_SIZE);
         Self {
             id: generate_trace_event_id(),
+            capacity,
+            segment_size,
             inner: Mutex::new(LiveEventRingInner {
                 next_seq: 1,
-                ring: BoundedRing::new(capacity),
+                completed: Arc::new(BoundedRing::new(capacity.div_ceil(segment_size))),
+                tail: Arc::new(Vec::new()),
             }),
             dropped_total: AtomicU64::new(0),
         }
@@ -148,17 +193,17 @@ impl LiveEventRing {
 
     /// Maximum retained event count.
     pub fn capacity(&self) -> usize {
-        self.inner.lock().ring.capacity()
+        self.capacity
     }
 
     /// Current number of retained events.
     pub fn len(&self) -> usize {
-        self.inner.lock().ring.len()
+        self.latest_seq().min(self.capacity as u64) as usize
     }
 
     /// Whether the ring currently contains zero events.
     pub fn is_empty(&self) -> bool {
-        self.inner.lock().ring.is_empty()
+        self.latest_seq() == 0
     }
 
     /// Total events evicted due to ring capacity overflow (`events_ring_dropped_total`).
@@ -176,13 +221,8 @@ impl LiveEventRing {
     /// Never blocks on subscribers or I/O. Returns the monotonically increasing sequence number.
     pub fn push(&self, event: TraceCloudEvent) -> u64 {
         let mut guard = self.inner.lock();
-        let seq = guard.next_seq;
-        guard.next_seq = guard.next_seq.saturating_add(1);
-        if guard
-            .ring
-            .push_back(Arc::new(SequencedTraceEvent { seq, event }))
-            .is_some()
-        {
+        let seq = guard.push(event, self.segment_size);
+        if seq > self.capacity as u64 {
             self.dropped_total.fetch_add(1, Ordering::Relaxed);
         }
         seq
@@ -194,13 +234,7 @@ impl LiveEventRing {
         let mut accepted = 0u32;
         let mut dropped = 0u64;
         for event in events {
-            let seq = guard.next_seq;
-            guard.next_seq = guard.next_seq.saturating_add(1);
-            if guard
-                .ring
-                .push_back(Arc::new(SequencedTraceEvent { seq, event }))
-                .is_some()
-            {
+            if guard.push(event, self.segment_size) > self.capacity as u64 {
                 dropped = dropped.saturating_add(1);
             }
             accepted = accepted.saturating_add(1);
@@ -211,40 +245,47 @@ impl LiveEventRing {
         (accepted, guard.next_seq.saturating_sub(1))
     }
 
+    fn snapshot(&self) -> RingSnapshot {
+        let guard = self.inner.lock();
+        // Readers capture two shared references in constant time. Publishers can reuse unique
+        // segments, or copy just the tail or segment references while a snapshot is in use.
+        RingSnapshot {
+            latest_seq: guard.next_seq.saturating_sub(1),
+            dropped_total: self.dropped_total.load(Ordering::Relaxed),
+            completed: Arc::clone(&guard.completed),
+            tail: Arc::clone(&guard.tail),
+        }
+    }
+
     /// Poll matching events for a scoped `(account, namespace)` subscriber.
     pub fn poll(&self, req: &LiveEventsPollRequest) -> LiveEventsPollResponse {
+        let snapshot = self.snapshot();
+        let latest_seq = snapshot.latest_seq;
+        let dropped_total = snapshot.dropped_total;
+        if req.tail_only {
+            return LiveEventsPollResponse {
+                events: Vec::new(),
+                next_seq: latest_seq,
+                latest_seq,
+                ring_id: self.id.clone(),
+                start_after_seq: latest_seq,
+                resume_gap: false,
+                dropped_total,
+            };
+        }
+
         let limit = req.limit.clamp(1, MAX_LIVE_EVENTS_POLL_LIMIT);
-        let (latest_seq, dropped_total, start_after, resume_gap, snapshot) = {
-            let guard = self.inner.lock();
-            let latest_seq = guard.next_seq.saturating_sub(1);
-            let dropped_total = self.dropped_total.load(Ordering::Relaxed);
-            if req.tail_only {
-                return LiveEventsPollResponse {
-                    events: Vec::new(),
-                    next_seq: latest_seq,
-                    latest_seq,
-                    ring_id: self.id.clone(),
-                    start_after_seq: latest_seq,
-                    resume_gap: false,
-                    dropped_total,
-                };
-            }
-            let oldest_after = latest_seq.saturating_sub(guard.ring.len() as u64);
-            let valid_cursor = req.after.as_ref().filter(|after| {
-                after.ring_id == self.id && (oldest_after..=latest_seq).contains(&after.seq)
-            });
-            let start_after = valid_cursor.map_or(oldest_after, |after| after.seq);
-            let skip = (start_after - oldest_after) as usize;
-            // Snapshot shared references only. Matching and cloning payloads never hold the lock.
-            let snapshot = guard.ring.iter().skip(skip).cloned().collect::<Vec<_>>();
-            let resume_gap = req.after.is_some() && valid_cursor.is_none();
-            (latest_seq, dropped_total, start_after, resume_gap, snapshot)
-        };
+        let oldest_after = latest_seq.saturating_sub(self.capacity as u64);
+        let valid_cursor = req.after.as_ref().filter(|after| {
+            after.ring_id == self.id && (oldest_after..=latest_seq).contains(&after.seq)
+        });
+        let start_after = valid_cursor.map_or(oldest_after, |after| after.seq);
+        let resume_gap = req.after.is_some() && valid_cursor.is_none();
         let mut events = Vec::new();
         let mut truncated = false;
         let mut last_returned_seq = start_after;
 
-        for entry in snapshot {
+        for entry in snapshot.events_after(start_after) {
             if !entry.event.matches_filter(
                 &req.account,
                 &req.namespace,
@@ -258,7 +299,7 @@ impl LiveEventRing {
                 break;
             }
             last_returned_seq = entry.seq;
-            events.push((*entry).clone());
+            events.push(entry.clone());
         }
 
         let next_seq = if truncated {
@@ -373,63 +414,40 @@ mod tests {
     }
 
     #[test]
-    fn live_ring_publish_contention_at_capacity() {
-        use std::{hint::black_box, sync::Barrier, thread, time::Instant};
-
-        const READERS: usize = 2;
-        const PUSHES: usize = 2_048;
+    fn publishers_advance_while_full_ring_snapshot_is_held() {
         let ring = LiveEventRing::with_default_capacity();
+        let capacity = DEFAULT_LIVE_EVENT_RING_CAPACITY as u64;
         let sample = sample_event("trace", "acct-a", "ns-a", "fn-a");
-        for _ in 0..ring.capacity() {
-            ring.push(sample.clone());
-        }
-        let req = LiveEventsPollRequest {
-            account: "acct-a".into(),
-            namespace: "ns-a".into(),
-            types_glob: Some("gamja.function.invocation.*.no_match".into()),
-            function_name: None,
-            after: None,
-            limit: MAX_LIVE_EVENTS_POLL_LIMIT,
-            tail_only: false,
-        };
-        let measure = || {
-            let mut samples = Vec::with_capacity(PUSHES);
-            for _ in 0..PUSHES {
-                let event = sample.clone();
-                let start = Instant::now();
-                black_box(ring.push(event));
-                samples.push(start.elapsed());
-            }
-            samples.sort_unstable();
-            (
-                samples[PUSHES / 2],
-                samples[PUSHES * 99 / 100],
-                samples[PUSHES - 1],
-            )
-        };
+        ring.push_batch(std::iter::repeat_n(sample.clone(), capacity as usize));
 
-        let baseline = measure();
-        let ready = Barrier::new(READERS + 1);
-        let running = std::sync::atomic::AtomicBool::new(true);
-        let contended = thread::scope(|scope| {
-            for _ in 0..READERS {
-                scope.spawn(|| {
-                    black_box(ring.poll(&req));
-                    ready.wait();
-                    while running.load(Ordering::Relaxed) {
-                        black_box(ring.poll(&req));
-                    }
-                });
-            }
-            ready.wait();
-            let result = measure();
-            running.store(false, Ordering::Relaxed);
-            result
+        let snapshot = ring.snapshot();
+        std::thread::scope(|scope| {
+            let publishing = scope.spawn(|| {
+                // Fail immediately if the reader is still holding the publication lock.
+                assert!(ring.inner.try_lock().is_some());
+                assert_eq!(ring.push(sample.clone()), capacity + 1);
+                assert_eq!(
+                    ring.push_batch(std::iter::repeat_n(sample, capacity as usize - 1)),
+                    (capacity as u32 - 1, capacity * 2)
+                );
+            });
+            publishing.join().unwrap();
         });
-        assert_eq!(ring.len(), DEFAULT_LIVE_EVENT_RING_CAPACITY);
-        assert_eq!(ring.dropped_total(), (2 * PUSHES) as u64);
-        eprintln!(
-            "live ring publish at {DEFAULT_LIVE_EVENT_RING_CAPACITY} entries, p50/p99/max: no readers {baseline:?}, {READERS} polling readers {contended:?}"
+
+        assert_eq!(snapshot.latest_seq, capacity);
+        assert_eq!(snapshot.dropped_total, 0);
+        assert!(
+            snapshot
+                .events_after(0)
+                .map(|entry| entry.seq)
+                .eq(1..=capacity)
+        );
+        assert_eq!(ring.dropped_total(), capacity);
+        assert!(
+            ring.snapshot()
+                .events_after(capacity)
+                .map(|entry| entry.seq)
+                .eq(capacity + 1..=capacity * 2)
         );
     }
 

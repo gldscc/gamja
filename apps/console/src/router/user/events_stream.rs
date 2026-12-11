@@ -50,6 +50,7 @@ const SUBSCRIBER_CHANNEL_CAP: usize = 128;
 const MAX_USER_SSE_SUBSCRIBERS: usize = 128;
 const MAX_QUERY_PARAM_BYTES: usize = 256;
 const MAX_LAST_EVENT_ID_BYTES: usize = 8_000;
+const RESYNC_POSITION: &str = "resync";
 type ResumePosition = BTreeMap<String, LiveEventsCursor>;
 type RingReplies = Vec<(String, LiveEventsPollResponse)>;
 
@@ -349,6 +350,7 @@ pub(crate) async fn open_user_events_sse(
         cursors,
         initial_replies,
         invalid_position,
+        position_too_large: false,
         function_arn,
         cfg,
     }));
@@ -375,11 +377,18 @@ impl StreamScope {
 }
 
 fn encode_position(cursors: &ResumePosition) -> Option<String> {
-    let token = URL_SAFE_NO_PAD.encode(serde_json::to_vec(cursors).ok()?);
-    (token.len() <= MAX_LAST_EVENT_ID_BYTES).then_some(token)
+    let mut json = [0; MAX_LAST_EVENT_ID_BYTES / 4 * 3];
+    let capacity = json.len();
+    let mut remaining = json.as_mut_slice();
+    serde_json::to_writer(&mut remaining, cursors).ok()?;
+    let written = capacity - remaining.len();
+    Some(URL_SAFE_NO_PAD.encode(&json[..written]))
 }
 
 fn decode_position(token: &str) -> Option<ResumePosition> {
+    if token == RESYNC_POSITION || token.len() > MAX_LAST_EVENT_ID_BYTES {
+        return None;
+    }
     let position: ResumePosition =
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(token).ok()?).ok()?;
     (!position.is_empty()).then_some(position)
@@ -405,6 +414,7 @@ struct StreamForwarder {
     cursors: ResumePosition,
     initial_replies: RingReplies,
     invalid_position: bool,
+    position_too_large: bool,
     function_arn: Option<String>,
     cfg: UserEventsStreamConfig,
 }
@@ -462,17 +472,8 @@ async fn run_stream_forwarder(mut fwd: StreamForwarder) {
 }
 
 async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool {
-    if std::mem::take(&mut fwd.invalid_position)
-        || replies.iter().any(|(_, reply)| reply.resume_gap)
-    {
-        let frame = Bytes::from_static(
-            b"event: resync\ndata: {\"reason\":\"resume_position_unavailable\"}\n\n",
-        );
-        if !send_or_stop(&fwd.tx, &mut fwd.stopping, frame).await {
-            return false;
-        }
-    }
-
+    let resume_gap = replies.iter().any(|(_, reply)| reply.resume_gap);
+    let previous = std::mem::take(&mut fwd.cursors);
     let mut ordered = Vec::new();
     let mut next = Vec::with_capacity(replies.len());
     for (node, reply) in replies {
@@ -499,6 +500,19 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
             ordered.push((sort_time.clone(), node.clone(), item.seq, item.event));
         }
     }
+    // The fan-in can omit unavailable nodes. Reset missing checkpoints and signal that their
+    // retained events may be replayed if they return.
+    if std::mem::take(&mut fwd.invalid_position)
+        || resume_gap
+        || previous.keys().any(|node| !fwd.cursors.contains_key(node))
+    {
+        let frame = Bytes::from_static(
+            b"event: resync\ndata: {\"reason\":\"resume_position_unavailable\"}\n\n",
+        );
+        if !send_or_stop(&fwd.tx, &mut fwd.stopping, frame).await {
+            return false;
+        }
+    }
     ordered.sort_unstable_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
 
     for (_, node, seq, event) in ordered {
@@ -515,31 +529,37 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
             continue;
         }
         let event_arn = event.data.canonical_function_arn(&fwd.cfg.default_region);
-        let arn = if let Some(filtered_arn) = &fwd.function_arn {
-            if !parse_arn(&event_arn).is_ok_and(|arn| {
-                let Some(name) = arn.resource.strip_prefix("function:") else {
-                    return false;
-                };
-                let name = name.split(':').next().unwrap_or_default();
-                Arn::function(&arn.region, &arn.namespace, name, None).to_gamja_arn()
-                    == *filtered_arn
-            }) {
-                continue;
-            }
-            filtered_arn
-        } else {
-            &event_arn
-        };
-        match fwd.authz.authorize_get_function(&fwd.caller, arn).await {
-            Ok(true) => {}
-            Ok(false) if fwd.function_arn.is_none() => continue,
-            Ok(false) | Err(_) => return false,
+        if let Some(base) = &fwd.function_arn
+            && event_arn != *base
+            && !event_arn
+                .strip_prefix(base)
+                .is_some_and(|suffix| suffix.starts_with(':'))
+        {
+            continue;
         }
-        let (Some(position), Ok(json_line)) =
-            (encode_position(&fwd.cursors), serde_json::to_string(&event))
-        else {
+        match fwd
+            .authz
+            .authorize_get_function(&fwd.caller, &event_arn)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => return false,
+        }
+        let Ok(json_line) = serde_json::to_string(&event) else {
             return false;
         };
+        let position = encode_position(&fwd.cursors);
+        let was_too_large = std::mem::replace(&mut fwd.position_too_large, position.is_none());
+        if fwd.position_too_large && !was_too_large {
+            let frame = Bytes::from(format!(
+                "id: {RESYNC_POSITION}\nevent: resync\ndata: {{\"reason\":\"resume_position_too_large\"}}\n\n",
+            ));
+            if !send_or_stop(&fwd.tx, &mut fwd.stopping, frame).await {
+                return false;
+            }
+        }
+        let position = position.as_deref().unwrap_or(RESYNC_POSITION);
         let frame = Bytes::from(format!(
             "id: {position}\nevent: cloudevent\ndata: {json_line}\n\n",
         ));

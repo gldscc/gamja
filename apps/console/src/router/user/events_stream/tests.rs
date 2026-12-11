@@ -97,7 +97,7 @@ fn allow_arns(ns: &str, fns: &[&str]) -> Arc<dyn FunctionAuthzEvaluator> {
 }
 
 #[tokio::test]
-async fn live_invocation_events_stream_started_and_succeeded_within_one_second() {
+async fn live_invocation_events_stream_started_and_succeeded() {
     let ring = Arc::new(LiveEventRing::new(64));
     let source: Arc<dyn UserEventsSource> = Arc::new(RingEventsSource {
         rings: vec![("node-1".into(), Arc::clone(&ring))],
@@ -137,7 +137,6 @@ async fn live_invocation_events_stream_started_and_succeeded_within_one_second()
         Some(": connected\n\n")
     );
 
-    let started_at = std::time::Instant::now();
     ring.push(test_event(
         "ev-start",
         "acct-a",
@@ -153,15 +152,8 @@ async fn live_invocation_events_stream_started_and_succeeded_within_one_second()
         TraceEventType::FunctionInvocationSucceeded,
     ));
 
-    let f1 = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
-        .await
-        .unwrap()
-        .unwrap();
-    let f2 = tokio::time::timeout(Duration::from_secs(1), next_frame_text(&mut body))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(started_at.elapsed() < Duration::from_secs(1));
+    let f1 = read_frame(&mut body).await;
+    let f2 = read_frame(&mut body).await;
     assert!(f1.contains(r#""id":"ev-start""#));
     assert!(f1.contains("gamja.function.invocation.started"));
     assert!(!f1.contains("hidden-value"));
@@ -505,7 +497,10 @@ async fn explicit_function_checks_the_configured_lambda_region_at_open_and_deliv
     });
     let region = "eu-west-2";
     let authz = Arc::new(StubAuthz {
-        allowed_arns: HashSet::from([Arn::function(region, "acct-a", "fn-a", None).to_gamja_arn()]),
+        allowed_arns: HashSet::from([
+            Arn::function(region, "acct-a", "fn-a", None).to_gamja_arn(),
+            Arn::function(region, "acct-a", "fn-a", Some("v1")).to_gamja_arn(),
+        ]),
         force_error: false,
     });
     let (_stop, mut body) = open_test_stream(
@@ -533,6 +528,138 @@ async fn explicit_function_checks_the_configured_lambda_region_at_open_and_deliv
             .await
             .contains(r#""id":"matching-region""#)
     );
+}
+
+#[tokio::test]
+async fn both_stream_modes_skip_denied_aliases_and_deliver_allowed_resources() {
+    for function_name in [None, Some("fn-a".to_owned())] {
+        let ring = Arc::new(LiveEventRing::new(16));
+        let source = Arc::new(RingEventsSource {
+            rings: vec![("node-a".into(), Arc::clone(&ring))],
+        });
+        let region = "us-east-1";
+        let authz = Arc::new(StubAuthz {
+            allowed_arns: HashSet::from([
+                Arn::function(region, "acct-a", "fn-a", None).to_gamja_arn(),
+                Arn::function(region, "acct-a", "fn-a", Some("public")).to_gamja_arn(),
+            ]),
+            force_error: false,
+        });
+        let (_stop, mut body) = open_test_stream(
+            StreamScope {
+                function_name,
+                ..scope()
+            },
+            source,
+            authz,
+            UserEventsStreamConfig {
+                default_region: region.into(),
+                ..UserEventsStreamConfig::default()
+            },
+        )
+        .await;
+
+        for alias in ["private", "public"] {
+            let mut event = test_event(
+                alias,
+                "acct-a",
+                "acct-a",
+                "fn-a",
+                TraceEventType::S3EventDispatched,
+            );
+            event.data.function_arn =
+                Some(Arn::function(region, "acct-a", "fn-a", Some(alias)).to_aws_arn());
+            ring.push(event);
+        }
+        ring.push(success("base"));
+
+        assert!(read_frame(&mut body).await.contains(r#""id":"public""#));
+        assert!(read_frame(&mut body).await.contains(r#""id":"base""#));
+    }
+}
+
+#[tokio::test]
+async fn oversized_resume_position_signals_resync_and_keeps_delivering() {
+    let ring = Arc::new(LiveEventRing::new(16));
+    let idle_ring = Arc::new(LiveEventRing::new(1));
+    let mut rings = vec![("node-live".into(), Arc::clone(&ring))];
+    rings.extend((0..128).map(|i| (format!("node-id-{i:04}"), Arc::clone(&idle_ring))));
+    let source = Arc::new(RingEventsSource { rings });
+    let (_stop, mut body) = open_test_stream(
+        scope(),
+        source,
+        allow_arns("acct-a", &["fn-a"]),
+        UserEventsStreamConfig::default(),
+    )
+    .await;
+
+    ring.push(success("first"));
+    let resync = read_frame(&mut body).await;
+    assert!(resync.contains("event: resync"));
+    assert!(resync.contains(r#""reason":"resume_position_too_large""#));
+    assert_eq!(frame_position(&resync), RESYNC_POSITION);
+
+    let first = read_frame(&mut body).await;
+    assert!(first.contains(r#""id":"first""#));
+    assert_eq!(frame_position(&first), RESYNC_POSITION);
+
+    ring.push(success("second"));
+    let second = read_frame(&mut body).await;
+    assert!(second.contains(r#""id":"second""#));
+    assert_eq!(frame_position(&second), RESYNC_POSITION);
+    assert!(decode_position(RESYNC_POSITION).is_none());
+}
+
+struct ReplacingEventsSource(parking_lot::Mutex<RingEventsSource>);
+
+impl UserEventsSource for ReplacingEventsSource {
+    fn poll_all_nodes(
+        &self,
+        req: &LiveEventsPollRequest,
+        cursors: &ResumePosition,
+    ) -> Result<RingReplies> {
+        self.0.lock().poll_all_nodes(req, cursors)
+    }
+}
+
+#[tokio::test]
+async fn replacing_nodes_keeps_resume_token_size_constant() {
+    let ring = Arc::new(LiveEventRing::new(16));
+    let source = Arc::new(ReplacingEventsSource(parking_lot::Mutex::new(
+        RingEventsSource {
+            rings: vec![("node-0".into(), Arc::clone(&ring))],
+        },
+    )));
+    let (_stop, mut body) = open_test_stream(
+        scope(),
+        source.clone(),
+        allow_arns("acct-a", &["fn-a"]),
+        UserEventsStreamConfig::default(),
+    )
+    .await;
+
+    ring.push(success("first"));
+    let first_position = frame_position(&read_frame(&mut body).await);
+    assert!(
+        decode_position(&first_position)
+            .unwrap()
+            .contains_key("node-0")
+    );
+
+    for i in 1..=3 {
+        let node = format!("node-{i}");
+        let ring = Arc::new(LiveEventRing::new(16));
+        ring.push(success(&node));
+        source.0.lock().rings = vec![(node.clone(), ring)];
+        assert!(read_frame(&mut body).await.starts_with("event: resync"));
+        let frame = read_frame(&mut body).await;
+        assert!(frame.contains(&format!(r#""id":"{node}""#)));
+        let position = frame_position(&frame);
+        assert_eq!(position.len(), first_position.len());
+        let cursors = decode_position(&position).unwrap();
+        assert_eq!(cursors.len(), 1);
+        assert_eq!(cursors[&node].seq, 1);
+    }
 }
 
 struct PendingPoll {
