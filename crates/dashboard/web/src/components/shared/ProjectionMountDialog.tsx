@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { FormField } from '@/components/shared/FormField';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -65,105 +66,112 @@ export function ProjectionMountDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t('projections.dialog_title', undefined, locale)}</DialogTitle>
-          <DialogDescription>
-            {t('projections.dialog_desc', undefined, locale)}
-          </DialogDescription>
+          <DialogDescription>{t('projections.dialog_desc', undefined, locale)}</DialogDescription>
         </DialogHeader>
         <form onSubmit={onSubmit} className="space-y-3">
-          <div className="space-y-1">
-            <label className="block text-xs font-medium text-ink">
-              {t('projections.id', undefined, locale)}
-            </label>
-            <Input
-              value={projectionId}
-              onChange={(e) => onProjectionIdChange(e.target.value)}
-              placeholder="proj-s3-lake"
-              className="font-code text-xs"
-              required
-            />
-          </div>
+          <FormField label={t('projections.id', undefined, locale)} className="space-y-1">
+            {({ id }) => (
+              <Input
+                id={id}
+                value={projectionId}
+                onChange={(e) => onProjectionIdChange(e.target.value)}
+                placeholder="proj-s3-lake"
+                className="font-code text-xs"
+                required
+              />
+            )}
+          </FormField>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-ink">
-                {sourceKind === 's3_bucket'
+            <FormField
+              label={
+                sourceKind === 's3_bucket'
                   ? t('projections.bucket', undefined, locale)
-                  : t('projections.repository', undefined, locale)}
-              </label>
+                  : t('projections.repository', undefined, locale)
+              }
+              className="space-y-1"
+            >
+              {({ id }) => (
+                <Input
+                  id={id}
+                  value={targetName}
+                  onChange={(e) => onTargetNameChange(e.target.value)}
+                  placeholder={sourceKind === 's3_bucket' ? 'ml-data' : 'team-a/app'}
+                  className="font-code text-xs"
+                  required
+                />
+              )}
+            </FormField>
+            <FormField
+              label={
+                sourceKind === 's3_bucket'
+                  ? t('projections.prefix', undefined, locale)
+                  : t('projections.tag_ref', undefined, locale)
+              }
+              className="space-y-1"
+            >
+              {({ id }) => (
+                <Input
+                  id={id}
+                  value={prefixOrRef}
+                  onChange={(e) => onPrefixOrRefChange(e.target.value)}
+                  placeholder={sourceKind === 's3_bucket' ? 'parquet/' : 'latest'}
+                  className="font-code text-xs"
+                  required={sourceKind === 'oci_repository_tag'}
+                />
+              )}
+            </FormField>
+          </div>
+
+          <FormField label={t('projections.export_path', undefined, locale)} className="space-y-1">
+            {({ id }) => (
               <Input
-                value={targetName}
-                onChange={(e) => onTargetNameChange(e.target.value)}
-                placeholder={sourceKind === 's3_bucket' ? 'ml-data' : 'team-a/app'}
+                id={id}
+                value={exportPath}
+                onChange={(e) => onExportPathChange(e.target.value)}
+                placeholder="/s3/ml-data"
                 className="font-code text-xs"
                 required
               />
-            </div>
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-ink">
-                {sourceKind === 's3_bucket'
-                  ? t('projections.prefix', undefined, locale)
-                  : t('projections.tag_ref', undefined, locale)}
-              </label>
-              <Input
-                value={prefixOrRef}
-                onChange={(e) => onPrefixOrRefChange(e.target.value)}
-                placeholder={sourceKind === 's3_bucket' ? 'parquet/' : 'latest'}
-                className="font-code text-xs"
-                required={sourceKind === 'oci_repository_tag'}
-              />
-            </div>
-          </div>
+            )}
+          </FormField>
 
-          <div className="space-y-1">
-            <label className="block text-xs font-medium text-ink">
-              {t('projections.export_path', undefined, locale)}
-            </label>
-            <Input
-              value={exportPath}
-              onChange={(e) => onExportPathChange(e.target.value)}
-              placeholder="/s3/ml-data"
-              className="font-code text-xs"
-              required
-            />
-          </div>
-
-          <div className="space-y-1">
-            <label className="block text-xs font-medium text-ink">
-              {t('projections.mode', undefined, locale)}
-            </label>
-            <Select
-              value={modeKind}
-              onValueChange={(v) =>
-                onModeKindChange(v === 'cow_branch_overlay' ? 'cow_branch_overlay' : 'read_only')
-              }
-            >
-              <SelectTrigger aria-label={t('projections.mode', undefined, locale)}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="read_only">
-                  {t('projections.mode_ro', undefined, locale)}
-                </SelectItem>
-                <SelectItem value="cow_branch_overlay">
-                  {t('projections.mode_cow', undefined, locale)}
-                </SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
+          <FormField label={t('projections.mode', undefined, locale)} className="space-y-1">
+            {(control) => (
+              <Select
+                value={modeKind}
+                onValueChange={(v) =>
+                  onModeKindChange(v === 'cow_branch_overlay' ? 'cow_branch_overlay' : 'read_only')
+                }
+              >
+                <SelectTrigger {...control}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="read_only">
+                    {t('projections.mode_ro', undefined, locale)}
+                  </SelectItem>
+                  <SelectItem value="cow_branch_overlay">
+                    {t('projections.mode_cow', undefined, locale)}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            )}
+          </FormField>
 
           {modeKind === 'cow_branch_overlay' && (
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-ink">
-                {t('projections.branch', undefined, locale)}
-              </label>
-              <Input
-                value={branchId}
-                onChange={(e) => onBranchIdChange(e.target.value)}
-                placeholder="exp/mount-overlay"
-                className="font-code text-xs"
-                required
-              />
-            </div>
+            <FormField label={t('projections.branch', undefined, locale)} className="space-y-1">
+              {({ id }) => (
+                <Input
+                  id={id}
+                  value={branchId}
+                  onChange={(e) => onBranchIdChange(e.target.value)}
+                  placeholder="exp/mount-overlay"
+                  className="font-code text-xs"
+                  required
+                />
+              )}
+            </FormField>
           )}
 
           <DialogFooter>

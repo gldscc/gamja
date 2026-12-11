@@ -62,39 +62,43 @@ export function BranchMergeDialog({
           <DialogDescription>{t('branches.merge_desc')}</DialogDescription>
         </DialogHeader>
         <form onSubmit={onSubmit} className="min-w-0 space-y-3">
-          <FormField label={t('branches.target')} className="space-y-1">
-            <Select value={target} onValueChange={onTargetChange} disabled={busy}>
-              <SelectTrigger aria-label={t('branches.merge_target')}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="main">main</SelectItem>
-                {branches
-                  .filter((b) => b.status === 'active' && b.branch_id !== source?.branch_id)
-                  .map((b) => (
-                    <SelectItem key={b.branch_id} value={b.branch_id}>
-                      {b.branch_id}
-                    </SelectItem>
-                  ))}
-              </SelectContent>
-            </Select>
+          <FormField label={t('branches.merge_target')} className="space-y-1">
+            {(control) => (
+              <Select value={target} onValueChange={onTargetChange} disabled={busy}>
+                <SelectTrigger {...control}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="main">main</SelectItem>
+                  {branches
+                    .filter((b) => b.status === 'active' && b.branch_id !== source?.branch_id)
+                    .map((b) => (
+                      <SelectItem key={b.branch_id} value={b.branch_id}>
+                        {b.branch_id}
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+            )}
           </FormField>
 
           <FormField label={t('branches.strategy')} className="space-y-1">
-            <Select
-              value={strategy}
-              onValueChange={(v) => onStrategyChange(v as MergeStrategy)}
-              disabled={busy}
-            >
-              <SelectTrigger aria-label={t('branches.strategy')}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="fail_on_conflict">fail_on_conflict</SelectItem>
-                <SelectItem value="fast_forward">fast_forward</SelectItem>
-                <SelectItem value="source_wins">source_wins</SelectItem>
-              </SelectContent>
-            </Select>
+            {(control) => (
+              <Select
+                value={strategy}
+                onValueChange={(v) => onStrategyChange(v as MergeStrategy)}
+                disabled={busy}
+              >
+                <SelectTrigger {...control}>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="fail_on_conflict">fail_on_conflict</SelectItem>
+                  <SelectItem value="fast_forward">fast_forward</SelectItem>
+                  <SelectItem value="source_wins">source_wins</SelectItem>
+                </SelectContent>
+              </Select>
+            )}
           </FormField>
 
           {conflictReport && <MergeConflictDetails report={conflictReport} />}
@@ -144,8 +148,12 @@ function MergeConflictDetails({ report }: { report: MergeReport }) {
                 <TableRow key={conflict.key_hex}>
                   <TableCell className="break-all font-code text-xs">{conflict.key_hex}</TableCell>
                   <TableCell className="font-code text-xs">{conflict.source_kind}</TableCell>
-                  <TableCell className="text-xs tabular-nums">{conflict.source_size ?? '-'}</TableCell>
-                  <TableCell className="text-xs tabular-nums">{conflict.target_size ?? '-'}</TableCell>
+                  <TableCell className="text-xs tabular-nums">
+                    {conflict.source_size ?? '-'}
+                  </TableCell>
+                  <TableCell className="text-xs tabular-nums">
+                    {conflict.target_size ?? '-'}
+                  </TableCell>
                   <TableCell className="break-words text-xs">{conflict.reason}</TableCell>
                 </TableRow>
               ))}
