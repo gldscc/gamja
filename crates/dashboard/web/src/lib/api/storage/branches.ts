@@ -7,7 +7,7 @@ import type {
   MergeBranchRequest,
   MergeReport,
 } from '../../types';
-import { fetchJson, jsonPost, type RequestOptions } from '../client';
+import { fetchRequiredArray, jsonPost, type RequestOptions } from '../client';
 
 function branchQueryString(scope?: BranchScope): string {
   if (!scope) return '';
@@ -18,13 +18,12 @@ function branchQueryString(scope?: BranchScope): string {
 function createBranchApi(scopePrefix: 'admin' | 'user') {
   const base = `/console/api/${scopePrefix}/branches`;
   return {
-    list: async (scope?: BranchScope, options?: RequestOptions): Promise<BranchRef[]> => {
-      const res = await fetchJson<{ branches: BranchRef[] }>(
+    list: (scope?: BranchScope, options?: RequestOptions): Promise<BranchRef[]> =>
+      fetchRequiredArray<BranchRef>(
         `${base}${branchQueryString(scope)}`,
+        'branches',
         options,
-      );
-      return Array.isArray(res?.branches) ? res.branches : [];
-    },
+      ),
     create: (payload: CreateBranchRequest, csrf: string, options?: RequestOptions) =>
       jsonPost<BranchRef>(base, payload, csrf, options),
     diff: (payload: DiffBranchRequest, csrf: string, options?: RequestOptions) =>

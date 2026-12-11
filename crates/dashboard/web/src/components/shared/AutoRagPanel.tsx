@@ -39,7 +39,7 @@ export function AutoRagPanel({
   availableBuckets = [],
   refreshSignal = 0,
 }: AutoRagPanelProps) {
-  const { items, busy, savePolicy, deletePolicy, replayDlq } = useAutoRagPolicies({
+  const { policies, busy, savePolicy, deletePolicy, replayDlq } = useAutoRagPolicies({
     scope,
     csrfToken,
     defaultBucket,
@@ -64,8 +64,8 @@ export function AutoRagPanel({
   }, [defaultBucket, availableBuckets]);
 
   const filtered = React.useMemo(
-    () => filterAutoRagPolicies(items, defaultBucket, modeFilter),
-    [items, defaultBucket, modeFilter],
+    () => filterAutoRagPolicies(policies.data ?? [], defaultBucket, modeFilter),
+    [policies.data, defaultBucket, modeFilter],
   );
 
   async function handleSave(event: React.FormEvent) {
@@ -74,7 +74,7 @@ export function AutoRagPanel({
       return;
     }
     const ok = await savePolicy(buildAutoRagPolicyPayload(form));
-    if (ok) setSheetOpen(false);
+    if (ok && policies.scope.isCurrent()) setSheetOpen(false);
   }
 
   return (
@@ -93,13 +93,19 @@ export function AutoRagPanel({
                 setPage(1);
               }}
             >
-              <SelectTrigger size="sm" className="w-[170px]" aria-label={t('autorag.mode_filter', undefined, locale)}>
+              <SelectTrigger
+                size="sm"
+                className="w-[170px]"
+                aria-label={t('autorag.mode_filter', undefined, locale)}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">{t('autorag.all_modes', undefined, locale)}</SelectItem>
                 <SelectItem value="bm25">{t('autorag.mode_bm25', undefined, locale)}</SelectItem>
-                <SelectItem value="hybrid">{t('autorag.mode_hybrid', undefined, locale)}</SelectItem>
+                <SelectItem value="hybrid">
+                  {t('autorag.mode_hybrid', undefined, locale)}
+                </SelectItem>
               </SelectContent>
             </Select>
             <Button size="sm" variant="primary" onClick={openNewSheet} icon={Plus}>
@@ -109,9 +115,10 @@ export function AutoRagPanel({
         </CardHeader>
 
         <AutoRagPolicyTable
+          resource={policies}
           items={filtered}
           locale={locale}
-          busy={busy}
+          busy={busy || policies.status !== 'ready' || policies.refreshing}
           page={page}
           pageSize={pageSize}
           onPageChange={setPage}

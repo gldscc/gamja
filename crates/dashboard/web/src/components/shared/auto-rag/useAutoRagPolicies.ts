@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/notifications';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import {
   ApiError,
   deleteAdminAutoRag,
@@ -13,7 +13,27 @@ import {
   upsertUserAutoRag,
 } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type { AutoRagStatusReply, CreateAutoRagPolicyRequest } from '@/lib/types';
+import type { CreateAutoRagPolicyRequest } from '@/lib/types';
+
+function policyScopeKey(scope: 'user' | 'admin'): string {
+  return `${scope}:`;
+}
+
+function policyKey(scope: 'user' | 'admin', bucket: string | null): string {
+  return policyScopeKey(scope) + JSON.stringify(bucket);
+}
+
+function affectsPolicyKey(scope: 'user' | 'admin', buckets?: readonly string[]) {
+  if (!buckets) {
+    const prefix = policyScopeKey(scope);
+    return (key: string | undefined) => key?.startsWith(prefix) ?? false;
+  }
+  const keys = new Set([
+    policyKey(scope, null),
+    ...buckets.map((bucket) => policyKey(scope, bucket)),
+  ]);
+  return (key: string | undefined) => key !== undefined && keys.has(key);
+}
 
 export function useAutoRagPolicies({
   scope,
@@ -27,30 +47,29 @@ export function useAutoRagPolicies({
   refreshSignal: number;
 }) {
   const { toast } = useToast();
-  const [items, setItems] = React.useState<AutoRagStatusReply[]>([]);
+  // Serialize server mutations across the mounted panel's scope transitions.
   const [busy, setBusy] = React.useState(false);
-  const policiesReq = useLatestRequest();
-
-  const loadPolicies = React.useCallback(async () => {
-    await policiesReq.run(
-      async () => {
-        const bucketArg = defaultBucket ?? undefined;
-        return scope === 'admin'
-          ? await Promise.resolve(listAdminAutoRag(bucketArg))
-          : await Promise.resolve(listUserAutoRag(bucketArg));
-      },
-      (list) => setItems(Array.isArray(list) ? list : []),
-      () => setItems([]),
-    );
-  }, [policiesReq, scope, defaultBucket]);
-
-  React.useEffect(() => {
-    void loadPolicies();
-  }, [loadPolicies, refreshSignal]);
+  const policies = useResource(
+    () => (scope === 'admin' ? listAdminAutoRag : listUserAutoRag)(defaultBucket ?? undefined),
+    [refreshSignal],
+    { key: policyKey(scope, defaultBucket) },
+  );
+  const resourceScope = policies.scope;
+  const rows = policies.data;
 
   const savePolicy = React.useCallback(
     async (payload: CreateAutoRagPolicyRequest): Promise<boolean> => {
       if (busy) return false;
+      // Upsert identifies policies by ID, not bucket. A missing row in a filtered,
+      // pending or stale snapshot cannot establish that the previous bucket is
+      // unaffected. In that case every bucket in this API scope may be affected.
+      const snapshotReady = policies.status === 'ready' && !policies.refreshing;
+      const previous = snapshotReady
+        ? rows?.find((row) => row.policy.policy_id === payload.policy_id)
+        : undefined;
+      const affectedBuckets = previous
+        ? [payload.source_bucket, previous.policy.source_bucket]
+        : undefined;
       setBusy(true);
       try {
         if (scope === 'admin') {
@@ -59,7 +78,7 @@ export function useAutoRagPolicies({
           await upsertUserAutoRag(payload, csrfToken);
         }
         toast(t('autorag.toast_saved', { id: payload.policy_id }), 'success');
-        await loadPolicies();
+        await resourceScope.invalidate(affectsPolicyKey(scope, affectedBuckets));
         return true;
       } catch (err) {
         if (err instanceof ApiError && err.status === 403) {
@@ -77,12 +96,13 @@ export function useAutoRagPolicies({
         setBusy(false);
       }
     },
-    [busy, scope, csrfToken, toast, loadPolicies],
+    [busy, scope, csrfToken, toast, resourceScope, rows, policies.status, policies.refreshing],
   );
 
   const deletePolicy = React.useCallback(
     async (id: string) => {
-      if (busy) return;
+      const policy = rows?.find((row) => row.policy.policy_id === id)?.policy;
+      if (busy || !policy) return;
       setBusy(true);
       try {
         if (scope === 'admin') {
@@ -91,7 +111,7 @@ export function useAutoRagPolicies({
           await deleteUserAutoRag(id, csrfToken);
         }
         toast(t('autorag.toast_deleted', { id }), 'success');
-        await loadPolicies();
+        await resourceScope.invalidate(affectsPolicyKey(scope, [policy.source_bucket]));
       } catch (err) {
         toast(
           err instanceof ApiError && err.status === 403
@@ -103,12 +123,13 @@ export function useAutoRagPolicies({
         setBusy(false);
       }
     },
-    [busy, scope, csrfToken, toast, loadPolicies],
+    [busy, scope, csrfToken, toast, resourceScope, rows],
   );
 
   const replayDlq = React.useCallback(
     async (id: string) => {
-      if (busy) return;
+      const policy = rows?.find((row) => row.policy.policy_id === id)?.policy;
+      if (busy || !policy) return;
       setBusy(true);
       try {
         const res =
@@ -116,7 +137,7 @@ export function useAutoRagPolicies({
             ? await replayAdminAutoRagDlq(id, csrfToken)
             : await replayUserAutoRagDlq(id, csrfToken);
         toast(t('autorag.toast_replayed', { n: res.recovered, id }), 'success');
-        await loadPolicies();
+        await resourceScope.invalidate(affectsPolicyKey(scope, [policy.source_bucket]));
       } catch (err) {
         toast(
           err instanceof ApiError
@@ -128,11 +149,11 @@ export function useAutoRagPolicies({
         setBusy(false);
       }
     },
-    [busy, scope, csrfToken, toast, loadPolicies],
+    [busy, scope, csrfToken, toast, resourceScope, rows],
   );
 
   return {
-    items,
+    policies,
     busy,
     savePolicy,
     deletePolicy,

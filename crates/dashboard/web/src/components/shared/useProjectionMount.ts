@@ -1,27 +1,35 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/notifications';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import {
   ApiError,
   createUserProjection,
   deleteUserProjection,
   getUserEndpoints,
   listUserProjections,
-  settle,
 } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type {
-  ProjectionMode,
-  ProjectionRef,
-  ProjectionSource,
-  UserEndpointsResponse,
-} from '@/lib/types';
+import type { ProjectionMode, ProjectionRef, ProjectionSource } from '@/lib/types';
 
 export interface ProjectionMountTarget {
   kind: 's3_bucket' | 'oci_repository_tag';
   bucketOrRepo: string;
   prefixOrRef: string;
+}
+
+function projectionKey(kind: ProjectionMountTarget['kind'], target: string): string {
+  return JSON.stringify([kind, target]);
+}
+
+function projectionTarget(source: ProjectionSource): string {
+  return source.kind === 's3_bucket' ? source.bucket : source.repository;
+}
+
+function affectsProjectionKey(source: ProjectionSource) {
+  const all = projectionKey(source.kind, '');
+  const target = projectionKey(source.kind, projectionTarget(source));
+  return (key: string | undefined) => key === all || key === target;
 }
 
 function sanitizeId(raw: string): string {
@@ -56,10 +64,9 @@ export function useProjectionMount({
 }: UseProjectionMountParams) {
   const { toast } = useToast();
   const { copy } = useCopyToClipboard();
-  const [projections, setProjections] = React.useState<ProjectionRef[]>([]);
-  const [endpoints, setEndpoints] = React.useState<UserEndpointsResponse | null>(null);
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
+  // Serialize server mutations across the mounted section's scope transitions.
   const [busy, setBusy] = React.useState(false);
 
   const [projectionId, setProjectionId] = React.useState('');
@@ -68,31 +75,20 @@ export function useProjectionMount({
   const [prefixOrRef, setPrefixOrRef] = React.useState('');
   const [modeKind, setModeKind] = React.useState<'read_only' | 'cow_branch_overlay'>('read_only');
   const [branchId, setBranchId] = React.useState('');
-  const projectionsReq = useLatestRequest();
-
-  const loadProjections = React.useCallback(async () => {
-    await projectionsReq.run(
-      () =>
-        Promise.all([
-          Promise.resolve(listUserProjections(sourceKind)).then((v) => (Array.isArray(v) ? v : [])),
-          settle(Promise.resolve(getUserEndpoints())),
-        ]),
-      ([list, ep]) => {
-        setProjections(list);
-        // Endpoints are advisory mount hints: keep the last known value if this fetch failed.
-        if (ep.ok) setEndpoints(ep.value ?? null);
-      },
-      () => setProjections([]),
-    );
-  }, [projectionsReq, sourceKind]);
-
-  React.useEffect(() => {
-    void loadProjections();
-  }, [loadProjections]);
-
   const defaultBucketOrRepo = defaultTarget?.bucketOrRepo ?? '';
   const defaultPrefixOrRef =
     defaultTarget?.prefixOrRef ?? (sourceKind === 'oci_repository_tag' ? 'latest' : '');
+  const projections = useResource(
+    async () => {
+      const list = await listUserProjections(sourceKind);
+      if (!defaultBucketOrRepo) return list;
+      return list.filter((p) => projectionTarget(p.source) === defaultBucketOrRepo);
+    },
+    [],
+    { key: projectionKey(sourceKind, defaultBucketOrRepo) },
+  );
+  // Endpoint hints are advisory: settle independently of the projection list.
+  const endpointHints = useResource(getUserEndpoints, [sourceKind]);
 
   React.useEffect(() => {
     if (!mountOpen) return;
@@ -103,21 +99,10 @@ export function useProjectionMount({
     setTargetName(baseName);
     setPrefixOrRef(sub);
     setProjectionId(`proj-${idPrefix}-${cleanTarget}`);
-    setExportPath(
-      baseName ? `/${idPrefix}/${baseName.replace(/^\/+/, '')}` : `/${idPrefix}/view`,
-    );
+    setExportPath(baseName ? `/${idPrefix}/${baseName.replace(/^\/+/, '')}` : `/${idPrefix}/view`);
     setModeKind('read_only');
     setBranchId(`exp/${cleanTarget}`);
   }, [mountOpen, defaultBucketOrRepo, defaultPrefixOrRef, sourceKind]);
-
-  const visibleProjections = React.useMemo(() => {
-    if (!defaultBucketOrRepo) return projections;
-    return projections.filter((p) =>
-      p.source.kind === 's3_bucket'
-        ? p.source.bucket === defaultBucketOrRepo
-        : p.source.repository === defaultBucketOrRepo,
-    );
-  }, [projections, defaultBucketOrRepo]);
 
   async function handleMount(event: React.FormEvent) {
     event.preventDefault();
@@ -156,8 +141,8 @@ export function useProjectionMount({
         t('projections.toast_mounted', { id: projectionId.trim(), path: exportPath.trim() }),
         'success',
       );
-      onMountOpenChange(false);
-      await loadProjections();
+      if (projections.scope.isCurrent()) onMountOpenChange(false);
+      await projections.scope.invalidate(affectsProjectionKey(source));
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) {
         toast(t('projections.toast_source_denied'), 'error');
@@ -172,12 +157,13 @@ export function useProjectionMount({
   }
 
   async function handleUnmount(id: string) {
-    if (busy) return;
+    const projection = projections.data?.find((p) => p.projection_id === id);
+    if (busy || !projection) return;
     setBusy(true);
     try {
       await deleteUserProjection(id, csrfToken);
       toast(t('projections.toast_unmounted', { id }), 'success');
-      await loadProjections();
+      await projections.scope.invalidate(affectsProjectionKey(projection.source));
     } catch (err) {
       toast(
         err instanceof ApiError && err.status === 403
@@ -191,14 +177,15 @@ export function useProjectionMount({
   }
 
   function copyExportPath(p: ProjectionRef) {
-    const nfsPrefix = endpoints?.nfs ? `${endpoints.nfs.replace(/\/+$/, '')}:` : '';
+    const nfs = endpointHints.data?.nfs;
+    const nfsPrefix = nfs ? `${nfs.replace(/\/+$/, '')}:` : '';
     const text = nfsPrefix ? `${nfsPrefix}${p.export_path}` : p.export_path;
     void copy(text, { onSuccess: () => toast(t('projections.toast_copied', { text })) });
   }
 
   return {
-    visibleProjections,
-    endpoints,
+    projections,
+    endpointHints,
     page,
     setPage,
     pageSize,

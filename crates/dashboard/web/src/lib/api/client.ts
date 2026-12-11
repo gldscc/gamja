@@ -98,6 +98,18 @@ export function fetchJson<T>(path: string, options: RequestOptions = {}): Promis
   return request<T>(path, { ...options, responseType: 'json' });
 }
 
+/** A required list envelope must not turn an invalid response into an empty list. */
+export async function fetchRequiredArray<T>(
+  path: string,
+  field: string,
+  options?: RequestOptions,
+): Promise<T[]> {
+  const response = await fetchJson<Record<string, T[]> | null>(path, options);
+  const items = response?.[field];
+  if (!Array.isArray(items)) throw new Error(`Invalid response: expected ${field} array`);
+  return items;
+}
+
 function jsonRequest<T>(
   method: 'POST' | 'PUT',
   path: string,

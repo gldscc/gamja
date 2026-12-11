@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ShieldSection } from '@/components/admin/ShieldSection';
@@ -40,11 +40,13 @@ vi.mock('@/lib/api', async (importOriginal) => {
 });
 
 function wrap(ui: React.ReactNode) {
-  return render(
-    <TooltipProvider>
-      <NotificationProvider>{ui}</NotificationProvider>
-    </TooltipProvider>,
-  );
+  return render(ui, {
+    wrapper: ({ children }) => (
+      <TooltipProvider>
+        <NotificationProvider>{children}</NotificationProvider>
+      </TooltipProvider>
+    ),
+  });
 }
 
 function makeAutoRagItem(
@@ -333,13 +335,237 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     });
   });
 
-  it('handles listAdminAutoRag rejection gracefully by showing empty state', async () => {
-    vi.mocked(api.listAdminAutoRag).mockRejectedValueOnce(new api.ApiError(503));
-    wrap(<AutoRagPanel scope="admin" csrfToken="csrf-admin" />);
+  it.each(['admin', 'user'] as const)(
+    'distinguishes %s list failure, stale rows and valid empty results',
+    async (scope) => {
+      const user = userEvent.setup();
+      const list = vi.mocked(scope === 'admin' ? api.listAdminAutoRag : api.listUserAutoRag);
+      const remove = vi.mocked(scope === 'admin' ? api.deleteAdminAutoRag : api.deleteUserAutoRag);
+      const item = makeAutoRagItem('policy-stale', 'b1', false);
+      const empty = t('autorag.empty', undefined, 'en');
+      let rejectLoad!: (error: Error) => void;
+      let resolveRetry!: (rows: AutoRagStatusReply[]) => void;
+      list
+        .mockReset()
+        .mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              rejectLoad = reject;
+            }),
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveRetry = resolve;
+            }),
+        )
+        .mockRejectedValueOnce(new TypeError('network offline'))
+        .mockResolvedValueOnce([]);
+      remove.mockResolvedValue({ deleted: true, policy_id: item.policy.policy_id });
 
-    expect(await screen.findByText('Auto-RAG Pipelines')).toBeInTheDocument();
-    expect(await screen.findByText(t('autorag.empty', undefined, 'en'))).toBeInTheDocument();
+      wrap(<AutoRagPanel scope={scope} csrfToken="csrf-token" />);
+      expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+      expect(screen.queryByText(empty)).not.toBeInTheDocument();
+      await act(async () => rejectLoad(new api.ApiError(503)));
+      expect(screen.getByRole('alert')).toHaveTextContent('Could not load Auto-RAG Pipelines');
+      expect(screen.queryByText(empty)).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Try again' }));
+      expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled();
+      await act(async () => resolveRetry([item]));
+      expect(screen.getByText('policy-stale')).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: 'Delete policy-stale' }));
+      expect(
+        await screen.findByText(/Auto-RAG Pipelines could not be refreshed/),
+      ).toBeInTheDocument();
+      expect(screen.getByText('policy-stale')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Delete policy-stale' })).toBeDisabled();
+      expect(screen.queryByText(empty)).not.toBeInTheDocument();
+      expect(remove).toHaveBeenCalledTimes(1);
+
+      await user.click(screen.getByRole('button', { name: 'Try again' }));
+      expect(await screen.findByText(empty)).toBeInTheDocument();
+      expect(screen.queryByText('policy-stale')).not.toBeInTheDocument();
+      expect(screen.queryByText(/could not be refreshed/)).not.toBeInTheDocument();
+      expect(list).toHaveBeenCalledTimes(4);
+    },
+  );
+
+  it.each([
+    { scope: 'user', bucket: 'b1' },
+    { scope: 'admin', bucket: 'b2' },
+  ] as const)(
+    'discards old-scope rows and late refresh on transition to $scope/$bucket',
+    async ({ scope, bucket }) => {
+      let resolveOld!: (rows: AutoRagStatusReply[]) => void;
+      let rejectNew!: (error: Error) => void;
+      const old = makeAutoRagItem('old-policy', 'b1', false);
+      vi.mocked(api.listAdminAutoRag)
+        .mockReset()
+        .mockResolvedValueOnce([old])
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveOld = resolve;
+            }),
+        );
+      const next = vi.mocked(scope === 'admin' ? api.listAdminAutoRag : api.listUserAutoRag);
+      next.mockImplementationOnce(
+        () =>
+          new Promise((_, reject) => {
+            rejectNew = reject;
+          }),
+      );
+
+      const { rerender } = wrap(<AutoRagPanel scope="admin" csrfToken="csrf" defaultBucket="b1" />);
+      await screen.findByText('old-policy');
+      rerender(
+        <AutoRagPanel scope="admin" csrfToken="csrf" defaultBucket="b1" refreshSignal={1} />,
+      );
+      expect(screen.getByText('old-policy')).toBeInTheDocument();
+      rerender(
+        <AutoRagPanel scope={scope} csrfToken="csrf" defaultBucket={bucket} refreshSignal={1} />,
+      );
+      expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+      expect(screen.queryByText('old-policy')).not.toBeInTheDocument();
+      await act(async () => resolveOld([old]));
+      expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+      await act(async () => rejectNew(new api.ApiError(403)));
+      expect(screen.getByRole('alert')).toHaveTextContent('Could not load Auto-RAG Pipelines');
+      expect(screen.queryByText('old-policy')).not.toBeInTheDocument();
+    },
+  );
+  it('refreshes the returned bucket after a deferred policy delete', async () => {
+    const user = userEvent.setup();
+    const item = makeAutoRagItem('old-policy', 'b1', false);
+    const other = makeAutoRagItem('other-policy', 'b2', false);
+    const list = vi
+      .mocked(api.listUserAutoRag)
+      .mockReset()
+      .mockResolvedValueOnce([item])
+      .mockResolvedValueOnce([other])
+      .mockResolvedValueOnce([item])
+      .mockResolvedValueOnce([]);
+    let resolveDelete!: (result: Awaited<ReturnType<typeof api.deleteUserAutoRag>>) => void;
+    vi.mocked(api.deleteUserAutoRag)
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveDelete = resolve;
+          }),
+      );
+    const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b1" />);
+    await user.click(await screen.findByRole('button', { name: 'Delete old-policy' }));
+    rerender(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b2" />);
+    await screen.findByText('other-policy');
+    rerender(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b1" />);
+    await screen.findByText('old-policy');
+    expect(screen.getByRole('button', { name: 'Delete old-policy' })).toBeDisabled();
+    await act(async () => resolveDelete({ deleted: true, policy_id: 'old-policy' }));
+    expect(list.mock.calls).toEqual([['b1'], ['b2'], ['b1'], ['b1']]);
+    expect(screen.getByText(t('autorag.empty', undefined, 'en'))).toBeInTheDocument();
+    expect(screen.queryByText('old-policy')).not.toBeInTheDocument();
   });
+
+  it.each(['b1', 'b3'])(
+    'refreshes %s after an upsert submitted before the previous bucket is known',
+    async (activeBucket) => {
+      const user = userEvent.setup();
+      const oldPolicy = makeAutoRagItem('rag-b1', activeBucket, false);
+      let resolveInitialList!: (rows: AutoRagStatusReply[]) => void;
+      const list = vi
+        .mocked(api.listUserAutoRag)
+        .mockReset()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveInitialList = resolve;
+            }),
+        );
+      if (activeBucket !== 'b1') list.mockResolvedValueOnce([oldPolicy]);
+      list.mockResolvedValueOnce([]);
+      let resolveSave!: (result: AutoRagStatusReply) => void;
+      const save = vi
+        .mocked(api.upsertUserAutoRag)
+        .mockReset()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveSave = resolve;
+            }),
+        );
+
+      const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b1" />);
+      await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
+      const dialog = await screen.findByRole('dialog');
+      const bucket = within(dialog).getByPlaceholderText('knowledge-base');
+      await user.clear(bucket);
+      await user.type(bucket, 'b2');
+      await user.click(within(dialog).getByRole('button', { name: 'Save Policy' }));
+      expect(save).toHaveBeenCalledWith(
+        expect.objectContaining({ policy_id: 'rag-b1', source_bucket: 'b2' }),
+        'csrf',
+      );
+
+      // The pre-save list arrives while the upsert is still in flight. In the
+      // transition case the mounted bucket may be neither submission nor destination.
+      if (activeBucket !== 'b1') {
+        rerender(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket={activeBucket} />);
+      }
+      await act(async () => resolveInitialList(activeBucket === 'b1' ? [oldPolicy] : []));
+      expect(await screen.findByText('rag-b1')).toBeInTheDocument();
+      expect(list.mock.calls).toEqual(activeBucket === 'b1' ? [['b1']] : [['b1'], [activeBucket]]);
+
+      await act(async () => resolveSave(makeAutoRagItem('rag-b1', 'b2', false)));
+      expect(list.mock.calls).toEqual(
+        activeBucket === 'b1' ? [['b1'], ['b1']] : [['b1'], [activeBucket], [activeBucket]],
+      );
+      expect(screen.getByText(t('autorag.empty', undefined, 'en'))).toBeInTheDocument();
+      expect(screen.queryByText('rag-b1')).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([false, true])(
+    'does not close a new bucket policy sheet after a retired save completes (known previous: %s)',
+    async (knownPrevious) => {
+      const user = userEvent.setup();
+      const list = vi
+        .mocked(api.listUserAutoRag)
+        .mockReset()
+        .mockResolvedValueOnce(knownPrevious ? [makeAutoRagItem('rag-b1', 'b1', false)] : [])
+        .mockResolvedValue([]);
+      let resolveSave!: (result: AutoRagStatusReply) => void;
+      vi.mocked(api.upsertUserAutoRag)
+        .mockReset()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveSave = resolve;
+            }),
+        );
+      const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b1" />);
+      if (knownPrevious) await screen.findByText('rag-b1');
+      else await screen.findByText(t('autorag.empty', undefined, 'en'));
+      await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
+      await user.click(
+        within(await screen.findByRole('dialog')).getByRole('button', { name: 'Save Policy' }),
+      );
+      expect(api.upsertUserAutoRag).toHaveBeenCalledTimes(1);
+
+      rerender(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b2" />);
+      await user.keyboard('{Escape}');
+      await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
+      const newSheet = await screen.findByRole('dialog');
+      expect(within(newSheet).getByPlaceholderText('knowledge-base')).toHaveValue('b2');
+      await act(async () => resolveSave(makeAutoRagItem('rag-b1', 'b1', false)));
+      expect(newSheet).toBeInTheDocument();
+      expect(within(newSheet).getByPlaceholderText('knowledge-base')).toHaveValue('b2');
+      expect(list.mock.calls).toEqual(knownPrevious ? [['b1'], ['b2']] : [['b1'], ['b2'], ['b2']]);
+    },
+  );
 });
 
 describe('ShieldSection & shieldTypes helpers', () => {

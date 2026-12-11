@@ -1,5 +1,5 @@
 import type { CreateProjectionRequest, ProjectionRef } from '../../types';
-import { fetchJson, jsonPost, type RequestOptions } from '../client';
+import { fetchRequiredArray, jsonPost, type RequestOptions } from '../client';
 
 type ProjectionSourceKind = 's3_bucket' | 'oci_repository_tag';
 
@@ -11,16 +11,15 @@ function projectionQueryString(sourceKind?: ProjectionSourceKind): string {
 function createProjectionApi(scopePrefix: 'admin' | 'user') {
   const base = `/console/api/${scopePrefix}/projections`;
   return {
-    list: async (
+    list: (
       sourceKind?: ProjectionSourceKind,
       options?: RequestOptions,
-    ): Promise<ProjectionRef[]> => {
-      const res = await fetchJson<{ projections: ProjectionRef[] }>(
+    ): Promise<ProjectionRef[]> =>
+      fetchRequiredArray<ProjectionRef>(
         `${base}${projectionQueryString(sourceKind)}`,
+        'projections',
         options,
-      );
-      return Array.isArray(res?.projections) ? res.projections : [];
-    },
+      ),
     create: (payload: CreateProjectionRequest, csrf: string, options?: RequestOptions) =>
       jsonPost<ProjectionRef>(`${base}/create`, payload, csrf, options),
     remove: (projectionId: string, csrf: string, options?: RequestOptions) =>

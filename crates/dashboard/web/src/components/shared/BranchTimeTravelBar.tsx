@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Clock, GitBranch, Plus, X } from 'lucide-react';
 import { FormField } from '@/components/shared/FormField';
 import { useToast } from '@/components/shared/notifications';
+import { ResourceView, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -19,10 +20,10 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import { ApiError, createUserBranch, listUserBranches } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type { BranchRef, BranchScope, Locale } from '@/lib/types';
+import type { BranchScope, Locale } from '@/lib/types';
 
 export interface BranchTimeTravelBarProps {
   csrfToken: string;
@@ -62,25 +63,24 @@ export function BranchTimeTravelBar({
   onAsOfInputChange,
 }: BranchTimeTravelBarProps) {
   const { toast } = useToast();
-  const [branches, setBranches] = React.useState<BranchRef[]>([]);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [newBranchId, setNewBranchId] = React.useState('');
   const [parentBranch, setParentBranch] = React.useState('main');
   const [createAsOf, setCreateAsOf] = React.useState('');
   const [busy, setBusy] = React.useState(false);
-  const branchesReq = useLatestRequest();
-
-  const loadBranches = React.useCallback(async () => {
-    await branchesReq.run(
-      () => listUserBranches(scope),
-      (list) => setBranches(list.filter((b) => b.status === 'active')),
-      () => setBranches([]),
-    );
-  }, [branchesReq, scope.kind, scope.target]);
-
-  React.useEffect(() => {
-    void loadBranches();
-  }, [loadBranches]);
+  const branches = useResource(() => listUserBranches(scope), [], {
+    key: JSON.stringify([scope.kind, scope.target]),
+  });
+  const [formScope, setFormScope] = React.useState(branches.scope);
+  if (formScope !== branches.scope) {
+    setFormScope(branches.scope);
+    setCreateOpen(false);
+    setNewBranchId('');
+    setParentBranch('main');
+    setCreateAsOf('');
+    setBusy(false);
+  }
+  const subject = t('branches.title', undefined, locale);
 
   const parsedBarAsOf = parseAsOfMs(asOfInput);
   const barAsOfError = parsedBarAsOf.kind === 'invalid' ? parsedBarAsOf.message : null;
@@ -110,11 +110,13 @@ export function BranchTimeTravelBar({
         csrfToken,
       );
       toast(t('branches.toast_created', { id: created.branch_id }, locale), 'success');
-      setCreateOpen(false);
-      setNewBranchId('');
-      setCreateAsOf('');
-      await loadBranches();
-      onSelectBranch(created.branch_id);
+      if (branches.scope.isCurrent()) {
+        setCreateOpen(false);
+        setNewBranchId('');
+        setCreateAsOf('');
+      }
+      await branches.scope.invalidate();
+      if (branches.scope.isCurrent()) onSelectBranch(created.branch_id);
     } catch (err) {
       toast(
         err instanceof ApiError
@@ -123,18 +125,18 @@ export function BranchTimeTravelBar({
         'error',
       );
     } finally {
-      setBusy(false);
+      if (branches.scope.isCurrent()) setBusy(false);
     }
   }
 
   const branchOptions = React.useMemo(() => {
     const names = new Set<string>(['main']);
-    for (const b of branches) {
-      names.add(b.branch_id);
+    for (const b of branches.data ?? []) {
+      if (b.status === 'active') names.add(b.branch_id);
     }
     if (selectedBranch) names.add(selectedBranch);
     return Array.from(names);
-  }, [branches, selectedBranch]);
+  }, [branches.data, selectedBranch]);
 
   return (
     <>
@@ -196,6 +198,22 @@ export function BranchTimeTravelBar({
         >
           {t('branches.new', undefined, locale)}
         </Button>
+        {(branches.status !== 'ready' || branches.data?.length === 0) && (
+          <ResourceView
+            resource={branches}
+            subject={subject}
+            isEmpty={(list) => list.length === 0}
+            empty={{
+              title: t('branches.no_branches', undefined, locale),
+              icon: GitBranch,
+              className: 'py-2',
+            }}
+            loading={<SkeletonLines lines={1} />}
+            className="basis-full"
+          >
+            {() => null}
+          </ResourceView>
+        )}
       </div>
 
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>

@@ -1,12 +1,16 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ResourceView, TableStateRow } from '@/components/shared/state';
 import { Table, TableBody } from '@/components/ui/table';
-import type { Resource } from '@/hooks/useResource';
+import { useResource, type Resource } from '@/hooks/useResource';
 import { ApiError, classifyLoadError, settle } from '@/lib/api';
 
 function resource<T>(overrides: Partial<Resource<T>>): Resource<T> {
   return {
+    scope: {
+      isCurrent: vi.fn().mockReturnValue(true),
+      invalidate: vi.fn().mockResolvedValue(undefined),
+    },
     status: 'ready',
     data: undefined,
     error: null,
@@ -30,6 +34,75 @@ function renderView(res: Resource<string[]>) {
     </ResourceView>,
   );
 }
+
+describe('useResource scope identity', () => {
+  it('retains same-key data on refresh, but isolates A -> B -> A loads and old callbacks', async () => {
+    let resolveOldA!: (rows: string[]) => void;
+    let resolveB!: (rows: string[]) => void;
+    let resolveNewA!: (rows: string[]) => void;
+    const load = vi
+      .fn<() => Promise<string[]>>()
+      .mockResolvedValueOnce(['old A'])
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveOldA = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveB = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveNewA = resolve;
+          }),
+      );
+    const { result, rerender } = renderHook(
+      ({ key, signal }) => useResource(load, [signal], { key }),
+      { initialProps: { key: 'A', signal: 0 } },
+    );
+    await waitFor(() => expect(result.current.data).toEqual(['old A']));
+    const { scope: oldScope, reload: oldReload, mutate: oldMutate } = result.current;
+    expect(oldScope.isCurrent()).toBe(true);
+
+    rerender({ key: 'A', signal: 1 });
+    expect(result.current.data).toEqual(['old A']);
+    expect(result.current.refreshing).toBe(true);
+
+    rerender({ key: 'B', signal: 1 });
+    expect(result.current).toMatchObject({
+      status: 'loading',
+      data: undefined,
+      error: null,
+      updatedAt: null,
+      refreshing: true,
+    });
+    rerender({ key: 'A', signal: 1 });
+    expect(result.current.data).toBeUndefined();
+    expect(oldScope.isCurrent()).toBe(false);
+    expect(result.current.scope.isCurrent()).toBe(true);
+    await act(async () => {
+      oldMutate(() => ['old local update']);
+      await oldReload();
+      resolveOldA(['late old A']);
+      resolveB(['late B']);
+    });
+    expect(load).toHaveBeenCalledTimes(4);
+    expect(result.current).toMatchObject({ status: 'loading', data: undefined, refreshing: true });
+
+    await act(async () => resolveNewA(['new A']));
+    expect(result.current).toMatchObject({
+      status: 'ready',
+      data: ['new A'],
+      error: null,
+      refreshing: false,
+    });
+  });
+});
 
 describe('ResourceView', () => {
   it('shows a skeleton while the first load is in flight', () => {

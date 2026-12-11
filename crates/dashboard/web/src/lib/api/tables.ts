@@ -11,7 +11,7 @@ import type {
   TableItemsResponse,
   UserTablesResponse,
 } from '../types';
-import { fetchJson, jsonPost, type RequestOptions, withNotFoundFallback } from './client';
+import { fetchJson, fetchRequiredArray, jsonPost, type RequestOptions, withNotFoundFallback } from './client';
 
 function withTableTimeTravel(options: RequestOptions): Record<string, unknown> {
   return {
@@ -159,13 +159,12 @@ function autoRagQueryString(bucket?: string): string {
 function createAutoRagApi(scopePrefix: 'admin' | 'user') {
   const base = `/console/api/${scopePrefix}/autorag`;
   return {
-    list: async (bucket?: string, options?: RequestOptions): Promise<AutoRagStatusReply[]> => {
-      const res = await fetchJson<{ policies: AutoRagStatusReply[] }>(
+    list: (bucket?: string, options?: RequestOptions): Promise<AutoRagStatusReply[]> =>
+      fetchRequiredArray<AutoRagStatusReply>(
         `${base}${autoRagQueryString(bucket)}`,
+        'policies',
         options,
-      );
-      return Array.isArray(res?.policies) ? res.policies : [];
-    },
+      ),
     upsert: (payload: CreateAutoRagPolicyRequest, csrf: string, options?: RequestOptions) =>
       jsonPost<AutoRagStatusReply>(`${base}/create`, payload, csrf, options),
     remove: (policyId: string, csrf: string, options?: RequestOptions) =>
