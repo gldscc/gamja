@@ -2,6 +2,7 @@
 
 use super::{MaterializedRelation, SelectExecCtx, default_expr_name};
 use crate::{
+    exec::projection::PlainProjection,
     expr::{
         EvalContext, EvalRow,
         cast::{compare_values, to_f64, to_i64},
@@ -22,30 +23,14 @@ pub(super) fn eval_plain_select(
     region: &str,
     outbox: &mut Vec<RdbOutboxMessage>,
 ) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, SortCarrier)> {
-    let mut out_cols: Vec<RdbColumnMeta> = Vec::new();
-    let mut out_rows: Vec<Vec<RdbValue>> = Vec::with_capacity(rel.rows.len());
-
-    // Build header metadata even when 0 rows match.
-    for item in &stmt.projection {
-        match item {
-            SelectItem::Wildcard => {
-                for ((_, name), ty) in rel.columns.iter().zip(rel.col_types.iter()) {
-                    out_cols.push(RdbColumnMeta::simple(name, ty.clone(), true));
-                }
-            }
-            SelectItem::QualifiedWildcard(qual) => {
-                for ((tbl, name), ty) in rel.columns.iter().zip(rel.col_types.iter()) {
-                    if tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(qual)) {
-                        out_cols.push(RdbColumnMeta::simple(name, ty.clone(), true));
-                    }
-                }
-            }
-            SelectItem::Expr { expr, alias } => {
-                let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
-                out_cols.push(RdbColumnMeta::simple(name, RdbColumnType::Text, true));
-            }
-        }
-    }
+    let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types);
+    let mut out_rows = Vec::with_capacity(rel.rows.len());
+    let mut ctx = EvalContext {
+        session,
+        params,
+        region,
+        outbox,
+    };
 
     for row in &rel.rows {
         session.check_timeout()?;
@@ -53,47 +38,15 @@ pub(super) fn eval_plain_select(
             columns: &rel.columns,
             values: row,
         };
-        let mut projected = Vec::with_capacity(out_cols.len());
-        let mut col_idx = 0usize;
-        for item in &stmt.projection {
-            match item {
-                SelectItem::Wildcard => {
-                    for v in row {
-                        projected.push(v.clone());
-                        col_idx += 1;
-                    }
-                }
-                SelectItem::QualifiedWildcard(qual) => {
-                    for ((tbl, _), v) in rel.columns.iter().zip(row.iter()) {
-                        if tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(qual)) {
-                            projected.push(v.clone());
-                            col_idx += 1;
-                        }
-                    }
-                }
-                SelectItem::Expr { expr, .. } => {
-                    let mut ctx = EvalContext {
-                        session,
-                        params,
-                        region,
-                        outbox,
-                    };
-                    let val = eval_expr(expr, &erow, &mut ctx)?;
-                    if !val.is_null() && col_idx < out_cols.len() {
-                        let ty = val.inferred_type();
-                        out_cols[col_idx].type_oid = ty.pg_type_oid();
-                        out_cols[col_idx].col_type = ty;
-                    }
-                    projected.push(val);
-                    col_idx += 1;
-                }
-            }
+        let projected = projection.eval_row(&erow, &mut ctx)?;
+        if let Some(columns) = projection.inferred_columns(&projected) {
+            projection.columns = columns;
         }
         out_rows.push(projected);
     }
 
     Ok((
-        out_cols,
+        projection.columns,
         out_rows,
         Some((rel.columns.clone(), rel.rows.clone())),
     ))

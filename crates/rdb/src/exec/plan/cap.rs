@@ -1,41 +1,22 @@
 //! Streaming per-statement result ceilings for single-table pushdown scans.
 
-use super::analyze::resolve_table_col;
 use crate::{
-    catalog::TableMeta,
+    exec::projection::PlainProjection,
     sql::ast::{Expr, SelectItem},
 };
 use contracts::rdb::{
-    MAX_RDB_WIRE_FRAME_BYTES, RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbResultCap, RdbTxId,
-    rdb_query_result_envelope_bytes,
+    MAX_RDB_WIRE_FRAME_BYTES, RdbColumnMeta, RdbCommandTag, RdbQueryResult, RdbResult,
+    RdbResultCap, RdbRow, RdbTxId, RdbValue, apply_rdb_result_cap, rdb_query_result_envelope_bytes,
+    rdb_query_result_prefix_frame_bytes, rdb_row_encoded_bytes,
 };
 
-pub(super) struct ProjectedWireCap {
-    pub(super) max_frame_bytes: usize,
-    pub(super) envelope_bytes: usize,
-    pub(super) column_indices: Vec<usize>,
-}
-
-pub(crate) struct StreamCapConfig {
+pub(crate) struct StreamCapConfig<'a> {
     pub(crate) cap_rows: Option<usize>,
-    pub(super) wire: Option<ProjectedWireCap>,
+    pub(crate) projection: &'a [SelectItem],
+    pub(crate) cap: RdbResultCap,
 }
 
-impl StreamCapConfig {
-    pub(crate) fn for_select(
-        tbl: &TableMeta,
-        alias: Option<&str>,
-        projection: &[SelectItem],
-        tx_id: Option<RdbTxId>,
-        cap_rows: Option<usize>,
-        cap: RdbResultCap,
-    ) -> Self {
-        Self {
-            cap_rows,
-            wire: ProjectedWireCap::for_select(tbl, alias, projection, tx_id, cap),
-        }
-    }
-
+impl StreamCapConfig<'_> {
     /// Resolve effective `(take_limit, stream_cap_rows)` from SQL `LIMIT` and `RdbResultCap::max_rows`.
     /// When SQL `LIMIT <= cap.max_rows`, no +1 truncation probe is needed.
     pub(crate) fn resolve_row_limits(
@@ -52,68 +33,92 @@ impl StreamCapConfig {
     }
 }
 
-impl ProjectedWireCap {
-    fn for_select(
-        tbl: &TableMeta,
-        alias: Option<&str>,
-        projection: &[SelectItem],
-        tx_id: Option<RdbTxId>,
+pub(super) struct CappedProjection<'a> {
+    pub(super) projection: PlainProjection<'a>,
+    pub(super) rows: Vec<RdbRow>,
+    cap: RdbResultCap,
+    tx_id: Option<RdbTxId>,
+    envelope_bytes: usize,
+    rows_bytes: usize,
+    // A row that fits only with the shorter truncated flag needs a lookahead.
+    last_row_requires_truncation: bool,
+    previous_columns: Option<Vec<RdbColumnMeta>>,
+}
+
+impl<'a> CappedProjection<'a> {
+    pub(super) fn new(
+        projection: PlainProjection<'a>,
         cap: RdbResultCap,
-    ) -> Option<Self> {
-        let mut out_cols = Vec::new();
-        let mut column_indices = Vec::new();
-        let mut push_col = |idx: usize, name: &str| {
-            column_indices.push(idx);
-            out_cols.push(RdbColumnMeta::simple(
-                name,
-                tbl.columns[idx].col_type.clone(),
-                true,
-            ));
-        };
-        for item in projection {
-            match item {
-                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
-                    if let SelectItem::QualifiedWildcard(q) = item
-                        && !q.eq_ignore_ascii_case(alias.unwrap_or(&tbl.name))
-                    {
-                        continue;
-                    }
-                    for (idx, col) in tbl.columns.iter().enumerate() {
-                        push_col(idx, &col.name);
-                    }
-                }
-                SelectItem::Expr {
-                    expr: Expr::Column { table, name },
-                    alias: output_name,
-                } => {
-                    let idx = resolve_table_col(tbl, alias, table.as_deref(), name)?;
-                    let col = &tbl.columns[idx];
-                    if col.nullable
-                        || matches!(
-                            col.col_type,
-                            RdbColumnType::Array(_) | RdbColumnType::Vector(_)
-                        )
-                    {
-                        return None;
-                    }
-                    push_col(idx, output_name.as_deref().unwrap_or(name));
-                }
-                // The final result cap measures value-dependent projections and their metadata.
-                SelectItem::Expr { .. } => return None,
-            }
+        tx_id: Option<RdbTxId>,
+    ) -> Self {
+        let envelope_bytes =
+            rdb_query_result_envelope_bytes(&projection.columns, &RdbCommandTag::Select(0), tx_id);
+        Self {
+            projection,
+            rows: Vec::new(),
+            cap,
+            tx_id,
+            envelope_bytes,
+            rows_bytes: 0,
+            last_row_requires_truncation: false,
+            previous_columns: None,
         }
-        Some(Self {
-            max_frame_bytes: cap
-                .max_bytes
-                .unwrap_or(MAX_RDB_WIRE_FRAME_BYTES)
-                .min(MAX_RDB_WIRE_FRAME_BYTES),
-            envelope_bytes: rdb_query_result_envelope_bytes(
-                &out_cols,
-                &RdbCommandTag::Select(0),
-                tx_id,
-            ),
-            column_indices,
-        })
+    }
+
+    pub(super) fn push_if_fits(&mut self, values: Vec<RdbValue>) -> bool {
+        let columns = self.projection.inferred_columns(&values);
+        let envelope_bytes = columns.as_ref().map_or(self.envelope_bytes, |columns| {
+            rdb_query_result_envelope_bytes(columns, &RdbCommandTag::Select(0), self.tx_id)
+        });
+        let rows_bytes = self
+            .rows_bytes
+            .saturating_add(usize::from(!self.rows.is_empty()))
+            .saturating_add(rdb_row_encoded_bytes(&values));
+        let frame_bytes = rdb_query_result_prefix_frame_bytes(
+            envelope_bytes,
+            rows_bytes,
+            (self.rows.len() + 1) as u64,
+            &RdbCommandTag::Select(0),
+        );
+        let max_bytes = self
+            .cap
+            .max_bytes
+            .unwrap_or(MAX_RDB_WIRE_FRAME_BYTES)
+            .min(MAX_RDB_WIRE_FRAME_BYTES);
+        // The envelope helper measures `false`, which is one byte longer than `true`.
+        if frame_bytes.saturating_sub(1) > max_bytes {
+            return false;
+        }
+        self.last_row_requires_truncation = frame_bytes > max_bytes;
+        self.previous_columns =
+            columns.map(|columns| std::mem::replace(&mut self.projection.columns, columns));
+        self.envelope_bytes = envelope_bytes;
+        self.rows_bytes = rows_bytes;
+        self.rows.push(RdbRow { values });
+        true
+    }
+
+    pub(super) fn finish(mut self, mut truncated: bool) -> RdbResult<RdbQueryResult> {
+        if !truncated && self.last_row_requires_truncation {
+            self.rows.pop();
+            if let Some(columns) = self.previous_columns {
+                self.projection.columns = columns;
+            }
+            truncated = true;
+        }
+        let count = self.rows.len() as u64;
+        let mut result = RdbQueryResult {
+            columns: self.projection.columns,
+            rows: self.rows,
+            command_tag: RdbCommandTag::Select(count),
+            rows_affected: count,
+            tx_id: self.tx_id,
+            truncated,
+        };
+        if result.rows.is_empty() {
+            apply_rdb_result_cap(&mut result, self.cap)?;
+        }
+        Ok(result)
     }
 }
 

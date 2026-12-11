@@ -66,7 +66,7 @@ struct TableScanOutcome {
     filter_applied: bool,
     order_applied: bool,
     offset_limit_applied: bool,
-    truncated: bool,
+    streamed_result: Option<RdbQueryResult>,
 }
 
 impl RdbEngine {
@@ -109,7 +109,7 @@ impl RdbEngine {
                 },
             );
         }
-        let mut result = self
+        let result = self
             .exec_select_with_ctes(
                 session,
                 &stmt,
@@ -131,9 +131,6 @@ impl RdbEngine {
                     delivery.send_autocommit(msg).await?;
                 }
             }
-        }
-        if let Some(cap) = result_cap {
-            apply_rdb_result_cap(&mut result, cap)?;
         }
         Ok(result)
     }
@@ -188,7 +185,6 @@ impl RdbEngine {
         let mut filter_applied = false;
         let mut order_applied = false;
         let mut offset_limit_applied = false;
-        let mut scan_truncated = false;
         let mut rel = if stmt.from.is_empty() {
             MaterializedRelation {
                 columns: Vec::new(),
@@ -220,7 +216,9 @@ impl RdbEngine {
             filter_applied = outcome.filter_applied;
             order_applied = outcome.order_applied;
             offset_limit_applied = outcome.offset_limit_applied;
-            scan_truncated = outcome.truncated;
+            if let Some(result) = outcome.streamed_result {
+                return Ok(result);
+            }
             let mut cur = outcome.rel;
 
             for join in &stmt.joins {
@@ -357,14 +355,18 @@ impl RdbEngine {
             .into_iter()
             .map(|values| RdbRow { values })
             .collect();
-        Ok(RdbQueryResult {
+        let mut result = RdbQueryResult {
             columns: proj_cols,
             rows,
             command_tag: RdbCommandTag::Select(count),
             rows_affected: count,
             tx_id: session.tx_id,
-            truncated: scan_truncated,
-        })
+            truncated: false,
+        };
+        if let Some(cap) = result_cap {
+            apply_rdb_result_cap(&mut result, cap)?;
+        }
+        Ok(result)
     }
 
     fn scan_table_ref(
@@ -392,7 +394,7 @@ impl RdbEngine {
                 filter_applied: false,
                 order_applied: false,
                 offset_limit_applied: false,
-                truncated: false,
+                streamed_result: None,
             });
         }
         if let Some(virt) = scan_virtual_table(
@@ -416,7 +418,7 @@ impl RdbEngine {
                 filter_applied: false,
                 order_applied: false,
                 offset_limit_applied: false,
-                truncated: false,
+                streamed_result: None,
             });
         }
         let s = tref.schema.as_deref().unwrap_or(&sctx.session.schema);
@@ -468,14 +470,11 @@ impl RdbEngine {
             if let Some(cap) = streamable_cap {
                 let (take_limit, cap_rows) =
                     StreamCapConfig::resolve_row_limits(opts.sql_limit, cap.max_rows);
-                let cfg = StreamCapConfig::for_select(
-                    &tbl,
-                    Some(alias),
-                    &sctx.stmt.projection,
-                    sctx.session.tx_id,
+                let cfg = StreamCapConfig {
                     cap_rows,
+                    projection: &sctx.stmt.projection,
                     cap,
-                );
+                };
                 (opts.sql_offset, take_limit, Some(cfg))
             } else {
                 (opts.sql_offset, opts.sql_limit, None)
@@ -483,7 +482,7 @@ impl RdbEngine {
         } else {
             (0, None, None)
         };
-        let (scanned, truncated) = self.execute_access_plan(
+        let (scanned, streamed_result) = self.execute_access_plan(
             &plan,
             &PlanExecSpec {
                 tx_id: sctx.session.tx_id,
@@ -520,7 +519,7 @@ impl RdbEngine {
             filter_applied: opts.inline_filter.is_some(),
             order_applied: pk_order_matched && pushdown_order_limit,
             offset_limit_applied: pushdown_order_limit,
-            truncated,
+            streamed_result,
         })
     }
 }

@@ -4,11 +4,11 @@ use crate::{
     catalog::TableMeta,
     exec::query,
     expr::{EvalContext, EvalRow, eval_expr},
-    sql::ast::SelectItem,
+    sql::ast::{Expr, SelectItem},
 };
 use contracts::rdb::{
-    RdbColumnMeta, RdbCommandTag, RdbQueryResult, RdbResult, RdbRow, RdbSessionContext, RdbTxId,
-    RdbValue,
+    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbQueryResult, RdbResult, RdbRow,
+    RdbSessionContext, RdbTxId, RdbValue,
 };
 
 pub(crate) fn empty_result(tag: RdbCommandTag, tx_id: Option<RdbTxId>) -> RdbQueryResult {
@@ -74,4 +74,83 @@ pub(crate) fn eval_projection_row(
         }
     }
     Ok((cols, RdbRow { values: out }))
+}
+
+enum ProjectionValue<'a> {
+    Input(usize),
+    Expr(&'a Expr),
+}
+
+/// Plain SELECT projection shared by materialized queries and capped scans.
+pub(super) struct PlainProjection<'a> {
+    pub(super) columns: Vec<RdbColumnMeta>,
+    values: Vec<ProjectionValue<'a>>,
+}
+
+impl<'a> PlainProjection<'a> {
+    pub(super) fn new(
+        items: &'a [SelectItem],
+        input_columns: &[(Option<String>, String)],
+        input_types: &[RdbColumnType],
+    ) -> Self {
+        let mut columns = Vec::new();
+        let mut values = Vec::new();
+        for item in items {
+            match item {
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                    for (idx, ((qualifier, name), ty)) in
+                        input_columns.iter().zip(input_types).enumerate()
+                    {
+                        if let SelectItem::QualifiedWildcard(wanted) = item
+                            && !qualifier
+                                .as_deref()
+                                .is_some_and(|q| q.eq_ignore_ascii_case(wanted))
+                        {
+                            continue;
+                        }
+                        columns.push(RdbColumnMeta::simple(name, ty.clone(), true));
+                        values.push(ProjectionValue::Input(idx));
+                    }
+                }
+                SelectItem::Expr { expr, alias } => {
+                    let name = alias
+                        .clone()
+                        .unwrap_or_else(|| query::default_expr_name(expr));
+                    columns.push(RdbColumnMeta::simple(name, RdbColumnType::Text, true));
+                    values.push(ProjectionValue::Expr(expr));
+                }
+            }
+        }
+        Self { columns, values }
+    }
+
+    pub(super) fn eval_row(
+        &self,
+        row: &EvalRow<'_>,
+        ctx: &mut EvalContext<'_>,
+    ) -> RdbResult<Vec<RdbValue>> {
+        self.values
+            .iter()
+            .map(|value| match value {
+                ProjectionValue::Input(idx) => Ok(row.values[*idx].clone()),
+                ProjectionValue::Expr(expr) => eval_expr(expr, row, ctx),
+            })
+            .collect()
+    }
+
+    /// Infer expression types from non-NULL values, preserving the header for an empty result.
+    pub(super) fn inferred_columns(&self, row: &[RdbValue]) -> Option<Vec<RdbColumnMeta>> {
+        let mut inferred = None;
+        for (idx, (source, value)) in self.values.iter().zip(row).enumerate() {
+            if matches!(source, ProjectionValue::Expr(_)) && !value.is_null() {
+                let ty = value.inferred_type();
+                if ty != self.columns[idx].col_type {
+                    let columns = inferred.get_or_insert_with(|| self.columns.clone());
+                    columns[idx].type_oid = ty.pg_type_oid();
+                    columns[idx].col_type = ty;
+                }
+            }
+        }
+        inferred
+    }
 }

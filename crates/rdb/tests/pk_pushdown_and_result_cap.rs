@@ -17,6 +17,7 @@ use contracts::{
         RdbSessionContext, RdbValue, encode_rdb_response,
     },
     slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
+    sqs::{self, SendMessageReq, SendMessageResp, SqsFuture, SqsPort},
     table::{
         EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
         PlatformTableClient, PlatformTableEnsurePort, TableId, TableName, TablePort,
@@ -180,6 +181,73 @@ impl RdbStoreRouter for FourShardRouter {
     }
 }
 
+#[derive(Default)]
+struct RecordingSqs {
+    sent: AtomicUsize,
+}
+
+macro_rules! unused_sqs_methods {
+    ($($name:ident($request:ty) -> $response:ty),* $(,)?) => {
+        $(fn $name<'a>(&'a self, _: &'a $request) -> SqsFuture<'a, $response> {
+            Box::pin(async { Err(sqs::SqsError::internal("unexpected SQS call")) })
+        })*
+    };
+}
+
+impl SqsPort for RecordingSqs {
+    fn get_queue_url<'a>(
+        &'a self,
+        req: &'a sqs::GetQueueUrlReq,
+    ) -> SqsFuture<'a, sqs::GetQueueUrlResp> {
+        Box::pin(async move {
+            Ok(sqs::GetQueueUrlResp {
+                queue_url: format!(
+                    "https://sqs.us-east-1.gamja.local/{}/{}",
+                    req.namespace, req.queue_name
+                ),
+            })
+        })
+    }
+
+    fn send_message<'a>(&'a self, _: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async {
+            Ok(SendMessageResp {
+                message_id: "recorded".into(),
+                md5_of_message_body: String::new(),
+                md5_of_message_attributes: None,
+                md5_of_message_system_attributes: None,
+                sequence_number: None,
+            })
+        })
+    }
+
+    unused_sqs_methods! {
+        create_queue(sqs::CreateQueueReq) -> sqs::CreateQueueResp,
+        delete_queue(sqs::DeleteQueueReq) -> (),
+        get_queue_attributes(sqs::GetQueueAttributesReq) -> sqs::GetQueueAttributesResp,
+        set_queue_attributes(sqs::SetQueueAttributesReq) -> (),
+        list_queues(sqs::ListQueuesReq) -> sqs::ListQueuesResp,
+        purge_queue(sqs::PurgeQueueReq) -> (),
+        send_message_batch(sqs::SendMessageBatchReq) -> sqs::SendMessageBatchResp,
+        receive_message(sqs::ReceiveMessageReq) -> sqs::ReceiveMessageResp,
+        delete_message(sqs::DeleteMessageReq) -> (),
+        delete_message_batch(sqs::DeleteMessageBatchReq) -> sqs::DeleteMessageBatchResp,
+        change_message_visibility(sqs::ChangeMessageVisibilityReq) -> (),
+        change_message_visibility_batch(sqs::ChangeMessageVisibilityBatchReq) -> sqs::ChangeMessageVisibilityBatchResp,
+        add_permission(sqs::AddPermissionReq) -> (),
+        remove_permission(sqs::RemovePermissionReq) -> (),
+        tag_queue(sqs::TagQueueReq) -> (),
+        untag_queue(sqs::UntagQueueReq) -> (),
+        list_queue_tags(sqs::ListQueueTagsReq) -> sqs::ListQueueTagsResp,
+        list_dead_letter_source_queues(sqs::ListDeadLetterSourceQueuesReq) -> sqs::ListDeadLetterSourceQueuesResp,
+        start_message_move_task(sqs::StartMessageMoveTaskReq) -> sqs::StartMessageMoveTaskResp,
+        cancel_message_move_task(sqs::CancelMessageMoveTaskReq) -> sqs::CancelMessageMoveTaskResp,
+        list_message_move_tasks(sqs::ListMessageMoveTasksReq) -> sqs::ListMessageMoveTasksResp,
+        get_queue_authz_info(str) -> sqs::QueueAuthzInfo,
+    }
+}
+
 struct FourShardFixture {
     _dir: tempfile::TempDir,
     shard_paths: Vec<PathBuf>,
@@ -187,6 +255,7 @@ struct FourShardFixture {
     stores: Vec<Arc<Store>>,
     slab: Arc<InMemorySlab>,
     cat_slab: Arc<InMemorySlab>,
+    sqs: Arc<RecordingSqs>,
     engine: Arc<RdbEngine>,
 }
 
@@ -199,12 +268,14 @@ impl FourShardFixture {
         let cat_path = dir.path().join("catalog.img");
         let slab = Arc::new(InMemorySlab::default());
         let cat_slab = Arc::new(InMemorySlab::default());
+        let sqs = Arc::new(RecordingSqs::default());
         let (stores, engine) = Self::open_engine(
             &shard_paths,
             &cat_path,
             Some(image_bytes),
             &slab,
             &cat_slab,
+            &sqs,
             config,
         );
         Self {
@@ -214,6 +285,7 @@ impl FourShardFixture {
             stores,
             slab,
             cat_slab,
+            sqs,
             engine,
         }
     }
@@ -224,6 +296,7 @@ impl FourShardFixture {
         create_bytes: Option<u64>,
         slab: &Arc<InMemorySlab>,
         cat_slab: &Arc<InMemorySlab>,
+        sqs: &Arc<RecordingSqs>,
         config: RdbConfig,
     ) -> (Vec<Arc<Store>>, Arc<RdbEngine>) {
         let mut stores = Vec::with_capacity(shard_paths.len());
@@ -253,7 +326,7 @@ impl FourShardFixture {
             router,
             Arc::clone(slab) as Arc<dyn SlabPort>,
             platform,
-            None,
+            Some(Arc::clone(sqs) as Arc<dyn SqsPort>),
             config,
         );
         (stores, engine)
@@ -267,12 +340,20 @@ impl FourShardFixture {
             stores,
             slab,
             cat_slab,
+            sqs,
             engine,
         } = self;
         drop(engine);
         drop(stores);
-        let (stores, engine) =
-            Self::open_engine(&shard_paths, &cat_path, None, &slab, &cat_slab, config);
+        let (stores, engine) = Self::open_engine(
+            &shard_paths,
+            &cat_path,
+            None,
+            &slab,
+            &cat_slab,
+            &sqs,
+            config,
+        );
         Self {
             _dir,
             shard_paths,
@@ -280,6 +361,7 @@ impl FourShardFixture {
             stores,
             slab,
             cat_slab,
+            sqs,
             engine,
         }
     }
@@ -733,7 +815,7 @@ async fn engine_result_cap_bounds_streaming_reads_frame_limit_and_never_truncate
     fix.engine
         .execute_statement(
             &s,
-            "CREATE TABLE big (pk BIGINT PRIMARY KEY, body TEXT NOT NULL)",
+            "CREATE TABLE big (pk BIGINT PRIMARY KEY, body TEXT)",
             &[],
         )
         .await
@@ -742,10 +824,12 @@ async fn engine_result_cap_bounds_streaming_reads_frame_limit_and_never_truncate
     let payload = "p".repeat(1_000);
     fix.seed_rows("postgres", "big", 2_000, |i| {
         let pk = (i + 1) as i64;
-        (
-            vec![RdbValue::Int8(pk)],
-            vec![RdbValue::Int8(pk), RdbValue::Text(payload.clone())],
-        )
+        let body = if i == 0 {
+            RdbValue::Null
+        } else {
+            RdbValue::Text(format!("{pk}:{payload}"))
+        };
+        (vec![RdbValue::Int8(pk)], vec![RdbValue::Int8(pk), body])
     });
 
     // Uncapped SELECT * hits OutOfMemory.
@@ -815,6 +899,85 @@ async fn engine_result_cap_bounds_streaming_reads_frame_limit_and_never_truncate
     assert!(!by_bytes.rows.is_empty() && by_bytes.rows.len() < 100);
     let frame = encode_rdb_response(&RdbResponse::Query(by_bytes)).unwrap();
     assert!(frame.len() <= 64 * 1024);
+
+    // Both projections exceed the 512 KiB working-memory ceiling when read in full.
+    for projection in ["body", "CASE WHEN pk > 1 THEN body END"] {
+        let sql = format!("SELECT {projection} FROM big ORDER BY pk");
+        let err = fix
+            .engine
+            .execute_statement(&s, &sql, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, RdbErrorCode::OutOfMemory);
+
+        let before = fix.engine.rows_scanned();
+        let result = fix
+            .engine
+            .execute_statement_capped(
+                &s,
+                &sql,
+                &[],
+                Some(RdbResultCap {
+                    max_rows: None,
+                    max_bytes: Some(64 * 1024),
+                }),
+            )
+            .await
+            .unwrap();
+        let count = result.rows.len();
+        assert!(result.truncated);
+        assert_eq!(result.command_tag, RdbCommandTag::Select(count as u64));
+        assert_eq!(result.rows_affected, count as u64);
+        assert_eq!(result.columns[0].col_type, RdbColumnType::Text);
+        assert!(count > 1);
+        assert_eq!(fix.engine.rows_scanned() - before, count as u64 + 1);
+        assert_eq!(result.rows[0].values, [RdbValue::Null]);
+        for (idx, row) in result.rows.iter().enumerate().skip(1) {
+            assert_eq!(
+                row.values,
+                [RdbValue::Text(format!("{}:{payload}", idx + 1))]
+            );
+        }
+        let frame = encode_rdb_response(&RdbResponse::Query(result)).unwrap();
+        assert!(frame.len() <= 64 * 1024);
+    }
+
+    // The same first row fits only when a later row allows the shorter truncated flag.
+    let single_row_sql = "SELECT body FROM big WHERE pk >= 2 ORDER BY pk LIMIT 1";
+    let one = fix
+        .engine
+        .execute_statement(&s, single_row_sql, &[])
+        .await
+        .unwrap();
+    let one_row_bytes = encode_rdb_response(&RdbResponse::Query(one)).unwrap().len();
+    let cap = Some(RdbResultCap {
+        max_rows: None,
+        max_bytes: Some(one_row_bytes - 1),
+    });
+    let one = fix
+        .engine
+        .execute_statement_capped(&s, single_row_sql, &[], cap)
+        .await
+        .unwrap();
+    assert!(one.truncated && one.rows.is_empty());
+    let prefix = fix
+        .engine
+        .execute_statement_capped(
+            &s,
+            "SELECT body FROM big WHERE pk >= 2 ORDER BY pk",
+            &[],
+            cap,
+        )
+        .await
+        .unwrap();
+    assert!(prefix.truncated);
+    assert_eq!(prefix.rows.len(), 1);
+    assert_eq!(
+        encode_rdb_response(&RdbResponse::Query(prefix))
+            .unwrap()
+            .len(),
+        one_row_bytes - 1
+    );
 
     for sql in [
         "SHOW server_version",
@@ -1091,4 +1254,72 @@ async fn result_cap_preserves_outbox_effects_and_measures_projected_values() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn undersized_result_envelope_discards_select_outbox_before_publication() {
+    let fix = FourShardFixture::new(RdbConfig::default(), 32 << 20);
+    let s = sess();
+    fix.engine
+        .execute_statement(&s, "CREATE TABLE effects (id BIGINT PRIMARY KEY)", &[])
+        .await
+        .unwrap();
+    fix.seed_rows("postgres", "effects", 4, |i| {
+        let id = RdbValue::Int8(i as i64);
+        (vec![id.clone()], vec![id])
+    });
+    let sql = "SELECT aws_sqs.send_message('arn:aws:sqs:us-east-1:123456789012:test', id) FROM effects ORDER BY id";
+    let cap = Some(RdbResultCap {
+        max_rows: None,
+        max_bytes: Some(1),
+    });
+
+    let err = fix
+        .engine
+        .execute_statement_capped(&s, sql, &[], cap)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, RdbErrorCode::OutOfMemory);
+    assert!(err.message.contains("RPC response envelope"));
+    assert_eq!(fix.sqs.sent.load(Ordering::Relaxed), 0);
+
+    let tx_id = fix
+        .engine
+        .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap()
+        .tx_id;
+    let tx = RdbSessionContext {
+        tx_id: Some(tx_id),
+        ..s.clone()
+    };
+    let err = fix
+        .engine
+        .execute_statement_capped(&tx, sql, &[], cap)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, RdbErrorCode::OutOfMemory);
+    assert!(err.message.contains("RPC response envelope"));
+    let staged = fix
+        .engine
+        .tx_manager()
+        .with_tx_mut(tx_id, |state| Ok(state.outbox.len()))
+        .unwrap();
+    assert_eq!(staged, 0);
+
+    fix.engine.commit_tx(&tx, tx_id).await.unwrap();
+    assert_eq!(fix.sqs.sent.load(Ordering::Relaxed), 0);
+    let db = fix
+        .engine
+        .catalog()
+        .require_database("default", "postgres")
+        .unwrap();
+    assert!(
+        rdb::mvcc::list_persisted_outbox(&fix.store_for_db(db.db_id))
+            .unwrap()
+            .is_empty()
+    );
+
+    fix.engine.execute_statement(&s, sql, &[]).await.unwrap();
+    assert_eq!(fix.sqs.sent.load(Ordering::Relaxed), 4);
 }
