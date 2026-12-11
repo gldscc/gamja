@@ -14,6 +14,8 @@ pub trait AutoRagCatalogPort: Send + Sync {
 
     fn get_table_by_id(&self, id: TableId) -> Result<TableSchema>;
 
+    fn get_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>>;
+
     fn create_bound_table(
         &self,
         spec: &TableSpec,
@@ -31,6 +33,7 @@ pub trait AutoRagCatalogPort: Send + Sync {
         name: &TableName,
         expected_old_id: TableId,
         new_id: TableId,
+        activated_at_ms: u64,
     ) -> Result<TableSchema>;
 
     fn delete_table(&self, table_id: TableId) -> Result<()>;
@@ -45,6 +48,10 @@ impl AutoRagCatalogPort for TableEngine {
 
     fn get_table_by_id(&self, id: TableId) -> Result<TableSchema> {
         self.get_table_schema(id).map(|s| (*s).clone())
+    }
+
+    fn get_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>> {
+        TableEngine::get_table_generation(self, id)
     }
 
     fn create_bound_table(
@@ -80,8 +87,9 @@ impl AutoRagCatalogPort for TableEngine {
         name: &TableName,
         expected_old_id: TableId,
         new_id: TableId,
+        activated_at_ms: u64,
     ) -> Result<TableSchema> {
-        self.swap_table_name_binding(name, expected_old_id, new_id)
+        self.swap_table_name_binding(name, expected_old_id, new_id, activated_at_ms)
     }
 
     fn delete_table(&self, table_id: TableId) -> Result<()> {

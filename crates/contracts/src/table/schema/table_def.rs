@@ -81,6 +81,8 @@ pub const TABLE_GENERATION_MAGIC: &[u8; 8] = &model::binary::Magic::TableGenerat
 pub struct TableGeneration {
     pub n: u64,
     pub provider_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activated_at_ms: Option<u64>,
 }
 
 impl TableGeneration {
@@ -98,7 +100,7 @@ impl TableGeneration {
             TABLE_GENERATION_MAGIC,
             1,
             model::binary::Endian::Big,
-            64 + self.provider_fingerprint.len(),
+            72 + self.provider_fingerprint.len(),
             |w| {
                 w.write_u64(self.n, model::binary::Endian::Big);
                 w.write_str_u16(
@@ -106,7 +108,15 @@ impl TableGeneration {
                     MAX_GENERATION_FINGERPRINT_BYTES,
                     "provider_fingerprint",
                     model::binary::Endian::Big,
-                )
+                )?;
+                match self.activated_at_ms {
+                    None => w.write_u8(0),
+                    Some(ts) => {
+                        w.write_u8(1);
+                        w.write_u64(ts, model::binary::Endian::Big);
+                    }
+                }
+                Ok(())
             },
         )
     }
@@ -127,10 +137,20 @@ impl TableGeneration {
                 model::binary::Endian::Big,
             )?
             .to_owned();
+        let activated_at_ms = match r.read_u8()? {
+            0 => None,
+            1 => Some(r.read_u64(model::binary::Endian::Big)?),
+            other => {
+                return Err(Error::Corruption(
+                    format!("corrupt table generation activated_at_ms tag {other}").into(),
+                ));
+            }
+        };
         r.finish()?;
         let generation = Self {
             n,
             provider_fingerprint,
+            activated_at_ms,
         };
         generation.validate()?;
         Ok(generation)

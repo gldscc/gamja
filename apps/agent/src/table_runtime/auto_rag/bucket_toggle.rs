@@ -118,6 +118,7 @@ impl AutoRagRuntime {
                 None if creation.is_none() => {
                     let prev = existing_policy
                         .as_ref()
+                        .filter(|policy| policy.enabled)
                         .ok_or_else(|| unowned_table(&target_table))?;
                     let schema = existing_table
                         .as_ref()
@@ -169,9 +170,11 @@ impl AutoRagRuntime {
             } else {
                 let job = match existing_job {
                     None => {
+                        let initial_activated_at = self.generation_activation_time();
                         let gen0 = TableGeneration {
                             n: 0,
                             provider_fingerprint: new_fp.clone(),
+                            activated_at_ms: Some(initial_activated_at),
                         };
                         let intent = match creation {
                             Some(intent)
@@ -206,6 +209,10 @@ impl AutoRagRuntime {
                                 catalog.create_bound_table(&spec, &gen0)?
                             }
                         };
+                        let activated_at = catalog
+                            .get_table_generation(active_schema.id)?
+                            .and_then(|meta| meta.activated_at_ms)
+                            .unwrap_or(initial_activated_at);
                         BucketAutoIndexJobRecord {
                             bucket: req.bucket.clone(),
                             policy_id: policy_id.clone(),
@@ -213,7 +220,7 @@ impl AutoRagRuntime {
                             active_generation: 0,
                             active_table_id: active_schema.id,
                             owned: true,
-                            activated_at: self.generation_activation_time(),
+                            activated_at,
                             active_provider_fingerprint: new_fp,
                             backfill_cursor_after_key: None,
                             backfill_done: false,
@@ -259,6 +266,7 @@ impl AutoRagRuntime {
                                 let next_meta = TableGeneration {
                                     n: next_gen,
                                     provider_fingerprint: new_fp.clone(),
+                                    activated_at_ms: None,
                                 };
                                 let spec = TableSpec::from(default_rag_table_schema(
                                     TableId(1),

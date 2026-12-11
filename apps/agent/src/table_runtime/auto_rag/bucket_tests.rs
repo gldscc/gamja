@@ -644,6 +644,7 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
         Err(Error::InvalidArgument(_))
     ));
 
+    rt.generation_clock_ms.store(1_000, Ordering::Relaxed);
     let mut active = put_req("docs", true);
     active.provider_id = Some("prov-a".into());
     rt.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
@@ -651,6 +652,10 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     rt.drain_bucket_jobs(1)?;
     let name = TableName::parse(&status.target_table)?;
     let old_id = engine.get_table_schema_by_name(&name)?.id;
+    let before_switch = 1_100;
+    let switch_at = 1_200;
+    let after_switch = 1_500;
+    engine.record_branch_timestamp(before_switch)?;
 
     rt.attach_embedder_factory(Arc::new(|_| Ok(Arc::new(Unavailable))));
     let mut reindex = put_req("docs", true);
@@ -687,11 +692,36 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     assert_eq!(job.active_table_id, old_id);
 
     // Commit the binding while leaving the durable bucket job at its pre-swap checkpoint.
-    engine.swap_table_name_binding(&name, old_id, pending.table_id)?;
+    engine.swap_table_name_binding(&name, old_id, pending.table_id, switch_at)?;
+    engine.record_branch_timestamp(after_switch)?;
+    assert_eq!(
+        engine
+            .get_table_generation(pending.table_id)?
+            .and_then(|meta| meta.activated_at_ms),
+        Some(switch_at)
+    );
+    // Even before job checkpoint recovery, history resolves both sides of the committed switch.
+    assert_eq!(
+        rt.branch_generation(Some(name.as_str()), None, before_switch)?
+            .unwrap()
+            .id,
+        old_id
+    );
+    assert_eq!(
+        rt.branch_generation(Some(name.as_str()), None, after_switch)?
+            .unwrap()
+            .id,
+        pending.table_id
+    );
+
+    // Advance clock well past the switch before recovery: recovery must restore `switch_at`,
+    // never post-hoc timestamp the switch with recovery time.
+    rt.generation_clock_ms.store(2_000, Ordering::Relaxed);
     rt.step_bucket_jobs(1)?;
-    let recovered = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
+    let mut recovered = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
     assert_eq!(recovered.active_table_id, pending.table_id);
     assert_eq!(recovered.active_generation, pending.generation);
+    assert_eq!(recovered.activated_at, switch_at);
     assert!(recovered.pending_generation.is_none());
     assert_eq!(
         recovered
@@ -704,6 +734,69 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     rt.step_bucket_jobs(1)?;
     let repeated = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
     assert_eq!(recovered, repeated);
+
+    // Historical queries on each side of the committed switch resolve to the exact generation.
+    let pre_binding = rt
+        .branch_generation(Some(name.as_str()), None, before_switch)?
+        .unwrap();
+    assert_eq!(pre_binding.id, old_id);
+    let pre_hits = engine.vector_query_branch(
+        &vector_req(pre_binding.id, 4),
+        Some(&TableBranchContext {
+            branch_name: None,
+            as_of_ms: Some(before_switch),
+        }),
+    )?;
+    assert!(!pre_hits.hits.is_empty());
+
+    let post_binding = rt
+        .branch_generation(Some(name.as_str()), None, after_switch)?
+        .unwrap();
+    assert_eq!(post_binding.id, pending.table_id);
+    let post_hits = engine.vector_query_branch(
+        &vector_req(post_binding.id, 8),
+        Some(&TableBranchContext {
+            branch_name: None,
+            as_of_ms: Some(after_switch),
+        }),
+    )?;
+    assert!(!post_hits.hits.is_empty());
+
+    // After retiring the old generation, timestamps before `switch_at` fail closed as retired,
+    // while `after_switch` (< recovery clock `2_000`) continues serving the new generation.
+    struct EmptyBranches;
+    impl AutoRagBranchReader for EmptyBranches {
+        fn list_branches(&self) -> Result<Vec<BranchRef>> {
+            Ok(Vec::new())
+        }
+        fn describe_binding(&self, _: &BranchId, _: &str) -> Result<Option<TableId>> {
+            Ok(None)
+        }
+    }
+    let no_branches: Arc<dyn AutoRagBranchReader> = Arc::new(EmptyBranches);
+    rt.attach_branch_reader(Arc::downgrade(&no_branches));
+    assert!(rt.drain_retired_generations(&mut recovered, u64::MAX)? >= 1);
+    assert_retired(
+        rt.branch_generation(Some(name.as_str()), None, before_switch)
+            .err()
+            .expect("before-switch timestamp must resolve to retired old generation"),
+    );
+    let post_after_retire = rt
+        .branch_generation(Some(name.as_str()), None, after_switch)?
+        .unwrap();
+    assert_eq!(post_after_retire.id, pending.table_id);
+    assert!(
+        !engine
+            .vector_query_branch(
+                &vector_req(post_after_retire.id, 8),
+                Some(&TableBranchContext {
+                    branch_name: None,
+                    as_of_ms: Some(after_switch),
+                }),
+            )?
+            .hits
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -1064,16 +1157,17 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
         &contracts::table::TableGeneration {
             n: 0,
             provider_fingerprint: intent.provider_fingerprint,
+            activated_at_ms: Some(1_000),
         },
     )?;
+    rt.generation_clock_ms.store(9_000, Ordering::Relaxed);
     rt.put_bucket_auto_index(&retry_req)?;
-    assert_eq!(
-        rt.zero_egress_worker()
-            .get_bucket_job("retry-create")?
-            .unwrap()
-            .active_table_id,
-        created.id,
-    );
+    let retry_job = rt
+        .zero_egress_worker()
+        .get_bucket_job("retry-create")?
+        .unwrap();
+    assert_eq!(retry_job.active_table_id, created.id);
+    assert_eq!(retry_job.activated_at, 1_000);
     assert!(
         rt.zero_egress_worker()
             .get_bucket_creation_intent("retry-create")?
@@ -1375,6 +1469,71 @@ fn empty_legacy_index_accepts_live_ingest_after_adoption() -> Result<()> {
     )?);
     rag.step_once(4)?;
     assert_eq!(query_doc_chunks(engine, tid, "empty-legacy", "new.txt")?, 1);
+    Ok(())
+}
+
+#[test]
+fn disable_before_create_rejects_unrelated_compatible_table() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fx = SingleNodeFixture::create(&dir.path().join("disable-before-create.img"), 64 << 20)?;
+    let engine = fx.tr.engine();
+    let reader = Arc::new(InMemBucketReader::new());
+    reader.put("bm25-bkt", "doc.txt", "e1", b"bm25 content".to_vec());
+    reader.put("dense-bkt", "doc.txt", "e2", b"dense content".to_vec());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
+    rag.attach_object_reader(reader);
+    rag.attach_embedder_factory(counting_embedder_factory(Arc::clone(&calls)));
+
+    // 1. Sparse/BM25 disable on an unused name, then an unrelated RAG-compatible user table.
+    let disabled_bm25 = rag.put_bucket_auto_index(&put_req("bm25-bkt", false))?;
+    assert!(!disabled_bm25.enabled);
+    let bm25_policy = rag.get_policy(&disabled_bm25.policy_id)?.unwrap();
+    assert!(!bm25_policy.enabled);
+    let bm25_tid = TableId(710);
+    engine.create_table(&default_rag_table_schema(bm25_tid, &bm25_policy)?)?;
+    let err = rag
+        .put_bucket_auto_index(&put_req("bm25-bkt", true))
+        .expect_err("disabled reservation must not adopt a later user table");
+    assert!(is_auto_index_table_conflict(&err));
+    assert!(
+        rag.zero_egress_worker()
+            .get_bucket_job("bm25-bkt")?
+            .is_none()
+    );
+    assert!(!rag.get_policy(&disabled_bm25.policy_id)?.unwrap().enabled);
+
+    // 2. Dense disable on an unused name, then an unrelated RAG-compatible dense user table.
+    let mut disable_dense = put_req("dense-bkt", false);
+    disable_dense.provider_id = Some("prov-a".into());
+    let disabled_dense = rag.put_bucket_auto_index(&disable_dense)?;
+    let dense_policy = rag.get_policy(&disabled_dense.policy_id)?.unwrap();
+    let dense_tid = TableId(711);
+    engine.create_table(&default_rag_table_schema(dense_tid, &dense_policy)?)?;
+    let mut enable_dense = put_req("dense-bkt", true);
+    enable_dense.provider_id = Some("prov-a".into());
+    let dense_err = rag
+        .put_bucket_auto_index(&enable_dense)
+        .expect_err("disabled dense reservation must not adopt a later user table");
+    assert!(is_auto_index_table_conflict(&dense_err));
+    assert!(
+        rag.zero_egress_worker()
+            .get_bucket_job("dense-bkt")?
+            .is_none()
+    );
+
+    // Neither unrelated user table receives any backfill or embedding writes.
+    assert_eq!(rag.drain_bucket_jobs(16)?, 0);
+    assert_eq!(calls.load(Ordering::Acquire), 0);
+    assert_eq!(
+        query_doc_chunks(engine, bm25_tid, "bm25-bkt", "doc.txt")?,
+        0
+    );
+    assert_eq!(
+        query_doc_chunks(engine, dense_tid, "dense-bkt", "doc.txt")?,
+        0
+    );
     Ok(())
 }
 
@@ -1685,6 +1844,53 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
         branch_rpc.handle_branch(BranchRpcReq::DeleteBranch(DeleteBranchReq { branch_id }))?;
     }
 
+    // Create a historical fork by logical table name AFTER the cross-shard swap and BEFORE
+    // retirement: its branch metadata lives on `new_shard`, while its fork-time generation `g0`
+    // lives on `old_shard`. Both gateway queries and retirement drain must resolve `g0`.
+    let current_engine = table_router.engine_for_table(g1_id)?;
+    current_engine.engine().record_branch_timestamp(fork_at)?;
+    let post_swap_hist = fork_branch(&branch_rpc, tname.as_str(), "post-swap-hist", fork_at)?;
+    assert!(matches!(
+        table_router
+            .engine_for_table(g0_id)?
+            .get_branch(&post_swap_hist),
+        Err(Error::NotFound)
+    ));
+    assert!(current_engine.get_branch(&post_swap_hist).is_ok());
+    let described_hist = branch_rpc.handle_table_branch(BranchTableRpcReq::DescribeTable {
+        ctx: branch_ctx(&post_swap_hist),
+        table_name: tname.to_string(),
+    })?;
+    assert!(matches!(
+        described_hist,
+        BranchTableRpcResp::TableSchema(schema) if schema.id == g0_id
+    ));
+    assert_eq!(
+        query_branch_vectors(&branch_rpc, &post_swap_hist, g0_id, 4)?,
+        original
+    );
+    assert_eq!(
+        query_branch_vectors(&branch_rpc, &post_swap_hist, g1_id, 4)?,
+        original
+    );
+    assert_eq!(rag.drain_retired_generations(&mut job, u64::MAX)?, 0);
+    assert_eq!(
+        worker
+            .get_bucket_job("k4docs")?
+            .unwrap()
+            .retiring_generations[0]
+            .state,
+        GenerationRetirement::Pending
+    );
+    assert!(table_router.get_table_schema(g0_id).is_ok());
+    assert_eq!(
+        query_branch_vectors(&branch_rpc, &post_swap_hist, g0_id, 4)?,
+        original
+    );
+    branch_rpc.handle_branch(BranchRpcReq::DeleteBranch(DeleteBranchReq {
+        branch_id: post_swap_hist,
+    }))?;
+
     let unavailable: Arc<dyn AutoRagBranchReader> = Arc::new(UnavailableBranches);
     rag.attach_branch_reader(Arc::downgrade(&unavailable));
     assert_eq!(rag.drain_retired_generations(&mut job, u64::MAX)?, 0);
@@ -1823,28 +2029,32 @@ fn branch_ctx(branch: &BranchId) -> TableBranchContext {
     }
 }
 
+fn vector_req(table_id: TableId, dimensions: usize) -> VectorQueryReq {
+    let mut vector = vec![0.0; dimensions];
+    vector[0] = 1.0;
+    VectorQueryReq {
+        table_id,
+        index_name: contracts::auto_rag::DEFAULT_VECTOR_IDX.into(),
+        partition_key: None,
+        vector,
+        top_k: 5,
+        nprobe: None,
+        oversample: None,
+        filter: None,
+        consistent_read: true,
+        include_vector: false,
+        include_item: true,
+    }
+}
+
 fn query_branch_vectors(
     rpc: &AgentBranchRpc,
     branch: &BranchId,
     table_id: TableId,
     dimensions: usize,
 ) -> Result<contracts::table::VectorQueryResp> {
-    let mut vector = vec![0.0; dimensions];
-    vector[0] = 1.0;
     match rpc.handle_table_branch(BranchTableRpcReq::VectorQuery {
-        req: VectorQueryReq {
-            table_id,
-            index_name: contracts::auto_rag::DEFAULT_VECTOR_IDX.into(),
-            partition_key: None,
-            vector,
-            top_k: 5,
-            nprobe: None,
-            oversample: None,
-            filter: None,
-            consistent_read: true,
-            include_vector: false,
-            include_item: true,
-        },
+        req: vector_req(table_id, dimensions),
         ctx: branch_ctx(branch),
     })? {
         BranchTableRpcResp::VectorQuery(response) => Ok(response),

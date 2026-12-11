@@ -144,12 +144,14 @@ impl AutoRagRuntime {
             }
 
             let table_name = TableName::parse(&job.target_table)?;
+            let activated_at = self.generation_activation_time().max(job.activated_at);
             self.catalog_port().swap_table_generation(
                 &table_name,
                 job.active_table_id,
                 pending.table_id,
+                activated_at,
             )?;
-            self.checkpoint_generation_swap(&mut job, pending)?;
+            self.checkpoint_generation_swap(&mut job, pending, activated_at)?;
             return Ok(work.max(1));
         }
 
@@ -230,7 +232,16 @@ impl AutoRagRuntime {
         if let Some(pending) = job.pending_generation.clone()
             && binding.id == pending.table_id
         {
-            self.checkpoint_generation_swap(job, pending)?;
+            let activated_at = self
+                .catalog_port()
+                .get_table_generation(pending.table_id)?
+                .and_then(|meta| meta.activated_at_ms)
+                .ok_or_else(|| {
+                    Error::corruption(
+                        "committed generation swap is missing durable activation timestamp",
+                    )
+                })?;
+            self.checkpoint_generation_swap(job, pending, activated_at)?;
             return Ok(BucketBinding::Recovered);
         }
         if binding.id != job.active_table_id {
@@ -245,6 +256,7 @@ impl AutoRagRuntime {
         &self,
         job: &mut BucketAutoIndexJobRecord,
         pending: PendingGeneration,
+        activated_at: u64,
     ) -> Result<()> {
         if !job.owned {
             return Err(auto_index_legacy_table_not_owned(&job.target_table));
@@ -259,8 +271,7 @@ impl AutoRagRuntime {
             swapped_at_ms: swap_ts,
             drain_until_ms: swap_ts.saturating_add(self.generation_drain_ms()),
         });
-        // Publish the activation boundary with the authoritative Auto-RAG binding.
-        job.activated_at = self.generation_activation_time();
+        job.activated_at = activated_at;
         job.active_generation = pending.generation;
         job.active_table_id = pending.table_id;
         job.active_provider_fingerprint = pending.provider_fingerprint;

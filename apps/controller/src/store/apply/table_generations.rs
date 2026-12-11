@@ -169,6 +169,7 @@ pub(super) fn apply_swap_table_generation(
         generation: TableGeneration {
             n: new_entry.generation.n.saturating_sub(1),
             provider_fingerprint: format!("retired-{}", old_schema.id.get()),
+            activated_at_ms: None,
         },
     };
     let old_key = old_schema.id.get().to_be_bytes();

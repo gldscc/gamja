@@ -66,10 +66,12 @@ fn hidden_generation_swap_branch_isolation_and_zero_residual_drop() -> Result<()
     let g0 = TableGeneration {
         n: 0,
         provider_fingerprint: "fp-gen-0".into(),
+        activated_at_ms: Some(1_000),
     };
     let g1 = TableGeneration {
         n: 1,
         provider_fingerprint: "fp-gen-1".into(),
+        activated_at_ms: None,
     };
 
     engine.create_table_with_generation(&s0, Some(&g0))?;
@@ -108,15 +110,22 @@ fn hidden_generation_swap_branch_isolation_and_zero_residual_drop() -> Result<()
     let bid = create_branch_meta(&store, "pre-swap", None, "docs_rag", Some(snap_gen), 1_000);
 
     let tname = TableName::parse("docs_rag")?;
-    // CAS mismatch fails closed without mutating the binding.
-    let bad = engine.swap_table_name_binding(&tname, TableId(999), gen1_id);
+    // CAS mismatch fails closed without mutating the binding or generation activation timestamp.
+    let bad = engine.swap_table_name_binding(&tname, TableId(999), gen1_id, 1_500);
     assert!(matches!(bad, Err(Error::Conflict(_))));
     assert_eq!(engine.get_table_schema_by_name(&tname)?.id, gen0_id);
+    assert_eq!(engine.get_table_generation(gen1_id)?, Some(g1.clone()));
 
-    // Atomic CAS swap on `main` succeeds.
-    let swapped = engine.swap_table_name_binding(&tname, gen0_id, gen1_id)?;
+    // Atomic CAS swap on `main` succeeds and persists `activated_at_ms` in the same commit.
+    let swapped = engine.swap_table_name_binding(&tname, gen0_id, gen1_id, 1_500)?;
     assert_eq!(swapped.id, gen1_id);
     assert_eq!(engine.get_table_schema_by_name(&tname)?.id, gen1_id);
+    assert_eq!(
+        engine
+            .get_table_generation(gen1_id)?
+            .and_then(|g| g.activated_at_ms),
+        Some(1_500)
+    );
 
     // `list_tables()` still returns exactly 1 table, now gen1.
     let listed_after = engine.list_tables()?;
@@ -208,6 +217,7 @@ fn generation_manifest_keys_and_zero_residual_cleanup() -> Result<()> {
         Some(&TableGeneration {
             n: 0,
             provider_fingerprint: policy0.provider_fingerprint(),
+            activated_at_ms: Some(1_000),
         }),
     )?;
     engine.create_hidden_generation_table(
@@ -215,6 +225,7 @@ fn generation_manifest_keys_and_zero_residual_cleanup() -> Result<()> {
         &TableGeneration {
             n: 1,
             provider_fingerprint: policy1.provider_fingerprint(),
+            activated_at_ms: None,
         },
     )?;
 

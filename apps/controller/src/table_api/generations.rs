@@ -330,6 +330,7 @@ mod tests {
                 generation: TableGeneration {
                     n: 1,
                     provider_fingerprint: "fp-gen-1".into(),
+                    activated_at_ms: None,
                 },
                 directory: single_partition_dir(gen1_id, 2),
                 replica_groups: Vec::new(),

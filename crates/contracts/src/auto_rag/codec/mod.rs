@@ -498,17 +498,20 @@ mod tests {
             decode_doc_meta,
         )?;
 
-        let tg = TableGeneration {
-            n: 3,
-            provider_fingerprint: "fp-gen-3".into(),
-        };
-        assert_versioned_sealed_contract(
-            &tg,
-            model::binary::Magic::TableGeneration,
-            &serde_json::to_vec(&tg).unwrap(),
-            TableGeneration::encode,
-            TableGeneration::decode,
-        )?;
+        for activated_at_ms in [None, Some(1_700_000_000_000)] {
+            let tg = TableGeneration {
+                n: 3,
+                provider_fingerprint: "fp-gen-3".into(),
+                activated_at_ms,
+            };
+            assert_versioned_sealed_contract(
+                &tg,
+                model::binary::Magic::TableGeneration,
+                &serde_json::to_vec(&tg).unwrap(),
+                TableGeneration::encode,
+                TableGeneration::decode,
+            )?;
+        }
 
         // Free-form create must reject the reserved `bucket.` prefix.
         let mut free_form = CreateAutoRagPolicyReq {

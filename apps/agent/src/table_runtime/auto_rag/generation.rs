@@ -109,8 +109,9 @@ impl AutoRagRuntime {
         Ok(())
     }
 
-    /// Resolve the generation for the branch's fork timestamp from live Auto-RAG metadata.
-    pub(crate) fn branch_generation(
+    /// Resolve the generation binding for a fork timestamp from live Auto-RAG metadata
+    /// without rejecting `Retiring` generations (used by retirement hold checks).
+    pub(crate) fn branch_generation_binding(
         &self,
         table_name: Option<&str>,
         table_id: Option<TableId>,
@@ -120,9 +121,14 @@ impl AutoRagRuntime {
             return Ok(None);
         }
         for job in self.zero_egress_worker().list_bucket_jobs()? {
+            let pending_matches = job
+                .pending_generation
+                .as_ref()
+                .is_some_and(|pending| table_id == Some(pending.table_id));
             if !job.owned
                 || !(table_name == Some(job.target_table.as_str())
                     || table_id == Some(job.active_table_id)
+                    || pending_matches
                     || job
                         .retiring_generations
                         .iter()
@@ -130,34 +136,79 @@ impl AutoRagRuntime {
             {
                 continue;
             }
+            let committed_pending = match &job.pending_generation {
+                Some(pending) => self
+                    .catalog_port()
+                    .get_table_generation(pending.table_id)?
+                    .and_then(|meta| meta.activated_at_ms)
+                    .map(|activated_at| (pending, activated_at)),
+                None => None,
+            };
             let historical = job
                 .retiring_generations
                 .iter()
                 .filter(|ret| ret.activated_at.is_some_and(|at| at <= fork_as_of))
                 .max_by_key(|ret| (ret.activated_at, ret.generation));
-            let (generation, id, state) = if fork_as_of >= job.activated_at {
-                (
-                    job.active_generation,
-                    job.active_table_id,
-                    GenerationRetirement::Pending,
-                )
-            } else if let Some(ret) = historical {
-                (ret.generation, ret.table_id, ret.state)
-            } else {
-                return Ok(None);
-            };
-            let binding = BranchGeneration {
+            let (generation, id, state, is_historical) =
+                if let Some((pending, pending_activated_at)) = committed_pending {
+                    if fork_as_of >= pending_activated_at {
+                        (
+                            pending.generation,
+                            pending.table_id,
+                            GenerationRetirement::Pending,
+                            false,
+                        )
+                    } else if fork_as_of >= job.activated_at {
+                        (
+                            job.active_generation,
+                            job.active_table_id,
+                            GenerationRetirement::Pending,
+                            true,
+                        )
+                    } else if let Some(ret) = historical {
+                        (ret.generation, ret.table_id, ret.state, true)
+                    } else {
+                        return Ok(None);
+                    }
+                } else if fork_as_of >= job.activated_at {
+                    (
+                        job.active_generation,
+                        job.active_table_id,
+                        GenerationRetirement::Pending,
+                        false,
+                    )
+                } else if let Some(ret) = historical {
+                    (ret.generation, ret.table_id, ret.state, true)
+                } else {
+                    return Ok(None);
+                };
+            return Ok(Some(BranchGeneration {
                 id,
                 generation,
                 table: job.target_table,
-                historical: id != job.active_table_id,
-            };
-            if state != GenerationRetirement::Pending {
-                return Err(binding.retired());
-            }
-            return Ok(Some(binding));
+                historical: is_historical,
+                state,
+            }));
         }
         Ok(None)
+    }
+
+    /// Resolve the generation for the branch's fork timestamp from live Auto-RAG metadata,
+    /// failing closed when the selected generation has entered retirement or been dropped.
+    pub(crate) fn branch_generation(
+        &self,
+        table_name: Option<&str>,
+        table_id: Option<TableId>,
+        fork_as_of: u64,
+    ) -> Result<Option<BranchGeneration>> {
+        let Some(binding) = self.branch_generation_binding(table_name, table_id, fork_as_of)?
+        else {
+            return Ok(None);
+        };
+        if binding.state != GenerationRetirement::Pending {
+            return Err(binding.retired());
+        }
+        Ok(Some(binding))
     }
 }
 
@@ -166,6 +217,7 @@ pub(crate) struct BranchGeneration {
     generation: u64,
     table: String,
     historical: bool,
+    pub state: GenerationRetirement,
 }
 
 impl BranchGeneration {

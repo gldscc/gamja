@@ -116,12 +116,21 @@ impl MicroStoreTableRouter {
         Ok(schema)
     }
 
-    /// Atomically CAS-swaps the active generation `TableId` bound to `name` on `main`.
+    /// Returns persisted [`TableGeneration`] metadata for `table_id`, if present.
+    pub fn get_table_generation(&self, table_id: TableId) -> Result<Option<TableGeneration>> {
+        self.engine_for_table(table_id)?
+            .engine()
+            .get_table_generation(table_id)
+    }
+
+    /// Atomically CAS-swaps the active generation `TableId` bound to `name` on `main`
+    /// and persists `activated_at_ms` in the same committed binding write.
     pub fn swap_table_name_binding(
         &self,
         name: &TableName,
         expected_old_id: TableId,
         new_id: TableId,
+        activated_at_ms: u64,
     ) -> Result<TableSchema> {
         expected_old_id.validate()?;
         new_id.validate()?;
@@ -143,13 +152,14 @@ impl MicroStoreTableRouter {
         let swapped = if old_shard.shard_id == new_shard.shard_id {
             let eng = self.resolve_shard_engine(&new_shard)?;
             eng.engine()
-                .swap_table_name_binding(name, expected_old_id, new_id)?
+                .swap_table_name_binding(name, expected_old_id, new_id, activated_at_ms)?
         } else {
             let new_eng = self.resolve_shard_engine(&new_shard)?;
             let old_eng = self.resolve_shard_engine(&old_shard)?;
-            let swapped = new_eng
-                .engine()
-                .bind_table_name_for_generation(name, new_id)?;
+            let swapped =
+                new_eng
+                    .engine()
+                    .bind_table_name_for_generation(name, new_id, activated_at_ms)?;
             let _ = old_eng
                 .engine()
                 .unbind_table_name_if(name, expected_old_id)?;

@@ -311,6 +311,7 @@ fn validate_creation_intent(intent: &BucketAutoIndexCreationIntent) -> Result<()
     TableGeneration {
         n: 0,
         provider_fingerprint: intent.provider_fingerprint.clone(),
+        activated_at_ms: None,
     }
     .validate()
 }
