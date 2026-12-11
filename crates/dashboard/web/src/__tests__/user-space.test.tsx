@@ -35,6 +35,7 @@ import {
 } from '@/views/user/volumes/VolumeK8sYamlCards';
 import { UserWebhooksView } from '@/views/user/UserWebhooksView';
 import { SAMPLE_TABLE, USER_SESSION } from './fixtures';
+import { storageListWireResponse } from './storageListWireFixture';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -1332,6 +1333,39 @@ describe('FilesView directory identity', () => {
     vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
   });
 
+  it('loads directory pages and capabilities through the strict server listing wire contract', async () => {
+    const { listFiles } = await vi.importActual<typeof api>('@/lib/api');
+    vi.mocked(api.listFiles).mockImplementation(listFiles);
+    const cursor = 'directory/opaque+==';
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (path, init) => {
+      expect(path).toBe('/console/api/user/files/list');
+      return storageListWireResponse(init, (after) => ({
+        ...listing(after === null ? 'first.txt' : 'second.txt'),
+        next_cursor: after === null ? cursor : null,
+      }));
+    });
+
+    try {
+      const { unmount } = renderDirectory();
+      expect(await screen.findByText('first.txt')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'New folder' })).toBeEnabled();
+      const pagination = screen.getByRole('navigation', { name: 'Files pagination' });
+      fireEvent.click(within(pagination).getByRole('button', { name: 'Next page' }));
+      expect(await screen.findByText('second.txt')).toBeInTheDocument();
+      expect(screen.queryByText('first.txt')).not.toBeInTheDocument();
+      expect(within(pagination).getByRole('button', { name: 'Next page' })).toBeDisabled();
+      expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+        { share: 'team-files', path: '', after: null, limit: 20 },
+        { share: 'team-files', path: '', after: cursor, limit: 20 },
+      ]);
+      unmount();
+    } finally {
+      fetchMock.mockRestore();
+      vi.mocked(api.listFiles).mockReset();
+    }
+  });
+
   it('clears rows and permissions immediately and ignores out-of-order directory responses', async () => {
     const alpha = deferred<FileListResponse>();
     const beta = deferred<FileListResponse>();
@@ -1376,7 +1410,7 @@ describe('FilesView directory identity', () => {
     navigate('/beta/');
     expect(api.listFiles).toHaveBeenCalledTimes(4);
     expect(api.listFiles).toHaveBeenLastCalledWith(
-      { share: 'team-files', path: 'beta', after: null, limit: api.FILE_LIST_PAGE_SIZE },
+      { share: 'team-files', path: 'beta', after: null },
       { csrf: 'csrf-user', signal: expect.any(AbortSignal) },
     );
     expectDirectory('team-files', 'beta', 'beta.txt', 'v-beta');
@@ -1412,7 +1446,7 @@ describe('FilesView directory identity', () => {
     expectNoRow('same.txt');
     expect(teamPicker).not.toBeInTheDocument();
     expect(api.listFiles).toHaveBeenLastCalledWith(
-      { share: 'other-files', path: '', after: null, limit: api.FILE_LIST_PAGE_SIZE },
+      { share: 'other-files', path: '', after: null },
       { csrf: 'csrf-user', signal: expect.any(AbortSignal) },
     );
 
@@ -1611,7 +1645,7 @@ describe('FilesView directory identity', () => {
       await act(async () => currentMutation.resolve({ ok: true }));
       expect(api.listFiles).toHaveBeenCalledTimes(4);
       expect(api.listFiles).toHaveBeenLastCalledWith(
-        { share: 'team-files', path: 'beta', after: null, limit: api.FILE_LIST_PAGE_SIZE },
+        { share: 'team-files', path: 'beta', after: null },
         { csrf: 'csrf-user', signal: expect.any(AbortSignal) },
       );
       await act(async () => refresh.resolve(listing('updated.txt')));

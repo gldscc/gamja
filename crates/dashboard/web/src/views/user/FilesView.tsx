@@ -8,7 +8,6 @@ import { useCursorPage } from '@/hooks/useCursorPage';
 import { useStorageUpload } from '@/hooks/useStorageUpload';
 import {
   ApiError,
-  FILE_LIST_PAGE_SIZE,
   containerCommand,
   getShares,
   getUserUsage,
@@ -202,7 +201,7 @@ function DirectoryContents({
     scope.key,
     (after, signal) =>
       listFiles(
-        { share: selectedShareId, path: dirPath, after, limit: FILE_LIST_PAGE_SIZE },
+        { share: selectedShareId, path: dirPath, after },
         { csrf: csrfToken, signal },
       ),
     [csrfToken],

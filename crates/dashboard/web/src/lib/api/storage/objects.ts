@@ -10,18 +10,20 @@ import type {
 } from '../../types';
 import { fetchJson, jsonPost, type RequestOptions, withNotFoundFallback } from '../client';
 
+// Both console list handlers accept 1..=64. The API boundary owns the
+// browser page size; callers select only the listing and its opaque cursor.
+const STORAGE_LIST_PAGE_SIZE = 20;
+
 export const getCatalog = (
   {
     bucket,
     prefix = '',
     after = null,
-    limit = 20,
     folders = true,
   }: {
     bucket?: string;
     prefix?: string;
     after?: string | null;
-    limit?: number;
     folders?: boolean;
   } = {},
   options: RequestOptions = {},
@@ -30,7 +32,7 @@ export const getCatalog = (
   if (!bucket) return fetchJson<UserCatalogResponse>('/console/api/user/catalog', requestOptions);
   return jsonPost<UserCatalogResponse>(
     '/console/api/user/catalog',
-    { bucket, prefix, after, limit, folders },
+    { bucket, prefix, after, limit: STORAGE_LIST_PAGE_SIZE, folders },
     csrf || '',
     requestOptions,
   );
@@ -42,16 +44,14 @@ export const getShares = (options?: RequestOptions) =>
 export const getUserUsage = (options?: RequestOptions) =>
   fetchJson<UserUsageResponse>('/console/api/user/usage', options);
 
-export const FILE_LIST_PAGE_SIZE = 20;
-
 export const listFiles = (
-  query: { share: string; path?: string; after?: string | null; limit?: number },
+  { share, path, after }: { share: string; path?: string; after?: string | null },
   options: RequestOptions = {},
 ) => {
   const { csrf, ...rest } = options;
   return jsonPost<FileListResponse>(
     '/console/api/user/files/list',
-    { limit: FILE_LIST_PAGE_SIZE, ...query },
+    { share, path, after, limit: STORAGE_LIST_PAGE_SIZE },
     csrf || '',
     rest,
   );

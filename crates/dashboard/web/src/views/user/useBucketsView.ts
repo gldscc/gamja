@@ -121,7 +121,7 @@ export function useBucketsView({
       const options = scope.optionsForDispatch();
       if (!selectedBucket || options === null) return null;
       return getCatalog(
-        { bucket: selectedBucket, prefix, after: cursor, limit: 20, folders: true },
+        { bucket: selectedBucket, prefix, after: cursor, folders: true },
         { csrf: csrfToken, ...options, signal },
       );
     },

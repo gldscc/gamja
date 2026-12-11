@@ -313,7 +313,7 @@ describe('Server cursor pagination (#1343)', () => {
     expect(await screen.findByText('second.txt')).toBeInTheDocument();
     expect(pageButton('Objects pagination', 'Next page')).toBeDisabled();
     expect(api.getCatalog).toHaveBeenLastCalledWith(
-      { bucket: 'photos', prefix: 'docs/', after: OPAQUE_CURSOR, limit: 20, folders: true },
+      { bucket: 'photos', prefix: 'docs/', after: OPAQUE_CURSOR, folders: true },
       expect.objectContaining({ csrf: 'csrf-user' }),
     );
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
@@ -469,7 +469,7 @@ describe('Server cursor pagination (#1343)', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     await screen.findByText('next.txt');
     expect(api.listFiles).toHaveBeenLastCalledWith(
-      { share: 'share-1', path: '', after: OPAQUE_CURSOR, limit: api.FILE_LIST_PAGE_SIZE },
+      { share: 'share-1', path: '', after: OPAQUE_CURSOR },
       expect.objectContaining({ csrf: 'csrf-user', signal: expect.any(AbortSignal) }),
     );
     fireEvent.click(pageButton('Files pagination', 'Previous page'));
