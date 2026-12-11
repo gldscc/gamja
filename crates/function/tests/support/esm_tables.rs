@@ -2,61 +2,83 @@
 
 use std::{
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 use bytes::Bytes;
 use contracts::{
-    slab::{CompactReport, ExtentPtr, SlabPort},
+    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
     table::{
         AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_PLATFORM_ITEM_BYTES, PartitionId,
+        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_PLATFORM_ITEM_BYTES,
+        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange,
         PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
-        PutItemReq, PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TablePort,
-        TransactId, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-        platform_specs::function_platform_table_specs,
+        PutItemReq, PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName,
+        TablePort, TableSchema, TransactId, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+        UpdateItemResp,
+        platform_specs::{ESM_BY_POLL_STATE_INDEX, function_platform_table_specs},
     },
 };
-use model::{Error, Result, cdc::Sketch, time::now_ms};
+use model::{
+    Error, Result,
+    cdc::Sketch,
+    fs::{atomic_write, read_bounded},
+    time::now_ms,
+};
 use table::engine::TableEngine;
 use volume::{Limits, Store, device::Group};
 
 const SHARD_COUNT: usize = 4;
 const SHARD_SIZE_BYTES: u64 = 32 * 1024 * 1024;
 
-struct InlineOnly;
-impl SlabPort for InlineOnly {
-    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-        unreachable!("platform metadata rows stay inline")
+/// File-backed extents keep large TableEngine rows readable after reopening the fixture.
+struct TestSlab(PathBuf);
+
+impl SlabPort for TestSlab {
+    fn put(&self, bytes: &[u8]) -> Result<ExtentPtr> {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).unwrap();
+        let slab_id = SlabId(u64::from_le_bytes(random).max(1));
+        atomic_write(&self.0.join(slab_id.to_string()), bytes, None)?;
+        Ok(ExtentPtr {
+            content_id: ContentId::from_bytes(bytes),
+            slab_id,
+            byte_offset: 0,
+            stored_len: bytes.len() as u32,
+            raw_len: bytes.len() as u32,
+            codec: Codec::Raw,
+            delta_base: None,
+        })
     }
-    fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        unreachable!("platform metadata rows stay inline")
+    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
+        chunks.iter().map(|(bytes, _)| self.put(bytes)).collect()
     }
     fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        unreachable!("platform metadata rows stay inline")
+        unreachable!("the fixture uses the point and batch extent APIs")
     }
     fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-        unreachable!("platform metadata rows stay inline")
+        unreachable!("the fixture uses the point and batch extent APIs")
     }
     fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-        unreachable!("platform metadata rows stay inline")
+        unreachable!("the fixture does not pin extents")
     }
-    fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
-        unreachable!("platform metadata rows stay inline")
+    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+        read_bounded(&self.0.join(ptr.slab_id.to_string()), ptr.raw_len as usize).map(Bytes::from)
     }
-    fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        unreachable!("platform metadata rows stay inline")
+    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+        ptrs.iter().map(|ptr| self.get(ptr)).collect()
     }
     fn release(&self, _: &ExtentPtr) -> Result<()> {
-        unreachable!("platform metadata rows stay inline")
+        // Keep extents available to older snapshots until the test directory is removed.
+        Ok(())
     }
     fn compact(&self) -> Result<CompactReport> {
-        unreachable!("platform metadata rows stay inline")
+        unreachable!("the fixture does not compact extents")
     }
 }
 
@@ -64,10 +86,13 @@ impl SlabPort for InlineOnly {
 pub(super) struct ShardedEsmTables {
     engines: Arc<[TableEngine; SHARD_COUNT]>,
     lose_next_put_ack: Arc<AtomicBool>,
+    pub(super) unprojected_discovery_queries: Arc<AtomicUsize>,
 }
 
 impl ShardedEsmTables {
     pub(super) fn open(dir: &Path, lose_next_put_ack: Arc<AtomicBool>) -> Self {
+        let slab = Arc::new(TestSlab(dir.join("slab")));
+        std::fs::create_dir_all(&slab.0).unwrap();
         let engines = std::array::from_fn(|shard| {
             let path = dir.join(format!("shard-{shard}.img"));
             let group = if path.exists() {
@@ -77,12 +102,13 @@ impl ShardedEsmTables {
             };
             TableEngine::new(
                 Arc::new(Store::new(group, Limits::default()).unwrap()),
-                Arc::new(InlineOnly),
+                slab.clone(),
             )
         });
         let tables = Self {
             engines: Arc::new(engines),
             lose_next_put_ack,
+            unprojected_discovery_queries: Arc::default(),
         };
         for (index, spec) in function_platform_table_specs().iter().enumerate() {
             let id = TableId(index as u64 + 1);
@@ -103,6 +129,28 @@ impl ShardedEsmTables {
 
     fn engine(&self, table: TableId) -> &TableEngine {
         &self.engines[(table.get() as usize - 1) % SHARD_COUNT]
+    }
+}
+
+impl PartitionDirectoryPort for ShardedEsmTables {
+    fn get_table_schema(&self, id: TableId) -> Result<TableSchema> {
+        PartitionDirectoryPort::get_table_schema(self.engine(id), id)
+    }
+
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        let index = function_platform_table_specs()
+            .iter()
+            .position(|spec| spec.name == name.as_str())
+            .ok_or(Error::NotFound)?;
+        self.get_table_schema(TableId(index as u64 + 1))
+    }
+
+    fn get_directory(&self, _: TableId) -> Result<PartitionDirectorySnapshot> {
+        unreachable!("the fixture addresses its shards directly")
+    }
+
+    fn route_key(&self, _: TableId, _: &[u8]) -> Result<PartitionRange> {
+        unreachable!("the fixture addresses its shards directly")
     }
 }
 
@@ -154,6 +202,12 @@ impl TablePort for ShardedEsmTables {
         self.engine(req.table_id).delete_item(req)
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        if req.index_name.as_deref() == Some(ESM_BY_POLL_STATE_INDEX)
+            && req.projection_expr.is_none()
+        {
+            self.unprojected_discovery_queries
+                .fetch_add(1, Ordering::SeqCst);
+        }
         self.engine(req.table_id).query(req)
     }
     fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {

@@ -7,9 +7,10 @@ use async_trait::async_trait;
 use contracts::{
     authz::{Partition, parse_arn},
     table::{
-        AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, PutItemReq, QueryReq,
-        ReturnValues, TransactWriteAction, TransactWriteReq,
-        platform_specs::ESM_BY_POLL_STATE_INDEX,
+        AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition,
+        MAX_PLATFORM_WIRE_FRAME_BYTES, PutItemReq, QueryReq, ReturnValues, TransactWriteAction,
+        TransactWriteReq,
+        platform_specs::{ESM_BY_POLL_STATE_INDEX, FUNCTION_ROW_PAYLOAD_ATTR},
     },
 };
 
@@ -20,6 +21,7 @@ use super::{
 };
 use crate::{
     FunctionError, FunctionResult,
+    aws::validation::MAX_ASYNC_PAYLOAD_BYTES,
     esm::{
         record::{
             EsmLease, EventSource, EventSourceMappingRecord, EventSourceMappingState,
@@ -35,7 +37,8 @@ const LEASE_OWNER_ATTR: &str = "lease_owner";
 const LEASE_EXPIRES_ATTR: &str = "lease_expires_at_ms";
 const PENDING_SCHEDULE_ATTR: &str = "pending_schedule_dispatch";
 const CLAIM_OWNER_ATTR: &str = "owner_uuid";
-const MAX_QUERY_LIMIT: usize = 512;
+// Budget for one schedule input per projected row, with room for row and frame overhead.
+const DISCOVERY_QUERY_LIMIT: usize = MAX_PLATFORM_WIRE_FRAME_BYTES / MAX_ASYNC_PAYLOAD_BYTES - 1;
 
 fn esm_pair_key(record: &EventSourceMappingRecord) -> FunctionResult<String> {
     let (source, mut target) = record.parsed_arns()?;
@@ -377,26 +380,33 @@ impl PlatformFunctionMetadataStore {
             key_condition,
             index_name: Some(ESM_BY_POLL_STATE_INDEX.into()),
             filter: None,
-            projection_expr: None,
+            projection_expr: Some(format!(
+                "namespace, uuid, {POLL_STATE_ATTR}, {FUNCTION_ROW_PAYLOAD_ATTR}, row_etag, {LEASE_OWNER_ATTR}, {LEASE_EXPIRES_ATTR}"
+            )),
             expr_attr_names: Default::default(),
             consistent_read: false,
             scan_index_forward: true,
-            limit: max_items.saturating_add(1).clamp(1, MAX_QUERY_LIMIT),
+            limit: max_items.saturating_add(1).clamp(1, DISCOVERY_QUERY_LIMIT),
             exclusive_start_key: None,
         };
         let mut items = Vec::new();
-        loop {
-            let page = self.client.tables().query(&query).map_err(service_error)?;
+        let has_more = 'pages: loop {
+            let page = match self.client.tables().query(&query) {
+                // The Table RPC reports an oversized frame as InvalidArgument.
+                // Retry this read with the same cursor and a smaller row budget.
+                Err(model::Error::InvalidArgument(_)) if query.limit > 1 => {
+                    query.limit /= 2;
+                    continue;
+                }
+                result => result.map_err(service_error)?,
+            };
             for item in page.items {
                 let decoded = decode_esm_row(item)?;
                 if decoded.row.record.state != EventSourceMappingState::Enabled {
                     continue;
                 }
                 if items.len() == max_items {
-                    return Ok(Page {
-                        items,
-                        has_more: true,
-                    });
+                    break 'pages true;
                 }
                 items.push(LeasedEventSourceMapping {
                     record: decoded.row.record,
@@ -404,13 +414,11 @@ impl PlatformFunctionMetadataStore {
                 });
             }
             let Some(cursor) = page.last_evaluated_key else {
-                return Ok(Page {
-                    items,
-                    has_more: false,
-                });
+                break false;
             };
             query.exclusive_start_key = Some(cursor);
-        }
+        };
+        Ok(Page { items, has_more })
     }
 
     fn acquire_or_renew_lease_sync(

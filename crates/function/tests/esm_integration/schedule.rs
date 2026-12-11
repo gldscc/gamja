@@ -1,12 +1,22 @@
 use super::*;
-use contracts::sqs::DURABLE_SEND_DEDUP_LIFETIME_MS;
+use contracts::{
+    sqs::DURABLE_SEND_DEDUP_LIFETIME_MS,
+    table::{
+        AttributeValue, KeyCondition, MAX_PLATFORM_WIRE_FRAME_BYTES, QueryReq,
+        platform_specs::{ESM_BY_POLL_STATE_INDEX, function_event_source_mappings_spec},
+    },
+};
 use function::esm::{
     EventSource, PollOutcome,
     schedule::{PendingScheduleDispatch, ScheduleEventSourcePoller, ScheduleSlotStore},
 };
 use model::time::{Clock, format_rfc3339_utc};
-use std::sync::atomic::AtomicU64;
+use std::{collections::BTreeSet, sync::atomic::AtomicU64};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
+use transport::{
+    ClientConfig, MultiplexServices, ServerConfig, ServerHandle, TableClient, TableServices,
+    start_multiplex,
+};
 
 const ARN: &str = "arn:gamja:scheduler:us-east-1:acme:schedule/minutely";
 const MINUTE_MS: u64 = 60_000;
@@ -27,8 +37,17 @@ impl FakeClock {
 }
 
 fn replica(service: &Arc<TestService>, owner: &str, clock: &Arc<FakeClock>) -> EsmSupervisor {
+    replica_with_interval(service, owner, clock, Duration::from_millis(15))
+}
+
+fn replica_with_interval(
+    service: &Arc<TestService>,
+    owner: &str,
+    clock: &Arc<FakeClock>,
+    interval: Duration,
+) -> EsmSupervisor {
     let mut config = EsmSupervisorConfig::from_gateway(owner.into(), 4);
-    config.reconcile_interval = Duration::from_millis(15);
+    config.reconcile_interval = interval;
     let poller =
         ScheduleEventSourcePoller::with_clock(Arc::clone(service), owner.into(), clock.clone());
     EsmSupervisor::spawn_with_clock(
@@ -194,6 +213,165 @@ async fn three_replicas_fire_once_per_minute_then_take_over_and_catch_up() {
     assert!(invocations.try_recv().is_err());
 }
 
+fn start_table_rpc(tables: Arc<esm_tables::ShardedEsmTables>) -> (ServerHandle, Arc<TableClient>) {
+    const TOKEN: &str = "esm-loopback-test-token-0123456789";
+    let mut config = ServerConfig::loopback(0, TOKEN);
+    config.io_worker_threads = Some(2);
+    config.max_workers = 16;
+    let services = TableServices::new(tables.clone())
+        .with_directory(tables.clone())
+        .with_platform_ensure(tables);
+    let server =
+        start_multiplex(config, MultiplexServices::default().with_table(services)).unwrap();
+    let client =
+        TableClient::platform_with_config(ClientConfig::new(server.address(), TOKEN)).unwrap();
+    (server, Arc::new(client))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervisor_recovers_large_pending_dispatches_over_platform_table_rpc() {
+    // Even the projected records alone exceed a full RPC page at this size.
+    const MAPPINGS: usize = 100;
+    const INPUT_BYTES: usize = 250 * 1024;
+    const HOUR_MS: u64 = 60 * MINUTE_MS;
+    const WAIT: Duration = Duration::from_secs(45);
+    const RECONCILE: Duration = Duration::from_secs(1);
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        Arc::new(esm_tables::ShardedEsmTables::open(
+            dir.path(),
+            Arc::default(),
+        ))
+    };
+    let (server, client) = start_table_rpc(open());
+    let store =
+        PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(client)).unwrap();
+    seed_function(&store, "scheduled").await;
+    let (tx, mut invocations) = mpsc::unbounded_channel();
+    let queue = Arc::new(ScheduleTestQueue::new(tx));
+    queue.reject_sends.store(true, Ordering::SeqCst);
+    let service = schedule_service(store, RuntimePolicyConfig::default(), queue.clone());
+    let detail = json!("x".repeat(INPUT_BYTES));
+    let mut starts = BTreeMap::new();
+    for index in 0..MAPPINGS {
+        let arn = format!("{ARN}-{index}");
+        let (status, body) =
+            create_schedule_with_arn(&service, &arn, "rate(1 hour)", json!({})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let uuid = body["UUID"].as_str().unwrap();
+        // The fixture's prepare records are inline. Grow the input through the point update.
+        let (status, body) = http_call(
+            &service,
+            Method::PUT,
+            &format!("{ESM_PATH}/{uuid}"),
+            "",
+            Some(json!({"Input": detail})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let mapping = service
+            .metadata()
+            .get_event_source_mapping(NS, uuid)
+            .await
+            .unwrap()
+            .unwrap();
+        let EventSource::Schedule(schedule) = mapping.source else {
+            panic!("expected schedule");
+        };
+        starts.insert(uuid.to_owned(), schedule.start_ms);
+    }
+    let now = starts.values().copied().max().unwrap() + HOUR_MS;
+    let clock = Arc::new(FakeClock(AtomicU64::new(now)));
+    let mut expected = BTreeSet::new();
+    for (uuid, start) in starts {
+        expected.insert(format!("{uuid}-{}", start + HOUR_MS));
+    }
+    let first = replica_with_interval(&service, "first", &clock, RECONCILE);
+    tokio::time::timeout(WAIT, async {
+        while queue.rejected.lock().len() < MAPPINGS {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("every worker must attempt its claimed dispatch");
+    assert_eq!(*queue.rejected.lock(), expected);
+    assert!(invocations.try_recv().is_err());
+    first.shutdown(Duration::ZERO).await;
+    drop(service);
+    server.shutdown().unwrap();
+
+    let tables = open();
+    let (server, client) = start_table_rpc(tables.clone());
+    let platform = PlatformTableClient::from_unified(client.clone());
+    let table_id = platform
+        .ensure_table(&function_event_source_mappings_spec())
+        .unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        client.query(&QueryReq {
+            table_id,
+            key_condition: KeyCondition {
+                expression: "#state = :enabled".into(),
+                expr_attr_names: [("#state".into(), "poll_state".into())].into(),
+                expr_attr_values: [(":enabled".into(), AttributeValue::S("Enabled".into()))].into(),
+            },
+            index_name: Some(ESM_BY_POLL_STATE_INDEX.into()),
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+            consistent_read: false,
+            scan_index_forward: true,
+            limit: MAPPINGS,
+            exclusive_start_key: None,
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(model::Error::InvalidArgument(message))
+        if message == format!("wire frame exceeds {MAX_PLATFORM_WIRE_FRAME_BYTES} byte limit")));
+
+    queue.reject_sends.store(false, Ordering::SeqCst);
+    clock.set(now + LEASE_MS);
+    let reopened = PlatformFunctionMetadataStore::new(platform).unwrap();
+    let service = schedule_service(reopened, RuntimePolicyConfig::default(), queue.clone());
+    let successor = replica_with_interval(&service, "successor", &clock, RECONCILE);
+    tokio::time::timeout(WAIT, async {
+        for _ in 0..MAPPINGS {
+            let event = invocations.recv().await.unwrap();
+            assert!(
+                expected.remove(&event.request_id),
+                "original dispatch, once"
+            );
+            let payload: Value = serde_json::from_str(&event.payload).unwrap();
+            assert_eq!(payload["detail"], detail);
+        }
+    })
+    .await
+    .expect("the successor must recover every pending dispatch");
+    successor.shutdown(WAIT).await;
+    let recovered = service
+        .metadata()
+        .list_enabled_event_source_mappings(None, MAPPINGS)
+        .await
+        .unwrap();
+    assert!(!recovered.has_more);
+    assert_eq!(recovered.items.len(), MAPPINGS);
+    assert!(
+        recovered
+            .items
+            .iter()
+            .all(|mapping| mapping.record.last_processing_result == ESM_RESULT_OK)
+    );
+    assert!(expected.is_empty());
+    assert_eq!(queue.accepted.lock().len(), MAPPINGS);
+    assert!(invocations.try_recv().is_err());
+    assert_eq!(
+        tables.unprojected_discovery_queries.load(Ordering::SeqCst),
+        1
+    );
+    server.shutdown().unwrap();
+}
+
 #[derive(Clone, Copy)]
 enum SendFault {
     Reject,
@@ -202,7 +380,9 @@ enum SendFault {
 
 struct ScheduleTestQueue {
     delivery: TestAsyncQueue,
-    accepted: Mutex<std::collections::BTreeSet<String>>,
+    accepted: Mutex<BTreeSet<String>>,
+    reject_sends: AtomicBool,
+    rejected: Mutex<BTreeSet<String>>,
     fault: Mutex<Option<SendFault>>,
 }
 
@@ -211,6 +391,8 @@ impl ScheduleTestQueue {
         Self {
             delivery: TestAsyncQueue(Some(tx)),
             accepted: Mutex::default(),
+            reject_sends: AtomicBool::default(),
+            rejected: Mutex::default(),
             fault: Mutex::default(),
         }
     }
@@ -262,6 +444,10 @@ impl AsyncInvocationQueue for ScheduleTestQueue {
         envelope: AsyncInvocationEnvelope,
         id: &str,
     ) -> FunctionResult<()> {
+        if self.reject_sends.load(Ordering::SeqCst) {
+            self.rejected.lock().insert(envelope.request_id);
+            return Err(FunctionError::Service("queue unavailable".into()));
+        }
         let fault = self.fault.lock().take();
         if matches!(fault, Some(SendFault::Reject)) {
             return Err(FunctionError::Service("send rejected".into()));
@@ -310,14 +496,23 @@ fn schedule_service(
 }
 
 async fn create_schedule(service: &Arc<TestService>, detail: Value) -> (StatusCode, Value) {
+    create_schedule_with_arn(service, ARN, "rate(1 minute)", detail).await
+}
+
+async fn create_schedule_with_arn(
+    service: &Arc<TestService>,
+    arn: &str,
+    expression: &str,
+    detail: Value,
+) -> (StatusCode, Value) {
     http_call(
         service,
         Method::POST,
         ESM_PATH,
         "",
         Some(json!({
-            "EventSourceArn": ARN, "FunctionName": "scheduled",
-            "ScheduleExpression": "rate(1 minute)", "Input": detail,
+            "EventSourceArn": arn, "FunctionName": "scheduled",
+            "ScheduleExpression": expression, "Input": detail,
         })),
     )
     .await
