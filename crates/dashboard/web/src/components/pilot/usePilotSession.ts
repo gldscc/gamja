@@ -10,9 +10,11 @@ import type {
   Tier2ApprovalMode,
 } from '@/lib/types';
 import {
+  appendBoundedPilotMessage,
   buildAnalyzePayload,
-  buildDerivedState,
   DEFAULT_CIRCUIT_BREAKER,
+  derivePrescriptionSnapshot,
+  deriveSuggestedChips,
   formatAnalyzePrescriptionText,
   formatPilotApiError,
   makePilotMessageId,
@@ -38,7 +40,6 @@ export function usePilotSession({
 }: PilotWidgetProps) {
   const [messages, setMessages] = React.useState<PilotMessage[]>([]);
   const [suggestedFromServer, setSuggestedFromServer] = React.useState<string[]>([]);
-  const [input, setInput] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [analyzing, setAnalyzing] = React.useState(false);
   const [tier2Mode, setTier2Mode] = React.useState<Tier2ApprovalMode>(() =>
@@ -86,6 +87,7 @@ export function usePilotSession({
   }, [autopilotStatus?.circuit_breaker]);
 
   React.useEffect(() => {
+    if (!open) return;
     scrollEndRef.current?.scrollIntoView?.({ behavior: 'smooth' });
   }, [messages, open]);
 
@@ -116,8 +118,13 @@ export function usePilotSession({
     if (!trimmed || busy) return;
 
     const token = promptReq.begin();
-    setMessages((prev) => [...prev, { id: makePilotMessageId('u'), role: 'user', text: trimmed }]);
-    setInput('');
+    setMessages((prev) =>
+      appendBoundedPilotMessage(prev, {
+        id: makePilotMessageId('u'),
+        role: 'user',
+        text: trimmed,
+      }),
+    );
     setBusy(true);
 
     try {
@@ -138,15 +145,14 @@ export function usePilotSession({
         auditSeq: reply.audit_seq ?? null,
         decisionStatus: reply.decision_status ?? null,
       };
-      setMessages((prev) => [...prev, assistantMsg]);
+      setMessages((prev) => appendBoundedPilotMessage(prev, assistantMsg));
       await refreshPrescriptions();
       if (!promptReq.isCurrent(token)) return;
       onAfterAction();
     } catch (err) {
       if (!promptReq.isCurrent(token)) return;
-      setMessages((prev) => [
-        ...prev,
-        {
+      setMessages((prev) =>
+        appendBoundedPilotMessage(prev, {
           id: makePilotMessageId('e'),
           role: 'assistant',
           text: formatPilotApiError(
@@ -154,8 +160,8 @@ export function usePilotSession({
             t('pilot.request_failed', undefined, locale),
             t('pilot.request_unavailable', undefined, locale),
           ),
-        },
-      ]);
+        }),
+      );
     } finally {
       if (promptReq.isCurrent(token)) {
         setBusy(false);
@@ -177,25 +183,23 @@ export function usePilotSession({
       if (!analyzeReq.isCurrent(token)) return;
       if (evalResult?.prescription) {
         const rx = evalResult.prescription;
-        setMessages((prev) => [
-          ...prev,
-          {
+        setMessages((prev) =>
+          appendBoundedPilotMessage(prev, {
             id: makePilotMessageId('d'),
             role: 'assistant',
             text: formatAnalyzePrescriptionText(rx),
             model: 'native-decision-engine',
             auditSeq: rx.audit_seq,
             decisionStatus: rx.status,
-          },
-        ]);
+          }),
+        );
       }
       setPrescriptionsOpen(true);
       onAfterAction();
     } catch (err) {
       if (!analyzeReq.isCurrent(token)) return;
-      setMessages((prev) => [
-        ...prev,
-        {
+      setMessages((prev) =>
+        appendBoundedPilotMessage(prev, {
           id: makePilotMessageId('de'),
           role: 'assistant',
           text: formatPilotApiError(
@@ -203,8 +207,8 @@ export function usePilotSession({
             t('pilot.native_failed', undefined, locale),
             t('pilot.native_unavailable', undefined, locale),
           ),
-        },
-      ]);
+        }),
+      );
     } finally {
       if (analyzeReq.isCurrent(token)) {
         setAnalyzing(false);
@@ -212,22 +216,32 @@ export function usePilotSession({
     }
   }
 
-  const derived = buildDerivedState(
-    autopilotStatus,
-    livePrescriptions,
-    prescriptionsOpen,
-    attachedTarget,
-    suggestedFromServer,
-    locale,
+  const prescriptionSnapshot = React.useMemo(
+    () =>
+      derivePrescriptionSnapshot(
+        autopilotStatus?.prescriptions,
+        livePrescriptions,
+        autopilotStatus?.cards,
+      ),
+    [autopilotStatus?.prescriptions, livePrescriptions, autopilotStatus?.cards],
+  );
+
+  const chipState = React.useMemo(
+    () =>
+      deriveSuggestedChips(
+        prescriptionSnapshot,
+        prescriptionsOpen,
+        attachedTarget,
+        suggestedFromServer,
+        locale,
+      ),
+    [prescriptionSnapshot, prescriptionsOpen, attachedTarget, suggestedFromServer, locale],
   );
 
   return {
-    isConnectedAndConfigured,
     messages,
     prescriptionsOpen,
     setPrescriptionsOpen,
-    input,
-    setInput,
     busy,
     analyzing,
     tier2Mode,
@@ -243,6 +257,7 @@ export function usePilotSession({
     openInspector,
     sendPrompt,
     handleRunAnalyze,
-    ...derived,
+    ...prescriptionSnapshot,
+    ...chipState,
   };
 }

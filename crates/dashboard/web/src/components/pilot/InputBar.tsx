@@ -5,26 +5,64 @@ import { Input } from '@/components/ui/input';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 
+export interface PilotDraftStore {
+  getSnapshot: () => string;
+  setValue: (next: string) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+export function createPilotDraftStore(initial = ''): PilotDraftStore {
+  let value = initial;
+  const listeners = new Set<() => void>();
+  return {
+    getSnapshot: () => value,
+    setValue: (next: string) => {
+      if (next === value) return;
+      value = next;
+      listeners.forEach((listener) => listener());
+    },
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
 interface InputBarProps {
+  draftStore: PilotDraftStore;
   suggestedChips: string[];
-  input: string;
   disabled: boolean;
   locale: Locale;
-  onInputChange: (value: string) => void;
   onSendPrompt: (text: string) => void;
 }
 
-export function InputBar({
+export const InputBar = React.memo(function InputBar({
+  draftStore,
   suggestedChips,
-  input,
   disabled,
   locale,
-  onInputChange,
   onSendPrompt,
 }: InputBarProps) {
+  const input = React.useSyncExternalStore(
+    draftStore.subscribe,
+    draftStore.getSnapshot,
+    draftStore.getSnapshot,
+  );
+
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    onSendPrompt(input);
+    const trimmed = input.trim();
+    if (!trimmed || disabled) return;
+    draftStore.setValue('');
+    onSendPrompt(trimmed);
+  }
+
+  function handleChipClick(chip: string) {
+    if (disabled) return;
+    draftStore.setValue('');
+    onSendPrompt(chip);
   }
 
   return (
@@ -35,7 +73,7 @@ export function InputBar({
             key={chip}
             type="button"
             disabled={disabled}
-            onClick={() => onSendPrompt(chip)}
+            onClick={() => handleChipClick(chip)}
             className="group inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs text-muted transition-gamja-fast hover:text-ink disabled:opacity-50"
           >
             <CornerDownRight className="h-3 w-3 text-subtle transition-gamja-fast group-hover:translate-x-0.5 group-hover:text-ink" />
@@ -47,7 +85,7 @@ export function InputBar({
       <form onSubmit={handleSubmit} className="flex items-center gap-2">
         <Input
           value={input}
-          onChange={(e) => onInputChange(e.target.value)}
+          onChange={(e) => draftStore.setValue(e.target.value)}
           placeholder={t('autopilot.ask_placeholder', undefined, locale)}
           aria-label={t('autopilot.ask_submit', undefined, locale)}
           disabled={disabled}
@@ -64,4 +102,4 @@ export function InputBar({
       </form>
     </div>
   );
-}
+});
