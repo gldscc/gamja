@@ -514,14 +514,14 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
     fetchMock.mockResolvedValueOnce(makeJsonResponse({ session: { id: 'up-1' }, parts: [], next_part: null }));
     await uploadCommand(
       { csrf: 'csrf-u', kind: 'objects', share: 'ml-data', path: 'a.txt' },
-      'init',
+      'begin',
       { size: 3 },
     );
     expect(fetchMock).toHaveBeenLastCalledWith(
       '/console/api/user/uploads/command',
       expect.objectContaining({
         body: JSON.stringify({
-          operation: 'init',
+          operation: 'begin',
           kind: 'bucket',
           share: 'ml-data',
           path: 'a.txt',

@@ -69,7 +69,7 @@ function deferred<T>() {
 const SAMPLE_SESSION: UploadSession = {
   id: 'sess-1',
   path: 'archive.tar',
-  status: 'active',
+  status: 'open',
   part_bytes: 1024,
   expires_at: 1_900_000_000,
   source: {

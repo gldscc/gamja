@@ -131,12 +131,22 @@ export interface UploadSource {
   content_type: string;
 }
 
+export const UPLOAD_SESSION_STATUSES = [
+  'open',
+  'completing',
+  'done',
+  'failed',
+  'aborting',
+] as const;
+
+export type UploadSessionStatus = (typeof UPLOAD_SESSION_STATUSES)[number];
+
 export interface UploadSession {
   id: string;
   path: string;
-  status: 'active' | 'completing' | 'done' | 'failed' | string;
+  status: UploadSessionStatus;
   part_bytes: number;
-  expires_at: number;
+  expires_at: number | null;
   source: UploadSource;
 }
 

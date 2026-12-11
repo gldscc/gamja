@@ -108,9 +108,11 @@ export function uploadFile(
   });
 }
 
+export type UploadCommandOperation = 'begin' | 'status' | 'complete' | 'abort' | 'list';
+
 export function uploadCommand<T = UploadStatusResponse>(
   ctx: UploadContext,
-  operation: string,
+  operation: UploadCommandOperation,
   extra: Record<string, unknown> = {},
   options: RequestOptions = {},
 ): Promise<T> {
@@ -125,8 +127,8 @@ export function uploadCommand<T = UploadStatusResponse>(
     },
     ctx.csrf,
     {
-      ...options,
       timeoutMs: operation === 'complete' ? 600_000 : 12_000,
+      ...options,
     },
   );
 }

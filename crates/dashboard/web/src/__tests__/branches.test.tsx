@@ -1293,7 +1293,7 @@ describe('Browser request scopes reject invalid and superseded time-travel selec
     const session: UploadSession = {
       id: 'pending-1',
       path: 'nested/pending.bin',
-      status: 'active',
+      status: 'open',
       part_bytes: 1024,
       expires_at: 1700000001000,
       source: { name: 'pending.bin', size: 512, modified: 0, fingerprint: 'fp', content_type: 'application/octet-stream' },

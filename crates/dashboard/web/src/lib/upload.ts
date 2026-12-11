@@ -1,14 +1,153 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { sendUploadPart, uploadCommand, type UploadContext } from './api';
-import type { UploadSession, UploadSource, UploadStatusResponse } from './types';
+import type {
+  UploadSession,
+  UploadSessionStatus,
+  UploadSource,
+  UploadStatusResponse,
+} from './types';
 
 const HASH_CHUNK_BYTES = 1024 * 1024;
+export const DEFAULT_COMPLETION_POLL_INTERVAL_MS = 1_000;
+export const DEFAULT_COMPLETION_WAIT_TIMEOUT_MS = 60_000;
 
 export class SourceMismatchError extends Error {
   constructor(message = 'Select the original file.') {
     super(message);
     this.name = 'SourceMismatchError';
   }
+}
+
+export type UploadSessionErrorCode = 'failed' | 'aborting' | 'unexpected_open';
+
+export class UploadSessionError extends Error {
+  readonly code: UploadSessionErrorCode;
+  readonly session: UploadSession;
+
+  constructor(code: UploadSessionErrorCode, session: UploadSession, message: string) {
+    super(message);
+    this.name = 'UploadSessionError';
+    this.code = code;
+    this.session = session;
+  }
+}
+
+export class UploadPublicationPendingError extends Error {
+  readonly session: UploadSession;
+
+  constructor(
+    session: UploadSession,
+    message = 'Publication is still in progress. Refresh later to verify completion.',
+  ) {
+    super(message);
+    this.name = 'UploadPublicationPendingError';
+    this.session = session;
+  }
+}
+
+export interface UploadSessionPhaseInfo {
+  status: UploadSessionStatus;
+  label: string;
+  toneState: 'open' | 'pending' | 'ready' | 'error' | 'degraded';
+  canResume: boolean;
+  canDiscard: boolean;
+  canRefresh: boolean;
+}
+
+export function assertUploadSessionStatus(status: unknown): UploadSessionStatus {
+  switch (status) {
+    case 'open':
+    case 'completing':
+    case 'done':
+    case 'failed':
+    case 'aborting':
+      return status;
+    default:
+      throw new Error(`Unexpected upload session status: ${String(status)}`);
+  }
+}
+
+export function describeUploadSessionPhase(status: UploadSessionStatus): UploadSessionPhaseInfo {
+  const checked = assertUploadSessionStatus(status);
+  switch (checked) {
+    case 'open':
+      return {
+        status: checked,
+        label: 'Open',
+        toneState: 'open',
+        canResume: true,
+        canDiscard: true,
+        canRefresh: false,
+      };
+    case 'completing':
+      return {
+        status: checked,
+        label: 'Publishing',
+        toneState: 'pending',
+        canResume: false,
+        canDiscard: false,
+        canRefresh: true,
+      };
+    case 'done':
+      return {
+        status: checked,
+        label: 'Complete',
+        toneState: 'ready',
+        canResume: false,
+        canDiscard: false,
+        canRefresh: true,
+      };
+    case 'failed':
+      return {
+        status: checked,
+        label: 'Failed',
+        toneState: 'error',
+        canResume: false,
+        canDiscard: true,
+        canRefresh: false,
+      };
+    case 'aborting':
+      return {
+        status: checked,
+        label: 'Discarding',
+        toneState: 'degraded',
+        canResume: false,
+        canDiscard: false,
+        canRefresh: true,
+      };
+    default: {
+      const exhaustive: never = checked;
+      throw new Error(`Unexpected upload session status: ${String(exhaustive)}`);
+    }
+  }
+}
+
+function createAbortError(signal?: AbortSignal): unknown {
+  if (signal?.reason instanceof DOMException && signal.reason.name === 'AbortError') {
+    return signal.reason;
+  }
+  if (signal?.reason !== undefined && (signal.reason as { name?: unknown })?.name !== 'AbortError') {
+    return signal.reason;
+  }
+  return new DOMException('Upload canceled', 'AbortError');
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(createAbortError(signal));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function base64(bytes: Uint8Array): string {
@@ -49,7 +188,7 @@ export async function hashRange(
       hash.update(chunk);
       full?.update(chunk);
       onRead?.(offset + chunk.length);
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await waitWithSignal(0, signal);
     }
     return hash.digest();
   } finally {
@@ -83,17 +222,112 @@ export async function computeSourceFingerprint(
   }
 }
 
+export interface MonitorPublicationOptions {
+  signal?: AbortSignal;
+  onProgress?: (ratio: number, statusText: string) => void;
+  pollIntervalMs?: number;
+  completionTimeoutMs?: number;
+  waitBeforeFirstPoll?: boolean;
+}
+
+export async function monitorUploadPublication(
+  ctx: UploadContext,
+  initialSession: UploadSession,
+  {
+    signal,
+    onProgress,
+    pollIntervalMs = DEFAULT_COMPLETION_POLL_INTERVAL_MS,
+    completionTimeoutMs = DEFAULT_COMPLETION_WAIT_TIMEOUT_MS,
+    waitBeforeFirstPoll = false,
+  }: MonitorPublicationOptions = {},
+): Promise<UploadSession> {
+  const intervalMs = Math.max(1, pollIntervalMs);
+  const timeoutMs = Math.max(0, completionTimeoutMs);
+  const deadline = Date.now() + timeoutMs;
+  let latestSession = initialSession;
+  let shouldWait = waitBeforeFirstPoll;
+
+  for (;;) {
+    signal?.throwIfAborted();
+    if (shouldWait) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new UploadPublicationPendingError(latestSession);
+      }
+      await waitWithSignal(Math.min(intervalMs, remaining), signal);
+    }
+    shouldWait = true;
+
+    const remainingForRequest = deadline - Date.now();
+    const state = await uploadCommand<UploadStatusResponse>(
+      ctx,
+      'status',
+      { id: latestSession.id },
+      {
+        signal,
+        timeoutMs: Math.max(1, Math.min(12_000, remainingForRequest > 0 ? remainingForRequest : 12_000)),
+      },
+    );
+    latestSession = state.session;
+    const status = assertUploadSessionStatus(latestSession.status);
+
+    switch (status) {
+      case 'done':
+        onProgress?.(1, 'Upload complete');
+        return latestSession;
+      case 'failed':
+        throw new UploadSessionError(
+          'failed',
+          latestSession,
+          'Publication failed. Refresh and review this upload.',
+        );
+      case 'aborting':
+        throw new UploadSessionError(
+          'aborting',
+          latestSession,
+          'Upload is being discarded. Refresh and start a new upload if needed.',
+        );
+      case 'open':
+        throw new UploadSessionError(
+          'unexpected_open',
+          latestSession,
+          'Upload returned to open state during publication. Refresh and review this upload.',
+        );
+      case 'completing': {
+        onProgress?.(1, 'Verifying and publishing');
+        if (deadline - Date.now() <= 0) {
+          throw new UploadPublicationPendingError(latestSession);
+        }
+        break;
+      }
+      default: {
+        const exhaustive: never = status;
+        throw new Error(`Unexpected upload session status: ${String(exhaustive)}`);
+      }
+    }
+  }
+}
+
 export interface TransferOptions {
   session?: UploadSession;
   expectedVersion?: string | null;
   signal?: AbortSignal;
   onProgress?: (ratio: number, statusText: string) => void;
+  pollIntervalMs?: number;
+  completionTimeoutMs?: number;
 }
 
 export async function resumableUpload(
   ctx: UploadContext,
   file: File,
-  { session: initialSession, expectedVersion, signal, onProgress }: TransferOptions = {},
+  {
+    session: initialSession,
+    expectedVersion,
+    signal,
+    onProgress,
+    pollIntervalMs,
+    completionTimeoutMs,
+  }: TransferOptions = {},
 ): Promise<UploadSession> {
   const selected = await computeSourceFingerprint(file, signal);
   let session = initialSession;
@@ -124,9 +358,39 @@ export async function resumableUpload(
       { id: session.id, after_part: after },
       { signal },
     );
-    if (page.session.status === 'done') {
-      onProgress?.(1, 'Upload complete');
-      return session;
+    session = page.session;
+    const status = assertUploadSessionStatus(session.status);
+    switch (status) {
+      case 'done':
+        onProgress?.(1, 'Upload complete');
+        return session;
+      case 'completing':
+        onProgress?.(1, 'Verifying and publishing');
+        return monitorUploadPublication(ctx, session, {
+          signal,
+          onProgress,
+          pollIntervalMs,
+          completionTimeoutMs,
+          waitBeforeFirstPoll: true,
+        });
+      case 'failed':
+        throw new UploadSessionError(
+          'failed',
+          session,
+          'Publication failed. Refresh and review this upload.',
+        );
+      case 'aborting':
+        throw new UploadSessionError(
+          'aborting',
+          session,
+          'Upload is being discarded. Refresh and start a new upload if needed.',
+        );
+      case 'open':
+        break;
+      default: {
+        const exhaustive: never = status;
+        throw new Error(`Unexpected upload session status: ${String(exhaustive)}`);
+      }
     }
     for (const part of page.parts) {
       parts.set(part.number, part);
@@ -173,17 +437,13 @@ export async function resumableUpload(
       { id: session.id, sha256: base64(full.digest()) },
       { signal },
     );
-    for (;;) {
-      signal?.throwIfAborted();
-      const state = await uploadCommand(ctx, 'status', { id: session.id }, { signal });
-      if (state.session.status === 'done') break;
-      if (state.session.status === 'failed') {
-        throw new Error('Publication failed. Refresh and review this upload.');
-      }
-      await new Promise<void>((resolve) => setTimeout(resolve, 1000));
-    }
-    onProgress?.(1, 'Upload complete');
-    return session;
+    return await monitorUploadPublication(ctx, session, {
+      signal,
+      onProgress,
+      pollIntervalMs,
+      completionTimeoutMs,
+      waitBeforeFirstPoll: false,
+    });
   } finally {
     full.destroy();
   }

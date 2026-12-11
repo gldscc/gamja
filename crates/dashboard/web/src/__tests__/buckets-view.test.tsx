@@ -45,7 +45,7 @@ function pendingSession(id: string, path: string): UploadSession {
   return {
     id,
     path,
-    status: 'active',
+    status: 'open',
     part_bytes: 1024,
     expires_at: 1_900_000_000,
     source: { name: path, size: 4, modified: 0, fingerprint: 'abc', content_type: 'text/plain' },
@@ -439,7 +439,7 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
           {
             id: 'up-pending-1',
             path: 'big-model.bin',
-            status: 'active',
+            status: 'open',
             part_bytes: 1024,
             expires_at: 1_900_000_000,
             source: { name: 'big-model.bin', size: 2048, modified: 1_700_000_000, fingerprint: 'abc' },

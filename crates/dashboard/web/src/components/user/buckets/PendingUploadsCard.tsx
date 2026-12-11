@@ -1,9 +1,10 @@
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { RowActions } from '@/components/shared/RowActions';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
 import type { CursorResource } from '@/hooks/useCursorPage';
 import * as React from 'react';
-import { Trash2, UploadCloud } from 'lucide-react';
+import { RefreshCw, Trash2, UploadCloud } from 'lucide-react';
 import { t } from '@/lib/i18n';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -16,6 +17,7 @@ import {
 } from '@/components/ui/table';
 import { byteText } from '@/lib/format';
 import type { Locale, UploadListResponse, UploadSession } from '@/lib/types';
+import { describeUploadSessionPhase } from '@/lib/upload';
 
 export interface PendingUploadsCardProps {
   resource: CursorResource<UploadListResponse>;
@@ -82,13 +84,16 @@ export function PendingUploadsCard({
             resumeTargetRef.current = null;
             if (uploadBusy || !file || !targetId) return;
             const session = pendingUploads.find((sess) => sess.id === targetId);
-            if (session) void onUploadFile(file, session);
+            if (session && describeUploadSessionPhase(session.status).canResume) {
+              void onUploadFile(file, session);
+            }
           }}
         />
         <Table>
           <TableHeader>
             <TableRow>
               <TableHead>{t('buckets.col_destination')}</TableHead>
+              <TableHead>{t('common.status')}</TableHead>
               <TableHead>{t('user.col_size')}</TableHead>
               <TableHead className="text-right">{t('detail.actions')}</TableHead>
             </TableRow>
@@ -96,7 +101,7 @@ export function PendingUploadsCard({
           <TableBody>
             {pendingUploads.length === 0 ? (
               <TableStateRow
-                colSpan={3}
+                colSpan={4}
                 subject={subject}
                 loading={loading}
                 error={error}
@@ -108,39 +113,55 @@ export function PendingUploadsCard({
                 onRetry={onRetry}
               />
             ) : (
-              pendingUploads.map((sess) => (
-                <TableRow key={sess.id}>
-                  <TableCell className="font-code text-xs">{sess.path}</TableCell>
-                  <TableCell className="text-xs tabular-nums">
-                    {byteText(sess.source.size)}
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <RowActions
-                      rowLabel={sess.path}
-                      inline={[
-                        {
-                          label: t('op.resume'),
-                          ariaLabel: t('buckets.resume_upload_aria', { path: sess.path }),
-                          icon: UploadCloud,
-                          disabled: uploadBusy,
-                          onClick: () => {
-                            resumeTargetRef.current = sess.id;
-                            resumeInputRef.current?.click();
-                          },
-                        },
-                        {
-                          label: t('op.discard'),
-                          ariaLabel: t('buckets.discard_upload_aria', { path: sess.path }),
-                          icon: Trash2,
-                          disabled: uploadBusy,
-                          danger: true,
-                          onClick: () => void onDiscardUpload(sess),
-                        },
-                      ]}
-                    />
-                  </TableCell>
-                </TableRow>
-              ))
+              pendingUploads.map((sess) => {
+                const phase = describeUploadSessionPhase(sess.status);
+                const actions = [];
+                if (phase.canResume) {
+                  actions.push({
+                    label: t('op.resume'),
+                    ariaLabel: t('buckets.resume_upload_aria', { path: sess.path }),
+                    icon: UploadCloud,
+                    disabled: uploadBusy,
+                    onClick: () => {
+                      resumeTargetRef.current = sess.id;
+                      resumeInputRef.current?.click();
+                    },
+                  });
+                }
+                if (phase.canRefresh) {
+                  actions.push({
+                    label: t('nav.refresh'),
+                    ariaLabel: `${t('nav.refresh')} ${sess.path}`,
+                    icon: RefreshCw,
+                    disabled: loading,
+                    onClick: onRetry,
+                  });
+                }
+                if (phase.canDiscard) {
+                  actions.push({
+                    label: t('op.discard'),
+                    ariaLabel: t('buckets.discard_upload_aria', { path: sess.path }),
+                    icon: Trash2,
+                    disabled: uploadBusy,
+                    danger: true,
+                    onClick: () => void onDiscardUpload(sess),
+                  });
+                }
+                return (
+                  <TableRow key={sess.id}>
+                    <TableCell className="font-code text-xs">{sess.path}</TableCell>
+                    <TableCell>
+                      <StatusLabel state={phase.toneState} label={phase.label} />
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      {byteText(sess.source.size)}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <RowActions rowLabel={sess.path} inline={actions} />
+                    </TableCell>
+                  </TableRow>
+                );
+              })
             )}
           </TableBody>
         </Table>
