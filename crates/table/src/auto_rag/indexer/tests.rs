@@ -168,8 +168,13 @@ fn payload_allocations(item: &Item) -> [(usize, usize); 2] {
 
 impl PartialAckTarget {
     fn new(policy: &AutoRagPolicy, partial_on_batch: Option<usize>) -> Result<Self> {
+        let schema = default_rag_table_schema(TableId(910), policy)?;
+        Self::with_schema(&schema, partial_on_batch)
+    }
+
+    fn with_schema(schema: &TableSchema, partial_on_batch: Option<usize>) -> Result<Self> {
         let table = MemTable::new();
-        table.create_table(&default_rag_table_schema(TableId(910), policy)?)?;
+        table.create_table(schema)?;
         Ok(Self {
             table,
             partial_on_batch,
@@ -792,6 +797,38 @@ fn exact_match_recovers_missing_and_extra_rows_in_sparse_and_dense_modes() -> Re
         assert_eq!(target.batch_sizes.lock().len(), writes_before);
         assert!(embedder.take_embedded_texts().is_empty());
 
+        // A sibling from the same source chunk can have valid metadata and payload at the wrong slot.
+        assert_ne!(
+            expected_rows[0]["chunk_hash"],
+            expected_rows[1]["chunk_hash"]
+        );
+        assert_eq!(
+            expected_rows[0]["source_chunk_hash"],
+            expected_rows[1]["source_chunk_hash"]
+        );
+        target.table.put_item(&PutItemReq {
+            table_id: schema.id,
+            item: stale_row_from(&expected_rows[1], &chunk_sort_key(0), 0),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        let recovered_sibling = indexer.index_object(reindex_req)?;
+        assert_eq!(recovered_sibling.indexed_chunks, 1);
+        assert_eq!(
+            recovered_sibling.record.chunk_item_keys,
+            fresh.record.chunk_item_keys
+        );
+        assert_eq!(
+            batch::query_object_items(&target, &schema, &pk)?,
+            expected_rows
+        );
+        if dense_dim.is_some() {
+            let AttributeValue::S(first_body) = &expected_rows[0]["body"] else {
+                panic!("expected a text chunk body");
+            };
+            assert_eq!(embedder.take_embedded_texts(), [first_body.as_str()]);
+        }
+
         // 2. Extra stale row sharing the same source_chunk_hash: must delete stale row cleanly.
         let stale_sk = chunk_sort_key(total + 5);
         target.table.put_item(&PutItemReq {
@@ -883,6 +920,99 @@ fn exact_match_recovers_missing_and_extra_rows_in_sparse_and_dense_modes() -> Re
             assert!(embedder.take_embedded_texts().is_empty());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn exact_match_repairs_corrupted_body_without_reusing_its_vector() -> Result<()> {
+    let policy = recovery_policy(Some(4))?;
+    let chunks = exact_chunks(2);
+    let req = exact_chunk_request(&policy, &chunks);
+    let target = PartialAckTarget::new(&policy, None)?;
+    let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
+    let pk = object_partition_key(req.bucket, req.object_key);
+    let embedder = CountingDenseEmbedder::new(4);
+    let indexer = AutoRagIndexer::new(&target, &embedder, FastCdcParams::default());
+
+    let fresh = indexer.index_object(req)?;
+    let expected_rows = batch::query_object_items(&target, &schema, &pk)?;
+    embedder.take_embedded_texts();
+    assert_ne!(expected_rows[0]["emb"], expected_rows[1]["emb"]);
+
+    let mut corrupted = expected_rows[0].clone();
+    corrupted.insert("body".into(), expected_rows[1]["body"].clone());
+    target.table.put_item(&PutItemReq {
+        table_id: schema.id,
+        item: corrupted,
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+
+    let repaired = indexer.index_object(IndexObjectRequest {
+        prev_record: Some(&fresh.record),
+        ..req
+    })?;
+    assert_eq!(repaired.indexed_chunks, 1);
+    assert_eq!(repaired.skipped_unchanged_chunks, 1);
+    let repaired_rows = batch::query_object_items(&target, &schema, &pk)?;
+    assert_eq!(repaired_rows[1]["emb"], expected_rows[1]["emb"]);
+    assert_eq!(repaired_rows, expected_rows);
+    assert_eq!(
+        embedder.take_embedded_texts(),
+        ["Distinct document chunk 0."]
+    );
+    Ok(())
+}
+
+#[test]
+fn exact_match_skips_adjacent_identical_source_chunks_with_vector_body() -> Result<()> {
+    let mut policy = recovery_policy(Some(4))?;
+    policy.sparse_bm25 = false;
+    policy.sparse_index_name = None;
+    let mut schema = default_rag_table_schema(TableId(910), &policy)?;
+    schema.vector_indexes[0].vector_attr = "body".into();
+    let target = PartialAckTarget::with_schema(&schema, None)?;
+    let chunks = [
+        b"Repeated source chunk.".to_vec(),
+        b"Repeated source chunk.".to_vec(),
+    ];
+    let req = exact_chunk_request(&policy, &chunks);
+    let pk = object_partition_key(req.bucket, req.object_key);
+    let cdc = FastCdcParams::default();
+    let embedder = CountingDenseEmbedder::new(4);
+
+    let fresh = AutoRagIndexer::new(&target, &embedder, cdc).index_object(req)?;
+    assert_eq!(fresh.indexed_chunks, 2);
+    assert_eq!(fresh.record.source_chunk_hashes.len(), 2);
+    assert_eq!(
+        fresh.record.source_chunk_hashes[0],
+        fresh.record.source_chunk_hashes[1]
+    );
+    assert_eq!(embedder.take_embedded_texts(), ["Repeated source chunk."]);
+    let expected_rows = batch::query_object_items(&target, &schema, &pk)?;
+    assert!(
+        expected_rows
+            .iter()
+            .all(|row| matches!(row.get("body"), Some(AttributeValue::V(_))))
+    );
+    let writes_before = target.batch_sizes.lock().len();
+
+    let unchanged =
+        AutoRagIndexer::new(&target, &NoopEmbedder, cdc).index_object(IndexObjectRequest {
+            prev_record: Some(&fresh.record),
+            ..req
+        })?;
+    assert_eq!(unchanged.indexed_chunks, 0);
+    assert_eq!(unchanged.skipped_unchanged_chunks, 2);
+    assert_eq!(
+        unchanged.record.chunk_item_keys,
+        fresh.record.chunk_item_keys
+    );
+    assert_eq!(target.batch_sizes.lock().len(), writes_before);
+    assert_eq!(
+        batch::query_object_items(&target, &schema, &pk)?,
+        expected_rows
+    );
     Ok(())
 }
 

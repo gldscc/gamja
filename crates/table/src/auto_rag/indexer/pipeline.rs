@@ -43,8 +43,9 @@ impl AutoRagIndexer<'_> {
         let pk = object_partition_key(req.bucket, req.object_key);
         let existing_items = query_object_items(self.target, &schema, &pk)?;
 
+        let mut planned = plan_chunks(&req, &source_chunks);
         if diff_res.exact_match
-            && fast_path_matches_target(&req, &attrs, &pk, &source_chunks, &existing_items)
+            && fast_path_matches_target(&req, &attrs, &pk, &planned, &existing_items)
         {
             let chunk_item_keys = req
                 .prev_record
@@ -57,18 +58,9 @@ impl AutoRagIndexer<'_> {
             });
         }
 
-        let (by_sk, by_body) = index_existing_items(
-            existing_items,
-            &attrs.sk_attr,
-            &attrs.body_attr,
-            attrs.vec_attr_dim.as_ref(),
-        );
-        let (mut planned, skipped_unchanged_chunks) = plan_chunks(ChunkPlanInput {
-            req: &req,
-            source_chunks: &source_chunks,
-            by_body: &by_body,
-            requires_dense_emb: attrs.vec_attr_dim.is_some(),
-        });
+        let (by_sk, by_body) = index_existing_items(existing_items, &attrs, &planned);
+        let skipped_unchanged_chunks =
+            reuse_cached_chunks(&mut planned, &by_body, attrs.vec_attr_dim.is_some());
         drop(by_body);
         if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
             populate_missing_embeddings(
@@ -173,20 +165,13 @@ fn build_chunk_record(
     }
 }
 
-struct ChunkPlanInput<'a, 'src> {
-    req: &'a IndexObjectRequest<'a>,
-    source_chunks: &'src [SourceChunk<'src>],
-    by_body: &'a HashMap<Rc<String>, Option<Rc<Vec<f32>>>>,
-    requires_dense_emb: bool,
-}
-
-fn plan_chunks<'src>(input: ChunkPlanInput<'_, 'src>) -> (Vec<PlannedChunk<'src>>, u64) {
-    let req = input.req;
+fn plan_chunks<'src>(
+    req: &IndexObjectRequest<'_>,
+    source_chunks: &'src [SourceChunk<'_>],
+) -> Vec<PlannedChunk<'src>> {
     let format = ContentFormat::detect(req.content_type, req.object_key);
     let mut planned = Vec::new();
-    let mut skipped_unchanged_chunks = 0u64;
-
-    for src in input.source_chunks {
+    for src in source_chunks {
         let src_hash = src.blake3_hex.as_str();
         if chunker::is_likely_binary(src.bytes) {
             continue;
@@ -201,25 +186,33 @@ fn plan_chunks<'src>(input: ChunkPlanInput<'_, 'src>) -> (Vec<PlannedChunk<'src>
             req.policy.chunk_overlap,
         );
         for tc in chunks {
-            let chunk_hash = Rc::new(diff::blake3_hex(tc.text.as_bytes()));
-            let (text, cached_emb) =
-                if let Some((cached_body, emb)) = input.by_body.get_key_value(&tc.text) {
-                    if !input.requires_dense_emb || emb.is_some() {
-                        skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
-                    }
-                    (Rc::clone(cached_body), emb.clone())
-                } else {
-                    (Rc::new(tc.text), None)
-                };
             planned.push(PlannedChunk {
-                text,
-                chunk_hash,
+                chunk_hash: Rc::new(diff::blake3_hex(tc.text.as_bytes())),
+                text: Rc::new(tc.text),
                 source_chunk_hash: src_hash,
-                cached_emb,
+                cached_emb: None,
             });
         }
     }
-    (planned, skipped_unchanged_chunks)
+    planned
+}
+
+fn reuse_cached_chunks(
+    planned: &mut [PlannedChunk<'_>],
+    by_body: &CachedBodies,
+    requires_dense_emb: bool,
+) -> u64 {
+    let mut skipped_unchanged_chunks = 0;
+    for chunk in planned {
+        if let Some((body, emb)) = by_body.get_key_value(&chunk.text) {
+            chunk.text = Rc::clone(body);
+            chunk.cached_emb = emb.clone();
+            if !requires_dense_emb || emb.is_some() {
+                skipped_unchanged_chunks += 1;
+            }
+        }
+    }
+    skipped_unchanged_chunks
 }
 
 fn expected_item_attr_count(attrs: &ResolvedRagTableAttrs, writes_body: bool) -> usize {
@@ -274,11 +267,11 @@ fn fast_path_matches_target(
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
     pk: &str,
-    source_chunks: &[SourceChunk<'_>],
+    planned: &[PlannedChunk<'_>],
     existing_items: &[Item],
 ) -> bool {
     let Some(prev) = req.prev_record else {
-        return source_chunks.is_empty() && existing_items.is_empty();
+        return planned.is_empty() && existing_items.is_empty();
     };
     if prev.policy_id != req.policy.policy_id
         || prev.bucket != req.bucket
@@ -287,11 +280,8 @@ fn fast_path_matches_target(
         return false;
     }
 
-    let expected_len = prev.chunk_item_keys.len();
-    if expected_len == 0 {
-        return source_chunks.is_empty() && existing_items.is_empty();
-    }
-    if existing_items.len() != expected_len {
+    let expected_len = planned.len();
+    if prev.chunk_item_keys.len() != expected_len || existing_items.len() != expected_len {
         return false;
     }
     if !prev
@@ -313,7 +303,7 @@ fn fast_path_matches_target(
             || attrs.vec_attr_dim.as_ref().is_some_and(|(v, _)| v == attr)
     };
 
-    let mut source_hashes_by_slot: Vec<Option<&str>> = vec![None; expected_len];
+    let mut seen_slots = vec![false; expected_len];
     for item in existing_items {
         if item.len() != expected_attr_count {
             return false;
@@ -324,9 +314,11 @@ fn fast_path_matches_target(
         let Some(idx) = parse_chunk_slot(sk, &prev.chunk_item_keys) else {
             return false;
         };
-        if source_hashes_by_slot[idx].is_some() {
+        if seen_slots[idx] {
             return false;
         }
+        seen_slots[idx] = true;
+        let expected = &planned[idx];
         if !payload_overrides(&attrs.pk_attr)
             && !matches!(item.get(&attrs.pk_attr), Some(AttributeValue::S(v)) if v == pk)
         {
@@ -358,23 +350,16 @@ fn fast_path_matches_target(
         {
             return false;
         }
-        if writes_body {
-            let Some(AttributeValue::S(body)) = item.get(&attrs.body_attr) else {
-                return false;
-            };
-            if body.trim().is_empty() {
-                return false;
-            }
-            if !payload_overrides("chunk_hash")
-                && !matches!(
-                    item.get("chunk_hash"),
-                    Some(AttributeValue::S(h)) if *h == diff::blake3_hex(body.as_bytes())
-                )
-            {
-                return false;
-            }
-        } else if !payload_overrides("chunk_hash")
-            && !matches!(item.get("chunk_hash"), Some(AttributeValue::S(h)) if !h.is_empty())
+        if writes_body
+            && !matches!(item.get(&attrs.body_attr), Some(AttributeValue::S(body)) if body == &*expected.text)
+        {
+            return false;
+        }
+        if !payload_overrides("chunk_hash") && !has_chunk_hash(item, &expected.chunk_hash) {
+            return false;
+        }
+        if !payload_overrides("source_chunk_hash")
+            && !matches!(item.get("source_chunk_hash"), Some(AttributeValue::S(h)) if h == expected.source_chunk_hash)
         {
             return false;
         }
@@ -386,65 +371,45 @@ fn fast_path_matches_target(
         {
             return false;
         }
-        let slot_src_hash = if !payload_overrides("source_chunk_hash") {
-            let Some(AttributeValue::S(h)) = item.get("source_chunk_hash") else {
-                return false;
-            };
-            h.as_str()
-        } else {
-            ""
-        };
-        source_hashes_by_slot[idx] = Some(slot_src_hash);
-    }
-
-    if !payload_overrides("source_chunk_hash") {
-        let mut slot_idx = 0usize;
-        for src in source_chunks {
-            let produces_chunks = !chunker::is_likely_binary(src.bytes)
-                && std::str::from_utf8(src.bytes).is_ok_and(|t| !t.trim().is_empty());
-            if !produces_chunks {
-                continue;
-            }
-            let mut matched = 0usize;
-            while slot_idx < expected_len
-                && source_hashes_by_slot[slot_idx] == Some(src.blake3_hex.as_str())
-            {
-                slot_idx += 1;
-                matched += 1;
-            }
-            if matched == 0 {
-                return false;
-            }
-        }
-        if slot_idx != expected_len {
-            return false;
-        }
     }
 
     true
 }
 
-type ExistingIndexMaps = (
-    BTreeMap<String, ExistingItem>,
-    HashMap<Rc<String>, Option<Rc<Vec<f32>>>>,
-);
+fn has_chunk_hash(item: &Item, expected_hash: &str) -> bool {
+    matches!(item.get("chunk_hash"), Some(AttributeValue::S(hash)) if hash == expected_hash)
+}
+
+type CachedBodies = HashMap<Rc<String>, Option<Rc<Vec<f32>>>>;
 
 fn index_existing_items(
     items: Vec<Item>,
-    sk_attr: &str,
-    body_attr: &str,
-    vec_attr_dim: Option<&(String, usize)>,
-) -> ExistingIndexMaps {
+    attrs: &ResolvedRagTableAttrs,
+    planned: &[PlannedChunk<'_>],
+) -> (BTreeMap<String, ExistingItem>, CachedBodies) {
+    // A row may move to another slot after editing. Reuse payloads by exact planned
+    // text only when the stored chunk hash also identifies that text.
+    let expected_hashes_by_body: HashMap<_, _> = planned
+        .iter()
+        .map(|chunk| (chunk.text.as_str(), chunk.chunk_hash.as_str()))
+        .collect();
     let mut by_sk = BTreeMap::new();
-    let mut by_body: HashMap<Rc<String>, Option<Rc<Vec<f32>>>> = HashMap::new();
+    let mut by_body = CachedBodies::new();
 
     for item in items {
-        let Some(AttributeValue::S(sk)) = item.get(sk_attr) else {
+        let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
             continue;
         };
         let sk = sk.clone();
-        let existing = ExistingItem::new(item, body_attr, vec_attr_dim);
-        if let Some(body) = &existing.body {
+        let body_matches_plan = matches!(
+            item.get(&attrs.body_attr),
+            Some(AttributeValue::S(body)) if expected_hashes_by_body
+                .get(body.as_str())
+                .is_some_and(|hash| has_chunk_hash(&item, hash))
+        );
+        let vec_attr_dim = attrs.vec_attr_dim.as_ref();
+        let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);
+        if body_matches_plan && let Some(body) = &existing.body {
             let emb = existing
                 .emb
                 .as_ref()
