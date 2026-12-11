@@ -17,6 +17,10 @@ import sys
 from deploy import MANIFEST, REQUIRED_BINARIES
 
 ROOT = Path(__file__).resolve().parents[2]
+# Feature-unification build-only crate (`scripts/ci/workspace_hack.py`): included in every
+# non-empty CI compile/clippy scope so narrowed `-p` builds resolve identical third-party
+# features to full `main` `--workspace` builds; never scheduled as a test package.
+WORKSPACE_HACK_PACKAGE = "workspace-hack"
 # Workspace-wide inputs: a change to any of them selects every workspace crate (local loops and
 # the CI scope alike), because each one can change how every crate compiles or lints.
 WORKSPACE_TRIGGER_FILES = frozenset({
@@ -32,11 +36,16 @@ WORKSPACE_TRIGGER_FILES = frozenset({
     ".github/workflows/ci.yml",
     "scripts/ci/affected.py",
     "scripts/ci/pipeline.py",
+    "scripts/ci/workspace_hack.py",
+    "scripts/ci/workspace_hack_host.py",
     "scripts/ci/timings.json",
     "scripts/ci/run.sh",
     "scripts/ci/seccomp_profile.py",
     "scripts/ci/smoke_edge.sh",
 })
+# Every file in the synthetic crate can affect the shared compile graph, not only its
+# generated manifest. Treat it as a workspace input before filtering out its test units.
+WORKSPACE_TRIGGER_PREFIXES = ("crates/workspace-hack/",)
 # The feature-isolated console audit (#717) runs when `gamja-console` is in the affected closure
 # or the audit script itself changed (#976).
 CONSOLE_PACKAGE = "gamja-console"
@@ -181,7 +190,9 @@ def compute_affected(
     all_names = sorted(pkg_by_name)
     workspace_fallback = (
         not changed_only
-        and any(path in WORKSPACE_TRIGGER_FILES or (ci and path.startswith(CI_WORKSPACE_TRIGGER_PREFIXES))
+        and any(path in WORKSPACE_TRIGGER_FILES
+                or path.startswith(WORKSPACE_TRIGGER_PREFIXES)
+                or (ci and path.startswith(CI_WORKSPACE_TRIGGER_PREFIXES))
                 for path in changed_files)
     )
 
@@ -239,13 +250,14 @@ def ci_scope(changed_files: list[str], metadata: dict, *, full: bool = False) ->
     )
     full = full or fallback
     all_set = set(all_names)
-    rust_packages = set(all_names if full else affected)
+    testable_all = all_set - {WORKSPACE_HACK_PACKAGE}
+    rust_packages = set(testable_all if full else (set(affected) - {WORKSPACE_HACK_PACKAGE}))
     gate_hits = [
         spec for prefix, spec in NON_RUST_GATE_PREFIX_INPUTS.items()
         if any(p.startswith(prefix) for p in changed_files)
     ]
     gates = {gate for gate, _ in gate_hits}
-    runtime_test_packages = {pkg for _, pkgs in gate_hits for pkg in pkgs if pkg in all_set}
+    runtime_test_packages = {pkg for _, pkgs in gate_hits for pkg in pkgs if pkg in testable_all}
     packages = rust_packages | runtime_test_packages
     test_packages = packages | (spawn_test_packages(rust_packages) & all_set)
     binaries = [
@@ -260,6 +272,11 @@ def ci_scope(changed_files: list[str], metadata: dict, *, full: bool = False) ->
     if hotpath:
         fixed.add("metrics")
     build = test_packages | spawn_build_packages(test_packages) | {BINARY_PACKAGES[b] for b in binaries}
+    if build and WORKSPACE_HACK_PACKAGE in all_set:
+        build.add(WORKSPACE_HACK_PACKAGE)
+    clippy_packages = set(rust_packages)
+    if clippy_packages and not full and WORKSPACE_HACK_PACKAGE in all_set:
+        clippy_packages.add(WORKSPACE_HACK_PACKAGE)
     console = full or CONSOLE_PACKAGE in rust_packages or CONSOLE_AUDIT_SCRIPT in changed_files
     smoke = full or any(p.startswith(SMOKE_PREFIXES) or p == "scripts/ci/smoke_edge.sh" for p in changed_files)
     lint = full or bool(rust_packages) or console or smoke
@@ -267,7 +284,7 @@ def ci_scope(changed_files: list[str], metadata: dict, *, full: bool = False) ->
         "full": full,
         "packages": sorted(packages),
         "test_packages": sorted(test_packages),
-        "clippy_packages": sorted(rust_packages),
+        "clippy_packages": sorted(clippy_packages),
         "build_packages": sorted(build & all_set),
         "fixed_units": sorted(fixed),
         "deploy_binaries": sorted(binaries),
