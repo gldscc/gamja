@@ -10,6 +10,7 @@ mod rpc;
 
 pub(crate) use platform::authorize_table_schema_peer;
 pub(crate) use platform_ids::table_id_conflicts_total;
+pub(crate) use rpc::reconcile_all_table_schema_publications;
 
 use crate::{
     api::{

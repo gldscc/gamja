@@ -8,6 +8,7 @@ use self::controller_bootstrap::{
 };
 use super::{
     admin::AgentAdminService,
+    microstore_routing::MicroStoreTableRouter,
     slab::SlabPlane,
     tree::{HeartbeatTarget, TreeSyncState},
 };
@@ -272,6 +273,7 @@ pub(super) struct ControllerLoopContext<'a> {
     pub(super) admin: &'a Arc<AgentAdminService>,
     pub(super) tree_state: &'a Arc<TreeSyncState>,
     pub(super) slab_plane: &'a Arc<SlabPlane>,
+    pub(super) table_router: &'a Arc<MicroStoreTableRouter>,
     pub(super) replication: &'a Option<Arc<ReplicationCluster>>,
     pub(super) quota: &'a Arc<super::quota::AgentQuotaRuntime>,
     pub(super) shield: &'a Arc<super::shield::AgentShieldRuntime>,

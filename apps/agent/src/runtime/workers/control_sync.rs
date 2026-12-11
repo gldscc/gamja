@@ -1,6 +1,6 @@
 use super::super::{
-    admin::AgentAdminService, quota::AgentQuotaRuntime, shield::AgentShieldRuntime,
-    slab::SlabPlane, tree::TreeSyncState,
+    admin::AgentAdminService, microstore_routing::MicroStoreTableRouter, quota::AgentQuotaRuntime,
+    shield::AgentShieldRuntime, slab::SlabPlane, tree::TreeSyncState,
 };
 use contracts::controller::ControlDomainRevisions;
 use gateway_kit::{ShutdownSignal, WaitOutcome};
@@ -12,7 +12,7 @@ use std::{
     },
     time::Duration,
 };
-use transport::{ControllerClient, SharedClusterMap};
+use transport::{ControllerClient, DescribeTableRequest, SharedClusterMap, TableSplitPort};
 
 /// Initial per-domain sync completion flags seeded from agent startup bootstrap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -125,6 +125,7 @@ pub(super) struct LiveControlSyncBackend {
     pub(super) admin: Arc<AgentAdminService>,
     pub(super) tree_state: Arc<TreeSyncState>,
     pub(super) slab_plane: Arc<SlabPlane>,
+    pub(super) table_router: Arc<MicroStoreTableRouter>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
     pub(super) shield: Arc<AgentShieldRuntime>,
     pub(super) cluster_map: SharedClusterMap,
@@ -137,6 +138,7 @@ impl ControlSyncBackend for LiveControlSyncBackend {
             &self.cluster_map,
             &self.tree_state,
             &self.slab_plane,
+            &self.table_router,
         )
     }
 
@@ -158,12 +160,13 @@ impl ControlSyncBackend for LiveControlSyncBackend {
 }
 
 /// One non-blocking incremental `/v1/ctrl/watch-delta` sync of the shared [`SharedClusterMap`],
-/// then apply the locally materialized topology.
+/// then apply the locally materialized topology and reconcile any lagging local user table schemas.
 pub(super) fn sync_topology_from_cluster_map(
     controller: &ControllerClient,
     cluster_map: &SharedClusterMap,
     tree_state: &TreeSyncState,
     slab_plane: &SlabPlane,
+    table_router: &MicroStoreTableRouter,
 ) -> bool {
     if cluster_map.sync(controller, 0).is_err() {
         return false;
@@ -177,7 +180,62 @@ pub(super) fn sync_topology_from_cluster_map(
         Some(&view.unavailable_replicas),
         view.revision,
     );
-    true
+    sync_local_table_schemas(controller, table_router)
+}
+
+/// Reconcile locally hosted writable user tables against the controller's committed catalog so
+/// a newly promoted primary or restarted agent converges even if a push RPC was missed.
+pub(super) fn sync_local_table_schemas(
+    controller: &ControllerClient,
+    table_router: &MicroStoreTableRouter,
+) -> bool {
+    let local_tables = match table_router.list_writable_user_tables() {
+        Ok(tables) => tables,
+        Err(_) => return false,
+    };
+    if local_tables.is_empty() {
+        return true;
+    }
+    let mut all_ok = true;
+    for local in local_tables {
+        let req = DescribeTableRequest {
+            table_id: Some(local.id),
+            table_name: None,
+        };
+        match controller.describe_table(&req) {
+            Ok(reply)
+                if reply.schema.incarnation == local.incarnation
+                    && reply.schema.schema_version > local.schema_version =>
+            {
+                if let Err(err) = table_router.sync_table_schema(&reply.schema) {
+                    model::log::warn(
+                        "gamja-agent",
+                        "failed to reconcile local table schema revision",
+                        &[
+                            model::log::Field::display("table_id", &local.id),
+                            model::log::Field::u64("local_version", local.schema_version),
+                            model::log::Field::u64("remote_version", reply.schema.schema_version),
+                            model::log::Field::display("error", &err),
+                        ],
+                    );
+                    all_ok = false;
+                }
+            }
+            Ok(_) | Err(model::Error::NotFound) => {}
+            Err(err) => {
+                model::log::warn(
+                    "gamja-agent",
+                    "failed to fetch authoritative table schema from controller",
+                    &[
+                        model::log::Field::display("table_id", &local.id),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+                all_ok = false;
+            }
+        }
+    }
+    all_ok
 }
 
 pub(super) struct ControlSyncLoopContext<B: ControlSyncBackend> {

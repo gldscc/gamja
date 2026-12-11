@@ -239,6 +239,24 @@ impl MicroStoreTableRouter {
         Ok(all)
     }
 
+    /// Lists locally hosted non-platform user tables on writable (non-follower) shards.
+    pub fn list_writable_user_tables(&self) -> Result<Vec<TableSchema>> {
+        let mut all = Vec::new();
+        for shard in self.router.healthy_shards() {
+            let eng = self.resolve_shard_engine(&shard)?;
+            if eng.runtime.is_follower() {
+                continue;
+            }
+            all.extend(
+                eng.list_tables()?
+                    .into_iter()
+                    .filter(|s| !s.is_platform_managed()),
+            );
+        }
+        all.sort_unstable_by_key(|s| s.id);
+        Ok(all)
+    }
+
     pub fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
         self.engine_for_table(table_id)?.get_table_schema(table_id)
     }

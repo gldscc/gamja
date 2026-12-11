@@ -352,6 +352,7 @@ impl TableEngine {
 
     fn purge_table_caches(&self, table_id: TableId) {
         self.ops.remove(&table_id);
+        self.clear_cdc_reclaim_cursor(table_id);
         self.vector_registry.purge_table(table_id);
         self.cold_runtime.invalidate_table(table_id);
     }

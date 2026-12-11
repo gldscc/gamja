@@ -1,5 +1,6 @@
 mod reclaim;
 
+pub use self::reclaim::CdcReclaimStep;
 use self::reclaim::scan_cdc_after_snap;
 use crate::{
     engine::{

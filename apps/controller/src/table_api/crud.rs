@@ -4,8 +4,8 @@ use super::{
     platform::{authorize_table_schema_peer, require_table_schema_peer},
     platform_ids::MAX_ALLOCATION_ATTEMPTS,
     rpc::{
-        drop_schema_on_partition_primaries, resolve_group_primary_client, resolve_table_schema,
-        sync_schema_to_partition_primaries,
+        drop_schema_on_partition_primaries, reconcile_table_schema_publication,
+        resolve_group_primary_client, resolve_table_schema, sync_schema_to_partition_primaries,
     },
 };
 use crate::{
@@ -190,6 +190,14 @@ pub(super) fn handle_update_table_schema(
     if let Err(err) = committed.into_result() {
         return error_response(err);
     }
+    if consensus
+        .store()
+        .get_table_schema_publication(req.table_id)
+        .is_some()
+        && let Err(err) = reconcile_table_schema_publication(consensus, req.table_id)
+    {
+        return propose_error_response(err);
+    }
     let schema = match resolve_table_schema(consensus, Some(req.table_id), None) {
         Ok(s) => s,
         Err(err) => return error_response(err),
@@ -199,9 +207,6 @@ pub(super) fn handle_update_table_schema(
         Ok(None) => return error_response(Error::NotFound),
         Err(err) => return error_response(err),
     };
-    if let Err(err) = sync_schema_to_partition_primaries(consensus, &directory, &schema) {
-        return error_response(err);
-    }
     ok_json(&DescribeTableReply { schema, directory })
 }
 

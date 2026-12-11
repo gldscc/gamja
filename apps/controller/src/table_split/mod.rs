@@ -205,6 +205,19 @@ pub(crate) fn execute_split_partition(
     let current_dir = store
         .get_partition_directory(req.table_id)?
         .ok_or(Error::NotFound)?;
+    if let Some(pub_rec) = store.get_table_schema_publication(req.table_id) {
+        return Err(Error::Conflict(
+            format!(
+                "table {} has pending schema publication at version {}",
+                req.table_id, pub_rec.target_schema.schema_version
+            )
+            .into(),
+        )
+        .into());
+    }
+    let schema = store
+        .get_table_by_id(req.table_id)?
+        .ok_or(Error::NotFound)?;
     if let Some(expected) = req.expected_epoch
         && current_dir.epoch != expected
     {
@@ -261,6 +274,7 @@ pub(crate) fn execute_split_partition(
         owner_token: op_id,
         table_id: req.table_id,
         expected_epoch: current_dir.epoch,
+        expected_schema_version: schema.schema_version,
         source_partition: source_range.clone(),
         source_group_id: source_group.group_id,
         source_leader_replica: source_group.leader_replica,
@@ -277,8 +291,9 @@ pub(crate) fn execute_split_partition(
     })?;
     begin_outcome.into_result()?;
 
-    // 1. Warm copy: sync schema and stream upper-half snapshot [split_key, end_key).
+    // 1. Warm copy: ensure source & targets match the fenced schema revision, then stream upper half.
     let prepare_res = (|| -> std::result::Result<(), ProposeError> {
+        source_client.sync_table_schema(&schema)?;
         for client in &target_clients {
             client.sync_table_schema(&schema)?;
         }

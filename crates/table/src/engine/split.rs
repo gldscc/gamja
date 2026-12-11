@@ -209,6 +209,13 @@ impl TableEngine {
             if existing.key_schema != parsed.schema.key_schema {
                 return Err(TableConflict::ImportSchemaMismatch.into());
             }
+            if existing.schema_version < parsed.schema.schema_version {
+                self.sync_table_schema_revision(&parsed.schema)?;
+            } else if existing.schema_version > parsed.schema.schema_version
+                || existing.stream_specification != parsed.schema.stream_specification
+            {
+                return Err(TableConflict::ImportSchemaMismatch.into());
+            }
         } else {
             self.create_table(&parsed.schema)?;
         }

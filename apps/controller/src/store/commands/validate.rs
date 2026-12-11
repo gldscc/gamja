@@ -169,6 +169,19 @@ impl ControllerCommand {
                     }
                 }
             }
+            Self::CompleteTableSchemaPublication {
+                table_id,
+                schema_version,
+                expected_directory_epoch,
+            } => {
+                table_id.validate().map_err(map_invalid_arg)?;
+                if *schema_version == 0 || *expected_directory_epoch == 0 {
+                    return Err(invalid_domain_arg(
+                        "complete_table_schema_publication requires nonzero schema_version and directory epoch",
+                    ));
+                }
+                Ok(())
+            }
             Self::DeleteTable { .. } => Ok(()),
             Self::ReservePlatformTableIds { records, .. } => {
                 validate_platform_table_id_batch(records).map_err(map_invalid_arg)

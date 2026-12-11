@@ -35,6 +35,8 @@ macro_rules! ok_stub {
 struct TblState {
     pks: Vec<Vec<u8>>,
     synced: Vec<TableId>,
+    schemas: BTreeMap<TableId, TableSchema>,
+    cdc_emitted: Vec<(TableId, String)>,
     dropped: Vec<TableId>,
     find_median_calls: usize,
     export_calls: usize,
@@ -45,6 +47,9 @@ struct TblState {
     purge_pages_remaining: usize,
     compactions: Vec<CompactVectorsReq>,
     fail_seal_tables: BTreeSet<TableId>,
+    fail_sync_schema_tables: BTreeSet<TableId>,
+    on_find_median: Option<Box<dyn FnMut() + Send>>,
+    on_export: Option<Box<dyn FnMut() + Send>>,
     epoch: u64,
     owner_token: u64,
     retired_op_watermark: u64,
@@ -55,8 +60,21 @@ struct TblState {
 struct MockTableAgent(Mutex<TblState>);
 
 impl TablePort for MockTableAgent {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        let mut g = self.0.lock();
+        if g.schemas
+            .get(&req.table_id)
+            .is_some_and(TableSchema::stream_enabled)
+        {
+            let pk = match req.item.get("pk") {
+                Some(AttributeValue::S(s)) => s.clone(),
+                _ => String::new(),
+            };
+            g.cdc_emitted.push((req.table_id, pk));
+        }
+        Ok(PutItemResp { attributes: None })
+    }
     ok_stub! {
-        fn put_item(&PutItemReq) -> PutItemResp = PutItemResp { attributes: None };
         fn get_item(&GetItemReq) -> GetItemResp = GetItemResp { item: None };
         fn update_item(&UpdateItemReq) -> UpdateItemResp = UpdateItemResp { attributes: None };
         fn delete_item(&DeleteItemReq) -> DeleteItemResp = DeleteItemResp { attributes: None };
@@ -92,8 +110,15 @@ impl TableSplitPort for MockTableAgent {
         start: &[u8],
         end: Option<&[u8]>,
     ) -> Result<Option<Vec<u8>>> {
-        let mut g = self.0.lock();
-        g.find_median_calls += 1;
+        let mut hook = {
+            let mut g = self.0.lock();
+            g.find_median_calls += 1;
+            g.on_find_median.take()
+        };
+        if let Some(ref mut cb) = hook {
+            cb();
+        }
+        let g = self.0.lock();
         let sorted: Vec<_> = g
             .pks
             .iter()
@@ -116,7 +141,14 @@ impl TableSplitPort for MockTableAgent {
         after: Option<&[u8]>,
         _: usize,
     ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-        self.0.lock().export_calls += 1;
+        let mut hook = {
+            let mut g = self.0.lock();
+            g.export_calls += 1;
+            g.on_export.take()
+        };
+        if let Some(ref mut cb) = hook {
+            cb();
+        }
         if after.is_none() {
             Ok((b"MOCKSNAP-1".to_vec(), Some(b"cursor-1".to_vec())))
         } else {
@@ -299,7 +331,14 @@ impl TableSplitPort for MockTableAgent {
         })
     }
     fn sync_table_schema(&self, s: &TableSchema) -> Result<()> {
-        self.0.lock().synced.push(s.id);
+        let mut g = self.0.lock();
+        if g.fail_sync_schema_tables.contains(&s.id) {
+            return Err(Error::Io(std::io::Error::other(
+                "simulated primary schema sync failure",
+            )));
+        }
+        g.synced.push(s.id);
+        g.schemas.insert(s.id, s.clone());
         Ok(())
     }
     fn drop_table_schema(&self, id: TableId) -> Result<()> {
@@ -638,6 +677,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
         owner_token: 701,
         table_id: t613,
         expected_epoch: 1,
+        expected_schema_version: 0,
         source_partition: part_a.clone(),
         source_group_id: part_a.group_id,
         source_leader_replica: src_grp_a.leader_replica,
@@ -750,6 +790,7 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
         owner_token: 702,
         table_id: t614,
         expected_epoch: 1,
+        expected_schema_version: 0,
         source_partition: part_b.clone(),
         source_group_id: part_b.group_id,
         source_leader_replica: src_grp_b.leader_replica,
@@ -835,6 +876,7 @@ fn delayed_first_source_seal_rejected_after_leader_abort_and_complete() -> Resul
         owner_token: 710,
         table_id: t615,
         expected_epoch: 1,
+        expected_schema_version: 0,
         source_partition: part.clone(),
         source_group_id: part.group_id,
         source_leader_replica: src_grp.leader_replica,
@@ -924,6 +966,7 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
         owner_token: 801,
         table_id: t616,
         expected_epoch: 1,
+        expected_schema_version: 0,
         source_partition: part.clone(),
         source_group_id: part.group_id,
         source_leader_replica: src_grp.leader_replica,
@@ -1090,6 +1133,7 @@ fn reconcile_sweep_completes_independent_table_when_earlier_table_fails() -> Res
         owner_token: 901,
         table_id: tid_a,
         expected_epoch: 1,
+        expected_schema_version: 0,
         source_partition: part_a.clone(),
         source_group_id: part_a.group_id,
         source_leader_replica: r1,
@@ -1115,6 +1159,7 @@ fn reconcile_sweep_completes_independent_table_when_earlier_table_fails() -> Res
         owner_token: 902,
         table_id: tid_b,
         expected_epoch: 1,
+        expected_schema_version: 0,
         source_partition: part_b.clone(),
         source_group_id: part_b.group_id,
         source_leader_replica: r2,
@@ -1283,6 +1328,7 @@ fn reconcile_sweep_table_scoped_seal_failure_completes_sibling_table_on_same_age
         owner_token: 912,
         table_id: tid_b,
         expected_epoch: 1,
+        expected_schema_version: 0,
         source_partition: part_b.clone(),
         source_group_id: part_b.group_id,
         source_leader_replica: r1,
@@ -1344,6 +1390,7 @@ fn reconcile_sweep_table_scoped_seal_failure_completes_sibling_table_on_same_age
         owner_token: 911,
         table_id: tid_a,
         expected_epoch: 1,
+        expected_schema_version: 0,
         source_partition: part_a.clone(),
         source_group_id: part_a.group_id,
         source_leader_replica: r1,
@@ -1407,6 +1454,330 @@ fn reconcile_sweep_table_scoped_seal_failure_completes_sibling_table_on_same_age
     assert_eq!(
         m1.0.lock().table_fences.get(&tid_a).cloned(),
         Some((0, 911, Some((vec![], None))))
+    );
+
+    let _ = (srv1.shutdown(), srv2.shutdown());
+    node.shutdown()
+}
+
+#[test]
+fn schema_publication_recovers_across_partial_fanout_and_controller_restart() -> Result<()> {
+    use gamja_controller::store::ControllerCommand;
+    use transport::control::UpdateTableSchemaRequest;
+
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_manual_reconcile_cluster(dir.path(), "schema-pub-recovery")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let restart_cfg = cfg.clone();
+    let node = ControllerNode::start(cfg)?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let (r1, r2) = (replica_id(1), replica_id(2));
+    let (m1, srv1) = spawn_table_agent(&admin, &seeds, "agent-1", r1)?;
+    let (m2, srv2) = spawn_table_agent(&admin, &seeds, "agent-2", r2)?;
+
+    reserve_id_floor(&node, 701)?;
+    let created = admin.create_table(&CreateTableRequest {
+        spec: sample_spec("multi_part_stream_recovery"),
+        initial_partitions: 1,
+    })?;
+    let tid = created.schema.id;
+    let split = admin.split_partition(&SplitPartitionRequest {
+        table_id: tid,
+        partition_id: created.directory.partitions[0].id,
+        split_key: Some(b"m".to_vec()),
+        expected_epoch: Some(1),
+    })?;
+    assert_eq!(split.directory.partitions.len(), 2);
+    assert_ne!(
+        split.directory.partitions[0].group_id,
+        split.directory.partitions[1].group_id
+    );
+    assert_eq!(m1.0.lock().schemas.get(&tid).unwrap().schema_version, 0);
+    assert_eq!(m2.0.lock().schemas.get(&tid).unwrap().schema_version, 0);
+
+    // Part A: Partial fan-out failure (m2 fails sync_table_schema while m1 succeeds).
+    m2.0.lock().fail_sync_schema_tables.insert(tid);
+    let enable_req = UpdateTableSchemaRequest {
+        table_id: tid,
+        expected_schema_version: 0,
+        update: TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::NewAndOldImages),
+            label_ms: 1_700_000_001_000,
+        }),
+    };
+    assert!(admin.update_table_schema(&enable_req).is_err());
+
+    // Catalog MUST NOT report streams enabled while m2 still runs v0; pending pub is durable.
+    let described = admin.describe_table(&DescribeTableRequest {
+        table_id: Some(tid),
+        table_name: None,
+    })?;
+    assert_eq!(described.schema.schema_version, 0);
+    assert!(!described.schema.stream_enabled());
+    let pending = node
+        .store()
+        .get_table_schema_publication(tid)
+        .expect("pending schema publication must remain durable after partial fan-out");
+    assert_eq!(pending.target_schema.schema_version, 1);
+    assert_eq!(m2.0.lock().schemas.get(&tid).unwrap().schema_version, 0);
+
+    // Recover m2 with NO client retry: autonomous failover reconciler converges all primaries.
+    m2.0.lock().fail_sync_schema_tables.remove(&tid);
+    gamja_controller::failover::reconcile_once(node.consensus())?;
+    assert!(node.store().get_table_schema_publication(tid).is_none());
+    let described = admin.describe_table(&DescribeTableRequest {
+        table_id: Some(tid),
+        table_name: None,
+    })?;
+    assert_eq!(described.schema.schema_version, 1);
+    assert!(described.schema.stream_enabled());
+    assert_eq!(m1.0.lock().schemas.get(&tid).unwrap().schema_version, 1);
+    assert_eq!(m2.0.lock().schemas.get(&tid).unwrap().schema_version, 1);
+
+    let put_pk = |agent: &Arc<MockTableAgent>, pk: &str| -> Result<()> {
+        agent.put_item(&PutItemReq {
+            table_id: tid,
+            item: BTreeMap::from([
+                ("pk".into(), AttributeValue::S(pk.into())),
+                ("sk".into(), AttributeValue::N("1".into())),
+            ]),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        Ok(())
+    };
+    put_pk(&m1, "p1-after-partial")?;
+    put_pk(&m2, "p2-after-partial")?;
+    assert_eq!(
+        m1.0.lock().cdc_emitted,
+        vec![(tid, "p1-after-partial".to_owned())]
+    );
+    assert_eq!(
+        m2.0.lock().cdc_emitted,
+        vec![(tid, "p2-after-partial".to_owned())]
+    );
+
+    // Part B: Controller restart right after Raft commit of UpdateTableSchema before fan-out.
+    // First disable streams cleanly (v1 -> v2) so we can test re-enabling (v2 -> v3) across crash.
+    let disabled = admin.update_table_schema(&UpdateTableSchemaRequest {
+        table_id: tid,
+        expected_schema_version: 1,
+        update: TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+            enabled: false,
+            view_type: None,
+            label_ms: 0,
+        }),
+    })?;
+    assert_eq!(disabled.schema.schema_version, 2);
+    assert!(!disabled.schema.stream_enabled());
+    m1.0.lock().cdc_emitted.clear();
+    m2.0.lock().cdc_emitted.clear();
+
+    // Commit UpdateTableSchema (v2 -> v3 enable) in Raft, then shut down controller before fan-out.
+    node.consensus()
+        .propose(ControllerCommand::UpdateTableSchema {
+            table_id: tid,
+            expected_schema_version: 2,
+            update: TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+                enabled: true,
+                view_type: Some(StreamViewType::NewImage),
+                label_ms: 1_700_000_002_000,
+            }),
+        })
+        .unwrap()
+        .into_result()?;
+    assert!(node.store().get_table_schema_publication(tid).is_some());
+    assert_eq!(m1.0.lock().schemas.get(&tid).unwrap().schema_version, 2);
+    assert_eq!(m2.0.lock().schemas.get(&tid).unwrap().schema_version, 2);
+
+    node.shutdown()?;
+    let node2 = ControllerNode::start(restart_cfg)?;
+    let admin2 = mk_admin(seeds, &init)?;
+    // Restarted controller reloads the durable pending publication without reporting v3 active yet.
+    assert_eq!(
+        node2
+            .store()
+            .get_table_schema_publication(tid)
+            .expect("pending publication must survive controller restart")
+            .target_schema
+            .schema_version,
+        3
+    );
+    let before_reconcile = admin2.describe_table(&DescribeTableRequest {
+        table_id: Some(tid),
+        table_name: None,
+    })?;
+    assert_eq!(before_reconcile.schema.schema_version, 2);
+    assert!(!before_reconcile.schema.stream_enabled());
+
+    // Autonomous reconciliation on the restarted leader converges all primaries with no retry.
+    gamja_controller::failover::reconcile_once(node2.consensus())?;
+    assert!(node2.store().get_table_schema_publication(tid).is_none());
+    let after_reconcile = admin2.describe_table(&DescribeTableRequest {
+        table_id: Some(tid),
+        table_name: None,
+    })?;
+    assert_eq!(after_reconcile.schema.schema_version, 3);
+    assert!(after_reconcile.schema.stream_enabled());
+    assert_eq!(m1.0.lock().schemas.get(&tid).unwrap().schema_version, 3);
+    assert_eq!(m2.0.lock().schemas.get(&tid).unwrap().schema_version, 3);
+
+    put_pk(&m1, "p1-after-restart")?;
+    put_pk(&m2, "p2-after-restart")?;
+    assert_eq!(
+        m1.0.lock().cdc_emitted,
+        vec![(tid, "p1-after-restart".to_owned())]
+    );
+    assert_eq!(
+        m2.0.lock().cdc_emitted,
+        vec![(tid, "p2-after-restart".to_owned())]
+    );
+
+    let _ = (srv1.shutdown(), srv2.shutdown());
+    node2.shutdown()
+}
+
+#[test]
+fn overlapping_split_and_stream_enable_fenced_across_pre_begin_and_pre_flip_windows() -> Result<()>
+{
+    use transport::control::UpdateTableSchemaRequest;
+
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_manual_reconcile_cluster(dir.path(), "split-schema-fence")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg)?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let (r1, r2) = (replica_id(1), replica_id(2));
+    let (m1, srv1) = spawn_table_agent(&admin, &seeds, "agent-1", r1)?;
+    let (m2, srv2) = spawn_table_agent(&admin, &seeds, "agent-2", r2)?;
+
+    reserve_id_floor(&node, 702)?;
+    let created = admin.create_table(&CreateTableRequest {
+        spec: sample_spec("overlap_split_stream"),
+        initial_partitions: 1,
+    })?;
+    let tid = created.schema.id;
+    let part = created.directory.partitions[0].clone();
+    let src_grp = node
+        .store()
+        .find_replica_group(part.group_id)?
+        .expect("source group");
+    let (src_agent, dst_agent) = if src_grp.leader_replica == r1 {
+        (&m1, &m2)
+    } else {
+        (&m2, &m1)
+    };
+    src_agent.0.lock().pks = vec![b"a".to_vec(), b"m".to_vec(), b"z".to_vec()];
+
+    // Window 1 (pre-Begin): stream enable commits AFTER split read schema v0 and BEFORE
+    // BeginTableSplit proposes -> BeginTableSplit MUST fail closed with Conflict!
+    let admin_pre_begin = mk_admin(seeds.clone(), &init)?;
+    let pre_begin_res = Arc::new(Mutex::new(None));
+    let pre_begin_res_cb = Arc::clone(&pre_begin_res);
+    src_agent.0.lock().on_find_median = Some(Box::new(move || {
+        let res = admin_pre_begin.update_table_schema(&UpdateTableSchemaRequest {
+            table_id: tid,
+            expected_schema_version: 0,
+            update: TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+                enabled: true,
+                view_type: Some(StreamViewType::NewImage),
+                label_ms: 1_700_000_010_000,
+            }),
+        });
+        *pre_begin_res_cb.lock() = Some(res);
+    }));
+    let split_err = admin
+        .split_partition(&SplitPartitionRequest {
+            table_id: tid,
+            partition_id: part.id,
+            split_key: None,
+            expected_epoch: Some(1),
+        })
+        .expect_err("split with stale pre-Begin schema revision must fail closed");
+    assert!(
+        matches!(split_err, Error::Conflict(_)),
+        "expected Conflict on pre-Begin schema change, got {split_err:?}"
+    );
+    let enabled_reply = pre_begin_res
+        .lock()
+        .take()
+        .expect("pre-Begin hook must have fired")?;
+    assert_eq!(enabled_reply.schema.schema_version, 1);
+    assert!(enabled_reply.schema.stream_enabled());
+    assert!(node.store().get_table_split_op(tid).is_none());
+    assert!(!dst_agent.0.lock().schemas.contains_key(&tid));
+
+    // Window 2 (pre-Flip): BeginTableSplit commits at v1 (enabled); overlapping UpdateTableSchema
+    // during warm-copy MUST be fenced with Conflict, and BOTH resulting partitions must hold v1!
+    let admin_pre_flip = mk_admin(seeds, &init)?;
+    let pre_flip_res = Arc::new(Mutex::new(None));
+    let pre_flip_res_cb = Arc::clone(&pre_flip_res);
+    src_agent.0.lock().on_export = Some(Box::new(move || {
+        let res = admin_pre_flip.update_table_schema(&UpdateTableSchemaRequest {
+            table_id: tid,
+            expected_schema_version: 1,
+            update: TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+                enabled: false,
+                view_type: None,
+                label_ms: 0,
+            }),
+        });
+        *pre_flip_res_cb.lock() = Some(res);
+    }));
+
+    let split_ok = admin.split_partition(&SplitPartitionRequest {
+        table_id: tid,
+        partition_id: part.id,
+        split_key: Some(b"m".to_vec()),
+        expected_epoch: Some(1),
+    })?;
+    assert_eq!(split_ok.epoch, 2);
+    assert_eq!(split_ok.directory.partitions.len(), 2);
+
+    let overlap_err = pre_flip_res
+        .lock()
+        .take()
+        .expect("pre-Flip hook must have fired")
+        .expect_err("UpdateTableSchema during active split must fail closed");
+    assert!(
+        matches!(overlap_err, Error::Conflict(_)),
+        "expected Conflict during active split, got {overlap_err:?}"
+    );
+
+    // Both lower (src_agent) and upper (dst_agent) partitions MUST have v1 enabled and emit CDC.
+    let src_schema = src_agent.0.lock().schemas.get(&tid).cloned().unwrap();
+    let dst_schema = dst_agent.0.lock().schemas.get(&tid).cloned().unwrap();
+    assert_eq!(src_schema.schema_version, 1);
+    assert!(src_schema.stream_enabled());
+    assert_eq!(dst_schema.schema_version, 1);
+    assert!(dst_schema.stream_enabled());
+
+    src_agent.put_item(&PutItemReq {
+        table_id: tid,
+        item: BTreeMap::from([
+            ("pk".into(), AttributeValue::S("a-lower".into())),
+            ("sk".into(), AttributeValue::N("1".into())),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    dst_agent.put_item(&PutItemReq {
+        table_id: tid,
+        item: BTreeMap::from([
+            ("pk".into(), AttributeValue::S("z-upper".into())),
+            ("sk".into(), AttributeValue::N("2".into())),
+        ]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    assert_eq!(
+        src_agent.0.lock().cdc_emitted,
+        vec![(tid, "a-lower".to_owned())]
+    );
+    assert_eq!(
+        dst_agent.0.lock().cdc_emitted,
+        vec![(tid, "z-upper".to_owned())]
     );
 
     let _ = (srv1.shutdown(), srv2.shutdown());

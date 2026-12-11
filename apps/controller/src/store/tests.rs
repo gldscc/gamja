@@ -1415,6 +1415,8 @@ fn update_table_schema_compare_and_swap_replays_identically() {
         view_type: Some(StreamViewType::NewImage),
         label_ms: 1234,
     });
+    // Phase 1: UpdateTableSchema stages a durable TableSchemaPublication without activating
+    // table_catalog yet, so DescribeTable never reports streams active before primary fan-out.
     replicate(&Cmd::UpdateTableSchema {
         table_id: tid,
         expected_schema_version: 0,
@@ -1422,15 +1424,108 @@ fn update_table_schema_compare_and_swap_replays_identically() {
     })
     .into_result()
     .unwrap();
+    assert_eq!(
+        leader.get_table_by_id(tid).unwrap().unwrap().schema_version,
+        0
+    );
+    assert!(
+        !leader
+            .get_table_by_id(tid)
+            .unwrap()
+            .unwrap()
+            .stream_enabled()
+    );
+    let pending = leader
+        .get_table_schema_publication(tid)
+        .expect("pending schema publication must be durable");
+    assert_eq!(pending.target_schema.schema_version, 1);
+    assert!(pending.target_schema.stream_enabled());
+    assert_eq!(
+        follower.get_table_schema_publication(tid),
+        Some(pending.clone())
+    );
+    assert_parity(&leader);
+    assert_parity(&follower);
+
+    // Identical retry while pending is idempotent; conflicting update while pending fails closed.
+    let rev_while_pending = leader.raft_meta().revision;
+    replicate(&Cmd::UpdateTableSchema {
+        table_id: tid,
+        expected_schema_version: 0,
+        update: update.clone(),
+    })
+    .into_result()
+    .unwrap();
+    assert_eq!(leader.raft_meta().revision, rev_while_pending);
+    let conflicting_update = TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::KeysOnly),
+        label_ms: 2345,
+    });
+    assert!(matches!(
+        replicate(&Cmd::UpdateTableSchema {
+            table_id: tid,
+            expected_schema_version: 0,
+            update: conflicting_update,
+        })
+        .into_result(),
+        Err(Error::Conflict(_))
+    ));
+
+    // Pending schema publication survives follower reopen identically before completion.
+    drop(follower);
+    let follower = ControllerStore::open(follower_dir.path(), group, ReplicaId([2; 16])).unwrap();
+    assert_eq!(follower.get_table_schema_publication(tid), Some(pending));
+    assert_eq!(
+        follower
+            .get_table_by_id(tid)
+            .unwrap()
+            .unwrap()
+            .schema_version,
+        0
+    );
+
+    // Phase 2: CompleteTableSchemaPublication activates table_catalog atomically and clears pending.
+    let replicate2 = |cmd: &Cmd| {
+        let batch = leader.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
+        follower.handle_replicate_batch(&batch).unwrap();
+        let outcome = leader
+            .apply_committed_up_to(batch.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        follower.apply_committed_up_to(batch.last_order()).unwrap();
+        outcome
+    };
+    replicate2(&Cmd::CompleteTableSchemaPublication {
+        table_id: tid,
+        schema_version: 1,
+        expected_directory_epoch: 1,
+    })
+    .into_result()
+    .unwrap();
+    assert!(leader.get_table_schema_publication(tid).is_none());
+    assert!(follower.get_table_schema_publication(tid).is_none());
     let expected = leader.get_table_by_id(tid).unwrap().unwrap();
     assert_eq!(expected.schema_version, 1);
+    assert!(expected.stream_enabled());
     assert_eq!(
         follower.get_table_by_id(tid).unwrap(),
         Some(expected.clone())
     );
     let revision = leader.raft_meta().revision;
+    // Duplicate CompleteTableSchemaPublication is idempotent.
+    replicate2(&Cmd::CompleteTableSchemaPublication {
+        table_id: tid,
+        schema_version: 1,
+        expected_directory_epoch: 1,
+    })
+    .into_result()
+    .unwrap();
+    assert_eq!(leader.raft_meta().revision, revision);
     assert!(matches!(
-        replicate(&Cmd::UpdateTableSchema {
+        replicate2(&Cmd::UpdateTableSchema {
             table_id: tid,
             expected_schema_version: 0,
             update: update.clone()
@@ -1438,7 +1533,7 @@ fn update_table_schema_compare_and_swap_replays_identically() {
         .into_result(),
         Err(Error::Conflict(_))
     ));
-    replicate(&Cmd::UpdateTableSchema {
+    replicate2(&Cmd::UpdateTableSchema {
         table_id: tid,
         expected_schema_version: 1,
         update,
@@ -1456,4 +1551,5 @@ fn update_table_schema_compare_and_swap_replays_identically() {
     drop(follower);
     let reopened = ControllerStore::open(follower_dir.path(), group, ReplicaId([2; 16])).unwrap();
     assert_eq!(reopened.get_table_by_id(tid).unwrap(), Some(expected));
+    assert!(reopened.get_table_schema_publication(tid).is_none());
 }

@@ -29,6 +29,7 @@ pub(super) fn perform_initial_controller_sync(
         ctx.cluster_map,
         ctx.tree_state,
         ctx.slab_plane,
+        ctx.table_router,
     );
     let revs = if let Ok(status) = ctx.admin.status() {
         let req = ctx.admin.build_heartbeat_request(status);
@@ -150,6 +151,7 @@ pub(super) fn spawn_control_sync_and_heartbeat_workers(
             admin: ctx.admin.clone(),
             tree_state: ctx.tree_state.clone(),
             slab_plane: ctx.slab_plane.clone(),
+            table_router: ctx.table_router.clone(),
             quota: ctx.quota.clone(),
             shield: ctx.shield.clone(),
             cluster_map: ctx.cluster_map.clone(),

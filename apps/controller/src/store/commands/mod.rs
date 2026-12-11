@@ -2,7 +2,9 @@ mod domain;
 mod types;
 mod validate;
 
-pub use domain::{CommandDomain, ControllerCommand, TableSplitOp, TableSplitPhase};
+pub use domain::{
+    CommandDomain, ControllerCommand, TableSchemaPublication, TableSplitOp, TableSplitPhase,
+};
 pub use types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, DeduplicatedCommand,
     RaftMeta, RecordPromotionAuditCmd, RejectedKind, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd,
@@ -157,9 +159,10 @@ mod tests {
                 r#"{{"cmd":"upsert_placement_policy","policy":{{"policy_id":"default","erasure_policy":"auto","tier1_replicas":null,"failure_domain":null,"required_zone":null,"preferred_media_class":null,"single_node_disk_ec":false,"updated_at_ms":0}},"audit":{audit}}}"#
             ),
             r#"{"cmd":"set_agents_state","updates":[]}"#.into(),
-            // Tables (8)
+            // Tables (9)
             format!(r#"{{"cmd":"create_table","schema":{schema},"directory":{dir}}}"#),
             r#"{"cmd":"update_table_schema","table_id":42,"expected_schema_version":0,"update":{"SetStreamSpecification":{"enabled":true,"view_type":"NEW_IMAGE","label_ms":1700000000000}}}"#.into(),
+            r#"{"cmd":"complete_table_schema_publication","table_id":42,"schema_version":1,"expected_directory_epoch":1}"#.into(),
             r#"{"cmd":"delete_table","table_name":"docs"}"#.into(),
             format!(
                 r#"{{"cmd":"flip_partition_directory","table_id":42,"expected_epoch":1,"directory":{dir}}}"#
@@ -222,7 +225,7 @@ mod tests {
             r#"{"cmd":"reserve_platform_table_ids","records":[{"version":"1","name":"_gamja.sqs.queues","table_id":4,"service":"sqs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}}]}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 46);
+        assert_eq!(ControllerCommand::METADATA.len(), 47);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();

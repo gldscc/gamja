@@ -1,3 +1,9 @@
+mod schema_pub;
+
+use self::schema_pub::{
+    apply_complete_table_schema_publication, apply_update_table_schema,
+    ensure_no_pending_schema_publication, ensure_schema_version_for_split,
+};
 use super::{
     ApplyError, ApplyRejection, ApplyResult,
     platform_ids::{TableIdOwners, apply_reserve_platform_table_ids},
@@ -5,16 +11,16 @@ use super::{
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
     AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES_TABLE, PLATFORM_TABLE_IDS_TABLE,
-    REPLICA_GROUPS_TABLE, TABLE_CATALOG_TABLE, TABLE_SPLIT_OPS_TABLE,
+    REPLICA_GROUPS_TABLE, TABLE_CATALOG_TABLE, TABLE_SCHEMA_PUBLICATIONS_TABLE,
+    TABLE_SPLIT_OPS_TABLE,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, TableSplitOp, TableSplitPhase},
     snapshot::{CatalogSnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
 use contracts::{
     controller::ReplicaGroupRecord,
     table::{
-        PartitionDirectorySnapshot, TableId, TableSchema, TableSchemaUpdate,
-        directory_epoch_mismatch_message, table_id_conflict, table_id_exists_message,
-        table_name_exists_message,
+        PartitionDirectorySnapshot, TableId, TableSchema, directory_epoch_mismatch_message,
+        table_id_conflict, table_id_exists_message, table_name_exists_message,
     },
 };
 
@@ -119,55 +125,6 @@ pub(super) fn apply_create_table(
     ))
 }
 
-fn apply_update_table_schema(
-    tx: &kv::WriteTransaction<'_>,
-    meta: &mut RaftMeta,
-    table_id: TableId,
-    expected_schema_version: u64,
-    update: &TableSchemaUpdate,
-) -> ApplyResult {
-    let mut tbl = tx.open_table(TABLE_CATALOG_TABLE.def())?;
-    let mut schema = {
-        let mut found = None;
-        for row in tbl.iter()? {
-            let (_, val) = row?;
-            let candidate = TABLE_CATALOG_TABLE.codec().decode(val.value())?;
-            if candidate.id == table_id {
-                found = Some(candidate);
-                break;
-            }
-        }
-        found.ok_or_else(|| ApplyRejection::not_found(format!("table {table_id} not found")))?
-    };
-    let changed = schema
-        .apply_schema_update(expected_schema_version, update)
-        .map_err(|err| match err {
-            model::Error::Conflict(message) => ApplyRejection::conflict(message.to_string()),
-            other => ApplyRejection::invalid(other),
-        })?;
-    let delta = if changed {
-        TABLE_CATALOG_TABLE.put_into(&mut tbl, schema.name.as_bytes(), &schema)?;
-        meta.revision = meta.revision.saturating_add(1);
-        meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
-        SnapshotDelta {
-            catalog: CatalogSnapshotDelta {
-                upsert_tables: vec![schema],
-                ..CatalogSnapshotDelta::default()
-            },
-            ..SnapshotDelta::default()
-        }
-    } else {
-        SnapshotDelta::default()
-    };
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: None,
-        },
-        delta,
-    ))
-}
-
 pub(super) fn apply_delete_table(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
@@ -190,6 +147,10 @@ pub(super) fn apply_delete_table(
     split_tbl.remove(dir_key.as_slice())?;
     drop(split_tbl);
 
+    let mut pub_tbl = tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?;
+    pub_tbl.remove(dir_key.as_slice())?;
+    drop(pub_tbl);
+
     let entry = if let Some(audit_input) = audit {
         let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
         Some(Box::new(append_audit_entry(
@@ -209,6 +170,7 @@ pub(super) fn apply_delete_table(
             delete_tables: vec![(schema.id, schema.name)],
             delete_directories: vec![schema.id],
             delete_split_ops: vec![schema.id],
+            delete_schema_publications: vec![schema.id],
             ..CatalogSnapshotDelta::default()
         },
         ..SnapshotDelta::default()
@@ -243,8 +205,11 @@ fn apply_begin_table_split(
         );
     }
 
-    let dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
+    ensure_no_pending_schema_publication(tx, op.table_id)?;
+    ensure_schema_version_for_split(tx, op.table_id, op.expected_schema_version, "begin")?;
+
     let key = op.table_id.get().to_be_bytes();
+    let dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
     let current = PARTITION_DIRECTORIES_TABLE
         .get_from(&dir_tbl, key.as_slice())?
         .ok_or_else(|| {
@@ -423,8 +388,9 @@ fn apply_flip_partition_directory(
         group.validate().map_err(ApplyRejection::invalid)?;
     }
 
-    let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
+    ensure_no_pending_schema_publication(tx, table_id)?;
     let dir_key = table_id.get().to_be_bytes();
+    let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
     let current = PARTITION_DIRECTORIES_TABLE
         .get_from(&dir_tbl, dir_key.as_slice())?
         .ok_or_else(|| {
@@ -466,6 +432,7 @@ fn apply_flip_partition_directory(
                 ))
                 .into());
             }
+            ensure_schema_version_for_split(tx, table_id, op.expected_schema_version, "flip")?;
             op.phase = TableSplitPhase::Purging;
             TABLE_SPLIT_OPS_TABLE.put_into(&mut split_tbl, dir_key.as_slice(), &op)?;
             Some(op)
@@ -581,6 +548,17 @@ pub(super) fn apply_tables_command(
             expected_schema_version,
             update,
         } => apply_update_table_schema(tx, meta, table_id, expected_schema_version, &update),
+        ControllerCommand::CompleteTableSchemaPublication {
+            table_id,
+            schema_version,
+            expected_directory_epoch,
+        } => apply_complete_table_schema_publication(
+            tx,
+            meta,
+            table_id,
+            schema_version,
+            expected_directory_epoch,
+        ),
         ControllerCommand::DeleteTable { table_name, audit } => {
             apply_delete_table(tx, meta, table_name, audit.map(|a| *a))
         }
