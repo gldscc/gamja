@@ -159,6 +159,14 @@ impl QuorumReplica for MockQuorum {
                 contracts::replication::StampDescriptorFormatReply::StaleTerm { current_term: cur },
             );
         }
+        if r.through_order > 2 {
+            return Ok(
+                contracts::replication::StampDescriptorFormatReply::LogBehind {
+                    term: r.term,
+                    committed_order: 2,
+                },
+            );
+        }
         Ok(contracts::replication::StampDescriptorFormatReply::Stamped { term: r.term })
     }
 }
@@ -233,9 +241,23 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
             term: AuthorityTerm(2),
             leader: rep(1),
             shard_id: 0,
+            through_order: 2,
         })?,
         contracts::replication::StampDescriptorFormatReply::Stamped {
             term: AuthorityTerm(2),
+        }
+    );
+    assert_eq!(
+        cli.stamp_descriptor_format(contracts::replication::StampDescriptorFormatRequest {
+            group: grp(1),
+            term: AuthorityTerm(2),
+            leader: rep(1),
+            shard_id: 0,
+            through_order: 3,
+        })?,
+        contracts::replication::StampDescriptorFormatReply::LogBehind {
+            term: AuthorityTerm(2),
+            committed_order: 2,
         }
     );
     let vote = VoteRequest {

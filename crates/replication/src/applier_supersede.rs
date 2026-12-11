@@ -111,6 +111,24 @@ impl ReplicaApplier {
             request.term,
             |current_term| Ok(StampDescriptorFormatReply::StaleTerm { current_term }),
             |term, runtime| {
+                // A missing slot is indistinguishable from a checkpointed slot in the
+                // format scan alone. Require the immutable prefix to be present and projected
+                // under the same apply lock that admits log appends and stamps.
+                let log = self.replicated_log();
+                let committed_order = log.committed_floor()?;
+                if committed_order < request.through_order {
+                    return Ok(StampDescriptorFormatReply::LogBehind {
+                        term,
+                        committed_order,
+                    });
+                }
+                if runtime.projected_order() < request.through_order
+                    && log.commit_through(request.through_order)? < request.through_order
+                {
+                    return Err(Error::Conflict(
+                        "descriptor stamp prefix is not fully projected".into(),
+                    ));
+                }
                 let remaining = runtime.stamp_descriptor_format(request.shard_id)?;
                 if remaining == 0 {
                     Ok(StampDescriptorFormatReply::Stamped { term })

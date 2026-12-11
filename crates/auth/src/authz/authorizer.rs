@@ -169,8 +169,8 @@ impl Authorizer {
             .map(|(decision, _)| decision)
     }
 
-    /// Authorize an optimized S3 PUT and return the owner observed with the bucket policy.
-    pub fn authorize_s3_put(
+    /// Authorize an S3 publication and return the owner observed with the bucket policy.
+    pub fn authorize_s3_publication(
         &self,
         principal: &Principal,
         req: &AuthzRequest<'_>,

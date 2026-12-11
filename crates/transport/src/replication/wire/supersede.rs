@@ -155,6 +155,7 @@ pub(crate) fn encode_stamp_request(req: StampDescriptorFormatRequest) -> Result<
     e.u64(req.term.0);
     e.fixed(&req.leader.0);
     e.u32(req.shard_id);
+    e.u64(req.through_order);
     Ok(e)
 }
 
@@ -164,6 +165,7 @@ pub(crate) fn decode_stamp_request(d: &mut Decoder<'_>) -> Result<StampDescripto
         term: AuthorityTerm(d.u64()?),
         leader: ReplicaId(read_bytes(d.take(16)?)?),
         shard_id: d.u32()?,
+        through_order: d.u64()?,
     };
     req.validate()?;
     Ok(req)
@@ -185,6 +187,14 @@ pub(crate) fn encode_stamp_reply(reply: StampDescriptorFormatReply) -> Result<Ve
             e.u8(2);
             e.u64(current_term.0);
         }
+        StampDescriptorFormatReply::LogBehind {
+            term,
+            committed_order,
+        } => {
+            e.u8(3);
+            e.u64(term.0);
+            e.u64(committed_order);
+        }
     }
     e.finish()
 }
@@ -200,6 +210,10 @@ pub(crate) fn decode_stamp_reply(d: &mut Decoder<'_>) -> Result<StampDescriptorF
         }),
         2 => Ok(StampDescriptorFormatReply::StaleTerm {
             current_term: AuthorityTerm(d.u64()?),
+        }),
+        3 => Ok(StampDescriptorFormatReply::LogBehind {
+            term: AuthorityTerm(d.u64()?),
+            committed_order: d.u64()?,
         }),
         _ => Err(Error::Corruption(
             "invalid StampDescriptorFormatReply tag".into(),

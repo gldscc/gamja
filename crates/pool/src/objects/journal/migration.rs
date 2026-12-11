@@ -531,7 +531,8 @@ fn issue_replicated_stamp(runtime: &Runtime, max_commands_per_write: usize) -> R
         match coord.replicate_stamp_descriptor_format(shard_id)? {
             StampQuorumOutcome::Reached => {}
             StampQuorumOutcome::PeersHaveV1Slots => {
-                // Heal any lagging peer that missed earlier supersedes using our overridden slots.
+                // The stamp RPC catches peers up through the committed prefix before scanning.
+                // Replay overrides for peers that missed supersedes or their original append.
                 let heal = scan_overridden_v2_slots(runtime)?;
                 for chunk in chunk_commands(&heal, max_commands_per_write) {
                     coord.replicate_supersede_descriptors(chunk.to_vec())?;

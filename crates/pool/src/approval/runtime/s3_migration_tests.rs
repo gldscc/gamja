@@ -554,6 +554,7 @@ fn leader_change_mid_migration_completes_on_new_leader_and_heals_lagging_followe
         term: AuthorityTerm(1),
         leader: id0,
         shard_id: 0,
+        through_order: 8,
     })?;
     assert_eq!(
         premature,
@@ -617,5 +618,99 @@ fn leader_change_mid_migration_completes_on_new_leader_and_heals_lagging_followe
     }
 
     coord1.shutdown();
+    Ok(())
+}
+
+#[test]
+fn follower_missing_v1_append_catches_up_before_stamp() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let limits = Limits::default();
+    let (_, primary) = open_rt(dir.path(), "primary", limits.clone())?;
+    let (follower_path, follower) = open_rt(dir.path(), "follower", limits.clone())?;
+    let seeded = seed_v1_entries(&primary, 1, 1, 1)?;
+    follower.set_follower_mode();
+    let (group, leader, replica) = (grp_id(81), rep_id(1), rep_id(2));
+    let term = AuthorityTerm(1);
+    let follower_log_path = dir.path().join("follower-log");
+    let applier = Arc::new(ReplicaApplier::new(
+        group,
+        replica,
+        follower.clone(),
+        Arc::new(ReplState::new(follower.pool().raw_store())),
+        Arc::new(CatchupLog::open(
+            follower_log_path,
+            follower.pool().raw_store(),
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?),
+    )?);
+    let peer = TogglePeer::new(applier.clone());
+    peer.set_offline(true);
+    let coord = QuorumCoordinator::new(
+        QuorumConfig::new(group, leader, term),
+        vec![QuorumPeer {
+            replica,
+            node: "follower".into(),
+            client: peer.clone(),
+        }],
+        Arc::new(ReplState::new(primary.pool().raw_store())),
+        ReplicatedLog::new(
+            group,
+            leader,
+            &(primary.clone() as Arc<dyn ApprovalApplyPort>),
+            Arc::new(CatchupLog::open(
+                dir.path().join("primary-log"),
+                primary.pool().raw_store(),
+                DEFAULT_MAX_CATCHUP_BYTES,
+            )?),
+        )?,
+    )?;
+    primary.attach_quorum(coord.clone())?;
+    assert_eq!(follower.last_order(), 0);
+    peer.set_offline(false);
+    assert_eq!(
+        applier.stamp_descriptor_format(StampDescriptorFormatRequest {
+            group,
+            term,
+            leader,
+            shard_id: 0,
+            through_order: 1,
+        })?,
+        StampDescriptorFormatReply::LogBehind {
+            term,
+            committed_order: 0
+        },
+    );
+    assert!(!follower.is_s3_descriptor_v2_stamped()?);
+
+    // The initial supersede sees SlotMissing. The stamp round ships the original committed
+    // append, which must project while v1 is still readable. The heal round then replaces it.
+    let report = primary.migrate_s3_descriptors()?;
+    assert_eq!(report.superseded, 1);
+    assert!(report.stamped);
+    assert!(follower.is_s3_descriptor_v2_stamped()?);
+    assert_eq!(follower.projected_order(), 1);
+    assert!(scan_v1_slots(&follower)?.is_empty());
+    coord.shutdown();
+    drop(primary);
+    drop(coord);
+    drop(peer);
+    drop(applier);
+    drop(follower);
+
+    let reopened = Runtime::open(&[follower_path], limits)?;
+    reopened
+        .pool()
+        .metadata
+        .attach_s3_event_subscribers(Arc::new(FixedSubscriber(BUCKET_DS)));
+    assert!(reopened.is_s3_descriptor_v2_stamped()?);
+    assert_eq!(reopened.project_through(1)?, 1);
+    assert_eq!(reopened.checkpoint(16)?, 1);
+    assert_eq!(count_slot_override_keys(&reopened)?, 0);
+    let event = reopened
+        .pool()
+        .raw_store()
+        .get(&encode_s3_event_key(1))?
+        .unwrap();
+    assert_eq!(decode_s3_object_event(&event)?.key, seeded[0].0);
     Ok(())
 }

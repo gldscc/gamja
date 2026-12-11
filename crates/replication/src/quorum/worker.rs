@@ -294,7 +294,31 @@ fn handle_peer_stamp(
         votes.record_failure();
         return;
     }
-    match client.stamp_descriptor_format(request) {
+    let mut reply = client.stamp_descriptor_format(request);
+    if let Ok(StampDescriptorFormatReply::LogBehind {
+        committed_order, ..
+    }) = reply
+    {
+        match ship_log(
+            shared,
+            track,
+            client,
+            committed_order,
+            request.through_order,
+        ) {
+            ShipResult::Shipped => reply = client.stamp_descriptor_format(request),
+            ShipResult::StaleTerm(current_term) => {
+                shared.handle_stale_term(current_term);
+                votes.record_stale_term(current_term);
+                return;
+            }
+            ShipResult::Failed => {
+                votes.record_failure();
+                return;
+            }
+        }
+    }
+    match reply {
         Ok(StampDescriptorFormatReply::Stamped { .. }) => {
             track.reachable.store(true, Ordering::Release);
             votes.record_success();
@@ -302,6 +326,10 @@ fn handle_peer_stamp(
         Ok(StampDescriptorFormatReply::V1SlotsRemaining { .. }) => {
             track.reachable.store(true, Ordering::Release);
             peer_v1_remaining.store(true, Ordering::Release);
+            votes.record_failure();
+        }
+        Ok(StampDescriptorFormatReply::LogBehind { .. }) => {
+            track.reachable.store(true, Ordering::Release);
             votes.record_failure();
         }
         Ok(StampDescriptorFormatReply::StaleTerm { current_term }) => {

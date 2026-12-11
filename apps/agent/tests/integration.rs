@@ -101,6 +101,8 @@ pub(crate) struct TestAgentPki {
     s3_key: Vec<u8>,
     nfs_cert: Vec<u8>,
     nfs_key: Vec<u8>,
+    edge_cert: Vec<u8>,
+    edge_key: Vec<u8>,
     csi_cert: Vec<u8>,
     csi_key: Vec<u8>,
 }
@@ -219,6 +221,7 @@ pub(crate) fn test_pki() -> &'static TestAgentPki {
         let (nfs_cert, nfs_key) = sign_leaf(&ca, now, 5, PeerRole::GatewayNfs, "gw-nfs-1").unwrap();
         let (s3_cert, s3_key) = sign_leaf(&ca, now, 6, PeerRole::GatewayS3, "gw-s3-1").unwrap();
         let (csi_cert, csi_key) = sign_leaf(&ca, now, 7, PeerRole::CsiNode, "csi-node-1").unwrap();
+        let (edge_cert, edge_key) = sign_leaf(&ca, now, 8, PeerRole::Edge, "edge-1").unwrap();
         let tls_dir = dir.path().join("pki");
         write_pki_files_atomic(&tls_dir, &ca_pem, &ag_c, &ag_k).unwrap();
         TestAgentPki {
@@ -233,6 +236,8 @@ pub(crate) fn test_pki() -> &'static TestAgentPki {
             s3_key,
             nfs_cert,
             nfs_key,
+            edge_cert,
+            edge_key,
             csi_cert,
             csi_key,
         }

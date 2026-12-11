@@ -35,6 +35,9 @@ toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+auth = { path = "../../crates/auth" }
+gamja-gw-s3 = { path = "../gw-s3" }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }
 tempfile.workspace = true

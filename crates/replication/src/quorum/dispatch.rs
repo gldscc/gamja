@@ -184,6 +184,7 @@ impl QuorumCoordinator {
             term: self.shared.identity.term,
             leader: self.shared.identity.replica,
             shard_id,
+            through_order: self.committed_order(),
         };
         request.validate()?;
         if self.shared.identity.quorum <= 1 || self.shared.peers.is_empty() {

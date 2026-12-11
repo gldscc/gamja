@@ -39,7 +39,7 @@ use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, Semaphore};
 
 pub(crate) use http::ClientTransportMeta;
 pub(crate) use middleware::{
-    capture_request_principal, capture_request_scope, set_request_principal,
+    bind_request_identity, capture_request_principal, capture_request_scope,
     with_request_principal_sync,
 };
 pub(crate) use request::{hold as hold_request, trace as request_trace};
@@ -47,7 +47,6 @@ pub(crate) use staging::{Quota, StagedBody};
 pub(crate) use util::{internal, random_id, safe_id};
 
 tokio::task_local! {
-    pub(crate) static PUBLICATION_OWNER: contracts::s3_events::S3EventOwner;
     static PUBLICATION_KIND: contracts::s3_events::ObjectCreatedKind;
 }
 
@@ -68,7 +67,7 @@ pub(crate) fn storage_task<T: Send + 'static>(
     let principal = middleware::capture_request_principal();
     let kind = contracts::s3_events::publication_kind()
         .or_else(|| PUBLICATION_KIND.try_with(|kind| *kind).ok());
-    let owner = PUBLICATION_OWNER.try_with(Clone::clone).unwrap_or_default();
+    let owner = middleware::capture_publication_owner();
     let queue = trace.as_ref().map(|trace| trace.span(Stage::StorageQueue));
     tokio::task::spawn_blocking(move || {
         drop(queue);

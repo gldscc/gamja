@@ -140,6 +140,8 @@ pub struct StampDescriptorFormatRequest {
     pub leader: ReplicaId,
     #[serde(default)]
     pub shard_id: u32,
+    /// Committed leader log prefix that must be projected before scanning local slots.
+    pub through_order: u64,
 }
 
 impl StampDescriptorFormatRequest {
@@ -159,6 +161,11 @@ pub enum StampDescriptorFormatReply {
     Stamped { term: AuthorityTerm },
     /// At least one v1 slot still remains on this replica; stamp was NOT written.
     V1SlotsRemaining { term: AuthorityTerm, remaining: u32 },
+    /// The follower must catch up from this committed cursor before scanning for v1 slots.
+    LogBehind {
+        term: AuthorityTerm,
+        committed_order: u64,
+    },
     /// Follower holds a strictly higher authority term; sender must step down.
     StaleTerm { current_term: AuthorityTerm },
 }
