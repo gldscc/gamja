@@ -60,6 +60,7 @@ pub struct Authority {
     pub(crate) authorizer: Arc<authz::Authorizer>,
     pub(crate) last_security_sync_ms: Arc<AtomicU64>,
     pub(crate) master: Zeroizing<[u8; 32]>,
+    pub(crate) policy_gen: u64,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) argon: Arc<Semaphore>,
     pub(crate) attempts: [CachePadded<Mutex<cache::Attempts>>; ATTEMPT_SHARDS],
@@ -82,14 +83,17 @@ impl Authority {
     pub async fn new(tables: PlatformTableClient, config: Config) -> Result<Arc<Self>> {
         config.validate()?;
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
-        let master = records::initialize(records.clone()).await?;
-        Self::assemble(tables, config, records, master).await
+        let (master, policy_gen) = records::initialize(records.clone(), config.limits).await?;
+        Self::assemble(tables, config, records, master, policy_gen).await
     }
 
     /// Stateless-gateway verifier boot: never writes `_gamja.auth.sessions` (no master/counter
     /// creation, no bootstrap admin or workload-issuer seeding) and fails closed until the
     /// credential authority has initialized the auth state.
-    pub async fn open_readonly(tables: PlatformTableClient, config: Config) -> Result<Arc<Self>> {
+    pub async fn open_readonly(
+        tables: PlatformTableClient,
+        mut config: Config,
+    ) -> Result<Arc<Self>> {
         config.validate()?;
         if config.providers.bootstrap_admin_password.is_some()
             || !config.providers.seed_workload_oidc_issuers.is_empty()
@@ -99,8 +103,10 @@ impl Authority {
             ));
         }
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
-        let master = records::load_master(records.clone()).await?;
-        Self::assemble(tables, config, records, master).await
+        let (master, policy_gen, effective_limits) =
+            records::load_readonly(records.clone(), config.limits).await?;
+        config.limits = effective_limits;
+        Self::assemble(tables, config, records, master, policy_gen).await
     }
 
     async fn assemble(
@@ -108,6 +114,7 @@ impl Authority {
         mut config: Config,
         records: AuthTable,
         master: [u8; 32],
+        policy_gen: u64,
     ) -> Result<Arc<Self>> {
         let idp_oidc = Arc::new(oidc::IdpOidcStore::new(tables.clone()));
         let idp_directory = Arc::new(scim::IdpDirectoryStore::new(tables.clone()));
@@ -185,6 +192,7 @@ impl Authority {
             authorizer,
             last_security_sync_ms,
             master: Zeroizing::new(master),
+            policy_gen,
             requests: Arc::new(Semaphore::new(REQUEST_SLOTS as usize)),
             argon: Arc::new(Semaphore::new(ARGON_SLOTS as usize)),
             attempts: std::array::from_fn(|_| {

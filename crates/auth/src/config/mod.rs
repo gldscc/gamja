@@ -63,6 +63,11 @@ mod tests {
         limits.validate().unwrap();
         limits.max_sessions = 0;
         assert!(limits.validate().is_err());
+        let bad_epoch = AuthSessionLimits {
+            policy_epoch: 0,
+            ..AuthSessionLimits::default()
+        };
+        assert!(bad_epoch.validate().is_err());
 
         let valid_limits = AuthSessionLimits {
             session_ttl: Duration::from_secs(1800),

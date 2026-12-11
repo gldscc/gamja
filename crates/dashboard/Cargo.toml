@@ -24,6 +24,7 @@ parking_lot.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "signal"] }
 
 [dev-dependencies]
+contracts = { path = "../contracts", features = ["test-support"] }
 transport = { path = "../transport" }
 zeroize.workspace = true
 
