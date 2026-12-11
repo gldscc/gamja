@@ -288,6 +288,8 @@ pub mod iam {
     pub const MANAGE_EMAIL_SETTINGS: &str = "iam:ManageEmailSettings";
     pub const SIMULATE_PRINCIPAL_POLICY: &str = "iam:SimulatePrincipalPolicy";
     pub const PASS_ROLE: &str = "iam:PassRole";
+    pub const LIST_ACCESS_DENIALS: &str = "iam:ListAccessDenials";
+    pub const GET_ACCESS_DENIAL: &str = "iam:GetAccessDenial";
 }
 
 /// Canonical Gamja KVStore (AWS ElastiCache alias) IAM action identifiers.

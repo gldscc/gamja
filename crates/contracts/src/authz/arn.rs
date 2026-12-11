@@ -253,6 +253,11 @@ impl Arn {
         Self::gamja("iam", "", ns, format!("namespace/{ns}"))
     }
 
+    /// Construct a canonical IAM access-denial ARN (`arn:gamja:iam::<ns>:denial/<request_id>`).
+    pub fn iam_denial(ns: &str, request_id: &str) -> Self {
+        Self::gamja("iam", "", ns, format!("denial/{request_id}"))
+    }
+
     /// Construct a canonical STS assumed-role ARN (`arn:gamja:sts::<ns>:assumed-role/<role>/<session>`).
     pub fn sts_assumed_role(ns: &str, role: &str, session: &str) -> Self {
         Self::gamja("sts", "", ns, format!("assumed-role/{role}/{session}"))

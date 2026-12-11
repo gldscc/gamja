@@ -184,7 +184,7 @@ impl Authorizer {
         };
         reason = reason.with_trace(trace);
         self.denials
-            .emit(principal, req.action, req.resource, &reason);
+            .record_denial(principal, req, &reason, snapshot.now_ms);
         Ok(Decision::Deny(reason))
     }
 

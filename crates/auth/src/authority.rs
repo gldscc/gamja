@@ -59,6 +59,7 @@ pub struct Authority {
     pub(crate) quarantine: Arc<contracts::QuarantineSet>,
     pub(crate) authz_store: Arc<authz::AuthzStore>,
     pub(crate) authorizer: Arc<authz::Authorizer>,
+    pub(crate) denials: authz::denial::AuthorityDenials,
     pub(crate) last_security_sync_ms: Arc<AtomicU64>,
     pub(crate) master: Zeroizing<[u8; 32]>,
     pub(crate) policy_gen: u64,
@@ -138,10 +139,11 @@ impl Authority {
         ));
         let authz_store = Arc::new(authz::AuthzStore::new(tables.clone(), config.authz.quotas)?);
         let quarantine = Arc::new(contracts::QuarantineSet::new());
-        let denials = Arc::new(authz::DenialEmitter::new(
-            Duration::from_secs(authz::DEFAULT_DENIAL_EVENT_TTL_SECS),
+        let (denials_state, denials) = authz::denial::AuthorityDenials::assemble(
+            tables.clone(),
             config.ports.authz_denial_sink.clone(),
-        ));
+            config.ports.authz_denial_record_sink.clone(),
+        );
         let last_security_sync_ms = Arc::new(AtomicU64::new(model::time::now_ms()));
         let local_revocation_epoch = Arc::new(AtomicU64::new(0));
         let local_authz_epochs = authz_store.local_epochs_handle();
@@ -203,6 +205,7 @@ impl Authority {
             quarantine,
             authz_store,
             authorizer,
+            denials: denials_state,
             last_security_sync_ms,
             master: Zeroizing::new(master),
             policy_gen,
@@ -282,6 +285,7 @@ impl Authority {
             let _state = self.state_slots.acquire_many(STATE_SLOTS).await;
             let _jwt = self.jwt_slots.acquire_many(JWT_SLOTS).await;
             let _argon = self.argon.acquire_many(ARGON_SLOTS).await;
+            self.denials.writer.flush_and_shutdown(timeout).await;
             Ok::<(), Error>(())
         })
         .await

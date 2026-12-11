@@ -53,6 +53,7 @@ pub(super) fn validate_resource_by_service(
                 .or_else(|| resource.strip_prefix("namespace/"))
                 .or_else(|| resource.strip_prefix("service-account/"))
                 .or_else(|| resource.strip_prefix("service/"))
+                .or_else(|| resource.strip_prefix("denial/"))
             {
                 if rest.is_empty() || has_unsafe_path_segments(rest) {
                     return Err(Error::InvalidArgument("invalid IAM resource ARN".into()));
