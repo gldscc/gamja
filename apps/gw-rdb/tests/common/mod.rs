@@ -67,6 +67,15 @@ impl LiveRdbStack {
     }
 
     pub async fn start_with_shards(id_vault_url: Option<String>, shard_count: usize) -> Self {
+        Self::start_with_shards_and_tuning(id_vault_url, shard_count, None, None).await
+    }
+
+    pub async fn start_with_shards_and_tuning(
+        id_vault_url: Option<String>,
+        shard_count: usize,
+        memory_bytes: Option<usize>,
+        gc_interval_secs: Option<u64>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let img = if shard_count == 1 {
             let img = dir.path().join("agent-rdb-e2e.img");
@@ -92,7 +101,10 @@ impl LiveRdbStack {
             "GAMJA_TLS_DIR" => Some(agent_tls_dir.to_str().unwrap().into()),
             "GAMJA_MEDIA_CLASS" if shard_count > 1 => Some("nvme".into()),
             "GAMJA_NVME_SHARDS_PER_DISK" if shard_count > 1 => Some(shard_count.to_string()),
-            "GAMJA_MEMORY_BYTES" if shard_count > 1 => Some((64 * 1024 * 1024).to_string()),
+            "GAMJA_MEMORY_BYTES" => memory_bytes
+                .or((shard_count > 1).then_some(64 * 1024 * 1024))
+                .map(|b| b.to_string()),
+            "GAMJA_GC_INTERVAL_SECS" => gc_interval_secs.map(|s| s.to_string()),
             _ => None,
         })
         .unwrap();
