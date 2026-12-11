@@ -3,11 +3,7 @@ import type * as React from 'react';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
 import type { TableOverviewView } from '@/lib/types';
-import {
-  formatDeviceLabel,
-  type DetailNodeAction,
-  type DetailTarget,
-} from './detailTypes';
+import type { DetailNodeAction, DetailTarget } from './detailTypes';
 
 function ActionBox({ children }: { children: React.ReactNode }) {
   return (
@@ -75,13 +71,22 @@ export function DetailActionsSection({
   }
 
   if (target.kind === 'micro_store' && onNodeAction) {
-    const targetId = target.nodeId || formatDeviceLabel(target.device.id);
     return (
       <ActionBox>
-        <Button variant="secondary" size="sm" onClick={() => onNodeAction('gc_trigger', targetId)} icon={Recycle}>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => onNodeAction('gc_trigger', target.nodeId)}
+          icon={Recycle}
+        >
           {t('cluster.gc')}
         </Button>
-        <Button variant="secondary" size="sm" onClick={() => onNodeAction('scrub', targetId)} icon={ScanSearch}>
+        <Button
+          variant="secondary"
+          size="sm"
+          onClick={() => onNodeAction('scrub', target.nodeId)}
+          icon={ScanSearch}
+        >
           {t('cluster.scrub')}
         </Button>
       </ActionBox>

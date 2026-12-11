@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { buildHeatmapSlots } from '@/components/admin/TelemetryCharts';
 import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
 import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
@@ -9,6 +9,8 @@ import { ADMIN_PAGES } from '@/components/layout/consoleNav';
 import { lazyView, ViewErrorBoundary } from '@/components/layout/ViewBoundary';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
 import { DetailSheet, type DetailTarget } from '@/components/shared/DetailSheet';
+import { DetailActionsSection } from '@/components/shared/detail-sheet/DetailActionsSection';
+import { buildPilotContext } from '@/components/shared/detail-sheet/detailTypes';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { OverviewView } from '@/views/admin/OverviewView';
@@ -232,6 +234,35 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     expect(within(dialog).getByText('device-00')).toBeInTheDocument();
     expect(within(dialog).getByText('Ask Pilot')).toBeInTheDocument();
   });
+
+  it('requires an owner for every micro-store detail target', () => {
+    type OwnerlessTarget = { kind: 'micro_store'; device: (typeof SAMPLE_AGENT.devices)[number] };
+    expectTypeOf<OwnerlessTarget>().not.toExtend<DetailTarget>();
+    expectTypeOf<OwnerlessTarget & { nodeId: undefined }>().not.toExtend<DetailTarget>();
+  });
+
+  it.each(['node-1', 'node-2'])(
+    'dispatches micro-store actions to owner %s, not the device label',
+    (nodeId) => {
+      const device = SAMPLE_AGENT.devices[0];
+      const target: DetailTarget = { kind: 'micro_store', device, nodeId };
+      const onNodeAction = vi.fn();
+      const { rerender } = render(<DetailActionsSection target={target} onNodeAction={onNodeAction} />);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Trigger GC' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Scrub' }));
+      expect(onNodeAction.mock.calls).toEqual([
+        ['gc_trigger', nodeId],
+        ['scrub', nodeId],
+      ]);
+      expect(buildPilotContext(target).summary).toBe(
+        `Micro-Store device-00 (${device.state}, ${device.kind}) on ${nodeId}`,
+      );
+
+      rerender(<DetailActionsSection target={target} />);
+      expect(screen.queryByRole('button')).not.toBeInTheDocument();
+    },
+  );
 
   it('joins mixed node-only and reordered device telemetry by the full node/disk identity', async () => {
     const device0 = SAMPLE_AGENT.devices[0];
