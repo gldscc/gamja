@@ -64,6 +64,7 @@ export function useVectorHybridWorkbench({
     setSparseIndex(activeTable.sparse_indexes[0]?.name ?? '');
     setMvIndex(activeTable.multi_vector_indexes[0]?.name ?? '');
     setPayloadAttr(activeTable.payload_indexes[0]?.attribute ?? '');
+    if (activeTable.payload_indexes.length === 0) setPayloadOp('none');
     setVecResult(null);
     resetVecAction();
   }, [activeTable, resetVecAction]);
@@ -72,12 +73,20 @@ export function useVectorHybridWorkbench({
     e.preventDefault();
     setVecPage(1);
     const parsedTopK = clampTopK(topK);
-    const filterObj = buildPayloadFilter(payloadAttr, payloadOp, payloadVal, payloadMax);
 
+    setVecResult(null);
     const res = await vecAction.run(async () => {
+      const filterObj = buildPayloadFilter(
+        payloadAttr,
+        payloadOp,
+        payloadVal,
+        payloadMax,
+        activeTable.payload_indexes,
+      );
       if (vecMode === 'colbert_maxsim') {
         const parsedMulti = parseMultiVectorInput(
           mvRaw,
+          activeTable.multi_vector_indexes.find((index) => index.name === mvIndex)?.dimensions,
           t('tables.mv_query_invalid'),
         );
         return userMultiVecSearchTable(
@@ -94,14 +103,17 @@ export function useVectorHybridWorkbench({
           branchRequestOptions,
         );
       }
-      const vec = parseVectorInput(denseVecRaw);
-      const useDense = vecMode !== 'bm25_rrf' || vec.length > 0;
       const useSparse = vecMode === 'bm25_rrf';
+      const vec = parseVectorInput(
+        denseVecRaw,
+        activeTable.vector_indexes.find((index) => index.name === denseIndex)?.dimension,
+        useSparse,
+      );
       return userHybridSearchTable(
         activeTable.name,
         {
-          dense_index: useDense && denseIndex ? denseIndex : null,
-          dense_vector: useDense && vec.length > 0 ? vec : null,
+          dense_index: vec === null ? null : denseIndex,
+          dense_vector: vec,
           sparse_index: useSparse && sparseIndex ? sparseIndex : null,
           text_query: useSparse && textQuery.trim() ? textQuery.trim() : null,
           fusion: useSparse ? { Rrf: { k: 60 } } : null,

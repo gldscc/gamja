@@ -122,6 +122,9 @@ export function useWorkbenchState({
         ? prev
         : activeTable.multi_vector_indexes[0]?.name ?? '',
     );
+    // A table with no payload fields has no selected filter. Reflect that
+    // explicitly in the form rather than dropping an active filter at submit.
+    if (activeTable.payload_indexes.length === 0) setPayloadOp('none');
     setPayloadAttr((prev) =>
       activeTable.payload_indexes.some((p) => p.attribute === prev)
         ? prev
@@ -196,7 +199,7 @@ export function useWorkbenchState({
 
   async function handleRun(event: React.FormEvent) {
     event.preventDefault();
-    if (query.table === null) return;
+    if (query.table === null || !activeTable) return;
     const targetTable = query.table;
     setSubmission({ query, result: null });
     setPage(1);
@@ -209,10 +212,13 @@ export function useWorkbenchState({
           query.payloadOp,
           query.payloadVal,
           query.payloadMax,
+          activeTable.payload_indexes,
         );
         if (query.mode === 'colbert_maxsim') {
           const parsedMulti = parseMultiVectorInput(
             query.multiVecRaw,
+            activeTable.multi_vector_indexes.find((index) => index.name === query.multiVecIndex)
+              ?.dimensions,
             t('vector.multi_vector_invalid'),
           );
           return multiVecSearchTable(
@@ -229,14 +235,17 @@ export function useWorkbenchState({
             { signal },
           );
         }
-        const vec = parseVectorInput(query.denseVecRaw);
-        const useDense = query.mode !== 'bm25_rrf' || vec.length > 0;
         const useSparse = query.mode === 'bm25_rrf';
+        const vec = parseVectorInput(
+          query.denseVecRaw,
+          activeTable.vector_indexes.find((index) => index.name === query.denseIndex)?.dimension,
+          useSparse,
+        );
         return hybridSearchTable(
           targetTable,
           {
-            dense_index: useDense && query.denseIndex ? query.denseIndex : null,
-            dense_vector: useDense && vec.length > 0 ? vec : null,
+            dense_index: vec === null ? null : query.denseIndex,
+            dense_vector: vec,
             sparse_index: useSparse && query.sparseIndex ? query.sparseIndex : null,
             text_query: useSparse && query.textQuery.trim() ? query.textQuery.trim() : null,
             fusion: useSparse ? { Rrf: { k: 60 } } : null,

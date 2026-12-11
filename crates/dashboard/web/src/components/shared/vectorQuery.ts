@@ -1,5 +1,5 @@
 import { formatTableKey } from '@/lib/format';
-import type { PayloadFilter } from '@/lib/types';
+import type { PayloadFilter, TablePayloadIndexView } from '@/lib/types';
 
 export { formatTableKey };
 
@@ -31,19 +31,68 @@ export function formatItemPreview(item: Record<string, unknown> | null | undefin
   return entries.length > 0 ? entries.join(' · ') : '-';
 }
 
-export function parseVectorInput(raw: string): number[] {
-  return raw
-    .split(',')
-    .map((s) => Number(s.trim()))
-    .filter((n) => Number.isFinite(n));
+// Accept decimal/scientific notation, not JavaScript-specific coercions such as
+// empty strings or hexadecimal literals.
+function parseFiniteNumber(raw: string, label: string): number {
+  const value = raw.trim();
+  const number = Number(value);
+  if (
+    !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) ||
+    !Number.isFinite(number)
+  ) {
+    throw new Error(`${label} must be a finite number`);
+  }
+  return number;
 }
 
-export function parseMultiVectorInput(raw: string, errorMessage: string): number[][] {
-  const parsed = JSON.parse(raw) as unknown;
+function isFiniteVectorElement(value: unknown): value is number {
+  // The server's vector DTOs use f32. Do not round the submitted elements,
+  // but reject numbers that would overflow that representation.
+  return typeof value === 'number' && Number.isFinite(Math.fround(value));
+}
+
+function validateVector(values: unknown, dimension: number, label: string): number[] {
+  if (!Array.isArray(values) || values.length !== dimension) {
+    throw new Error(`${label} must contain exactly ${dimension} numbers`);
+  }
+  if (!values.every(isFiniteVectorElement)) {
+    throw new Error(`${label} must contain only finite vector elements`);
+  }
+  return values;
+}
+
+export function parseVectorInput(
+  raw: string,
+  dimension: number | undefined,
+  optional: boolean,
+): number[] | null {
+  if (raw.trim() === '') {
+    if (optional) return null;
+    throw new Error('Dense vector is required');
+  }
+  if (dimension === undefined) throw new Error('Select a dense vector index');
+  const values = raw
+    .split(',')
+    .map((value, i) => parseFiniteNumber(value, `Dense vector element ${i + 1}`));
+  return validateVector(values, dimension, 'Dense vector');
+}
+
+export function parseMultiVectorInput(
+  raw: string,
+  dimension: number | undefined,
+  errorMessage: string,
+): number[][] {
+  if (dimension === undefined) throw new Error('Select a multi-vector index');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(errorMessage);
+  }
   if (!Array.isArray(parsed) || parsed.length === 0) {
     throw new Error(errorMessage);
   }
-  return parsed as number[][];
+  return parsed.map((row, i) => validateVector(row, dimension, `Multi-vector row ${i + 1}`));
 }
 
 export function buildPayloadFilter(
@@ -51,34 +100,39 @@ export function buildPayloadFilter(
   op: PayloadOpKind,
   val: string,
   maxVal: string,
+  indexes: readonly TablePayloadIndexView[],
 ): PayloadFilter | null {
-  if (!attr || op === 'none') return null;
+  if (op === 'none') return null;
+  const fieldType = indexes.find((index) => index.attribute === attr)?.field_type;
+  if (!fieldType) throw new Error('Select an indexed payload attribute');
+
   if (op === 'eq') {
-    const asNum = Number(val);
-    return {
-      Eq: {
-        attribute: attr,
-        value: val.trim() !== '' && Number.isFinite(asNum) ? asNum : val.trim(),
-      },
-    };
+    if (fieldType === 'Keyword') return { Eq: { attribute: attr, value: val } };
+    if (fieldType === 'Numeric') {
+      return { Eq: { attribute: attr, value: parseFiniteNumber(val, 'Payload value') } };
+    }
+    throw new Error('Eq requires a Keyword or Numeric payload attribute');
   }
   if (op === 'booleq') {
-    return { BoolEq: { attribute: attr, value: val.trim().toLowerCase() === 'true' } };
+    if (fieldType !== 'Bool') throw new Error('BoolEq requires a Bool payload attribute');
+    const value = val.trim().toLowerCase();
+    if (value !== 'true' && value !== 'false') {
+      throw new Error('Payload boolean must be true or false');
+    }
+    return { BoolEq: { attribute: attr, value: value === 'true' } };
   }
   if (op === 'range') {
-    const min = val.trim() === '' ? null : Number(val);
-    const max = maxVal.trim() === '' ? null : Number(maxVal);
-    return {
-      Range: {
-        attribute: attr,
-        min: min !== null && Number.isFinite(min) ? min : null,
-        max: max !== null && Number.isFinite(max) ? max : null,
-      },
-    };
+    if (fieldType !== 'Numeric') throw new Error('Range requires a Numeric payload attribute');
+    const min = val.trim() === '' ? null : parseFiniteNumber(val, 'Payload minimum');
+    const max = maxVal.trim() === '' ? null : parseFiniteNumber(maxVal, 'Payload maximum');
+    if (min === null && max === null) throw new Error('Payload range requires at least one bound');
+    if (min !== null && max !== null && min > max) {
+      throw new Error('Payload minimum cannot exceed maximum');
+    }
+    return { Range: { attribute: attr, min, max } };
   }
-  const tags = val
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  if (fieldType !== 'TagSet') throw new Error('TagContainsAny requires a TagSet payload attribute');
+  const tags = val.split(',').map((tag) => tag.trim());
+  if (tags.some((tag) => tag === '')) throw new Error('Payload tags must not be empty');
   return { TagContainsAny: { attribute: attr, tags } };
 }
