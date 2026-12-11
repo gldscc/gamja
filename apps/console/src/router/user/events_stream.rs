@@ -52,7 +52,7 @@ const MAX_QUERY_PARAM_BYTES: usize = 256;
 const MAX_LAST_EVENT_ID_BYTES: usize = 8_000;
 const RESYNC_POSITION: &str = "resync";
 type ResumePosition = BTreeMap<String, LiveEventsCursor>;
-type RingReplies = Vec<(String, LiveEventsPollResponse)>;
+type RingReplies = Vec<(String, Option<LiveEventsPollResponse>)>;
 
 /// Dependency-inverted fan-in source polling per-node agent event rings.
 pub(crate) trait UserEventsSource: Send + Sync + 'static {
@@ -471,26 +471,27 @@ async fn run_stream_forwarder(mut fwd: StreamForwarder) {
     }
 }
 
+fn cursor(ring_id: String, seq: u64) -> LiveEventsCursor {
+    LiveEventsCursor { ring_id, seq }
+}
+
 async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool {
-    let resume_gap = replies.iter().any(|(_, reply)| reply.resume_gap);
-    let previous = std::mem::take(&mut fwd.cursors);
+    let mut resume_gap = false;
+    let mut nodes = BTreeMap::new();
     let mut ordered = Vec::new();
     let mut next = Vec::with_capacity(replies.len());
     for (node, reply) in replies {
+        let Some(reply) = reply else {
+            nodes.entry(node).or_insert(false);
+            continue;
+        };
+        nodes.insert(node.clone(), true);
+        resume_gap |= reply.resume_gap;
         fwd.cursors.insert(
             node.clone(),
-            LiveEventsCursor {
-                ring_id: reply.ring_id.clone(),
-                seq: reply.start_after_seq,
-            },
+            cursor(reply.ring_id.clone(), reply.start_after_seq),
         );
-        next.push((
-            node.clone(),
-            LiveEventsCursor {
-                ring_id: reply.ring_id,
-                seq: reply.next_seq,
-            },
-        ));
+        next.push((node.clone(), cursor(reply.ring_id, reply.next_seq)));
         let mut sort_time = String::new();
         for item in reply.events {
             // A clock regression must not put a higher sequence before a lower one on the same ring.
@@ -500,12 +501,22 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
             ordered.push((sort_time.clone(), node.clone(), item.seq, item.event));
         }
     }
-    // The fan-in can omit unavailable nodes. Reset missing checkpoints and signal that their
-    // retained events may be replayed if they return.
-    if std::mem::take(&mut fwd.invalid_position)
-        || resume_gap
-        || previous.keys().any(|node| !fwd.cursors.contains_key(node))
+    // Prune checkpoints only for nodes removed from topology, or evict omitted nodes to stay
+    // within the Last-Event-ID token budget.
+    let before_prune = fwd.cursors.len();
+    fwd.cursors.retain(|node, _| nodes.contains_key(node));
+    let mut checkpoint_dropped = fwd.cursors.len() < before_prune;
+    while encode_position(&fwd.cursors).is_none()
+        && let Some(evict) = fwd
+            .cursors
+            .keys()
+            .find(|node| !nodes.get(*node).copied().unwrap_or(false))
+            .cloned()
     {
+        fwd.cursors.remove(&evict);
+        checkpoint_dropped = true;
+    }
+    if std::mem::take(&mut fwd.invalid_position) || resume_gap || checkpoint_dropped {
         let frame = Bytes::from_static(
             b"event: resync\ndata: {\"reason\":\"resume_position_unavailable\"}\n\n",
         );

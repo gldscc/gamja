@@ -19,7 +19,7 @@ impl UserEventsSource for RingEventsSource {
         for (node_id, ring) in &self.rings {
             let mut req = base_req.clone();
             req.after = cursors.get(node_id).cloned();
-            out.push((node_id.clone(), ring.poll(&req)));
+            out.push((node_id.clone(), Some(ring.poll(&req))));
         }
         Ok(out)
     }
@@ -137,6 +137,7 @@ async fn live_invocation_events_stream_started_and_succeeded() {
         Some(": connected\n\n")
     );
 
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     ring.push(test_event(
         "ev-start",
         "acct-a",
@@ -152,8 +153,14 @@ async fn live_invocation_events_stream_started_and_succeeded() {
         TraceEventType::FunctionInvocationSucceeded,
     ));
 
-    let f1 = read_frame(&mut body).await;
-    let f2 = read_frame(&mut body).await;
+    let (f1, f2) = tokio::time::timeout_at(deadline, async {
+        (
+            next_frame_text(&mut body).await.unwrap(),
+            next_frame_text(&mut body).await.unwrap(),
+        )
+    })
+    .await
+    .expect("both lifecycle frames must arrive within 1s of publication");
     assert!(f1.contains(r#""id":"ev-start""#));
     assert!(f1.contains("gamja.function.invocation.started"));
     assert!(!f1.contains("hidden-value"));
@@ -711,4 +718,131 @@ async fn heartbeat_keeps_its_cadence_while_agent_poll_is_pending() {
     assert_eq!(read_frame(&mut body).await, ": heartbeat\n\n");
     assert_eq!(read_frame(&mut body).await, ": heartbeat\n\n");
     release.send(()).unwrap();
+}
+
+struct FlakyNodeEventsSource {
+    rings: Vec<(String, Arc<LiveEventRing>)>,
+    omitted_nodes: parking_lot::Mutex<HashSet<String>>,
+}
+
+impl UserEventsSource for FlakyNodeEventsSource {
+    fn poll_all_nodes(
+        &self,
+        base_req: &LiveEventsPollRequest,
+        cursors: &ResumePosition,
+    ) -> Result<RingReplies> {
+        let omitted = self.omitted_nodes.lock().clone();
+        let mut out = Vec::with_capacity(self.rings.len());
+        for (node_id, ring) in &self.rings {
+            if omitted.contains(node_id) {
+                out.push((node_id.clone(), None));
+                continue;
+            }
+            let mut req = base_req.clone();
+            req.after = cursors.get(node_id).cloned();
+            out.push((node_id.clone(), Some(ring.poll(&req))));
+        }
+        Ok(out)
+    }
+}
+
+#[tokio::test]
+async fn transient_poll_failure_preserves_checkpoint_and_recovers_without_replay() {
+    let a = Arc::new(LiveEventRing::new(16));
+    let b = Arc::new(LiveEventRing::new(16));
+    let source = Arc::new(FlakyNodeEventsSource {
+        rings: vec![
+            ("node-a".into(), Arc::clone(&a)),
+            ("node-b".into(), Arc::clone(&b)),
+        ],
+        omitted_nodes: parking_lot::Mutex::new(HashSet::new()),
+    });
+    let (_stop, mut body) = open_test_stream(
+        scope(),
+        source.clone(),
+        allow_arns("acct-a", &["fn-a"]),
+        UserEventsStreamConfig {
+            poll_interval: Duration::from_millis(15),
+            heartbeat_interval: Duration::from_secs(5),
+            ..UserEventsStreamConfig::default()
+        },
+    )
+    .await;
+
+    a.push(success("a-1"));
+    b.push(success("b-1"));
+    let f1 = read_frame(&mut body).await;
+    let f2 = read_frame(&mut body).await;
+    let combined = format!("{f1}\n{f2}");
+    assert!(combined.contains(r#""id":"a-1""#));
+    assert!(combined.contains(r#""id":"b-1""#));
+    let initial_cursors = decode_position(&frame_position(&f2)).unwrap();
+    let b_checkpoint = initial_cursors["node-b"].clone();
+    assert_eq!(b_checkpoint.seq, 1);
+
+    // Simulate a transient poll omission on node-b while node-a continues delivering.
+    source.omitted_nodes.lock().insert("node-b".into());
+    a.push(success("a-2"));
+    b.push(success("b-2"));
+    let a2 = read_frame(&mut body).await;
+    assert!(
+        a2.contains(r#""id":"a-2""#),
+        "expected a-2 without spurious resync, got: {a2}"
+    );
+    let during_outage = decode_position(&frame_position(&a2)).unwrap();
+    assert_eq!(during_outage.get("node-b"), Some(&b_checkpoint));
+
+    // Recover node-b on the same ring: b-2 must arrive without replaying b-1 or resyncing.
+    source.omitted_nodes.lock().remove("node-b");
+    let b2 = read_frame(&mut body).await;
+    assert!(
+        b2.contains(r#""id":"b-2""#),
+        "expected b-2 without replaying b-1, got: {b2}"
+    );
+    let after_recovery = decode_position(&frame_position(&b2)).unwrap();
+    assert_eq!(after_recovery["node-b"].ring_id, b_checkpoint.ring_id);
+    assert_eq!(after_recovery["node-b"].seq, 2);
+}
+
+#[tokio::test]
+async fn omitted_checkpoints_evict_to_stay_within_token_budget() {
+    let live = Arc::new(LiveEventRing::new(16));
+    let idle = Arc::new(LiveEventRing::new(1));
+    let mut rings = vec![("node-live".into(), Arc::clone(&live))];
+    let mut omitted = HashSet::new();
+    for i in 0..128 {
+        let name = format!("node-omitted-{i:04}");
+        omitted.insert(name.clone());
+        rings.push((name, Arc::clone(&idle)));
+    }
+    let source = Arc::new(FlakyNodeEventsSource {
+        rings,
+        omitted_nodes: parking_lot::Mutex::new(HashSet::new()),
+    });
+    let (_stop, mut body) = open_test_stream(
+        scope(),
+        source.clone(),
+        allow_arns("acct-a", &["fn-a"]),
+        UserEventsStreamConfig {
+            poll_interval: Duration::from_millis(15),
+            heartbeat_interval: Duration::from_secs(5),
+            ..UserEventsStreamConfig::default()
+        },
+    )
+    .await;
+
+    // Now all 128 idle nodes become omitted; eviction must trim them to fit the token budget.
+    *source.omitted_nodes.lock() = omitted;
+    live.push(success("after-evict"));
+    let resync = read_frame(&mut body).await;
+    assert!(resync.contains("event: resync"));
+    assert!(resync.contains(r#""reason":"resume_position_unavailable""#));
+
+    let frame = read_frame(&mut body).await;
+    assert!(frame.contains(r#""id":"after-evict""#));
+    let position = frame_position(&frame);
+    assert!(position.len() <= MAX_LAST_EVENT_ID_BYTES);
+    let cursors = decode_position(&position).unwrap();
+    assert_eq!(cursors["node-live"].seq, 1);
+    assert!(cursors.len() < 129);
 }

@@ -17,7 +17,7 @@ use model::{BoundedRing, Error, Result, io::Class};
 use parking_lot::Mutex;
 use pki::PeerRole;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -132,11 +132,15 @@ impl LiveEventsClient {
     }
 
     /// Fan-in poll across every ready agent node in the pool using per-node sequence cursors.
+    ///
+    /// Returns one entry per node currently in the topology: `Some(resp)` for nodes that answered
+    /// this poll and `None` for nodes still in the topology that were unready or failed transiently.
     pub fn poll_all_nodes(
         &self,
         base_req: &LiveEventsPollRequest,
         cursors: &BTreeMap<String, LiveEventsCursor>,
-    ) -> Result<Vec<(String, LiveEventsPollResponse)>> {
+    ) -> Result<Vec<(String, Option<LiveEventsPollResponse>)>> {
+        let topology_nodes = self.known_node_ids();
         let nodes = self.resolve_nodes()?;
         if nodes.is_empty() {
             return Err(Error::ResourceExhausted(
@@ -154,35 +158,54 @@ impl LiveEventsClient {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        if tasks.len() == 1 {
+        let results: Vec<(String, Result<LiveEventsPollResponse>)> = if tasks.len() == 1 {
             let (node_id, conn, body) = tasks
                 .into_iter()
                 .next()
                 .ok_or_else(|| Error::ResourceExhausted("no agent endpoint".into()))?;
-            let resp = poll_single_node(&conn, body)?;
-            return Ok(vec![(node_id, resp)]);
-        }
-
-        let results: Vec<(String, Result<LiveEventsPollResponse>)> =
+            vec![(node_id, poll_single_node(&conn, body))]
+        } else {
             model::exec::global_fanout_pool().map(tasks, |(node_id, conn, body)| {
                 let res = poll_single_node(&conn, body);
                 (node_id, res)
-            })?;
+            })?
+        };
 
-        let mut ok_replies = Vec::with_capacity(results.len());
+        let mut replies = Vec::with_capacity(results.len().max(topology_nodes.len()));
+        let mut seen = BTreeSet::new();
+        let mut ok_count = 0usize;
         let mut last_err = None;
         for (node_id, res) in results {
+            seen.insert(node_id.clone());
             match res {
-                Ok(resp) => ok_replies.push((node_id, resp)),
-                Err(err) => last_err = Some(err),
+                Ok(resp) => {
+                    ok_count += 1;
+                    replies.push((node_id, Some(resp)));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    replies.push((node_id, None));
+                }
             }
         }
-        if ok_replies.is_empty() {
+        if ok_count == 0 {
             return Err(last_err.unwrap_or_else(|| {
                 Error::ResourceExhausted("all live events ring polls failed".into())
             }));
         }
-        Ok(ok_replies)
+        for node_id in topology_nodes {
+            if seen.insert(node_id.clone()) {
+                replies.push((node_id, None));
+            }
+        }
+        Ok(replies)
+    }
+
+    fn known_node_ids(&self) -> Vec<String> {
+        match &self.target {
+            RpcTarget::Direct(_) => vec!["direct".to_owned()],
+            RpcTarget::Pooled(pool) => pool.endpoints().into_iter().map(|ep| ep.node_id).collect(),
+        }
     }
 
     fn resolve_nodes(&self) -> Result<Vec<(String, Connection)>> {
