@@ -4,12 +4,26 @@ import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { t } from '@/lib/i18n';
 import type { AutoRagPolicy, Locale } from '@/lib/types';
-import type {
-  AutoRagCatalogStatus,
-  AutoRagChangeField,
-  AutoRagFieldValue,
-  AutoRagPolicyFieldChange,
+import {
+  getAutoRagPolicyMode,
+  type AutoRagCatalogStatus,
+  type AutoRagChangeField,
+  type AutoRagFieldValue,
+  type AutoRagMode,
+  type AutoRagPolicyFieldChange,
+  type AutoRagUpdateTargetStatus,
 } from './autoRagForm';
+
+function formatModeLabel(mode: AutoRagMode, locale: Locale): string {
+  switch (mode) {
+    case 'hybrid':
+      return t('autorag.mode_hybrid', undefined, locale);
+    case 'dense':
+      return t('autorag.mode_dense', undefined, locale);
+    case 'bm25':
+      return t('autorag.mode_bm25', undefined, locale);
+  }
+}
 
 function formatPrefix(prefix: string, locale: Locale): string {
   if (!prefix) return t('autorag.prefix_whole_bucket', undefined, locale);
@@ -56,9 +70,7 @@ function formatFieldValue(
     case 'prefix':
       return formatPrefix(value.value, locale);
     case 'mode':
-      return value.value === 'hybrid'
-        ? t('autorag.mode_hybrid', undefined, locale)
-        : t('autorag.mode_bm25', undefined, locale);
+      return formatModeLabel(value.value, locale);
     case 'bool':
       if (field === 'enabled') {
         return value.value
@@ -86,9 +98,7 @@ function formatFieldValue(
 }
 
 function PolicySettingsSummary({ policy, locale }: { policy: AutoRagPolicy; locale: Locale }) {
-  const modeLabel = policy.dense_embed
-    ? t('autorag.mode_hybrid', undefined, locale)
-    : t('autorag.mode_bm25', undefined, locale);
+  const modeLabel = formatModeLabel(getAutoRagPolicyMode(policy), locale);
   const statusLabel = policy.enabled
     ? t('autorag.value_enabled', undefined, locale)
     : t('autorag.value_disabled', undefined, locale);
@@ -270,6 +280,54 @@ export function AutoRagCatalogWarning({
             />
           )}
         </FormField>
+      )}
+    </div>
+  );
+}
+
+export interface AutoRagObsoleteEditNoticeProps {
+  policyId: string;
+  reason: Exclude<AutoRagUpdateTargetStatus, 'present'>;
+  locale: Locale;
+  onSwitchToCreate?: () => void;
+}
+
+export function AutoRagObsoleteEditNotice({
+  policyId,
+  reason,
+  locale,
+  onSwitchToCreate,
+}: AutoRagObsoleteEditNoticeProps) {
+  const titleKey =
+    reason === 'scope_changed'
+      ? 'autorag.edit_scope_changed_title'
+      : 'autorag.edit_removed_title';
+  const bodyKey =
+    reason === 'scope_changed'
+      ? 'autorag.edit_scope_changed_body'
+      : 'autorag.edit_removed_body';
+
+  return (
+    <div
+      role="alert"
+      className="space-y-2.5 rounded-lg border border-warn-line bg-warn-bg p-3 text-xs"
+    >
+      <div className="flex items-start gap-2">
+        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warn-strong" />
+        <div className="space-y-1">
+          <p className="font-medium text-warn-strong">
+            {t(titleKey, { id: policyId }, locale)}
+          </p>
+          <p className="text-ink-2">{t(bodyKey, { id: policyId }, locale)}</p>
+        </div>
+      </div>
+
+      {onSwitchToCreate && (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" size="sm" variant="secondary" onClick={onSwitchToCreate}>
+            {t('autorag.switch_to_create', undefined, locale)}
+          </Button>
+        </div>
       )}
     </div>
   );

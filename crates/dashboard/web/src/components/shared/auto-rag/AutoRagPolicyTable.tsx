@@ -15,6 +15,7 @@ import { number } from '@/lib/format';
 import type { Resource } from '@/hooks/useResource';
 import { t } from '@/lib/i18n';
 import type { AutoRagPolicy, AutoRagStatusReply, Locale } from '@/lib/types';
+import { getAutoRagPolicyMode } from './autoRagForm';
 
 export interface AutoRagPolicyTableProps {
   resource: Resource<AutoRagStatusReply[]>;
@@ -85,7 +86,13 @@ export function AutoRagPolicyTable({
           ) : (
             paged.rows.map((item) => {
               const { policy, stats, dlq_entries } = item;
-              const isHybrid = Boolean(policy.dense_embed);
+              const mode = getAutoRagPolicyMode(policy);
+              const modeLabel =
+                mode === 'hybrid'
+                  ? t('autorag.mode_hybrid', undefined, locale)
+                  : mode === 'dense'
+                    ? t('autorag.mode_dense', undefined, locale)
+                    : t('autorag.mode_bm25', undefined, locale);
               const dlqTotal = Math.max(stats.dlq_count, dlq_entries.length);
               return (
                 <TableRow key={policy.policy_id}>
@@ -110,12 +117,8 @@ export function AutoRagPolicyTable({
                   </TableCell>
                   <TableCell>
                     <StatusLabel
-                      state={isHybrid ? 'active' : 'enabled'}
-                      label={
-                        isHybrid
-                          ? t('autorag.mode_hybrid', undefined, locale)
-                          : t('autorag.mode_bm25', undefined, locale)
-                      }
+                      state={mode === 'bm25' ? 'enabled' : 'active'}
+                      label={modeLabel}
                     />
                   </TableCell>
                   <TableCell className="text-xs tabular-nums">

@@ -24,6 +24,7 @@ import type { AutoRagPolicy, Locale } from '@/lib/types';
 import {
   AutoRagCatalogWarning,
   AutoRagCollisionNotice,
+  AutoRagObsoleteEditNotice,
   AutoRagUpdateReview,
 } from './AutoRagPolicyReview';
 import { DenseEmbedFields } from './DenseEmbedFields';
@@ -31,9 +32,11 @@ import {
   computeAutoRagPolicyChanges,
   evaluateAutoRagSubmitGuard,
   hasAutoRagPrefixControlChars,
+  modeUsesDenseEmbed,
   type AutoRagCatalogStatus,
   type AutoRagFormState,
   type AutoRagSheetMode,
+  type AutoRagUpdateTargetStatus,
 } from './autoRagForm';
 
 export interface AutoRagPolicySheetProps {
@@ -43,6 +46,8 @@ export interface AutoRagPolicySheetProps {
   form: AutoRagFormState;
   onPatch: (patch: Partial<AutoRagFormState>) => void;
   existingPolicy: AutoRagPolicy | null;
+  updateTargetStatus?: AutoRagUpdateTargetStatus;
+  onSwitchToCreate?: () => void;
   collidingPolicy: AutoRagPolicy | null;
   suggestedPolicyId: string;
   catalogStatus: AutoRagCatalogStatus;
@@ -63,6 +68,8 @@ export function AutoRagPolicySheet({
   form,
   onPatch,
   existingPolicy,
+  updateTargetStatus = 'present',
+  onSwitchToCreate,
   collidingPolicy,
   suggestedPolicyId,
   catalogStatus,
@@ -92,7 +99,14 @@ export function AutoRagPolicySheet({
 
   const isUpdate = mode === 'update';
   const showCollision = !isUpdate && collidingPolicy !== null;
-  const showCatalogWarning = catalogStatus !== 'ready' && !showCollision;
+  const obsoleteEditReason: Exclude<AutoRagUpdateTargetStatus, 'present'> | null =
+    isUpdate && !existingPolicy
+      ? updateTargetStatus === 'scope_changed'
+        ? 'scope_changed'
+        : 'removed'
+      : null;
+  const showCatalogWarning =
+    catalogStatus !== 'ready' && !showCollision && obsoleteEditReason === null;
 
   const submitLabel = isUpdate
     ? t('autorag.update_submit', undefined, locale)
@@ -134,6 +148,14 @@ export function AutoRagPolicySheet({
           className="flex flex-1 flex-col overflow-hidden"
         >
           <SheetBody className="space-y-3.5">
+            {obsoleteEditReason && (
+              <AutoRagObsoleteEditNotice
+                policyId={form.policyId}
+                reason={obsoleteEditReason}
+                locale={locale}
+                onSwitchToCreate={onSwitchToCreate}
+              />
+            )}
             {showCatalogWarning && (
               <AutoRagCatalogWarning
                 catalogStatus={catalogStatus}
@@ -257,7 +279,11 @@ export function AutoRagPolicySheet({
               {(control) => (
                 <Select
                   value={form.ragMode}
-                  onValueChange={(v) => onPatch({ ragMode: v === 'hybrid' ? 'hybrid' : 'bm25' })}
+                  onValueChange={(v) =>
+                    onPatch({
+                      ragMode: v === 'hybrid' ? 'hybrid' : v === 'dense' ? 'dense' : 'bm25',
+                    })
+                  }
                 >
                   <SelectTrigger {...control}>
                     <SelectValue />
@@ -265,6 +291,9 @@ export function AutoRagPolicySheet({
                   <SelectContent>
                     <SelectItem value="bm25">
                       {t('autorag.mode_bm25', undefined, locale)}
+                    </SelectItem>
+                    <SelectItem value="dense">
+                      {t('autorag.mode_dense', undefined, locale)}
                     </SelectItem>
                     <SelectItem value="hybrid">
                       {t('autorag.mode_hybrid', undefined, locale)}
@@ -303,7 +332,7 @@ export function AutoRagPolicySheet({
               </FormField>
             </div>
 
-            {form.ragMode === 'hybrid' && (
+            {modeUsesDenseEmbed(form.ragMode) && (
               <DenseEmbedFields
                 form={form}
                 locale={locale}

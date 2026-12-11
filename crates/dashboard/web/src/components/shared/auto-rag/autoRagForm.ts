@@ -1,10 +1,30 @@
 import type { Resource } from '@/hooks/useResource';
 import type { AutoRagPolicy, AutoRagStatusReply, CreateAutoRagPolicyRequest } from '@/lib/types';
 
-export type AutoRagMode = 'bm25' | 'hybrid';
+export type AutoRagMode = 'bm25' | 'dense' | 'hybrid';
 export type AutoRagModeFilter = 'all' | AutoRagMode;
 export type AutoRagSheetMode = 'create' | 'update';
 export type AutoRagCatalogStatus = 'ready' | 'loading' | 'refreshing' | 'stale' | 'unavailable';
+export type AutoRagUpdateTargetStatus = 'present' | 'removed' | 'scope_changed';
+
+export function getAutoRagPolicyMode(policy: {
+  sparse_bm25?: boolean;
+  dense_embed?: unknown | null;
+}): AutoRagMode {
+  const hasDense = Boolean(policy.dense_embed);
+  const hasSparse = policy.sparse_bm25 ?? true;
+  if (hasDense && hasSparse) return 'hybrid';
+  if (hasDense) return 'dense';
+  return 'bm25';
+}
+
+export function modeUsesDenseEmbed(mode: AutoRagMode): boolean {
+  return mode === 'dense' || mode === 'hybrid';
+}
+
+export function modeUsesSparseBm25(mode: AutoRagMode): boolean {
+  return mode === 'bm25' || mode === 'hybrid';
+}
 
 export interface AutoRagFormState {
   policyId: string;
@@ -64,6 +84,7 @@ export interface AutoRagSubmitGuard {
     | 'invalid_prefix'
     | 'id_collision'
     | 'catalog_unverified'
+    | 'target_unavailable'
     | 'no_changes'
     | 'missing_required';
 }
@@ -102,7 +123,7 @@ export function createAutoRagFormFromPolicy(policy: AutoRagPolicy): AutoRagFormS
     sourceBucket: policy.source_bucket,
     prefixFilter: policy.prefix_filter,
     targetTable: policy.target_table,
-    ragMode: policy.dense_embed ? 'hybrid' : 'bm25',
+    ragMode: getAutoRagPolicyMode(policy),
     chunkTokens: String(policy.chunk_tokens),
     chunkOverlap: String(policy.chunk_overlap),
     embedUrl: policy.dense_embed?.endpoint_url ?? '',
@@ -118,22 +139,26 @@ export function buildAutoRagPolicyPayload(
   form: AutoRagFormState,
   existing?: AutoRagPolicy | null,
 ): CreateAutoRagPolicyRequest {
+  const useSparse = modeUsesSparseBm25(form.ragMode);
+  const useDense = modeUsesDenseEmbed(form.ragMode);
   return {
     policy_id: form.policyId.trim(),
     source_bucket: form.sourceBucket.trim(),
     // Object prefixes are literal, including leading and trailing spaces.
     prefix_filter: form.prefixFilter,
     target_table: form.targetTable.trim(),
-    ...(existing?.sparse_index_name ? { sparse_index_name: existing.sparse_index_name } : {}),
-    ...(form.ragMode === 'hybrid' && existing?.vector_index_name
+    ...(useSparse && existing?.sparse_index_name
+      ? { sparse_index_name: existing.sparse_index_name }
+      : {}),
+    ...(useDense && existing?.vector_index_name
       ? { vector_index_name: existing.vector_index_name }
       : {}),
     ...(existing ? { max_object_bytes: existing.max_object_bytes } : {}),
     chunk_tokens: Math.max(16, Number(form.chunkTokens) || 512),
     chunk_overlap: Math.max(0, Number(form.chunkOverlap) || 0),
-    sparse_bm25: true,
+    sparse_bm25: useSparse,
     enabled: form.enabled,
-    ...(form.ragMode === 'hybrid'
+    ...(useDense
       ? {
           dense_embed: {
             endpoint_url: form.embedUrl.trim(),
@@ -154,10 +179,8 @@ export function filterAutoRagPolicies(
 ): AutoRagStatusReply[] {
   return items.filter((item) => {
     if (defaultBucket && item.policy.source_bucket !== defaultBucket) return false;
-    const isHybrid = Boolean(item.policy.dense_embed);
-    if (modeFilter === 'bm25') return !isHybrid;
-    if (modeFilter === 'hybrid') return isHybrid;
-    return true;
+    if (modeFilter === 'all') return true;
+    return getAutoRagPolicyMode(item.policy) === modeFilter;
   });
 }
 
@@ -229,8 +252,8 @@ export function computeAutoRagPolicyChanges(
     });
   }
 
-  const prevMode: AutoRagMode = existing.dense_embed ? 'hybrid' : 'bm25';
-  const nextMode: AutoRagMode = next.dense_embed ? 'hybrid' : 'bm25';
+  const prevMode = getAutoRagPolicyMode(existing);
+  const nextMode = getAutoRagPolicyMode(next);
   if (prevMode !== nextMode) {
     changes.push({
       field: 'mode',
@@ -410,7 +433,7 @@ export function evaluateAutoRagSubmitGuard({
     }
   } else {
     if (!existingPolicy) {
-      return { canSubmit: false, buttonDisabled: true, reason: 'missing_required' };
+      return { canSubmit: false, buttonDisabled: true, reason: 'target_unavailable' };
     }
     if (computeAutoRagPolicyChanges(existingPolicy, form).length === 0) {
       return { canSubmit: false, buttonDisabled: true, reason: 'no_changes' };
@@ -419,7 +442,7 @@ export function evaluateAutoRagSubmitGuard({
   if (!form.policyId.trim() || !form.sourceBucket.trim() || !form.targetTable.trim()) {
     return { canSubmit: false, buttonDisabled: false, reason: 'missing_required' };
   }
-  if (form.ragMode === 'hybrid' && (!form.embedUrl.trim() || !form.embedModel.trim())) {
+  if (modeUsesDenseEmbed(form.ragMode) && (!form.embedUrl.trim() || !form.embedModel.trim())) {
     return { canSubmit: false, buttonDisabled: false, reason: 'missing_required' };
   }
   return { canSubmit: true, buttonDisabled: false, reason: 'ready' };
