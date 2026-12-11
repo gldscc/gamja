@@ -26,7 +26,7 @@ import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
 import { formatTableKey } from '@/lib/format';
 import type { Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
 import { TableItemDialogs } from './TableItemDialogs';
-import { USER_TABLE_KEY_FORMAT, extractItemKey } from './tableUtils';
+import { USER_TABLE_KEY_FORMAT, exampleTableKeys, extractItemKey } from './tableUtils';
 
 export interface TableItemsPanelProps {
   activeTable: TableOverviewView;
@@ -67,7 +67,7 @@ export function TableItemsPanel({
   const [itemEditorOpen, setItemEditorOpen] = React.useState(false);
   const [itemEditorMode, setItemEditorMode] = React.useState<'put' | 'update'>('put');
   const [editingKey, setEditingKey] = React.useState<Record<string, unknown> | null>(null);
-  const [itemJson, setItemJson] = React.useState('{\n  "pk": "doc#1",\n  "sk": "v1"\n}');
+  const [itemJson, setItemJson] = React.useState('');
   const [deleteItemTarget, setDeleteItemTarget] = React.useState<TableItemRecord | null>(null);
 
   const pagedItems = paginateSlice(items, itemPage, itemPageSize);
@@ -82,7 +82,11 @@ export function TableItemsPanel({
               value={itemMode}
               onValueChange={(v) => onItemModeChange(v as 'scan' | 'query' | 'get')}
             >
-              <SelectTrigger size="sm" className="w-[110px]" aria-label={t('tables.item_mode_aria', undefined, locale)}>
+              <SelectTrigger
+                size="sm"
+                className="w-[110px]"
+                aria-label={t('tables.item_mode_aria', undefined, locale)}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -96,14 +100,22 @@ export function TableItemsPanel({
                 <Input
                   value={queryPk}
                   onChange={(e) => onQueryPkChange(e.target.value)}
-                  placeholder={t('tables.pk_value', { name: activeTable.partition_key.name }, locale)}
+                  placeholder={t(
+                    'tables.pk_value',
+                    { name: activeTable.partition_key.name },
+                    locale,
+                  )}
                   className="w-36 font-code text-xs"
                 />
                 {activeTable.sort_key && (
                   <Input
                     value={querySk}
                     onChange={(e) => onQuerySkChange(e.target.value)}
-                    placeholder={t('tables.sk_optional', { name: activeTable.sort_key.name }, locale)}
+                    placeholder={t(
+                      'tables.sk_optional',
+                      { name: activeTable.sort_key.name },
+                      locale,
+                    )}
                     className="w-36 font-code text-xs"
                   />
                 )}
@@ -124,12 +136,9 @@ export function TableItemsPanel({
               onClick={() => {
                 setItemEditorMode('put');
                 setEditingKey(null);
-                const seed: Record<string, unknown> = {
-                  [activeTable.partition_key.name]: 'item#1',
-                };
-                if (activeTable.sort_key) {
-                  seed[activeTable.sort_key.name] = 'v1';
-                }
+                const seed = Object.fromEntries(
+                  exampleTableKeys(activeTable).map(({ name, value }) => [name, value]),
+                );
                 setItemJson(JSON.stringify(seed, null, 2));
                 setItemEditorOpen(true);
               }}
@@ -151,7 +160,11 @@ export function TableItemsPanel({
           </TableHeader>
           <TableBody>
             {pagedItems.rows.length === 0 ? (
-              <TableEmptyRow colSpan={3} message={t('empty.items', undefined, locale)} loading={itemsLoading} />
+              <TableEmptyRow
+                colSpan={3}
+                message={t('empty.items', undefined, locale)}
+                loading={itemsLoading}
+              />
             ) : (
               pagedItems.rows.map((item, idx) => {
                 const keyObj = extractItemKey(item, activeTable);

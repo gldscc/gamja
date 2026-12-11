@@ -23,7 +23,7 @@ import type {
   ScoredTableItem,
   TableOverviewView,
 } from '@/lib/types';
-import { USER_TABLE_KEY_FORMAT } from './tableUtils';
+import { USER_TABLE_KEY_FORMAT, exampleTableKeys } from './tableUtils';
 import { t } from '@/lib/i18n';
 
 export interface VectorResultsPanelProps {
@@ -71,9 +71,7 @@ export function VectorResultsPanel({
             {pagedVecHits.rows.length === 0 ? (
               <TableEmptyRow
                 colSpan={5}
-                message={
-                  vecResult ? t('tables.no_hits') : t('tables.run_hint')
-                }
+                message={vecResult ? t('tables.no_hits') : t('tables.run_hint')}
               />
             ) : (
               pagedVecHits.rows.map((hit, idx) => {
@@ -119,21 +117,43 @@ export function VectorResultsPanel({
 export interface VectorSdkSnippetsProps {
   activeTable: TableOverviewView;
   tableEndpoint: string;
+  denseIndex: string;
 }
 
-export function VectorSdkSnippets({ activeTable, tableEndpoint }: VectorSdkSnippetsProps) {
+export function VectorSdkSnippets({
+  activeTable,
+  tableEndpoint,
+  denseIndex,
+}: VectorSdkSnippetsProps) {
   const { toast } = useToast();
   const { copy } = useCopyToClipboard();
-  const endpointUrl = tableEndpoint || 'https://table.gamja.local:8000';
+  const endpointUrl = JSON.stringify(tableEndpoint.trim() || '<TABLE_ENDPOINT_URL>');
+  const tableName = JSON.stringify(activeTable.name);
+  const keys = exampleTableKeys(activeTable);
+  const boto3Key = `{${keys
+    .map(({ name, kind, value }) => {
+      const literal = JSON.stringify(String(value));
+      const pythonValue = kind === 'B' ? `b64decode(${literal})` : literal;
+      return `${JSON.stringify(name)}: {"${kind}": ${pythonValue}}`;
+    })
+    .join(', ')}}`;
+  const binaryImport = keys.some(({ kind }) => kind === 'B')
+    ? 'from base64 import b64decode\n'
+    : '';
 
-  const boto3Snippet = `import boto3
-ddb = boto3.client("dynamodb", endpoint_url="${endpointUrl}", region_name="us-east-1")
-ddb.put_item(TableName="${activeTable.name}", Item={"${activeTable.partition_key.name}": {"S": "doc#1"}})
-res = ddb.get_item(TableName="${activeTable.name}", Key={"${activeTable.partition_key.name}": {"S": "doc#1"}})`;
+  const boto3Snippet = `${binaryImport}import boto3
+ddb = boto3.client("dynamodb", endpoint_url=${endpointUrl}, region_name="us-east-1")
+ddb.put_item(TableName=${tableName}, Item=${boto3Key})
+res = ddb.get_item(TableName=${tableName}, Key=${boto3Key})`;
 
+  const vectorIndex = activeTable.vector_indexes.find(({ name }) => name === denseIndex);
+  const denseExample = vectorIndex
+    ? `# Replace with your embedding of exactly ${vectorIndex.dimension} dimensions.
+hits = client.hybrid_search(${tableName}, dense_index=${JSON.stringify(vectorIndex.name)}, dense_vector=[0.1] * ${vectorIndex.dimension}, top_k=10, explain=True)`
+    : '# No dense vector index selected for this table.';
   const ragSnippet = `from gamja_rag import GamjaClient
-client = GamjaClient("${endpointUrl}")
-hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3], text_query="nvme latency", top_k=10, explain=True)`;
+client = GamjaClient(${endpointUrl})
+${denseExample}`;
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
