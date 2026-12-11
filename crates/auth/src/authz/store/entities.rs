@@ -1,14 +1,14 @@
 //! Policy, Role, Bucket Resource Policy CRUD, bundle resolution, and cursor-paginated listing.
 
 use super::{
-    AuthzStore, condition_for, decode_json, encode_json, ns_counts_key, ns_key, policy_key,
-    resource_s3_key, role_key,
+    AuthzStore, bucket_owner_s3_key, condition_for, decode_json, encode_json, ns_counts_key,
+    ns_key, policy_key, resource_s3_key, role_key,
 };
 use crate::authz::types::{
-    ActorAuthority, MAX_ATTACHED_POLICIES, MAX_SESSION_SECS, MIN_SESSION_SECS, ManagedPolicyRecord,
-    NamespaceCounts, NamespaceRecord, PolicyInput, PolicyRef, ResolvedRoleBundle,
-    ResourcePolicyRecord, RoleRecord, RoleUpsertInput, UpsertPolicyInput,
-    UpsertResourcePolicyInput, UpsertRoleInput, validate_optional_text,
+    ActorAuthority, BucketOwnerRecord, BucketOwnerState, MAX_ATTACHED_POLICIES, MAX_SESSION_SECS,
+    MIN_SESSION_SECS, ManagedPolicyRecord, NamespaceCounts, NamespaceRecord, PolicyInput,
+    PolicyRef, ResolvedRoleBundle, ResourcePolicyRecord, RoleRecord, RoleUpsertInput,
+    UpsertPolicyInput, UpsertResourcePolicyInput, UpsertRoleInput, validate_optional_text,
 };
 use crate::cas::CasStep;
 use crate::table_store::{AuthRecordMutation, RecordCondition};
@@ -468,6 +468,46 @@ impl AuthzStore {
             .load(&resource_s3_key(bucket))?
             .map(|raw| decode_json(&raw))
             .transpose()
+    }
+
+    /// The platform table routes both keys to one shard. BatchGet takes one read snapshot
+    /// for its table entry, including when either row has yet to be created.
+    pub(in crate::authz) fn get_s3_bucket_authorization(
+        &self,
+        bucket: &str,
+    ) -> Result<(
+        Option<ResourcePolicyRecord>,
+        contracts::s3_events::S3EventOwner,
+    )> {
+        use contracts::s3_events::S3EventOwner;
+
+        validate_bucket_name(bucket)?;
+        let policy_key = resource_s3_key(bucket);
+        let owner_key = bucket_owner_s3_key(bucket);
+        let rows = self
+            .resources
+            .load_batch(&[policy_key.clone(), owner_key.clone()])?;
+        let policy = rows
+            .get(&policy_key)
+            .map(|raw| decode_json(raw))
+            .transpose()?;
+        let owner = rows
+            .get(&owner_key)
+            .and_then(|raw| decode_json::<BucketOwnerRecord>(raw).ok())
+            .filter(|row| row.bucket == bucket && row.state == BucketOwnerState::Active)
+            .and_then(|row| {
+                let bucket_id = row.bucket_id?;
+                let (dataset, revision) = bucket_id.split_once(':')?;
+                dataset.parse::<u64>().ok()?;
+                revision.parse::<u64>().ok()?;
+                validate_namespace(&row.owner_namespace).ok()?;
+                Some(S3EventOwner::Verified {
+                    namespace: row.owner_namespace,
+                    bucket_generation: format!("{bucket_id}:{}", row.generation),
+                })
+            })
+            .unwrap_or_default();
+        Ok((policy, owner))
     }
 
     pub fn delete_resource_policy(&self, actor: &ActorAuthority, bucket: &str) -> Result<u64> {
