@@ -11,6 +11,7 @@ use crate::{
 };
 use contracts::{
     audit::HashChain,
+    authz::LAMBDA_SERVICE_PRINCIPAL,
     table::{
         AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
@@ -27,7 +28,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use transport::id_vault_rpc::{IdVaultRpcHandler, LAMBDA_SERVICE_PRINCIPAL, ServiceStsCredentials};
+use transport::id_vault_rpc::{IdVaultRpcHandler, ServiceStsCredentials};
 
 /// Shared-store `TablePort` that can fail every write to one table (the audit log).
 struct FailingTable {

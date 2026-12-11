@@ -12,6 +12,11 @@ pub const MAX_PRINCIPAL_CLAIMS: usize = 64;
 /// Maximum number of values per claim key on a principal.
 pub const MAX_CLAIM_VALUES_PER_KEY: usize = 256;
 
+/// AWS service principal that execution roles trust for `gw-function` sessions.
+pub const LAMBDA_SERVICE_PRINCIPAL: &str = "lambda.amazonaws.com";
+/// AWS service principal trusted by Auto-RAG execution roles.
+pub const BEDROCK_SERVICE_PRINCIPAL: &str = "bedrock.amazonaws.com";
+
 /// Category of authenticated or anonymous caller identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]

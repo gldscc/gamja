@@ -50,8 +50,8 @@ pub use policy::{
     LintSeverity, POLICY_VERSION, PolicyBounds, PolicyKind, PrincipalMatcher,
 };
 pub use principal::{
-    AuthMethod, AuthenticatedPrincipalSpec, MAX_CLAIM_VALUES_PER_KEY, MAX_PRINCIPAL_CLAIMS,
-    MAX_PRINCIPAL_TAGS, Principal, PrincipalKind,
+    AuthMethod, AuthenticatedPrincipalSpec, BEDROCK_SERVICE_PRINCIPAL, LAMBDA_SERVICE_PRINCIPAL,
+    MAX_CLAIM_VALUES_PER_KEY, MAX_PRINCIPAL_CLAIMS, MAX_PRINCIPAL_TAGS, Principal, PrincipalKind,
 };
 pub use quota::{
     AuthzQuotas, DEFAULT_MAX_NAMESPACES, DEFAULT_MAX_POLICIES_PER_NAMESPACE,

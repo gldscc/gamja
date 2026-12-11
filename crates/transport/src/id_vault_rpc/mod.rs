@@ -21,6 +21,7 @@ pub use wire::{
     ServiceStsCredentials,
 };
 
+use contracts::authz::{BEDROCK_SERVICE_PRINCIPAL, LAMBDA_SERVICE_PRINCIPAL};
 use model::{Error, Result};
 use pki::{PeerPrincipal, PeerRole};
 
@@ -37,11 +38,6 @@ pub const PATH_IMPORT_AUTO_RAG_SECRET: &str = "/v1/internal/id-vault/auto-rag/im
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
 /// Upper bound for one peer RPC response body.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024;
-
-/// AWS service principal that execution roles trust for `gw-function` sessions.
-pub const LAMBDA_SERVICE_PRINCIPAL: &str = "lambda.amazonaws.com";
-/// AWS service principal trusted by Auto-RAG execution roles.
-pub const BEDROCK_SERVICE_PRINCIPAL: &str = "bedrock.amazonaws.com";
 
 const ROLES_GATEWAY_FUNCTION: &[PeerRole] = &[PeerRole::GatewayFunction];
 const ROLES_AGENT: &[PeerRole] = &[PeerRole::Agent];

@@ -7,6 +7,7 @@ use auth::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
+    authz::LAMBDA_SERVICE_PRINCIPAL,
     headers::amz,
     sqs::{
         ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageReq,
@@ -17,7 +18,6 @@ use contracts::{
     test_support::{MemObjects, MemTable},
 };
 use function::{
-    aws::router::LAMBDA_SERVICE_PRINCIPAL,
     ports::AsyncInvocationQueue,
     runtime::SandboxWorkerSpec,
     store::{PlatformFunctionMetadataStore, SqsAsyncInvocationQueue},

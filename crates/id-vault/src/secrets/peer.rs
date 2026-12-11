@@ -9,8 +9,9 @@ use auth::{
 };
 use contracts::{
     authz::{
-        Arn, AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind, canonical_role_key,
-        normalize_account_to_namespace, parse_arn, validate_namespace,
+        Arn, AuthMethod, AuthenticatedPrincipalSpec, BEDROCK_SERVICE_PRINCIPAL, Principal,
+        PrincipalKind, canonical_role_key, normalize_account_to_namespace, parse_arn,
+        validate_namespace,
     },
     auto_rag::validate_policy_id,
     iam_actions::sts as sts_act,
@@ -18,8 +19,8 @@ use contracts::{
     validation::{MAX_OBJECT_KEY_BYTES, non_empty_text},
 };
 use transport::id_vault_rpc::{
-    BEDROCK_SERVICE_PRINCIPAL, ImportAutoRagSecretRequest, ImportedAutoRagSecret,
-    ResolveServiceSecretRequest, ResolvedServiceSecret, Service,
+    ImportAutoRagSecretRequest, ImportedAutoRagSecret, ResolveServiceSecretRequest,
+    ResolvedServiceSecret, Service,
 };
 
 const SECRET_PREFIX: &str = "_gamja/auto-rag/";
@@ -32,12 +33,31 @@ impl SecretsManager {
         request: ResolveServiceSecretRequest,
         service_principal: &'static str,
     ) -> Result<ResolvedServiceSecret> {
+        self.resolve_service_secret_inner(request, service_principal, || {})
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resolve_service_secret_between_checks(
+        &self,
+        request: ResolveServiceSecretRequest,
+        service_principal: &'static str,
+        between_checks: impl FnOnce(),
+    ) -> Result<ResolvedServiceSecret> {
+        self.resolve_service_secret_inner(request, service_principal, between_checks)
+    }
+
+    fn resolve_service_secret_inner(
+        &self,
+        request: ResolveServiceSecretRequest,
+        service_principal: &'static str,
+        between_checks: impl FnOnce(),
+    ) -> Result<ResolvedServiceSecret> {
         let tenant = normalize_account_to_namespace(&request.account_id);
         let target = parse_arn(&request.secret_arn).ok();
         let actor = canonical_role_key(&request.role_arn)
             .ok()
             .map(|(ns, name)| Arn::sts_assumed_role(&ns, &name, SESSION_NAME).to_gamja_arn());
-        let result = self.resolve_role_secret(&request, service_principal);
+        let result = self.resolve_role_secret(&request, service_principal, between_checks);
         // Audit successes and failures before returning any secret material. Invalid input is
         // not copied verbatim into the audit log.
         self.audit.record(AuditInput {
@@ -59,6 +79,7 @@ impl SecretsManager {
         &self,
         request: &ResolveServiceSecretRequest,
         service_principal: &'static str,
+        between_checks: impl FnOnce(),
     ) -> Result<Zeroizing<Vec<u8>>> {
         let tenant = normalize_account_to_namespace(&request.account_id);
         validate_namespace(tenant).map_err(|_| Error::Unauthorized)?;
@@ -77,6 +98,11 @@ impl SecretsManager {
         {
             return Err(Error::Unauthorized);
         }
+        let store = self.authz.authority.authz_store();
+        // Bracket trust evaluation and live secret-access authorization with the IAM policy
+        // epoch so a concurrent role/policy update cannot combine trust from one revision with
+        // permissions from another.
+        let (policy_epoch_before, _) = store.epoch_pair()?;
         let role = self
             .authz
             .get_role_by_arn(&request.role_arn)?
@@ -93,6 +119,7 @@ impl SecretsManager {
             email_verified: None,
             require_tag_session: false,
         })?;
+        between_checks();
         let meta = self
             .load_meta(tenant, DEFAULT_BRANCH, secret_name)?
             .ok_or(Error::Unauthorized)?;
@@ -117,6 +144,10 @@ impl SecretsManager {
             VerificationFreshness::LiveControlPlane,
         )?;
         if !decision.is_allow() {
+            return Err(Error::Unauthorized);
+        }
+        let (policy_epoch_after, _) = store.epoch_pair()?;
+        if policy_epoch_after != policy_epoch_before {
             return Err(Error::Unauthorized);
         }
         let ver = self.select_version(&meta, &Value::Null, None)?;

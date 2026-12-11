@@ -10,6 +10,7 @@ use crate::{
 };
 use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput};
 use bytes::Bytes;
+use contracts::authz::{BEDROCK_SERVICE_PRINCIPAL, LAMBDA_SERVICE_PRINCIPAL};
 use gateway_kit::http::{
     ClusterHttpClient, ClusterHttpClientConfig, HttpServerConfig, IdVaultStsClient, PeerRole,
     serve_api_http, test_support::ClusterTestPki, verified_peer,
@@ -21,8 +22,8 @@ use serde_json::json;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use transport::id_vault_rpc::{
-    AssumeRoleAsServiceRequest, BEDROCK_SERVICE_PRINCIPAL, IdVaultRpc, ImportAutoRagSecretRequest,
-    ImportedAutoRagSecret, LAMBDA_SERVICE_PRINCIPAL, ResolveServiceSecretRequest, Service,
+    AssumeRoleAsServiceRequest, IdVaultRpc, ImportAutoRagSecretRequest, ImportedAutoRagSecret,
+    ResolveServiceSecretRequest, Service,
 };
 
 pub(crate) const EXEC_ROLE: &str = "arn:gamja:iam::root:role/lambda-exec";
@@ -556,5 +557,90 @@ async fn import_rejects_names_outside_reserved_prefix_before_writes() {
     }
     assert_eq!(store.epoch().unwrap(), epoch);
     assert!(store.get_role("root", AUTO_RAG_ROLE).unwrap().is_none());
+    listener.shutdown().await;
+}
+
+#[tokio::test]
+async fn resolve_fails_closed_when_role_changes_between_trust_and_policy_checks() {
+    let listener = Listener::start().await;
+    let client = listener.sts_client(PeerRole::Agent);
+    let imported = client
+        .import_auto_rag_secret(&import_request("root", "docs"))
+        .await
+        .unwrap();
+    let store = listener.authority().authz_store();
+    let inline_policy = store
+        .get_role("root", AUTO_RAG_ROLE)
+        .unwrap()
+        .unwrap()
+        .inline_policy_json
+        .expect("imported role must grant GetSecretValue");
+    let request = resolve_request("root", &imported);
+
+    // Revision 1: trusts Bedrock, but grants no secret-read permission.
+    edit_role(&listener, "root", BEDROCK_SERVICE_PRINCIPAL, None);
+    assert!(matches!(
+        client.resolve_service_secret(&request).await,
+        Err(Error::Unauthorized)
+    ));
+
+    // Between the trust check (sees revision 1: Bedrock trust) and live secret-access evaluation
+    // (sees revision 2: Lambda trust + GetSecretValue), update the role so no single revision
+    // allows both checks. Resolution must fail closed and audit a denial without releasing the key.
+    let audit_before = listener._vault.svc.audit.list(0, 50).unwrap().len();
+    let error = listener
+        ._vault
+        .svc
+        .secrets
+        .resolve_service_secret_between_checks(request.clone(), BEDROCK_SERVICE_PRINCIPAL, || {
+            edit_role(
+                &listener,
+                "root",
+                LAMBDA_SERVICE_PRINCIPAL,
+                Some(inline_policy.clone()),
+            );
+        })
+        .unwrap_err();
+    assert!(matches!(error, Error::Unauthorized));
+    assert!(!format!("{error:?}").contains(KEY));
+
+    // Revision 2 alone must also deny because Bedrock is no longer trusted.
+    assert!(matches!(
+        client.resolve_service_secret(&request).await,
+        Err(Error::Unauthorized)
+    ));
+
+    let logs = listener._vault.svc.audit.list(0, 50).unwrap();
+    assert!(logs.len() > audit_before);
+    assert!(
+        logs[audit_before..]
+            .iter()
+            .any(|event| event.action == "secretsmanager:GetSecretValue"
+                && event.actor.ends_with("/auto-rag")
+                && event.outcome == "denied")
+    );
+    assert!(!format!("{logs:?}").contains(KEY));
+
+    // Also verify revoking trust between checks on an initially valid role fails closed.
+    edit_role(
+        &listener,
+        "root",
+        BEDROCK_SERVICE_PRINCIPAL,
+        Some(inline_policy.clone()),
+    );
+    let revoked_mid_flight = listener
+        ._vault
+        .svc
+        .secrets
+        .resolve_service_secret_between_checks(request, BEDROCK_SERVICE_PRINCIPAL, || {
+            edit_role(
+                &listener,
+                "root",
+                LAMBDA_SERVICE_PRINCIPAL,
+                Some(inline_policy.clone()),
+            );
+        })
+        .unwrap_err();
+    assert!(matches!(revoked_mid_flight, Error::Unauthorized));
     listener.shutdown().await;
 }
