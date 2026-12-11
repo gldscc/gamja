@@ -7,13 +7,19 @@
 
 use super::super::IlmTickReport;
 use super::retention_tests::{
-    KEY, Node, expire_policy, named_image, open_owner, put_expirable, seal_req,
+    KEY, Node, expire_policy, named_image, open_owner, put_expirable, seal_on, seal_req,
 };
 use crate::{
     lifecycle::{ApprovalWorkers, worm_guard::RetentionView},
     runtime::microstore_routing::MicroStoreObjectRouter,
 };
-use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+use contracts::{
+    controller::{VoteReply, VoteRequest},
+    replication::{
+        AuthorityTerm, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
+        ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch,
+    },
+};
 use model::{Error, Result};
 use parking_lot::Mutex;
 use placement::MediaClass;
@@ -78,13 +84,12 @@ impl Replica {
     }
 
     /// Win `term` and install verified Primary leadership over `peers` on this runtime.
-    fn promote(&self, term: u64, peers: &[&Replica]) -> Result<Arc<QuorumCoordinator>> {
+    fn promote(&self, term: u64, peers: Vec<QuorumPeer>) -> Result<Arc<QuorumCoordinator>> {
         let term = AuthorityTerm(term);
         self.applier.promote_to_term(term, 0)?;
-        let coordinator = self.applier.assume_leadership(
-            QuorumConfig::new(self.group, self.id, term),
-            peers.iter().map(|peer| peer.peer()).collect(),
-        )?;
+        let coordinator = self
+            .applier
+            .assume_leadership(QuorumConfig::new(self.group, self.id, term), peers)?;
         assert!(
             self.owner
                 .runtime()
@@ -103,12 +108,51 @@ impl Replica {
         assert!(self.owner.runtime().is_follower());
     }
 
-    /// Project `leader`'s committed prefix, as its next replicated batch would.
-    fn learn(&self, leader: &QuorumCoordinator) -> Result<()> {
-        self.applier
-            .replicated_log()
-            .commit_through(leader.committed_order())
-            .map(drop)
+    /// Learn the leader's committed prefix by fetching and verifying entries, not by assuming
+    /// that this follower received every batch that reached a majority.
+    fn learn(&self, leader: &Replica) -> Result<()> {
+        let target = leader.applier.committed_order();
+        self.applier.catch_up_from(leader.applier.as_ref())?;
+        let committed = self.applier.replicated_log().committed_floor()?;
+        assert!(
+            committed >= target,
+            "learn stopped at {committed}, before {target}"
+        );
+        Ok(())
+    }
+}
+
+/// Withhold push delivery starting at a particular order. The follower can still pull the
+/// missing entries through the real catch-up path. No worker has to block or race a timer.
+struct WithheldAppendPeer {
+    applier: Arc<ReplicaApplier>,
+    from_order: u64,
+}
+
+impl QuorumReplica for WithheldAppendPeer {
+    fn replica_id(&self) -> ReplicaId {
+        self.applier.replica_id()
+    }
+
+    fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+        if batch.last_order() >= self.from_order {
+            return Err(Error::OutcomeUnknown(
+                "test withheld append delivery".into(),
+            ));
+        }
+        self.applier.replicate_batch(batch)
+    }
+
+    fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
+        self.applier.read_fence(request)
+    }
+
+    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
+        self.applier.request_vote(request)
+    }
+
+    fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
+        self.applier.fetch_log(request)
     }
 }
 
@@ -122,6 +166,65 @@ fn lock_ids(owner_router: &pool::MicroStoreRouter) -> Result<Vec<String>> {
 }
 
 #[test]
+fn learn_catches_up_withheld_order_three_before_committing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let a = Replica::open(dir.path(), "a", 1)?;
+    let b = Replica::open(dir.path(), "b", 2)?;
+    let c = Replica::open(dir.path(), "c", 3)?;
+    let mut workers = ApprovalWorkers::start(&[(&a.owner, 1), (&b.owner, 1), (&c.owner, 1)])?;
+    let delayed_peer = QuorumPeer {
+        client: Arc::new(WithheldAppendPeer {
+            applier: c.applier.clone(),
+            from_order: 3,
+        }),
+        ..c.peer()
+    };
+    let a_term1 = a.promote(1, vec![b.peer(), delayed_peer])?;
+
+    // Learning an empty prefix is a no-op.
+    c.learn(&a)?;
+    assert_eq!(c.applier.last_log().order, 0);
+    assert_eq!(c.applier.replicated_log().committed_floor()?, 0);
+
+    let router_a = pool::MicroStoreRouter::for_primary_owner(a.owner.clone())?;
+    let router_c = pool::MicroStoreRouter::for_primary_owner(c.owner.clone())?;
+    let now_ms = model::time::now_ms();
+    for id in ["worm-1", "worm-2"] {
+        seal_on(&router_a, id, now_ms)?;
+    }
+    c.learn(&a)?;
+    assert_eq!(a_term1.committed_order(), 2);
+    assert_eq!(c.applier.last_log().order, 2);
+    assert_eq!(c.applier.replicated_log().committed_floor()?, 2);
+    assert_eq!(lock_ids(&router_c)?, ["worm-1", "worm-2"]);
+
+    // A and B form the majority for order 3; C's push append is withheld even if its
+    // peer worker runs immediately. The old learn() hit the corruption guard here.
+    seal_on(&router_a, "worm-3", now_ms)?;
+    assert_eq!(a_term1.committed_order(), 3);
+    assert_eq!(b.applier.last_log().order, 3);
+    assert_eq!(c.applier.last_log().order, 2);
+    assert_eq!(c.applier.replicated_log().committed_floor()?, 2);
+    assert_eq!(lock_ids(&router_c)?, ["worm-1", "worm-2"]);
+
+    c.learn(&a)?;
+    assert_eq!(c.applier.last_log().order, 3);
+    assert_eq!(c.applier.replicated_log().committed_floor()?, 3);
+    assert_eq!(lock_ids(&router_c)?, ["worm-1", "worm-2", "worm-3"]);
+
+    // A follower that already holds order 3 can learn it too; a repeated learn is idempotent.
+    b.learn(&a)?;
+    c.learn(&a)?;
+    for replica in [&b, &c] {
+        assert_eq!(replica.applier.last_log().order, 3);
+        assert_eq!(replica.applier.replicated_log().committed_floor()?, 3);
+    }
+
+    a_term1.shutdown();
+    workers.shutdown()
+}
+
+#[test]
 fn expiry_decided_before_failover_rechecks_locks_replicated_while_following() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let a = Replica::open(dir.path(), "a", 1)?;
@@ -130,17 +233,17 @@ fn expiry_decided_before_failover_rechecks_locks_replicated_while_following() ->
     let mut workers = ApprovalWorkers::start(&[(&a.owner, 1), (&b.owner, 1), (&c.owner, 1)])?;
 
     // Term 1: A leads B and C; the bucket and an expirable object replicate to both.
-    let a_term1 = a.promote(1, &[&b, &c])?;
+    a.promote(1, vec![b.peer(), c.peer()])?;
     let node_a = Node::serve(Arc::clone(&a.owner))?;
     let dataset = node_a.dataset()?;
     let (before, now_ms) = put_expirable(&node_a, &dataset)?;
-    b.learn(&a_term1)?;
-    c.learn(&a_term1)?;
+    b.learn(&a)?;
+    c.learn(&a)?;
     let ilm = node_a.ilm(node_a.objects.clone())?;
 
     // A is partitioned. B wins term 2 with C and seals a lock over the bucket; A, still holding
     // its term-1 authority, has not seen it.
-    let b_term2 = b.promote(2, &[&c])?;
+    b.promote(2, vec![c.peer()])?;
     let router_b = Arc::new(pool::MicroStoreRouter::for_primary_owner(Arc::clone(
         &b.owner,
     ))?);
@@ -148,7 +251,7 @@ fn expiry_decided_before_failover_rechecks_locks_replicated_while_following() ->
         .primary_shard()
         .worm_lock_store()
         .seal_worm_snapshot(&seal_req("worm-term-2", now_ms))?;
-    c.learn(&b_term2)?;
+    c.learn(&b)?;
 
     // A's expiry batch reads its retention view under term-1 authority: no lock yet.
     let mut stale = RetentionView::read(&node_a.router, now_ms)?;
@@ -158,10 +261,10 @@ fn expiry_decided_before_failover_rechecks_locks_replicated_while_following() ->
     // A is deposed, follows B and receives the replicated WORM lock, then regains write
     // authority at term 3. No seal ran after the view was read.
     a.demote();
-    a.applier.catch_up_from(b.applier.as_ref())?;
+    a.learn(&b)?;
     assert_eq!(lock_ids(&node_a.router)?, ["worm-term-2"]);
     b.demote();
-    let a_term3 = a.promote(3, &[&b, &c])?;
+    let a_term3 = a.promote(3, vec![b.peer(), c.peer()])?;
 
     // The surviving term-1 decision must not approve the delete.
     let mut report = IlmTickReport::default();
@@ -246,17 +349,17 @@ fn expiry_fails_closed_while_a_sibling_shard_follows_and_projects_retention() ->
         .map(|replica| (replica.owner.as_ref(), 1))
         .collect();
     let mut workers = ApprovalWorkers::start(&owners)?;
-    let a0_term1 = local[0].promote(1, &[])?;
-    let _a_term1 = a.promote(1, &[&b, &c])?;
-    let a2_term1 = local[2].promote(1, &[])?;
-    let a3_term1 = local[3].promote(1, &[])?;
+    let a0_term1 = local[0].promote(1, vec![])?;
+    a.promote(1, vec![b.peer(), c.peer()])?;
+    let a2_term1 = local[2].promote(1, vec![])?;
+    let a3_term1 = local[3].promote(1, vec![])?;
 
     let (before, now_ms) = put_expirable(&node, &dataset)?;
     let ilm = node.ilm(node.objects.clone())?;
 
     // Only shard 1 loses authority. Shard 0 still accepts the routed object deletion.
     a.demote();
-    let b_term2 = b.promote(2, &[&c])?;
+    b.promote(2, vec![c.peer()])?;
     let mut req = seal_req("worm-mixed-term-2", now_ms);
     req.target.scope = "*".into();
     let router_b = pool::MicroStoreRouter::for_primary_owner(Arc::clone(&b.owner))?;
@@ -264,7 +367,7 @@ fn expiry_fails_closed_while_a_sibling_shard_follows_and_projects_retention() ->
         .primary_shard()
         .worm_lock_store()
         .seal_worm_snapshot(&req)?;
-    c.learn(&b_term2)?;
+    c.learn(&b)?;
     assert!(a.owner.runtime().is_follower());
     local[0].owner.runtime().require_writable()?;
     local[2].owner.runtime().require_writable()?;
@@ -287,7 +390,7 @@ fn expiry_fails_closed_while_a_sibling_shard_follows_and_projects_retention() ->
     // is still a Follower. No local role change or seal brackets the follower projection.
     for caught_up in [false, true] {
         if caught_up {
-            a.applier.catch_up_from(b.applier.as_ref())?;
+            a.learn(&b)?;
             assert_eq!(
                 node.router.shard_by_id(1).unwrap().list_worm_locks()?[0].lock_id,
                 "worm-mixed-term-2"
@@ -313,7 +416,7 @@ fn expiry_fails_closed_while_a_sibling_shard_follows_and_projects_retention() ->
 
     // Once shard 1 returns to Primary, the same stale view must refresh and recognize the lock.
     b.demote();
-    let a_term3 = a.promote(3, &[&b, &c])?;
+    let a_term3 = a.promote(3, vec![b.peer(), c.peer()])?;
     ilm.execute_expirations(
         &policy,
         &dataset,
