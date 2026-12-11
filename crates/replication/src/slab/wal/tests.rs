@@ -69,6 +69,7 @@ fn meta_wal_frame_satisfies_codec_contract() {
     let sample = WalFrame {
         ops: vec![
             WalOp::CheckpointBegin,
+            WalOp::AllocationFence(SlabId(7)),
             WalOp::Stripe(rec.clone()),
             WalOp::CheckpointStripe(rec),
             WalOp::CommitLive(ptr, 2),
@@ -118,7 +119,7 @@ fn idempotent_release_tokens_survive_wal_replay_and_prevent_double_release() {
         let dir_idx = StripeDir::new();
         let cas = CasIndex::new();
         let pending = Mutex::new(HashMap::new());
-        let (wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
+        let wal = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
         wal.apply_committed_stripes(
             || Ok(((), Vec::new(), vec![(ptr, 2)], Vec::new())),
             |()| {
@@ -143,7 +144,7 @@ fn idempotent_release_tokens_survive_wal_replay_and_prevent_double_release() {
         let dir_idx = StripeDir::new();
         let cas = CasIndex::new();
         let pending = Mutex::new(HashMap::new());
-        let (wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
+        let wal = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
         assert_eq!(live_rc(&cas), Some(1));
         assert!(cas.release_tokens.lock().contains(&token));
 
@@ -182,7 +183,7 @@ fn concurrent_wal_checkpoint_and_idempotent_release_never_deadlock() {
     let dir_idx = Arc::new(StripeDir::new());
     let cas = Arc::new(CasIndex::new());
     let pending = Arc::new(Mutex::new(HashMap::new()));
-    let (wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
+    let wal = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
     let wal = Arc::new(wal);
 
     wal.apply_committed_stripes(
@@ -249,7 +250,7 @@ fn concurrent_wal_checkpoint_and_idempotent_release_never_deadlock() {
     let dir_reopen = StripeDir::new();
     let cas_reopen = CasIndex::new();
     let pending_reopen = Mutex::new(HashMap::new());
-    let (_wal_reopen, _) =
+    let _wal_reopen =
         MetaWal::open_and_replay_ring(ring2, None, &dir_reopen, &cas_reopen, &pending_reopen)
             .unwrap();
     assert_eq!(cas_reopen.refcount_of(ptr.content_id), Some(1));
@@ -292,7 +293,7 @@ fn append_failure_does_not_publish_uncommitted_cas_across_checkpoint_and_reopen(
         let dir_idx = StripeDir::new();
         let cas = CasIndex::new();
         let pending = Mutex::new(HashMap::new());
-        let (wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
+        let wal = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
 
         // 1. Commit baseline extent durably.
         wal.apply_committed_stripes(
@@ -400,7 +401,7 @@ fn append_failure_does_not_publish_uncommitted_cas_across_checkpoint_and_reopen(
     let dir_reopen = StripeDir::new();
     let cas_reopen = CasIndex::new();
     let pending_reopen = Mutex::new(HashMap::new());
-    let (_wal_reopen, _) =
+    let _wal_reopen =
         MetaWal::open_and_replay_ring(ring2, None, &dir_reopen, &cas_reopen, &pending_reopen)
             .unwrap();
     assert_eq!(cas_reopen.refcount_of(committed_ptr.content_id), Some(1));
@@ -451,7 +452,7 @@ fn successive_release_intents_with_identical_key_and_extent_both_decrement_while
         let dir_idx = StripeDir::new();
         let cas = CasIndex::new();
         let pending = Mutex::new(HashMap::new());
-        let (wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
+        let wal = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending).unwrap();
 
         // Shared extent held by 1 permanent reference + 2 successive volume lifetimes (rc = 3).
         wal.apply_committed_stripes(
@@ -486,7 +487,7 @@ fn successive_release_intents_with_identical_key_and_extent_both_decrement_while
     let dir_reopen = StripeDir::new();
     let cas_reopen = CasIndex::new();
     let pending_reopen = Mutex::new(HashMap::new());
-    let (wal_reopen, _) =
+    let wal_reopen =
         MetaWal::open_and_replay_ring(ring2, None, &dir_reopen, &cas_reopen, &pending_reopen)
             .unwrap();
     assert_eq!(cas_reopen.refcount_of(ptr.content_id), Some(1));
@@ -497,4 +498,58 @@ fn successive_release_intents_with_identical_key_and_extent_both_decrement_while
         .apply_idempotent_releases(&cas_reopen, &items2)
         .unwrap();
     assert_eq!(cas_reopen.refcount_of(ptr.content_id), Some(1));
+}
+
+#[test]
+fn allocation_fence_retains_each_namespace_after_out_of_order_completed_deletes() -> Result<()> {
+    use crate::slab::BlockTransport;
+    use contracts::replication::ReplicaId;
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("allocation-fence.img");
+    let replica = ReplicaId([1; 16]);
+    let directory = StripeDir::new();
+    let cas = CasIndex::new();
+    let pending = Mutex::new(HashMap::new());
+    {
+        let transport = BlockTransport::new();
+        let ring = transport.open_or_format_disk(replica, &img, 16 << 20, "disk-0")?;
+        let wal = MetaWal::open_and_replay_ring(ring, None, &directory, &cas, &pending)?;
+        // The lower numeric namespace's largest allocation must not be forgotten
+        // by either an allocation in a greater namespace or a belated lower ID.
+        for slab_id in [
+            SlabId((1 << 32) | 9),
+            SlabId((2 << 32) | 4),
+            SlabId((1 << 32) | 3),
+        ] {
+            let location = Arc::new(SlabLoc {
+                slab_id,
+                primary_node: "node".into(),
+                primary_replica: replica.0,
+                shards: vec![ShardLoc {
+                    index: 0,
+                    replica: replica.0,
+                    node: "node".into(),
+                }],
+            });
+            wal.reserve_slab_layout(&directory, &location)?;
+            assert!(wal.apply_pending_delete_slab(&directory, &pending, location)?);
+            wal.apply_complete_delete_slab(&pending, slab_id)?;
+        }
+        assert!(wal.unresolved_reservations().is_empty());
+        assert!(pending.lock().is_empty());
+        assert_eq!(wal.max_local_seq(1), 9);
+        assert_eq!(wal.max_local_seq(2), 4);
+        wal.force_checkpoint(&directory, &cas, &pending, None)?;
+    }
+    let transport = BlockTransport::new();
+    let ring = transport.open_or_format_disk(replica, &img, 16 << 20, "disk-0")?;
+    let wal = MetaWal::open_and_replay_ring(ring, None, &directory, &cas, &pending)?;
+    assert_eq!(wal.max_local_seq(1), 9);
+    assert_eq!(wal.max_local_seq(2), 4);
+    assert_eq!(wal.max_local_seq(3), 0);
+    assert!(wal.unresolved_reservations().is_empty());
+    assert!(pending.lock().is_empty());
+    assert_eq!(cas.total_bytes(), 0);
+    Ok(())
 }

@@ -43,6 +43,7 @@ pub(super) const OP_PENDING_DELETE_SLAB: u8 = 14;
 pub(super) const OP_COMPLETE_DELETE_SLAB: u8 = 15;
 pub(super) const OP_CHECKPOINT_BEGIN: u8 = 16;
 pub(super) const OP_RESERVE_SLAB: u8 = 17;
+pub(super) const OP_ALLOCATION_FENCE: u8 = 18;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WalOp {
@@ -61,6 +62,7 @@ pub(super) enum WalOp {
     CompleteDeleteSlab(SlabId),
     CheckpointBegin,
     ReserveSlab(SlabLoc),
+    AllocationFence(SlabId),
 }
 
 #[cfg(test)]
@@ -184,6 +186,10 @@ fn encode_wal_op(w: &mut BinaryWriter, op: &WalOp, seen: &mut HashSet<SlabId>) -
             Ok(())
         }
         WalOp::ReserveSlab(loc) => encode_slab_loc_op(w, OP_RESERVE_SLAB, loc),
+        WalOp::AllocationFence(id) => {
+            encode_allocation_fence(w, *id);
+            Ok(())
+        }
     }
 }
 
@@ -211,6 +217,11 @@ pub(super) fn encode_slab_loc_op(w: &mut BinaryWriter, tag: u8, loc: &SlabLoc) -
         w.write_str_u16(&shard.node, 256, "shard_node", Endian::Big)?;
     }
     Ok(())
+}
+
+pub(super) fn encode_allocation_fence(w: &mut BinaryWriter, id: SlabId) {
+    w.write_u8(OP_ALLOCATION_FENCE);
+    w.write_u64_be(id.0);
 }
 
 pub(super) fn encode_complete_delete_slab(w: &mut BinaryWriter, slab_id: SlabId) {
@@ -517,6 +528,7 @@ pub(super) fn decode_wal_ops(
             OP_COMPLETE_DELETE_SLAB => WalOp::CompleteDeleteSlab(SlabId(r.read_u64_be()?)),
             OP_CHECKPOINT_BEGIN => WalOp::CheckpointBegin,
             OP_RESERVE_SLAB => WalOp::ReserveSlab(decode_slab_loc(&mut r)?),
+            OP_ALLOCATION_FENCE => WalOp::AllocationFence(SlabId(r.read_u64_be()?)),
             _ => return Err(Error::Corruption("unknown MetaWal op tag".into())),
         };
         ops.push(op);

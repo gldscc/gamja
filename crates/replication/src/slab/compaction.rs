@@ -339,24 +339,15 @@ impl SlabFabric {
         {
             let _ = self.checkpoint_wal_if_needed();
         }
-        let pending: Vec<(SlabId, Arc<contracts::slab::SlabLoc>)> = self
-            .pending_deletes
-            .lock()
-            .iter()
-            .map(|(&id, loc)| (id, Arc::clone(loc)))
-            .collect();
+        let pending: Vec<SlabId> = self.pending_deletes.lock().keys().copied().collect();
         let mut completed = 0usize;
         let mut first_err: Option<Error> = None;
-        for (slab_id, loc) in pending {
+        for slab_id in pending {
             let Some(guard) = self.cas.try_claim_pending_delete(slab_id) else {
                 continue;
             };
-            if !self.pending_deletes.lock().contains_key(&slab_id) {
-                guard.finish_completed();
-                continue;
-            }
-            match self.execute_pending_slab_delete(slab_id, &loc, guard, true) {
-                Ok(()) => completed += 1,
+            match self.execute_pending_slab_delete(slab_id, guard, true) {
+                Ok(deleted) => completed += usize::from(deleted),
                 Err(err) => {
                     if first_err.is_none() {
                         first_err = Some(err);

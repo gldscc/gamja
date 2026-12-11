@@ -6,7 +6,8 @@ use super::{
     wal_codec::{
         OP_CHECKPOINT_BEGIN, OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RELEASE_TOKEN,
         OP_RESERVE_SLAB, OP_RESTORE_LIVE, WalOp, checked_op_count, decode_wal_ops,
-        encode_pending_delete_slab, encode_ptr_op, encode_slab_loc_op, encode_stripe_record,
+        encode_allocation_fence, encode_pending_delete_slab, encode_ptr_op, encode_slab_loc_op,
+        encode_stripe_record,
     },
     writer::StripeDir,
 };
@@ -94,22 +95,40 @@ pub(super) struct ReplayOutcome {
     pub(super) last_seq: u64,
     pub(super) logged_slabs: HashSet<SlabId>,
     pub(super) ckpt_chunks: u32,
-    pub(super) max_slab_id: u64,
+    pub(super) allocation_fence: AllocationFence,
     /// Durable `OP_RESERVE_SLAB` layouts never resolved by publication or deletion.
     pub(super) reserved_slabs: HashMap<SlabId, Arc<SlabLoc>>,
+}
+
+/// Monotonic allocation high-water mark, one entry per replica namespace, independent of
+/// the lifetime of its slabs. A retirement or completed deletion cannot lower this fence.
+#[derive(Default)]
+pub(super) struct AllocationFence(HashMap<u32, SlabId>);
+
+impl AllocationFence {
+    pub(super) fn observe(&mut self, slab_id: SlabId) {
+        if !slab_id.is_zero() {
+            let high = self.0.entry((slab_id.0 >> 32) as u32).or_insert(slab_id);
+            *high = (*high).max(slab_id);
+        }
+    }
+
+    pub(super) fn local_seq(&self, prefix: u32) -> u32 {
+        self.0.get(&prefix).map_or(0, |id| id.0 as u32)
+    }
 }
 
 /// Replay accumulator: publication set, allocation high-water mark, and unresolved reservations.
 #[derive(Default)]
 struct ReplayAcc {
     logged_slabs: HashSet<SlabId>,
-    max_slab_id: u64,
+    allocation_fence: AllocationFence,
     reserved_slabs: HashMap<SlabId, Arc<SlabLoc>>,
 }
 
 impl ReplayAcc {
     fn observe(&mut self, slab_id: SlabId) {
-        self.max_slab_id = self.max_slab_id.max(slab_id.0);
+        self.allocation_fence.observe(slab_id);
     }
 
     /// Publication or a durable deletion record supersedes an allocation reservation.
@@ -188,7 +207,7 @@ pub(super) fn replay_ring_and_checkpoint(
         last_seq: ring.last_seq(),
         logged_slabs: acc.logged_slabs,
         ckpt_chunks,
-        max_slab_id: acc.max_slab_id,
+        allocation_fence: acc.allocation_fence,
         reserved_slabs: acc.reserved_slabs,
     })
 }
@@ -214,6 +233,7 @@ fn apply_checkpoint_ops(
     for op in ops {
         match op {
             WalOp::CheckpointBegin => {}
+            WalOp::AllocationFence(id) => acc.observe(id),
             WalOp::CheckpointStripe(record) => {
                 let slab_id = record.header.slab_id;
                 acc.resolve(slab_id);
@@ -281,7 +301,7 @@ fn apply_incremental_wal_op(
             cas.release(&ptr)?;
         }
         WalOp::RetireSlab(slab_id) => {
-            acc.observe(slab_id);
+            acc.resolve(slab_id);
             acc.logged_slabs.remove(&slab_id);
             let _ = directory.remove_slab(slab_id);
             cas.mark_slab_retired(slab_id);
@@ -307,7 +327,10 @@ fn apply_incremental_wal_op(
             pending_deletes.lock().remove(&slab_id);
         }
         WalOp::ReserveSlab(loc) => acc.reserve(loc),
-        WalOp::RestoreLive(_, _) | WalOp::RegisterSlabTotal(_, _) | WalOp::CheckpointBegin => {
+        WalOp::RestoreLive(_, _)
+        | WalOp::RegisterSlabTotal(_, _)
+        | WalOp::CheckpointBegin
+        | WalOp::AllocationFence(_) => {
             return Err(Error::Corruption(
                 "checkpoint-only op encountered in incremental MetaWal tail".into(),
             ));
@@ -399,6 +422,7 @@ pub(super) fn build_ring_snapshot(
     cas: &CasIndex,
     pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
     reserved: &HashMap<SlabId, Arc<SlabLoc>>,
+    allocation_fence: &AllocationFence,
 ) -> Result<(HashSet<SlabId>, Option<Vec<u8>>)> {
     let stripes = directory.snapshot_all_stripes();
     let (slab_totals, live_entries) = cas.snapshot_for_checkpoint();
@@ -409,7 +433,8 @@ pub(super) fn build_ring_snapshot(
         + live_entries.len()
         + release_tokens.len()
         + pending.len()
-        + reserved.len();
+        + reserved.len()
+        + allocation_fence.0.len();
     let mut new_logged_slabs = HashSet::new();
     if content_ops == 0 {
         return Ok((new_logged_slabs, None));
@@ -419,10 +444,14 @@ pub(super) fn build_ring_snapshot(
         256 + stripes.len() * 320
             + live_entries.len() * 88
             + release_tokens.len() * 33
-            + (pending.len() + reserved.len()) * 128,
+            + (pending.len() + reserved.len()) * 128
+            + allocation_fence.0.len() * 9,
     );
     w.write_u32_be(checked_op_count(total_ops)?);
     w.write_u8(OP_CHECKPOINT_BEGIN);
+    for id in allocation_fence.0.values() {
+        encode_allocation_fence(&mut w, *id);
+    }
     for rec in &stripes {
         let include_loc = new_logged_slabs.insert(rec.header.slab_id);
         w.write_u8(OP_CHECKPOINT_STRIPE);

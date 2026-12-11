@@ -165,24 +165,19 @@ impl SlabFabric {
         let directory = Arc::new(StripeDir::new());
         let cas = Arc::new(CasIndex::new());
         let pending_deletes = Mutex::new(HashMap::new());
-        let (wal, max_slab_id) = match &config.meta_ring {
-            Some(ring) => {
-                let (log, id) = MetaWal::open_and_replay_ring(
-                    Arc::clone(ring),
-                    config.volume_store.as_deref(),
-                    &directory,
-                    &cas,
-                    &pending_deletes,
-                )?;
-                (Some(log), id)
-            }
-            None => (None, 0),
+        let wal = match &config.meta_ring {
+            Some(ring) => Some(MetaWal::open_and_replay_ring(
+                Arc::clone(ring),
+                config.volume_store.as_deref(),
+                &directory,
+                &cas,
+                &pending_deletes,
+            )?),
+            None => None,
         };
         let local_replica = config.primary_hint.unwrap_or(config.targets[0].replica);
         let replica_prefix = replica_slab_prefix(local_replica);
         let reconciled = super::degrade::reconcile_on_open(
-            replica_prefix,
-            max_slab_id,
             wal.as_ref()
                 .map(MetaWal::unresolved_reservations)
                 .unwrap_or_default(),
@@ -190,9 +185,12 @@ impl SlabFabric {
             &cas,
             &pending_deletes,
         );
-        let next_local_seq = Arc::new(AtomicU32::new(
-            reconciled.max_local_seq.saturating_add(1).max(1),
-        ));
+        let next_seq = wal
+            .as_ref()
+            .map_or(0, |log| log.max_local_seq(replica_prefix))
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("slab ID namespace exhausted".into()))?;
+        let next_local_seq = Arc::new(AtomicU32::new(next_seq));
         let unhealthy_set: HashSet<ReplicaId> = config
             .targets
             .iter()

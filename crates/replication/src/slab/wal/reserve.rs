@@ -1,6 +1,6 @@
-//! Durable `OP_RESERVE_SLAB` slab allocation records: the single authority for every minted
-//! `SlabId` and its complete attempted layout from before the first shard append until the slab
-//! is published (`OP_STRIPE`) or durably queued/completed for deletion.
+//! Durable `OP_RESERVE_SLAB` records: the authority for each unpublished slab's complete
+//! attempted layout, from before the first shard append until publication or durable deletion.
+//! The allocation fence outlives these reservations, including after retirement and checkpoint.
 #![forbid(unsafe_code)]
 
 use super::{MetaWal, MetaWalState};
@@ -28,6 +28,7 @@ impl MetaWalState {
 
     pub(super) fn resolve_reservations(&mut self, slabs: impl IntoIterator<Item = SlabId>) {
         for slab_id in slabs {
+            self.allocation_fence.observe(slab_id);
             self.reserved.remove(&slab_id);
         }
     }
@@ -83,6 +84,7 @@ impl MetaWal {
             encode_slab_loc_op(w, OP_RESERVE_SLAB, &merged)
         })?;
         self.write_and_sync(&mut st, w.as_bytes())?;
+        st.allocation_fence.observe(slab_id);
         st.reserved.insert(slab_id, Arc::new(merged));
         Ok(())
     }

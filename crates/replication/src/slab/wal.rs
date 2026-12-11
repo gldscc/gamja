@@ -7,11 +7,13 @@ use super::{
     cas::CasIndex,
     wal_codec::{
         OP_CHECKPOINT_STRIPE, OP_RELEASE, OP_RELOCATED, OP_RETIRE_SLAB, OP_STRIPE,
-        WAL_HEADER_BYTES, checked_op_count, encode_commit_live, encode_complete_delete_slab,
-        encode_frame_with, encode_idempotent_releases_frame, encode_len_ptr,
-        encode_pending_delete_slab, encode_pin, encode_ptr_op, encode_stripe_record,
+        WAL_HEADER_BYTES, checked_op_count, encode_commit_live, encode_frame_with,
+        encode_idempotent_releases_frame, encode_len_ptr, encode_pending_delete_slab, encode_pin,
+        encode_ptr_op, encode_stripe_record,
     },
-    wal_replay::{build_ring_snapshot, persist_store_checkpoint, replay_ring_and_checkpoint},
+    wal_replay::{
+        AllocationFence, build_ring_snapshot, persist_store_checkpoint, replay_ring_and_checkpoint,
+    },
     writer::{StripeDir, StripeRecord},
 };
 #[cfg(test)]
@@ -48,6 +50,8 @@ struct MetaWalState {
     ckpt_chunks: u32,
     /// Durable `OP_RESERVE_SLAB` layouts not yet resolved by publication or a deletion record.
     reserved: HashMap<SlabId, Arc<SlabLoc>>,
+    /// High-water IDs survive resolution/retirement independently of physical layout state.
+    allocation_fence: AllocationFence,
 }
 
 pub(super) struct MetaWal {
@@ -62,22 +66,24 @@ impl MetaWal {
         directory: &StripeDir,
         cas: &CasIndex,
         pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
-    ) -> Result<(Self, u64)> {
+    ) -> Result<Self> {
         let outcome =
             replay_ring_and_checkpoint(&ring, volume_store, directory, cas, pending_deletes)?;
-        Ok((
-            Self {
-                state: Mutex::new(MetaWalState {
-                    ring,
-                    last_seq: outcome.last_seq,
-                    logged_slabs: outcome.logged_slabs,
-                    ckpt_chunks: outcome.ckpt_chunks,
-                    reserved: outcome.reserved_slabs,
-                }),
-                fenced: AtomicBool::new(false),
-            },
-            outcome.max_slab_id,
-        ))
+        Ok(Self {
+            state: Mutex::new(MetaWalState {
+                ring,
+                last_seq: outcome.last_seq,
+                logged_slabs: outcome.logged_slabs,
+                ckpt_chunks: outcome.ckpt_chunks,
+                reserved: outcome.reserved_slabs,
+                allocation_fence: outcome.allocation_fence,
+            }),
+            fenced: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn max_local_seq(&self, replica_prefix: u32) -> u32 {
+        self.state.lock().allocation_fence.local_seq(replica_prefix)
     }
 
     pub(super) fn is_fenced(&self) -> bool {
@@ -226,6 +232,9 @@ impl MetaWal {
                     Ok(())
                 })?;
                 self.write_and_sync(&mut st, w.as_bytes())?;
+                for (ptr, _) in &wal_commits {
+                    st.allocation_fence.observe(ptr.slab_id);
+                }
             }
             Ok(())
         })();
@@ -391,6 +400,9 @@ impl MetaWal {
         // Durable MetaWal commit happens BEFORE any in-memory publication, retirement, or shard delete.
         self.write_and_sync(&mut st, w.as_bytes())?;
         st.resolve_reservations(newly_seen.iter().copied().chain([retired_slab]));
+        for (_, ptr) in relocations {
+            st.allocation_fence.observe(ptr.slab_id);
+        }
         st.logged_slabs.extend(newly_seen);
         st.logged_slabs.remove(&retired_slab);
 
@@ -407,53 +419,6 @@ impl MetaWal {
             pending_deletes.lock().insert(retired_slab, Arc::clone(loc));
         }
         Ok(removed_loc)
-    }
-
-    /// Durably record an exclusively owned, zero-live abandoned slab in `pending_deletes`
-    /// under `wal.state` so physical shard deletion survives crashes and transient delete faults.
-    /// Returns `Ok(false)` without queueing if `MetaWal` or `StripeDir` already published the slab.
-    pub(super) fn apply_pending_delete_slab(
-        &self,
-        directory: &StripeDir,
-        pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
-        loc: Arc<SlabLoc>,
-    ) -> Result<bool> {
-        let slab_id = loc.slab_id;
-        let mut st = self.state.lock();
-        self.ensure_not_fenced()?;
-        if directory.locate_arc(slab_id).is_some() || st.logged_slabs.contains(&slab_id) {
-            return Ok(false);
-        }
-        let loc = st.complete_layout(loc);
-        let mut w = BinaryWriter::with_capacity(WAL_HEADER_BYTES + 128 + loc.shards.len() * 32);
-        encode_frame_with(&mut w, &mut HashSet::new(), |w, _| {
-            w.write_u32_be(1);
-            encode_pending_delete_slab(w, &loc)
-        })?;
-        self.write_and_sync(&mut st, w.as_bytes())?;
-        st.resolve_reservations([slab_id]);
-        pending_deletes.lock().insert(slab_id, loc);
-        Ok(true)
-    }
-
-    /// Durably mark a pending physical slab shard deletion complete after all shards are unlinked.
-    pub(super) fn apply_complete_delete_slab(
-        &self,
-        pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
-        slab_id: SlabId,
-    ) -> Result<()> {
-        let mut w = BinaryWriter::with_capacity(WAL_HEADER_BYTES + 16 + 32);
-        let mut dummy_seen = HashSet::new();
-        encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
-            w.write_u32_be(1);
-            encode_complete_delete_slab(w, slab_id);
-            Ok(())
-        })?;
-        let mut st = self.state.lock();
-        self.write_and_sync(&mut st, w.as_bytes())?;
-        st.resolve_reservations([slab_id]);
-        pending_deletes.lock().remove(&slab_id);
-        Ok(())
     }
 
     /// Atomically persist healed slab locations/digests/offsets to MetaWal **before** replacing
@@ -487,34 +452,6 @@ impl MetaWal {
             st.logged_slabs.extend(seen);
         }
         Ok(directory.replace_slab_records(slab_id, new_location, records))
-    }
-
-    /// Atomically persist explicit slab retirement triggered by GC or self-healing under `wal.state`.
-    /// The caller (`SlabFabric::retire_slab_for_gc`) has already closed `retired_slab` through the
-    /// shared slab write-pin gate, so no in-flight stripe can still publish into it.
-    pub(super) fn apply_retire_slab(
-        &self,
-        directory: &StripeDir,
-        cas: &CasIndex,
-        retired_slab: SlabId,
-    ) -> Result<Option<Arc<SlabLoc>>> {
-        let mut w = BinaryWriter::with_capacity(WAL_HEADER_BYTES + 16 + 32);
-        let mut dummy_seen = HashSet::new();
-        encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
-            w.write_u32_be(1);
-            w.write_u8(OP_RETIRE_SLAB);
-            w.write_u64_be(retired_slab.0);
-            Ok(())
-        })?;
-        let mut st = self.state.lock();
-        if directory.locate(retired_slab).is_none() {
-            return Ok(None);
-        }
-        self.write_and_sync(&mut st, w.as_bytes())?;
-        st.logged_slabs.remove(&retired_slab);
-        let loc = directory.remove_slab(retired_slab);
-        cas.mark_slab_retired(retired_slab);
-        Ok(loc)
     }
 
     /// Proactively checkpoint `StripeDir` + `CasIndex` + `pending_deletes` whenever
@@ -557,8 +494,13 @@ impl MetaWal {
         volume_store: Option<&Store>,
     ) -> Result<()> {
         self.ensure_not_fenced()?;
-        let (new_logged_slabs, snap) =
-            build_ring_snapshot(directory, cas, pending_deletes, &st.reserved)?;
+        let (new_logged_slabs, snap) = build_ring_snapshot(
+            directory,
+            cas,
+            pending_deletes,
+            &st.reserved,
+            &st.allocation_fence,
+        )?;
         if let Some(store) = volume_store {
             match persist_store_checkpoint(store, st.last_seq, snap.as_deref(), st.ckpt_chunks) {
                 Ok(new_chunks) => {
@@ -608,11 +550,15 @@ impl MetaWal {
         })?;
         self.write_and_sync(st, w.as_bytes())?;
         st.resolve_reservations(newly_seen.iter().copied());
+        for (ptr, _) in committed {
+            st.allocation_fence.observe(ptr.slab_id);
+        }
         st.logged_slabs.extend(newly_seen);
         Ok(())
     }
 }
 
 mod reserve;
+mod retire;
 #[cfg(test)]
 mod tests;

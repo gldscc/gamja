@@ -27,7 +27,6 @@ use std::{
 };
 
 pub(super) struct ReconciledOpenState {
-    pub(super) max_local_seq: u32,
     pub(super) abandoned_slabs: HashMap<SlabId, Arc<SlabLoc>>,
     pub(super) retired_slabs: HashSet<SlabId>,
 }
@@ -36,34 +35,14 @@ pub(super) struct ReconciledOpenState {
 /// authoritative `MetaWal` publication before minting any new `SlabId`. Every reservation never
 /// resolved by publication or a deletion record is an abandoned slab whose complete attempted
 /// layout (every participating replica, not only local shards) is recovered from the WAL itself,
-/// so recovery never depends on a local-only physical shard scan. Always advances
-/// `max_local_seq` past every replayed, reserved, or pending slab carrying `replica_prefix`.
+/// so recovery never depends on a local-only physical shard scan.
 pub(super) fn reconcile_on_open(
-    replica_prefix: u32,
-    wal_max_slab_id: u64,
     reservations: HashMap<SlabId, Arc<SlabLoc>>,
     directory: &StripeDir,
     cas: &CasIndex,
     pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
 ) -> ReconciledOpenState {
-    let local = |slab_id: SlabId| (slab_id.0 >> 32) as u32 == replica_prefix;
-    let mut max_local_seq = if local(SlabId(wal_max_slab_id)) {
-        wal_max_slab_id as u32
-    } else {
-        0
-    };
     let pending_ids: HashSet<SlabId> = pending_deletes.lock().keys().copied().collect();
-    let records = directory.snapshot_all_stripes();
-    let observed = records
-        .iter()
-        .map(|rec| rec.header.slab_id)
-        .chain(pending_ids.iter().copied())
-        .chain(reservations.keys().copied());
-    for slab_id in observed {
-        if local(slab_id) {
-            max_local_seq = max_local_seq.max(slab_id.0 as u32);
-        }
-    }
     let mut retired_slabs = HashSet::new();
     for &slab_id in &pending_ids {
         retired_slabs.insert(slab_id);
@@ -82,7 +61,6 @@ pub(super) fn reconcile_on_open(
         cas.seal_slab_for_delete(slab_id);
     }
     ReconciledOpenState {
-        max_local_seq,
         abandoned_slabs,
         retired_slabs,
     }
@@ -380,8 +358,8 @@ impl SlabFabric {
                     .lock()
                     .insert(slab_id, Arc::clone(&loc));
             }
-            match self.execute_pending_slab_delete(slab_id, &loc, guard, checkpoint_after) {
-                Ok(()) => reclaimed += 1,
+            match self.execute_pending_slab_delete(slab_id, guard, checkpoint_after) {
+                Ok(completed) => reclaimed += usize::from(completed),
                 Err(err) => {
                     if first_err.is_none() {
                         first_err = Some(err);
@@ -401,16 +379,22 @@ impl SlabFabric {
     pub(super) fn execute_pending_slab_delete(
         &self,
         slab_id: SlabId,
-        loc: &SlabLoc,
         guard: ActiveDeleteGuard<'_>,
         checkpoint_after: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        // Read the authoritative pending layout only AFTER the exclusive claim. The
+        // WAL may have merged additional attempted layouts when enqueueing this slab.
+        let loc = self.pending_deletes.lock().get(&slab_id).cloned();
+        let Some(loc) = loc else {
+            guard.finish_completed();
+            return Ok(false);
+        };
         if self.cas.slab_pinned(slab_id) {
             return Err(model::Error::Conflict(
                 format!("refusing to delete write-pinned slab {}", slab_id.0).into(),
             ));
         }
-        self.delete_slab_shards(slab_id, loc)?;
+        self.delete_slab_shards(slab_id, &loc)?;
         if let Some(wal) = &self.wal {
             wal.apply_complete_delete_slab(&self.pending_deletes, slab_id)?;
         } else {
@@ -422,7 +406,7 @@ impl SlabFabric {
         if checkpoint_after && self.wal.is_some() {
             self.checkpoint_wal_if_needed()?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Best-effort post-unpin reconciliation: durably enqueue and delete exclusively owned

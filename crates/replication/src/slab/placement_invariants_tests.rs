@@ -1918,3 +1918,349 @@ fn remote_only_abandoned_slabs_recover_from_durable_reservations_with_local_only
     }
     Ok(())
 }
+
+/// Two pin-held, unpublished stripes of one foreground slab use different admitted layouts
+/// after a degraded transition in the other packer. Aborting both must reconcile the *union*,
+/// even when the first abandonment candidate contains only the older layout.
+#[test]
+fn merged_reservation_is_deleted_on_first_claim_and_pending_replay() -> Result<()> {
+    use super::{StagedChunk, StripePacker, writer::write_packed_stripe_inner};
+    use contracts::slab::Codec;
+
+    for restart_with_pending in [false, true] {
+        let dir = TempDir::new()?;
+        let targets: Vec<_> = (1..=7)
+            .map(|i| {
+                make_target(
+                    i,
+                    "zone-a",
+                    &format!("rack-{i}"),
+                    MediaClass::Nvme,
+                    TierRole::Hot,
+                )
+            })
+            .collect();
+        let cluster = open_disk_cluster(dir.path(), &targets)?;
+        let local = targets[0].replica;
+        let make_cfg = |ring| {
+            let mut cfg = SlabConfig::new(targets.clone());
+            cfg.primary_hint = Some(local);
+            cfg.fault_tolerance = 2;
+            cfg.cache_budget_bytes = 0;
+            cfg.meta_ring = Some(ring);
+            cfg
+        };
+        let tx = Arc::new(ScriptedFaultTransport::new(Arc::clone(&cluster.transport)));
+        let fabric = SlabFabric::new(
+            make_cfg(Arc::clone(&cluster.primary_ring)),
+            Arc::clone(&tx) as Arc<dyn ShardTransport>,
+        )?;
+        let slab = fabric.active_slab_id();
+        let mut pins = fabric.cas_index().slab_write_pins();
+        let mut stage = |plan: &Arc<super::PlacementPlan>, seed| -> Result<_> {
+            let bytes = structured_data(seed, 8192);
+            let packed = {
+                let mut packer = fabric.packer.lock();
+                assert!(
+                    packer
+                        .push_chunk(
+                            StagedChunk {
+                                content_id: ContentId::from_bytes(&bytes),
+                                codec: Codec::Raw,
+                                raw_len: bytes.len() as u32,
+                                stored_len: bytes.len() as u32,
+                                delta_base: None,
+                                stored_bytes: bytes,
+                                unique_idx: 0,
+                                refs: 1,
+                            },
+                            plan.profile
+                        )?
+                        .is_none()
+                );
+                let packed = packer
+                    .flush_with_profile(plan.profile)?
+                    .expect("staged stripe");
+                pins.pin(packed.header.slab_id)?;
+                packed
+            };
+            assert_eq!(packed.header.slab_id, slab);
+            fabric.reserve_slab_layouts([plan])?;
+            let (record, _, _) =
+                write_packed_stripe_inner(packed, plan, fabric.cas.epoch(), fabric.transport())
+                    .map_err(|failure| failure.error)?;
+            Ok(record)
+        };
+        let first = fabric.ensure_plan_for_slab(slab)?;
+        assert_eq!(first.profile, ErasureProfile::RS_4_2);
+        let record_a = stage(&first, 4101)?;
+
+        // The compaction packer fails on one of A's peers and publishes a same-profile
+        // degraded candidate. This clears the global plan cache but leaves A's active
+        // foreground slab and its writer pin intact.
+        let other = StripePacker::with_shared_seq(
+            fabric.replica_prefix(),
+            Arc::clone(&fabric.next_local_seq),
+        );
+        let failed_slab = other.active_slab_id();
+        *fabric.compaction_packer.lock() = Some(other);
+        let retry = StripePacker::with_shared_seq(
+            fabric.replica_prefix(),
+            Arc::clone(&fabric.next_local_seq),
+        )
+        .active_slab_id();
+        let failed_peer = first
+            .location
+            .shards
+            .iter()
+            .map(|shard| ReplicaId(shard.replica))
+            .find(|&rep| rep != local)
+            .expect("remote shard");
+        let degraded = fabric.plan_degraded_targets(retry, &[failed_peer])?;
+        fabric.publish_degraded_placement(degraded, failed_slab, retry)?;
+        assert_eq!(fabric.active_slab_id(), slab);
+        let second = fabric.ensure_plan_for_slab(slab)?;
+        assert_eq!(second.profile, first.profile);
+        let first_keys: BTreeSet<_> = first
+            .location
+            .shards
+            .iter()
+            .map(|s| (ReplicaId(s.replica), s.index))
+            .collect();
+        let second_keys: BTreeSet<_> = second
+            .location
+            .shards
+            .iter()
+            .map(|s| (ReplicaId(s.replica), s.index))
+            .collect();
+        let union: BTreeSet<_> = first_keys.union(&second_keys).copied().collect();
+        let new_peer = second_keys
+            .iter()
+            .map(|&(rep, _)| rep)
+            .find(|rep| !first_keys.iter().any(|(old, _)| old == rep))
+            .expect("second admitted layout introduces a replica outside the first");
+        assert!(union.len() > first_keys.len());
+        let record_b = stage(&second, 4102)?;
+
+        // Both writes reached transport but neither passed publication. Abandon the
+        // first layout before the second, exactly as two aborted sibling writes do.
+        fabric.record_abandoned_records([record_a.as_ref(), record_b.as_ref()]);
+        assert_eq!(fabric.directory().locate_arc(slab), None);
+        assert_eq!(fabric.cas_index().live_bytes(), 0);
+        let physical: BTreeSet<_> = cluster
+            .transport
+            .list_local_shards()?
+            .into_iter()
+            .map(|s| {
+                assert_eq!(s.slab_id, slab);
+                (s.replica, s.shard_index)
+            })
+            .collect();
+        assert_eq!(physical, union);
+        assert_eq!(
+            fabric.reclaim_abandoned_slabs_inner(false)?,
+            0,
+            "writer pin protects both layouts"
+        );
+        drop(pins);
+
+        if restart_with_pending {
+            // Fail a peer known only to the second layout. A narrower first delete
+            // would falsely complete the durable union without even trying this peer.
+            tx.faults.lock().fail_deletes.insert(new_peer);
+            assert!(fabric.reclaim_abandoned_slabs_inner(false).is_err());
+            assert_eq!(fabric.pending_shard_delete_count(), 1);
+            let remaining = cluster.transport.list_local_shards()?;
+            assert!(!remaining.is_empty());
+            assert!(
+                remaining
+                    .iter()
+                    .all(|s| s.replica == new_peer && s.slab_id == slab)
+            );
+        } else {
+            assert_eq!(fabric.reclaim_abandoned_slabs_inner(false)?, 1);
+            assert_eq!(fabric.pending_shard_delete_count(), 0);
+            assert!(
+                cluster.transport.list_local_shards()?.is_empty(),
+                "first claim must delete every attempted shard"
+            );
+        }
+        let wal = fabric.wal.as_ref().expect("attached WAL");
+        assert!(wal.unresolved_reservations().is_empty());
+        wal.force_checkpoint(
+            &fabric.directory,
+            &fabric.cas,
+            &fabric.pending_deletes,
+            None,
+        )?;
+        drop(fabric);
+        drop(tx);
+        drop(cluster.primary_ring);
+        drop(cluster.transport);
+
+        let (reopened, ring) = reopen_disk_cluster(&cluster.paths, 0)?;
+        let tx = Arc::new(ScriptedFaultTransport::new(Arc::clone(&reopened)));
+        tx.faults.lock().local_only = Some(local);
+        let fabric = SlabFabric::new(make_cfg(ring), tx as Arc<dyn ShardTransport>)?;
+        assert_eq!(fabric.pending_shard_delete_count(), 0);
+        assert_eq!(fabric.cas_index().total_bytes(), 0);
+        assert_eq!(fabric.cas_index().live_bytes(), 0);
+        assert!(fabric.active_slab_id().0 > slab.0);
+        assert!(
+            reopened.list_local_shards()?.is_empty(),
+            "restart must leave zero shards across all participating replicas"
+        );
+    }
+    Ok(())
+}
+
+/// GC retires the highest allocated slab before its grace-delayed physical deletion.
+/// Neither checkpoint backend may discard the allocator fence when all live metadata
+/// and reservations for that slab have disappeared.
+#[test]
+fn retired_highest_slab_id_remains_fenced_through_both_checkpoint_backends() -> Result<()> {
+    use crate::{
+        OrphanShardGc, OrphanShardGcConfig, ReplState, state::PENDING_SHARD_DELETE_PREFIX,
+    };
+    use volume::{Limits, Store};
+
+    for store_checkpoint in [false, true] {
+        let dir = TempDir::new()?;
+        let targets: Vec<_> = (1..=6)
+            .map(|i| {
+                make_target(
+                    i,
+                    "zone-a",
+                    &format!("rack-{i}"),
+                    MediaClass::Nvme,
+                    TierRole::Hot,
+                )
+            })
+            .collect();
+        let local = targets[0].replica;
+        let cluster = open_disk_cluster(dir.path(), &targets)?;
+        let limits = Limits::for_memory_budget(8 << 20)?;
+        let store = crate::test_support::create_store(
+            dir.path(),
+            "gc-store.img",
+            16 << 20,
+            limits.clone(),
+        )?;
+        let make_cfg = |ring, store: &Arc<Store>| {
+            let mut cfg = SlabConfig::new(targets.clone());
+            cfg.primary_hint = Some(local);
+            cfg.fault_tolerance = 2;
+            cfg.cache_budget_bytes = 0;
+            cfg.meta_ring = Some(ring);
+            cfg.volume_store = store_checkpoint.then(|| Arc::clone(store));
+            cfg
+        };
+        let state = Arc::new(ReplState::new(Arc::clone(&store)));
+        let gc = OrphanShardGc::new(Arc::clone(&state), OrphanShardGcConfig::default())?;
+        let fabric = SlabFabric::new(
+            make_cfg(Arc::clone(&cluster.primary_ring), &store),
+            Arc::clone(&cluster.transport) as Arc<dyn ShardTransport>,
+        )?;
+        assert_eq!(fabric.current_profile()?, ErasureProfile::RS_4_2);
+        let ptr = fabric.put(&structured_data(4201, SLAB_STRIPE_ALIGN_BYTES))?;
+        let highest = fabric.seal_active_slab()?;
+        assert_eq!(ptr.slab_id, highest);
+        fabric.release(&ptr)?;
+        assert_eq!(fabric.cas_index().refcount_of(ptr.content_id), None);
+        let retired = gc.retire_slab(&fabric, highest, 100)?;
+        assert_eq!(retired.enqueued_shards, 6);
+        assert_eq!(gc.sweep_pending_deletes(&fabric, 101)?.deferred_grace, 6);
+        assert_eq!(fabric.directory().locate_arc(highest), None);
+        assert_eq!(fabric.cas_index().total_bytes(), 0);
+        assert_eq!(
+            fabric.pending_shard_delete_count(),
+            0,
+            "GC uses its own durable grace queue"
+        );
+        assert_eq!(state.count_pending_shard_deletes()?, 6);
+        let physical = cluster.transport.list_local_shards()?;
+        assert_eq!(physical.len(), 6);
+        assert!(physical.iter().all(|s| s.slab_id == highest));
+        assert!(physical.iter().any(|s| s.replica == local));
+        let wal = fabric.wal.as_ref().expect("attached WAL");
+        assert!(wal.unresolved_reservations().is_empty());
+        wal.force_checkpoint(
+            &fabric.directory,
+            &fabric.cas,
+            &fabric.pending_deletes,
+            store_checkpoint.then_some(store.as_ref()),
+        )?;
+        assert!(fabric.meta_wal_checkpoint_seq() > 0);
+        drop(fabric);
+        drop(gc);
+        drop(state);
+        drop(store);
+        drop(cluster.primary_ring);
+        drop(cluster.transport);
+
+        // The checkpoint has no live directory/CAS record or pending MetaWal deletion.
+        // Reopen while the highest slab's physical shards are still owned by GC.
+        let store = Arc::new(Store::open(&[dir.path().join("gc-store.img")], limits)?);
+        let state = Arc::new(ReplState::new(Arc::clone(&store)));
+        let gc = OrphanShardGc::new(Arc::clone(&state), OrphanShardGcConfig::default())?;
+        let (reopened, ring) = reopen_disk_cluster(&cluster.paths, 0)?;
+        let fabric = SlabFabric::new(
+            make_cfg(ring, &store),
+            Arc::clone(&reopened) as Arc<dyn ShardTransport>,
+        )?;
+        assert_eq!(state.count_pending_shard_deletes()?, 6);
+        assert_eq!(reopened.list_local_shards()?.len(), 6);
+        assert!(
+            fabric.active_slab_id().0 > highest.0,
+            "checkpoint must retain the retired allocation fence"
+        );
+        let payload = structured_data(4202, SLAB_STRIPE_ALIGN_BYTES);
+        let live = fabric.put(&payload)?;
+        assert!(live.slab_id.0 > highest.0);
+        assert_eq!(fabric.get(&live)?.as_ref(), payload.as_slice());
+
+        // Grace expires only after new placement. Deleting old shards must preserve
+        // every new live shard and refcount, including after another checkpoint/reopen.
+        assert_eq!(
+            gc.sweep_pending_deletes(&fabric, retired.grace_until_ms)?
+                .deleted,
+            6
+        );
+        assert_eq!(state.count_pending_shard_deletes()?, 0);
+        let residual = reopened.list_local_shards()?;
+        assert_eq!(residual.len(), 6);
+        assert!(residual.iter().all(|s| s.slab_id == live.slab_id));
+        assert_eq!(fabric.cas_index().refcount_of(live.content_id), Some(1));
+        assert_eq!(fabric.get(&live)?.as_ref(), payload.as_slice());
+        let snap = store.snapshot()?;
+        let mut raw = snap.export(Some(PENDING_SHARD_DELETE_PREFIX))?;
+        assert!(
+            raw.next_row()?
+                .is_none_or(|row| !row.key().starts_with(PENDING_SHARD_DELETE_PREFIX))
+        );
+        drop(raw);
+        fabric.wal.as_ref().expect("WAL").force_checkpoint(
+            &fabric.directory,
+            &fabric.cas,
+            &fabric.pending_deletes,
+            store_checkpoint.then_some(store.as_ref()),
+        )?;
+        drop(fabric);
+        drop(reopened);
+        let (reopened, ring) = reopen_disk_cluster(&cluster.paths, 0)?;
+        let fabric = SlabFabric::new(
+            make_cfg(ring, &store),
+            Arc::clone(&reopened) as Arc<dyn ShardTransport>,
+        )?;
+        assert_eq!(fabric.get(&live)?.as_ref(), payload.as_slice());
+        assert_eq!(fabric.cas_index().refcount_of(live.content_id), Some(1));
+        assert_eq!(fabric.cas_index().refcount_of(ptr.content_id), None);
+        assert!(
+            reopened
+                .list_local_shards()?
+                .iter()
+                .all(|s| s.slab_id == live.slab_id)
+        );
+    }
+    Ok(())
+}
