@@ -1,4 +1,6 @@
-use super::{AsOfPoint, BranchStore, DatasetId, Limits, ObjectCondition, Pool, open_test_store};
+use super::{
+    AsOfPoint, BranchId, BranchStore, DatasetId, Limits, ObjectCondition, Pool, open_test_store,
+};
 use branch::keys::{HIST, HIST_GEN, HIST_GEN_CURSOR, HistoryChangeKind, branch_hist_pair_keys};
 use contracts::{
     branch_cow::{branch_obj_key, encode_live_overlay_value, encode_object_preimage_bytes},
@@ -133,12 +135,18 @@ fn backfill_preserves_object_put_recorded_before_index_is_ready() -> model::Resu
     let ds = DatasetId(77);
     let user_key = branch_obj_key(ds, "pending")?;
 
-    // A store from before the index can already have timestamp anchors and demand history.
+    // A store awaiting index backfill can already hold a history pin.
     let base = raw.snapshot()?.generation();
     let timestamp_key = branch::keys::branch_ts_key(1, base);
     raw.commit_kv_ops(
         &[volume::KvOp::Put(&timestamp_key, &base.to_be_bytes())],
         volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    branches.pin_history(
+        ds,
+        base,
+        contracts::branch_cow::pins::HistoryPinKind::PitSaga,
+        &BranchId::parse("pending-backfill")?,
     )?;
     pool.user_objects()
         .put_object_bytes(ds, "pending", b"new", ObjectCondition::Any, &[])?;

@@ -2,7 +2,11 @@
 //! Point-in-time create saga, immutable shard snapshot anchoring, incarnation fencing,
 //! durable retryable compensation, crash resume, and idempotent delete saga.
 
-use super::{StackBranchService, registry::StackRow};
+use super::{
+    StackBranchService,
+    cut::{member_dataset, shard_pin_targets},
+    registry::StackRow,
+};
 use contracts::{
     branch::{AsOfPoint, BranchScope, CreateBranchReq, DeleteBranchReq},
     branch_stack::{
@@ -10,6 +14,7 @@ use contracts::{
         StackBranchError, StackBranchResult, StackMember, StackRef, StackState,
         generate_stack_ulid, stack_arn, stack_member_branch_id,
     },
+    containers::Directory,
 };
 use model::Error;
 use pool::{MicroStoreShard, branch::AnchorPhase};
@@ -36,7 +41,8 @@ impl StackBranchService {
             resolved.push(member);
         }
 
-        let (initial_as_of_ms, shard_cuts) = self.plan_shard_cuts(req.as_of, unique_shard_ids)?;
+        let (initial_as_of_ms, shard_cuts) =
+            self.initial_shard_cuts(req.as_of, unique_shard_ids)?;
         let now_ms = self.now_ms();
 
         let stack_id = generate_stack_ulid(now_ms)?;
@@ -107,6 +113,14 @@ impl StackBranchService {
     }
 
     fn drive_create_saga(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
+        if row.stack.as_of_ms == 0 && row.shard_cuts.iter().any(|cut| cut.base_generation == 0) {
+            self.ensure_lease_active(&row)?;
+            if let Err(err) = self.capture_latest_cut(&mut row) {
+                return self.enter_compensation(row, "cut", err.to_string());
+            }
+            row.stack.updated_at_ms = self.now_ms();
+            row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+        }
         let total = row.stack.members.len();
         let start = (row.stack.step as usize).min(total);
 
@@ -149,11 +163,22 @@ impl StackBranchService {
                     );
                 };
 
-                match shard.branch_store().anchor_snapshot_cut(
+                let (datasets, pin_non_dataset_members) = shard_pin_targets(&row, shard_id)?;
+                let _admissions = match datasets
+                    .iter()
+                    .map(|dataset| self.catalog.enter(*dataset))
+                    .collect::<model::Result<Vec<_>>>()
+                {
+                    Ok(admissions) => admissions,
+                    Err(err) => return self.enter_compensation(row, "anchor", err.to_string()),
+                };
+                match shard.branch_store().anchor_snapshot_cut_for_datasets(
                     &row.stack.stack_id,
                     as_of,
                     Some(row.stack.as_of_ms),
                     row.lease_epoch,
+                    &datasets,
+                    pin_non_dataset_members,
                 ) {
                     Ok(anchor) => {
                         let was_anchored = row.shard_cuts[cut_idx].anchored;
@@ -479,10 +504,17 @@ impl StackBranchService {
             scope: member_scope(member.service, &member.resource),
             as_of: Some(AsOfPoint::Generation(base_generation)),
         };
-        match shard
-            .branch_store()
-            .fenced_create_branch(&req, stack_id, lease_epoch)
-        {
+        let dataset = member_dataset(member).map_err(MemberMutationErr::Failed)?;
+        let _admission = dataset
+            .map(|dataset| self.catalog.enter(dataset))
+            .transpose()
+            .map_err(|err| MemberMutationErr::Failed(err.to_string()))?;
+        match shard.branch_store().fenced_create_branch_for_dataset(
+            &req,
+            stack_id,
+            lease_epoch,
+            dataset,
+        ) {
             Ok(created) => Ok((created.base_generation, created.base_timestamp_ms)),
             Err(Error::Conflict(_)) => Err(MemberMutationErr::Fenced),
             Err(err) => Err(MemberMutationErr::Failed(format!(
@@ -513,7 +545,9 @@ impl StackBranchService {
                 state: match phase {
                     AnchorPhase::Compensating => StackState::Compensating,
                     AnchorPhase::Deleting => StackState::Deleting,
-                    AnchorPhase::Active | AnchorPhase::Released => StackState::Creating,
+                    AnchorPhase::Active | AnchorPhase::Released | AnchorPhase::Sampling => {
+                        StackState::Creating
+                    }
                 },
             }),
             Err(err) => Err(StackBranchError::Internal(format!(

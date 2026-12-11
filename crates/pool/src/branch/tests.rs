@@ -315,11 +315,14 @@ fn receipt_publication_inspects_the_merged_pre_write_record() -> model::Result<(
 }
 
 #[test]
-fn online_gc_retains_timestamp_history_after_the_last_branch_is_deleted() -> model::Result<()> {
+fn retention_window_roots_history_until_expiry_after_branch_drop() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("gc-pin.img");
     let (base_payload, branch_payload) = (pattern_bytes(160_000, 701), pattern_bytes(160_000, 702));
     let branch_id = BranchId::parse("gc-pin-branch")?;
+    use contracts::branch_cow::pins::HistoryPinKind;
+    let window = BranchId::parse("gc-retention-window")?;
+    let dataset = DatasetId(1);
     let (base_receipt, branch_receipt, cut);
     {
         let pool = Pool::create_image(&img, 768 << 20, Limits::default())?;
@@ -342,6 +345,14 @@ fn online_gc_retains_timestamp_history_after_the_last_branch_is_deleted() -> mod
 
         let branches = BranchStore::new(pool.raw_store());
         cut = branches.record_timestamp(1_000)?;
+        branches.pin_history(
+            dataset,
+            cut,
+            HistoryPinKind::Retention {
+                expires_at_ms: u64::MAX,
+            },
+            &window,
+        )?;
         create_branch(
             &branches,
             &branch_id,
@@ -409,8 +420,9 @@ fn online_gc_retains_timestamp_history_after_the_last_branch_is_deleted() -> mod
     assert_eq!(branches.resolve_as_of(AsOfPoint::TimestampMs(1_000))?, cut);
     let historical = branches.open_view(&BranchId::main(), Some(AsOfPoint::TimestampMs(1_000)))?;
     let object_key = contracts::branch_cow::branch_obj_key(DatasetId(1), "base-obj")?;
-    let previous = historical.get(&object_key)?.expect("historical object row");
-    let (receipt, _) = super::keys::decode_receipt_payload(&previous)?.expect("historical receipt");
+    let previous = historical.get(&object_key)?.ok_or(model::Error::NotFound)?;
+    let (receipt, _) =
+        super::keys::decode_receipt_payload(&previous)?.ok_or(model::Error::NotFound)?;
     assert_eq!(receipt, base_receipt);
     let mut historical_body = Vec::new();
     pool.blob()
@@ -425,6 +437,38 @@ fn online_gc_retains_timestamp_history_after_the_last_branch_is_deleted() -> mod
         ),
         Err(model::Error::NotFound)
     ));
+    drop(historical);
+    assert_eq!(branches.prune_unpinned_history()?, 0);
+    assert_eq!(branches.resolve_as_of(AsOfPoint::TimestampMs(1_000))?, cut);
+
+    // Move the persisted deadline into the past to exercise expiry without a wall-clock wait.
+    branches.pin_history(
+        dataset,
+        cut,
+        HistoryPinKind::Retention { expires_at_ms: 1 },
+        &window,
+    )?;
+    assert!(branches.prune_unpinned_history()? > 0);
+    assert!(matches!(
+        branches.resolve_as_of(AsOfPoint::TimestampMs(1_000)),
+        Err(model::Error::NotFound)
+    ));
+    let snap = pool.raw_store().snapshot()?;
+    for prefix in [
+        branch::keys::HIST,
+        branch::keys::HIST_GEN,
+        contracts::branch_cow::pins::PREFIX,
+    ] {
+        assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+    }
+    drop(snap);
+    OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+        .run_once(OnlineGcRequest::default())?;
+    assert!(matches!(
+        pool.blob().read_range(&base_receipt, 0, 1, &mut Vec::new()),
+        Err(model::Error::NotFound)
+    ));
+
     Ok(())
 }
 

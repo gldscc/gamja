@@ -82,7 +82,8 @@ impl PrepareFailure {
             | model::Error::Backend(_)) => {
                 Self::Indeterminate(err.message().map_or_else(|| err.to_string(), str::to_owned))
             }
-            err @ (model::Error::NotFound
+            err @ (model::Error::DatasetRetiring
+            | model::Error::NotFound
             | model::Error::Unauthorized
             | model::Error::Corruption(_)) => Self::Request(err),
         }
@@ -267,6 +268,7 @@ fn is_retryable_commit_error(err: &model::Error) -> bool {
             TableConflictReason::classify(msg) == TableConflictReason::Unavailable
         }
         model::Error::InvalidArgument(_)
+        | model::Error::DatasetRetiring
         | model::Error::NotFound
         | model::Error::Unauthorized
         | model::Error::Corruption(_) => false,

@@ -21,7 +21,7 @@ pub use backfill::{
 };
 pub use maintenance::{
     HistoryMaintenanceGuard, HistoryMaintenanceLock, history_maintenance_lock,
-    min_active_pin_generation, min_retained_history_generation, min_retained_timestamp_generation,
+    min_active_pin_generation,
 };
 pub use prune::{
     DEFAULT_PRUNE_BATCH, PruneOwner, PrunePlan, is_rdb_owned_history_key, plan_prune_history_batch,

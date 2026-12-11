@@ -5,6 +5,8 @@
 //! and `crates/pool` (L4) so object publication and branch time-travel reads share
 //! one canonical binary contract without cross-layer duplication.
 
+pub mod pins;
+
 use crate::{branch::BRANCH_RECEIPT_MAGIC, validation::validate_object_key_len};
 use model::{DatasetId, Error, PreparedReceipt, Result};
 

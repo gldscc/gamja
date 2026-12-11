@@ -29,7 +29,7 @@ impl OwnedKvOp {
         }
     }
 
-    fn as_kv_op(&self) -> KvOp<'_> {
+    pub(super) fn as_kv_op(&self) -> KvOp<'_> {
         match self {
             Self::Put(k, v) => KvOp::Put(k.as_slice(), v.as_slice()),
             Self::Delete(k) => KvOp::Delete(k.as_slice()),

@@ -87,6 +87,8 @@ pub fn is_internal_branch_key(key: &[u8]) -> bool {
     key.starts_with(META)
         || key.starts_with(PIN)
         || key.starts_with(TS)
+        || key.starts_with(contracts::branch_cow::pins::PREFIX)
+        || key.starts_with(contracts::branch_cow::pins::RETIRE_FENCE_PREFIX)
         || key.starts_with(OVERLAY)
         || key.starts_with(HIST)
         || key.starts_with(HIST_GEN)

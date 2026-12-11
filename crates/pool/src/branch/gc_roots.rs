@@ -8,6 +8,7 @@ use crate::{
     scan_prefix_paged,
 };
 use branch::keys::{self, OverlayEntry, OverlayHistoryEntry};
+use contracts::branch_cow::pins::{self, HistoryPinKind};
 use model::{Error, Result};
 use std::collections::HashSet;
 use volume::Snapshot;
@@ -17,8 +18,7 @@ use volume::Snapshot;
 /// Uses `PrefixFilter::may_contain_prefix` for an `O(1)` 0-page-read fast path when no branches exist.
 pub fn max_active_pin_generation(source: &Snapshot) -> Result<Option<u64>> {
     let mut max_gen: Option<u64> = None;
-    scan_prefix_paged(source, keys::PIN).visit(|key, _| {
-        let (gen_num, _) = keys::decode_branch_pin_key(key)?;
+    branch::history_pins::visit_history_pins(source, model::time::now_ms(), |gen_num| {
         max_gen = Some(max_gen.map_or(gen_num, |cur| cur.max(gen_num)));
         Ok(())
     })?;
@@ -31,6 +31,12 @@ pub fn active_pin_count(source: &Snapshot) -> Result<u64> {
     scan_prefix_paged(source, keys::PIN).visit(|key, _| {
         keys::decode_branch_pin_key(key)?;
         count = count.saturating_add(1);
+        Ok(())
+    })?;
+    scan_prefix_paged(source, pins::PREFIX).visit(|key, value| {
+        if pins::decode(key, value)?.kind == HistoryPinKind::Branch {
+            count = count.saturating_add(1);
+        }
         Ok(())
     })?;
     Ok(count)
@@ -68,7 +74,7 @@ pub(crate) fn visit_branch_owned_receipts(
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
     visit_overlay_receipts(source, keys::OVERLAY, None, emit)?;
-    if let Some(base) = branch::min_retained_history_generation(source)? {
+    if let Some(base) = branch::min_active_pin_generation(source)? {
         visit_overlay_receipts(source, keys::HIST, Some(base), emit)?;
     }
     if pinned {

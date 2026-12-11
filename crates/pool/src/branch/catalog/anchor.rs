@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 //! Durable per-shard stack snapshot cuts (`\x82branch_anchor/<stack_id>`) and incarnation fencing.
 //!
-//! Each stack anchor pins a real `\x82branch_pin/<gen>/stk/<stack_id>/_anchor` entry atomically
-//! alongside its immutable `(base_generation, base_timestamp_ms, lease_epoch, phase)` record so:
-//! - GC (`visit_branch_owned_receipts`, `PinBounds::branch`) retains historical receipts while
-//!   member creation is in progress;
-//! - `MetadataStore` and `TableEngine` immediately capture COW pre-images on `main`;
-//! - Recovery never substitutes a later generation for an already-anchored shard;
-//! - Expired or fenced workers fail closed inside `lock_catalog()` without creating orphan
-//!   member branches or deleting branches belonging to a newer lease epoch.
+//! An anchor records its generation, timestamp, lease epoch, and phase alongside its pins.
+//! Dataset members use PIT saga pins. Other members use the shared branch pin keyspace.
 
-use super::{BranchStore, query::read_main_last_write_gen_snap};
+mod capture;
+
+use super::{
+    BranchStore,
+    history_pins::{matching_history_pin_keys, scoped_branch_pin},
+    query::read_main_last_write_gen_snap,
+};
 use crate::branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay};
 use branch::{
     codec::{State, decode_ref, encode_ref},
@@ -19,9 +19,10 @@ use branch::{
 };
 use contracts::{
     branch::{AsOfPoint, BranchRef, BranchStatus, CreateBranchReq, DeleteBranchReq},
+    branch_cow::pins::HistoryPinKind,
     branch_stack::stack_anchor_branch_id,
 };
-use model::{Error, Result, binary};
+use model::{DatasetId, Error, Result, binary};
 
 const ANCHOR_VERSION: u8 = 1;
 const ANCHOR_ENCODED_LEN: usize = 1 + 8 + 8 + 8 + 1;
@@ -34,6 +35,8 @@ pub enum AnchorPhase {
     Compensating = 1,
     Deleting = 2,
     Released = 3,
+    /// The shard retains pre-images while a common cut is being sampled.
+    Sampling = 4,
 }
 
 impl AnchorPhase {
@@ -43,6 +46,7 @@ impl AnchorPhase {
             1 => Ok(Self::Compensating),
             2 => Ok(Self::Deleting),
             3 => Ok(Self::Released),
+            4 => Ok(Self::Sampling),
             _ => Err(Error::corruption("invalid shard snapshot anchor phase")),
         }
     }
@@ -100,17 +104,6 @@ pub struct StackCutSample {
 }
 
 impl BranchStore {
-    /// Establish a durable COW history baseline before sampling a multi-shard cut.
-    pub fn prepare_stack_cut(&self) -> Result<()> {
-        self.settle_pending_before_snapshot()?;
-        let snap = self.store.snapshot()?;
-        if snap.scan_prefix(keys::TS, None, 1)?.entries.is_empty() {
-            drop(snap);
-            self.record_timestamp(self.now_ms())?;
-        }
-        self.settle_pending_before_snapshot()
-    }
-
     /// Sample a settled generation and its approval watermark for a double-collect cut.
     /// A caller must reject a vector if either sample is unsettled or the two samples disagree.
     pub fn sample_stack_cut(&self) -> Result<Option<StackCutSample>> {
@@ -140,117 +133,6 @@ impl BranchStore {
             approval_sequences: sequences,
             approval_term: term,
         }))
-    }
-
-    /// Establish (or idempotently load) an immutable shard snapshot cut for `stack_id`, pinned
-    /// by a real `\x82branch_pin/<gen>/stk/<stack_id>/_anchor` entry so GC retains historical
-    /// receipts and COW history captures concurrent `main` writes immediately.
-    ///
-    /// Recovery or lease takeover (`lease_epoch > existing.lease_epoch`) preserves the exact
-    /// persisted `(base_generation, base_timestamp_ms)` and never substitutes a later generation.
-    pub fn anchor_snapshot_cut(
-        &self,
-        stack_id: &str,
-        as_of: AsOfPoint,
-        cut_timestamp_ms: Option<u64>,
-        lease_epoch: u64,
-    ) -> Result<ShardSnapshotAnchor> {
-        let anchor_branch_id = validate_stack_id(stack_id)?;
-        if lease_epoch == 0 {
-            return Err(Error::InvalidArgument(
-                "stack lease_epoch must be >= 1".into(),
-            ));
-        }
-
-        self.settle_pending_before_snapshot()?;
-
-        let now_ms = cut_timestamp_ms.unwrap_or_else(|| self.now_ms());
-        let _catalog_guard = lock_catalog();
-        let snap = self.store.snapshot()?;
-        let anchor_key = keys::branch_anchor_key(stack_id);
-
-        if let Some(existing) = snap.get_with(&anchor_key, ShardSnapshotAnchor::decode)? {
-            drop(snap);
-            if existing.phase != AnchorPhase::Active {
-                return Err(Error::Conflict(
-                    format!(
-                        "stack '{stack_id}' anchor is fenced in phase {:?}",
-                        existing.phase
-                    )
-                    .into(),
-                ));
-            }
-            if lease_epoch < existing.lease_epoch {
-                return Err(Error::Conflict(
-                    format!(
-                        "stale lease epoch {lease_epoch} < {} for stack '{stack_id}'",
-                        existing.lease_epoch
-                    )
-                    .into(),
-                ));
-            }
-            if lease_epoch == existing.lease_epoch {
-                return Ok(existing);
-            }
-            let updated = ShardSnapshotAnchor {
-                lease_epoch,
-                ..existing
-            };
-            let ops = [OwnedKvOp::Put(anchor_key, updated.encode().to_vec())];
-            commit_branch_ops(&self.store, self.bridge(), &ops, true)?;
-            return Ok(updated);
-        }
-
-        let current_gen = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
-        let (base_generation, base_timestamp_ms) = match as_of {
-            AsOfPoint::Latest => (current_gen, now_ms),
-            AsOfPoint::Generation(g) => (
-                resolve_as_of_snapshot(&snap, AsOfPoint::Generation(g))?,
-                now_ms,
-            ),
-            AsOfPoint::TimestampMs(ts) => (
-                resolve_as_of_snapshot(&snap, AsOfPoint::TimestampMs(ts))?,
-                ts,
-            ),
-        };
-        let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
-        let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
-        drop(snap);
-
-        let anchor = ShardSnapshotAnchor {
-            base_generation,
-            base_timestamp_ms,
-            lease_epoch,
-            phase: AnchorPhase::Active,
-        };
-        let pin_state = State {
-            base_main_write_gen,
-            base_target_overlay_gen: 0,
-            last_overlay_gen: 0,
-        };
-        let mut ops = vec![
-            OwnedKvOp::Put(anchor_key, anchor.encode().to_vec()),
-            OwnedKvOp::Put(
-                keys::branch_pin_key(base_generation, &anchor_branch_id),
-                pin_state.encode().to_vec(),
-            ),
-            OwnedKvOp::Put(
-                keys::branch_ts_key(base_timestamp_ms, base_generation).to_vec(),
-                base_generation.to_be_bytes().to_vec(),
-            ),
-        ];
-        if stamp_marker {
-            ops.push(OwnedKvOp::Put(
-                keys::HIST_GEN_MARKER.to_vec(),
-                keys::HIST_GEN_MARKER_VALUE.to_vec(),
-            ));
-        }
-        self.pin_cache.note_pin_created();
-        let result = commit_branch_ops(&self.store, self.bridge(), &ops, true);
-        if result.is_err() {
-            self.pin_cache.note_pin_deleted();
-        }
-        result.map(|()| anchor)
     }
 
     /// Advance the durable shard fence epoch/phase for `stack_id` so any stale worker holding
@@ -308,6 +190,17 @@ impl BranchStore {
         req: &CreateBranchReq,
         stack_id: &str,
         expected_epoch: u64,
+    ) -> Result<BranchRef> {
+        self.fenced_create_branch_for_dataset(req, stack_id, expected_epoch, None)
+    }
+
+    /// Create a member branch with a pin scoped to its dataset, when present.
+    pub fn fenced_create_branch_for_dataset(
+        &self,
+        req: &CreateBranchReq,
+        stack_id: &str,
+        expected_epoch: u64,
+        dataset: Option<DatasetId>,
     ) -> Result<BranchRef> {
         req.validate()?;
         let _ = validate_stack_id(stack_id)?;
@@ -389,14 +282,19 @@ impl BranchStore {
         let encoded_state = state.encode().to_vec();
         let ops = [
             OwnedKvOp::Put(meta_key, encoded_ref),
-            OwnedKvOp::Put(
-                keys::branch_pin_key(base_generation, &req.branch_id),
+            scoped_branch_pin(
+                base_generation,
+                &req.branch_id,
+                dataset,
                 encoded_state.clone(),
             ),
             OwnedKvOp::Put(keys::branch_state_key(&req.branch_id), encoded_state),
         ];
         self.pin_cache.note_pin_created();
-        commit_branch_ops(&self.store, self.bridge(), &ops, true)?;
+        if let Err(err) = self.commit_anchor_ops(dataset.as_slice(), &ops) {
+            self.pin_cache.note_pin_deleted();
+            return Err(err);
+        }
         Ok(branch_ref)
     }
 
@@ -473,7 +371,7 @@ impl BranchStore {
                     ));
                 }
             }
-            AnchorPhase::Active | AnchorPhase::Released => unreachable!(),
+            AnchorPhase::Active | AnchorPhase::Released | AnchorPhase::Sampling => unreachable!(),
         }
         if crate::backup::is_branch_worm_locked(&snap, req.branch_id.as_str())? {
             return Err(Error::Unauthorized);
@@ -493,7 +391,7 @@ impl BranchStore {
         self.finalize_fenced_branch_delete(&branch_ref)
     }
 
-    /// Release the shard snapshot anchor and its `\x82branch_pin/` entry after stack creation
+    /// Release the shard snapshot anchor and its history pins after stack creation
     /// reaches `Ready` or after compensation/deletion confirms all member branches are removed.
     pub fn release_snapshot_anchor(&self, stack_id: &str, expected_epoch: u64) -> Result<()> {
         let anchor_branch_id = validate_stack_id(stack_id)?;
@@ -501,7 +399,6 @@ impl BranchStore {
         let snap = self.store.snapshot()?;
         let anchor_key = keys::branch_anchor_key(stack_id);
         let existing = snap.get_with(&anchor_key, ShardSnapshotAnchor::decode)?;
-        drop(snap);
         if expected_epoch == 0 {
             return Err(Error::InvalidArgument(
                 "invalid anchor release epoch".into(),
@@ -535,7 +432,18 @@ impl BranchStore {
                 existing.base_generation,
                 &anchor_branch_id,
             )));
+            ops.extend(
+                matching_history_pin_keys(
+                    &snap,
+                    existing.base_generation,
+                    &anchor_branch_id,
+                    HistoryPinKind::PitSaga,
+                )?
+                .into_iter()
+                .map(OwnedKvOp::Delete),
+            );
         }
+        drop(snap);
         commit_branch_ops(&self.store, self.bridge(), &ops, true)?;
         self.pin_cache.note_pin_deleted();
         Ok(())
@@ -550,6 +458,8 @@ impl BranchStore {
                 &keys::branch_anchor_key(stack_id),
                 ShardSnapshotAnchor::decode,
             )?
-            .filter(|anchor| anchor.phase != AnchorPhase::Released))
+            .filter(|anchor| {
+                !matches!(anchor.phase, AnchorPhase::Released | AnchorPhase::Sampling)
+            }))
     }
 }

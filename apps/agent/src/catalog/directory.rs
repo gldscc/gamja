@@ -329,7 +329,9 @@ impl Directory for Catalog {
                     kind: retire_kind,
                     dataset: c.dataset,
                     container_key: Some(k.clone()),
-                    phase: RetirePhase::DrainPayload,
+                    phase: RetirePhase::FenceHistory,
+                    history_fenced: false,
+                    owner_shard: None,
                 })?,
             ));
         }

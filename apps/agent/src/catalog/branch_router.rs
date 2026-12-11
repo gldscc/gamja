@@ -11,8 +11,8 @@ use contracts::{
         AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchScope, BranchSelector,
         CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
     },
-    containers::{Directory, Kind as ContainerKind},
     table::{BranchRpcError, BranchTableRpcResp, TableBranchContext, TableName, TableSchema},
+    containers::{Directory, Kind as ContainerKind, RetireKind},
 };
 use model::{DatasetId, Error, Result, cache::ShardedCache};
 use pool::{MicroStoreRouter, MicroStoreShard};
@@ -211,6 +211,46 @@ impl MicroStoreBranchRouter {
             .resolve_as_of(as_of)
     }
 
+    fn dataset_for_branch_create(&self, scope: &BranchScope) -> Result<Option<DatasetId>> {
+        let (kind, name) = match scope {
+            BranchScope::Bucket(name) => (ContainerKind::Bucket, name),
+            BranchScope::Namespace(name) => (ContainerKind::Share, name),
+            _ => return Ok(None),
+        };
+        let existing = if kind == ContainerKind::Bucket {
+            lookup_or_missing(self.catalog.bucket(name))?
+        } else {
+            self.catalog
+                .containers(kind)?
+                .into_iter()
+                .find(|share| share.name == *name)
+                .map(|share| DatasetId(share.dataset))
+        };
+        if existing.is_none() {
+            let key = super::active::container_key(kind, name);
+            if let Some(raw) = self.catalog.records.load(&key)? {
+                let record: super::active::ContainerRecord = super::active::decode(&raw)?;
+                if record.phase == "deleting" {
+                    return Err(Error::DatasetRetiring);
+                }
+            }
+        }
+        let Some(dataset) = existing.or_else(|| parse_dataset_name(name)) else {
+            return Ok(None);
+        };
+        for kind in RetireKind::ALL {
+            if self
+                .catalog
+                .records
+                .load(&kind.record_key(dataset.0))?
+                .is_some()
+            {
+                return Err(Error::DatasetRetiring);
+            }
+        }
+        Ok(Some(dataset))
+    }
+
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
         if self.get_branch(&req.branch_id)?.is_some() {
@@ -218,11 +258,19 @@ impl MicroStoreBranchRouter {
                 format!("branch '{}' already exists", req.branch_id).into(),
             ));
         }
+        let dataset = self.dataset_for_branch_create(&req.scope)?;
+        let _admission = dataset
+            .map(|dataset| self.catalog.enter(dataset))
+            .transpose()?;
         let target_shard = match req.parent_branch.as_ref() {
             Some(parent) if !parent.is_main() => self.shard_for_branch(parent)?,
             _ => self.shard_for_scope(&req.scope)?,
         };
-        let created = target_shard.branch_store().create_branch(req)?;
+        let store = target_shard.branch_store();
+        let created = match dataset {
+            Some(dataset) => store.create_branch_for_dataset(req, dataset)?,
+            None => store.create_branch(req)?,
+        };
         self.branch_shards
             .insert(created.branch_id.as_str().to_owned(), target_shard.shard_id);
         Ok(created)

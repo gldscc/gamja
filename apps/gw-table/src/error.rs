@@ -250,6 +250,9 @@ impl DynamoErrorMapper {
                 DynamoErrorCode::for_conflict(TableConflictReason::classify(&msg)),
                 msg,
             ),
+            err @ Error::DatasetRetiring => {
+                DynamoError::new(DynamoErrorCode::ResourceInUseException, err.to_string())
+            }
             Error::ResourceExhausted(msg) => DynamoError::throughput_exceeded(msg),
             Error::Corruption(msg) | Error::OutcomeUnknown(msg) => {
                 DynamoError::new(DynamoErrorCode::InternalServerError, msg)

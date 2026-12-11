@@ -2,6 +2,7 @@
 //! O(1) COW Branch Catalog backed by `volume::Store`.
 
 mod anchor;
+mod history_pins;
 mod mutate;
 mod pin_cache;
 mod query;

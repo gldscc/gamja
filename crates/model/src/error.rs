@@ -22,6 +22,7 @@ pub enum Error {
     InvalidArgument(Message),
     NotFound,
     Conflict(Message),
+    DatasetRetiring,
     Corruption(Message),
     ResourceExhausted(Message),
     OutcomeUnknown(Message),
@@ -30,6 +31,7 @@ pub enum Error {
 }
 
 impl Error {
+    const DATASET_RETIRING_MESSAGE: &str = "dataset is retiring";
     const SEGMENT_RESERVE_MESSAGE: &str =
         "emergency collection segment reserve reached; drain/collect or grow";
 
@@ -87,6 +89,7 @@ impl Error {
             | Self::Corruption(message)
             | Self::ResourceExhausted(message)
             | Self::OutcomeUnknown(message) => Some(message),
+            Self::DatasetRetiring => Some(Self::DATASET_RETIRING_MESSAGE),
             Self::Unauthorized | Self::NotFound | Self::Io(_) | Self::Backend(_) => None,
         }
     }
@@ -98,7 +101,7 @@ impl Error {
             Self::Unauthorized => ErrorKind::Unauthorized,
             Self::InvalidArgument(_) => ErrorKind::InvalidArgument,
             Self::NotFound => ErrorKind::NotFound,
-            Self::Conflict(_) => ErrorKind::Conflict,
+            Self::Conflict(_) | Self::DatasetRetiring => ErrorKind::Conflict,
             Self::Corruption(_) => ErrorKind::Corruption,
             Self::ResourceExhausted(_) => ErrorKind::ResourceExhausted,
             Self::OutcomeUnknown(_) => ErrorKind::OutcomeUnknown,
@@ -115,6 +118,9 @@ impl Error {
             ErrorKind::Unauthorized => Self::Unauthorized,
             ErrorKind::InvalidArgument => Self::InvalidArgument(message),
             ErrorKind::NotFound => Self::NotFound,
+            ErrorKind::Conflict if message == Self::DATASET_RETIRING_MESSAGE => {
+                Self::DatasetRetiring
+            }
             ErrorKind::Conflict => Self::Conflict(message),
             ErrorKind::Corruption => Self::Corruption(message),
             ErrorKind::ResourceExhausted => Self::ResourceExhausted(message),
@@ -135,6 +141,7 @@ impl Error {
             Self::InvalidArgument(message) => Self::InvalidArgument(message.clone()),
             Self::NotFound => Self::NotFound,
             Self::Conflict(message) => Self::Conflict(message.clone()),
+            Self::DatasetRetiring => Self::DatasetRetiring,
             Self::Corruption(message) => Self::Corruption(message.clone()),
             Self::ResourceExhausted(message) => Self::ResourceExhausted(message.clone()),
             Self::OutcomeUnknown(message) => Self::OutcomeUnknown(message.clone()),
@@ -277,6 +284,7 @@ impl fmt::Display for Error {
             Self::InvalidArgument(message) => write!(f, "invalid argument: {message}"),
             Self::NotFound => f.write_str("not found"),
             Self::Conflict(message) => write!(f, "conflict: {message}"),
+            Self::DatasetRetiring => f.write_str(Self::DATASET_RETIRING_MESSAGE),
             Self::Corruption(message) => write!(f, "corruption: {message}"),
             Self::ResourceExhausted(message) => write!(f, "resource exhausted: {message}"),
             Self::OutcomeUnknown(message) => write!(f, "operation outcome unknown: {message}"),

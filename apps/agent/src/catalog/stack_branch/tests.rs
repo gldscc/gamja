@@ -1246,6 +1246,20 @@ fn finding3_partial_anchor_crash_and_concurrent_main_writes_preserve_immutable_c
     );
     let (anchored_shard_id, anchored_gen) = pre_restart_anchors[0];
 
+    let shard = fx.router.shard_for_dataset_healthy(b_ds).unwrap();
+    let snapshot = shard.read_snapshot().snapshot().unwrap();
+    let rows = snapshot
+        .scan_prefix(contracts::branch_cow::pins::PREFIX, None, 16)
+        .unwrap();
+    assert!(
+        rows.entries.iter().any(|(key, value)| {
+            let pin = contracts::branch_cow::pins::decode(key, value).unwrap();
+            pin.dataset == b_ds && pin.kind == contracts::branch_cow::pins::HistoryPinKind::PitSaga
+        }),
+        "the S3 dataset must have a durable pin before resume"
+    );
+    drop((snapshot, shard));
+
     // Simulate process restart, then mutate `main` across ALL members BEFORE resume.
     fx.reopen_clean();
     let b_ds_reopen = fx.catalog.bucket("cut-bucket").unwrap();

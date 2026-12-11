@@ -88,6 +88,19 @@ impl Pool {
     /// releasing any referenced slab `ExtentPtr`s.
     pub fn purge_dataset_blobs_batch(&self, dataset: DatasetId, limit: usize) -> Result<usize> {
         self.ensure_outbox_drained(dataset)?;
+        let _retention = crate::backup::WormRetentionFence::enter();
+        let snap = self.store.snapshot()?;
+        let mut reject_dataset_root = |root: crate::roots::RootReference| {
+            if root.receipt.dataset_id == dataset {
+                return Err(model::Error::Conflict(
+                    "dataset retirement is waiting for an independent payload root".into(),
+                ));
+            }
+            Ok(())
+        };
+        crate::backup::visit_worm_live_receipts(&snap, &mut reject_dataset_root)?;
+        crate::roots::visit_projection_live_receipts(&snap, &mut reject_dataset_root)?;
+        drop(snap);
         self.blob.purge_dataset_batch(dataset, limit)
     }
 

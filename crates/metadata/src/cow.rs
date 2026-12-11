@@ -7,9 +7,8 @@
 
 use crate::{MetadataStore, format::OperationRecord};
 use contracts::branch_cow::{
-    BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, HistoryChangeKind,
-    branch_hist_pair_keys, branch_obj_key, branch_ts_key, encode_live_overlay_value,
-    encode_object_preimage_bytes,
+    BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, HistoryChangeKind, branch_hist_pair_keys,
+    branch_obj_key, branch_ts_key, encode_live_overlay_value, encode_object_preimage_bytes, pins,
 };
 use model::{DatasetId, Error, PreparedReceipt, Result, binary, time::now_ms};
 
@@ -47,7 +46,7 @@ impl ObjectPreimage {
     }
 }
 
-/// Fast snapshot check for active branch pins or `as_of` timestamp anchors.
+/// Check whether history pins require native object COW.
 pub(crate) fn has_branch_history_demand_snapshot(snapshot: &volume::Snapshot) -> Result<bool> {
     if snapshot.may_contain_prefix(BRANCH_PIN_PREFIX)
         && !snapshot
@@ -57,43 +56,58 @@ pub(crate) fn has_branch_history_demand_snapshot(snapshot: &volume::Snapshot) ->
     {
         return Ok(true);
     }
-    if snapshot.may_contain_prefix(BRANCH_TS_PREFIX)
-        && !snapshot
-            .scan_prefix(BRANCH_TS_PREFIX, None, 1)?
-            .entries
-            .is_empty()
-    {
-        return Ok(true);
+    if !snapshot.may_contain_prefix(pins::PREFIX) {
+        return Ok(false);
     }
-    Ok(false)
+    let now_ms = now_ms();
+    use std::ops::ControlFlow;
+    let result =
+        volume::PageCursorIter::from_fetcher(pins::PREFIX, 64, |after: Option<&[u8]>, limit| {
+            snapshot.scan_prefix(pins::PREFIX, after, limit)
+        })
+        .visit_until(|key, value| {
+            Ok(if pins::decode(key, value)?.kind.active(now_ms) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
+    Ok(result.is_some())
 }
 
-/// Authoritative in-transaction check for active branch pins or `as_of` timestamp anchors.
 pub(crate) fn has_branch_history_demand_raw(raw: &mut dyn kv::RawKv) -> Result<bool> {
     if raw
         .scan_raw(Some(BRANCH_PIN_PREFIX), 1)?
         .entries
         .first()
-        .is_some_and(|(k, _)| k.starts_with(BRANCH_PIN_PREFIX))
+        .is_some_and(|(key, _)| key.starts_with(BRANCH_PIN_PREFIX))
     {
         return Ok(true);
     }
-    if raw
-        .scan_raw(Some(BRANCH_TS_PREFIX), 1)?
-        .entries
-        .first()
-        .is_some_and(|(k, _)| k.starts_with(BRANCH_TS_PREFIX))
-    {
-        return Ok(true);
+    let mut cursor = pins::PREFIX.to_vec();
+    let now_ms = now_ms();
+    loop {
+        let page = raw.scan_raw(Some(&cursor), 64)?;
+        for (key, value) in &page.entries {
+            if !key.starts_with(pins::PREFIX) {
+                return Ok(false);
+            }
+            if pins::decode(key, value)?.kind.active(now_ms) {
+                return Ok(true);
+            }
+        }
+        let Some((last, _)) = page.entries.last() else {
+            return Ok(false);
+        };
+        cursor = last.clone();
     }
-    Ok(false)
 }
 
 impl MetadataStore {
     /// Start a serialized write transaction for an object mutation.
     ///
-    /// When no branch pins or timestamp anchors exist, returns a fast dataset-sharded overlay
-    /// transaction (`capture_cow = false`). If a branch pin or timestamp anchor exists — or
+    /// When no history pins exist, returns a fast dataset-sharded overlay
+    /// transaction (`capture_cow = false`). If a history pin exists — or
     /// appears concurrently before the overlay guard is acquired — upgrades to an exclusive
     /// native `volume::Transaction` (`capture_cow = true`) serialized with `BranchStore` so the
     /// object mutation, history pre-image, and change index commit atomically at one generation.
@@ -114,7 +128,7 @@ impl MetadataStore {
 
     /// Stage COW pre-images for one or more object mutations inside the active write transaction.
     ///
-    /// Re-checks pin/timestamp presence inside the transaction so deleting the last branch never
+    /// Re-checks history pin presence inside the transaction so deleting the last branch never
     /// leaves orphaned history keys behind.
     pub(crate) fn stage_cow_preimages(
         &self,

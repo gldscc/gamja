@@ -60,15 +60,7 @@ impl SharedObjects {
         if pin_cache.has_any_pins_snap(&snap)? {
             return Ok(true);
         }
-        if snap.may_contain_prefix(contracts::branch_cow::BRANCH_TS_PREFIX)
-            && !snap
-                .scan_prefix(contracts::branch_cow::BRANCH_TS_PREFIX, None, 1)?
-                .entries
-                .is_empty()
-        {
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(branch::min_active_pin_generation(&snap)?.is_some())
     }
 
     fn put_approved(

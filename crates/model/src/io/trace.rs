@@ -133,7 +133,7 @@ pub fn read_failure(stage: &str, expected: u64, accounted: u64, error: &crate::E
         Error::Unauthorized => ("unauthorized", None),
         Error::InvalidArgument(_) => ("invalid_argument", None),
         Error::NotFound => ("not_found", None),
-        Error::Conflict(_) => ("conflict", None),
+        Error::Conflict(_) | Error::DatasetRetiring => ("conflict", None),
         Error::Corruption(_) => ("corruption", None),
         Error::ResourceExhausted(_) => ("resource_exhausted", None),
         Error::OutcomeUnknown(_) => ("outcome_unknown", None),
