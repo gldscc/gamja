@@ -1,0 +1,48 @@
+{{- define "gamja-operator.name" -}}{{ printf "%s-operator" .Release.Name | trunc 56 | trimSuffix "-" }}{{- end -}}
+
+{{- define "gamja-operator.selector" -}}
+app.kubernetes.io/name: gamja-operator
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: operator
+{{- end -}}
+
+{{- define "gamja-operator.labels" -}}
+{{ include "gamja-operator.selector" . }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | quote }}
+{{- end -}}
+
+{{- define "gamja-operator.image" -}}{{ printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) }}{{- end -}}
+
+{{- define "gamja-operator.validate" -}}
+{{- if not (semverCompare ">=1.33-0" .Capabilities.KubeVersion.Version) -}}
+{{- fail (printf "gamja-operator requires Kubernetes >= 1.33 (detected %s); set operator.enabled=false on clusters below 1.33" .Capabilities.KubeVersion.Version) -}}
+{{- end -}}
+{{- if not (or (hasPrefix "https://" .Values.config.gamjaEndpoint) (hasPrefix "http://127.0.0.1" .Values.config.gamjaEndpoint) (hasPrefix "http://localhost" .Values.config.gamjaEndpoint)) -}}
+{{- fail "operator.config.gamjaEndpoint must use https:// (or loopback http:// for local testing)" -}}
+{{- end -}}
+{{- if empty .Values.config.region -}}
+{{- fail "operator.config.region must not be empty" -}}
+{{- end -}}
+{{- if empty .Values.config.stsAudience -}}
+{{- fail "operator.config.stsAudience must not be empty" -}}
+{{- end -}}
+{{- if lt (int .Values.config.resyncIntervalSeconds) 10 -}}
+{{- fail "operator.config.resyncIntervalSeconds must be >= 10" -}}
+{{- end -}}
+{{- if or (lt (int .Values.config.maxConcurrentReconciles) 1) (gt (int .Values.config.maxConcurrentReconciles) 1024) -}}
+{{- fail "operator.config.maxConcurrentReconciles must be in 1..=1024" -}}
+{{- end -}}
+{{- if ge (int .Values.leaderElection.renewPeriodSeconds) (int .Values.leaderElection.leaseDurationSeconds) -}}
+{{- fail "operator.leaderElection.renewPeriodSeconds must be less than leaseDurationSeconds" -}}
+{{- end -}}
+{{- $namespaces := .Values.tenantNamespaces | default (list) -}}
+{{- if ne (len $namespaces) (len (uniq $namespaces)) -}}
+{{- fail "operator.tenantNamespaces must not contain duplicates" -}}
+{{- end -}}
+{{- range $namespaces -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" .) -}}
+{{- fail (printf "invalid operator.tenantNamespaces entry: %q" .) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

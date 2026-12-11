@@ -179,3 +179,58 @@ helm upgrade --install gamja ./deploy/helm -n storage \
 ```
 
 See [`deploy/observability/README.md`](../observability/README.md) for the full dashboard inventory, alert catalog, and verified `:9090/metrics` reference.
+
+## 7. Optional Kubernetes Operator (`gamja-operator`)
+
+The `gamja-operator` subchart (`deploy/helm/charts/operator`) is disabled by default (`operator.enabled=false`). Core Gamja supports Kubernetes `>= 1.29`, while enabling `operator.enabled=true` requires Kubernetes **`>= 1.33`** (enforced at template render time).
+
+```sh
+helm upgrade --install gamja ./deploy/helm -n storage \
+  --set operator.enabled=true \
+  --set operator.config.gamjaEndpoint=https://gamja.storage.svc.cluster.local:8443 \
+  --set 'operator.tenantNamespaces={team-a,team-b}'
+```
+
+### Least-Privilege Per-Namespace Enrollment
+
+`gamja-operator` holds **no operator-wide Gamja role** and **no cluster-wide `secrets` or `serviceaccounts/token` permissions**. For each tenant namespace, it requests a short-lived (15 min) `TokenRequest` for ServiceAccount `gamja-stack` with audience `operator.config.stsAudience` (default `gamja-sts`) and exchanges it with Gamja STS `AssumeRoleWithWebIdentity` bounded by the role trust condition `gamja:sub = system:serviceaccount:<ns>:gamja-stack`.
+
+Tenants can either list their namespaces under `operator.tenantNamespaces` or apply the standalone enrollment manifest below in each opted-in namespace:
+
+```yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: gamja-stack
+  namespace: <tenant-namespace>
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gamja-operator-tenant
+  namespace: <tenant-namespace>
+rules:
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    resourceNames: [gamja-stack]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps, secrets]
+    verbs: [get, create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gamja-operator-tenant
+  namespace: <tenant-namespace>
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: gamja-operator-tenant
+subjects:
+  - kind: ServiceAccount
+    name: <release>-operator
+    namespace: <operator-namespace>
+```
+

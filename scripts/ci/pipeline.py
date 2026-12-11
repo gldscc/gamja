@@ -91,6 +91,7 @@ CRATE_GROUPS: dict[str, tuple[str, ...]] = {
         "gamja-id",
         "gamja-edge",
         "gamja-csi",
+        "gamja-operator",
         "bench",
     ),
     "gateway-apps": (

@@ -175,10 +175,12 @@ def check_component_manifest():
     helm_values = parse_yaml_file(ROOT / "deploy" / "helm" / "values.yaml")
     ctrl_values = parse_yaml_file(ROOT / "deploy" / "controller" / "values.yaml")
     csi_values = parse_yaml_file(ROOT / "deploy" / "helm" / "charts" / "csi" / "values.yaml")
+    operator_values = parse_yaml_file(ROOT / "deploy" / "helm" / "charts" / "operator" / "values.yaml")
     chart_values = {
         "deploy/helm": helm_values,
         "deploy/controller": ctrl_values,
         "deploy/helm/charts/csi": csi_values,
+        "deploy/helm/charts/operator": operator_values,
     }
 
     for comp in MANIFEST["components"]:
@@ -197,7 +199,7 @@ def check_component_manifest():
                 f"{df}: EXPOSE {expose_ports} does not match deploy/components.json exposePorts {comp['exposePorts']}"
             )
 
-        if cid != "csi":
+        if cid not in ("csi", "operator"):
             expected_local = f"{comp['image']}:local"
             actual_local = env_example.get(comp["envVar"])
             if actual_local != expected_local:

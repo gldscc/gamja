@@ -18,11 +18,17 @@ from deploy import REQUIRED_BINARIES, parse_binaries  # noqa: E402
 HELM_CHART = DEPLOY / "helm"
 CTRL_CHART = DEPLOY / "controller"
 CSI_CHART = HELM_CHART / "charts" / "csi"
+OPERATOR_CHART = HELM_CHART / "charts" / "operator"
 SECCOMP_PROFILE = DEPLOY / "seccomp" / "gamja-io_uring.json"
 SECCOMP_INSTALLER = DEPLOY / "seccomp" / "install-io_uring-profile.sh"
 IO_URING_SECCOMP = {"type": "Localhost", "localhostProfile": "gamja/gamja-io_uring.json"}
 # Pods whose binary opens a `volume` device (io_uring), by chart and component label.
-IO_URING_COMPONENTS = {HELM_CHART: {"agent", "format", "inspection"}, CTRL_CHART: {"controller"}, CSI_CHART: set()}
+IO_URING_COMPONENTS = {
+    HELM_CHART: {"agent", "format", "inspection"},
+    CTRL_CHART: {"controller"},
+    CSI_CHART: set(),
+    OPERATOR_CHART: set(),
+}
 POD_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "Job"}
 RUBY_YAML_JSON = 'require "yaml"; require "json"; puts JSON.generate(YAML.load_stream(STDIN.read).compact)'
 
@@ -448,6 +454,109 @@ def check_csi_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         assert by_identity[(doc["kind"], doc["metadata"]["name"])] == doc
     assert "controller needs a non-zero 32-hex clusterId" in render({"csi": {"enabled": True}}, ok=False)
     return 2
+
+
+def assert_no_clusterwide_secret_or_token_rbac(docs):
+    """Least-privilege invariant: no ClusterRole may grant secrets or serviceaccounts/token."""
+    for doc in all_of(docs, "ClusterRole"):
+        for rule in doc.get("rules") or []:
+            resources = set(rule.get("resources") or [])
+            forbidden = resources & {"secrets", "serviceaccounts/token", "*"}
+            assert not forbidden, (
+                f"ClusterRole {doc['metadata']['name']!r} grants forbidden cluster-wide resources: {sorted(forbidden)}"
+            )
+
+
+def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
+    # 1. Parent chart at Kubernetes 1.29 succeeds with operator disabled (default) and fails with operator enabled.
+    run(["helm", "lint", "--strict", str(HELM_CHART), "--kube-version", "1.29.0"])
+    default_129 = render({}, extra=("--kube-version", "1.29.0"))
+    assert not [d for d in default_129 if "operator" in d["metadata"]["name"]], "operator must be disabled by default"
+    assert_no_clusterwide_secret_or_token_rbac(default_129)
+
+    err_129 = render({"operator": {"enabled": True}}, ok=False, extra=("--kube-version", "1.29.0"))
+    assert "gamja-operator requires Kubernetes >= 1.33" in err_129, err_129
+
+    # 2. Parent chart + standalone operator subchart at Kubernetes 1.33 succeed with operator enabled.
+    run(["helm", "lint", "--strict", str(OPERATOR_CHART), "--kube-version", "1.33.0"])
+    run([
+        "helm", "lint", "--strict", str(HELM_CHART),
+        "--kube-version", "1.33.0",
+        "--set", "operator.enabled=true",
+    ])
+    op_values = {
+        "operator": {
+            "enabled": True,
+            "tenantNamespaces": ["team-a", "team-b"],
+            "serviceMonitor": {"enabled": True},
+        }
+    }
+    combined = render(op_values, extra=("--kube-version", "1.33.0"))
+    assert_no_clusterwide_secret_or_token_rbac(combined)
+
+    dep = one(combined, "Deployment", suffix="-operator")
+    assert dep["spec"]["replicas"] == 2
+    pod_spec = dep["spec"]["template"]["spec"]
+    assert pod_spec["securityContext"]["runAsUser"] == 10001
+    assert pod_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    container = pod_spec["containers"][0]
+    assert container["image"] == "ghcr.io/gldscc/gamja-operator:0.2.0"
+    assert container["livenessProbe"]["httpGet"]["path"] == "/healthz"
+    assert container["readinessProbe"]["httpGet"]["path"] == "/readyz"
+    assert container["ports"][0]["containerPort"] == 8080
+
+    one(combined, "ServiceAccount", suffix="-operator")
+    one(combined, "Service", suffix="-operator")
+    one(combined, "PodDisruptionBudget", suffix="-operator")
+    one(combined, "ServiceMonitor", suffix="-operator")
+
+    # Least-privilege ClusterRole + release-namespace Lease Role + per-tenant Roles.
+    cr = one(combined, "ClusterRole", suffix="-operator")
+    cr_resources = {r for rule in cr["rules"] for r in rule["resources"]}
+    assert cr_resources == {"events", "gamjastacks", "gamjapreviews", "gamjastacks/status", "gamjapreviews/status"}
+    lease_role = one(combined, "Role", suffix="-operator-leader-election")
+    assert lease_role["metadata"]["namespace"] == "storage"
+    assert lease_role["rules"][0]["apiGroups"] == ["coordination.k8s.io"]
+    assert lease_role["rules"][0]["resources"] == ["leases"]
+
+    tenant_roles = [d for d in all_of(combined, "Role") if d["metadata"]["name"] == "gamja-operator-tenant"]
+    tenant_bindings = [d for d in all_of(combined, "RoleBinding") if d["metadata"]["name"] == "gamja-operator-tenant"]
+    assert sorted(r["metadata"]["namespace"] for r in tenant_roles) == ["team-a", "team-b"]
+    assert sorted(b["metadata"]["namespace"] for b in tenant_bindings) == ["team-a", "team-b"]
+    for role in tenant_roles:
+        token_rule = [r for r in role["rules"] if "serviceaccounts/token" in r["resources"]]
+        assert len(token_rule) == 1
+        assert token_rule[0]["resourceNames"] == ["gamja-stack"]
+        assert token_rule[0]["verbs"] == ["create"]
+
+    # Validate rendered operator.toml with the real `gamja-operator check-config` binary when built.
+    op_cm = one(combined, "ConfigMap", suffix="-operator-config")["data"]
+    op_cfg = tomllib.loads(op_cm["operator.toml"])
+    assert op_cfg["resync_interval_s"] == 300
+    assert op_cfg["max_concurrent_reconciles"] == 8
+    assert op_cfg["lease_name"] == "gamja-operator-leader"
+    assert op_cfg["lease_duration_s"] == 15
+    assert op_cfg["renew_period_s"] == 5
+    if "gamja-operator" in binaries:
+        with tempfile.TemporaryDirectory(prefix="gamja-operator-cfg-") as d:
+            p = Path(d) / "operator.toml"
+            p.write_text(op_cm["operator.toml"])
+            run([str(bin_dir / "gamja-operator"), "check-config", str(p)])
+
+    # Rejection cases on invalid operator config.
+    bad_endpoint = render(
+        {"operator": {"enabled": True, "config": {"gamjaEndpoint": "http://gamja.example.com"}}},
+        ok=False,
+        extra=("--kube-version", "1.33.0"),
+    )
+    assert "gamjaEndpoint" in bad_endpoint
+    bad_ns = render(
+        {"operator": {"enabled": True, "tenantNamespaces": ["team-a", "team-a"]}},
+        ok=False,
+        extra=("--kube-version", "1.33.0"),
+    )
+    assert "duplicates" in bad_ns
+    return 3
 
 
 def assert_installer_script(script: str):
@@ -1480,9 +1589,10 @@ def main():
     check_app_version_image_tags()
     check_agent_gateway_sqs_rdb_parity()
     csi_rejections = check_csi_chart(bin_dir, binaries)
-    total_rejections = ctrl_rejections + len(invalid) + 10 + csi_rejections
+    operator_rejections = check_operator_chart(bin_dir, binaries)
+    total_rejections = ctrl_rejections + len(invalid) + 10 + csi_rejections + operator_rejections
     print(
-        f"Helm deploy/controller, deploy/helm (MSA) & charts/csi passed lint, render, selected real binary "
+        f"Helm deploy/controller, deploy/helm (MSA), charts/csi & charts/operator passed lint, render, selected real binary "
         f"check-config, and {total_rejections} rejection cases; no cluster mutation."
     )
 
