@@ -2,26 +2,22 @@
 
 mod recovery;
 
-pub(super) use recovery::{remove_staged_dir, remove_staged_dir_with_hook};
+pub(super) use recovery::remove_staged_dir_with_hook;
 
-#[cfg(unix)]
-use super::super::STATE_FILE_NAME;
 use super::super::StackState;
 #[cfg(unix)]
 use super::{
     super::{ensure_private_dir, generate_owner_id},
-    discard_staged_file, normal_segments,
+    checkpoint, discard_staged_file, normal_segments,
 };
-use super::{StagingOwnershipLossReason, StagingOwnershipLost};
+use super::{PurgePlan, StagingOwnershipLossReason, StagingOwnershipLost};
 use model::{Error, Result};
-#[cfg(unix)]
-use rustix::fs::FileType;
 #[cfg(unix)]
 use rustix::{
     fd::OwnedFd,
     fs::{
         AtFlags, CWD, Mode, OFlags, Stat, fchmod, fstat, fsync, linkat, mkdirat, openat, renameat,
-        statat, unlinkat,
+        statat,
     },
     io::Errno,
 };
@@ -44,23 +40,86 @@ const STAGING_NONCE_HEX_LEN: usize = 32;
 /// Journal record for an exclusively created per-run staging directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagingJournal {
-    /// Relative path beneath `<state-dir>` of the exclusive `0700` staging directory.
+    /// Relative path beneath the state directory of the exclusive staging directory.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dir: String,
-    /// 128-bit lowercase hex nonce written to the directory's ownership marker file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nonce: String,
-    /// The identities obtained from the exclusive file descriptors before writing staged bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     entries: Option<StagingEntries>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) rename: Option<StagedRename>,
+    pub(super) phase: OwnedFilesPhase,
+}
+
+/// Each destructive operation is authorized by a durable phase before it runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OwnedFilesPhase {
+    Staged,
+    Renaming(RenameIntent),
+    Cleaning {
+        publication: Publication,
+        step: CleanupStep,
+    },
+    Purging(PurgePlan),
+    RemovingState,
+}
+
+impl StagingJournal {
+    pub(super) fn purge(phase: OwnedFilesPhase) -> Self {
+        Self {
+            dir: String::new(),
+            nonce: String::new(),
+            entries: None,
+            phase,
+        }
+    }
+
+    pub(super) fn is_purging(&self) -> bool {
+        matches!(
+            self.phase,
+            OwnedFilesPhase::Purging(_) | OwnedFilesPhase::RemovingState
+        )
+    }
+
+    #[cfg(unix)]
+    fn ownership_lost(&self, reason: StagingOwnershipLossReason) -> StagingCleanup {
+        StagingCleanup::OwnershipLost(StagingOwnershipLost {
+            dir: self.dir.clone(),
+            reason,
+        })
+    }
+
+    pub(super) fn has_rename(&self) -> bool {
+        match &self.phase {
+            OwnedFilesPhase::Renaming(_) => true,
+            OwnedFilesPhase::Cleaning { publication, .. } => {
+                *publication != Publication::Unpublished
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct StagedRename {
+pub(super) struct RenameIntent {
     target: String,
-    directory: FileIdentity,
-    /// The destination and source directories were synced after rename.
-    published: bool,
+    previous: Option<FileIdentity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Publication {
+    Unpublished,
+    RolledBackRename(RenameIntent),
+    Published(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CleanupStep {
+    StagedFile,
+    Marker,
+    Directory,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,12 +131,13 @@ pub(crate) enum StagedWritePhase {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct StagingEntries {
+    directory: FileIdentity,
     marker: FileIdentity,
     staged: FileIdentity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct FileIdentity {
+pub(super) struct FileIdentity {
     dev: i128,
     ino: i128,
 }
@@ -119,8 +179,7 @@ pub(crate) fn replace_staged_file(
         hook(StagedWritePhase::RenameSynced, staged.path(), target)
     })?;
     hook(StagedWritePhase::BeforeCleanup, staged.path(), target)?;
-    staged.cleanup(state_dir, stack)?;
-    stack.save(state_dir)
+    discard_staged_file(state_dir, stack)
 }
 
 /// Create an exclusive `0700` per-run staging directory on the destination filesystem beneath
@@ -197,8 +256,11 @@ impl StagedHandle {
             target_name,
             AtFlags::empty(),
         )
-        .map_err(std::io::Error::from)?;
-        fsync(&self.location.parent_fd).map_err(std::io::Error::from)
+        .map_err(std::io::Error::from)
+    }
+
+    pub(super) fn sync_parent(&self) -> Result<()> {
+        sync_fd(&self.location.parent_fd)
     }
 
     fn rename_to(
@@ -208,23 +270,29 @@ impl StagedHandle {
         target: &str,
         after_sync: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let journal = |stack: &mut StackState, rename| {
-            let staging = stack
-                .staging
-                .as_mut()
-                .ok_or_else(|| Error::backend_message("live staging journal is missing"))?;
-            staging.rename = Some(rename);
-            stack.save(state_dir)
-        };
-        let mut rename = StagedRename {
-            target: target.to_owned(),
-            directory: fstat(&self.location.dirfd)
-                .map_err(std::io::Error::from)?
-                .into(),
-            published: false,
-        };
-        // Persist the destination before rename so recovery can resolve either side of it.
-        journal(stack, rename.clone())?;
+        let entries = stack
+            .staging
+            .as_ref()
+            .and_then(|journal| journal.entries.as_ref())
+            .ok_or_else(|| Error::backend_message("live staging entries are missing"))?;
+        if identity_at(&self.location.dirfd, STAGED_ENTRY_FILE_NAME)? != Some(entries.staged)
+            || identity_at(&self.location.parent_fd, &self.location.dir_name)?
+                != Some(entries.directory)
+        {
+            return Err(Error::Conflict(
+                "staged publication source was replaced".into(),
+            ));
+        }
+        let previous = identity_at(&self.location.parent_fd, target)?;
+        set_staging_phase(
+            state_dir,
+            stack,
+            OwnedFilesPhase::Renaming(RenameIntent {
+                target: target.to_owned(),
+                previous,
+            }),
+        )?;
+        checkpoint("rename intent")?;
         renameat(
             &self.location.dirfd,
             STAGED_ENTRY_FILE_NAME,
@@ -232,27 +300,12 @@ impl StagedHandle {
             target,
         )
         .map_err(std::io::Error::from)?;
-        fsync(&self.location.parent_fd).map_err(std::io::Error::from)?;
-        fsync(&self.location.dirfd).map_err(std::io::Error::from)?;
-        after_sync()?;
-        rename.published = true;
-        journal(stack, rename)
-    }
-
-    pub(super) fn cleanup(self, state_dir: &Path, stack: &mut StackState) -> Result<()> {
-        let journal = stack
-            .staging
-            .as_ref()
-            .ok_or_else(|| Error::backend_message("live staging journal is missing"))?;
-        let adopted = journal.target_matches(&self.location.parent_fd)?;
-        let outcome = self.location.cleanup(journal, adopted, || Ok(()))?;
-        if let Some(warning) = super::finish_staging_cleanup(stack, outcome)? {
-            eprintln!("gamja: warning: {warning}");
-            if state_dir.join(STATE_FILE_NAME).is_file() {
-                stack.save(state_dir)?;
-            }
-        }
-        Ok(())
+        checkpoint("rename applied")?;
+        sync_fd(&self.location.parent_fd)?;
+        checkpoint("rename destination synced")?;
+        sync_fd(&self.location.dirfd)?;
+        checkpoint("rename source synced")?;
+        after_sync()
     }
 }
 
@@ -319,17 +372,20 @@ fn stage_owned_handle_with_hooks(
         dir: rel_dir,
         nonce,
         entries: Some(StagingEntries {
+            directory: fstat(&dirfd).map_err(std::io::Error::from)?.into(),
             marker: marker_identity,
             staged: staged_identity,
         }),
-        rename: None,
+        phase: OwnedFilesPhase::Staged,
     });
     stack.save(state_dir)?;
+    checkpoint("staging recorded")?;
 
     write(&mut file)?;
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     file.sync_all()?;
-    fsync(&dirfd).map_err(std::io::Error::from)?;
+    sync_fd(&dirfd)?;
+    checkpoint("staged contents synced")?;
 
     Ok(StagedHandle {
         location: StagingLocation {
@@ -366,7 +422,7 @@ fn open_dir_child(
 }
 
 #[cfg(unix)]
-fn open_dir_chain(
+pub(super) fn open_dir_chain(
     state_dir: &Path,
     segments: &[&str],
 ) -> Result<std::result::Result<(OwnedFd, PathBuf), StagingOwnershipLossReason>> {
@@ -405,108 +461,24 @@ fn identity_at(dirfd: &OwnedFd, name: impl rustix::path::Arg) -> Result<Option<F
 }
 
 #[cfg(unix)]
-fn unlink_owned_entry(dirfd: &OwnedFd, name: &str, expected: FileIdentity) -> Result<Option<bool>> {
-    match identity_at(dirfd, name)? {
-        None => return Ok(None),
-        Some(actual) if actual != expected => return Ok(Some(false)),
-        Some(_) => {}
-    }
-    // POSIX has no fd-bound unlink. The compare/unlink window inside this 0700 directory
-    // requires the same UID, which bootstrap's threat model excludes.
-    match unlinkat(dirfd, name, AtFlags::empty()) {
-        Ok(()) => Ok(Some(true)),
-        Err(Errno::NOENT) => Ok(None),
-        Err(Errno::ISDIR) => Ok(Some(false)),
-        Err(err) => Err(std::io::Error::from(err).into()),
-    }
+fn set_staging_phase(
+    state_dir: &Path,
+    stack: &mut StackState,
+    phase: OwnedFilesPhase,
+) -> Result<()> {
+    let mut next = stack.clone();
+    next.staging
+        .as_mut()
+        .ok_or_else(|| Error::backend_message("live staging journal is missing"))?
+        .phase = phase;
+    next.save(state_dir)?;
+    stack.staging = next.staging;
+    Ok(())
 }
 
 #[cfg(unix)]
-impl StagingJournal {
-    fn target_matches(&self, parent_fd: &OwnedFd) -> Result<bool> {
-        let (Some(rename), Some(entries)) = (&self.rename, &self.entries) else {
-            return Ok(false);
-        };
-        if !normal_segments(Path::new(&rename.target))
-            .is_some_and(|segments| segments.as_slice() == [rename.target.as_str()])
-        {
-            return Err(Error::InvalidArgument(
-                "invalid staged publication target".into(),
-            ));
-        }
-        match statat(parent_fd, &rename.target, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode).is_file()
-                && FileIdentity::from(stat) == entries.staged),
-            Err(Errno::NOENT) => Ok(false),
-            Err(err) => Err(std::io::Error::from(err).into()),
-        }
-    }
-
-    fn ownership_lost(&self, reason: StagingOwnershipLossReason) -> StagingCleanup {
-        StagingCleanup::OwnershipLost(StagingOwnershipLost {
-            dir: self.dir.clone(),
-            reason,
-        })
-    }
-}
-
-#[cfg(unix)]
-impl StagingLocation {
-    fn cleanup(
-        self,
-        journal: &StagingJournal,
-        adopted: bool,
-        before_remove: impl FnOnce() -> Result<()>,
-    ) -> Result<StagingCleanup> {
-        let lost = |reason| Ok(journal.ownership_lost(reason));
-        let Some(entries) = &journal.entries else {
-            return lost(StagingOwnershipLossReason::InvalidJournal);
-        };
-        let published = journal
-            .rename
-            .as_ref()
-            .is_some_and(|rename| rename.published);
-        let safe = if adopted {
-            identity_at(&self.dirfd, STAGED_ENTRY_FILE_NAME)?.is_none()
-        } else {
-            !published
-                && unlink_owned_entry(&self.dirfd, STAGED_ENTRY_FILE_NAME, entries.staged)?
-                    == Some(true)
-        };
-        if !safe {
-            return lost(StagingOwnershipLossReason::StagedEntryMissingOrReplaced);
-        }
-        match unlink_owned_entry(&self.dirfd, STAGING_MARKER_FILE_NAME, entries.marker)? {
-            Some(true) => {}
-            Some(false) => return lost(StagingOwnershipLossReason::MarkerMismatch),
-            None if adopted && published => {}
-            None => return lost(StagingOwnershipLossReason::MarkerMissingOrUnreadable),
-        }
-
-        fsync(&self.dirfd).map_err(std::io::Error::from)?;
-        before_remove()?;
-        let held = fstat(&self.dirfd).map_err(std::io::Error::from)?.into();
-        if identity_at(&self.parent_fd, &self.dir_name)? != Some(held) {
-            return lost(StagingOwnershipLossReason::DirectoryReplaced);
-        }
-        // POSIX has no fd-bound rmdir. The compare/unlink window in the private staging
-        // parent requires the same UID, which bootstrap's threat model excludes.
-        match unlinkat(&self.parent_fd, &self.dir_name, AtFlags::REMOVEDIR) {
-            Ok(()) => {
-                fsync(&self.parent_fd).map_err(std::io::Error::from)?;
-                Ok(StagingCleanup::Cleaned {
-                    parent_dir: self.parent_dir,
-                })
-            }
-            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::MLINK) => {
-                lost(StagingOwnershipLossReason::DirectoryReplaced)
-            }
-            Err(Errno::NOTEMPTY | Errno::EXIST) => {
-                lost(StagingOwnershipLossReason::UnexpectedEntry)
-            }
-            Err(err) => Err(std::io::Error::from(err).into()),
-        }
-    }
+pub(super) fn sync_fd(fd: &OwnedFd) -> Result<()> {
+    Ok(fsync(fd).map_err(std::io::Error::from)?)
 }
 
 #[cfg(not(unix))]
@@ -536,6 +508,10 @@ impl StagedHandle {
         match *self {}
     }
 
+    pub(super) fn sync_parent(&self) -> Result<()> {
+        match *self {}
+    }
+
     fn rename_to(
         &self,
         _: &Path,
@@ -544,10 +520,6 @@ impl StagedHandle {
         _: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         match *self {}
-    }
-
-    pub(super) fn cleanup(self, _: &Path, _: &mut StackState) -> Result<()> {
-        match self {}
     }
 }
 

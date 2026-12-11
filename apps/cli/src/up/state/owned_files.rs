@@ -1,6 +1,13 @@
 //! Staging, publishing, and purging files owned by local stack bootstrap.
 
+#[cfg(all(test, unix))]
+mod crash_tests;
+mod purge;
 mod staging;
+
+pub use purge::purge_state_dir;
+#[cfg(test)]
+pub(crate) use purge::purge_state_dir_reporting_staging;
 
 pub use staging::StagingJournal;
 pub(crate) use staging::{StagedWritePhase, replace_staged_file};
@@ -10,7 +17,8 @@ pub(crate) use staging::{stage_owned_file, stage_owned_file_with_hooks};
 use super::{ENV_FILE_MODE, STATE_FILE_NAME, StackState};
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
-use staging::{StagingCleanup, remove_staged_dir, remove_staged_dir_with_hook, stage_owned_handle};
+use purge::PurgePlan;
+use staging::{StagingCleanup, remove_staged_dir_with_hook, stage_owned_handle};
 use std::{
     collections::BTreeSet,
     fmt, fs,
@@ -103,15 +111,25 @@ fn discard_staged_file_reporting_with_hook(
     stack: &mut StackState,
     before_remove: impl FnOnce() -> Result<()>,
 ) -> Result<Option<StagingOwnershipLost>> {
+    require_no_purge(stack)?;
     if stack.staging.is_none() {
         return Ok(None);
     }
     let outcome = remove_staged_dir_with_hook(state_dir, stack, before_remove)?;
-    let warning = finish_staging_cleanup(stack, outcome)?;
+    let outcome = require_safe_publication_cleanup(stack, outcome)?;
+    let mut next = stack.clone();
+    next.staging = None;
     if state_dir.join(STATE_FILE_NAME).is_file() {
-        stack.save(state_dir)?;
+        next.save(state_dir)?;
     }
-    Ok(warning)
+    stack.staging = None;
+    checkpoint("staging journal cleared")?;
+    Ok(match outcome {
+        StagingCleanup::None => None,
+        #[cfg(unix)]
+        StagingCleanup::Cleaned { .. } => None,
+        StagingCleanup::OwnershipLost(warning) => Some(warning),
+    })
 }
 
 fn require_safe_publication_cleanup(
@@ -121,7 +139,7 @@ fn require_safe_publication_cleanup(
     if stack
         .staging
         .as_ref()
-        .is_some_and(|journal| journal.rename.is_some())
+        .is_some_and(StagingJournal::has_rename)
         && let StagingCleanup::OwnershipLost(warning) = &outcome
     {
         return Err(Error::Conflict(warning.to_string().into()));
@@ -129,18 +147,25 @@ fn require_safe_publication_cleanup(
     Ok(outcome)
 }
 
-fn finish_staging_cleanup(
-    stack: &mut StackState,
-    outcome: StagingCleanup,
-) -> Result<Option<StagingOwnershipLost>> {
-    let outcome = require_safe_publication_cleanup(stack, outcome)?;
-    stack.staging = None;
-    Ok(match outcome {
-        StagingCleanup::None => None,
-        #[cfg(unix)]
-        StagingCleanup::Cleaned { .. } => None,
-        StagingCleanup::OwnershipLost(warning) => Some(warning),
-    })
+fn require_no_purge(stack: &StackState) -> Result<()> {
+    if stack
+        .staging
+        .as_ref()
+        .is_some_and(StagingJournal::is_purging)
+    {
+        return Err(Error::Conflict(
+            "local state purge is in progress; rerun gamja down --purge".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn checkpoint(step: &'static str) -> Result<()> {
+    #[cfg(all(test, unix))]
+    crash_tests::checkpoint(step)?;
+    #[cfg(not(all(test, unix)))]
+    let _ = step;
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -209,9 +234,10 @@ pub(crate) fn publish_owner_override_with_hook(
     yaml: &str,
     before_first_publish: &mut dyn FnMut() -> Result<()>,
 ) -> Result<PathBuf> {
+    require_no_purge(stack)?;
     let path = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
     if stack.owned_files.contains(OWNER_OVERRIDE_FILE_NAME) {
-        validate_owner_override_path(&path, &stack.owned_files, None)?;
+        validate_override_file(&path, &stack.owned_files, None)?;
         replace_owned_override(state_dir, stack, &path, yaml)?;
         return Ok(path);
     }
@@ -242,11 +268,17 @@ pub(crate) fn publish_owner_override_with_hook(
     let digest = model::hex::encode(&model::crypto::sha256(yaml.as_bytes()));
     stack.pending_owner_override_sha256 = Some(digest);
     stack.save(state_dir)?;
+    checkpoint("owner override intent")?;
     before_first_publish()?;
 
     let staged = stage_owned_handle(state_dir, stack, &path, yaml.as_bytes(), ENV_FILE_MODE)?;
     let publication = staged.link_to(OWNER_OVERRIDE_FILE_NAME);
-    staged.cleanup(state_dir, stack)?;
+    if publication.is_ok() {
+        checkpoint("owner override linked")?;
+        staged.sync_parent()?;
+        checkpoint("owner override link synced")?;
+    }
+    discard_staged_file(state_dir, stack)?;
     match publication {
         Ok(()) => {
             stack
@@ -254,6 +286,7 @@ pub(crate) fn publish_owner_override_with_hook(
                 .insert(OWNER_OVERRIDE_FILE_NAME.to_owned());
             stack.pending_owner_override_sha256 = None;
             stack.save(state_dir)?;
+            checkpoint("owner override ownership saved")?;
             Ok(path)
         }
         Err(err) => {
@@ -292,6 +325,19 @@ pub(crate) fn validate_owner_override_path(
     owned: &BTreeSet<String>,
     pending_sha256: Option<&str>,
 ) -> Result<()> {
+    if let Some(dir) = path.parent()
+        && let Some(stack) = StackState::load(dir)?
+    {
+        require_no_purge(&stack)?;
+    }
+    validate_override_file(path, owned, pending_sha256)
+}
+
+fn validate_override_file(
+    path: &Path,
+    owned: &BTreeSet<String>,
+    pending_sha256: Option<&str>,
+) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => {
             if owned.contains(OWNER_OVERRIDE_FILE_NAME)
@@ -313,7 +359,7 @@ pub(crate) fn validate_owner_override_path(
 pub(crate) fn owned_override_path(state_dir: &Path, saved: &StackState) -> Result<Option<PathBuf>> {
     let path = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
     if saved.owned_files.contains(OWNER_OVERRIDE_FILE_NAME) {
-        validate_owner_override_path(&path, &saved.owned_files, None)?;
+        validate_override_file(&path, &saved.owned_files, None)?;
         return Ok(path.try_exists()?.then_some(path));
     }
     if let Some(expected) = saved.pending_owner_override_sha256.as_deref()
@@ -322,128 +368,4 @@ pub(crate) fn owned_override_path(state_dir: &Path, saved: &StackState) -> Resul
         return Ok(Some(path));
     }
     Ok(None)
-}
-
-/// Remove ONLY files explicitly recorded as bootstrap-owned in `saved.owned_files`, verified
-/// per-run staging directories, and `state.json`, without following symlinks or directory
-/// indirection outside `<state-dir>`.
-pub fn purge_state_dir(state_dir: &Path, saved: &StackState) -> Result<bool> {
-    let (removed_any, warning) = purge_state_dir_reporting_staging(state_dir, saved)?;
-    if let Some(warning) = warning {
-        eprintln!("gamja: warning: {warning}");
-    }
-    Ok(removed_any)
-}
-
-pub(crate) fn purge_state_dir_reporting_staging(
-    state_dir: &Path,
-    saved: &StackState,
-) -> Result<(bool, Option<StagingOwnershipLost>)> {
-    let mut removed_any = false;
-    let mut parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-
-    // Reconcile staging before removing any TLS targets used to prove publication.
-    let mut recovery = saved.clone();
-    let outcome = remove_staged_dir(state_dir, &mut recovery)?;
-    let warning = match require_safe_publication_cleanup(&recovery, outcome)? {
-        StagingCleanup::None => None,
-        #[cfg(unix)]
-        StagingCleanup::Cleaned { parent_dir } => {
-            removed_any = true;
-            record_ancestor_dirs(state_dir, &parent_dir, &mut parent_dirs);
-            None
-        }
-        StagingCleanup::OwnershipLost(warning) => Some(warning),
-    };
-
-    for rel in saved.owned_files.union(&saved.pending_direct_tls_files) {
-        if let Some((parent, removed)) = remove_owned_file_no_follow(state_dir, Path::new(rel))? {
-            removed_any |= removed;
-            record_ancestor_dirs(state_dir, &parent, &mut parent_dirs);
-        }
-    }
-
-    if !saved.owned_files.contains(OWNER_OVERRIDE_FILE_NAME)
-        && let Some(expected) = saved.pending_owner_override_sha256.as_deref()
-        && file_matches_sha256_no_follow(&state_dir.join(OWNER_OVERRIDE_FILE_NAME), expected)?
-        && remove_owned_file_no_follow(state_dir, Path::new(OWNER_OVERRIDE_FILE_NAME))?
-            .is_some_and(|(_, removed)| removed)
-    {
-        removed_any = true;
-    }
-
-    if remove_owned_file_no_follow(state_dir, Path::new(STATE_FILE_NAME))?
-        .is_some_and(|(_, removed)| removed)
-    {
-        removed_any = true;
-    }
-
-    let mut dirs_by_depth: Vec<PathBuf> = parent_dirs.into_iter().collect();
-    dirs_by_depth.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
-    for dir in dirs_by_depth {
-        remove_real_dir_if_empty(&dir)?;
-    }
-    Ok((removed_any, warning))
-}
-
-fn record_ancestor_dirs(state_dir: &Path, parent: &Path, parent_dirs: &mut BTreeSet<PathBuf>) {
-    let mut cur = parent;
-    while cur != state_dir && cur.starts_with(state_dir) {
-        parent_dirs.insert(cur.to_path_buf());
-        let Some(next) = cur.parent() else { break };
-        cur = next;
-    }
-}
-
-fn remove_owned_file_no_follow(state_dir: &Path, rel: &Path) -> Result<Option<(PathBuf, bool)>> {
-    let Some(segments) = normal_segments(rel) else {
-        return Ok(None);
-    };
-    let Some((file_name, parents)) = segments.split_last() else {
-        return Ok(None);
-    };
-    let mut cur = state_dir.to_path_buf();
-    for seg in parents {
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_dir() => {}
-            Ok(_) => return Ok(None),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
-        }
-    }
-    let parent = cur.clone();
-    cur.push(file_name);
-    match fs::symlink_metadata(&cur) {
-        Ok(meta) if meta.is_file() => {
-            fs::remove_file(&cur)?;
-            Ok(Some((parent, true)))
-        }
-        Ok(_) => Ok(None),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Some((parent, false))),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn remove_real_dir_if_empty(dir: &Path) -> Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err.into()),
-    }
-    match fs::remove_dir(dir) {
-        Ok(()) => Ok(()),
-        Err(err)
-            if matches!(
-                err.kind(),
-                std::io::ErrorKind::NotFound
-                    | std::io::ErrorKind::DirectoryNotEmpty
-                    | std::io::ErrorKind::ResourceBusy
-            ) =>
-        {
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
-    }
 }
