@@ -24,7 +24,7 @@ pub use shield::{
 pub use tables::{
     CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest, DescribeTableReply,
     DescribeTableRequest, ListTablesReply, ListTablesRequest, ListTablesScope, SplitPartitionReply,
-    SplitPartitionRequest, TableDirectoryRequest,
+    SplitPartitionRequest, TableDirectoryRequest, UpdateTableSchemaRequest,
 };
 pub use types::{
     ClientSettings, ErasureStatusReply, GroupPromotionResult, LivenessDeltaReply,

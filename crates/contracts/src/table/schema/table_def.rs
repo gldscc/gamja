@@ -91,6 +91,10 @@ pub struct TableSchema {
     pub created_at_ms: u64,
     #[serde(default)]
     pub incarnation: u64,
+    #[serde(default)]
+    pub stream_specification: Option<super::StreamSpecification>,
+    #[serde(default)]
+    pub schema_version: u64,
 }
 
 impl TableSchema {
@@ -221,6 +225,12 @@ impl TableSchema {
         self.id.validate()?;
         TableName::validate_str(&self.name)?;
         validate_ownership_and_throughput(self.ownership, &self.name, self.throughput)?;
+        if let Some(stream) = &self.stream_specification {
+            stream.validate()?;
+            if self.is_platform_managed() {
+                return Err(Error::Unauthorized);
+            }
+        }
         self.key_schema.validate()?;
         self.validate_index_limits()?;
 

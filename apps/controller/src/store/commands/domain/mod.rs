@@ -19,7 +19,9 @@ use contracts::{
     events::{CloudEvent, HookDlqEntry, HookUpsertRequest},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
-    table::{PartitionDirectorySnapshot, PlatformTableIdRecord, TableId, TableSchema},
+    table::{
+        PartitionDirectorySnapshot, PlatformTableIdRecord, TableId, TableSchema, TableSchemaUpdate,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -222,6 +224,12 @@ pub enum ControllerCommand {
         replica_groups: Vec<ReplicaGroupRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
+    },
+    /// Revision-checked mutation of a committed table descriptor.
+    UpdateTableSchema {
+        table_id: TableId,
+        expected_schema_version: u64,
+        update: TableSchemaUpdate,
     },
     /// Atomically delete a table schema and its partition directory snapshot.
     DeleteTable {

@@ -60,6 +60,8 @@ fn sample_schema(id: TableId, name: &str, incarnation: u64) -> TableSchema {
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
         incarnation,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 
@@ -158,9 +160,6 @@ impl StreamConsumerPort for InMemoryTableBackend {
             high_watermark: 0,
         })
     }
-    fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
-        Ok(())
-    }
 }
 
 impl PartitionDirectoryPort for InMemoryTableBackend {
@@ -194,6 +193,17 @@ impl PartitionDirectoryPort for InMemoryTableBackend {
 }
 
 impl TableDdlPort for InMemoryTableBackend {
+    fn update_table_schema(
+        &self,
+        _: TableId,
+        _: u64,
+        _: &contracts::table::TableSchemaUpdate,
+    ) -> model::Result<TableSchema> {
+        Err(model::Error::InvalidArgument(
+            "unexpected test schema update".into(),
+        ))
+    }
+
     fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
         let mut schemas = self.schemas.lock().unwrap();
         let max_assigned = schemas.keys().next_back().map_or(0, |id| id.get());
@@ -246,7 +256,7 @@ fn send_raw_rpc_with_version_headers(
 }
 
 #[test]
-fn old_client_v1_to_new_server_negotiates_v1_responses_and_new_client_gets_v2() -> Result<()> {
+fn old_client_v1_to_new_server_negotiates_v1_responses_and_new_client_gets_v3() -> Result<()> {
     let initial = sample_schema(TableId(10), "existing_orders", 0x1122_3344_5566_7788);
     let backend = Arc::new(InMemoryTableBackend::new(vec![initial.clone()]));
     let cfg = ServerConfig::loopback(0, TEST_TOKEN);
@@ -455,7 +465,7 @@ fn spawn_mock_old_v1_mux_server() -> MockOldV1Server {
                     let req_tag = body.get(7).copied().unwrap_or(255);
                     seen_conn.lock().unwrap().push(req_tag);
 
-                    let (status, resp_body) = if matches!(req_tag, 27 | 29) {
+                    let (status, resp_body) = if matches!(req_tag, 27 | 29..=31) {
                         let err = Error::corruption("unknown table RPC request tag");
                         (err.kind().rpc_status(), wire::error_response(&err))
                     } else {
@@ -539,14 +549,14 @@ fn new_client_to_old_server_fails_closed_on_create_and_fenced_ops() -> Result<()
     cfg.timeout = Duration::from_secs(3);
     let client = TableClient::with_config(cfg.clone())?;
 
-    // 1. Hard cut (#889): an id-less CreateTable (tag 29) against a server that predates it fails
+    // 1. Hard cut (#889): an id-less CreateTable (tag 30) against a server that predates it fails
     //    closed; there is no downgrade to the id-carrying tag 23.
     let schema = sample_schema(TableId(77), "rolling_table", 0);
     let err = client
         .create_table(&TableSpec::from(schema.clone()))
         .expect_err("id-less CreateTable against an old server must fail closed");
     assert_eq!(err.kind(), ErrorKind::Corruption);
-    assert_eq!(seen_tags.lock().unwrap().as_slice(), &[29]);
+    assert_eq!(seen_tags.lock().unwrap().as_slice(), &[30]);
     schemas.lock().unwrap().insert(schema.id, schema);
 
     // 2. DescribeTable / ListTables decode old server's v1 tags 13 & 20 with incarnation == 0.
@@ -602,7 +612,7 @@ fn new_client_to_old_server_fails_closed_on_create_and_fenced_ops() -> Result<()
             .create_table(&TableSpec::from(plat_schema.clone()))
             .is_err()
     );
-    assert_eq!(seen_tags.lock().unwrap().as_slice(), &[29]);
+    assert_eq!(seen_tags.lock().unwrap().as_slice(), &[30]);
     schemas
         .lock()
         .unwrap()

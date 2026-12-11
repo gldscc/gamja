@@ -46,6 +46,8 @@ enum RespTag {
     TableList = 20,
     TableSchemaV2 = 21,
     TableListV2 = 22,
+    TableSchemaV3 = 23,
+    TableListV3 = 24,
 }
 
 impl RespTag {
@@ -67,6 +69,7 @@ impl RespTag {
             TableRpcResponse::TableSchema(_) => match version {
                 TableWireVersion::V1 => Self::TableSchema,
                 TableWireVersion::V2 => Self::TableSchemaV2,
+                TableWireVersion::V3 => Self::TableSchemaV3,
             },
             TableRpcResponse::DirectorySnapshot(_) => Self::DirectorySnapshot,
             TableRpcResponse::PartitionRange(_) => Self::PartitionRange,
@@ -77,6 +80,7 @@ impl RespTag {
             TableRpcResponse::TableList(_) => match version {
                 TableWireVersion::V1 => Self::TableList,
                 TableWireVersion::V2 => Self::TableListV2,
+                TableWireVersion::V3 => Self::TableListV3,
             },
         }
     }
@@ -106,6 +110,8 @@ impl RespTag {
             20 => Ok(Self::TableList),
             21 => Ok(Self::TableSchemaV2),
             22 => Ok(Self::TableListV2),
+            23 => Ok(Self::TableSchemaV3),
+            24 => Ok(Self::TableListV3),
             _ => Err(Error::corruption("unknown table RPC response tag")),
         }
     }
@@ -146,7 +152,7 @@ pub fn encode_rpc_response_versioned(
 
 impl Writer<'_> {
     pub(crate) fn write_rpc_resp(&mut self, resp: &TableRpcResponse) -> Result<()> {
-        self.write_rpc_resp_versioned(resp, TableWireVersion::V2)
+        self.write_rpc_resp_versioned(resp, TableWireVersion::V3)
     }
 
     pub(crate) fn write_rpc_resp_versioned(
@@ -199,9 +205,17 @@ impl Writer<'_> {
                 self.u8(tag as u8);
                 self.vec(tables, |w, s| {
                     s.validate()?;
+                    if version != TableWireVersion::V3
+                        && (s.schema_version != 0 || s.stream_specification.is_some())
+                    {
+                        return Err(Error::Conflict(
+                            "stream metadata requires table wire version 3".into(),
+                        ));
+                    }
                     match version {
                         TableWireVersion::V1 => w.write_schema_v1(s),
                         TableWireVersion::V2 => w.write_schema_v2(s),
+                        TableWireVersion::V3 => w.write_schema_v3(s),
                     }
                 })
             }
@@ -285,6 +299,13 @@ impl Writer<'_> {
         version: TableWireVersion,
     ) -> Result<()> {
         s.validate()?;
+        if version != TableWireVersion::V3
+            && (s.schema_version != 0 || s.stream_specification.is_some())
+        {
+            return Err(Error::Conflict(
+                "stream metadata requires table wire version 3".into(),
+            ));
+        }
         match version {
             TableWireVersion::V1 => {
                 self.u8(RespTag::TableSchema as u8);
@@ -293,6 +314,10 @@ impl Writer<'_> {
             TableWireVersion::V2 => {
                 self.u8(RespTag::TableSchemaV2 as u8);
                 self.write_schema_v2(s)
+            }
+            TableWireVersion::V3 => {
+                self.u8(RespTag::TableSchemaV3 as u8);
+                self.write_schema_v3(s)
             }
         }
     }
@@ -395,6 +420,11 @@ impl<'a> Reader<'a> {
             RespTag::TableSchemaV2 => Ok(TableRpcResponse::TableSchema(Box::new(
                 self.read_validated_schema_resp(true)?,
             ))),
+            RespTag::TableSchemaV3 => {
+                let schema = self.read_schema_v3()?;
+                schema.validate()?;
+                Ok(TableRpcResponse::TableSchema(Box::new(schema)))
+            }
             RespTag::DirectorySnapshot => Ok(TableRpcResponse::DirectorySnapshot(
                 self.read_validated_directory_resp()?,
             )),
@@ -416,6 +446,11 @@ impl<'a> Reader<'a> {
             })?)),
             RespTag::TableListV2 => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
                 let s = r.read_schema_v2()?;
+                s.validate()?;
+                Ok(s)
+            })?)),
+            RespTag::TableListV3 => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
+                let s = r.read_schema_v3()?;
                 s.validate()?;
                 Ok(s)
             })?)),
@@ -615,6 +650,8 @@ mod tests {
             },
             created_at_ms: 100,
             incarnation: 0,
+            stream_specification: None,
+            schema_version: 0,
         }
     }
 

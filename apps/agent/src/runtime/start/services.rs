@@ -246,6 +246,7 @@ fn open_table_services(
     storage: &StoragePlane,
 ) -> Result<OpenedTableServices> {
     let table_cfg = TableRuntimeConfig {
+        cdc_retention_ms: config.cdc_retention_ms,
         group_id: config
             .replication
             .as_ref()

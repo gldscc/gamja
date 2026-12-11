@@ -33,6 +33,7 @@ pub struct LiveTableBackend {
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
     schema_refresh: SchemaRefreshCoalescer,
+    region: String,
 }
 
 impl LiveTableBackend {
@@ -40,6 +41,7 @@ impl LiveTableBackend {
         pool: AgentPool,
         controller: Option<ControllerClient>,
         cache_capacity: usize,
+        region: String,
     ) -> Self {
         let cap = cache_capacity.max(1);
         let pooled = match &controller {
@@ -51,6 +53,7 @@ impl LiveTableBackend {
             pool,
             controller,
             pooled,
+            region,
             schema_refresh: SchemaRefreshCoalescer::new(
                 cap.min(DEFAULT_LRU_CAP),
                 SCHEMA_MISMATCH_REFRESH_COOLDOWN,
@@ -98,6 +101,44 @@ impl LiveTableBackend {
 }
 
 impl TableControlPlane for LiveTableBackend {
+    fn region(&self) -> &str {
+        &self.region
+    }
+
+    fn update_table_schema(
+        &self,
+        table_name: &str,
+        update: &contracts::table::TableSchemaUpdate,
+    ) -> Result<DescribeTableReply, DynamoError> {
+        let existing = self.describe_table(table_name)?;
+        let reply = if let Some(ctrl) = &self.controller {
+            ctrl.update_table_schema(&transport::control::UpdateTableSchemaRequest {
+                table_id: existing.schema.id,
+                expected_schema_version: existing.schema.schema_version,
+                update: update.clone(),
+            })
+            .map_err(DynamoErrorMapper::from_model_error)?
+        } else {
+            let client = self
+                .pool
+                .table_client()
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            let schema = client
+                .update_table_schema(existing.schema.id, existing.schema.schema_version, update)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            DescribeTableReply {
+                schema,
+                directory: existing.directory,
+            }
+        };
+        self.schema_refresh.invalidate(&reply.schema.name);
+        self.pooled.invalidate_schema_by_name(&reply.schema.name);
+        self.pooled.invalidate_table(reply.schema.id);
+        let _ = self.pooled.put_cached_schema(reply.schema.clone());
+        let _ = self.pooled.put_cached_directory(reply.directory.clone());
+        Ok(reply)
+    }
+
     fn create_table(
         &self,
         req: &CreateTableRequest,
@@ -459,8 +500,8 @@ mod tests {
     use super::*;
     use crate::test_support::{TestTablePort, impl_table_port, make_schema, split_dir};
     use contracts::table::{
-        AckCdcReq, PollCdcReq, PollCdcResp, StreamConsumerPort, TableIdCatalog, TableSpec,
-        VectorQueryReq, VectorQueryResp,
+        PollCdcReq, PollCdcResp, StreamConsumerPort, TableIdCatalog, TableSpec, VectorQueryReq,
+        VectorQueryResp,
     };
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use transport::{
@@ -518,9 +559,6 @@ mod tests {
         fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
             Err(Error::NotFound)
         }
-        fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
-            Ok(())
-        }
     }
 
     impl PartitionDirectoryPort for SchemaProbePort {
@@ -568,7 +606,7 @@ mod tests {
             AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
         )
         .unwrap();
-        let backend = LiveTableBackend::with_cache_capacity(pool, None, 8);
+        let backend = LiveTableBackend::with_cache_capacity(pool, None, 8, "us-east-1".into());
         assert_eq!(backend.schema_cache_len(), 0);
 
         // Miss populates PooledTableClient cache; repeat by name and by id hit with 0 RPCs.
@@ -680,9 +718,6 @@ mod tests {
             fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
                 Err(Error::NotFound)
             }
-            fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
-                Ok(())
-            }
         }
 
         impl PartitionDirectoryPort for ClusterPort {
@@ -719,6 +754,17 @@ mod tests {
         }
 
         impl TableControlPlane for LocalControl {
+            fn region(&self) -> &str {
+                "us-east-1"
+            }
+            fn update_table_schema(
+                &self,
+                _: &str,
+                _: &contracts::table::TableSchemaUpdate,
+            ) -> Result<DescribeTableReply, DynamoError> {
+                Err(DynamoError::validation("unexpected test schema update"))
+            }
+
             fn create_table(
                 &self,
                 req: &CreateTableRequest,
@@ -819,14 +865,24 @@ mod tests {
             AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
         )
         .unwrap();
-        let backend = Arc::new(LiveTableBackend::with_cache_capacity(pool, None, 8));
+        let backend = Arc::new(LiveTableBackend::with_cache_capacity(
+            pool,
+            None,
+            8,
+            "us-east-1".into(),
+        ));
         let control = LocalControl {
             schemas: Arc::clone(&schemas),
             rows: Arc::clone(&rows),
             pooled: backend.pooled.clone(),
         };
         let cluster = RecreatingCluster {
-            backend: LiveTableBackend::with_cache_capacity(backend.pool.clone(), None, 8),
+            backend: LiveTableBackend::with_cache_capacity(
+                backend.pool.clone(),
+                None,
+                8,
+                "us-east-1".into(),
+            ),
             schemas: Arc::clone(&schemas),
             rows: Arc::clone(&rows),
             srv,
@@ -1015,9 +1071,6 @@ mod tests {
             fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
                 Err(Error::NotFound)
             }
-            fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
-                Ok(())
-            }
         }
 
         impl PartitionDirectoryPort for DirectDdlPort {
@@ -1055,6 +1108,17 @@ mod tests {
         }
 
         impl TableDdlPort for DirectDdlPort {
+            fn update_table_schema(
+                &self,
+                _: TableId,
+                _: u64,
+                _: &contracts::table::TableSchemaUpdate,
+            ) -> model::Result<TableSchema> {
+                Err(model::Error::InvalidArgument(
+                    "unexpected test schema update".into(),
+                ))
+            }
+
             fn create_table(&self, spec: &TableSpec) -> model::Result<TableSchema> {
                 let mut guard = self.schemas.write();
                 if guard.contains_key(&spec.name) {
@@ -1115,7 +1179,7 @@ mod tests {
             AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
         )
         .unwrap();
-        let backend = LiveTableBackend::with_cache_capacity(pool, None, 8);
+        let backend = LiveTableBackend::with_cache_capacity(pool, None, 8, "us-east-1".into());
 
         // 1. CreateTable (alpha, beta) in DirectAgent mode (controller == None).
         let alpha = make_schema(101, "alpha", false, 5, 5);
@@ -1225,9 +1289,6 @@ mod tests {
         impl StreamConsumerPort for GroupScopedPort {
             fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
                 Err(Error::NotFound)
-            }
-            fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
-                Ok(())
             }
         }
 
@@ -1422,7 +1483,8 @@ mod tests {
             .unwrap();
         assert!(pool.group_endpoint(g2).is_err());
 
-        let backend = LiveTableBackend::with_cache_capacity(pool.clone(), Some(ctrl), 8);
+        let backend =
+            LiveTableBackend::with_cache_capacity(pool.clone(), Some(ctrl), 8, "us-east-1".into());
         let schema = make_schema(783, "split_tbl", false, 5, 5);
         backend
             .create_table(&CreateTableRequest {
@@ -1525,7 +1587,12 @@ mod tests {
             AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
         )
         .unwrap();
-        let backend = Arc::new(LiveTableBackend::with_cache_capacity(pool, Some(ctrl), 8));
+        let backend = Arc::new(LiveTableBackend::with_cache_capacity(
+            pool,
+            Some(ctrl),
+            8,
+            "us-east-1".into(),
+        ));
 
         // Warm cache with TableId(11) (call #1).
         assert_eq!(backend.resolve_schema("orders").unwrap().id, TableId(11));

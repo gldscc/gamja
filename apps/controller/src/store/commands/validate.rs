@@ -159,6 +159,16 @@ impl ControllerCommand {
                 }
                 Ok(())
             }
+            Self::UpdateTableSchema {
+                table_id, update, ..
+            } => {
+                table_id.validate().map_err(map_invalid_arg)?;
+                match update {
+                    contracts::table::TableSchemaUpdate::SetStreamSpecification(spec) => {
+                        spec.validate().map_err(map_invalid_arg)
+                    }
+                }
+            }
             Self::DeleteTable { .. } => Ok(()),
             Self::ReservePlatformTableIds { records, .. } => {
                 validate_platform_table_id_batch(records).map_err(map_invalid_arg)

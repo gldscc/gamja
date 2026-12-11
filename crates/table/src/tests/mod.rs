@@ -126,14 +126,13 @@ fn atomic_primary_lsi_ttl_vector_crash_reopen_and_ttl_reaper() -> Result<()> {
     let tid = TableId(101);
     {
         let e = TableEngine::new_for_test(open_store(&img));
-        e.create_table(&full_schema(
-            tid,
-            "durable",
-            QuantizationKind::Int8Scalar,
-            4,
-            4,
-        ))?;
-        e.set_cdc_stream_enabled(tid, true)?;
+        let mut schema = full_schema(tid, "durable", QuantizationKind::Int8Scalar, 4, 4);
+        schema.stream_specification = Some(contracts::table::StreamSpecification {
+            enabled: true,
+            view_type: Some(contracts::table::StreamViewType::NewAndOldImages),
+            label_ms: 1,
+        });
+        e.create_table(&schema)?;
         let mut i1 = make_item(
             "t1",
             1,
@@ -723,7 +722,7 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
             src.table_metrics(tid3)?.item_count,
             src.table_metrics(tid3)?.cdc_events_pending
         ),
-        (12, 0)
+        (12, 12)
     );
     assert!(
         bridge.0.load(Ordering::Relaxed) >= 2

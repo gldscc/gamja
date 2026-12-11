@@ -40,6 +40,10 @@ pub(super) const fn default_heartbeat_ms() -> u64 {
     5_000
 }
 
+const fn default_cdc_retention_ms() -> u64 {
+    table::engine::cdc_gate::CDC_STREAM_RETENTION_MS
+}
+
 #[derive(Deserialize)]
 struct AgentConfigWire {
     #[serde(flatten)]
@@ -60,6 +64,8 @@ struct AgentConfigWire {
     ec: EcSettings,
     #[serde(default)]
     lifecycle: LifecycleSettings,
+    #[serde(default = "default_cdc_retention_ms")]
+    cdc_retention_ms: u64,
     #[serde(default)]
     cluster: Option<ClusterConfig>,
     #[serde(default)]
@@ -84,6 +90,7 @@ impl From<AgentConfigWire> for AgentConfig {
             gc: wire.gc,
             ec: wire.ec,
             lifecycle: wire.lifecycle,
+            cdc_retention_ms: wire.cdc_retention_ms,
             cluster: wire.cluster,
             nfs_root: wire.nfs_root,
             block: wire.block,
@@ -114,6 +121,8 @@ pub struct AgentConfig {
     pub ec: EcSettings,
     #[serde(default)]
     pub lifecycle: LifecycleSettings,
+    /// Time-based CDC retention, defaulting to 24 hours.
+    pub cdc_retention_ms: u64,
     /// Optional Cluster Mode (`GAMJA_CONTROLLER` + `GAMJA_JOIN_TOKEN`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<ClusterConfig>,
@@ -211,6 +220,11 @@ impl AgentConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.cdc_retention_ms == 0 {
+            return Err(Error::InvalidArgument(
+                "cdc_retention_ms must be positive".into(),
+            ));
+        }
         self.identity.validate()?;
         self.limits.build()?;
         self.gc.validate()?;
@@ -276,6 +290,24 @@ mod tests {
         assert_eq!(
             cfg.network.id_vault_url.as_deref(),
             Some("https://gamja-id:8084")
+        );
+    }
+
+    #[test]
+    fn agent_config_cdc_retention_defaults_and_positive_override() {
+        let default: AgentConfig = toml::from_str("devices = [\"/tmp/dev0.img\"]\n").unwrap();
+        assert_eq!(default.cdc_retention_ms, default_cdc_retention_ms());
+        let cfg: AgentConfig =
+            toml::from_str("devices = [\"/tmp/dev0.img\"]\ncdc_retention_ms = 1000\n").unwrap();
+        assert_eq!(cfg.cdc_retention_ms, 1000);
+        let invalid: AgentConfig =
+            toml::from_str("devices = [\"/tmp/dev0.img\"]\ncdc_retention_ms = 0\n").unwrap();
+        assert!(
+            invalid
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("cdc_retention_ms must be positive")
         );
     }
 

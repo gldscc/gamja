@@ -15,8 +15,9 @@ use crate::table::{
         MAX_MULTIVEC_IDX, MAX_PARTITIONS_PER_TABLE, MAX_PAYLOAD_IDX, MAX_PROJECTION_ATTRS,
         MAX_SPARSE_IDX, MAX_VECTOR_DIMENSION, MAX_VECTOR_IDX, MultiVectorIndexSpec,
         PayloadFieldType, PayloadIndexSpec, PlatformService, Projection, ProvisionedThroughput,
-        QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId,
-        TableOwnership, TableSchema, TableSpec, TtlSpec, VectorIndexSpec,
+        QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode, StreamSpecification,
+        StreamViewType, TableId, TableOwnership, TableSchema, TableSchemaUpdate, TableSpec,
+        TtlSpec, VectorIndexSpec,
     },
 };
 use model::{Error, Result};
@@ -203,6 +204,42 @@ impl<'a> Reader<'a> {
         self.read_schema_versioned(true)
     }
 
+    pub(crate) fn read_table_schema_update(&mut self) -> Result<TableSchemaUpdate> {
+        match self.u8()? {
+            0 => {
+                let spec = self
+                    .read_stream_specification()?
+                    .ok_or_else(|| Error::corruption("missing stream specification"))?;
+                spec.validate()?;
+                Ok(TableSchemaUpdate::SetStreamSpecification(spec))
+            }
+            _ => Err(Error::corruption("unknown table schema update")),
+        }
+    }
+
+    fn read_stream_specification(&mut self) -> Result<Option<StreamSpecification>> {
+        self.opt(|r| {
+            Ok(StreamSpecification {
+                enabled: r.bool()?,
+                view_type: r.opt(|r| match r.u8()? {
+                    0 => Ok(StreamViewType::KeysOnly),
+                    1 => Ok(StreamViewType::NewImage),
+                    2 => Ok(StreamViewType::OldImage),
+                    3 => Ok(StreamViewType::NewAndOldImages),
+                    _ => Err(Error::corruption("unknown stream view type")),
+                })?,
+                label_ms: r.u64()?,
+            })
+        })
+    }
+
+    pub(crate) fn read_schema_v3(&mut self) -> Result<TableSchema> {
+        let mut schema = self.read_schema_v2()?;
+        schema.schema_version = self.u64()?;
+        schema.stream_specification = self.read_stream_specification()?;
+        Ok(schema)
+    }
+
     fn read_schema_versioned(&mut self, with_incarnation: bool) -> Result<TableSchema> {
         let id = TableId(self.u64()?);
         Ok(self.read_spec_fields(with_incarnation)?.into_schema(id))
@@ -211,6 +248,12 @@ impl<'a> Reader<'a> {
     /// Decodes an id-less [`TableSpec`] (every schema field including `incarnation`, no id).
     pub(crate) fn read_table_spec(&mut self) -> Result<TableSpec> {
         self.read_spec_fields(true)
+    }
+
+    pub(crate) fn read_table_spec_v3(&mut self) -> Result<TableSpec> {
+        let mut spec = self.read_table_spec()?;
+        spec.stream_specification = self.read_stream_specification()?;
+        Ok(spec)
     }
 
     fn read_spec_fields(&mut self, with_incarnation: bool) -> Result<TableSpec> {
@@ -299,6 +342,7 @@ impl<'a> Reader<'a> {
             },
             created_at_ms: self.u64()?,
             incarnation: if with_incarnation { self.u64()? } else { 0 },
+            stream_specification: None,
         })
     }
 

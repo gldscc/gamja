@@ -237,6 +237,7 @@ register_controller_commands! {
     },
     Tables => {
         CreateTable => ("create_table", optional),
+        UpdateTableSchema => ("update_table_schema", none),
         DeleteTable => ("delete_table", optional),
         BeginTableSplit => ("begin_table_split", none),
         AbortTableSplit => ("abort_table_split", none),

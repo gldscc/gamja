@@ -42,7 +42,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
         controller::ReplicaGroupRecord,
         replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
         table::{
-            AbortTransactReq, AckCdcReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
+            AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
             BatchWriteReq, BatchWriteResp, CommitTransactReq, CompactVectorsReq,
             CompactVectorsResp, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
             HybridQueryReq, HybridQueryResp, KeyAttribute, KeySchema, MultiVectorQueryReq,
@@ -157,9 +157,6 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
         fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
             Err(Error::NotFound)
         }
-        fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
-            Ok(())
-        }
     }
     impl PartitionDirectoryPort for SplitScanPort {
         fn get_table_schema(&self, _: TableId) -> Result<TableSchema> {
@@ -255,6 +252,8 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
         },
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     };
     let split_key = KeyScalar::String("m".into()).encode_order_key()?;
     let dir = PartitionDirectorySnapshot {

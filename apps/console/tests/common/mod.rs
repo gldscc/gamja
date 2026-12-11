@@ -1150,9 +1150,6 @@ impl StreamConsumerPort for CombinedTableService {
     fn poll_cdc(&self, r: &PollCdcReq) -> Result<PollCdcResp> {
         self.user_ref()?.poll_cdc(r)
     }
-    fn ack_cdc(&self, r: &AckCdcReq) -> Result<()> {
-        self.user_ref()?.ack_cdc(r)
-    }
 }
 pub struct MockTableService {
     pub state: Arc<Mutex<TableState>>,
@@ -1371,7 +1368,7 @@ impl PartitionDirectoryPort for MockTableService {
     }
 }
 impl StreamConsumerPort for MockTableService {
-    ret_stub! { fn poll_cdc(&PollCdcReq) -> Result<PollCdcResp> = PollCdcResp { records: vec![], high_watermark: 0 }; fn ack_cdc(&AckCdcReq) -> Result<()> = (); }
+    ret_stub! { fn poll_cdc(&PollCdcReq) -> Result<PollCdcResp> = PollCdcResp { records: vec![], high_watermark: 0 }; }
 }
 
 pub fn principal_hook_tag(p: &str) -> String {

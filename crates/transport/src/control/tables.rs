@@ -3,7 +3,7 @@
 use crate::control::ControllerClient;
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableId, TableName, TableSchema, TableSpec,
+    PartitionId, PartitionRange, TableId, TableName, TableSchema, TableSchemaUpdate, TableSpec,
     validate_table_selector,
 };
 use model::{Error, Result};
@@ -245,7 +245,32 @@ pub struct SplitPartitionReply {
     pub directory: PartitionDirectorySnapshot,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateTableSchemaRequest {
+    pub table_id: TableId,
+    pub expected_schema_version: u64,
+    pub update: TableSchemaUpdate,
+}
+
+impl UpdateTableSchemaRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.table_id.validate()?;
+        match &self.update {
+            TableSchemaUpdate::SetStreamSpecification(spec) => spec.validate(),
+        }
+    }
+}
+
 impl ControllerClient {
+    pub fn update_table_schema(
+        &self,
+        req: &UpdateTableSchemaRequest,
+    ) -> Result<DescribeTableReply> {
+        req.validate()?;
+        self.post_json("/v1/ctrl/tables/update", req, None)
+    }
+
     pub fn create_table(&self, request: &CreateTableRequest) -> Result<CreateTableReply> {
         request.validate()?;
         self.post_json("/v1/ctrl/tables/create", request, None)
@@ -321,6 +346,7 @@ mod tests {
                 throughput: Default::default(),
                 created_at_ms: 1,
                 incarnation: 1,
+                stream_specification: None,
             },
             initial_partitions: 1,
         };

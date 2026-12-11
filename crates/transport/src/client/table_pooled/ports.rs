@@ -10,9 +10,9 @@ use crate::{
     },
 };
 use contracts::table::{
-    AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
-    BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
-    DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
+    AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
+    GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
     MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
     PlatformTableEnsurePort, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
     PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort, TableId,
@@ -195,11 +195,6 @@ impl StreamConsumerPort for PooledTableClient {
     fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
         req.validate()?;
         self.execute_for_partition(req.table_id, req.partition_id, |c| c.poll_cdc(req))
-    }
-
-    fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
-        req.validate()?;
-        self.execute_for_partition(req.table_id, req.partition_id, |c| c.ack_cdc(req))
     }
 
     fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {

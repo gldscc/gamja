@@ -1359,3 +1359,101 @@ fn b11_rejected_commands_leave_zero_partial_table_writes() {
         );
     }
 }
+
+#[test]
+fn update_table_schema_compare_and_swap_replays_identically() {
+    use contracts::table::{StreamSpecification, StreamViewType, TableSchemaUpdate};
+    let leader_dir = tempdir().unwrap();
+    let follower_dir = tempdir().unwrap();
+    let group = ReplicaGroupId([9; 16]);
+    let leader = ControllerStore::open(leader_dir.path(), group, ReplicaId([1; 16])).unwrap();
+    let follower = ControllerStore::open(follower_dir.path(), group, ReplicaId([2; 16])).unwrap();
+    let replicate = |cmd: &Cmd| {
+        let batch = leader.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
+        follower.handle_replicate_batch(&batch).unwrap();
+        let outcome = leader
+            .apply_committed_up_to(batch.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        follower.apply_committed_up_to(batch.last_order()).unwrap();
+        outcome
+    };
+    let rg = ReplicaGroupId([0x21; 16]);
+    let agent = de::<AgentRecord>(&agent_json(1, "primary", Some(rg)));
+    replicate(&de::<Cmd>(&format!(
+        r#"{{"cmd":"upsert_agent","record":{}}}"#,
+        serde_json::to_string(&agent).unwrap()
+    )))
+    .into_result()
+    .unwrap();
+    let tid = leader.allocate_table_id().unwrap();
+    let schema = de::<TableSchema>(&schema_json(tid.get(), "stream-table"));
+    let directory = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: vec![contracts::table::PartitionRange {
+            id: leader.allocate_partition_id(),
+            table_id: tid,
+            start_key: vec![],
+            end_key: None,
+            group_id: rg,
+            epoch: 1,
+        }],
+    };
+    replicate(&Cmd::CreateTable {
+        schema: Box::new(schema),
+        directory: Box::new(directory),
+        replica_groups: vec![],
+        audit: None,
+    })
+    .into_result()
+    .unwrap();
+    let update = TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::NewImage),
+        label_ms: 1234,
+    });
+    replicate(&Cmd::UpdateTableSchema {
+        table_id: tid,
+        expected_schema_version: 0,
+        update: update.clone(),
+    })
+    .into_result()
+    .unwrap();
+    let expected = leader.get_table_by_id(tid).unwrap().unwrap();
+    assert_eq!(expected.schema_version, 1);
+    assert_eq!(
+        follower.get_table_by_id(tid).unwrap(),
+        Some(expected.clone())
+    );
+    let revision = leader.raft_meta().revision;
+    assert!(matches!(
+        replicate(&Cmd::UpdateTableSchema {
+            table_id: tid,
+            expected_schema_version: 0,
+            update: update.clone()
+        })
+        .into_result(),
+        Err(Error::Conflict(_))
+    ));
+    replicate(&Cmd::UpdateTableSchema {
+        table_id: tid,
+        expected_schema_version: 1,
+        update,
+    })
+    .into_result()
+    .unwrap();
+    assert_eq!(leader.raft_meta().revision, revision);
+    assert_eq!(leader.get_table_by_id(tid).unwrap(), Some(expected.clone()));
+    assert_eq!(
+        follower.get_table_by_id(tid).unwrap(),
+        Some(expected.clone())
+    );
+    assert_parity(&leader);
+    assert_parity(&follower);
+    drop(follower);
+    let reopened = ControllerStore::open(follower_dir.path(), group, ReplicaId([2; 16])).unwrap();
+    assert_eq!(reopened.get_table_by_id(tid).unwrap(), Some(expected));
+}

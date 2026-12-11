@@ -4,7 +4,7 @@ use super::{
     dto_gsi::ApplyGsiBatchReq,
     dto_hybrid::{HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp},
     expr::{
-        AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
         GetItemReq, GetItemResp, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
         PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableMetricsSnapshot,
@@ -12,7 +12,8 @@ use super::{
         VectorQueryResp,
     },
     schema::{
-        PartitionDirectorySnapshot, PartitionRange, TableId, TableName, TableSchema, TableSpec,
+        PartitionDirectorySnapshot, PartitionRange, TableId, TableName, TableSchema,
+        TableSchemaUpdate, TableSpec,
     },
 };
 use model::{Error, Result};
@@ -99,7 +100,6 @@ pub trait PartitionDirectoryPort: Send + Sync {
 /// Change-data-capture stream polling, checkpoint acknowledgement, and routed GSI application port.
 pub trait StreamConsumerPort: Send + Sync {
     fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp>;
-    fn ack_cdc(&self, req: &AckCdcReq) -> Result<()>;
 
     /// Applies a routed batch of GSI index mutations onto the owning partition.
     fn apply_gsi_batch(&self, _req: &ApplyGsiBatchReq) -> Result<()> {
@@ -122,6 +122,12 @@ pub trait TableDdlPort: Send + Sync {
     /// Creates a table from an id-less spec; the port's table catalog assigns the id through
     /// [`TableIdCatalog`](super::TableIdCatalog) and returns the stored schema (#889).
     fn create_table(&self, spec: &TableSpec) -> Result<TableSchema>;
+    fn update_table_schema(
+        &self,
+        table_id: TableId,
+        expected_schema_version: u64,
+        update: &TableSchemaUpdate,
+    ) -> Result<TableSchema>;
     fn list_tables(&self) -> Result<Vec<TableSchema>>;
     fn delete_table(&self, table_id: TableId) -> Result<()>;
 }

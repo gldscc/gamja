@@ -38,6 +38,11 @@ pub trait TableIdAuthorityPort: Send + Sync {
 
     /// Id for a new user table created through the local DDL port.
     fn user_table_id(&self, local: &dyn LocalTableIds) -> Result<TableId>;
+
+    /// Only the embedded authority may mutate local user table descriptors directly.
+    fn owns_local_ddl(&self) -> bool {
+        false
+    }
 }
 
 /// [`TableIdCatalog`] embedded in a controller-less agent (Helm `connection.mode=direct`).
@@ -49,6 +54,10 @@ pub trait TableIdAuthorityPort: Send + Sync {
 pub struct EmbeddedTableIdCatalog;
 
 impl TableIdAuthorityPort for EmbeddedTableIdCatalog {
+    fn owns_local_ddl(&self) -> bool {
+        true
+    }
+
     fn platform_table_id(
         &self,
         spec: &EnsurePlatformTableSpec,

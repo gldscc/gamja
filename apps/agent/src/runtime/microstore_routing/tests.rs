@@ -167,6 +167,8 @@ fn user_schema(id: TableId, name: &str) -> TableSchema {
         },
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 

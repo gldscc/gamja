@@ -1,7 +1,7 @@
 //! `TableSplitPort` implementation for [`TableRuntime`].
 
 use super::TableRuntime;
-use contracts::table::{TableConflict, TableId, TableSchema};
+use contracts::table::{TableId, TableSchema};
 use model::{Error, Result};
 use transport::TableSplitPort;
 
@@ -83,11 +83,10 @@ impl TableSplitPort for TableRuntime {
         schema.validate()?;
         self.runtime.require_healthy()?;
         match self.engine.get_table_schema(schema.id) {
-            Ok(existing) => {
-                if *existing == *schema {
-                    return Ok(());
-                }
-                return Err(TableConflict::TableSchemaMismatch.into());
+            Ok(_) => {
+                return self
+                    .timed_write(|| self.engine.sync_table_schema_revision(schema))
+                    .map(|_| ());
             }
             Err(Error::NotFound) => {}
             Err(err) => return Err(err),

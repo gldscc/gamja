@@ -374,7 +374,7 @@ impl VectorSearchPort for MicroStoreTableRouter {
 impl StreamConsumerPort for MicroStoreTableRouter {
     delegate_table_tid!(
         poll_cdc(PollCdcReq) -> PollCdcResp;
-        ack_cdc(AckCdcReq) -> ();
+
         apply_gsi_batch(ApplyGsiBatchReq) -> ();
     );
 }
@@ -496,6 +496,20 @@ impl TableSplitPort for MicroStoreTableRouter {
 }
 
 impl TableDdlPort for MicroStoreTableRouter {
+    fn update_table_schema(
+        &self,
+        table_id: TableId,
+        expected: u64,
+        update: &TableSchemaUpdate,
+    ) -> Result<TableSchema> {
+        if !self.table_ids.owns_local_ddl() {
+            return Err(Error::Unauthorized);
+        }
+        let _ddl = self.ddl_lock.lock();
+        self.engine_for_table(table_id)?
+            .update_table_schema(table_id, expected, update)
+    }
+
     fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
         MicroStoreTableRouter::create_table(self, spec)
     }

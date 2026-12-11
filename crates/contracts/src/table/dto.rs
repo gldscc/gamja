@@ -538,20 +538,6 @@ pub struct PollCdcResp {
     pub high_watermark: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AckCdcReq {
-    pub table_id: TableId,
-    pub partition_id: PartitionId,
-    pub up_to_sequence: u64,
-}
-
-impl AckCdcReq {
-    pub fn validate(&self) -> Result<()> {
-        self.table_id.validate()?;
-        self.partition_id.validate()
-    }
-}
-
 /// Optional branch & point-in-time selector wrapping a table RPC request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableBranchContext {

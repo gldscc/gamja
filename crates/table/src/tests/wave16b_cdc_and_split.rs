@@ -1,4 +1,4 @@
-//! Wave 16B tests: demand-gated `/cdc/` emission, decoupled `gsi_ack_seq`/`stream_ack_seq` +
+//! Wave 16B tests: demand-gated `/cdc/` emission, mandatory cursor +
 //! 24h TTL reclaim with out-of-line CDC Slab release (16-5), and zero-copy partition-split
 //! `ScopedSlabPin` refcount parity + rollback on commit failure (16-6).
 
@@ -12,7 +12,7 @@ use bytes::Bytes;
 use contracts::{
     slab::{CompactReport, ContentId, ExtentPtr, SlabId, SlabLoc, SlabPort},
     table::{
-        AckCdcReq, AttributeType, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
+        AttributeType, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
         GlobalSecondaryIndex, Item, KeyAttribute, KeyCondition, KeySchema, LocalSecondaryIndex,
         PartitionId, PlatformService, PollCdcReq, Projection, QueryReq, ReturnValues,
         StreamConsumerPort, TableId, TableOwnership, TablePort, TableScanPort, TransactWriteAction,
@@ -387,7 +387,7 @@ fn wave16b_zero_cdc_on_non_gsi_user_and_platform_tables_including_sync_gsi() -> 
 }
 
 #[test]
-fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result<()> {
+fn wave16b_gsi_cursor_and_time_retention_slab_reclaim() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("cdc-dual-wm.img"));
     let shard_tx = open_cluster_block_transport(dir.path(), "slabs-wm")?;
@@ -410,9 +410,13 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
         },
         projection: Projection::KeysOnly,
     });
+    schema.stream_specification = Some(contracts::table::StreamSpecification {
+        enabled: true,
+        view_type: Some(contracts::table::StreamViewType::NewAndOldImages),
+        label_ms: 1,
+    });
     engine.create_table(&schema)?;
-    engine.set_cdc_stream_enabled(tid, true)?;
-    assert!(engine.is_cdc_stream_enabled(tid)?);
+    assert!(engine.get_table_schema(tid)?.stream_enabled());
 
     // Phase 1: Write 3 large (> 4 KiB) items so /cdc/ records spill out-of-line to SlabPort.
     for i in 1..=3i64 {
@@ -436,7 +440,7 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
         "expected both primary rows and out-of-line CDC records to hold Slab refs, got {refs_with_rows_and_cdc}"
     );
 
-    // GsiApplier materializes GSIs and advances gsi_ack_seq=3 WITHOUT starving external stream!
+    // GsiApplier materializes GSIs and advances its cursor WITHOUT starving external stream!
     let applier = GsiApplier::new(&engine);
     assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 3);
     assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 0);
@@ -450,22 +454,19 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
     assert_eq!(polled.records.len(), 3);
     assert_eq!(polled.high_watermark, 3);
 
-    // External stream consumer acks up to 3 -> deletes /cdc/1..=3 and releases out-of-line CDC Slab ptrs!
-    engine.ack_cdc(&AckCdcReq {
-        table_id: tid,
-        partition_id: PartitionId(1),
-        up_to_sequence: 3,
-    })?;
-    let snap = store.snapshot()?;
-    assert_eq!(count_prefix(&snap, &keys::cdc_prefix(tid)?)?, 0);
-    assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 0);
+    // The cursor passing an event cannot delete it before its exact retention boundary.
+    clock_ms.fetch_add(CDC_STREAM_RETENTION_MS - 1, Ordering::Relaxed);
+    assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 0);
     assert_eq!(
-        spy.total_live_refs(),
-        3,
-        "only the 3 primary row Slab extents should remain live after CDC reclaim"
+        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
+        3
     );
+    clock_ms.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(applier.reclaim_expired_cdc(tid, 2)?, 2);
+    assert_eq!(applier.reclaim_expired_cdc(tid, 2)?, 1);
+    assert_eq!(spy.total_live_refs(), 3);
 
-    // Phase 2: External stream acks BEFORE GsiApplier -> records stay until GsiApplier applies!
+    // An expired but unprojected record must stay; disablement does not change this.
     put(
         &engine,
         tid,
@@ -476,18 +477,34 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
             ("payload".into(), AttributeValue::B(vec![0xB4; 10 * 1024])),
         ]),
     )?;
-    engine.ack_cdc(&AckCdcReq {
-        table_id: tid,
-        partition_id: PartitionId(1),
-        up_to_sequence: 4,
-    })?;
-    // Still 1 /cdc/ record retained because gsi_ack_seq == 3 < 4.
+    engine.update_table_schema(
+        tid,
+        0,
+        &contracts::table::TableSchemaUpdate::SetStreamSpecification(
+            contracts::table::StreamSpecification {
+                enabled: false,
+                view_type: None,
+                label_ms: 0,
+            },
+        ),
+    )?;
+    assert!(!engine.get_table_schema(tid)?.stream_enabled());
     assert_eq!(
-        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
+        engine
+            .poll_cdc(&PollCdcReq {
+                table_id: tid,
+                partition_id: PartitionId(1),
+                after_sequence: 3,
+                limit: 4
+            })?
+            .records
+            .len(),
         1
     );
+    clock_ms.fetch_add(CDC_STREAM_RETENTION_MS, Ordering::Relaxed);
+    assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 0);
     assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 1);
-    // Now both watermarks >= 4 -> immediately reclaimed!
+    assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 1);
     assert_eq!(
         count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
         0
@@ -495,41 +512,12 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
     assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 0);
     assert_eq!(spy.total_live_refs(), 4);
 
-    // Phase 3: 24-hour bounded stream retention TTL reclaim when external reader never acks!
-    put(
-        &engine,
-        tid,
-        BTreeMap::from([
-            ("pk".into(), AttributeValue::S("o5".into())),
-            ("sk".into(), AttributeValue::N("5".into())),
-            ("tag".into(), AttributeValue::S("open".into())),
-            ("payload".into(), AttributeValue::B(vec![0xB5; 10 * 1024])),
-        ]),
-    )?;
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 1);
-    assert_eq!(
-        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
-        1
-    );
-    // Before 24h expiry: reclaim_expired_cdc must keep the live stream record.
-    clock_ms.fetch_add(CDC_STREAM_RETENTION_MS - 1_000, Ordering::Relaxed);
-    assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 0);
-    assert_eq!(
-        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
-        1
-    );
-    // Past 24h expiry: reclaim_expired_cdc reclaims /cdc/5 and releases its out-of-line Slab extent!
-    clock_ms.fetch_add(2_000, Ordering::Relaxed);
-    assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 1);
-    assert_eq!(
-        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
-        0
-    );
-    assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 0);
-    assert_eq!(spy.total_live_refs(), 5);
-
     // Delete table -> exact 0 leaked Slab refcounts across the entire table!
     engine.delete_table(tid)?;
+    assert_eq!(
+        count_prefix(&store.snapshot()?, &keys::table_prefix(tid)?)?,
+        0
+    );
     assert_eq!(spy.total_live_refs(), 0);
     Ok(())
 }

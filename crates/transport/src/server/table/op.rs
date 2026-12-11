@@ -7,7 +7,7 @@ use crate::{
     server::{ResponseBody, ServerState, dispatch::RpcRequest, reply_error, work},
 };
 use contracts::table::{
-    AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchWriteReq, CommitTransactReq,
+    AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchWriteReq, CommitTransactReq,
     CompactVectorsReq, DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES,
     MultiVectorQueryReq, PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq, TableId,
     TableName, TableRpcRequest, TableRpcResponse, TableSpec, TableWireVersion, TransactWriteAction,
@@ -89,6 +89,11 @@ enum CrudOp {
         pk_bytes: Vec<u8>,
     },
     CreateTable(Box<TableSpec>),
+    UpdateTableSchema {
+        table_id: TableId,
+        expected_schema_version: u64,
+        update: contracts::table::TableSchemaUpdate,
+    },
     ListTables,
     DeleteTable(TableId),
 }
@@ -108,7 +113,7 @@ enum VectorCdcOp {
     MultiVectorQuery(MultiVectorQueryReq),
     CompactVectors(CompactVectorsReq),
     PollCdc(PollCdcReq),
-    AckCdc(AckCdcReq),
+
     ApplyGsiBatch(ApplyGsiBatchReq),
 }
 
@@ -222,6 +227,20 @@ impl OpContext<'_> {
                         })
                         .map(|schema| TableRpcResponse::TableSchema(Box::new(schema)))
                 },
+            ),
+            CrudOp::UpdateTableSchema {
+                table_id,
+                expected_schema_version,
+                update,
+            } => (
+                OpKind::Write,
+                require_ddl(services)
+                    .and_then(|ddl| {
+                        model::io::with_class(Class::Control, || {
+                            ddl.update_table_schema(table_id, expected_schema_version, &update)
+                        })
+                    })
+                    .map(|schema| TableRpcResponse::TableSchema(Box::new(schema))),
             ),
             CrudOp::ListTables => (
                 OpKind::Read,
@@ -363,12 +382,7 @@ impl OpContext<'_> {
                     .and_then(|s| s.poll_cdc(&r))
                     .map(TableRpcResponse::PollCdc),
             ),
-            VectorCdcOp::AckCdc(r) => self.record_standard(
-                OpKind::Write,
-                require_stream(services)
-                    .and_then(|s| s.ack_cdc(&r))
-                    .map(|()| TableRpcResponse::Ack),
-            ),
+
             VectorCdcOp::ApplyGsiBatch(r) => {
                 if let Some(peer_role) = self.role
                     && !matches!(peer_role, PeerRole::Agent | PeerRole::Controller)
@@ -418,10 +432,11 @@ pub(super) fn collect_request_targets(req: &TableRpcRequest) -> Vec<(TableId, bo
         TableRpcRequest::MultiVectorQuery(r) => vec![(r.table_id, false)],
         TableRpcRequest::CompactVectors(r) => vec![(r.table_id, true)],
         TableRpcRequest::PollCdc(r) => vec![(r.table_id, false)],
-        TableRpcRequest::AckCdc(r) => vec![(r.table_id, true)],
+
         TableRpcRequest::ApplyGsiBatch(r) => vec![(r.table_id, true)],
         // Id-less: the target id does not exist until the DDL port's catalog assigns it.
         TableRpcRequest::CreateTable(_) => Vec::new(),
+        TableRpcRequest::UpdateTableSchema { table_id, .. } => vec![(*table_id, true)],
         TableRpcRequest::ListTables => Vec::new(),
         TableRpcRequest::DeleteTable(id) => vec![(*id, true)],
         TableRpcRequest::Fenced { inner, .. } => collect_request_targets(inner),
@@ -458,6 +473,10 @@ fn encode_rpc_response_v1(resp: &TableRpcResponse) -> Result<Vec<u8>> {
     encode_rpc_response_versioned(resp, TableWireVersion::V1)
 }
 
+fn encode_rpc_response_v3(resp: &TableRpcResponse) -> Result<Vec<u8>> {
+    encode_rpc_response_versioned(resp, TableWireVersion::V3)
+}
+
 fn encode_rpc_response_v2(resp: &TableRpcResponse) -> Result<Vec<u8>> {
     encode_rpc_response_versioned(resp, TableWireVersion::V2)
 }
@@ -470,10 +489,21 @@ fn dispatch_op(
     wire_version: TableWireVersion,
 ) -> Result<Vec<u8>> {
     let req = decode_rpc_request(bytes)?;
+    if wire_version != TableWireVersion::V3
+        && (matches!(
+            req.unwrap_fenced(),
+            TableRpcRequest::UpdateTableSchema { .. }
+        ) || matches!(req.unwrap_fenced(), TableRpcRequest::CreateTable(spec) if spec.stream_specification.is_some()))
+    {
+        return Err(Error::Conflict(
+            "stream metadata requires table wire version 3".into(),
+        ));
+    }
     reject_platform_managed_on_user_path(services, &req)?;
     let encode_resp = match wire_version {
         TableWireVersion::V1 => encode_rpc_response_v1,
         TableWireVersion::V2 => encode_rpc_response_v2,
+        TableWireVersion::V3 => encode_rpc_response_v3,
     };
     exec_rpc_request(services, role, req, metrics, false, encode_resp)
 }
@@ -520,9 +550,18 @@ pub(super) fn exec_rpc_request(
         TableRpcRequest::MultiVectorQuery(r) => ctx.vector_cdc(VectorCdcOp::MultiVectorQuery(r)),
         TableRpcRequest::CompactVectors(r) => ctx.vector_cdc(VectorCdcOp::CompactVectors(r)),
         TableRpcRequest::PollCdc(r) => ctx.vector_cdc(VectorCdcOp::PollCdc(r)),
-        TableRpcRequest::AckCdc(r) => ctx.vector_cdc(VectorCdcOp::AckCdc(r)),
+
         TableRpcRequest::ApplyGsiBatch(r) => ctx.vector_cdc(VectorCdcOp::ApplyGsiBatch(r)),
         TableRpcRequest::CreateTable(s) => ctx.crud(CrudOp::CreateTable(s)),
+        TableRpcRequest::UpdateTableSchema {
+            table_id,
+            expected_schema_version,
+            update,
+        } => ctx.crud(CrudOp::UpdateTableSchema {
+            table_id,
+            expected_schema_version,
+            update,
+        }),
         TableRpcRequest::ListTables => ctx.crud(CrudOp::ListTables),
         TableRpcRequest::DeleteTable(id) => ctx.crud(CrudOp::DeleteTable(id)),
         TableRpcRequest::Fenced { fences, inner } => {

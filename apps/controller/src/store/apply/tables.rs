@@ -12,8 +12,9 @@ use crate::store::{
 use contracts::{
     controller::ReplicaGroupRecord,
     table::{
-        PartitionDirectorySnapshot, TableId, TableSchema, directory_epoch_mismatch_message,
-        table_id_conflict, table_id_exists_message, table_name_exists_message,
+        PartitionDirectorySnapshot, TableId, TableSchema, TableSchemaUpdate,
+        directory_epoch_mismatch_message, table_id_conflict, table_id_exists_message,
+        table_name_exists_message,
     },
 };
 
@@ -113,6 +114,55 @@ pub(super) fn apply_create_table(
         ApplyOutcome::Ok {
             revision: meta.revision,
             audit: entry,
+        },
+        delta,
+    ))
+}
+
+fn apply_update_table_schema(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    table_id: TableId,
+    expected_schema_version: u64,
+    update: &TableSchemaUpdate,
+) -> ApplyResult {
+    let mut tbl = tx.open_table(TABLE_CATALOG_TABLE.def())?;
+    let mut schema = {
+        let mut found = None;
+        for row in tbl.iter()? {
+            let (_, val) = row?;
+            let candidate = TABLE_CATALOG_TABLE.codec().decode(val.value())?;
+            if candidate.id == table_id {
+                found = Some(candidate);
+                break;
+            }
+        }
+        found.ok_or_else(|| ApplyRejection::not_found(format!("table {table_id} not found")))?
+    };
+    let changed = schema
+        .apply_schema_update(expected_schema_version, update)
+        .map_err(|err| match err {
+            model::Error::Conflict(message) => ApplyRejection::conflict(message.to_string()),
+            other => ApplyRejection::invalid(other),
+        })?;
+    let delta = if changed {
+        TABLE_CATALOG_TABLE.put_into(&mut tbl, schema.name.as_bytes(), &schema)?;
+        meta.revision = meta.revision.saturating_add(1);
+        meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
+        SnapshotDelta {
+            catalog: CatalogSnapshotDelta {
+                upsert_tables: vec![schema],
+                ..CatalogSnapshotDelta::default()
+            },
+            ..SnapshotDelta::default()
+        }
+    } else {
+        SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::Ok {
+            revision: meta.revision,
+            audit: None,
         },
         delta,
     ))
@@ -526,6 +576,11 @@ pub(super) fn apply_tables_command(
             replica_groups,
             audit.map(|a| *a),
         ),
+        ControllerCommand::UpdateTableSchema {
+            table_id,
+            expected_schema_version,
+            update,
+        } => apply_update_table_schema(tx, meta, table_id, expected_schema_version, &update),
         ControllerCommand::DeleteTable { table_name, audit } => {
             apply_delete_table(tx, meta, table_name, audit.map(|a| *a))
         }

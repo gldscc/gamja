@@ -3,15 +3,15 @@ use crate::{AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, Tab
 use contracts::{
     replication::ReplicaGroupId,
     table::{
-        AbortTransactReq, AckCdcReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
-        BatchWriteReq, BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
-        DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
-        KeyAttribute, KeyScalar, KeySchema, MultiVectorQueryReq, MultiVectorQueryResp,
-        PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
-        ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq,
-        ScanResp, StreamConsumerPort, TableKey, TableMetricsSnapshot, TableName, TablePort,
-        TableScanPort, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-        VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
+        BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
+        DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, KeyAttribute,
+        KeyScalar, KeySchema, MultiVectorQueryReq, MultiVectorQueryResp, PartitionRange,
+        PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp, ProvisionedThroughput,
+        PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq, ScanResp,
+        StreamConsumerPort, TableKey, TableMetricsSnapshot, TableName, TablePort, TableScanPort,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
+        VectorQueryResp, VectorSearchPort,
     },
 };
 use std::{
@@ -60,6 +60,8 @@ fn sample_schema(tid: u64) -> TableSchema {
         },
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 
@@ -133,9 +135,6 @@ impl VectorSearchPort for MockPort {
 impl StreamConsumerPort for MockPort {
     fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
         Err(Error::NotFound)
-    }
-    fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
-        Ok(())
     }
 }
 impl PartitionDirectoryPort for MockPort {
@@ -521,9 +520,6 @@ impl VectorSearchPort for PartitionAgent {
 impl StreamConsumerPort for PartitionAgent {
     fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
         Err(Error::NotFound)
-    }
-    fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
-        Ok(())
     }
 }
 
@@ -1162,9 +1158,6 @@ impl VectorSearchPort for SchemaRpcMock {
 impl StreamConsumerPort for SchemaRpcMock {
     fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
         Err(Error::NotFound)
-    }
-    fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
-        Ok(())
     }
 }
 

@@ -193,7 +193,7 @@ impl TableRuntime {
     }
 
     /// Executes one bounded `GsiApplier` CDC consumption pass for user tables declaring async GSIs
-    /// and reclaims 24-hour expired CDC stream records on stream-enabled tables.
+    /// and reclaims expired CDC stream records, including disabled streams.
     pub fn gsi_apply_step(&self) -> Result<usize> {
         if self.can_mutate().is_err() {
             return Ok(0);
@@ -221,17 +221,11 @@ impl TableRuntime {
                     Err(err) => return Err(err),
                 }
             }
-            if self
-                .engine
-                .is_cdc_stream_enabled(schema.id)
-                .unwrap_or(false)
-            {
-                match applier.reclaim_expired_cdc(schema.id, self.config.gsi_batch_limit) {
-                    Ok(n) if n > 0 => reclaimed_any = true,
-                    Ok(_) => {}
-                    Err(err) if is_skippable_worker_err(&err) => continue,
-                    Err(err) => return Err(err),
-                }
+            match applier.reclaim_expired_cdc(schema.id, self.config.gsi_batch_limit) {
+                Ok(n) if n > 0 => reclaimed_any = true,
+                Ok(_) => {}
+                Err(err) if is_skippable_worker_err(&err) => continue,
+                Err(err) => return Err(err),
             }
         }
         self.metrics.record_gsi_applied(applied_total);
@@ -343,6 +337,8 @@ mod tests {
             throughput: ProvisionedThroughput::default(),
             created_at_ms: 1_700_000_000_000,
             incarnation: 0,
+            stream_specification: None,
+            schema_version: 0,
         }
     }
 
@@ -409,7 +405,7 @@ mod tests {
         assert_eq!(tr.gsi_apply_step()?, 6);
         assert_eq!(tr.bridge.writes_admitted_total() - admitted_before, 1);
         assert_eq!(tr.bridge.writes_committed_total() - committed_before, 1);
-        assert_eq!(tr.table_metrics(tid)?.cdc_events_pending, 0);
+        assert_eq!(tr.table_metrics(tid)?.cdc_events_pending, 6);
 
         let q = tr.query(&QueryReq {
             table_id: tid,
@@ -475,7 +471,7 @@ mod tests {
         }
         assert_eq!(tr.gsi_apply_step()?, 5);
         assert_eq!(&*sink.0.lock(), &[vec![1, 2, 3, 4, 5]]);
-        assert_eq!(tr.table_metrics(tid)?.cdc_events_pending, 0);
+        assert_eq!(tr.table_metrics(tid)?.cdc_events_pending, 5);
         Ok(())
     }
 }

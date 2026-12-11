@@ -33,7 +33,7 @@ use contracts::{
     auto_rag::{AutoRagDlqPage, AutoRagPolicy, AutoRagStatusReply},
     replication::ReplicaGroupId,
     table::{
-        AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
+        AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
         BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
         DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
         MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
@@ -64,6 +64,7 @@ pub struct TableRuntimeConfig {
     pub vector_compact_interval: Duration,
     pub gsi_apply_interval: Duration,
     pub gsi_batch_limit: usize,
+    pub cdc_retention_ms: u64,
     pub auto_rag_poll_interval: Duration,
     pub auto_rag_queue_capacity: usize,
     pub auto_rag_batch_limit: usize,
@@ -79,6 +80,7 @@ impl Default for TableRuntimeConfig {
             vector_compact_interval: Duration::from_secs(10),
             gsi_apply_interval: Duration::from_secs(1),
             gsi_batch_limit: 64,
+            cdc_retention_ms: table::engine::cdc_gate::CDC_STREAM_RETENTION_MS,
             auto_rag_poll_interval: Duration::from_millis(50),
             auto_rag_queue_capacity: DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
             auto_rag_batch_limit: DEFAULT_AUTO_RAG_BATCH_LIMIT,
@@ -187,7 +189,8 @@ impl TableRuntime {
         config.group_id.validate()?;
         let bridge = Arc::new(PoolDurabilityBridge::new(runtime.clone()));
         let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone(), slab_port)
-            .with_partition_id(config.partition_id)?;
+            .with_partition_id(config.partition_id)?
+            .with_cdc_retention_ms(config.cdc_retention_ms);
         let gsi_sink = make_gsi_sink(engine.clone());
         let metrics = Arc::new(TableRuntimeMetrics::default());
         metrics.refresh_inventory(&engine);
@@ -211,14 +214,6 @@ impl TableRuntime {
 
     pub fn auto_rag(&self) -> &Arc<AutoRagRuntime> {
         &self.auto_rag
-    }
-
-    pub fn set_cdc_stream_enabled(&self, table_id: TableId, enabled: bool) -> Result<()> {
-        self.timed_write(|| self.engine.set_cdc_stream_enabled(table_id, enabled))
-    }
-
-    pub fn is_cdc_stream_enabled(&self, table_id: TableId) -> Result<bool> {
-        self.timed_read(|| self.engine.is_cdc_stream_enabled(table_id))
     }
 
     pub fn attach_auto_rag_objects(&self, catalog: Arc<Catalog>, objects: Arc<dyn ObjectService>) {
@@ -307,6 +302,15 @@ impl TableRuntime {
             self.metrics.refresh_inventory(&self.engine);
         }
         res
+    }
+
+    pub fn update_table_schema(
+        &self,
+        id: TableId,
+        expected: u64,
+        update: &contracts::table::TableSchemaUpdate,
+    ) -> Result<TableSchema> {
+        self.timed_write(|| self.engine.update_table_schema(id, expected, update))
     }
 
     pub fn delete_table(&self, table_id: TableId) -> Result<()> {
@@ -485,10 +489,6 @@ impl VectorSearchPort for TableRuntime {
 impl StreamConsumerPort for TableRuntime {
     fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
         self.timed_read(|| self.engine.poll_cdc(req))
-    }
-
-    fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
-        self.timed_write(|| self.engine.ack_cdc(req))
     }
 
     fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {

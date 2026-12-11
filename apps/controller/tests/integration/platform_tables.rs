@@ -217,6 +217,7 @@ fn controller_catalog_never_holds_platform_tables() -> Result<()> {
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
     };
     admin.create_table(&CreateTableRequest {
         spec: user_schema,

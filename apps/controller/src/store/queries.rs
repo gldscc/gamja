@@ -660,6 +660,8 @@ mod tests {
             throughput: ProvisionedThroughput::default(),
             created_at_ms: 0,
             incarnation: 0,
+            stream_specification: None,
+            schema_version: 0,
         }
     }
 

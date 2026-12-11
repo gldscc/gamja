@@ -78,6 +78,16 @@ pub(crate) async fn handle_request(
             )
             .await
         }
+        "/v1/ctrl/tables/update" => {
+            dispatch_write(
+                consensus,
+                req,
+                TABLE_MUTATE_ROLES,
+                "table update worker failed",
+                crud::handle_update_table_schema,
+            )
+            .await
+        }
         "/v1/ctrl/tables/describe" => {
             dispatch_read_with_peer(
                 consensus,

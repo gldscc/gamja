@@ -1,0 +1,99 @@
+//! Table stream configuration and deterministic schema revision updates.
+
+use super::TableSchema;
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum StreamViewType {
+    KeysOnly,
+    NewImage,
+    OldImage,
+    NewAndOldImages,
+}
+
+/// Persisted stream metadata. The last activation timestamp survives disablement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSpecification {
+    pub enabled: bool,
+    pub view_type: Option<StreamViewType>,
+    pub label_ms: u64,
+}
+
+impl StreamSpecification {
+    pub fn validate(&self) -> Result<()> {
+        if self.enabled != self.view_type.is_some() || (self.enabled && self.label_ms == 0) {
+            return Err(Error::InvalidArgument("enabled streams require a view type and label; disabled streams cannot have a view type".into()));
+        }
+        if model::time::UtcDateTime::from_unix_secs(self.label_ms / 1000).year > 9999 {
+            return Err(Error::InvalidArgument(
+                "stream label is outside RFC3339 range".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn label(&self) -> String {
+        let timestamp = model::time::format_amz_date_utc(self.label_ms / 1000);
+        let basic = timestamp.trim_end_matches('Z');
+        format!("{basic}.{:03}Z", self.label_ms % 1000)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TableSchemaUpdate {
+    SetStreamSpecification(StreamSpecification),
+}
+
+impl TableSchema {
+    pub fn stream_enabled(&self) -> bool {
+        self.stream_specification
+            .as_ref()
+            .is_some_and(|s| s.enabled)
+    }
+
+    /// Apply a revision-checked, deterministic mutation. All timestamps originate in the proposal.
+    pub fn apply_schema_update(
+        &mut self,
+        expected_schema_version: u64,
+        update: &TableSchemaUpdate,
+    ) -> Result<bool> {
+        if self.schema_version != expected_schema_version {
+            return Err(Error::Conflict("stale table schema version".into()));
+        }
+        if self.is_platform_managed() {
+            return Err(Error::Unauthorized);
+        }
+        match update {
+            TableSchemaUpdate::SetStreamSpecification(next) => {
+                next.validate()?;
+                let current = self.stream_specification.as_ref();
+                if current.is_some_and(|cur| {
+                    cur.enabled == next.enabled && cur.view_type == next.view_type
+                }) || (current.is_none() && !next.enabled)
+                {
+                    return Ok(false);
+                }
+                let previous_label = current.map_or(0, |cur| cur.label_ms);
+                let mut next = next.clone();
+                next.label_ms = if next.enabled && !self.stream_enabled() {
+                    next.label_ms.max(
+                        previous_label.checked_add(1).ok_or_else(|| {
+                            Error::ResourceExhausted("stream label overflow".into())
+                        })?,
+                    )
+                } else {
+                    previous_label
+                };
+                next.validate()?;
+                let version = self.schema_version.checked_add(1).ok_or_else(|| {
+                    Error::ResourceExhausted("table schema version overflow".into())
+                })?;
+                self.stream_specification = Some(next);
+                self.schema_version = version;
+                Ok(true)
+            }
+        }
+    }
+}

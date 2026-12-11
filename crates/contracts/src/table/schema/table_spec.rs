@@ -43,6 +43,8 @@ pub struct TableSpec {
     pub created_at_ms: u64,
     #[serde(default)]
     pub incarnation: u64,
+    #[serde(default)]
+    pub stream_specification: Option<super::StreamSpecification>,
 }
 
 impl TableSpec {
@@ -63,6 +65,8 @@ impl TableSpec {
             throughput: self.throughput,
             created_at_ms: self.created_at_ms,
             incarnation: self.incarnation,
+            stream_specification: self.stream_specification,
+            schema_version: 0,
         }
     }
 
@@ -93,6 +97,7 @@ impl From<TableSchema> for TableSpec {
             throughput: schema.throughput,
             created_at_ms: schema.created_at_ms,
             incarnation: schema.incarnation,
+            stream_specification: schema.stream_specification,
         }
     }
 }
@@ -123,6 +128,7 @@ mod tests {
             throughput: ProvisionedThroughput::default(),
             created_at_ms: 7,
             incarnation: 9,
+            stream_specification: None,
         }
     }
 

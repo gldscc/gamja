@@ -39,9 +39,9 @@ use crate::{
 };
 use contracts::slab::SlabPort;
 use contracts::table::{
-    AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
-    BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
-    DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
+    AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
+    GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
     MultiVectorQueryResp, PartitionId, PollCdcReq, PollCdcResp, PrepareTransactReq,
     PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
     StreamConsumerPort, TableId, TableMetricsSnapshot, TablePort, TableScanPort, TransactWriteReq,
@@ -76,6 +76,7 @@ pub struct TableEngine {
     pub(crate) write_timeout: Duration,
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) tx_lock_ttl_ms: u64,
+    pub(crate) cdc_retention_ms: u64,
     pub(crate) write_coordinator: Arc<write_tx::combiner::TableWriteCoordinator>,
     ops: Arc<CowMap<TableId, Arc<AtomicTableOps>>>,
     ensure_lock: Arc<Mutex<()>>,
@@ -140,6 +141,7 @@ impl TableEngine {
             write_timeout: Duration::from_secs(10),
             now_ms: Arc::new(model::time::now_ms),
             tx_lock_ttl_ms: tx_2pc::DEFAULT_2PC_LOCK_TTL_MS,
+            cdc_retention_ms: cdc_gate::CDC_STREAM_RETENTION_MS,
             write_coordinator: Arc::new(write_tx::combiner::TableWriteCoordinator::new()),
             ops: Arc::new(CowMap::new()),
             ensure_lock: Arc::new(Mutex::new(())),
@@ -192,6 +194,12 @@ impl TableEngine {
     /// Overrides the clock source (in epoch milliseconds) for deterministic tests.
     pub fn with_clock(mut self, now_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.now_ms = now_ms;
+        self
+    }
+
+    /// Configures the CDC retention window, preserving a nonzero time horizon.
+    pub fn with_cdc_retention_ms(mut self, retention_ms: u64) -> Self {
+        self.cdc_retention_ms = retention_ms.max(1);
         self
     }
 
@@ -350,10 +358,6 @@ impl VectorSearchPort for TableEngine {
 impl StreamConsumerPort for TableEngine {
     fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
         GsiApplier::new(self).poll_cdc(req)
-    }
-
-    fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
-        GsiApplier::new(self).ack_cdc(req)
     }
 
     fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {

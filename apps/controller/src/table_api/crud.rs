@@ -161,6 +161,50 @@ pub(super) fn handle_create_table(
     }
 }
 
+pub(super) fn handle_update_table_schema(
+    consensus: &ConsensusEngine,
+    _peer: PeerPrincipal,
+    req: transport::control::UpdateTableSchemaRequest,
+) -> ControllerHttpResponse {
+    if let Err(err) = consensus.require_leader() {
+        return propose_error_response(err);
+    }
+    if let Err(err) = req.validate() {
+        return error_response(err);
+    }
+    let schema = match resolve_table_schema(consensus, Some(req.table_id), None) {
+        Ok(s) => s,
+        Err(err) => return error_response(err),
+    };
+    if schema.is_platform_managed() {
+        return error_response(Error::Unauthorized);
+    }
+    let committed = match consensus.propose(ControllerCommand::UpdateTableSchema {
+        table_id: req.table_id,
+        expected_schema_version: req.expected_schema_version,
+        update: req.update,
+    }) {
+        Ok(o) => o,
+        Err(err) => return propose_error_response(err),
+    };
+    if let Err(err) = committed.into_result() {
+        return error_response(err);
+    }
+    let schema = match resolve_table_schema(consensus, Some(req.table_id), None) {
+        Ok(s) => s,
+        Err(err) => return error_response(err),
+    };
+    let directory = match consensus.store().get_partition_directory(schema.id) {
+        Ok(Some(d)) => d,
+        Ok(None) => return error_response(Error::NotFound),
+        Err(err) => return error_response(err),
+    };
+    if let Err(err) = sync_schema_to_partition_primaries(consensus, &directory, &schema) {
+        return error_response(err);
+    }
+    ok_json(&DescribeTableReply { schema, directory })
+}
+
 pub(super) fn handle_describe_table(
     consensus: &ConsensusEngine,
     peer_role: PeerRole,

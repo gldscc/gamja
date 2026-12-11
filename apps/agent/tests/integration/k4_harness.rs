@@ -671,6 +671,7 @@ fn wave18c_k4_agent_table_restart_drop_and_zero_residual() -> Result<()> {
                 throughput: ProvisionedThroughput::default(),
                 created_at_ms: 1_700_000_000_000,
                 incarnation: 0,
+                stream_specification: None,
             };
             let tid = tbl_router.create_table(&spec)?.id;
             let shard_id = ms_router

@@ -95,6 +95,7 @@ pub(in crate::table_cmd) fn build_create_table_request(
         throughput: ProvisionedThroughput::default(),
         created_at_ms: now_ms,
         incarnation: 0,
+        stream_specification: None,
     };
     let req = CreateTableRequest {
         spec,
