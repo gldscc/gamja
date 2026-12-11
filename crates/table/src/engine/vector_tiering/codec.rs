@@ -28,6 +28,17 @@ pub struct ColdListExtent {
     pub raw_ptrs: Vec<ExtentPtr>,
 }
 
+impl ColdListExtent {
+    /// Total logical byte length of the cold posting list and raw rerank vector chunks.
+    pub fn logical_bytes(&self) -> u64 {
+        self.raw_ptrs
+            .iter()
+            .fold(u64::from(self.posting_ptr.raw_len), |acc, ptr| {
+                acc.saturating_add(u64::from(ptr.raw_len))
+            })
+    }
+}
+
 /// Persisted `SlabPort` cold vector manifest for one SPFresh vector index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColdVectorManifest {
@@ -38,6 +49,13 @@ pub struct ColdVectorManifest {
 impl ColdVectorManifest {
     pub fn meta_key(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
         keys::spfresh_cold_meta_key(table_id, vidx_id)
+    }
+
+    /// Total logical byte length of all cold posting and raw extents in this manifest.
+    pub fn total_logical_bytes(&self) -> u64 {
+        self.lists
+            .values()
+            .fold(0u64, |acc, ext| acc.saturating_add(ext.logical_bytes()))
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {

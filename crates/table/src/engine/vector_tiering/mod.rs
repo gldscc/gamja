@@ -162,6 +162,14 @@ impl AtomicVectorPerfMetrics {
             });
     }
 
+    pub(crate) fn adjust_cold_lrc_segment_bytes(&self, added: u64, removed: u64) {
+        let _ =
+            self.cold_lrc_segment_bytes
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(removed).saturating_add(added))
+                });
+    }
+
     #[inline]
     pub(crate) fn record_item_hydration_read(&self) {
         self.item_hydration_reads_total.inc();
@@ -380,13 +388,7 @@ impl TableEngine {
         let post_gen = self.store.generation()?;
         self.invalidate_spfresh_index(table_id, vidx_id);
         let perf = self.cold_runtime.perf();
-        if sealed_bytes >= replaced_bytes {
-            perf.cold_lrc_segment_bytes
-                .fetch_add(sealed_bytes - replaced_bytes, Ordering::Relaxed);
-        } else {
-            perf.cold_lrc_segment_bytes
-                .fetch_sub(replaced_bytes - sealed_bytes, Ordering::Relaxed);
-        }
+        perf.adjust_cold_lrc_segment_bytes(sealed_bytes, replaced_bytes);
         if deleted_hot_bytes > 0 {
             perf.adjust_hot_extent_bytes(0, deleted_hot_bytes);
         }

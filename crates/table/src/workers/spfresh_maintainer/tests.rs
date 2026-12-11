@@ -1,18 +1,25 @@
 use super::{
     IndexTarget, SpfreshMaintainer,
-    persist::{PersistPlan, PersistState, persist_mutation_batches, stage_tx_batch},
+    persist::{
+        PersistPlan, PersistState, measure_retained_logical_inventory, persist_mutation_batches,
+        stage_tx_batch,
+    },
 };
 use crate::{
     engine::{
         KvDurabilityPort, TableEngine, WriteContext, WriteOpKind,
         codec::{VecIndexManifest, stored_raw_or_slab_bytes},
         store_io::{self, scan_snapshot_prefix},
+        vector_tiering::load_cold_manifest_snap,
     },
     keys,
     test_support::{del, full_schema, make_item, open_store, tkey, unit_vec},
 };
-use contracts::table::{
-    BatchWriteOp, BatchWriteReq, BatchWriteTableOps, QuantizationKind, TableId, TablePort,
+use contracts::{
+    slab::SlabPort,
+    table::{
+        BatchWriteOp, BatchWriteReq, BatchWriteTableOps, QuantizationKind, TableId, TablePort,
+    },
 };
 use model::Result;
 use std::sync::{
@@ -45,43 +52,51 @@ impl KvDurabilityPort for CommitCounterBridge {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RetainedLogicalBytes {
-    posting_and_raw_bytes: u64,
+    hot_extent_bytes: u64,
+    cold_extent_bytes: u64,
     directory_bytes: u64,
     list_keys: usize,
     raw_keys: usize,
+    cold_lists: usize,
 }
 
 impl RetainedLogicalBytes {
     fn total_bytes(self) -> u64 {
-        self.posting_and_raw_bytes
+        self.hot_extent_bytes
+            .saturating_add(self.cold_extent_bytes)
             .saturating_add(self.directory_bytes)
     }
 }
 
 fn measure_retained_logical_bytes(
     snap: &Snapshot,
+    slab: &dyn SlabPort,
     table_id: TableId,
     vidx_id: u32,
 ) -> Result<RetainedLogicalBytes> {
-    let mut posting_and_raw_bytes = 0u64;
+    let mut hot_extent_bytes = 0u64;
     let mut list_keys = 0usize;
     let mut raw_keys = 0usize;
 
     let list_prefix = keys::vec_list_extent_index_prefix(table_id, vidx_id)?;
     scan_snapshot_prefix(snap, &list_prefix, None, true, |_, v| {
         list_keys += 1;
-        posting_and_raw_bytes =
-            posting_and_raw_bytes.saturating_add(stored_raw_or_slab_bytes(v)? as u64);
+        hot_extent_bytes = hot_extent_bytes.saturating_add(stored_raw_or_slab_bytes(v)? as u64);
         Ok(true)
     })?;
 
     let raw_prefix = keys::vec_raw_extent_index_prefix(table_id, vidx_id)?;
     scan_snapshot_prefix(snap, &raw_prefix, None, true, |_, v| {
         raw_keys += 1;
-        posting_and_raw_bytes =
-            posting_and_raw_bytes.saturating_add(stored_raw_or_slab_bytes(v)? as u64);
+        hot_extent_bytes = hot_extent_bytes.saturating_add(stored_raw_or_slab_bytes(v)? as u64);
         Ok(true)
     })?;
+
+    let cold_manifest = load_cold_manifest_snap(snap, slab, table_id, vidx_id)?;
+    let (cold_extent_bytes, cold_lists) = match cold_manifest.as_ref() {
+        Some(m) => (m.total_logical_bytes(), m.lists.len()),
+        None => (0, 0),
+    };
 
     let dir_key = keys::spfresh_dir_key(table_id, vidx_id)?;
     let directory_bytes = match snap.get(&dir_key)? {
@@ -89,12 +104,47 @@ fn measure_retained_logical_bytes(
         None => 0,
     };
 
-    Ok(RetainedLogicalBytes {
-        posting_and_raw_bytes,
+    let measured = RetainedLogicalBytes {
+        hot_extent_bytes,
+        cold_extent_bytes,
         directory_bytes,
         list_keys,
         raw_keys,
-    })
+        cold_lists,
+    };
+    let prod = measure_retained_logical_inventory(
+        snap,
+        &IndexTarget {
+            table_id,
+            vidx_id,
+            dim: 0,
+        },
+        cold_manifest.as_ref(),
+    )?;
+    assert_eq!(prod.hot_extent_bytes, measured.hot_extent_bytes);
+    assert_eq!(prod.cold_extent_bytes, measured.cold_extent_bytes);
+    assert_eq!(prod.directory_bytes, measured.directory_bytes);
+    assert_eq!(prod.total_bytes(), measured.total_bytes());
+    Ok(measured)
+}
+
+fn overwrite_manifest_total_bytes(
+    engine: &TableEngine,
+    table_id: TableId,
+    vidx_id: u32,
+    total_bytes: u64,
+) -> Result<VecIndexManifest> {
+    let snap = engine.store.snapshot()?;
+    let mut manifest = read_manifest(&snap, table_id, vidx_id)?;
+    drop(snap);
+    manifest.total_bytes = total_bytes;
+    let key = VecIndexManifest::meta_key(table_id, vidx_id)?;
+    let ctx = WriteContext {
+        table_id,
+        kind: WriteOpKind::VectorCompact,
+    };
+    engine.execute_write_tx(table_id, &ctx, |tx| tx.put(&key, &manifest.encode()))?;
+    Ok(manifest)
 }
 
 fn read_manifest(snap: &Snapshot, table_id: TableId, vidx_id: u32) -> Result<VecIndexManifest> {
@@ -211,11 +261,14 @@ fn persist_multi_batch_deleted_lists_updates_manifest_and_survives_reopen() -> R
         (8, 4),
         (9, 5),
     ];
-    let (old_manifest, old_dir_bytes) =
+    let (old_manifest, _old_dir_bytes) =
         seed_initial_index(&engine, &target, &ctx, &cfg, &list_specs)?;
 
     let snap_before = store.snapshot()?;
-    let retained_before = measure_retained_logical_bytes(&snap_before, tid, vidx_id)?;
+    let slab = engine.slab_port();
+    let retained_before =
+        measure_retained_logical_bytes(&snap_before, slab.as_ref(), tid, vidx_id)?;
+    let initial_inventory = measure_retained_logical_inventory(&snap_before, &target, None)?;
     assert_eq!(old_manifest.total_bytes, retained_before.total_bytes());
     assert_eq!(retained_before.list_keys, 10);
     assert_eq!(retained_before.raw_keys, 10);
@@ -256,7 +309,6 @@ fn persist_multi_batch_deleted_lists_updates_manifest_and_survives_reopen() -> R
     let commits_before = commits.count();
     let plan = PersistPlan {
         manifest_key: &manifest_key,
-        old_manifest: &old_manifest,
         outcome: &outcome,
         kv_ops: &[],
         delta_keys_to_clear: &[],
@@ -267,7 +319,7 @@ fn persist_multi_batch_deleted_lists_updates_manifest_and_survives_reopen() -> R
         max_ops: 10, // Forces multi-batch deletion across directory tx + follow-up batches.
         max_bytes: 256 * 1024,
     };
-    let mut state = PersistState::new(None, Vec::new(), old_manifest.total_bytes);
+    let mut state = PersistState::new(None, Vec::new(), initial_inventory);
     persist_mutation_batches(&engine, &target, &ctx, &plan, &mut state)?;
     let tx_commits = commits.count() - commits_before;
 
@@ -277,20 +329,18 @@ fn persist_multi_batch_deleted_lists_updates_manifest_and_survives_reopen() -> R
         "expected >= 3 transactions for multi-batch deleted-list cleanup, got {tx_commits}"
     );
     assert_eq!(state.del_list_idx, outcome.deleted_list_ids.len());
+    assert_eq!(state.inventory.directory_bytes, expected_new_dir_bytes);
     assert_eq!(
-        state.bytes_removed,
-        state.extent_bytes_removed.saturating_add(old_dir_bytes),
-        "all deleted lists must contribute identically to bytes_removed and extent_bytes_removed"
+        state.inventory.hot_extent_bytes,
+        initial_inventory
+            .hot_extent_bytes
+            .saturating_sub(state.extent_bytes_removed)
+            .saturating_add(state.extent_bytes_added)
     );
-    assert_eq!(
-        state.bytes_added,
-        state
-            .extent_bytes_added
-            .saturating_add(expected_new_dir_bytes)
-    );
+    assert_eq!(state.cold_bytes_removed, 0);
 
     let snap_after = store.snapshot()?;
-    let retained_after = measure_retained_logical_bytes(&snap_after, tid, vidx_id)?;
+    let retained_after = measure_retained_logical_bytes(&snap_after, slab.as_ref(), tid, vidx_id)?;
     let manifest_after = read_manifest(&snap_after, tid, vidx_id)?;
     assert_eq!(retained_after.list_keys, 2);
     assert_eq!(retained_after.raw_keys, 2);
@@ -304,8 +354,14 @@ fn persist_multi_batch_deleted_lists_updates_manifest_and_survives_reopen() -> R
     drop(engine);
     drop(store);
     let reopened = open_store(&img_path);
+    let reopened_engine = TableEngine::new_for_test(Arc::clone(&reopened));
     let snap_reopened = reopened.snapshot()?;
-    let retained_reopened = measure_retained_logical_bytes(&snap_reopened, tid, vidx_id)?;
+    let retained_reopened = measure_retained_logical_bytes(
+        &snap_reopened,
+        reopened_engine.slab_port().as_ref(),
+        tid,
+        vidx_id,
+    )?;
     let manifest_reopened = read_manifest(&snap_reopened, tid, vidx_id)?;
     assert_eq!(retained_reopened, retained_after);
     assert_eq!(
@@ -345,7 +401,7 @@ fn stage_tx_batch_keeps_manifest_exact_at_every_commit_boundary_including_absent
     let cfg = SpfreshConfig::new(dim, DistanceMetric::Cosine, QuantizerKind::Float32);
 
     let list_specs = [(0, 4), (1, 5), (2, 6), (3, 7), (4, 8), (5, 9), (6, 10)];
-    let (old_manifest, old_dir_bytes) =
+    let (old_manifest, _old_dir_bytes) =
         seed_initial_index(&engine, &target, &ctx, &cfg, &list_specs)?;
 
     let mut new_dir = CentroidDirectory::new(cfg.clone())?;
@@ -371,9 +427,13 @@ fn stage_tx_batch_keeps_manifest_exact_at_every_commit_boundary_including_absent
         reassigned_vectors: 0,
     };
     let manifest_key = VecIndexManifest::meta_key(tid, vidx_id)?;
+    let slab = engine.slab_port();
+    let initial_inventory = {
+        let snap = store.snapshot()?;
+        measure_retained_logical_inventory(&snap, &target, None)?
+    };
     let plan = PersistPlan {
         manifest_key: &manifest_key,
-        old_manifest: &old_manifest,
         outcome: &outcome,
         kv_ops: &[],
         delta_keys_to_clear: &[],
@@ -384,7 +444,7 @@ fn stage_tx_batch_keeps_manifest_exact_at_every_commit_boundary_including_absent
         max_ops: 5,
         max_bytes: 256 * 1024,
     };
-    let mut state = PersistState::new(None, Vec::new(), old_manifest.total_bytes);
+    let mut state = PersistState::new(None, Vec::new(), initial_inventory);
 
     let mut tx_count = 0usize;
     let mut observed_dir_tx_with_pending_deletes = false;
@@ -401,7 +461,7 @@ fn stage_tx_batch_keeps_manifest_exact_at_every_commit_boundary_including_absent
         }
         assert!(state.dir_written);
         let snap = store.snapshot()?;
-        let retained = measure_retained_logical_bytes(&snap, tid, vidx_id)?;
+        let retained = measure_retained_logical_bytes(&snap, slab.as_ref(), tid, vidx_id)?;
         let persisted = read_manifest(&snap, tid, vidx_id)?;
         assert_eq!(
             persisted.total_bytes,
@@ -417,11 +477,14 @@ fn stage_tx_batch_keeps_manifest_exact_at_every_commit_boundary_including_absent
     );
     assert!(tx_count >= 5, "expected >= 5 txs, got {tx_count}");
     assert_eq!(
-        state.bytes_removed,
-        state.extent_bytes_removed.saturating_add(old_dir_bytes)
+        state.inventory.hot_extent_bytes,
+        initial_inventory
+            .hot_extent_bytes
+            .saturating_sub(state.extent_bytes_removed)
     );
+    assert_eq!(state.cold_bytes_removed, 0);
     let snap_final = store.snapshot()?;
-    let retained_final = measure_retained_logical_bytes(&snap_final, tid, vidx_id)?;
+    let retained_final = measure_retained_logical_bytes(&snap_final, slab.as_ref(), tid, vidx_id)?;
     assert_eq!(retained_final.list_keys, 1);
     assert_eq!(retained_final.raw_keys, 1);
     assert_eq!(state.final_total_bytes, retained_final.total_bytes());
@@ -475,8 +538,9 @@ fn maintain_once_multi_batch_deletions_matches_retained_inventory_and_reopen() -
     }
 
     let r1 = maint.maintain_once(tid, "vec-idx")?;
+    let slab = engine.slab_port();
     let snap1 = store.snapshot()?;
-    let retained1 = measure_retained_logical_bytes(&snap1, tid, vidx_id)?;
+    let retained1 = measure_retained_logical_bytes(&snap1, slab.as_ref(), tid, vidx_id)?;
     let manifest1 = read_manifest(&snap1, tid, vidx_id)?;
     assert_eq!(r1.compacted_vectors, total_vecs as u64);
     assert!(
@@ -488,7 +552,7 @@ fn maintain_once_multi_batch_deletions_matches_retained_inventory_and_reopen() -
     assert_eq!(manifest1.total_bytes, retained1.total_bytes());
     assert_eq!(
         engine.vector_perf_metrics().hot_extent_bytes,
-        retained1.posting_and_raw_bytes
+        retained1.hot_extent_bytes
     );
     drop(snap1);
 
@@ -505,7 +569,7 @@ fn maintain_once_multi_batch_deletions_matches_retained_inventory_and_reopen() -
         "expected multi-batch maintenance commits during bulk delete, got {del_tx_commits}"
     );
     let snap2 = store.snapshot()?;
-    let retained2 = measure_retained_logical_bytes(&snap2, tid, vidx_id)?;
+    let retained2 = measure_retained_logical_bytes(&snap2, slab.as_ref(), tid, vidx_id)?;
     let manifest2 = read_manifest(&snap2, tid, vidx_id)?;
     assert_eq!(r2.compacted_vectors, keep as u64);
     assert!(
@@ -518,7 +582,7 @@ fn maintain_once_multi_batch_deletions_matches_retained_inventory_and_reopen() -
     assert_eq!(manifest2.total_bytes, retained2.total_bytes());
     assert_eq!(
         engine.vector_perf_metrics().hot_extent_bytes,
-        retained2.posting_and_raw_bytes
+        retained2.hot_extent_bytes
     );
     drop(snap2);
 
@@ -528,7 +592,7 @@ fn maintain_once_multi_batch_deletions_matches_retained_inventory_and_reopen() -
     }
     let r3 = maint.maintain_once(tid, "vec-idx")?;
     let snap3 = store.snapshot()?;
-    let retained3 = measure_retained_logical_bytes(&snap3, tid, vidx_id)?;
+    let retained3 = measure_retained_logical_bytes(&snap3, slab.as_ref(), tid, vidx_id)?;
     let manifest3 = read_manifest(&snap3, tid, vidx_id)?;
     assert_eq!(r3.compacted_vectors, 0);
     assert_eq!(manifest3.list_count, 1);
@@ -538,7 +602,7 @@ fn maintain_once_multi_batch_deletions_matches_retained_inventory_and_reopen() -
     assert_eq!(manifest3.total_bytes, retained3.total_bytes());
     assert_eq!(
         engine.vector_perf_metrics().hot_extent_bytes,
-        retained3.posting_and_raw_bytes
+        retained3.hot_extent_bytes
     );
     drop(snap3);
 
@@ -546,13 +610,494 @@ fn maintain_once_multi_batch_deletions_matches_retained_inventory_and_reopen() -
     drop(engine);
     drop(store);
     let reopened = Arc::new(Store::new(Group::open(&[img_path])?, limits)?);
+    let reopened_engine = TableEngine::new_for_test(Arc::clone(&reopened));
     let snap_reopened = reopened.snapshot()?;
-    let retained_reopened = measure_retained_logical_bytes(&snap_reopened, tid, vidx_id)?;
+    let retained_reopened = measure_retained_logical_bytes(
+        &snap_reopened,
+        reopened_engine.slab_port().as_ref(),
+        tid,
+        vidx_id,
+    )?;
     let manifest_reopened = read_manifest(&snap_reopened, tid, vidx_id)?;
     assert_eq!(retained_reopened, retained3);
     assert_eq!(
         manifest_reopened.total_bytes,
         retained_reopened.total_bytes()
     );
+    Ok(())
+}
+
+#[test]
+fn reconciles_already_inflated_manifest_across_quiescent_noop_mutation_and_reopen() -> Result<()> {
+    const PRE_UPGRADE_OVERCOUNT_BYTES: u64 = 10 * 1024;
+
+    let dir_tmp = tempfile::tempdir()?;
+    let img_path = dir_tmp.path().join("spfresh-reconcile-inflated.img");
+    let limits = Limits {
+        max_write_operations: 32,
+        ..Limits::default()
+    };
+    let store = Arc::new(Store::new(
+        Group::create_image(&img_path, 32 << 20)?,
+        limits.clone(),
+    )?);
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
+
+    let tid = TableId(704);
+    let dim = 8usize;
+    engine.create_table(&full_schema(
+        tid,
+        "spfresh-inflated",
+        QuantizationKind::Float32,
+        dim as u16,
+        4,
+    ))?;
+    let vidx_id = keys::deterministic_index_id("vec-idx");
+    let maint = SpfreshMaintainer::new(&engine);
+
+    let total_vecs = 600i64;
+    let ops: Vec<BatchWriteOp> = (0..total_vecs)
+        .map(|i| {
+            let v = unit_vec(i as u64 + 10, dim);
+            BatchWriteOp::Put(make_item("pk-a", i, i, "c", "t", None, Some(v)))
+        })
+        .collect();
+    for chunk in ops.chunks(8) {
+        engine.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id: tid,
+                ops: chunk.to_vec(),
+            }],
+        })?;
+    }
+    let _ = maint.maintain_once(tid, "vec-idx")?;
+    let slab = engine.slab_port();
+    let baseline = {
+        let snap = store.snapshot()?;
+        measure_retained_logical_bytes(&snap, slab.as_ref(), tid, vidx_id)?
+    };
+    assert!(baseline.list_keys >= 4);
+
+    // 1. Simulate a pre-upgrade #1524 inflated manifest (+10 KiB) with no pending deltas.
+    let inflated = overwrite_manifest_total_bytes(
+        &engine,
+        tid,
+        vidx_id,
+        baseline.total_bytes() + PRE_UPGRADE_OVERCOUNT_BYTES,
+    )?;
+    assert_eq!(
+        inflated.total_bytes,
+        baseline.total_bytes() + PRE_UPGRADE_OVERCOUNT_BYTES
+    );
+
+    let r_quiescent = maint.maintain_once(tid, "vec-idx")?;
+    assert_eq!(r_quiescent.segment_bytes, baseline.total_bytes());
+    {
+        let snap = store.snapshot()?;
+        assert_eq!(
+            read_manifest(&snap, tid, vidx_id)?.total_bytes,
+            baseline.total_bytes()
+        );
+    }
+
+    // 2. Re-inflate by +10 KiB and run a no-op tombstone delta pass (delete of non-existent key).
+    overwrite_manifest_total_bytes(
+        &engine,
+        tid,
+        vidx_id,
+        baseline.total_bytes() + PRE_UPGRADE_OVERCOUNT_BYTES,
+    )?;
+    del(&engine, tid, tkey("pk-a", Some(999_999)))?;
+    let r_noop = maint.maintain_once(tid, "vec-idx")?;
+    assert_eq!(r_noop.segment_bytes, baseline.total_bytes());
+    {
+        let snap = store.snapshot()?;
+        assert_eq!(
+            read_manifest(&snap, tid, vidx_id)?.total_bytes,
+            baseline.total_bytes()
+        );
+    }
+
+    // 3. Re-inflate by +10 KiB and run a real mutating maintenance pass with multi-batch deletes.
+    overwrite_manifest_total_bytes(
+        &engine,
+        tid,
+        vidx_id,
+        baseline.total_bytes() + PRE_UPGRADE_OVERCOUNT_BYTES,
+    )?;
+    for i in 20..total_vecs {
+        del(&engine, tid, tkey("pk-a", Some(i)))?;
+    }
+    let r_mut = maint.maintain_once(tid, "vec-idx")?;
+    let retained_after = {
+        let snap = store.snapshot()?;
+        let retained = measure_retained_logical_bytes(&snap, slab.as_ref(), tid, vidx_id)?;
+        let manifest = read_manifest(&snap, tid, vidx_id)?;
+        assert_eq!(r_mut.segment_bytes, retained.total_bytes());
+        assert_eq!(manifest.total_bytes, retained.total_bytes());
+        retained
+    };
+
+    // 4. Reopen Store from disk and confirm the reconciled manifest survives restart.
+    drop(engine);
+    drop(store);
+    let reopened = Arc::new(Store::new(Group::open(&[img_path])?, limits)?);
+    let reopened_engine = TableEngine::new_for_test(Arc::clone(&reopened));
+    let snap_reopened = reopened.snapshot()?;
+    let retained_reopened = measure_retained_logical_bytes(
+        &snap_reopened,
+        reopened_engine.slab_port().as_ref(),
+        tid,
+        vidx_id,
+    )?;
+    let manifest_reopened = read_manifest(&snap_reopened, tid, vidx_id)?;
+    assert_eq!(retained_reopened, retained_after);
+    assert_eq!(
+        manifest_reopened.total_bytes,
+        retained_reopened.total_bytes()
+    );
+    Ok(())
+}
+
+#[test]
+fn cold_sealed_lists_removed_and_updated_by_maintenance_deduct_cold_bytes_and_scope_hot_metric()
+-> Result<()> {
+    let dir_tmp = tempfile::tempdir()?;
+    let img_path = dir_tmp.path().join("spfresh-cold-del.img");
+    let limits = Limits {
+        max_write_operations: 32,
+        ..Limits::default()
+    };
+    let store = Arc::new(Store::new(
+        Group::create_image(&img_path, 32 << 20)?,
+        limits.clone(),
+    )?);
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
+
+    let tid = TableId(705);
+    let dim = 8usize;
+    engine.create_table(&full_schema(
+        tid,
+        "spfresh-cold-del",
+        QuantizationKind::Float32,
+        dim as u16,
+        4,
+    ))?;
+    let vidx_id = keys::deterministic_index_id("vec-idx");
+    let maint = SpfreshMaintainer::new(&engine);
+
+    let total_vecs = 1_100i64;
+    let ops: Vec<BatchWriteOp> = (0..total_vecs)
+        .map(|i| {
+            let v = unit_vec(i as u64 + 100, dim);
+            BatchWriteOp::Put(make_item("pk-a", i, i, "c", "t", None, Some(v)))
+        })
+        .collect();
+    for chunk in ops.chunks(8) {
+        engine.batch_write(&BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id: tid,
+                ops: chunk.to_vec(),
+            }],
+        })?;
+    }
+
+    let r1 = maint.maintain_once(tid, "vec-idx")?;
+    let slab = engine.slab_port();
+    let (retained1, all_list_ids) = {
+        let snap = store.snapshot()?;
+        let retained = measure_retained_logical_bytes(&snap, slab.as_ref(), tid, vidx_id)?;
+        let dir = store_io::load_centroid_directory(&snap, slab.as_ref(), tid, vidx_id)?
+            .expect("centroid directory should exist");
+        let list_ids: Vec<u32> = dir.entries.iter().map(|e| e.list_id).collect();
+        assert_eq!(r1.segment_bytes, retained.total_bytes());
+        assert_eq!(
+            read_manifest(&snap, tid, vidx_id)?.total_bytes,
+            retained.total_bytes()
+        );
+        assert_eq!(
+            engine.vector_perf_metrics().hot_extent_bytes,
+            retained.hot_extent_bytes
+        );
+        assert_eq!(engine.vector_perf_metrics().cold_lrc_segment_bytes, 0);
+        (retained, list_ids)
+    };
+    assert!(
+        all_list_ids.len() >= 9,
+        "expected >= 9 posting lists, got {}",
+        all_list_ids.len()
+    );
+
+    // Seal half of the real posting lists to Cold Tier 2, leaving the other half hot.
+    let seal_count = all_list_ids.len() / 2;
+    let sealed_ids = &all_list_ids[..seal_count];
+    let seal = engine.seal_cold_vector_lists(tid, "vec-idx", Some(sealed_ids))?;
+    assert_eq!(seal.sealed_lists, seal_count);
+    assert!(seal.segment_bytes > 0);
+    assert_eq!(seal.deleted_hot_bytes, seal.segment_bytes);
+
+    let retained_sealed = {
+        let snap = store.snapshot()?;
+        let retained = measure_retained_logical_bytes(&snap, slab.as_ref(), tid, vidx_id)?;
+        assert_eq!(retained.cold_lists, seal_count);
+        assert_eq!(retained.cold_extent_bytes, seal.segment_bytes);
+        assert_eq!(retained.total_bytes(), retained1.total_bytes());
+        assert_eq!(
+            read_manifest(&snap, tid, vidx_id)?.total_bytes,
+            retained.total_bytes()
+        );
+        assert_eq!(
+            engine.vector_perf_metrics().hot_extent_bytes,
+            retained.hot_extent_bytes
+        );
+        assert_eq!(
+            engine.vector_perf_metrics().cold_lrc_segment_bytes,
+            retained.cold_extent_bytes
+        );
+        retained
+    };
+
+    // Delete almost all vectors so LIRE merges away the sealed cold lists (plus hot lists).
+    let keep = 12i64;
+    for i in keep..total_vecs {
+        del(&engine, tid, tkey("pk-a", Some(i)))?;
+    }
+    let r2 = maint.maintain_once(tid, "vec-idx")?;
+    let retained2 = {
+        let snap = store.snapshot()?;
+        let retained = measure_retained_logical_bytes(&snap, slab.as_ref(), tid, vidx_id)?;
+        let manifest = read_manifest(&snap, tid, vidx_id)?;
+        assert!(
+            retained.cold_lists < retained_sealed.cold_lists,
+            "expected maintenance to remove at least one sealed cold list (before={}, after={})",
+            retained_sealed.cold_lists,
+            retained.cold_lists
+        );
+        assert_eq!(r2.segment_bytes, retained.total_bytes());
+        assert_eq!(manifest.total_bytes, retained.total_bytes());
+        assert_eq!(
+            engine.vector_perf_metrics().hot_extent_bytes,
+            retained.hot_extent_bytes,
+            "hot_extent_bytes must remain strictly scoped to hot posting/raw keys"
+        );
+        assert_eq!(
+            engine.vector_perf_metrics().cold_lrc_segment_bytes,
+            retained.cold_extent_bytes
+        );
+        retained
+    };
+
+    // Seal all remaining list(s) to cold, then mutate one vector so LIRE promotes a cold list
+    // back to hot — ensuring pruned cold bytes are deducted without double-counting.
+    let seal_all = engine.seal_cold_vector_lists(tid, "vec-idx", None)?;
+    assert!(seal_all.sealed_lists >= 1);
+    assert_eq!(engine.vector_perf_metrics().hot_extent_bytes, 0);
+    {
+        let snap = store.snapshot()?;
+        let retained = measure_retained_logical_bytes(&snap, slab.as_ref(), tid, vidx_id)?;
+        assert_eq!(retained.total_bytes(), retained2.total_bytes());
+        assert_eq!(retained.hot_extent_bytes, 0);
+        assert_eq!(
+            engine.vector_perf_metrics().cold_lrc_segment_bytes,
+            retained.cold_extent_bytes
+        );
+    }
+
+    let extra_op = BatchWriteOp::Put(make_item(
+        "pk-a",
+        total_vecs + 1,
+        total_vecs + 1,
+        "c",
+        "t",
+        None,
+        Some(unit_vec(99_999, dim)),
+    ));
+    engine.batch_write(&BatchWriteReq {
+        tables: vec![BatchWriteTableOps {
+            table_id: tid,
+            ops: vec![extra_op],
+        }],
+    })?;
+    let r3 = maint.maintain_once(tid, "vec-idx")?;
+    let retained3 = {
+        let snap = store.snapshot()?;
+        let retained = measure_retained_logical_bytes(&snap, slab.as_ref(), tid, vidx_id)?;
+        let manifest = read_manifest(&snap, tid, vidx_id)?;
+        assert_eq!(retained.cold_lists, 0);
+        assert_eq!(retained.cold_extent_bytes, 0);
+        assert_eq!(r3.segment_bytes, retained.total_bytes());
+        assert_eq!(manifest.total_bytes, retained.total_bytes());
+        assert_eq!(
+            engine.vector_perf_metrics().hot_extent_bytes,
+            retained.hot_extent_bytes
+        );
+        assert_eq!(engine.vector_perf_metrics().cold_lrc_segment_bytes, 0);
+        retained
+    };
+
+    // Reopen Store from disk and re-verify persisted manifest matches retained bytes.
+    drop(engine);
+    drop(store);
+    let reopened = Arc::new(Store::new(Group::open(&[img_path])?, limits)?);
+    let reopened_engine = TableEngine::new_for_test(Arc::clone(&reopened));
+    let snap_reopened = reopened.snapshot()?;
+    let retained_reopened = measure_retained_logical_bytes(
+        &snap_reopened,
+        reopened_engine.slab_port().as_ref(),
+        tid,
+        vidx_id,
+    )?;
+    let manifest_reopened = read_manifest(&snap_reopened, tid, vidx_id)?;
+    assert_eq!(retained_reopened, retained3);
+    assert_eq!(
+        manifest_reopened.total_bytes,
+        retained_reopened.total_bytes()
+    );
+    Ok(())
+}
+
+#[test]
+fn stage_tx_batch_atomically_deducts_pruned_cold_extents_and_reconciles_inflated_manifest()
+-> Result<()> {
+    let dir_tmp = tempfile::tempdir()?;
+    let img_path = dir_tmp.path().join("spfresh-cold-step-boundary.img");
+    let store = open_store(&img_path);
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
+
+    let tid = TableId(706);
+    let dim = 16usize;
+    engine.create_table(&full_schema(
+        tid,
+        "spfresh-cold-step",
+        QuantizationKind::Float32,
+        dim as u16,
+        4,
+    ))?;
+    let vidx_id = keys::deterministic_index_id("vec-idx");
+    let target = IndexTarget {
+        table_id: tid,
+        vidx_id,
+        dim,
+    };
+    let ctx = WriteContext {
+        table_id: tid,
+        kind: WriteOpKind::VectorCompact,
+    };
+    let cfg = SpfreshConfig::new(dim, DistanceMetric::Cosine, QuantizerKind::Float32);
+
+    let list_specs = [(0, 4), (1, 5), (2, 6), (3, 7), (4, 8), (5, 9)];
+    let (old_manifest, _old_dir_bytes) =
+        seed_initial_index(&engine, &target, &ctx, &cfg, &list_specs)?;
+
+    // Seal lists 1 and 2 to Cold Tier 2, leaving lists 0, 3, 4, 5 hot.
+    let seal = engine.seal_cold_vector_lists(tid, "vec-idx", Some(&[1, 2]))?;
+    assert_eq!(seal.sealed_lists, 2);
+    assert!(seal.segment_bytes > 0);
+
+    // Inflate the persisted manifest by +10 KiB to confirm stage_tx_batch reconciles against
+    // the retained logical inventory rather than carrying forward old_manifest.total_bytes.
+    overwrite_manifest_total_bytes(&engine, tid, vidx_id, old_manifest.total_bytes + 10 * 1024)?;
+
+    let slab = engine.slab_port();
+    let (initial_inventory, updated_cold_manifest, removed_cold_ptrs, expected_cold_removed) = {
+        let snap = store.snapshot()?;
+        let mut cold_m = load_cold_manifest_snap(&snap, slab.as_ref(), tid, vidx_id)?
+            .expect("sealed lists should create ColdVectorManifest");
+        let inv = measure_retained_logical_inventory(&snap, &target, Some(&cold_m))?;
+        // Prune sealed list 2 (to be deleted), keeping sealed list 1 retained in ColdVectorManifest.
+        let pruned = cold_m
+            .lists
+            .remove(&2)
+            .expect("list 2 should be in ColdVectorManifest");
+        let pruned_bytes = pruned.logical_bytes();
+        let mut ptrs = vec![pruned.posting_ptr];
+        ptrs.extend(pruned.raw_ptrs);
+        (inv, Some(cold_m), ptrs, pruned_bytes)
+    };
+    assert!(expected_cold_removed > 0);
+
+    // Keep hot list 0 and cold list 1; delete cold list 2 and hot lists 3, 4, 5 across batches.
+    let mut new_dir = CentroidDirectory::new(cfg.clone())?;
+    new_dir.next_list_id = 6;
+    new_dir.global_version = 2;
+    new_dir.entries = vec![
+        DirEntry {
+            list_id: 0,
+            version: 1,
+            count: 4,
+            centroid: unit_vec(100, dim),
+        },
+        DirEntry {
+            list_id: 1,
+            version: 1,
+            count: 5,
+            centroid: unit_vec(101, dim),
+        },
+    ];
+    let outcome = LireOutcome {
+        directory: new_dir,
+        updated_lists: Vec::new(),
+        deleted_list_ids: vec![2, 3, 4, 5],
+        moved_records: Vec::new(),
+        splits: 0,
+        merges: 4,
+        reassigned_vectors: 0,
+    };
+
+    let manifest_key = VecIndexManifest::meta_key(tid, vidx_id)?;
+    let plan = PersistPlan {
+        manifest_key: &manifest_key,
+        outcome: &outcome,
+        kv_ops: &[],
+        delta_keys_to_clear: &[],
+        vector_count: 9,
+        list_count: 2,
+        next_record_id: old_manifest.next_record_id,
+        max_seen_version: 3,
+        max_ops: 5, // Forces directory tx + separate follow-up hot-list delete txs.
+        max_bytes: 256 * 1024,
+    };
+    let mut state = PersistState::new(updated_cold_manifest, removed_cold_ptrs, initial_inventory);
+
+    let mut tx_count = 0usize;
+    while !state.is_complete(&plan) {
+        let invalidated_now = engine.execute_write_tx(tid, &ctx, |tx| {
+            stage_tx_batch(tx, &target, &plan, &mut state)
+        })?;
+        tx_count += 1;
+        if invalidated_now {
+            engine.invalidate_spfresh_index(tid, vidx_id);
+        }
+        assert!(state.dir_written);
+        let snap = store.snapshot()?;
+        let retained = measure_retained_logical_bytes(&snap, slab.as_ref(), tid, vidx_id)?;
+        let persisted = read_manifest(&snap, tid, vidx_id)?;
+        assert_eq!(
+            persisted.total_bytes,
+            retained.total_bytes(),
+            "manifest total_bytes must match retained hot+cold+dir inventory at tx #{tx_count}"
+        );
+        assert_eq!(state.final_total_bytes, persisted.total_bytes);
+    }
+
+    assert!(tx_count >= 3, "expected >= 3 txs, got {tx_count}");
+    assert_eq!(state.cold_bytes_removed, expected_cold_removed);
+    assert_eq!(
+        state.inventory.cold_extent_bytes,
+        initial_inventory
+            .cold_extent_bytes
+            .saturating_sub(expected_cold_removed)
+    );
+    assert_eq!(
+        state.inventory.hot_extent_bytes,
+        initial_inventory
+            .hot_extent_bytes
+            .saturating_sub(state.extent_bytes_removed)
+    );
+    let snap_final = store.snapshot()?;
+    let retained_final = measure_retained_logical_bytes(&snap_final, slab.as_ref(), tid, vidx_id)?;
+    assert_eq!(retained_final.list_keys, 1);
+    assert_eq!(retained_final.cold_lists, 1);
+    assert_eq!(state.final_total_bytes, retained_final.total_bytes());
     Ok(())
 }

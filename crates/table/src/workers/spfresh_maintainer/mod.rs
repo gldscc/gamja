@@ -9,8 +9,8 @@ mod tests;
 use self::{
     collect::{apply_delta_mutations, collect_delta_batch, load_index_state},
     persist::{
-        PersistPlan, PersistState, build_kv_ops, clear_delta_keys, persist_mutation_batches,
-        tx_batch_limits,
+        ManifestReconcile, PersistPlan, PersistState, build_kv_ops, clear_delta_keys,
+        persist_mutation_batches, reconcile_manifest_total_bytes, tx_batch_limits,
     },
 };
 use crate::{
@@ -66,32 +66,70 @@ impl<'a> SpfreshMaintainer<'a> {
         let observed_delta_state = delta_tracker.snapshot_state();
 
         let snap = self.engine.store.snapshot()?;
-        let (old_manifest, dir, manifest_key) =
+        let index_state =
             load_index_state(&snap, self.engine.slab_port().as_ref(), &target, config)?;
-        let batch = collect_delta_batch(&snap, &target, &old_manifest)?;
+        let batch = collect_delta_batch(&snap, &target, &index_state.old_manifest)?;
+        let retained_total_bytes = index_state.retained_inventory.total_bytes();
+        let needs_reconcile = index_state.manifest_present
+            && index_state.old_manifest.total_bytes != retained_total_bytes;
 
         if batch.delta_keys_to_clear.is_empty() {
-            delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, snap.generation());
+            if needs_reconcile {
+                drop(snap);
+                reconcile_manifest_total_bytes(
+                    self.engine,
+                    table_id,
+                    &ctx,
+                    ManifestReconcile {
+                        manifest_key: &index_state.manifest_key,
+                        old_manifest: &index_state.old_manifest,
+                        reconciled_total_bytes: retained_total_bytes,
+                    },
+                )?;
+                let post_gen = self.engine.store.generation()?;
+                delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
+                self.engine.bridge.after_commit(&ctx, post_gen)?;
+            } else {
+                delta_tracker
+                    .mark_clean_empty_if_unchanged(observed_delta_state, snap.generation());
+            }
             return Ok(CompactVectorsResp {
-                compacted_vectors: old_manifest.vector_count,
-                segment_bytes: old_manifest.total_bytes,
+                compacted_vectors: index_state.old_manifest.vector_count,
+                segment_bytes: retained_total_bytes,
             });
         }
 
         if batch.pending_upserts.is_empty() && batch.deletes.is_empty() {
             drop(snap);
-            clear_delta_keys(self.engine, table_id, &ctx, &batch.delta_keys_to_clear)?;
+            let manifest_reconcile = needs_reconcile.then_some(ManifestReconcile {
+                manifest_key: &index_state.manifest_key,
+                old_manifest: &index_state.old_manifest,
+                reconciled_total_bytes: retained_total_bytes,
+            });
+            clear_delta_keys(
+                self.engine,
+                table_id,
+                &ctx,
+                &batch.delta_keys_to_clear,
+                manifest_reconcile,
+            )?;
             let post_gen = self.engine.store.generation()?;
             delta_tracker.mark_clean_empty_if_unchanged(observed_delta_state, post_gen);
             self.engine.bridge.after_commit(&ctx, post_gen)?;
             return Ok(CompactVectorsResp {
-                compacted_vectors: old_manifest.vector_count,
-                segment_bytes: old_manifest.total_bytes,
+                compacted_vectors: index_state.old_manifest.vector_count,
+                segment_bytes: retained_total_bytes,
             });
         }
 
-        let (outcome, updated_cold_manifest, removed_cold_ptrs) =
-            apply_delta_mutations(self.engine, &snap, &target, &dir, &batch)?;
+        let (outcome, updated_cold_manifest, removed_cold_ptrs) = apply_delta_mutations(
+            self.engine,
+            &snap,
+            &target,
+            &index_state.dir,
+            index_state.cold_manifest,
+            &batch,
+        )?;
         let kv_batch = build_kv_ops(&snap, &target, &batch, &outcome.moved_records)?;
         drop(snap);
 
@@ -106,8 +144,7 @@ impl<'a> SpfreshMaintainer<'a> {
 
         let (max_ops, max_bytes) = tx_batch_limits(self.engine);
         let plan = PersistPlan {
-            manifest_key: &manifest_key,
-            old_manifest: &old_manifest,
+            manifest_key: &index_state.manifest_key,
             outcome: &outcome,
             kv_ops: &kv_batch.ops,
             delta_keys_to_clear: &batch.delta_keys_to_clear,
@@ -121,7 +158,7 @@ impl<'a> SpfreshMaintainer<'a> {
         let mut state = PersistState::new(
             updated_cold_manifest,
             removed_cold_ptrs,
-            old_manifest.total_bytes,
+            index_state.retained_inventory,
         );
         persist_mutation_batches(self.engine, &target, &ctx, &plan, &mut state)?;
         self.record_perf_metrics(&outcome, &state);
@@ -163,6 +200,11 @@ impl<'a> SpfreshMaintainer<'a> {
         self.engine
             .vector_perf
             .adjust_hot_extent_bytes(state.extent_bytes_added, state.extent_bytes_removed);
+        if state.cold_bytes_removed > 0 {
+            self.engine
+                .vector_perf
+                .adjust_cold_lrc_segment_bytes(0, state.cold_bytes_removed);
+        }
         if outcome.splits > 0 {
             self.engine
                 .vector_perf

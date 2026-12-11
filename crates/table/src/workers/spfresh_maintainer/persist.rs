@@ -8,7 +8,7 @@ use crate::{
         codec::{
             SpfreshMapEntry, VecIndexManifest, decode_spfresh_table_key,
             encode_raw_or_slab_owned_tx, encode_spfresh_table_key, pk_hash_u64,
-            release_slab_blob_tx,
+            release_slab_blob_tx, stored_raw_or_slab_bytes,
         },
         store_io,
         vector_tiering::ColdVectorManifest,
@@ -30,9 +30,87 @@ pub(super) struct KvOpsBatch {
     pub(super) max_seen_version: u64,
 }
 
-pub(super) struct PersistPlan<'a> {
+/// Exact logical byte inventory retained by an SPFresh index across hot posting/raw extents,
+/// cold `SlabPort` extents referenced by [`ColdVectorManifest`], and the `CentroidDirectory`.
+///
+/// This is the single authority for `VecIndexManifest::total_bytes` across both reconciliation
+/// and incremental transaction persistence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RetainedLogicalInventory {
+    pub(super) hot_extent_bytes: u64,
+    pub(super) cold_extent_bytes: u64,
+    pub(super) directory_bytes: u64,
+}
+
+impl RetainedLogicalInventory {
+    pub(super) fn total_bytes(self) -> u64 {
+        self.hot_extent_bytes
+            .saturating_add(self.cold_extent_bytes)
+            .saturating_add(self.directory_bytes)
+    }
+
+    pub(super) fn apply_hot_delta(&mut self, removed: u64, added: u64) {
+        self.hot_extent_bytes = self
+            .hot_extent_bytes
+            .saturating_sub(removed)
+            .saturating_add(added);
+    }
+
+    pub(super) fn apply_cold_removed(&mut self, removed: u64) {
+        self.cold_extent_bytes = self.cold_extent_bytes.saturating_sub(removed);
+    }
+
+    pub(super) fn apply_directory_delta(&mut self, removed: u64, added: u64) {
+        self.directory_bytes = self
+            .directory_bytes
+            .saturating_sub(removed)
+            .saturating_add(added);
+    }
+}
+
+pub(super) fn measure_retained_logical_inventory(
+    snap: &Snapshot,
+    target: &IndexTarget,
+    cold_manifest: Option<&ColdVectorManifest>,
+) -> Result<RetainedLogicalInventory> {
+    let mut hot_extent_bytes = 0u64;
+
+    let list_prefix = keys::vec_list_extent_index_prefix(target.table_id, target.vidx_id)?;
+    store_io::scan_snapshot_prefix(snap, &list_prefix, None, true, |_, v| {
+        hot_extent_bytes = hot_extent_bytes.saturating_add(stored_raw_or_slab_bytes(v)? as u64);
+        Ok(true)
+    })?;
+
+    let raw_prefix = keys::vec_raw_extent_index_prefix(target.table_id, target.vidx_id)?;
+    store_io::scan_snapshot_prefix(snap, &raw_prefix, None, true, |_, v| {
+        hot_extent_bytes = hot_extent_bytes.saturating_add(stored_raw_or_slab_bytes(v)? as u64);
+        Ok(true)
+    })?;
+
+    let cold_extent_bytes = cold_manifest.map_or(0, ColdVectorManifest::total_logical_bytes);
+
+    let dir_key = keys::spfresh_dir_key(target.table_id, target.vidx_id)?;
+    let directory_bytes = match snap.get(&dir_key)? {
+        Some(raw) => stored_raw_or_slab_bytes(&raw)? as u64,
+        None => 0,
+    };
+
+    Ok(RetainedLogicalInventory {
+        hot_extent_bytes,
+        cold_extent_bytes,
+        directory_bytes,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ManifestReconcile<'a> {
     pub(super) manifest_key: &'a [u8],
     pub(super) old_manifest: &'a VecIndexManifest,
+    pub(super) reconciled_total_bytes: u64,
+}
+
+pub(super) struct PersistPlan<'a> {
+    pub(super) manifest_key: &'a [u8],
     pub(super) outcome: &'a LireOutcome,
     pub(super) kv_ops: &'a [KvOp],
     pub(super) delta_keys_to_clear: &'a [(Vec<u8>, Vec<u8>)],
@@ -52,10 +130,10 @@ pub(super) struct PersistState {
     kv_idx: usize,
     delta_idx: usize,
     pub(super) dir_written: bool,
-    pub(super) bytes_added: u64,
-    pub(super) bytes_removed: u64,
+    pub(super) inventory: RetainedLogicalInventory,
     pub(super) extent_bytes_added: u64,
     pub(super) extent_bytes_removed: u64,
+    pub(super) cold_bytes_removed: u64,
     pub(super) final_total_bytes: u64,
 }
 
@@ -63,7 +141,7 @@ impl PersistState {
     pub(super) fn new(
         updated_cold_manifest: Option<ColdVectorManifest>,
         removed_cold_ptrs: Vec<ExtentPtr>,
-        initial_total_bytes: u64,
+        initial_inventory: RetainedLogicalInventory,
     ) -> Self {
         Self {
             updated_cold_manifest,
@@ -73,11 +151,11 @@ impl PersistState {
             kv_idx: 0,
             delta_idx: 0,
             dir_written: false,
-            bytes_added: 0,
-            bytes_removed: 0,
+            inventory: initial_inventory,
             extent_bytes_added: 0,
             extent_bytes_removed: 0,
-            final_total_bytes: initial_total_bytes,
+            cold_bytes_removed: 0,
+            final_total_bytes: initial_inventory.total_bytes(),
         }
     }
 
@@ -87,6 +165,21 @@ impl PersistState {
             && self.del_list_idx == plan.outcome.deleted_list_ids.len()
             && self.kv_idx == plan.kv_ops.len()
             && self.delta_idx == plan.delta_keys_to_clear.len()
+    }
+
+    fn record_hot_extent_delta(&mut self, removed: u64, added: u64) {
+        self.inventory.apply_hot_delta(removed, added);
+        self.extent_bytes_removed = self.extent_bytes_removed.saturating_add(removed);
+        self.extent_bytes_added = self.extent_bytes_added.saturating_add(added);
+    }
+
+    fn record_cold_extent_removed(&mut self, removed: u64) {
+        self.inventory.apply_cold_removed(removed);
+        self.cold_bytes_removed = self.cold_bytes_removed.saturating_add(removed);
+    }
+
+    fn record_directory_delta(&mut self, removed: u64, added: u64) {
+        self.inventory.apply_directory_delta(removed, added);
     }
 }
 
@@ -191,19 +284,45 @@ pub(super) fn persist_mutation_batches(
     }
 }
 
+fn stage_manifest_reconcile(tx: &mut TableWriteTx, reconcile: ManifestReconcile<'_>) -> Result<()> {
+    let expected = reconcile.old_manifest.encode();
+    if tx.value_equals(reconcile.manifest_key, &expected)? {
+        let updated = VecIndexManifest {
+            total_bytes: reconcile.reconciled_total_bytes,
+            ..*reconcile.old_manifest
+        };
+        tx.put(reconcile.manifest_key, &updated.encode())?;
+    }
+    Ok(())
+}
+
+pub(super) fn reconcile_manifest_total_bytes(
+    engine: &TableEngine,
+    table_id: TableId,
+    ctx: &WriteContext,
+    reconcile: ManifestReconcile<'_>,
+) -> Result<()> {
+    engine.execute_write_tx(table_id, ctx, |tx| stage_manifest_reconcile(tx, reconcile))
+}
+
 pub(super) fn clear_delta_keys(
     engine: &TableEngine,
     table_id: TableId,
     ctx: &WriteContext,
     delta_keys: &[(Vec<u8>, Vec<u8>)],
+    mut manifest_reconcile: Option<ManifestReconcile<'_>>,
 ) -> Result<()> {
     let max_ops = (engine.store.limits().write_limit().operations / 2).max(16);
     for chunk in delta_keys.chunks(max_ops) {
+        let reconcile_now = manifest_reconcile.take();
         engine.execute_write_tx(table_id, ctx, |tx| {
             for (dk, expected_val) in chunk {
                 if tx.value_equals(dk, expected_val)? {
                     tx.delete(dk)?;
                 }
+            }
+            if let Some(reconcile) = reconcile_now {
+                stage_manifest_reconcile(tx, reconcile)?;
             }
             Ok(())
         })?;
@@ -258,10 +377,7 @@ fn stage_updated_lists(
             target.vidx_id,
             &plan.outcome.updated_lists[state.list_idx],
         )?;
-        state.bytes_removed = state.bytes_removed.saturating_add(old_b);
-        state.bytes_added = state.bytes_added.saturating_add(new_b);
-        state.extent_bytes_removed = state.extent_bytes_removed.saturating_add(old_b);
-        state.extent_bytes_added = state.extent_bytes_added.saturating_add(new_b);
+        state.record_hot_extent_delta(old_b, new_b);
         state.list_idx += 1;
     }
     Ok(false)
@@ -308,9 +424,12 @@ fn stage_directory(
 
     if let Some(cold_m) = state.updated_cold_manifest.take() {
         persist_cold_manifest(tx, target, &cold_m)?;
+        let mut removed_cold_bytes = 0u64;
         for ptr in state.removed_cold_ptrs.drain(..) {
+            removed_cold_bytes = removed_cold_bytes.saturating_add(u64::from(ptr.raw_len));
             tx.schedule_slab_release(ptr);
         }
+        state.record_cold_extent_removed(removed_cold_bytes);
     }
 
     let (old_dir_b, new_dir_b) = store_io::write_centroid_directory_tx(
@@ -319,8 +438,7 @@ fn stage_directory(
         target.vidx_id,
         &plan.outcome.directory,
     )?;
-    state.bytes_removed = state.bytes_removed.saturating_add(old_dir_b);
-    state.bytes_added = state.bytes_added.saturating_add(new_dir_b);
+    state.record_directory_delta(old_dir_b, new_dir_b);
     state.dir_written = true;
     Ok((false, true))
 }
@@ -330,11 +448,7 @@ fn stage_manifest(
     plan: &PersistPlan<'_>,
     state: &mut PersistState,
 ) -> Result<()> {
-    state.final_total_bytes = plan
-        .old_manifest
-        .total_bytes
-        .saturating_sub(state.bytes_removed)
-        .saturating_add(state.bytes_added);
+    state.final_total_bytes = state.inventory.total_bytes();
 
     let manifest = VecIndexManifest {
         vector_count: plan.vector_count,
@@ -386,8 +500,7 @@ fn stage_deleted_lists(
             target.vidx_id,
             plan.outcome.deleted_list_ids[state.del_list_idx],
         )?;
-        state.bytes_removed = state.bytes_removed.saturating_add(old_b);
-        state.extent_bytes_removed = state.extent_bytes_removed.saturating_add(old_b);
+        state.record_hot_extent_delta(old_b, 0);
         removed_bytes = removed_bytes.saturating_add(old_b);
         state.del_list_idx += 1;
     }
