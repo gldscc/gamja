@@ -21,6 +21,7 @@ pub type AuthSettings = auth::OriginAuthFileSettings;
 pub type AuthzSettings = RoleClaimAuthzSettings;
 
 const DEFAULT_RESP_PORT: u16 = 6379;
+const DEFAULT_API_PORT: u16 = 8088;
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
 const HARD_MAX_CONNECTIONS: usize = 512;
 const DEFAULT_BLOCKING_WORKERS: usize = 32;
@@ -39,6 +40,9 @@ const MAX_PUBSUB_POLL_INTERVAL_MS: u64 = kvstore::pubsub::MAX_POLL_INTERVAL.as_m
 
 const fn default_resp_bind() -> SocketAddr {
     loopback_addr(DEFAULT_RESP_PORT)
+}
+const fn default_api_bind() -> SocketAddr {
+    loopback_addr(DEFAULT_API_PORT)
 }
 fn default_region() -> String {
     "us-east-1".to_owned()
@@ -130,6 +134,9 @@ pub struct KvGatewayConfig {
     /// `:6379` RESP2/RESP3 TCP/TLS listener address.
     #[serde(default = "default_resp_bind")]
     pub bind: SocketAddr,
+    /// `:8088` HTTP/2 + mTLS control-plane listener address (native JSON + AWS ElastiCache).
+    #[serde(default = "default_api_bind")]
+    pub api_bind: SocketAddr,
     /// Optional `:9090` `/livez`, `/readyz`, `/metrics` HTTP listener address.
     #[serde(default = "default_metrics_bind")]
     pub metrics_bind: Option<SocketAddr>,
@@ -180,6 +187,7 @@ impl Default for KvGatewayConfig {
         let runtime = RuntimeLimits::with_blocking_workers(default_blocking_workers());
         Self {
             bind: base.bind,
+            api_bind: default_api_bind(),
             metrics_bind: base.metrics_bind,
             region: default_region(),
             cluster: default_cluster(),
@@ -261,6 +269,11 @@ impl KvGatewayConfig {
             gamja_env::KVSTORE_ADDR,
             &mut self.bind,
             "invalid GAMJA_KVSTORE_ADDR",
+        )?;
+        env.set_parsed(
+            gamja_env::KVSTORE_API_BIND,
+            &mut self.api_bind,
+            "invalid GAMJA_KVSTORE_API_BIND",
         )?;
         env.set_str(gamja_env::KVSTORE_REGION, &mut self.region);
         env.set_str(gamja_env::KVSTORE_CLUSTER, &mut self.cluster);

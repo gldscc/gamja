@@ -269,6 +269,7 @@ impl LiveKvStoreStack {
         // Pod A: ServerTls mode (:6379 TLS + :9090 probes).
         let mut cfg_a = KvGatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
+            api_bind: "127.0.0.1:0".parse().unwrap(),
             metrics_bind: Some("127.0.0.1:0".parse().unwrap()),
             region: "us-east-1".into(),
             cluster: "default".into(),
@@ -293,6 +294,7 @@ impl LiveKvStoreStack {
         // Pod B: EdgeMtls mode (:6379 mTLS behind edge).
         let mut cfg_b = KvGatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
+            api_bind: "127.0.0.1:0".parse().unwrap(),
             metrics_bind: None,
             region: "us-east-1".into(),
             cluster: "default".into(),

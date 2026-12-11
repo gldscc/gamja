@@ -376,10 +376,11 @@ fn parse_role(raw: &str) -> Result<PeerRole> {
         "gw-sqs" | "sqs" => Ok(PeerRole::GatewaySqs),
         "gw-rdb" | "rdb" => Ok(PeerRole::GatewayRdb),
         "gw-function" | "function" => Ok(PeerRole::GatewayFunction),
+        "gw-kvstore" | "kvstore" => Ok(PeerRole::GatewayKvstore),
         "vault" => Ok(PeerRole::IdVault),
         "cli" | "admin" => Ok(PeerRole::CliAdmin),
         _ => Err(Error::InvalidArgument(
-            "unknown role (expected agent, id-vault, autopilot, gateway-s3, gateway-nfs, gateway-table, gateway-registry, gateway-webdav, gateway-sqs, gateway-rdb, gateway-function, console, csi-controller, csi-node, cli-admin)".into(),
+            "unknown role (expected agent, id-vault, autopilot, gateway-s3, gateway-nfs, gateway-table, gateway-registry, gateway-webdav, gateway-sqs, gateway-rdb, gateway-function, gateway-kvstore, console, csi-controller, csi-node, cli-admin)".into(),
         )),
     }
 }
@@ -565,6 +566,9 @@ mod tests {
         assert_eq!(spec.node_hint.as_deref(), Some("gw-s3-01"));
         assert_eq!(spec.ttl_secs, 1800);
         assert_eq!(spec.max_uses, 3);
+        assert_eq!(parse_role("gw-kvstore")?, PeerRole::GatewayKvstore);
+        assert_eq!(parse_role("kvstore")?, PeerRole::GatewayKvstore);
+        assert_eq!(parse_role("gateway-kvstore")?, PeerRole::GatewayKvstore);
         assert!(parse_role("unknown-role").is_err());
         assert!(
             parse_join_token_issue_spec(&OsString::from("s3"), &os(&["--bogus", "1"])).is_err()

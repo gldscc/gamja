@@ -4,11 +4,17 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod control;
 pub mod engine;
 pub mod pubsub;
 pub mod resp;
 
 pub use auth::{AuthVerifier, StaticPasswordAuth};
+pub use control::{
+    AWS_WIRE_ENGINE, CANONICAL_ENGINE, CLUSTER_STATUS_AVAILABLE, CreateClusterInput,
+    DEFAULT_KVSTORE_PORT, KvstoreClusterRecord, KvstoreControlStore, MAX_CLUSTER_TAGS,
+    ModifyClusterInput, validate_cluster_id, validate_namespace, validate_tags,
+};
 pub use engine::{Keyspace, KvEngine, SessionState};
 pub use pubsub::{
     DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES, DEFAULT_MAX_SUBSCRIBER_QUEUE_MSGS, DisconnectReason,

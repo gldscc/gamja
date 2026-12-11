@@ -1,0 +1,432 @@
+//! Gamja native KVStore management JSON API (`/v1/kvstore/clusters[/{id}]`).
+
+use super::{ControlApiApp, ControlAuthError, ControlHttpRequest, build_response};
+use bytes::Bytes;
+use contracts::{authz::Arn, iam_actions::kvstore as kvstore_actions};
+use http::{Method, Response, StatusCode};
+use http_body_util::Full;
+use kvstore::{CreateClusterInput, KvstoreClusterRecord, ModifyClusterInput, validate_cluster_id};
+use model::ErrorKind;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{collections::BTreeMap, sync::Arc};
+
+const COLLECTION_PATH: &str = "/v1/kvstore/clusters";
+const ITEM_PREFIX: &str = "/v1/kvstore/clusters/";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateClusterPayload {
+    cluster_id: String,
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    endpoint_host: Option<String>,
+    #[serde(default)]
+    endpoint_port: Option<u16>,
+    #[serde(default)]
+    tls_enabled: Option<bool>,
+    #[serde(default)]
+    tags: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchClusterPayload {
+    #[serde(default)]
+    endpoint_host: Option<String>,
+    #[serde(default)]
+    endpoint_port: Option<u16>,
+    #[serde(default)]
+    tls_enabled: Option<bool>,
+    #[serde(default)]
+    tags: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Serialize)]
+struct NativeClusterView {
+    arn: String,
+    namespace: String,
+    cluster_id: String,
+    status: String,
+    engine: String,
+    endpoint_host: String,
+    endpoint_port: u16,
+    tls_enabled: bool,
+    created_at_secs: u64,
+    tags: BTreeMap<String, String>,
+}
+
+impl NativeClusterView {
+    fn from_record(region: &str, rec: KvstoreClusterRecord) -> Self {
+        let arn = Arn::kvstore_cluster(region, &rec.namespace, &rec.cluster_id).to_gamja_arn();
+        Self {
+            arn,
+            namespace: rec.namespace,
+            cluster_id: rec.cluster_id,
+            status: rec.status,
+            engine: rec.engine,
+            endpoint_host: rec.endpoint_host,
+            endpoint_port: rec.endpoint_port,
+            tls_enabled: rec.tls_enabled,
+            created_at_secs: rec.created_at_secs,
+            tags: rec.tags,
+        }
+    }
+}
+
+pub(crate) async fn handle_native(
+    app: Arc<ControlApiApp>,
+    req: &ControlHttpRequest<'_>,
+) -> Response<Full<Bytes>> {
+    if req.path == COLLECTION_PATH {
+        match *req.method {
+            Method::POST => handle_create(app, req).await,
+            Method::GET => handle_list(app, req).await,
+            _ => json_error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "MethodNotAllowed",
+                "expected GET or POST on /v1/kvstore/clusters",
+                req.req_id,
+            ),
+        }
+    } else if let Some(cluster_id) = req.path.strip_prefix(ITEM_PREFIX) {
+        if cluster_id.is_empty() || cluster_id.contains('/') {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "NotFound",
+                "invalid cluster path",
+                req.req_id,
+            );
+        }
+        match *req.method {
+            Method::GET => handle_get(app, req, cluster_id).await,
+            Method::PATCH => handle_patch(app, req, cluster_id).await,
+            Method::DELETE => handle_delete(app, req, cluster_id).await,
+            _ => json_error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "MethodNotAllowed",
+                "expected GET, PATCH, or DELETE on /v1/kvstore/clusters/{id}",
+                req.req_id,
+            ),
+        }
+    } else {
+        json_error(
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            "unknown native kvstore route",
+            req.req_id,
+        )
+    }
+}
+
+async fn handle_create(
+    app: Arc<ControlApiApp>,
+    req: &ControlHttpRequest<'_>,
+) -> Response<Full<Bytes>> {
+    let caller = match app.authenticate(req, true, true).await {
+        Ok(c) => c,
+        Err(e) => return auth_error_response(e, req.req_id),
+    };
+    let payload: CreateClusterPayload = match serde_json::from_slice(req.body) {
+        Ok(p) => p,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidArgument",
+                &format!("invalid JSON body: {e}"),
+                req.req_id,
+            );
+        }
+    };
+    if let Err(e) = validate_cluster_id(&payload.cluster_id) {
+        return store_error_response(e, req.req_id);
+    }
+    let ns = caller.namespace().to_owned();
+    let arn = Arn::kvstore_cluster(&app.region, &ns, &payload.cluster_id).to_gamja_arn();
+    if let Err(e) = app
+        .authorize(&caller, kvstore_actions::CREATE_CLUSTER, arn, req.transport)
+        .await
+    {
+        return auth_error_response(e, req.req_id);
+    }
+
+    let input = CreateClusterInput {
+        namespace: ns,
+        cluster_id: payload.cluster_id,
+        engine: payload.engine,
+        endpoint_host: payload
+            .endpoint_host
+            .unwrap_or_else(|| app.default_endpoint_host.clone()),
+        endpoint_port: Some(payload.endpoint_port.unwrap_or(app.default_endpoint_port)),
+        tls_enabled: payload.tls_enabled.unwrap_or(app.default_tls_enabled),
+        tags: payload.tags,
+    };
+    let store = Arc::clone(&app.store);
+    match tokio::task::spawn_blocking(move || store.create_cluster(input)).await {
+        Ok(Ok(rec)) => json_ok(
+            StatusCode::CREATED,
+            &NativeClusterView::from_record(&app.region, rec),
+            req.req_id,
+        ),
+        Ok(Err(e)) => store_error_response(e, req.req_id),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            "control store worker failed",
+            req.req_id,
+        ),
+    }
+}
+
+async fn handle_list(
+    app: Arc<ControlApiApp>,
+    req: &ControlHttpRequest<'_>,
+) -> Response<Full<Bytes>> {
+    let caller = match app.authenticate(req, false, true).await {
+        Ok(c) => c,
+        Err(e) => return auth_error_response(e, req.req_id),
+    };
+    let ns = caller.namespace().to_owned();
+    let arn = Arn::kvstore_cluster(&app.region, &ns, "*").to_gamja_arn();
+    if let Err(e) = app
+        .authorize(&caller, kvstore_actions::LIST_CLUSTERS, arn, req.transport)
+        .await
+    {
+        return auth_error_response(e, req.req_id);
+    }
+
+    let store = Arc::clone(&app.store);
+    match tokio::task::spawn_blocking(move || store.list_clusters(&ns, None)).await {
+        Ok(Ok(records)) => {
+            let clusters: Vec<NativeClusterView> = records
+                .into_iter()
+                .map(|r| NativeClusterView::from_record(&app.region, r))
+                .collect();
+            json_ok(StatusCode::OK, &json!({ "clusters": clusters }), req.req_id)
+        }
+        Ok(Err(e)) => store_error_response(e, req.req_id),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            "control store worker failed",
+            req.req_id,
+        ),
+    }
+}
+
+async fn handle_get(
+    app: Arc<ControlApiApp>,
+    req: &ControlHttpRequest<'_>,
+    cluster_id: &str,
+) -> Response<Full<Bytes>> {
+    let caller = match app.authenticate(req, false, true).await {
+        Ok(c) => c,
+        Err(e) => return auth_error_response(e, req.req_id),
+    };
+    if let Err(e) = validate_cluster_id(cluster_id) {
+        return store_error_response(e, req.req_id);
+    }
+    let ns = caller.namespace().to_owned();
+    let arn = Arn::kvstore_cluster(&app.region, &ns, cluster_id).to_gamja_arn();
+    if let Err(e) = app
+        .authorize(
+            &caller,
+            kvstore_actions::DESCRIBE_CLUSTERS,
+            arn,
+            req.transport,
+        )
+        .await
+    {
+        return auth_error_response(e, req.req_id);
+    }
+
+    let store = Arc::clone(&app.store);
+    let id = cluster_id.to_owned();
+    match tokio::task::spawn_blocking(move || store.get_cluster(&ns, &id)).await {
+        Ok(Ok(Some(rec))) => json_ok(
+            StatusCode::OK,
+            &NativeClusterView::from_record(&app.region, rec),
+            req.req_id,
+        ),
+        Ok(Ok(None)) => json_error(
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            "KVStore cluster not found",
+            req.req_id,
+        ),
+        Ok(Err(e)) => store_error_response(e, req.req_id),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            "control store worker failed",
+            req.req_id,
+        ),
+    }
+}
+
+async fn handle_patch(
+    app: Arc<ControlApiApp>,
+    req: &ControlHttpRequest<'_>,
+    cluster_id: &str,
+) -> Response<Full<Bytes>> {
+    let caller = match app.authenticate(req, true, true).await {
+        Ok(c) => c,
+        Err(e) => return auth_error_response(e, req.req_id),
+    };
+    if let Err(e) = validate_cluster_id(cluster_id) {
+        return store_error_response(e, req.req_id);
+    }
+    let payload: PatchClusterPayload = match serde_json::from_slice(req.body) {
+        Ok(p) => p,
+        Err(e) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "InvalidArgument",
+                &format!("invalid JSON body: {e}"),
+                req.req_id,
+            );
+        }
+    };
+    let ns = caller.namespace().to_owned();
+    let arn = Arn::kvstore_cluster(&app.region, &ns, cluster_id).to_gamja_arn();
+    if let Err(e) = app
+        .authorize(&caller, kvstore_actions::MODIFY_CLUSTER, arn, req.transport)
+        .await
+    {
+        return auth_error_response(e, req.req_id);
+    }
+
+    let input = ModifyClusterInput {
+        namespace: ns,
+        cluster_id: cluster_id.to_owned(),
+        endpoint_host: payload.endpoint_host,
+        endpoint_port: payload.endpoint_port,
+        tls_enabled: payload.tls_enabled,
+        tags: payload.tags,
+    };
+    let store = Arc::clone(&app.store);
+    match tokio::task::spawn_blocking(move || store.modify_cluster(input)).await {
+        Ok(Ok(rec)) => json_ok(
+            StatusCode::OK,
+            &NativeClusterView::from_record(&app.region, rec),
+            req.req_id,
+        ),
+        Ok(Err(e)) => store_error_response(e, req.req_id),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            "control store worker failed",
+            req.req_id,
+        ),
+    }
+}
+
+async fn handle_delete(
+    app: Arc<ControlApiApp>,
+    req: &ControlHttpRequest<'_>,
+    cluster_id: &str,
+) -> Response<Full<Bytes>> {
+    let caller = match app.authenticate(req, true, true).await {
+        Ok(c) => c,
+        Err(e) => return auth_error_response(e, req.req_id),
+    };
+    if let Err(e) = validate_cluster_id(cluster_id) {
+        return store_error_response(e, req.req_id);
+    }
+    let ns = caller.namespace().to_owned();
+    let arn = Arn::kvstore_cluster(&app.region, &ns, cluster_id).to_gamja_arn();
+    if let Err(e) = app
+        .authorize(&caller, kvstore_actions::DELETE_CLUSTER, arn, req.transport)
+        .await
+    {
+        return auth_error_response(e, req.req_id);
+    }
+
+    let store = Arc::clone(&app.store);
+    let id = cluster_id.to_owned();
+    match tokio::task::spawn_blocking(move || store.delete_cluster(&ns, &id)).await {
+        Ok(Ok(rec)) => json_ok(
+            StatusCode::OK,
+            &NativeClusterView::from_record(&app.region, rec),
+            req.req_id,
+        ),
+        Ok(Err(e)) => store_error_response(e, req.req_id),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            "control store worker failed",
+            req.req_id,
+        ),
+    }
+}
+
+fn json_ok<T: Serialize>(status: StatusCode, value: &T, req_id: &str) -> Response<Full<Bytes>> {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    build_response(status, "application/json", body, req_id)
+}
+
+pub(crate) fn json_error(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    req_id: &str,
+) -> Response<Full<Bytes>> {
+    let body = serde_json::to_vec(&json!({
+        "error": { "code": code, "message": message }
+    }))
+    .unwrap_or_else(|_| b"{}".to_vec());
+    build_response(status, "application/json", body, req_id)
+}
+
+fn auth_error_response(err: ControlAuthError, req_id: &str) -> Response<Full<Bytes>> {
+    match err {
+        ControlAuthError::Unauthenticated(msg) => {
+            json_error(StatusCode::UNAUTHORIZED, "Unauthorized", &msg, req_id)
+        }
+        ControlAuthError::AccessDenied(msg) => {
+            json_error(StatusCode::FORBIDDEN, "AccessDenied", &msg, req_id)
+        }
+        ControlAuthError::Unavailable(msg) => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ServiceUnavailable",
+            &msg,
+            req_id,
+        ),
+        ControlAuthError::Backend(msg) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            &msg,
+            req_id,
+        ),
+    }
+}
+
+fn store_error_response(err: model::Error, req_id: &str) -> Response<Full<Bytes>> {
+    match err.kind() {
+        ErrorKind::InvalidArgument => json_error(
+            StatusCode::BAD_REQUEST,
+            "InvalidArgument",
+            &err.to_string(),
+            req_id,
+        ),
+        ErrorKind::Conflict => json_error(
+            StatusCode::CONFLICT,
+            "AlreadyExists",
+            "KVStore cluster already exists",
+            req_id,
+        ),
+        ErrorKind::NotFound => json_error(
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            "KVStore cluster not found",
+            req_id,
+        ),
+        _ => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "InternalError",
+            &err.to_string(),
+            req_id,
+        ),
+    }
+}

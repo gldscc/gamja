@@ -2,7 +2,8 @@
 
 use crate::{
     auth::{KvAuthVerifier, KvAuthVerifierConfig},
-    config::KvGatewayConfig,
+    config::{KvGatewayConfig, KvTlsMode},
+    control_api::{ControlApiApp, ControlApiConfig, serve_control_api},
     resp_server::{PreAuthMemoryBudget, RespServer, RespServerLimits, serve_resp},
     tls::resolve_tls_acceptor,
 };
@@ -11,7 +12,7 @@ use gateway_kit::{
     ExtraMetricsProvider, GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
     open_gateway_authority, remaining_drain, start_gateway_metrics_with_extra,
 };
-use kvstore::{KvEngine, PubSubBroker, PubSubConfig};
+use kvstore::{KvEngine, KvstoreControlStore, PubSubBroker, PubSubConfig};
 use model::{Error, Result, time::SystemClock};
 use std::{
     net::SocketAddr,
@@ -31,6 +32,7 @@ const COMPONENT: &str = "gamja-gw-kvstore";
 /// Running stateless `gamja-gw-kvstore` server handle.
 pub struct KvGatewayNode {
     resp_addr: SocketAddr,
+    api_addr: SocketAddr,
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
@@ -56,7 +58,7 @@ impl KvGatewayNode {
             bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
-        let tls_acceptor = resolve_tls_acceptor(&config.tls, cluster_tls)?;
+        let tls_acceptor = resolve_tls_acceptor(&config.tls, cluster_tls.clone())?;
 
         let platform_tables = pool.platform_tables();
         let table_ids = tokio::task::spawn_blocking({
@@ -67,8 +69,8 @@ impl KvGatewayNode {
         .map_err(|_| {
             Error::ResourceExhausted("kvstore platform table bootstrap failed".into())
         })??;
-        let (data_table_id, pubsub_table_id) = match table_ids.as_slice() {
-            [data_id, pubsub_id, _clusters_id] => (*data_id, *pubsub_id),
+        let (data_table_id, pubsub_table_id, clusters_table_id) = match table_ids.as_slice() {
+            [data_id, pubsub_id, clusters_id] => (*data_id, *pubsub_id, *clusters_id),
             _ => {
                 return Err(Error::backend_message(
                     "unexpected kvstore platform table id count",
@@ -101,7 +103,12 @@ impl KvGatewayNode {
             .unwrap_or_else(generate_pod_id);
         let mut pubsub_cfg = PubSubConfig::new(pod_id, pubsub_table_id);
         pubsub_cfg.poll_interval = Duration::from_millis(config.pubsub_poll_interval_ms);
-        let pubsub = PubSubBroker::new(pubsub_cfg, table_port, clock);
+        let pubsub = PubSubBroker::new(pubsub_cfg, Arc::clone(&table_port), clock.clone());
+        let control_store = Arc::new(KvstoreControlStore::new(
+            clusters_table_id,
+            table_port,
+            clock,
+        ));
 
         let auth_verifier = Arc::new(KvAuthVerifier::new(
             KvAuthVerifierConfig {
@@ -134,6 +141,23 @@ impl KvGatewayNode {
 
         let listener = TcpListener::bind(config.bind).await?;
         let resp_addr = listener.local_addr()?;
+        let api_listener = TcpListener::bind(config.api_bind).await?;
+        let api_addr = api_listener.local_addr()?;
+
+        let control_app = ControlApiApp::new(
+            control_store,
+            Arc::clone(&authority),
+            Arc::clone(&sync_tracker),
+            ControlApiConfig {
+                region: config.region.clone(),
+                role_claim: config.authz.role_claim.clone(),
+                max_clock_skew_secs: config.max_clock_skew_seconds,
+                max_active_requests: config.max_connections,
+                default_endpoint_host: resp_addr.ip().to_string(),
+                default_endpoint_port: resp_addr.port(),
+                default_tls_enabled: config.tls.mode != KvTlsMode::Direct,
+            },
+        );
 
         let (stop, stopping) = watch::channel(false);
         let (exited_tx, exited) = oneshot::channel();
@@ -148,10 +172,23 @@ impl KvGatewayNode {
 
         let max_conns = config.max_connections;
         let drain = Duration::from_secs(config.drain_timeout_seconds);
+        let header_timeout = Duration::from_secs(config.handshake_timeout_seconds);
+        let stop_resp = stopping.clone();
+        let stop_api = stopping;
         let task = tokio::spawn(async move {
-            let res = serve_resp(listener, resp_server, max_conns, drain, stopping).await;
+            let resp_fut = serve_resp(listener, resp_server, max_conns, drain, stop_resp);
+            let api_fut = serve_control_api(
+                api_listener,
+                cluster_tls,
+                control_app,
+                max_conns,
+                header_timeout,
+                drain,
+                stop_api,
+            );
+            let (resp_res, api_res) = tokio::join!(resp_fut, api_fut);
             let _ = exited_tx.send(());
-            res
+            resp_res.and(api_res)
         });
 
         let ready = Arc::new(AtomicBool::new(true));
@@ -164,6 +201,7 @@ impl KvGatewayNode {
 
         Ok(Self {
             resp_addr,
+            api_addr,
             metrics_addr,
             drain_timeout: drain,
             ready,
@@ -181,6 +219,10 @@ impl KvGatewayNode {
 
     pub fn resp_addr(&self) -> SocketAddr {
         self.resp_addr
+    }
+
+    pub fn api_addr(&self) -> SocketAddr {
+        self.api_addr
     }
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {

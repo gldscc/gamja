@@ -30,6 +30,7 @@ pub enum LocalCommand {
     Storage,
     Probe,
     Vault,
+    Kvstore,
 }
 
 #[cfg(test)]
@@ -40,6 +41,7 @@ impl LocalCommand {
         Self::Storage,
         Self::Probe,
         Self::Vault,
+        Self::Kvstore,
     ];
 }
 
@@ -541,6 +543,20 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         default_output: OutputFormat::Json,
         dispatch: CommandDispatch::Local(LocalCommand::Vault),
     },
+    CliCommandSpec {
+        name: "kvstore",
+        category: CommandCategory::ClusterAdmin,
+        summary: "Manage KVStore clusters via the native /v1/kvstore/clusters API",
+        usage_lines: &[
+            "kvstore create <cluster-id> [--engine <kvstore|valkey>] [--tag <k=v>...] [--addr <url>]",
+            "kvstore list [--addr <url>]",
+            "kvstore get <cluster-id> [--addr <url>]",
+            "kvstore delete <cluster-id> [--addr <url>]",
+        ],
+        subcommands: &["create", "list", "get", "delete"],
+        default_output: OutputFormat::Json,
+        dispatch: CommandDispatch::Local(LocalCommand::Kvstore),
+    },
 ];
 
 const USAGE_HEADER: &str =
@@ -685,7 +701,8 @@ mod tests {
                 | LocalCommand::Context
                 | LocalCommand::Storage
                 | LocalCommand::Probe
-                | LocalCommand::Vault => {}
+                | LocalCommand::Vault
+                | LocalCommand::Kvstore => {}
             }
         }
         for &cmd in RemoteCommand::ALL {

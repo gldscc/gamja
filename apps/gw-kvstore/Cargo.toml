@@ -17,8 +17,11 @@ transport = { path = "../../crates/transport" }
 bytes.workspace = true
 getrandom.workspace = true
 http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "http2", "server"] }
 rustls.workspace = true
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt", "net", "time", "signal", "sync", "macros"] }
 tokio-rustls.workspace = true
 toml.workspace = true
