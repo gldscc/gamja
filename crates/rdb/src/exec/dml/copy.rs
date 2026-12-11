@@ -61,7 +61,6 @@ impl RdbEngine {
         delimiter: char,
     ) -> RdbResult<RdbCopyOutResp> {
         let (db, tbl, _) = self.resolve_table_and_indexes(session, schema.as_deref(), &table)?;
-        let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
         let col_indices: Vec<usize> = match columns {
             Some(names) => names
                 .iter()
@@ -78,13 +77,12 @@ impl RdbEngine {
         let mut rows_exported = 0u64;
         let delim = delimiter.to_string();
         self.visit_table_rows_stream(
+            session,
             session.tx_id,
             &db,
-            root_db_id,
             &tbl,
             session.as_of,
             |_, vals| {
-                session.check_timeout()?;
                 let line: Vec<String> = col_indices
                     .iter()
                     .map(|&i| vals[i].to_pg_text().unwrap_or_else(|| "\\N".into()))
@@ -102,7 +100,6 @@ impl RdbEngine {
                 Ok(ControlFlow::Continue(()))
             },
         )?;
-        session.check_timeout()?;
         Ok(RdbCopyOutResp {
             payload: out,
             rows_exported,

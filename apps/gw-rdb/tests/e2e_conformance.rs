@@ -1268,6 +1268,66 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
 }
 
 #[tokio::test]
+async fn pgwire_statement_describe_cancellation_enters_failed_transaction() {
+    let stack = LiveRdbStack::start_with_shards(None, 4).await;
+    let mut client = stack.connect_postgres_iam("postgres").await;
+    let ddl = client
+        .simple_query("CREATE TABLE cancellation_docs (id INT PRIMARY KEY)")
+        .await;
+    assert!(ddl.error_sqlstate.is_none(), "{ddl:?}");
+    let values = (1..=512)
+        .map(|id| format!("({id})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let insert = client
+        .simple_query(&format!("INSERT INTO cancellation_docs VALUES {values}"))
+        .await;
+    assert!(insert.error_sqlstate.is_none(), "{insert:?}");
+    let begin = client
+        .simple_query(
+            "BEGIN; INSERT INTO cancellation_docs VALUES (999); SET LOCAL statement_timeout = 1",
+        )
+        .await;
+    assert!(begin.error_sqlstate.is_none(), "{begin:?}");
+    assert_eq!(begin.tx_status, b'T');
+
+    // No pair can satisfy the non-indexable predicate. Its quadratic
+    // candidate evaluation crosses the 1 ms deadline without large output.
+    let canceled = client
+        .describe_statement_pipeline(
+            "SELECT a.id FROM cancellation_docs a JOIN cancellation_docs b ON a.id + b.id = 0",
+        )
+        .await;
+    assert_eq!(
+        canceled.error_sqlstate.as_deref(),
+        Some("57014"),
+        "{canceled:?}"
+    );
+    assert_eq!(canceled.tx_status, b'E');
+    assert!(canceled.columns.is_empty() && canceled.rows.is_empty() && canceled.tags.is_empty());
+    let failed = client.extended_query("SELECT 1", &[], &[], &[], &[]).await;
+    assert_eq!(
+        failed.error_sqlstate.as_deref(),
+        Some("25P02"),
+        "{failed:?}"
+    );
+    assert_eq!(failed.tx_status, b'E');
+    let rolled_back = client.simple_query("ROLLBACK").await;
+    assert!(rolled_back.error_sqlstate.is_none(), "{rolled_back:?}");
+    assert_eq!(rolled_back.tx_status, b'I');
+    let recovered = client
+        .simple_query("SELECT count(*) FROM cancellation_docs")
+        .await;
+    assert!(recovered.error_sqlstate.is_none(), "{recovered:?}");
+    assert_eq!(recovered.rows, vec![vec![Some("512".into())]]);
+    assert_eq!(recovered.tx_status, b'I');
+    let dropped = client.simple_query("DROP TABLE cancellation_docs").await;
+    assert!(dropped.error_sqlstate.is_none(), "{dropped:?}");
+    drop(client);
+    stack.shutdown().await;
+}
+
+#[tokio::test]
 async fn pg_tls_gateway_uses_bootstrapped_identity_and_admits_only_edge() {
     let stack = LiveRdbStack::start().await;
     let edge_gw = stack.start_replica_gw().await;

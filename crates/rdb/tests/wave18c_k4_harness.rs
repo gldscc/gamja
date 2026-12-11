@@ -620,6 +620,7 @@ async fn d5a_read_only_and_primary_key_catalog() {
         "INSERT INTO docs (tag, body) VALUES ('keep', 'body')",
         "CREATE TABLE composite (first INT, second INT, CONSTRAINT ordered_pk PRIMARY KEY (second, first))",
         "CREATE TABLE without_pk (id INT)",
+        "CREATE INDEX docs_tag_idx ON docs (tag)",
     ] {
         engine.execute_statement(&session, sql, &[]).await.unwrap();
     }
@@ -853,6 +854,47 @@ async fn d5a_read_only_and_primary_key_catalog() {
                 "{sql}"
             );
         }
+        let identity = engine
+            .execute_statement(
+                &session,
+                "SELECT t.relname, t.relkind, i.relname, i.relkind, p.indkey, c.conkey \
+             FROM pg_catalog.pg_index p \
+             JOIN pg_catalog.pg_constraint c ON p.indexrelid = c.conindid \
+             JOIN pg_catalog.pg_class t ON p.indrelid = t.oid \
+             JOIN pg_catalog.pg_class i ON p.indexrelid = i.oid \
+             WHERE p.indisprimary AND c.contype = 'p' AND c.conrelid = t.oid \
+             ORDER BY t.relname",
+                &[],
+            )
+            .await
+            .unwrap()
+            .rows;
+        let composite_keys = RdbValue::Array(vec![RdbValue::Int2(2), RdbValue::Int2(1)]);
+        let docs_keys = RdbValue::Array(vec![RdbValue::Int2(1)]);
+        assert_eq!(
+            identity
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>(),
+            vec![
+                vec![
+                    RdbValue::Text("composite".into()),
+                    RdbValue::Text("r".into()),
+                    RdbValue::Text("ordered_pk".into()),
+                    RdbValue::Text("i".into()),
+                    composite_keys.clone(),
+                    composite_keys,
+                ],
+                vec![
+                    RdbValue::Text("docs".into()),
+                    RdbValue::Text("r".into()),
+                    RdbValue::Text("docs_pkey".into()),
+                    RdbValue::Text("i".into()),
+                    docs_keys.clone(),
+                    docs_keys,
+                ],
+            ],
+        );
     }
     drop(follower);
     for table in ["docs", "composite", "without_pk"] {
@@ -1027,6 +1069,169 @@ async fn d5a_timeout_aborts_transaction_at_row_boundary() {
         .execute_statement(&session, "DROP TABLE docs", &[])
         .await
         .unwrap();
+    assert_zero_residual_storage(&cluster.stores, &cluster.slab);
+}
+
+#[tokio::test]
+async fn d5a_timeout_aborts_fk_validation_and_index_preparation() {
+    let cfg = RdbConfig::default();
+    let cluster = K4RdbCluster::new(cfg.clone());
+    let session = K4RdbCluster::session("postgres");
+    let engine = &cluster.engine;
+    for sql in [
+        "CREATE EXTENSION vector",
+        "CREATE TABLE docs (id INT PRIMARY KEY, tag TEXT, body TEXT, emb vector(3))",
+        "CREATE TABLE children (id INT PRIMARY KEY, tag TEXT REFERENCES docs(tag))",
+    ] {
+        engine.execute_statement(&session, sql, &[]).await.unwrap();
+    }
+    let body = RdbValue::Text(toast_payload("body", 6000));
+    for id in 1..=5 {
+        engine
+            .execute_statement(
+                &session,
+                "INSERT INTO docs VALUES ($1, $2, $3, '[1,2,3]')",
+                &[
+                    RdbValue::Int4(id),
+                    RdbValue::Text(format!("tag{id}")),
+                    body.clone(),
+                ],
+            )
+            .await
+            .unwrap();
+    }
+    let counts = |cluster: &K4RdbCluster| {
+        cluster
+            .stores
+            .iter()
+            .map(|store| {
+                store
+                    .snapshot()
+                    .unwrap()
+                    .scan_prefix_iter(rdb::storage::keys::RDB_NS_PREFIX, volume::tree::MAX_SCAN)
+                    .count()
+            })
+            .collect::<Vec<_>>()
+    };
+    let kv_before = counts(&cluster);
+    let refs_before = cluster.slab.live_refcounts();
+    let extents_before = cluster.slab.live_extents();
+    assert!(refs_before > 0);
+    // Unindexed FK existence (both absent and matching first row), B-tree
+    // backfill, vector preparation and ALTER's backing UNIQUE index share the
+    // same hydration boundary. A single delayed batch expires the deadline.
+    for sql in [
+        "INSERT INTO children VALUES (1, 'absent')",
+        "INSERT INTO children VALUES (1, 'tag1')",
+        "CREATE INDEX docs_tag_idx ON docs (tag)",
+        "CREATE INDEX docs_emb_idx ON docs USING hnsw (emb vector_l2_ops)",
+        "ALTER TABLE docs ADD CONSTRAINT docs_tag_key UNIQUE (tag)",
+    ] {
+        let mut tx = session.clone();
+        tx.tx_id = engine
+            .execute_statement(&session, "BEGIN", &[])
+            .await
+            .unwrap()
+            .tx_id;
+        engine
+            .execute_statement(
+                &tx,
+                "INSERT INTO docs VALUES (99, 'staged', $1, '[1,2,3]')",
+                std::slice::from_ref(&body),
+            )
+            .await
+            .unwrap();
+        assert!(cluster.slab.live_refcounts() > refs_before);
+        engine
+            .execute_statement(&tx, "SET LOCAL statement_timeout = 500", &[])
+            .await
+            .unwrap();
+        cluster.slab.delayed_batches.store(0, Ordering::Relaxed);
+        cluster
+            .slab
+            .delay_get_batch_ms
+            .store(550, Ordering::Relaxed);
+        let error = engine.execute_statement(&tx, sql, &[]).await.unwrap_err();
+        cluster.slab.delay_get_batch_ms.store(0, Ordering::Relaxed);
+        assert_eq!(error.code.sqlstate(), "57014", "{sql}: {error}");
+        assert_eq!(
+            cluster.slab.delayed_batches.load(Ordering::Relaxed),
+            1,
+            "{sql}"
+        );
+        assert_eq!(engine.tx_manager().active_tx_count(), 0, "{sql}");
+        assert_eq!(engine.tx_manager().active_lock_count(), 0, "{sql}");
+        assert_eq!(
+            engine.tx_manager().active_unique_reservation_count(),
+            0,
+            "{sql}"
+        );
+        assert_eq!(counts(&cluster), kv_before, "{sql}");
+        assert_eq!(cluster.slab.live_refcounts(), refs_before, "{sql}");
+        assert_eq!(cluster.slab.live_extents(), extents_before, "{sql}");
+        let db = engine
+            .catalog()
+            .require_database("default", "postgres")
+            .unwrap();
+        assert!(
+            engine.catalog().list_indexes(db.db_id).unwrap().is_empty(),
+            "{sql}"
+        );
+        engine
+            .execute_statement(&tx, "ROLLBACK", &[])
+            .await
+            .unwrap();
+    }
+
+    let cluster = cluster.restart(cfg.clone());
+    let follower = cluster.replicate_to_follower(cfg.clone()).restart(cfg);
+    for node in [&cluster, &follower] {
+        let engine = &node.engine;
+        let db = engine
+            .catalog()
+            .require_database("default", "postgres")
+            .unwrap();
+        assert!(engine.catalog().list_indexes(db.db_id).unwrap().is_empty());
+        assert_eq!(counts(node), kv_before);
+        assert_eq!(node.slab.live_refcounts(), refs_before);
+        assert_eq!(node.slab.live_extents(), extents_before);
+        let rows = engine
+            .execute_statement(&session, "SELECT id FROM docs ORDER BY id", &[])
+            .await
+            .unwrap()
+            .rows;
+        assert_eq!(
+            rows.into_iter().map(|row| row.values).collect::<Vec<_>>(),
+            (1..=5)
+                .map(|id| vec![RdbValue::Int4(id)])
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            engine
+                .execute_statement(&session, "SELECT * FROM children", &[])
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        let docs = engine
+            .catalog()
+            .get_table(db.db_id, "public", "docs")
+            .unwrap()
+            .unwrap();
+        assert!(
+            docs.constraints.is_empty(),
+            "canceled ALTER must not publish a constraint"
+        );
+    }
+    drop(follower);
+    for table in ["children", "docs"] {
+        cluster
+            .engine
+            .execute_statement(&session, &format!("DROP TABLE {table}"), &[])
+            .await
+            .unwrap();
+    }
     assert_zero_residual_storage(&cluster.stores, &cluster.slab);
 }
 

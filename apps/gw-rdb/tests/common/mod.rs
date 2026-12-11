@@ -820,6 +820,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> PgTestClient<S> {
         self.collect_until_ready().await
     }
 
+    /// Pipeline a parameterless statement Describe with Bind and Execute.
+    /// If Describe errors, the server must discard the remaining frames until Sync.
+    pub async fn describe_statement_pipeline(&mut self, sql: &str) -> PgQueryResp {
+        let mut p = BytesMut::new();
+        p.put_slice(b"describe_stmt\0");
+        p.put_slice(sql.as_bytes());
+        p.put_u8(0);
+        p.put_i16(0);
+        self.write_frame(b'P', &p).await;
+        self.write_frame(b'D', b"Sdescribe_stmt\0").await;
+        let mut b = BytesMut::new();
+        b.put_slice(b"describe_portal\0describe_stmt\0");
+        b.put_i16(0);
+        b.put_i16(0);
+        b.put_i16(0);
+        self.write_frame(b'B', &b).await;
+        let mut e = BytesMut::new();
+        e.put_slice(b"describe_portal\0");
+        e.put_i32(0);
+        self.write_frame(b'E', &e).await;
+        self.write_frame(b'S', &[]).await;
+        self.collect_until_ready().await
+    }
+
     pub async fn copy_in(&mut self, sql: &str, payload_data: &[u8]) -> PgQueryResp {
         let mut payload = sql.as_bytes().to_vec();
         payload.push(0);
