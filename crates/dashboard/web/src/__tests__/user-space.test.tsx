@@ -427,6 +427,66 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
     expect(writeTextSpy).toHaveBeenCalledWith(expect.stringContaining('kind: StorageClass'));
   });
 
+  it.each(['empty', 'error', 'resolved'] as const)(
+    'UserVolumesView withholds manifests while a selected volume is unresolved (%s inventory)',
+    async (outcome) => {
+      let settleInventory!: () => void;
+      vi.mocked(api.getUserVolumes).mockImplementationOnce(
+        () => new Promise((resolve, reject) => {
+          settleInventory = () => {
+            if (outcome === 'error') {
+              reject(new Error('inventory unavailable'));
+            } else {
+              resolve({
+                volumes: outcome === 'empty' ? [] : [{
+                  id: 'vol-pending',
+                  pvc_name: 'reported-pvc',
+                  namespace: 'prod',
+                  capacity_bytes: 8 * 1024 ** 5,
+                  tier: 'hot',
+                  storage_class: 'reported-class',
+                  mount_state: 'mounted',
+                }],
+              });
+            }
+          };
+        }),
+      );
+      vi.mocked(api.getUserVolumeSnapshots).mockResolvedValue({ snapshots: [] });
+
+      wrap(
+        <UserVolumesView
+          csrfToken="csrf-user"
+          locale="en"
+          selectedVolumeId="vol-pending"
+          onSelectVolumeId={vi.fn()}
+        />,
+      );
+
+      expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+      expect(screen.queryByText('Kubernetes StorageClass YAML')).not.toBeInTheDocument();
+      expect(screen.queryByText('Kubernetes PVC YAML')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Copy' })).not.toBeInTheDocument();
+
+      await act(async () => settleInventory());
+
+      if (outcome === 'resolved') {
+        expect(await screen.findByText(/name: reported-pvc/)).toHaveTextContent('storage: 8Pi');
+        expect(screen.getAllByRole('button', { name: 'Copy' })).toHaveLength(2);
+      } else {
+        if (outcome === 'empty') {
+          expect(await screen.findByText('Selected volume was not found.')).toBeInTheDocument();
+        } else {
+          expect(await screen.findByRole('alert')).toHaveTextContent('Could not load');
+          expect(screen.queryByText('Selected volume was not found.')).not.toBeInTheDocument();
+        }
+        expect(screen.queryByText('Kubernetes StorageClass YAML')).not.toBeInTheDocument();
+        expect(screen.queryByText('Kubernetes PVC YAML')).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Copy' })).not.toBeInTheDocument();
+      }
+    },
+  );
+
   it('6. UserWebhooksView: create webhook & DLQ replay', async () => {
     const user = userEvent.setup();
     vi.mocked(api.getUserWebhooks).mockResolvedValue({ hooks: [] });
@@ -967,6 +1027,10 @@ describe('VolumeK8sYamlCards', () => {
   });
 
   it.each([
+    [Number.MAX_SAFE_INTEGER, '9007199254740991'],
+    [8 * 1024 ** 5, '8Pi'],
+    [8 * 1024 ** 5 + 4096, '8796093022212Ki'],
+    [2 ** 63 - 4096, '9007199254740988Ki'],
     [1024 ** 5, '1Pi'],
     [2 * 1024 ** 4, '2Ti'],
     [50 * 1024 ** 3, '50Gi'],
@@ -986,6 +1050,116 @@ describe('VolumeK8sYamlCards', () => {
       expect(formatK8sStorageQuantity(invalid)).toBeNull();
     },
   );
+
+  it.each([2 ** 53 + 2, Number('9007199254740995'), 2 ** 63, 2 ** 64, Number.MAX_VALUE])(
+    'rejects capacity outside the lossless block-volume range (%s)',
+    (bytes) => {
+      expect(formatK8sStorageQuantity(bytes)).toBeNull();
+    },
+  );
+
+  it.each([
+    [8 * 1024 ** 5, '8Pi'],
+    [8 * 1024 ** 5 + 4096, '8796093022212Ki'],
+    [2 ** 63 - 4096, '9007199254740988Ki'],
+  ])('copies exact reported capacity %s above the safe-integer threshold', async (bytes, quantity) => {
+    const user = userEvent.setup();
+    const writeTextSpy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+
+    wrap(
+      <VolumeK8sYamlCards
+        volume={{
+          id: 'vol-large',
+          pvc_name: 'large-pvc',
+          namespace: 'prod',
+          capacity_bytes: bytes,
+          tier: 'hot',
+          storage_class: 'gamja-block',
+          mount_state: 'mounted',
+          volume_mode: 'Block',
+          access_modes: ['ReadWriteOnce'],
+        }}
+      />,
+    );
+
+    await user.click(screen.getAllByRole('button', { name: 'Copy' })[1]);
+    expect(writeTextSpy).toHaveBeenCalledTimes(1);
+    const copiedPvc = writeTextSpy.mock.calls[0]?.[0] ?? '';
+    expect(copiedPvc.split('\n').at(-1)).toBe(`      storage: ${quantity}`);
+    expect(copiedPvc).not.toContain('# placeholder');
+  });
+
+  it.each([2 ** 53 + 2, Number('9007199254740995'), 2 ** 63, 2 ** 64 - 4096])(
+    'withholds the PVC manifest instead of substituting capacity when %s cannot be guaranteed exact',
+    async (bytes) => {
+      const user = userEvent.setup();
+      const writeTextSpy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+
+      wrap(
+        <VolumeK8sYamlCards
+          volume={{
+            id: 'vol-ambiguous',
+            pvc_name: 'ambiguous-pvc',
+            namespace: 'prod',
+            capacity_bytes: bytes,
+            tier: 'hot',
+            storage_class: 'gamja-block',
+            mount_state: 'mounted',
+          }}
+        />,
+      );
+
+      expect(screen.getByRole('alert')).toHaveTextContent('The reported capacity cannot be represented exactly');
+      expect(screen.queryByText(/kind: PersistentVolumeClaim/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/10Gi/)).not.toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Copy' }));
+      expect(writeTextSpy).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('kind: StorageClass'));
+    },
+  );
+
+  it.each([
+    ['', '  storageClassName: ""'],
+    [null, '  storageClassName: gamja-block # placeholder: storage_class not reported'],
+    [undefined, '  storageClassName: gamja-block # placeholder: storage_class not reported'],
+  ])('distinguishes a reported empty storage class from absent metadata (%s)', async (storageClass, expected) => {
+    const user = userEvent.setup();
+    const writeTextSpy = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+
+    wrap(
+      <VolumeK8sYamlCards
+        volume={{
+          id: 'vol-sc',
+          pvc_name: 'sc-pvc',
+          namespace: 'prod',
+          capacity_bytes: 4096,
+          tier: 'hot',
+          storage_class: storageClass,
+          mount_state: 'mounted',
+          volume_mode: 'Block',
+          access_modes: ['ReadWriteOnce'],
+        }}
+      />,
+    );
+
+    const copyButtons = screen.getAllByRole('button', { name: 'Copy' });
+    if (storageClass === '') {
+      expect(copyButtons).toHaveLength(1);
+      expect(screen.getByText('This volume explicitly has no StorageClass.')).toBeInTheDocument();
+      expect(screen.queryByText(/kind: StorageClass/)).not.toBeInTheDocument();
+    } else {
+      expect(copyButtons).toHaveLength(2);
+      expect(screen.getByText(/kind: StorageClass/)).toHaveTextContent('name: gamja-block # placeholder: storage_class not reported');
+    }
+
+    await user.click(copyButtons[copyButtons.length - 1]);
+    expect(writeTextSpy).toHaveBeenCalledTimes(1);
+    const copiedPvc = writeTextSpy.mock.calls[0]?.[0] ?? '';
+    expect(copiedPvc).toContain('kind: PersistentVolumeClaim');
+    expect(copiedPvc.split('\n')).toContain(expected);
+    if (storageClass === '') {
+      expect(copiedPvc).not.toContain('# placeholder');
+    }
+  });
 
   it('emits reported Block volumeMode, accessModes, and non-integer-GiB capacity without rounding', async () => {
     const user = userEvent.setup();
