@@ -1,6 +1,10 @@
 //! Per-connection RESP2/RESP3 state machine: lease-accounted pre-auth buffers with an
 //! end-to-end auth deadline, immutable tenant binding, ordered and output-bounded
 //! pipelining, and multiplexed Pub/Sub delivery with deadline-bounded socket writes.
+//!
+//! `(P)UNSUBSCRIBE` acknowledgements wait behind a [`PushBarrier`]: exactly the frames
+//! queued when the broker applied the unsubscribe are moved to the socket first, through
+//! the same output high-water mark and flush backpressure as every other push.
 
 use super::{
     RespServer,
@@ -31,6 +35,12 @@ enum Wake {
     Read(std::io::Result<usize>),
 }
 
+/// Replies held back until the `remaining` Pub/Sub frames queued before them are buffered.
+pub(super) struct PushBarrier {
+    remaining: usize,
+    frames: Vec<RespValue>,
+}
+
 pub(super) struct ConnState {
     pub(super) server: Arc<RespServer>,
     pub(super) session: SessionState,
@@ -41,6 +51,7 @@ pub(super) struct ConnState {
     preauth_denied: Option<PreAuthDenied>,
     pub(super) sub_handle: Option<SubscriberHandle>,
     pub(super) sub_count: usize,
+    barrier: Option<PushBarrier>,
     pub(super) pending: VecDeque<PipelineEntry>,
     pub(super) write_buf: BytesMut,
     read_buf: BytesMut,
@@ -69,6 +80,7 @@ impl ConnState {
             preauth_denied: None,
             sub_handle: None,
             sub_count: 0,
+            barrier: None,
             pending: VecDeque::new(),
             write_buf,
             read_buf,
@@ -103,34 +115,79 @@ impl ConnState {
     }
 
     /// Move already-queued Pub/Sub frames into the outbound buffer, stopping at
-    /// `max_frames` or the outbound high-water mark.
+    /// `max_frames`, the outbound high-water mark, or a pending [`PushBarrier`] boundary.
     pub(super) fn drain_pushes(&mut self, max_frames: usize) {
         let high_water = self.server.limits.max_output_buffer_bytes;
         for _ in 0..max_frames {
-            if self.write_buf.len() >= high_water {
+            if self.write_buf.len() >= high_water
+                || self.barrier.as_ref().is_some_and(|b| b.remaining == 0)
+            {
                 return;
             }
             let Some(Ok(frame)) = self.sub_handle.as_mut().map(SubscriberHandle::try_recv) else {
+                // Nothing queued before the boundary is left (the session is the only consumer).
+                if let Some(barrier) = self.barrier.as_mut() {
+                    barrier.remaining = 0;
+                }
                 return;
             };
+            if let Some(barrier) = self.barrier.as_mut() {
+                barrier.remaining -= 1;
+            }
             self.push_frame(&frame);
         }
     }
 
-    /// Move every queued Pub/Sub frame into the outbound buffer (bounded by the broker's
-    /// per-subscriber queue byte cap) so they precede subsequent acknowledgements.
-    pub(super) fn drain_all_pushes(&mut self) {
-        while let Some(Ok(frame)) = self.sub_handle.as_mut().map(SubscriberHandle::try_recv) {
-            self.push_frame(&frame);
+    /// Hold `frames` until every Pub/Sub frame queued right now has been buffered, so
+    /// messages delivered before an unsubscribe precede its acknowledgements.
+    pub(super) fn defer_behind_queued(&mut self, frames: Vec<RespValue>) {
+        let remaining = self
+            .sub_handle
+            .as_ref()
+            .map_or(0, SubscriberHandle::queued_frames);
+        self.barrier = Some(PushBarrier { remaining, frames });
+    }
+
+    /// Emit deferred replies once their boundary is reached, then release an idle handle.
+    async fn settle_barrier(&mut self) {
+        if !self.barrier.as_ref().is_some_and(|b| b.remaining == 0) {
+            return;
+        }
+        if let Some(barrier) = self.barrier.take() {
+            for frame in &barrier.frames {
+                self.push_frame(frame);
+            }
+        }
+        self.release_idle_subscriber().await;
+    }
+
+    /// Refresh the subscription count from the broker. A registration the broker already
+    /// removed was evicted; its handle is kept so the session observes it and closes.
+    pub(super) async fn sync_subscriptions(&mut self, sub_id: u64) {
+        if let Some(count) = self.server.pubsub.subscription_count(sub_id).await {
+            self.sub_count = count;
         }
     }
 
-    /// Drop the subscriber registration once the last subscription is gone.
+    /// `true` once the broker evicted this connection's subscriber registration.
+    fn evicted(&self) -> bool {
+        self.sub_handle
+            .as_ref()
+            .is_some_and(SubscriberHandle::is_disconnected)
+    }
+
+    /// Drop the subscriber registration once the last subscription is gone. An eviction
+    /// that raced the release stays observable: the handle is kept and the session closes.
     pub(super) async fn release_idle_subscriber(&mut self) {
-        if self.sub_count == 0
-            && let Some(sub) = self.sub_handle.take()
-        {
-            self.server.pubsub.disconnect(sub.id()).await;
+        if self.sub_count != 0 || self.evicted() || self.barrier.is_some() {
+            return;
+        }
+        let Some(sub) = self.sub_handle.take() else {
+            return;
+        };
+        self.server.pubsub.disconnect(sub.id()).await;
+        if sub.is_disconnected() {
+            self.sub_handle = Some(sub);
         }
     }
 
@@ -279,12 +336,37 @@ impl ConnState {
         .await;
     }
 
-    async fn cleanup(&mut self) {
-        self.preauth = None;
-        self.pending.clear();
+    async fn disconnect_subscriber(&mut self) {
         if let Some(sub) = self.sub_handle.take() {
             self.server.pubsub.disconnect(sub.id()).await;
         }
+    }
+
+    /// Drop every connection-owned buffer (decoded arguments, decoder, request/response
+    /// buffers, deferred replies, session) strictly before the pre-auth lease charging them.
+    fn teardown(self) {
+        let Self {
+            server,
+            session,
+            peer_ip: _,
+            is_tls: _,
+            preauth,
+            preauth_deadline: _,
+            preauth_denied: _,
+            sub_handle,
+            sub_count: _,
+            barrier,
+            pending,
+            write_buf,
+            read_buf,
+            decoder,
+        } = self;
+        PreAuthBuffers::release_after(
+            preauth,
+            (
+                pending, decoder, read_buf, write_buf, barrier, sub_handle, session, server,
+            ),
+        );
     }
 }
 
@@ -314,8 +396,16 @@ pub(super) async fn run_session<S>(
 
     let mut fatal_wire: Option<&'static [u8]> = None;
     loop {
-        if *stopping.borrow() || conn.session.quit_requested {
+        if *stopping.borrow() || conn.session.quit_requested || conn.evicted() {
             break;
+        }
+        if conn.barrier.is_some() {
+            conn.drain_pushes(MAX_PUSH_DRAIN_BATCH);
+            conn.settle_barrier().await;
+            if conn.output_full() && !conn.flush_out(&mut stream, &mut stopping).await {
+                break;
+            }
+            continue;
         }
         if conn.pending.is_empty() {
             conn.fill_pending();
@@ -363,6 +453,7 @@ pub(super) async fn run_session<S>(
     {
         conn.write_static(&mut stream, wire).await;
     }
-    conn.cleanup().await;
+    conn.disconnect_subscriber().await;
+    conn.teardown();
     let _ = stream.shutdown().await;
 }

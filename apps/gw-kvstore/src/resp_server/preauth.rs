@@ -12,7 +12,8 @@
 //!   frame), the materialized frame tree, argument vectors, and session state.
 //!
 //! Consumed request bytes are never released early: the request allocation stays
-//! charged until it is dropped or authentication succeeds.
+//! charged until it is dropped or authentication succeeds. On teardown
+//! [`PreAuthBuffers::release_after`] drops every retained buffer before the lease.
 
 use super::{PreAuthLease, PreAuthMemoryBudget};
 use bytes::{Bytes, BytesMut};
@@ -148,7 +149,70 @@ impl PreAuthBuffers {
     }
 }
 
+impl PreAuthBuffers {
+    /// Drop `retained` (every buffer, decoder state and decoded argument this lease
+    /// charges for) strictly before the lease itself, so the aggregate budget can never
+    /// grant bytes to another connection while they are still allocated.
+    pub(super) fn release_after<T>(lease: Option<Self>, retained: T) {
+        drop(retained);
+        drop(lease);
+    }
+}
+
 /// Rewrap a uniquely owned `Vec` as `BytesMut`, reusing its allocation and capacity.
 fn into_bytes_mut(vec: Vec<u8>) -> BytesMut {
     BytesMut::from(Bytes::from(vec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PREAUTH_MIN_CONN_CHARGE, PreAuthBuffers, PreAuthMemoryBudget};
+    use bytes::Bytes;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    /// Decoded-argument owner that records the budget charge observed when it is freed.
+    struct ChargeProbe {
+        budget: Arc<PreAuthMemoryBudget>,
+        charged_at_drop: Arc<AtomicUsize>,
+    }
+
+    impl AsRef<[u8]> for ChargeProbe {
+        fn as_ref(&self) -> &[u8] {
+            b"AUTH"
+        }
+    }
+
+    impl Drop for ChargeProbe {
+        fn drop(&mut self) {
+            self.charged_at_drop
+                .store(self.budget.used(), Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn teardown_keeps_the_lease_until_retained_buffers_are_dropped() {
+        let budget = Arc::new(PreAuthMemoryBudget::new(PREAUTH_MIN_CONN_CHARGE));
+        let Ok((lease, read_buf, write_buf)) = PreAuthBuffers::open(&budget) else {
+            panic!("initial pre-auth charge must fit the budget");
+        };
+        let charged_at_drop = Arc::new(AtomicUsize::new(usize::MAX));
+        let arg = Bytes::from_owner(ChargeProbe {
+            budget: Arc::clone(&budget),
+            charged_at_drop: Arc::clone(&charged_at_drop),
+        });
+        let pending = vec![vec![arg]];
+        assert_eq!(budget.used(), PREAUTH_MIN_CONN_CHARGE);
+
+        PreAuthBuffers::release_after(Some(lease), (pending, read_buf, write_buf));
+
+        assert_eq!(
+            charged_at_drop.load(Ordering::SeqCst),
+            PREAUTH_MIN_CONN_CHARGE,
+            "a retained request buffer was freed after its lease was released"
+        );
+        assert_eq!(budget.used(), 0);
+    }
 }

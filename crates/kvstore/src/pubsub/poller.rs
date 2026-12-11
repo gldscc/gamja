@@ -1,4 +1,11 @@
-//! Demand-driven active-stripe pollers with lifecycle-bound query admission.
+//! Demand-driven active-stripe pollers with baseline-gated activation and
+//! lifecycle-bound query admission.
+//!
+//! A new stripe poller first runs the bounded baseline cycle of its delivery window
+//! ([`LookbackCursor`]) and publishes the outcome through a `watch` channel; subscriptions
+//! that need the stripe are confirmed only once it is [`Activation::Ready`]. A steady-state
+//! [`WindowFault`] resets the stripe: every local subscriber routed through it is
+//! disconnected with an explicit reason and the poller exits.
 //!
 //! Every blocking `_gamja.kvstore.pubsub` query holds a broker-wide [`Semaphore`]
 //! permit for its whole lifetime and re-checks the owning stripe's `stopped` flag
@@ -16,21 +23,56 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use super::broker::PubSubBroker;
-use super::cursor::LookbackCursor;
+use super::cursor::{Admission, LookbackCursor, WindowFault};
 use super::ddb_fanout::{DdbPubSubEvent, PUBSUB_QUERY_LIMIT, poll_pubsub_stripe, pubsub_pk};
 use super::state::PubSubScope;
+use crate::resp::RespValue;
+
+/// Activation state of one stripe poller, observed by subscribing connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activation {
+    Priming,
+    Ready,
+    Failed(ActivationError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActivationError {
+    WindowOverflow,
+    QueryFailed,
+}
+
+impl ActivationError {
+    pub(crate) fn into_resp(self) -> RespValue {
+        RespValue::error(match self {
+            Self::WindowOverflow => {
+                "ERR pubsub stripe window overflow during subscription activation; retry"
+            }
+            Self::QueryFailed => "ERR pubsub subscription activation failed; retry",
+        })
+    }
+}
 
 /// Owned handle to one active-stripe background poller task; stopping (or dropping)
 /// it cancels the task and any of its queries that have not started executing.
 pub(crate) struct StripePollerHandle {
     stopped: Arc<AtomicBool>,
     stop_tx: watch::Sender<bool>,
+    activation: watch::Receiver<Activation>,
     task: JoinHandle<()>,
 }
 
 impl StripePollerHandle {
     pub(crate) fn stop(self) {
         drop(self);
+    }
+
+    pub(crate) fn activation(&self) -> watch::Receiver<Activation> {
+        self.activation.clone()
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        matches!(*self.activation.borrow(), Activation::Failed(_))
     }
 }
 
@@ -62,70 +104,128 @@ enum PageOutcome {
     Stopped,
 }
 
+enum CycleOutcome {
+    Complete,
+    Failed,
+    Fault(WindowFault),
+    Stopped,
+}
+
+struct PollerRun {
+    spec: StripePollerSpec,
+    pk: String,
+    stopped: Arc<AtomicBool>,
+    stop_rx: watch::Receiver<bool>,
+    cursor: LookbackCursor,
+}
+
 pub(crate) fn spawn_stripe_poller(spec: StripePollerSpec) -> StripePollerHandle {
     let (stop_tx, stop_rx) = watch::channel(false);
+    let (activation_tx, activation) = watch::channel(Activation::Priming);
     let stopped = Arc::new(AtomicBool::new(false));
-    let cursor = LookbackCursor::new(spec.clock.now_ms());
-    let task = tokio::spawn(run_poller(spec, Arc::clone(&stopped), stop_rx, cursor));
+    let run = PollerRun {
+        pk: pubsub_pk(&spec.scope.namespace, &spec.scope.cluster, spec.stripe),
+        spec,
+        stopped: Arc::clone(&stopped),
+        stop_rx,
+        cursor: LookbackCursor::new(),
+    };
+    let task = tokio::spawn(run_poller(run, activation_tx));
     StripePollerHandle {
         stopped,
         stop_tx,
+        activation,
         task,
     }
 }
 
-async fn run_poller(
-    spec: StripePollerSpec,
-    stopped: Arc<AtomicBool>,
-    mut stop_rx: watch::Receiver<bool>,
-    mut cursor: LookbackCursor,
-) {
-    let pk = pubsub_pk(&spec.scope.namespace, &spec.scope.cluster, spec.stripe);
-    let mut schedule = JitterSchedule::new_random(spec.poll_interval, spec.jitter_bps);
-    let initial_delay = schedule.initial_phase();
-    if !initial_delay.is_zero() {
+async fn run_poller(mut run: PollerRun, activation_tx: watch::Sender<Activation>) {
+    let failure = match run.cycle().await {
+        CycleOutcome::Complete => None,
+        CycleOutcome::Failed => Some(ActivationError::QueryFailed),
+        CycleOutcome::Fault(_) => Some(ActivationError::WindowOverflow),
+        CycleOutcome::Stopped => return,
+    };
+    if let Some(err) = failure {
+        if let Some(broker) = run.spec.broker.upgrade() {
+            broker.record_activation_failure(err);
+        }
+        let _ = activation_tx.send(Activation::Failed(err));
+        return;
+    }
+    let _ = activation_tx.send(Activation::Ready);
+
+    let mut schedule = JitterSchedule::new_random(run.spec.poll_interval, run.spec.jitter_bps);
+    let mut delay = schedule.next_interval();
+    loop {
         tokio::select! {
             biased;
-            _ = stop_rx.changed() => return,
-            _ = tokio::time::sleep(initial_delay) => {}
+            _ = run.stop_rx.changed() => return,
+            _ = tokio::time::sleep(delay) => {}
         }
+        match run.cycle().await {
+            CycleOutcome::Complete | CycleOutcome::Failed => {}
+            CycleOutcome::Stopped => return,
+            CycleOutcome::Fault(fault) => {
+                if let Some(broker) = run.spec.broker.upgrade() {
+                    broker
+                        .reset_stripe(&run.spec.scope, run.spec.stripe, fault, &run.stopped)
+                        .await;
+                }
+                return;
+            }
+        }
+        delay = schedule.next_interval();
     }
+}
 
-    loop {
-        let mut after_sk = cursor.begin_cycle(spec.clock.now_ms());
+impl PollerRun {
+    /// Read the whole window once (page by page) and act on every row.
+    async fn cycle(&mut self) -> CycleOutcome {
+        let mut after_sk = match self.cursor.begin_cycle(self.spec.clock.now_ms()) {
+            Ok(sk) => sk,
+            Err(fault) => return CycleOutcome::Fault(fault),
+        };
         loop {
-            let events = match query_page(&spec, &pk, &after_sk, &stopped, &mut stop_rx).await {
+            let events = match query_page(
+                &self.spec,
+                &self.pk,
+                &after_sk,
+                &self.stopped,
+                &mut self.stop_rx,
+            )
+            .await
+            {
                 PageOutcome::Page(events) => events,
-                PageOutcome::Failed => break,
-                PageOutcome::Stopped => return,
+                PageOutcome::Failed => return CycleOutcome::Failed,
+                PageOutcome::Stopped => return CycleOutcome::Stopped,
             };
             let full_page = events.len() >= PUBSUB_QUERY_LIMIT;
             if let Some(last) = events.last() {
                 after_sk.clone_from(&last.sk);
             }
-            let Some(broker) = spec.broker.upgrade() else {
-                return;
+            let Some(broker) = self.spec.broker.upgrade() else {
+                return CycleOutcome::Stopped;
             };
             for ev in events {
-                if cursor.admit(&ev) && ev.origin_pod != spec.pod_id {
-                    broker
-                        .deliver_remote(&spec.scope, &ev.channel, ev.payload)
-                        .await;
+                let remote = ev.origin_pod != self.spec.pod_id;
+                match self.cursor.admit(&ev) {
+                    Err(fault) => return CycleOutcome::Fault(fault),
+                    Ok(Admission::Deliver) if remote => {
+                        broker
+                            .deliver_remote(&self.spec.scope, &ev.channel, ev.payload)
+                            .await;
+                    }
+                    Ok(Admission::SkewDropped) if remote => broker.record_skew_drop(),
+                    Ok(_) => {}
                 }
             }
             drop(broker);
             if !full_page {
-                cursor.end_cycle();
-                break;
+                self.cursor.end_cycle();
+                return CycleOutcome::Complete;
             }
             tokio::task::yield_now().await;
-        }
-
-        let delay = schedule.next_interval();
-        tokio::select! {
-            biased;
-            _ = stop_rx.changed() => return,
-            _ = tokio::time::sleep(delay) => {}
         }
     }
 }

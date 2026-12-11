@@ -8,8 +8,8 @@ use crate::{
 };
 use contracts::table::platform_specs::kvstore_platform_table_specs;
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway, open_gateway_authority,
-    remaining_drain, start_gateway_metrics,
+    ExtraMetricsProvider, GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
+    open_gateway_authority, remaining_drain, start_gateway_metrics_with_extra,
 };
 use kvstore::{KvEngine, PubSubBroker, PubSubConfig};
 use model::{Error, Result, time::SystemClock};
@@ -155,8 +155,12 @@ impl KvGatewayNode {
         });
 
         let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, Arc::clone(&ready), pool)?;
+        let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
+            config.metrics_bind,
+            Arc::clone(&ready),
+            pool,
+            Some(pubsub_metrics(Arc::clone(&pubsub))),
+        )?;
 
         Ok(Self {
             resp_addr,
@@ -237,4 +241,41 @@ fn generate_pod_id() -> String {
     let mut rand = [0u8; 8];
     let _ = getrandom::fill(&mut rand);
     format!("gw-kvstore-{}", model::hex::encode(&rand))
+}
+
+/// OpenMetrics counters for cross-pod Pub/Sub window enforcement and slow consumers.
+fn pubsub_metrics(pubsub: Arc<PubSubBroker>) -> ExtraMetricsProvider {
+    use std::fmt::Write as _;
+    Arc::new(move || {
+        let c = pubsub.counters();
+        let mut out = String::new();
+        for (name, help, value) in [
+            (
+                "gamja_kvstore_pubsub_skew_dropped_total",
+                "Cross-pod rows that became visible beyond the clock-skew bound and were not delivered.",
+                c.skew_dropped,
+            ),
+            (
+                "gamja_kvstore_pubsub_window_overflows_total",
+                "Stripe windows that exceeded the row cap (failed activation or stripe reset).",
+                c.window_overflows,
+            ),
+            (
+                "gamja_kvstore_pubsub_window_gaps_total",
+                "Stripe resets because part of the delivery window went unobserved.",
+                c.window_gaps,
+            ),
+            (
+                "gamja_kvstore_pubsub_slow_consumer_evictions_total",
+                "Subscribers disconnected for overflowing their outbound queue caps.",
+                c.slow_consumer_evictions,
+            ),
+        ] {
+            let _ = write!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
+            );
+        }
+        out
+    })
 }

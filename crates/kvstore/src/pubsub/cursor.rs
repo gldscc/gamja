@@ -1,25 +1,39 @@
-//! Late-visibility tolerant cross-pod read cursor with bounded duplicate suppression.
+//! Bounded cross-pod delivery window: visibility-based activation, exact-row duplicate
+//! suppression, and fail-closed window faults.
 //!
-//! Sort keys are stamped by each pod's own clock *before* its asynchronous write
-//! commits, so rows can become visible out of sort-key order (concurrent publishes,
-//! delayed commits, clock skew). The poller therefore never advances an exclusive
-//! high-water cursor; it re-reads a monotonic lookback window `[floor_ms, ∞)` every
-//! cycle and suppresses already-delivered rows with a bounded `seen` set.
+//! Sort keys are stamped by each publishing pod's own clock *before* its asynchronous
+//! write commits, so rows become visible out of sort-key order. The delivery contract
+//! (Redis semantics: only what is published after the subscribe reply, never history,
+//! at most once) is enforced per active stripe as follows:
+//!
+//! - **Delivery window.** Every cycle starting at reader time `now` delivers rows with
+//!   `ts >= floor`, where `floor = now - PUBSUB_MAX_CLOCK_SKEW_MS` (monotonic, never moved
+//!   back by a local clock regression). A publication is in contract when
+//!   *publisher clock lag + commit delay + one poll interval* `<= PUBSUB_MAX_CLOCK_SKEW_MS`.
+//! - **Observation band.** The poller reads `[floor - PUBSUB_MAX_CLOCK_SKEW_MS, ∞)` so rows
+//!   that become visible only after falling below `floor` are observed once, counted as
+//!   skew-dropped (`pubsub_skew_dropped`), and never delivered or replayed.
+//! - **Exact suppression.** Every row read is remembered by exact identity in a seen set
+//!   pruned to the observation band and capped at [`PUBSUB_MAX_WINDOW_ROWS`]. The floor is
+//!   never raised to make room: exceeding the cap is a [`WindowFault::Overflow`].
+//! - **Baseline.** The first cycle marks every visible row seen without delivery; the
+//!   subscription is confirmed only after it completes, so history is never delivered and
+//!   every row that becomes visible afterwards is judged by the window above.
+//! - **Coverage.** If a cycle's observation band starts above the delivery floor of the
+//!   last *completed* cycle (poll gap or forward clock jump beyond the skew bound), rows in
+//!   between could have become visible unseen: a [`WindowFault::Gap`].
 
 use std::collections::BTreeSet;
 
 use super::ddb_fanout::{DdbPubSubEvent, fnv1a64, window_floor_sk};
 
-/// Lookback window (ms) re-scanned by every active stripe poller: rows that become
-/// visible up to this long after their sort-key timestamp (commit delay + clock skew)
-/// are still delivered exactly once.
-pub const PUBSUB_LOOKBACK_MS: u64 = 5_000;
+/// Maximum supported cross-pod lag (ms): publisher clock behind the reader plus commit
+/// delay plus one poll interval. Also the width of the observation band below the floor.
+pub const PUBSUB_MAX_CLOCK_SKEW_MS: u64 = 2_000;
 
-/// Maximum distinct row keys remembered per active stripe for duplicate suppression.
-/// When exceeded, the floor is raised past the oldest key so memory stays bounded and
-/// already-delivered rows can never be re-read (overload degrades to skipping only
-/// rows older than the raised floor that are still invisible).
-pub const PUBSUB_SEEN_CAP: usize = 4_096;
+/// Maximum rows one stripe window (delivery window + observation band) may hold. Exceeding
+/// it fails a baseline activation or resets the stripe in steady state.
+pub const PUBSUB_MAX_WINDOW_ROWS: usize = 4_096;
 
 /// Compact unique identity of one fan-out row: `(ts_ms, seq, fnv64(origin_pod))`.
 /// A false duplicate would require two pods to share the same millisecond, sequence
@@ -39,77 +53,117 @@ impl RowKey {
             pod_hash: fnv1a64(event.origin_pod.as_bytes()),
         }
     }
+
+    const fn floor(ts_ms: u64) -> Self {
+        Self {
+            ts_ms,
+            seq: 0,
+            pod_hash: 0,
+        }
+    }
 }
 
-/// Per-stripe lookback cursor: monotonic floor + bounded seen set + pre-subscription priming.
+/// What to do with one row read from the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// First sighting inside the delivery window after the baseline: deliver once.
+    Deliver,
+    /// Already seen, baseline history, or below the observation band: never deliver.
+    Suppress,
+    /// First sighting below the delivery floor (beyond the skew bound): count, never deliver.
+    SkewDropped,
+}
+
+/// The window can no longer guarantee exact suppression and delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFault {
+    /// More than [`PUBSUB_MAX_WINDOW_ROWS`] rows in the window.
+    Overflow,
+    /// Part of the delivery window was never observed by a completed cycle.
+    Gap,
+}
+
+/// Per-stripe delivery-window cursor (see the module docs for the contract).
 #[derive(Debug)]
 pub struct LookbackCursor {
     floor_ms: u64,
-    start_ms: u64,
-    primed: bool,
+    covered_floor_ms: Option<u64>,
     seen: BTreeSet<RowKey>,
 }
 
+impl Default for LookbackCursor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LookbackCursor {
-    /// Start a cursor for a stripe that became active at `now_ms`. Rows already visible
-    /// during the first cycle with `ts < now_ms` are pre-subscription history and are
-    /// marked seen without delivery.
-    pub fn new(now_ms: u64) -> Self {
+    /// A cursor whose first cycle is the activation baseline.
+    pub const fn new() -> Self {
         Self {
-            floor_ms: now_ms.saturating_sub(PUBSUB_LOOKBACK_MS),
-            start_ms: now_ms,
-            primed: false,
+            floor_ms: 0,
+            covered_floor_ms: None,
             seen: BTreeSet::new(),
         }
     }
 
-    /// Advance the monotonic floor to `now_ms - PUBSUB_LOOKBACK_MS` (never backwards, even
-    /// if the local clock regresses) and return the exclusive query cursor for a new cycle.
-    pub fn begin_cycle(&mut self, now_ms: u64) -> String {
-        self.raise_floor(now_ms.saturating_sub(PUBSUB_LOOKBACK_MS));
-        window_floor_sk(self.floor_ms)
+    /// `true` until the baseline cycle completes.
+    pub const fn in_baseline(&self) -> bool {
+        self.covered_floor_ms.is_none()
+    }
+
+    /// Start a cycle at reader time `now_ms`: advance the monotonic floor, prune the seen
+    /// set to the observation band, and return the exclusive query cursor.
+    pub fn begin_cycle(&mut self, now_ms: u64) -> Result<String, WindowFault> {
+        let floor = self
+            .floor_ms
+            .max(now_ms.saturating_sub(PUBSUB_MAX_CLOCK_SKEW_MS));
+        let observe = floor.saturating_sub(PUBSUB_MAX_CLOCK_SKEW_MS);
+        if let Some(covered) = self.covered_floor_ms
+            && observe > covered
+        {
+            return Err(WindowFault::Gap);
+        }
+        self.floor_ms = floor;
+        self.seen = self.seen.split_off(&RowKey::floor(observe));
+        Ok(window_floor_sk(observe))
+    }
+
+    /// Classify one row of the current cycle; each row identity is admitted at most once.
+    pub fn admit(&mut self, event: &DdbPubSubEvent) -> Result<Admission, WindowFault> {
+        let key = RowKey::of(event);
+        if key.ts_ms < self.observe_floor_ms() || !self.seen.insert(key) {
+            return Ok(Admission::Suppress);
+        }
+        if self.seen.len() > PUBSUB_MAX_WINDOW_ROWS {
+            return Err(WindowFault::Overflow);
+        }
+        Ok(if self.in_baseline() {
+            Admission::Suppress
+        } else if key.ts_ms >= self.floor_ms {
+            Admission::Deliver
+        } else {
+            Admission::SkewDropped
+        })
     }
 
     /// Mark the end of one complete scan of the window (all pages read).
-    pub fn end_cycle(&mut self) {
-        self.primed = true;
+    pub const fn end_cycle(&mut self) {
+        self.covered_floor_ms = Some(self.floor_ms);
     }
 
-    /// Record `event` and return `true` exactly once per row if it must be delivered.
-    pub fn admit(&mut self, event: &DdbPubSubEvent) -> bool {
-        let key = RowKey::of(event);
-        if key.ts_ms < self.floor_ms || !self.seen.insert(key) {
-            return false;
-        }
-        let deliver = self.primed || key.ts_ms >= self.start_ms;
-        if self.seen.len() > PUBSUB_SEEN_CAP
-            && let Some(oldest) = self.seen.first().copied()
-        {
-            self.raise_floor(oldest.ts_ms.saturating_add(1));
-        }
-        deliver
-    }
-
-    /// Current inclusive floor timestamp (ms).
+    /// Current inclusive delivery floor timestamp (ms).
     pub const fn floor_ms(&self) -> u64 {
         self.floor_ms
     }
 
-    /// Number of remembered row keys (bounded by [`PUBSUB_SEEN_CAP`]).
-    pub fn seen_len(&self) -> usize {
-        self.seen.len()
+    /// Current inclusive observation-band floor timestamp (ms).
+    pub const fn observe_floor_ms(&self) -> u64 {
+        self.floor_ms.saturating_sub(PUBSUB_MAX_CLOCK_SKEW_MS)
     }
 
-    fn raise_floor(&mut self, floor_ms: u64) {
-        if floor_ms <= self.floor_ms {
-            return;
-        }
-        self.floor_ms = floor_ms;
-        let keep = self.seen.split_off(&RowKey {
-            ts_ms: floor_ms,
-            seq: 0,
-            pod_hash: 0,
-        });
-        self.seen = keep;
+    /// Number of remembered row keys (bounded by [`PUBSUB_MAX_WINDOW_ROWS`] + 1).
+    pub fn seen_len(&self) -> usize {
+        self.seen.len()
     }
 }

@@ -1,6 +1,7 @@
 //! Live multi-pod (`K >= 4`) RESP session regressions: ordered mixed pipelines,
 //! output-bounded large replies, cross-tenant SCAN isolation, version-aware subscribed
-//! mode, subscriber release and write deadlines, and strict pre-auth buffer accounting.
+//! mode, subscriber release and write deadlines, partial unsubscribe under concurrent
+//! delivery, and strict pre-auth buffer accounting.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -11,7 +12,14 @@ use common::{
 use gamja_gw_kvstore::{KvGatewayNode, PREAUTH_MIN_CONN_CHARGE};
 use kvstore::RespValue;
 use pki::now_secs;
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 async fn tenant_token(stack: &LiveKvStoreStack, ns: &str, pod: &KvGatewayNode) -> String {
     let policy = format!(
@@ -305,5 +313,124 @@ async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
     assert!(closed, "pre-auth session must close at the auth deadline");
     wait_until("all pre-auth charges released", async || budget.used() == 0).await;
     assert_eq!(c1.cmd(&["GET", "after-auth"]).await, RespValue::bulk("1"));
+    stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_partial_unsubscribe_during_concurrent_delivery_is_ordered_and_bounded() {
+    let stack = LiveKvStoreStack::start().await;
+    let tok = tenant_token(&stack, "tenant-unsub", &stack.pod_a).await;
+    let broker = Arc::clone(stack.pod_a.pubsub());
+    let mut sub = stack.connect_pod_a_tls().await;
+    let mut publisher = stack.connect_pod_a_tls().await;
+    for c in [&mut sub, &mut publisher] {
+        assert_eq!(c.cmd(&["AUTH", "u", &tok]).await, RespValue::ok());
+    }
+    assert!(matches!(sub.cmd(&["HELLO", "3"]).await, RespValue::Map(_)));
+    sub.write_cmd(&["SUBSCRIBE", "alpha", "beta"]).await;
+    for _ in 0..2 {
+        assert!(matches!(sub.read_frame().await, Some(RespValue::Push(_))));
+    }
+
+    // Flood both channels from another connection for the whole test.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flood = {
+        let stop = Arc::clone(&stop);
+        tokio::spawn(async move {
+            let mut i = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                let batch: Vec<(String, String)> = (0..8)
+                    .flat_map(|_| {
+                        i += 1;
+                        [("alpha", i), ("beta", i)].map(|(c, n)| (c.to_owned(), n.to_string()))
+                    })
+                    .collect();
+                let cmds: Vec<Vec<&str>> = batch
+                    .iter()
+                    .map(|(c, n)| vec!["PUBLISH", c.as_str(), n.as_str()])
+                    .collect();
+                publisher.write_pipeline(&cmds).await;
+                for _ in 0..cmds.len() {
+                    assert!(matches!(
+                        publisher.read_frame().await,
+                        Some(RespValue::Integer(_))
+                    ));
+                }
+                tokio::task::yield_now().await;
+            }
+            publisher
+        })
+    };
+
+    let channel_of = |frame: &RespValue| -> (String, String) {
+        let RespValue::Push(items) = frame else {
+            panic!("unexpected frame {frame:?}");
+        };
+        let text = |v: &RespValue| match v {
+            RespValue::BulkString(b) => String::from_utf8_lossy(b).into_owned(),
+            RespValue::Integer(n) => n.to_string(),
+            other => panic!("unexpected item {other:?}"),
+        };
+        (text(&items[0]), text(&items[1]))
+    };
+    let mut alpha_before = 0;
+    while alpha_before < 32 {
+        let frame = sub.read_frame().await.unwrap();
+        if channel_of(&frame) == ("message".to_owned(), "alpha".to_owned()) {
+            alpha_before += 1;
+        }
+    }
+
+    // The ack must arrive promptly behind the already-queued messages, while the flood
+    // continues, and nothing for `alpha` may follow it.
+    sub.write_cmd(&["UNSUBSCRIBE", "alpha"]).await;
+    let ack = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = sub.read_frame().await.expect("connection closed");
+            if channel_of(&frame).0 == "unsubscribe" {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("unsubscribe ack starved by concurrent delivery");
+    assert_eq!(
+        ack,
+        RespValue::Push(vec![
+            RespValue::bulk("unsubscribe"),
+            RespValue::bulk("alpha"),
+            RespValue::integer(1)
+        ])
+    );
+    let mut beta_after = 0;
+    while beta_after < 64 {
+        let frame = sub.read_frame().await.expect("connection closed");
+        assert_eq!(
+            channel_of(&frame),
+            ("message".to_owned(), "beta".to_owned()),
+            "no alpha delivery may follow its unsubscribe ack"
+        );
+        beta_after += 1;
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    let mut publisher = flood.await.unwrap();
+    assert_eq!(
+        publisher.cmd(&["PUBLISH", "alpha", "late"]).await,
+        RespValue::integer(0)
+    );
+    sub.write_cmd(&["PING"]).await;
+    loop {
+        match sub.read_frame().await.expect("connection closed") {
+            RespValue::Push(_) => {}
+            other => {
+                assert_eq!(other, RespValue::pong());
+                break;
+            }
+        }
+    }
+    assert_eq!(broker.subscriber_count().await, 1);
+    assert_eq!(broker.counters().slow_consumer_evictions, 0);
+    drop(sub);
     stack.shutdown().await;
 }

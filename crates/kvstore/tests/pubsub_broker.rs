@@ -70,11 +70,7 @@ async fn local_exact_and_pattern_pubsub_and_resp2_vs_resp3_encoding() {
     );
 
     let delivered = broker
-        .publish(
-            &scope,
-            b"orders.created",
-            Bytes::from_static(b"{\"id\":42}"),
-        )
+        .publish(&scope, b"orders.created", b"{\"id\":42}")
         .await
         .unwrap();
     assert_eq!(delivered, 2);
@@ -217,7 +213,7 @@ async fn cross_pod_fanout_row_format_zero_local_echo_and_tenant_isolation() {
     // Advance 1ms and publish on Pod A.
     clock.advance_ms(1);
     let delivered = pod_a
-        .publish(&scope_a, b"chat.room1", Bytes::from_static(b"hello-world"))
+        .publish(&scope_a, b"chat.room1", b"hello-world")
         .await
         .unwrap();
     assert_eq!(delivered, 1);
@@ -335,7 +331,7 @@ async fn slow_subscriber_eviction_on_msg_cap_and_byte_cap_without_blocking_publi
     for i in 0..270u32 {
         let payload = Bytes::from(format!("m-{i}"));
         broker_msgs
-            .publish(&scope, b"firehose", payload)
+            .publish(&scope, b"firehose", &payload)
             .await
             .unwrap();
         let received = tokio::time::timeout(Duration::from_millis(200), fast.recv())
@@ -373,7 +369,7 @@ async fn slow_subscriber_eviction_on_msg_cap_and_byte_cap_without_blocking_publi
     let big_payload = Bytes::from(vec![b'x'; 20 * 1024]);
     for _ in 0..20 {
         broker_bytes
-            .publish(&scope, b"blobs", big_payload.clone())
+            .publish(&scope, b"blobs", &big_payload)
             .await
             .unwrap();
         let _ = tokio::time::timeout(Duration::from_millis(200), fast_b.recv())
@@ -404,7 +400,7 @@ async fn max_subscriptions_per_connection_cap_enforced() {
     assert_eq!(acks.len(), MAX_SUBSCRIPTIONS_PER_CONN);
     assert_eq!(
         broker.subscription_count(sub.id()).await,
-        MAX_SUBSCRIPTIONS_PER_CONN
+        Some(MAX_SUBSCRIPTIONS_PER_CONN)
     );
 
     // One more exact channel or pattern must fail closed.

@@ -176,7 +176,7 @@ pub(super) async fn handle_subscribe(conn: &mut ConnState, args: &[Bytes], is_pa
     } else {
         conn.server.pubsub.subscribe(sub_id, args).await
     };
-    conn.sub_count = conn.server.pubsub.subscription_count(sub_id).await;
+    conn.sync_subscriptions(sub_id).await;
     match res {
         Ok(frames) => {
             for frame in &frames {
@@ -218,18 +218,10 @@ pub(super) async fn handle_unsubscribe(conn: &mut ConnState, args: &[Bytes], is_
     } else {
         conn.server.pubsub.unsubscribe(sub_id, args).await
     };
-    conn.sub_count = conn.server.pubsub.subscription_count(sub_id).await;
-    // Messages queued before the unsubscribe precede its acknowledgements on the wire.
-    conn.drain_all_pushes();
-    match res {
-        Ok(frames) => {
-            for frame in &frames {
-                conn.push_frame(frame);
-            }
-        }
-        Err(err) => conn.push_frame(&err),
-    }
-    conn.release_idle_subscriber().await;
+    conn.sync_subscriptions(sub_id).await;
+    // Messages queued before the unsubscribe precede its acknowledgements on the wire; the
+    // session drains exactly those under output backpressure, then releases an idle handle.
+    conn.defer_behind_queued(res.unwrap_or_else(|err| vec![err]));
 }
 
 pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes]) {
@@ -240,12 +232,7 @@ pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes]) {
         return;
     }
     let scope = PubSubScope::new(&conn.session.namespace, &conn.session.cluster);
-    match conn
-        .server
-        .pubsub
-        .publish(&scope, &args[0], args[1].clone())
-        .await
-    {
+    match conn.server.pubsub.publish(&scope, &args[0], &args[1]).await {
         Ok(delivered) => conn.push_frame(&RespValue::integer(delivered)),
         Err(err) => conn.push_frame(&err),
     }

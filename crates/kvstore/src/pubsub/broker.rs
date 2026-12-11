@@ -1,74 +1,26 @@
 //! Bounded local Pub/Sub broker with OOM-proof per-subscriber queues and
 //! demand-driven cross-pod `_gamja.kvstore.pubsub` stripe pollers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
-use contracts::table::{TableId, TablePort};
-use model::jitter::DEFAULT_JITTER_BPS;
+use contracts::table::TablePort;
 use model::pattern::glob_match;
 use model::time::Clock;
 use tokio::sync::{RwLock, Semaphore, mpsc, watch};
 
-use super::ddb_fanout::{DEFAULT_POLL_INTERVAL, PUBSUB_STRIPES, PubSubRow, channel_stripe};
-use super::poller::{StripePollerSpec, spawn_stripe_poller};
-use super::state::{BrokerState, PubSubScope, SubscriberHandle, SubscriberSlot};
+use super::config::{
+    AtomicCounters, MAX_CHANNEL_BYTES, MAX_SUBSCRIPTIONS_PER_CONN, PubSubConfig, PubSubCounters,
+};
+use super::cursor::WindowFault;
+use super::ddb_fanout::PubSubRow;
+use super::poller::{Activation, ActivationError, StripePollerSpec, spawn_stripe_poller};
+use super::state::{
+    BrokerState, DisconnectReason, PubSubScope, SubKind, SubscriberHandle, SubscriberSlot,
+};
 use crate::resp::RespValue;
-
-/// Default maximum queued messages per subscriber before slow-consumer disconnect.
-pub const DEFAULT_MAX_SUBSCRIBER_QUEUE_MSGS: usize = 256;
-
-/// Default maximum queued bytes per subscriber (`256 KiB`) before slow-consumer disconnect.
-pub const DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES: usize = 256 * 1024;
-
-/// Hard maximum active subscriptions (exact channels + patterns) per connection.
-pub const MAX_SUBSCRIPTIONS_PER_CONN: usize = 1_024;
-
-/// Maximum UTF-8 byte length for a Pub/Sub channel or pattern name.
-pub const MAX_CHANNEL_BYTES: usize = 512;
-
-/// Default broker-wide cap on outstanding (queued or executing) blocking poll queries.
-pub const DEFAULT_MAX_INFLIGHT_POLLS: usize = 16;
-
-/// Configuration for [`PubSubBroker`].
-#[derive(Debug, Clone)]
-pub struct PubSubConfig {
-    /// Unique pod identifier stamped into `_gamja.kvstore.pubsub` sort keys to avoid local echo.
-    pub pod_id: String,
-    /// Resolved `TableId` of `_gamja.kvstore.pubsub`.
-    pub pubsub_table_id: TableId,
-    /// Per-subscriber outbound message cap (default `256`).
-    pub max_subscriber_queue_msgs: usize,
-    /// Per-subscriber outbound byte cap (default `256 KiB`).
-    pub max_subscriber_queue_bytes: usize,
-    /// Maximum exact + pattern subscriptions per connection (default `1_024`).
-    pub max_subscriptions_per_conn: usize,
-    /// Base interval for active-stripe DDB polling (jittered via `JitterSchedule`).
-    pub poll_interval: Duration,
-    /// Jitter amplitude in basis points (`0..=5_000`, default `2_000` = ±20%).
-    pub poll_jitter_bps: u16,
-    /// Broker-wide cap on outstanding blocking poll queries across all stripe pollers,
-    /// including queries of stopped pollers that are still executing.
-    pub max_inflight_polls: usize,
-}
-
-impl PubSubConfig {
-    pub fn new(pod_id: impl Into<String>, pubsub_table_id: TableId) -> Self {
-        Self {
-            pod_id: pod_id.into(),
-            pubsub_table_id,
-            max_subscriber_queue_msgs: DEFAULT_MAX_SUBSCRIBER_QUEUE_MSGS,
-            max_subscriber_queue_bytes: DEFAULT_MAX_SUBSCRIBER_QUEUE_BYTES,
-            max_subscriptions_per_conn: MAX_SUBSCRIPTIONS_PER_CONN,
-            poll_interval: DEFAULT_POLL_INTERVAL,
-            poll_jitter_bps: DEFAULT_JITTER_BPS,
-            max_inflight_polls: DEFAULT_MAX_INFLIGHT_POLLS,
-        }
-    }
-}
 
 /// Hybrid bounded Pub/Sub broker combining microsecond in-pod delivery with
 /// demand-driven cross-pod `_gamja.kvstore.pubsub` fan-out.
@@ -80,6 +32,7 @@ pub struct PubSubBroker {
     next_sub_id: AtomicU64,
     next_seq: AtomicU32,
     ddb_polls: Arc<AtomicU64>,
+    counters: AtomicCounters,
     query_permits: Arc<Semaphore>,
 }
 
@@ -106,6 +59,7 @@ impl PubSubBroker {
             next_sub_id: AtomicU64::new(1),
             next_seq: AtomicU32::new(1),
             ddb_polls: Arc::new(AtomicU64::new(0)),
+            counters: AtomicCounters::default(),
             query_permits,
         })
     }
@@ -117,6 +71,17 @@ impl PubSubBroker {
     /// Total number of `_gamja.kvstore.pubsub` poll queries executed by this broker.
     pub fn ddb_poll_count(&self) -> u64 {
         self.ddb_polls.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot of the monotonic fan-out counters.
+    pub fn counters(&self) -> PubSubCounters {
+        let c = &self.counters;
+        PubSubCounters {
+            skew_dropped: c.skew_dropped.load(Ordering::Relaxed),
+            window_overflows: c.window_overflows.load(Ordering::Relaxed),
+            window_gaps: c.window_gaps.load(Ordering::Relaxed),
+            slow_consumer_evictions: c.slow_consumer_evictions.load(Ordering::Relaxed),
+        }
     }
 
     /// Number of blocking poll queries currently queued or executing (bounded by
@@ -145,7 +110,7 @@ impl PubSubBroker {
         scope.validate()?;
         let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(self.config.max_subscriber_queue_msgs);
-        let (disconnect_tx, disconnect_rx) = watch::channel(false);
+        let (disconnect_tx, disconnect_rx) = watch::channel(None);
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let slot = SubscriberSlot {
             scope: scope.clone(),
@@ -166,85 +131,43 @@ impl PubSubBroker {
         })
     }
 
-    /// Remove a subscriber and cancel any stripe pollers that become idle.
+    /// Remove an idle subscriber and cancel any stripe pollers that become idle. A
+    /// subscriber the broker already evicted keeps its [`DisconnectReason`].
     pub async fn disconnect(&self, sub_id: u64) {
-        self.state.write().await.evict_subscriber(sub_id, false);
+        self.state.write().await.evict_subscriber(sub_id, None);
     }
 
-    /// Return the current total subscription count (channels + patterns) for `sub_id`.
-    pub async fn subscription_count(&self, sub_id: u64) -> usize {
+    /// Current total subscription count (channels + patterns) for `sub_id`, or `None`
+    /// once the registration is gone (evicted by the broker or disconnected).
+    pub async fn subscription_count(&self, sub_id: u64) -> Option<usize> {
         self.state
             .read()
             .await
             .subscribers
             .get(&sub_id)
-            .map_or(0, SubscriberSlot::total_subscriptions)
+            .map(SubscriberSlot::total_subscriptions)
     }
 
-    /// Subscribe `sub_id` to one or more exact channels (`SUBSCRIBE ch...`).
+    /// Subscribe `sub_id` to one or more exact channels (`SUBSCRIBE ch...`). Returns only
+    /// after every newly activated stripe completed its baseline scan.
     pub async fn subscribe(
         self: &Arc<Self>,
         sub_id: u64,
         channels: &[Bytes],
     ) -> Result<Vec<RespValue>, RespValue> {
-        if channels.is_empty() {
-            return Err(RespValue::error(
-                "ERR wrong number of arguments for 'SUBSCRIBE' command",
-            ));
-        }
-        let parsed = parse_names(channels, "channel")?;
-        let mut st = self.state.write().await;
-        let (scope, existing_total, new_count) = {
-            let Some(slot) = st.subscribers.get(&sub_id) else {
-                return Err(RespValue::error("ERR subscriber disconnected"));
-            };
-            let distinct_new: BTreeSet<&str> = parsed
-                .iter()
-                .filter(|ch| !slot.channels.contains(*ch))
-                .map(String::as_str)
-                .collect();
-            (
-                slot.scope.clone(),
-                slot.total_subscriptions(),
-                distinct_new.len(),
-            )
-        };
-        if existing_total.saturating_add(new_count) > self.config.max_subscriptions_per_conn {
-            return Err(RespValue::error(format!(
-                "ERR max subscriptions per connection ({}) exceeded",
-                self.config.max_subscriptions_per_conn
-            )));
-        }
+        self.add_subscriptions(SubKind::Exact, sub_id, channels)
+            .await
+    }
 
-        let mut frames = Vec::with_capacity(parsed.len());
-        for ch in parsed {
-            let inserted = st
-                .subscribers
-                .get_mut(&sub_id)
-                .map(|slot| slot.channels.insert(ch.clone()))
-                .unwrap_or(false);
-            if inserted {
-                st.exact_index
-                    .entry((scope.clone(), ch.clone()))
-                    .or_default()
-                    .insert(sub_id);
-                let stripe = channel_stripe(ch.as_bytes());
-                *st.exact_stripe_refs
-                    .entry((scope.clone(), stripe))
-                    .or_insert(0) += 1;
-                self.ensure_stripe_poller(&mut st, &scope, stripe);
-            }
-            let total = st
-                .subscribers
-                .get(&sub_id)
-                .map_or(0, SubscriberSlot::total_subscriptions);
-            frames.push(RespValue::Push(vec![
-                RespValue::bulk("subscribe"),
-                RespValue::bulk(ch),
-                RespValue::integer(total as i64),
-            ]));
-        }
-        Ok(frames)
+    /// Subscribe `sub_id` to one or more glob patterns (`PSUBSCRIBE pat...`). Returns only
+    /// after every newly activated stripe completed its baseline scan.
+    pub async fn psubscribe(
+        self: &Arc<Self>,
+        sub_id: u64,
+        patterns: &[Bytes],
+    ) -> Result<Vec<RespValue>, RespValue> {
+        self.add_subscriptions(SubKind::Pattern, sub_id, patterns)
+            .await
     }
 
     /// Unsubscribe `sub_id` from specified channels, or all channels if `channels` is empty.
@@ -253,74 +176,42 @@ impl PubSubBroker {
         sub_id: u64,
         channels: &[Bytes],
     ) -> Result<Vec<RespValue>, RespValue> {
-        let mut st = self.state.write().await;
-        let (scope, targets) = {
-            let Some(slot) = st.subscribers.get(&sub_id) else {
-                return Err(RespValue::error("ERR subscriber disconnected"));
-            };
-            let targets = if channels.is_empty() {
-                slot.channels.iter().cloned().collect::<Vec<_>>()
-            } else {
-                parse_names(channels, "channel")?
-            };
-            (slot.scope.clone(), targets)
-        };
-
-        if targets.is_empty() {
-            let total = st
-                .subscribers
-                .get(&sub_id)
-                .map_or(0, SubscriberSlot::total_subscriptions);
-            return Ok(vec![RespValue::Push(vec![
-                RespValue::bulk("unsubscribe"),
-                RespValue::Null,
-                RespValue::integer(total as i64),
-            ])]);
-        }
-
-        let mut frames = Vec::with_capacity(targets.len());
-        for ch in targets {
-            let removed = st
-                .subscribers
-                .get_mut(&sub_id)
-                .map(|slot| slot.channels.remove(&ch))
-                .unwrap_or(false);
-            if removed {
-                st.remove_channel_membership(sub_id, &scope, &ch);
-            }
-            let total = st
-                .subscribers
-                .get(&sub_id)
-                .map_or(0, SubscriberSlot::total_subscriptions);
-            frames.push(RespValue::Push(vec![
-                RespValue::bulk("unsubscribe"),
-                RespValue::bulk(ch),
-                RespValue::integer(total as i64),
-            ]));
-        }
-        Ok(frames)
+        self.remove_subscriptions(SubKind::Exact, sub_id, channels)
+            .await
     }
 
-    /// Subscribe `sub_id` to one or more glob patterns (`PSUBSCRIBE pat...`).
-    pub async fn psubscribe(
-        self: &Arc<Self>,
+    /// Unsubscribe `sub_id` from specified glob patterns, or all patterns if `patterns` is empty.
+    pub async fn punsubscribe(
+        &self,
         sub_id: u64,
         patterns: &[Bytes],
     ) -> Result<Vec<RespValue>, RespValue> {
-        if patterns.is_empty() {
-            return Err(RespValue::error(
-                "ERR wrong number of arguments for 'PSUBSCRIBE' command",
-            ));
+        self.remove_subscriptions(SubKind::Pattern, sub_id, patterns)
+            .await
+    }
+
+    async fn add_subscriptions(
+        self: &Arc<Self>,
+        kind: SubKind,
+        sub_id: u64,
+        raw: &[Bytes],
+    ) -> Result<Vec<RespValue>, RespValue> {
+        let (command, ack, _) = kind.verbs();
+        if raw.is_empty() {
+            return Err(RespValue::error(format!(
+                "ERR wrong number of arguments for '{command}' command"
+            )));
         }
-        let parsed = parse_names(patterns, "pattern")?;
+        let parsed = parse_names(raw, kind.label())?;
         let mut st = self.state.write().await;
         let (scope, existing_total, new_count) = {
             let Some(slot) = st.subscribers.get(&sub_id) else {
                 return Err(RespValue::error("ERR subscriber disconnected"));
             };
+            let names = slot.names(kind);
             let distinct_new: BTreeSet<&str> = parsed
                 .iter()
-                .filter(|pat| !slot.patterns.contains(*pat))
+                .filter(|name| !names.contains(*name))
                 .map(String::as_str)
                 .collect();
             (
@@ -337,112 +228,126 @@ impl PubSubBroker {
         }
 
         let mut frames = Vec::with_capacity(parsed.len());
-        for pat in parsed {
-            let inserted = st
-                .subscribers
-                .get_mut(&sub_id)
-                .map(|slot| slot.patterns.insert(pat.clone()))
-                .unwrap_or(false);
-            if inserted {
-                st.pattern_index
-                    .entry((scope.clone(), pat.clone()))
-                    .or_default()
-                    .insert(sub_id);
-                st.scope_patterns
-                    .entry(scope.clone())
-                    .or_default()
-                    .insert(pat.clone());
-                *st.pattern_scope_refs.entry(scope.clone()).or_insert(0) += 1;
-                for stripe in 0..PUBSUB_STRIPES {
-                    self.ensure_stripe_poller(&mut st, &scope, stripe);
+        let mut added = Vec::new();
+        let mut activations = BTreeMap::new();
+        for name in parsed {
+            if st.add_membership(kind, sub_id, &scope, &name) {
+                for stripe in kind.stripes(&name) {
+                    activations
+                        .entry(stripe)
+                        .or_insert_with(|| self.ensure_stripe_poller(&mut st, &scope, stripe));
                 }
+                added.push(name.clone());
             }
-            let total = st
-                .subscribers
-                .get(&sub_id)
-                .map_or(0, SubscriberSlot::total_subscriptions);
-            frames.push(RespValue::Push(vec![
-                RespValue::bulk("psubscribe"),
-                RespValue::bulk(pat),
-                RespValue::integer(total as i64),
-            ]));
+            frames.push(ack_frame(
+                ack,
+                RespValue::bulk(name),
+                st.total_subscriptions(sub_id),
+            ));
         }
-        Ok(frames)
+        drop(st);
+
+        // Deliveries are routed only after every stripe finished its baseline, and before
+        // the confirmation is returned: nothing published after the reply is missed and a
+        // rolled-back subscription never queues messages.
+        let activated = self.await_activation(activations.into_values()).await;
+        let mut st = self.state.write().await;
+        for name in &added {
+            if activated.is_ok() {
+                st.route_membership(kind, sub_id, &scope, name);
+            } else {
+                st.remove_membership(kind, sub_id, &scope, name);
+            }
+        }
+        activated.map(|()| frames)
     }
 
-    /// Unsubscribe `sub_id` from specified glob patterns, or all patterns if `patterns` is empty.
-    pub async fn punsubscribe(
+    async fn remove_subscriptions(
         &self,
+        kind: SubKind,
         sub_id: u64,
-        patterns: &[Bytes],
+        raw: &[Bytes],
     ) -> Result<Vec<RespValue>, RespValue> {
+        let (_, _, ack) = kind.verbs();
         let mut st = self.state.write().await;
         let (scope, targets) = {
             let Some(slot) = st.subscribers.get(&sub_id) else {
                 return Err(RespValue::error("ERR subscriber disconnected"));
             };
-            let targets = if patterns.is_empty() {
-                slot.patterns.iter().cloned().collect::<Vec<_>>()
+            let targets = if raw.is_empty() {
+                slot.names(kind).iter().cloned().collect::<Vec<_>>()
             } else {
-                parse_names(patterns, "pattern")?
+                parse_names(raw, kind.label())?
             };
             (slot.scope.clone(), targets)
         };
-
         if targets.is_empty() {
-            let total = st
-                .subscribers
-                .get(&sub_id)
-                .map_or(0, SubscriberSlot::total_subscriptions);
-            return Ok(vec![RespValue::Push(vec![
-                RespValue::bulk("punsubscribe"),
-                RespValue::Null,
-                RespValue::integer(total as i64),
-            ])]);
+            let total = st.total_subscriptions(sub_id);
+            return Ok(vec![ack_frame(ack, RespValue::Null, total)]);
         }
-
         let mut frames = Vec::with_capacity(targets.len());
-        for pat in targets {
-            let removed = st
-                .subscribers
-                .get_mut(&sub_id)
-                .map(|slot| slot.patterns.remove(&pat))
-                .unwrap_or(false);
-            if removed {
-                st.remove_pattern_membership(sub_id, &scope, &pat);
-            }
-            let total = st
-                .subscribers
-                .get(&sub_id)
-                .map_or(0, SubscriberSlot::total_subscriptions);
-            frames.push(RespValue::Push(vec![
-                RespValue::bulk("punsubscribe"),
-                RespValue::bulk(pat),
-                RespValue::integer(total as i64),
-            ]));
+        for name in targets {
+            st.remove_membership(kind, sub_id, &scope, &name);
+            frames.push(ack_frame(
+                ack,
+                RespValue::bulk(name),
+                st.total_subscriptions(sub_id),
+            ));
         }
         Ok(frames)
+    }
+
+    /// Wait (bounded by `activation_timeout`) until every stripe is `Ready`.
+    async fn await_activation(
+        &self,
+        activations: impl Iterator<Item = watch::Receiver<Activation>>,
+    ) -> Result<(), RespValue> {
+        let wait = async {
+            for mut rx in activations {
+                let state = rx
+                    .wait_for(|a| *a != Activation::Priming)
+                    .await
+                    .map(|a| *a)
+                    .map_err(|_| RespValue::error("ERR pubsub stripe stopped during activation"))?;
+                if let Activation::Failed(err) = state {
+                    return Err(err.into_resp());
+                }
+            }
+            Ok(())
+        };
+        tokio::time::timeout(self.config.activation_timeout, wait)
+            .await
+            .unwrap_or_else(|_| {
+                Err(RespValue::error(
+                    "ERR pubsub subscription activation timed out; retry",
+                ))
+            })
     }
 
     /// Publish a message: validate the complete fan-out row first, then deliver locally
     /// (microsecond fast path) and persist 1 short-TTL row to `_gamja.kvstore.pubsub`
     /// for cross-pod fan-out. A rejected publish never touches subscriber queues.
+    ///
+    /// The payload is copied exactly once into broker-owned compact storage shared by
+    /// every local subscriber queue, so queued frames never retain the caller's (possibly
+    /// much larger) request buffer.
     pub async fn publish(
         &self,
         scope: &PubSubScope,
         channel: &[u8],
-        payload: Bytes,
+        payload: &[u8],
     ) -> Result<i64, RespValue> {
         scope.validate()?;
         let channel_str = parse_single_name(channel, "channel")?;
         let row = PubSubRow::build(
             scope,
             channel_str,
-            &payload,
+            payload,
             self.clock.now_ms(),
             self.allocate_seq(),
             &self.config.pod_id,
         )?;
+        let payload = Bytes::copy_from_slice(payload);
         let delivered = self.deliver_local(scope, channel_str, payload).await;
 
         let table = Arc::clone(&self.table);
@@ -464,6 +369,52 @@ impl PubSubBroker {
         self.deliver_local(scope, channel, payload).await
     }
 
+    pub(crate) fn record_skew_drop(&self) {
+        self.counters.skew_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_activation_failure(&self, err: ActivationError) {
+        if err == ActivationError::WindowOverflow {
+            self.counters
+                .window_overflows
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Steady-state window fault: disconnect every local subscriber routed through
+    /// `(scope, stripe)` with an explicit reason and drop the stripe's poller state.
+    /// No-op if the calling poller was already stopped (its stripe was replaced or idle).
+    pub(crate) async fn reset_stripe(
+        &self,
+        scope: &PubSubScope,
+        stripe: u8,
+        fault: WindowFault,
+        poller_stopped: &AtomicBool,
+    ) {
+        let (counter, reason) = match fault {
+            WindowFault::Overflow => (
+                &self.counters.window_overflows,
+                DisconnectReason::StripeWindowOverflow,
+            ),
+            WindowFault::Gap => (
+                &self.counters.window_gaps,
+                DisconnectReason::StripeWindowGap,
+            ),
+        };
+        let mut st = self.state.write().await;
+        // Pollers are only stopped under this lock, so the check is race-free.
+        if poller_stopped.load(Ordering::Acquire) {
+            return;
+        }
+        counter.fetch_add(1, Ordering::Relaxed);
+        for sub_id in st.stripe_subscribers(scope, stripe) {
+            st.evict_subscriber(sub_id, Some(reason));
+        }
+        if let Some(handle) = st.active_pollers.remove(&(scope.clone(), stripe)) {
+            handle.stop();
+        }
+    }
+
     /// Stop all active background stripe pollers and disconnect all local subscribers.
     pub async fn shutdown(&self) {
         let mut st = self.state.write().await;
@@ -471,7 +422,7 @@ impl PubSubBroker {
             handle.stop();
         }
         for (_, slot) in st.subscribers.drain() {
-            let _ = slot.disconnect_tx.send(true);
+            slot.mark_disconnected(DisconnectReason::Shutdown);
         }
         st.exact_index.clear();
         st.pattern_index.clear();
@@ -487,20 +438,32 @@ impl PubSubBroker {
 
         {
             let st = self.state.read().await;
+            let mut offer = |sub_id: u64, frame: RespValue| {
+                let Some(slot) = st.subscribers.get(&sub_id) else {
+                    return;
+                };
+                if overflowed.contains(&sub_id) {
+                    return;
+                }
+                if slot.try_enqueue(frame) {
+                    delivered += 1;
+                } else {
+                    // Recorded before the registration is removed so a concurrent idle
+                    // release can never hide the eviction from its connection.
+                    slot.mark_disconnected(DisconnectReason::SlowConsumer);
+                    overflowed.push(sub_id);
+                }
+            };
             if let Some(sub_ids) = st.exact_index.get(&(scope.clone(), channel.to_owned())) {
                 for &sub_id in sub_ids {
-                    if let Some(slot) = st.subscribers.get(&sub_id) {
-                        let frame = RespValue::Push(vec![
+                    offer(
+                        sub_id,
+                        RespValue::Push(vec![
                             RespValue::bulk("message"),
                             RespValue::BulkString(ch_bytes.clone()),
                             RespValue::BulkString(payload.clone()),
-                        ]);
-                        if slot.try_enqueue(frame) {
-                            delivered += 1;
-                        } else {
-                            overflowed.push(sub_id);
-                        }
-                    }
+                        ]),
+                    );
                 }
             }
             if let Some(patterns) = st.scope_patterns.get(scope) {
@@ -513,45 +476,45 @@ impl PubSubBroker {
                     };
                     let pat_bytes = Bytes::copy_from_slice(pat.as_bytes());
                     for &sub_id in sub_ids {
-                        if overflowed.contains(&sub_id) {
-                            continue;
-                        }
-                        if let Some(slot) = st.subscribers.get(&sub_id) {
-                            let frame = RespValue::Push(vec![
+                        offer(
+                            sub_id,
+                            RespValue::Push(vec![
                                 RespValue::bulk("pmessage"),
                                 RespValue::BulkString(pat_bytes.clone()),
                                 RespValue::BulkString(ch_bytes.clone()),
                                 RespValue::BulkString(payload.clone()),
-                            ]);
-                            if slot.try_enqueue(frame) {
-                                delivered += 1;
-                            } else {
-                                overflowed.push(sub_id);
-                            }
-                        }
+                            ]),
+                        );
                     }
                 }
             }
         }
 
         if !overflowed.is_empty() {
+            self.counters
+                .slow_consumer_evictions
+                .fetch_add(overflowed.len() as u64, Ordering::Relaxed);
             let mut st = self.state.write().await;
             for sub_id in overflowed {
-                st.evict_subscriber(sub_id, true);
+                st.evict_subscriber(sub_id, Some(DisconnectReason::SlowConsumer));
             }
         }
         delivered
     }
 
+    /// Return the activation receiver of `(scope, stripe)`, spawning a fresh poller (whose
+    /// first cycle is the baseline) if none is running or the previous one failed.
     fn ensure_stripe_poller(
         self: &Arc<Self>,
         st: &mut BrokerState,
         scope: &PubSubScope,
         stripe: u8,
-    ) {
+    ) -> watch::Receiver<Activation> {
         let key = (scope.clone(), stripe);
-        if st.active_pollers.contains_key(&key) {
-            return;
+        if let Some(handle) = st.active_pollers.get(&key)
+            && !handle.failed()
+        {
+            return handle.activation();
         }
         let handle = spawn_stripe_poller(StripePollerSpec {
             broker: Arc::downgrade(self),
@@ -566,7 +529,11 @@ impl PubSubBroker {
             poll_counter: Arc::clone(&self.ddb_polls),
             query_permits: Arc::clone(&self.query_permits),
         });
-        st.active_pollers.insert(key, handle);
+        let activation = handle.activation();
+        if let Some(previous) = st.active_pollers.insert(key, handle) {
+            previous.stop();
+        }
+        activation
     }
 
     fn allocate_seq(&self) -> u32 {
@@ -577,6 +544,14 @@ impl PubSubBroker {
             }
         }
     }
+}
+
+fn ack_frame(kind: &'static str, name: RespValue, total: usize) -> RespValue {
+    RespValue::Push(vec![
+        RespValue::bulk(kind),
+        name,
+        RespValue::integer(total as i64),
+    ])
 }
 
 fn parse_names(raw: &[Bytes], label: &str) -> Result<Vec<String>, RespValue> {
