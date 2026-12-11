@@ -6,10 +6,12 @@ use serde_json::{Map, Number, Value};
 
 const MAX_YAML_LINES: usize = 8_192;
 const MAX_YAML_DEPTH: usize = 32;
-/// YAML 1.2.2 §8.2.2 caps implicit mapping keys at 1024 characters, while
-/// libyaml-based consumers enforce the 1024-unit limit in UTF-8 bytes.
-/// Enforcing 1024 UTF-8 bytes satisfies both since `str::len() >= chars().count()`.
-const MAX_IMPLICIT_KEY_BYTES: usize = 1024;
+/// YAML 1.2.2 §8.2.2 limits implicit mapping keys to 1024 Unicode characters.
+const MAX_IMPLICIT_KEY_CHARS: usize = 1024;
+/// libyaml-based consumers enforce the 1024-unit implicit key limit in UTF-8 bytes.
+/// The emitter switches to explicit `? key` form above this byte cutoff so emitted
+/// YAML remains accepted by both YAML 1.2.2 and libyaml parsers.
+const MAX_EMITTED_IMPLICIT_KEY_BYTES: usize = 1024;
 
 /// Parse either JSON or standard declarative YAML into [`serde_json::Value`].
 pub fn parse_json_or_yaml(raw: &str) -> Result<Value> {
@@ -288,9 +290,9 @@ fn split_key_value(line: &str) -> Result<Option<(String, Option<&str>)>> {
             let after = &line[i + 1..];
             if after.is_empty() || after.starts_with(' ') {
                 let raw_key = line[..i].trim();
-                if raw_key.len() > MAX_IMPLICIT_KEY_BYTES {
+                if raw_key.chars().count() > MAX_IMPLICIT_KEY_CHARS {
                     return Err(Error::InvalidArgument(
-                        "YAML implicit mapping key exceeds 1024 UTF-8 bytes".into(),
+                        "YAML implicit mapping key exceeds 1024 characters".into(),
                     ));
                 }
                 let Some(key) = unquote_key(raw_key) else {
@@ -396,7 +398,7 @@ fn emit_node(value: &Value, indent: usize, out: &mut String) {
             for key in keys {
                 encoded_key.clear();
                 emit_quoted(key, &mut encoded_key);
-                if encoded_key.len() > MAX_IMPLICIT_KEY_BYTES {
+                if encoded_key.len() > MAX_EMITTED_IMPLICIT_KEY_BYTES {
                     out.push_str(&padding);
                     out.push_str("? ");
                     out.push_str(&encoded_key);
@@ -506,16 +508,20 @@ mod emitter_tests {
 
     #[test]
     fn emits_explicit_keys_above_yaml_implicit_key_limit() {
-        let exact_implicit = "a".repeat(MAX_IMPLICIT_KEY_BYTES - 2);
-        let over_by_one = "b".repeat(MAX_IMPLICIT_KEY_BYTES - 1);
+        let exact_implicit = "a".repeat(MAX_IMPLICIT_KEY_CHARS - 2);
+        let over_by_one = "b".repeat(MAX_IMPLICIT_KEY_CHARS - 1);
         // 171 ASCII control chars encode as `\u0001` (6 bytes each) + 2 quotes = 1028 > 1024.
         let heavily_escaped = "\u{0001}".repeat(171);
         // 340 3-byte UTF-8 chars + 2 quotes = 1022 UTF-8 bytes <= 1024 (stays implicit).
         let multibyte_implicit = "한".repeat(340);
-        // 341 3-byte UTF-8 chars + 2 quotes = 1025 UTF-8 bytes > 1024 (explicit for libyaml compatibility).
+        // 341 3-byte UTF-8 chars + 2 quotes = 1025 UTF-8 bytes > 1024, but only 343 Unicode
+        // chars <= 1024: emitter uses explicit form for libyaml compatibility while the
+        // shared parser keeps accepting implicit form per YAML 1.2.2 §8.2.2.
         let multibyte_over_bytes = "한".repeat(341);
-        // 1023 multi-byte chars exceed both the 1024-char and 1024-byte limits.
-        let multibyte_explicit = "한".repeat(MAX_IMPLICIT_KEY_BYTES - 1);
+        // 1022 multi-byte chars + 2 quotes = 1024 Unicode chars (exact parser char limit).
+        let multibyte_exact_chars = "한".repeat(MAX_IMPLICIT_KEY_CHARS - 2);
+        // 1023 multi-byte chars + 2 quotes = 1025 Unicode chars (exceeds both limits).
+        let multibyte_explicit = "한".repeat(MAX_IMPLICIT_KEY_CHARS - 1);
 
         let mut nested = Map::new();
         nested.insert(over_by_one.clone(), json!({"inner": [1, {"k": "v"}]}));
@@ -545,12 +551,73 @@ mod emitter_tests {
         // Deterministic ordering and round-trip through our YAML parser.
         assert_eq!(parse_json_or_yaml(&yaml).unwrap(), doc);
 
-        // Both our parser and the independent libyaml consumer reject >1024-byte implicit keys.
-        for over_key in [&over_by_one, &multibyte_over_bytes] {
-            let invalid_implicit = format!("\"{over_key}\": \"v\"\n");
+        // Parser enforces YAML 1.2.2's 1024-character limit: >1024 chars is rejected.
+        for over_chars_key in [&over_by_one, &multibyte_explicit] {
+            let invalid_implicit = format!("\"{over_chars_key}\": \"v\"\n");
             assert!(parse_json_or_yaml(&invalid_implicit).is_err());
             assert!(parse_with_independent_yaml_consumer(&invalid_implicit).is_err());
         }
+
+        // Parser accepts valid <=1024-character multibyte implicit keys even above 1024 UTF-8 bytes,
+        // while the emitted explicit form is accepted by the independent libyaml consumer.
+        let multibyte_doc = json!({ multibyte_over_bytes.clone(): "over-bytes" });
+        let multibyte_implicit_yaml = format!("\"{multibyte_over_bytes}\": \"over-bytes\"\n");
+        assert_eq!(
+            parse_json_or_yaml(&multibyte_implicit_yaml).unwrap(),
+            multibyte_doc
+        );
+        let multibyte_emitted = emit_yaml(&multibyte_doc);
+        assert_eq!(
+            multibyte_emitted,
+            format!("? \"{multibyte_over_bytes}\"\n: \"over-bytes\"\n")
+        );
+        assert_eq!(
+            parse_with_independent_yaml_consumer(&multibyte_emitted)
+                .expect("independent YAML consumer rejected emitted explicit multibyte key"),
+            multibyte_doc
+        );
+        let exact_chars_yaml = format!("\"{multibyte_exact_chars}\": \"at-char-limit\"\n");
+        assert_eq!(
+            parse_json_or_yaml(&exact_chars_yaml).unwrap(),
+            json!({ multibyte_exact_chars: "at-char-limit" })
+        );
+
+        // AuthzManifest::parse accepts the 341x"한" implicit key inside an inline policy mapping.
+        let manifest_yaml = format!(
+            concat!(
+                "roles:\n",
+                "  - name: runner\n",
+                "    trust_policy:\n",
+                "      Version: \"2012-10-17\"\n",
+                "      Statement:\n",
+                "        - Effect: Allow\n",
+                "          Principal: \"*\"\n",
+                "          Action: \"sts:AssumeRole\"\n",
+                "    inline_policy:\n",
+                "      Version: \"2012-10-17\"\n",
+                "      Statement:\n",
+                "        - Effect: Allow\n",
+                "          Action: \"{action}\"\n",
+                "          Resource: \"arn:gamja:s3:::bucket/*\"\n",
+                "          Condition:\n",
+                "            StringEquals:\n",
+                "              \"{key}\": \"ok\"\n",
+            ),
+            action = crate::iam_actions::s3::GET_OBJECT,
+            key = multibyte_over_bytes
+        );
+        let manifest = crate::authz::AuthzManifest::parse(&manifest_yaml)
+            .expect("AuthzManifest::parse rejected valid multibyte implicit key");
+        assert_eq!(manifest.roles.len(), 1);
+        let Some(crate::authz::PolicyDocInput::Object(inline_policy)) =
+            &manifest.roles[0].inline_policy
+        else {
+            panic!("expected inline_policy object");
+        };
+        assert_eq!(
+            inline_policy["Statement"][0]["Condition"]["StringEquals"][&multibyte_over_bytes],
+            json!("ok")
+        );
 
         // Independent in-repo YAML parser must accept the boundary fixture and match `doc`.
         let parsed = parse_with_independent_yaml_consumer(&yaml)
