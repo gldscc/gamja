@@ -1,20 +1,23 @@
 use super::*;
-use crate::{auto_rag::store::idx_key, engine::TableEngine};
+use crate::{
+    auto_rag::{schema::resolve_table_attrs, store::idx_key},
+    engine::TableEngine,
+};
 use contracts::{
     auto_rag::{AUTO_RAG_IDX_PREFIX, CreateAutoRagPolicyReq},
     table::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        BatchWriteTableOps, CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq,
-        GetItemResp, MAX_BATCH_WRITE_ITEMS, MAX_TRANSACT_WRITE_ITEMS, PartitionDirectoryPort,
-        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        TableId, TableMetricsSnapshot, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-        UpdateItemResp,
+        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteOp, BatchWriteReq,
+        BatchWriteResp, BatchWriteTableOps, CommitTransactReq, DeleteItemReq, DeleteItemResp,
+        GetItemReq, GetItemResp, KeyScalar, MAX_BATCH_WRITE_ITEMS, MAX_TRANSACT_WRITE_ITEMS,
+        PartitionDirectoryPort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
+        QueryReq, QueryResp, TableId, TableKey, TableMetricsSnapshot, TransactWriteReq,
+        TransactWriteResp, UpdateItemReq, UpdateItemResp,
     },
     test_support::MemTable,
 };
 use model::{Result, cdc::FastCdcParams};
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 use volume::{Limits, Store, device::Group};
 
 #[test]
@@ -262,6 +265,120 @@ fn exact_chunk_request<'a>(
         prev_record: None,
         now_ms: 1_700_000_001_000,
     }
+}
+
+#[test]
+fn chunk_write_plan_preserves_put_delete_and_record_keys() -> Result<()> {
+    let policy = test_policy()?;
+    let req = exact_chunk_request(&policy, &[]);
+    let schema = default_rag_table_schema(TableId(910), &policy)?;
+    let attrs = resolve_table_attrs(&schema, &policy)?;
+    let pk = object_partition_key(req.bucket, req.object_key);
+    let plan = |texts: &[&str]| {
+        texts
+            .iter()
+            .map(|&text| PlannedChunk {
+                text: text.into(),
+                chunk_hash: text.into(),
+                source_chunk_hash: text.into(),
+                cached_emb: None,
+            })
+            .collect()
+    };
+
+    for (old, new, puts, deletes) in [
+        (
+            &["a", "b", "c", "d"][..],
+            &["a", "x"][..],
+            &[1][..],
+            &[2, 3][..],
+        ),
+        (&["a", "b"], &["a", "x", "c"], &[1, 2], &[]),
+        (&["a", "b"], &["a", "x"], &[1], &[]),
+        (&["a", "b"], &["a", "b"], &[], &[]),
+        (&["a", "b"], &[], &[], &[0, 1]),
+        (&[], &["a", "b"], &[0, 1], &[]),
+        (&[], &[], &[], &[]),
+    ] {
+        let (old_ops, _, _) =
+            batch::build_chunk_write_ops(&req, &attrs, &pk, plan(old), BTreeMap::new());
+        let by_sk = old_ops
+            .into_iter()
+            .map(|op| {
+                let BatchWriteOp::Put(item) = op else {
+                    panic!("an initial plan must contain only puts");
+                };
+                let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
+                    panic!("a planned item must have a string sort key");
+                };
+                (sk.clone(), item)
+            })
+            .collect();
+
+        let (ops, keys, indexed) =
+            batch::build_chunk_write_ops(&req, &attrs, &pk, plan(new), by_sk);
+        let (new_ops, _, _) =
+            batch::build_chunk_write_ops(&req, &attrs, &pk, plan(new), BTreeMap::new());
+        let mut expected_ops: Vec<_> = puts.iter().map(|&slot| new_ops[slot].clone()).collect();
+        expected_ops.extend(deletes.iter().map(|&slot| {
+            BatchWriteOp::Delete(TableKey {
+                pk: KeyScalar::String(pk.clone()),
+                sk: Some(KeyScalar::String(chunk_sort_key(slot))),
+            })
+        }));
+        let expected_keys: Vec<_> = (0..new.len())
+            .map(|slot| (pk.clone(), chunk_sort_key(slot)))
+            .collect();
+
+        assert_eq!(ops, expected_ops, "{old:?} -> {new:?}");
+        assert_eq!(keys, expected_keys, "{old:?} -> {new:?}");
+        assert_eq!(indexed, puts.len() as u64, "{old:?} -> {new:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn index_object_retries_unprocessed_stale_slot_delete() -> Result<()> {
+    let policy = test_policy()?;
+    let chunks = exact_chunks(3);
+    let req = exact_chunk_request(&policy, &chunks);
+    let target = PartialAckTarget::new(&policy, Some(2))?;
+    let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::new(2048, 4096, 8192));
+    let first = indexer.index_object(req)?;
+    let shrink = IndexObjectRequest {
+        exact_source_chunks: Some(&chunks[..1]),
+        prev_record: Some(&first.record),
+        ..req
+    };
+
+    let err = indexer
+        .index_object(shrink)
+        .expect_err("a stale slot left behind must prevent publishing the new record");
+    assert!(
+        err.to_string().contains("1 unprocessed operations"),
+        "{err}"
+    );
+    assert_eq!(target.chunk_count(&req)?, 2);
+
+    let recovered = indexer.index_object(shrink)?;
+    assert_eq!(recovered.indexed_chunks, 0);
+    assert_eq!(
+        recovered.record.chunk_item_keys,
+        first.record.chunk_item_keys[..1]
+    );
+    let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
+    let attrs = resolve_table_attrs(&schema, &policy)?;
+    let pk = object_partition_key(req.bucket, req.object_key);
+    let items = batch::query_object_items(&target, &schema, &pk)?;
+    let [retained] = items.as_slice() else {
+        panic!("only the retained slot should exist after retry");
+    };
+    assert_eq!(
+        retained.get(&attrs.sk_attr),
+        Some(&AttributeValue::S(chunk_sort_key(0)))
+    );
+    assert_eq!(*target.batch_sizes.lock(), vec![3, 2, 1]);
+    Ok(())
 }
 
 #[test]

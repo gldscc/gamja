@@ -136,7 +136,7 @@ pub(super) fn build_chunk_write_ops(
     attrs: &ResolvedRagTableAttrs,
     pk: &str,
     planned: Vec<PlannedChunk>,
-    by_sk: BTreeMap<String, Item>,
+    mut by_sk: BTreeMap<String, Item>,
 ) -> (Vec<BatchWriteOp>, Vec<(String, String)>, u64) {
     let mut ops: Vec<BatchWriteOp> = Vec::new();
     let mut chunk_item_keys: Vec<(String, String)> = Vec::with_capacity(planned.len());
@@ -145,7 +145,7 @@ pub(super) fn build_chunk_write_ops(
     for (idx, chunk) in planned.into_iter().enumerate() {
         let sk = chunk_sort_key(idx);
         let item = build_chunk_item(req, attrs, pk, &sk, idx, chunk);
-        let unchanged_at_slot = by_sk.get(&sk).is_some_and(|old| old == &item);
+        let unchanged_at_slot = by_sk.remove(&sk).is_some_and(|old| old == item);
         chunk_item_keys.push((pk.to_owned(), sk));
         if !unchanged_at_slot {
             ops.push(BatchWriteOp::Put(item));
@@ -153,14 +153,13 @@ pub(super) fn build_chunk_write_ops(
         }
     }
 
-    for (old_sk, _) in by_sk {
-        if !chunk_item_keys.iter().any(|(_, k)| k == &old_sk) {
-            ops.push(BatchWriteOp::Delete(TableKey {
-                pk: KeyScalar::String(pk.to_owned()),
-                sk: Some(KeyScalar::String(old_sk)),
-            }));
-        }
-    }
+    // Every remaining row is outside the new plan.
+    ops.extend(by_sk.into_keys().map(|sk| {
+        BatchWriteOp::Delete(TableKey {
+            pk: KeyScalar::String(pk.to_owned()),
+            sk: Some(KeyScalar::String(sk)),
+        })
+    }));
     (ops, chunk_item_keys, indexed_chunks)
 }
 
