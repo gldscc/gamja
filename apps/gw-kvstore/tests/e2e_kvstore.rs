@@ -582,7 +582,11 @@ async fn e2e_same_pod_and_cross_pod_pubsub_and_slow_subscriber_oom_guard() {
 #[test]
 fn unit_config_tls_and_preauth_memory_budget() {
     // 1. Non-loopback Direct plaintext mode fails closed.
-    let mut cfg = KvGatewayConfig::default();
+    let mut cfg = KvGatewayConfig {
+        public_endpoint_host: "127.0.0.1".into(),
+        public_endpoint_port: 6379,
+        ..Default::default()
+    };
     cfg.tls.mode = KvTlsMode::Direct;
     cfg.bind = "0.0.0.0:6379".parse().unwrap();
     assert!(cfg.validate().is_err());

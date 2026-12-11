@@ -214,6 +214,12 @@ impl InMemoryTablePort {
             {
                 let attr = inner.trim();
                 existing.and_then(|i| i.get(attr)).is_none()
+            } else if let Some(inner) = clause
+                .strip_prefix("attribute_exists(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                let attr = inner.trim();
+                existing.and_then(|i| i.get(attr)).is_some()
             } else if let Some((attr, val_placeholder)) = clause.split_once('=') {
                 let attr = attr.trim();
                 let val_placeholder = val_placeholder.trim();
@@ -269,8 +275,12 @@ impl TablePort for InMemoryTablePort {
         if let Some(cond) = &req.condition {
             Self::check_condition(guard.get(&key), cond)?;
         }
-        guard.remove(&key);
-        Ok(DeleteItemResp { attributes: None })
+        let removed = guard.remove(&key);
+        let attributes = match req.return_values {
+            contracts::table::ReturnValues::AllOld => removed,
+            _ => None,
+        };
+        Ok(DeleteItemResp { attributes })
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {

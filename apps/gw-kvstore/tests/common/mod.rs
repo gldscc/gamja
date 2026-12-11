@@ -44,8 +44,8 @@ use std::{collections::BTreeMap, net::SocketAddr, path::PathBuf, sync::Arc, time
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
-    task::JoinHandle,
+    net::{TcpListener, TcpStream},
+    task::{JoinHandle, JoinSet},
 };
 use tokio_rustls::TlsConnector;
 use transport::{
@@ -155,6 +155,41 @@ impl MockOidcIdp {
     }
 }
 
+/// Local stand-in for the shared Edge TCP endpoint. It binds independently of
+/// either gateway pod, forwarding client TLS unchanged to the test TLS listener.
+struct PublicRespEndpoint {
+    addr: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+impl Drop for PublicRespEndpoint {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl PublicRespEndpoint {
+    fn start(listener: TcpListener, upstream: SocketAddr) -> Self {
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                    (mut client, _) = streaming::net::accept_resilient(&listener), if connections.len() < 16 => {
+                        connections.spawn(async move {
+                            if let Ok(mut server) = TcpStream::connect(upstream).await {
+                                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        Self { addr, task }
+    }
+}
+
 /// Live 2-pod stateless `gamja-gw-kvstore` stack backed by a `K = 4` multi-shard `gamja-agent`.
 pub struct LiveKvStoreStack {
     pub _dir: TempDir,
@@ -162,6 +197,7 @@ pub struct LiveKvStoreStack {
     pub agent: AgentNode,
     pub pod_a: KvGatewayNode,
     pub pod_b: KvGatewayNode,
+    public_resp: PublicRespEndpoint,
     pub id_pool: AgentPool,
     pub gw_pool: AgentPool,
     pub id_authority: Arc<Authority>,
@@ -266,9 +302,15 @@ impl LiveKvStoreStack {
         let (wrong_role_cert_pem, wrong_role_key_pem) =
             sign_leaf(&ca, now, 23, PeerRole::GatewayS3, "wrong-role", "127.0.0.1");
 
+        let public_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let public_addr = public_listener.local_addr().unwrap();
+
         // Pod A: ServerTls mode (:6379 TLS + :9090 probes).
         let mut cfg_a = KvGatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
+            api_bind: "127.0.0.1:0".parse().unwrap(),
+            public_endpoint_host: public_addr.ip().to_string(),
+            public_endpoint_port: public_addr.port(),
             metrics_bind: Some("127.0.0.1:0".parse().unwrap()),
             region: "us-east-1".into(),
             cluster: "default".into(),
@@ -293,6 +335,9 @@ impl LiveKvStoreStack {
         // Pod B: EdgeMtls mode (:6379 mTLS behind edge).
         let mut cfg_b = KvGatewayConfig {
             bind: "127.0.0.1:0".parse().unwrap(),
+            api_bind: "127.0.0.1:0".parse().unwrap(),
+            public_endpoint_host: public_addr.ip().to_string(),
+            public_endpoint_port: public_addr.port(),
             metrics_bind: None,
             region: "us-east-1".into(),
             cluster: "default".into(),
@@ -313,6 +358,7 @@ impl LiveKvStoreStack {
         cfg_b.auth.allow_insecure_loopback = true;
         tune(&mut cfg_b);
         let pod_b = KvGatewayNode::start(cfg_b).await.unwrap();
+        let public_resp = PublicRespEndpoint::start(public_listener, pod_a.resp_addr());
 
         let stack = Self {
             _dir: dir,
@@ -320,6 +366,7 @@ impl LiveKvStoreStack {
             agent,
             pod_a,
             pod_b,
+            public_resp,
             id_pool,
             gw_pool,
             id_authority,
@@ -409,6 +456,10 @@ impl LiveKvStoreStack {
         total
     }
 
+    pub fn public_resp_addr(&self) -> SocketAddr {
+        self.public_resp.addr
+    }
+
     pub async fn connect_pod_a_tls(
         &self,
     ) -> RespTestClient<tokio_rustls::client::TlsStream<TcpStream>> {
@@ -432,6 +483,7 @@ impl LiveKvStoreStack {
             .quiesce(Duration::from_secs(2))
             .await
             .unwrap();
+        drop(self.public_resp);
         self.pod_a.shutdown().await.unwrap();
         self.pod_b.shutdown().await.unwrap();
         drop(self.id_pool);

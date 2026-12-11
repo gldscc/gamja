@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod control_api;
 pub mod gateway;
 pub mod resp_server;
 pub mod tls;

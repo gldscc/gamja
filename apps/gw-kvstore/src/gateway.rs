@@ -2,7 +2,8 @@
 
 use crate::{
     auth::{KvAuthVerifier, KvAuthVerifierConfig},
-    config::KvGatewayConfig,
+    config::{KvGatewayConfig, KvTlsMode},
+    control_api::{ControlApiApp, ControlApiConfig, serve_control_api},
     resp_server::{PreAuthMemoryBudget, RespServer, RespServerLimits, serve_resp},
     tls::resolve_tls_acceptor,
 };
@@ -11,12 +12,16 @@ use gateway_kit::{
     ExtraMetricsProvider, GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
     open_gateway_authority, remaining_drain, start_gateway_metrics_with_extra,
 };
-use kvstore::{KvEngine, PubSubBroker, PubSubConfig};
+use kvstore::{KvEngine, KvstoreControlStore, PubSubBroker, PubSubConfig};
 use model::{Error, Result, time::SystemClock};
 use std::{
+    future::{Future, ready as immediately_ready},
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -31,6 +36,7 @@ const COMPONENT: &str = "gamja-gw-kvstore";
 /// Running stateless `gamja-gw-kvstore` server handle.
 pub struct KvGatewayNode {
     resp_addr: SocketAddr,
+    api_addr: SocketAddr,
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
@@ -56,7 +62,7 @@ impl KvGatewayNode {
             bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
-        let tls_acceptor = resolve_tls_acceptor(&config.tls, cluster_tls)?;
+        let tls_acceptor = resolve_tls_acceptor(&config.tls, cluster_tls.clone())?;
 
         let platform_tables = pool.platform_tables();
         let table_ids = tokio::task::spawn_blocking({
@@ -67,8 +73,8 @@ impl KvGatewayNode {
         .map_err(|_| {
             Error::ResourceExhausted("kvstore platform table bootstrap failed".into())
         })??;
-        let (data_table_id, pubsub_table_id) = match table_ids.as_slice() {
-            [data_id, pubsub_id, _clusters_id] => (*data_id, *pubsub_id),
+        let (data_table_id, pubsub_table_id, clusters_table_id) = match table_ids.as_slice() {
+            [data_id, pubsub_id, clusters_id] => (*data_id, *pubsub_id, *clusters_id),
             _ => {
                 return Err(Error::backend_message(
                     "unexpected kvstore platform table id count",
@@ -101,7 +107,13 @@ impl KvGatewayNode {
             .unwrap_or_else(generate_pod_id);
         let mut pubsub_cfg = PubSubConfig::new(pod_id, pubsub_table_id);
         pubsub_cfg.poll_interval = Duration::from_millis(config.pubsub_poll_interval_ms);
-        let pubsub = PubSubBroker::new(pubsub_cfg, table_port, clock);
+        let pubsub = PubSubBroker::new(pubsub_cfg, Arc::clone(&table_port), clock.clone());
+        let control_store = Arc::new(KvstoreControlStore::new(
+            clusters_table_id,
+            table_port,
+            clock,
+            config.public_endpoint()?,
+        ));
 
         let auth_verifier = Arc::new(KvAuthVerifier::new(
             KvAuthVerifierConfig {
@@ -134,36 +146,87 @@ impl KvGatewayNode {
 
         let listener = TcpListener::bind(config.bind).await?;
         let resp_addr = listener.local_addr()?;
+        let api_listener = TcpListener::bind(config.api_bind).await?;
+        let api_addr = api_listener.local_addr()?;
+
+        let control_app = ControlApiApp::new(
+            control_store,
+            Arc::clone(&authority),
+            Arc::clone(&sync_tracker),
+            ControlApiConfig {
+                region: config.region.clone(),
+                role_claim: config.authz.role_claim.clone(),
+                max_clock_skew_secs: config.max_clock_skew_seconds,
+                max_active_requests: config.max_connections,
+                default_tls_enabled: config.tls.mode != KvTlsMode::Direct,
+            },
+        );
 
         let (stop, stopping) = watch::channel(false);
         let (exited_tx, exited) = oneshot::channel();
+        let (started_tx, started) = oneshot::channel();
+        let max_conns = config.max_connections;
+        let drain = Duration::from_secs(config.drain_timeout_seconds);
+        let header_timeout = Duration::from_secs(config.handshake_timeout_seconds);
+        // Bind all listeners and probes before publishing readiness. No
+        // detached listener task is left running if the metrics bind fails.
+        let ready = Arc::new(AtomicBool::new(false));
+        let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
+            config.metrics_bind,
+            Arc::clone(&ready),
+            pool.clone(),
+            Some(pubsub_metrics(Arc::clone(&pubsub))),
+        )?;
+        let listener_stop = stop.clone();
+        let listener_ready = ready.clone();
+        let task = tokio::spawn(async move {
+            let resp_fut = serve_resp(listener, resp_server, max_conns, drain, stopping.clone());
+            let api_fut = serve_control_api(
+                api_listener,
+                cluster_tls,
+                control_app,
+                max_conns,
+                header_timeout,
+                drain,
+                stopping,
+            );
+            supervise_listeners(
+                resp_fut,
+                api_fut,
+                listener_stop,
+                listener_ready,
+                started_tx,
+                exited_tx,
+            )
+            .await
+        });
+        let startup = started.await.unwrap_or_else(|_| {
+            Err(Error::backend_message(
+                "KVStore listener task failed during startup",
+            ))
+        });
+        if let Err(err) = startup {
+            let _ = task.await;
+            pubsub.shutdown().await;
+            let _ = authority.quiesce(drain).await;
+            let mut failure = Some(err);
+            gateway_kit::shutdown_runtime_async(Some(bootstrap_handle), metrics, &mut failure)
+                .await;
+            return Err(failure
+                .unwrap_or_else(|| Error::backend_message("KVStore listener startup failed")));
+        }
         let sync_task = Some(gateway_kit::security::spawn_authority_security_sync(
             COMPONENT,
             stop.subscribe(),
             sync_tracker,
-            pool.clone(),
+            pool,
             Arc::clone(&authority),
             auth::Authority::replace_quarantine_list,
         ));
 
-        let max_conns = config.max_connections;
-        let drain = Duration::from_secs(config.drain_timeout_seconds);
-        let task = tokio::spawn(async move {
-            let res = serve_resp(listener, resp_server, max_conns, drain, stopping).await;
-            let _ = exited_tx.send(());
-            res
-        });
-
-        let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
-            config.metrics_bind,
-            Arc::clone(&ready),
-            pool,
-            Some(pubsub_metrics(Arc::clone(&pubsub))),
-        )?;
-
         Ok(Self {
             resp_addr,
+            api_addr,
             metrics_addr,
             drain_timeout: drain,
             ready,
@@ -181,6 +244,10 @@ impl KvGatewayNode {
 
     pub fn resp_addr(&self) -> SocketAddr {
         self.resp_addr
+    }
+
+    pub fn api_addr(&self) -> SocketAddr {
+        self.api_addr
     }
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
@@ -237,6 +304,78 @@ impl KvGatewayNode {
     }
 }
 
+/// Dropping the listener supervisor (including on a panic or cancellation)
+/// always clears readiness and signals any remaining background work.
+struct ListenerExit {
+    stop: watch::Sender<bool>,
+    ready: Arc<AtomicBool>,
+    exited: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for ListenerExit {
+    fn drop(&mut self) {
+        self.ready.store(false, Ordering::Release);
+        self.stop.send_replace(true);
+        if let Some(exited) = self.exited.take() {
+            let _ = exited.send(());
+        }
+    }
+}
+
+async fn supervise_listeners(
+    resp: impl Future<Output = Result<()>>,
+    api: impl Future<Output = Result<()>>,
+    stop: watch::Sender<bool>,
+    ready: Arc<AtomicBool>,
+    started: oneshot::Sender<Result<()>>,
+    exited: oneshot::Sender<()>,
+) -> Result<()> {
+    let lifecycle = ListenerExit {
+        stop,
+        ready,
+        exited: Some(exited),
+    };
+    tokio::pin!(resp, api);
+
+    // Poll both listener startup paths before declaring the gateway ready.
+    // Startup checks (e.g. control HTTP's mTLS/loopback check) run before
+    // their accept loops first yield.
+    let early_exit = tokio::select! {
+        biased;
+        result = &mut resp => Some((true, result)),
+        result = &mut api => Some((false, result)),
+        () = immediately_ready(()) => None,
+    };
+    let (resp_first, first_result) = if let Some((resp_first, result)) = early_exit {
+        let error = result
+            .err()
+            .unwrap_or_else(|| Error::backend_message("KVStore listener exited during startup"));
+        let _ = started.send(Err(error.duplicate()));
+        (resp_first, Err(error))
+    } else {
+        lifecycle.ready.store(true, Ordering::Release);
+        let _ = started.send(Ok(()));
+        tokio::select! {
+            result = &mut resp => (true, result),
+            result = &mut api => (false, result),
+        }
+    };
+
+    let unexpected = !*lifecycle.stop.borrow();
+    lifecycle.ready.store(false, Ordering::Release);
+    lifecycle.stop.send_replace(true);
+    // Both listeners implement bounded graceful connection draining using the
+    // same watch channel. Await only the surviving listener.
+    let sibling_result = if resp_first { api.await } else { resp.await };
+    first_result.and(sibling_result)?;
+    if unexpected {
+        return Err(Error::backend_message(
+            "KVStore listener exited unexpectedly",
+        ));
+    }
+    Ok(())
+}
+
 fn generate_pod_id() -> String {
     let mut rand = [0u8; 8];
     let _ = getrandom::fill(&mut rand);
@@ -278,4 +417,90 @@ fn pubsub_metrics(pubsub: Arc<PubSubBroker>) -> ExtraMetricsProvider {
         }
         out
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn listener_startup_failure_never_publishes_ready() {
+        let (stop, mut stopping) = watch::channel(false);
+        let ready = Arc::new(AtomicBool::new(false));
+        let (started_tx, started) = oneshot::channel();
+        let (exited_tx, exited) = oneshot::channel();
+        let result = supervise_listeners(
+            async move {
+                stopping.changed().await.map_err(Error::backend)?;
+                assert!(*stopping.borrow());
+                Ok(())
+            },
+            async { Err(Error::InvalidArgument("injected API startup error".into())) },
+            stop.clone(),
+            ready.clone(),
+            started_tx,
+            exited_tx,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(matches!(started.await, Ok(Err(_))));
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(*stop.borrow());
+        assert!(exited.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn either_listener_exit_clears_readiness_and_drains_the_sibling() {
+        for (resp_fails, clean_exit) in [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let (stop, stopping) = watch::channel(false);
+            let ready = Arc::new(AtomicBool::new(false));
+            let (started_tx, started) = oneshot::channel();
+            let (exited_tx, exited) = oneshot::channel();
+            let (fail_tx, fail_rx) = oneshot::channel();
+            let failure = async move {
+                let _ = fail_rx.await;
+                if clean_exit {
+                    Ok(())
+                } else {
+                    Err(Error::backend_message("injected listener failure"))
+                }
+            };
+            let sibling = async move {
+                let mut stopping = stopping;
+                stopping.changed().await.map_err(Error::backend)?;
+                assert!(*stopping.borrow());
+                Ok(())
+            };
+            let task = if resp_fails {
+                tokio::spawn(supervise_listeners(
+                    failure,
+                    sibling,
+                    stop.clone(),
+                    ready.clone(),
+                    started_tx,
+                    exited_tx,
+                ))
+            } else {
+                tokio::spawn(supervise_listeners(
+                    sibling,
+                    failure,
+                    stop.clone(),
+                    ready.clone(),
+                    started_tx,
+                    exited_tx,
+                ))
+            };
+            assert!(matches!(started.await, Ok(Ok(()))));
+            assert!(ready.load(Ordering::Acquire));
+            assert!(fail_tx.send(()).is_ok());
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(1), exited).await,
+                Ok(Ok(()))
+            ));
+            assert!(!ready.load(Ordering::Acquire));
+            assert!(*stop.borrow());
+            assert!(matches!(task.await, Ok(Err(_))));
+        }
+    }
 }
