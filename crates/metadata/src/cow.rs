@@ -7,8 +7,9 @@
 
 use crate::{MetadataStore, format::OperationRecord};
 use contracts::branch_cow::{
-    BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, HistoryChangeKind, branch_hist_pair_keys,
-    branch_obj_key, branch_ts_key, encode_live_overlay_value, encode_object_preimage_bytes, pins,
+    BRANCH_MAIN_LAST_GEN, BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, HistoryChangeKind,
+    branch_hist_pair_keys, branch_obj_key, branch_ts_key, encode_live_overlay_value,
+    encode_object_preimage_bytes, pins,
 };
 use model::{DatasetId, Error, PreparedReceipt, Result, binary, time::now_ms};
 
@@ -46,15 +47,14 @@ impl ObjectPreimage {
     }
 }
 
-/// Check whether history pins require native object COW.
+/// Check whether live pins or recorded timestamps require native object COW.
 pub(crate) fn has_branch_history_demand_snapshot(snapshot: &volume::Snapshot) -> Result<bool> {
-    if snapshot.may_contain_prefix(BRANCH_PIN_PREFIX)
-        && !snapshot
-            .scan_prefix(BRANCH_PIN_PREFIX, None, 1)?
-            .entries
-            .is_empty()
-    {
-        return Ok(true);
+    for prefix in [BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX] {
+        if snapshot.may_contain_prefix(prefix)
+            && !snapshot.scan_prefix(prefix, None, 1)?.entries.is_empty()
+        {
+            return Ok(true);
+        }
     }
     if !snapshot.may_contain_prefix(pins::PREFIX) {
         return Ok(false);
@@ -76,12 +76,19 @@ pub(crate) fn has_branch_history_demand_snapshot(snapshot: &volume::Snapshot) ->
 }
 
 pub(crate) fn has_branch_history_demand_raw(raw: &mut dyn kv::RawKv) -> Result<bool> {
-    if raw
-        .scan_raw(Some(BRANCH_PIN_PREFIX), 1)?
+    Ok(has_raw_prefix(raw, BRANCH_TS_PREFIX)? || has_active_pin_raw(raw)?)
+}
+
+fn has_raw_prefix(raw: &mut dyn kv::RawKv, prefix: &[u8]) -> Result<bool> {
+    Ok(raw
+        .scan_raw(Some(prefix), 1)?
         .entries
         .first()
-        .is_some_and(|(key, _)| key.starts_with(BRANCH_PIN_PREFIX))
-    {
+        .is_some_and(|(key, _)| key.starts_with(prefix)))
+}
+
+fn has_active_pin_raw(raw: &mut dyn kv::RawKv) -> Result<bool> {
+    if has_raw_prefix(raw, BRANCH_PIN_PREFIX)? {
         return Ok(true);
     }
     let mut cursor = pins::PREFIX.to_vec();
@@ -106,9 +113,9 @@ pub(crate) fn has_branch_history_demand_raw(raw: &mut dyn kv::RawKv) -> Result<b
 impl MetadataStore {
     /// Start a serialized write transaction for an object mutation.
     ///
-    /// When no history pins exist, returns a fast dataset-sharded overlay
-    /// transaction (`capture_cow = false`). If a history pin exists — or
-    /// appears concurrently before the overlay guard is acquired — upgrades to an exclusive
+    /// Without history demand, returns a dataset-sharded overlay transaction
+    /// (`capture_cow = false`). If a pin or timestamp exists when the write begins,
+    /// upgrades to an exclusive
     /// native `volume::Transaction` (`capture_cow = true`) serialized with `BranchStore` so the
     /// object mutation, history pre-image, and change index commit atomically at one generation.
     pub(crate) fn begin_object_mutation_tx(
@@ -128,8 +135,7 @@ impl MetadataStore {
 
     /// Stage COW pre-images for one or more object mutations inside the active write transaction.
     ///
-    /// Re-checks history pin presence inside the transaction so deleting the last branch never
-    /// leaves orphaned history keys behind.
+    /// Re-checks history demand inside the transaction before staging side rows.
     pub(crate) fn stage_cow_preimages(
         &self,
         tx: &kv::WriteTransaction<'_>,
@@ -139,7 +145,8 @@ impl MetadataStore {
             return Ok(());
         }
         tx.with_raw_kv(|raw| {
-            if !has_branch_history_demand_raw(raw)? {
+            let has_timestamps = has_raw_prefix(raw, BRANCH_TS_PREFIX)?;
+            if !has_timestamps && !has_active_pin_raw(raw)? {
                 return Ok(());
             }
             let last_main_gen = match raw.get(BRANCH_MAIN_LAST_GEN)? {
@@ -152,7 +159,6 @@ impl MetadataStore {
                 None => 0,
             };
             let write_gen = raw.store_generation().max(last_main_gen).saturating_add(1);
-            let ts_ms = now_ms();
 
             for preimage in preimages {
                 let obj_key = branch_obj_key(preimage.dataset, &preimage.key)?;
@@ -172,8 +178,10 @@ impl MetadataStore {
 
             let gen_bytes = write_gen.to_be_bytes();
             raw.put(BRANCH_MAIN_LAST_GEN, &gen_bytes)?;
-            let ts_key = branch_ts_key(ts_ms, write_gen);
-            raw.put(&ts_key, &gen_bytes)?;
+            if has_timestamps {
+                let ts_key = branch_ts_key(now_ms(), write_gen);
+                raw.put(&ts_key, &gen_bytes)?;
+            }
             Ok(())
         })
     }

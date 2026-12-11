@@ -1,3 +1,4 @@
+use crate::keys;
 use model::{CachePadded, Result};
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use std::{
@@ -7,7 +8,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use volume::{Snapshot, Store};
+use volume::{Snapshot, Store, tree::MAX_SCAN};
 
 const HIST_LOCK_SHARDS: usize = 16;
 const HIST_LOCK_SHARD_MASK: usize = HIST_LOCK_SHARDS - 1;
@@ -131,4 +132,40 @@ pub fn min_active_pin_generation(snap: &Snapshot) -> Result<Option<u64>> {
         Ok(())
     })?;
     Ok(min)
+}
+
+/// Return the lowest generation referenced by any retained timestamp (`\x82branch_ts/`).
+pub fn min_retained_timestamp_generation(snap: &Snapshot) -> Result<Option<u64>> {
+    if !snap.may_contain_prefix(keys::TS) {
+        return Ok(None);
+    }
+    let mut min_gen: Option<u64> = None;
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let page = snap.scan_prefix(keys::TS, cursor.as_deref(), MAX_SCAN)?;
+        if page.entries.is_empty() {
+            break;
+        }
+        for (key, _) in &page.entries {
+            let (_, gen_num) = keys::decode_branch_ts_key(key)?;
+            min_gen = Some(min_gen.map_or(gen_num, |cur| cur.min(gen_num)));
+        }
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.entries.last().map(|(k, _)| k.clone());
+    }
+    Ok(min_gen)
+}
+
+/// Return the lowest generation retained by a live history pin or a recorded timestamp.
+pub fn min_retained_history_generation(snap: &Snapshot) -> Result<Option<u64>> {
+    let min_pin = min_active_pin_generation(snap)?;
+    let min_ts = min_retained_timestamp_generation(snap)?;
+    Ok(match (min_pin, min_ts) {
+        (Some(p), Some(t)) => Some(p.min(t)),
+        (Some(p), None) => Some(p),
+        (None, Some(t)) => Some(t),
+        (None, None) => None,
+    })
 }

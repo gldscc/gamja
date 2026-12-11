@@ -107,7 +107,9 @@ impl BranchStore {
             ));
         }
 
-        self.settle_pending_before_snapshot()?;
+        if as_of == AsOfPoint::Latest {
+            self.settle_pending_before_snapshot()?;
+        }
 
         let now_ms = timestamp_ms.unwrap_or_else(|| self.now_ms());
         let _catalog_guard = lock_catalog();
@@ -167,13 +169,7 @@ impl BranchStore {
             base_target_overlay_gen: 0,
             last_overlay_gen: 0,
         };
-        let mut ops = vec![
-            OwnedKvOp::Put(anchor_key, anchor.encode().to_vec()),
-            OwnedKvOp::Put(
-                keys::branch_ts_key(base_timestamp_ms, base_generation).to_vec(),
-                base_generation.to_be_bytes().to_vec(),
-            ),
-        ];
+        let mut ops = vec![OwnedKvOp::Put(anchor_key, anchor.encode().to_vec())];
         if pin_non_dataset_members {
             ops.push(scoped_branch_pin(
                 base_generation,

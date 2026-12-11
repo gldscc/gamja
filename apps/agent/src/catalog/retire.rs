@@ -132,16 +132,7 @@ impl Catalog {
             // Older pending records did not establish the dataset history fence.
             retired.phase = RetirePhase::FenceHistory;
         }
-        let owner = match retired.owner_shard {
-            Some(id) => Arc::clone(
-                &self
-                    .microstore_router
-                    .shard_by_id(id)
-                    .ok_or(Error::NotFound)?
-                    .owner,
-            ),
-            None => self.owning_owner(ds)?,
-        };
+        let owner = self.owning_owner(ds)?;
         owner.runtime().require_writable()?;
         let pool = owner.pool();
 
@@ -303,8 +294,7 @@ impl Catalog {
                 }
             }
             RetirePhase::ReleaseRoute => {
-                // Preserve the original owner even if route release had already committed.
-                // An on-disk phase alone cannot establish local purge completion.
+                // A promoted replica can still need to finish its local purge.
                 for shard in &*self.microstore_router.shards() {
                     shard
                         .branch_store()

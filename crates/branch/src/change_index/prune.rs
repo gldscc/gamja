@@ -1,6 +1,8 @@
 use super::{
     branch_history_index_pending, is_history_index_ready,
-    maintenance::{history_maintenance_lock, min_active_pin_generation},
+    maintenance::{
+        history_maintenance_lock, min_active_pin_generation, min_retained_history_generation,
+    },
 };
 use crate::keys;
 use model::{Error, Result};
@@ -217,14 +219,21 @@ pub fn prune_unpinned_history_with(
     prune_history_loop(store, owner, batch_limit, min_active_pin_generation, commit)
 }
 
-/// Prune unretained history using the live pin floor, removing pre-image and index pairs.
+/// Prune `owner`-owned history entries not retained by live pins or recorded timestamps,
+/// removing pre-image and index pairs atomically.
 pub fn prune_unretained_history_with(
     store: &Store,
     owner: PruneOwner,
     batch_limit: usize,
     commit: impl FnMut(&[Vec<u8>]) -> Result<()>,
 ) -> Result<usize> {
-    prune_unpinned_history_with(store, owner, batch_limit, commit)
+    prune_history_loop(
+        store,
+        owner,
+        batch_limit,
+        min_retained_history_generation,
+        commit,
+    )
 }
 
 fn commit_delete_keys_local(store: &Store, keys: &[Vec<u8>]) -> Result<()> {
@@ -255,7 +264,7 @@ pub fn prune_unpinned_history(store: &Store, owner: PruneOwner) -> Result<usize>
     })
 }
 
-/// Prune all `owner`-owned history entries not retained by live pins directly on a
+/// Prune all `owner`-owned history entries not retained by live pins or timestamps directly on a
 /// local `Store`.
 pub fn prune_unretained_history(store: &Store, owner: PruneOwner) -> Result<usize> {
     prune_unretained_history_with(store, owner, DEFAULT_PRUNE_BATCH, |keys| {
