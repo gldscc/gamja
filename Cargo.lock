@@ -2181,6 +2181,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "gateway-kit",
+ "getrandom 0.4.3",
  "http",
  "http-body-util",
  "id-vault",

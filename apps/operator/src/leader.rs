@@ -13,6 +13,8 @@ use tokio::{
     time::{Instant, sleep_until, timeout_at},
 };
 
+const WRITE_ID_ANNOTATION: &str = "gamja.io/lease-write-id";
+
 /// Configuration for `coordination.k8s.io/v1` Lease leader election.
 #[derive(Clone, Debug)]
 pub(crate) struct LeaderElectionConfig {
@@ -38,7 +40,11 @@ impl Leadership {
                         return;
                     }
                 }
-                () = sleep_until(deadline) => return,
+                () = sleep_until(deadline) => {
+                    if Instant::now() >= *self.0.borrow() {
+                        return;
+                    }
+                }
             }
         }
     }
@@ -87,35 +93,13 @@ impl LeaseTiming {
 
 struct PendingWrite {
     prev_resource_version: Option<String>,
-    acquire_time: Option<MicroTime>,
-    renew_time: MicroTime,
-    lease_duration_seconds: i32,
-    lease_transitions: Option<i32>,
+    write_id: String,
+    spec: Option<LeaseSpec>,
     write_started: Instant,
     deadline: Instant,
 }
 
 impl PendingWrite {
-    fn from_lease(
-        prev_resource_version: Option<String>,
-        lease: &Lease,
-        renew_time: MicroTime,
-        lease_duration_seconds: i32,
-        write_started: Instant,
-        deadline: Instant,
-    ) -> Self {
-        let spec = lease.spec.as_ref();
-        Self {
-            prev_resource_version,
-            acquire_time: spec.and_then(|spec| spec.acquire_time.clone()),
-            renew_time,
-            lease_duration_seconds,
-            lease_transitions: spec.and_then(|spec| spec.lease_transitions),
-            write_started,
-            deadline,
-        }
-    }
-
     fn matches(&self, lease: &Lease, holder_identity: &str) -> bool {
         let Some(version) = lease.metadata.resource_version.as_deref() else {
             return false;
@@ -123,14 +107,18 @@ impl PendingWrite {
         if self.prev_resource_version.as_deref() == Some(version) {
             return false;
         }
-        let Some(spec) = lease.spec.as_ref() else {
-            return false;
-        };
-        spec.holder_identity.as_deref() == Some(holder_identity)
-            && spec.acquire_time == self.acquire_time
-            && spec.renew_time.as_ref() == Some(&self.renew_time)
-            && spec.lease_duration_seconds == Some(self.lease_duration_seconds)
-            && spec.lease_transitions == self.lease_transitions
+        lease
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(WRITE_ID_ANNOTATION))
+            == Some(&self.write_id)
+            && lease.spec == self.spec
+            && lease
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.holder_identity.as_deref())
+                == Some(holder_identity)
     }
 
     fn still_in_flight(&self, lease: Option<&Lease>) -> bool {
@@ -220,9 +208,16 @@ impl LeaseElector {
                     deadline,
                 })) if Instant::now() < deadline => {
                     active_write_started = Some(write_started);
-                    if let Some(term) = &term {
-                        term.send_replace(deadline);
-                    } else {
+                    let extended = term.as_ref().is_some_and(|term| {
+                        term.send_if_modified(|old_deadline| {
+                            if Instant::now() >= *old_deadline {
+                                return false;
+                            }
+                            *old_deadline = deadline;
+                            true
+                        })
+                    });
+                    if !extended {
                         let (tx, rx) = watch::channel(deadline);
                         term = Some(tx);
                         leader_tx.send_replace(Some(Leadership(rx)));
@@ -404,41 +399,12 @@ impl LeaseElector {
                 holder_identity: Some(self.config.holder_identity.clone()),
                 lease_duration_seconds: Some(lease_seconds),
                 acquire_time: Some(now_ts.clone()),
-                renew_time: Some(now_ts.clone()),
+                renew_time: Some(now_ts),
                 lease_transitions: Some(0),
                 ..LeaseSpec::default()
             }),
         };
-        let write_started = Instant::now();
-        let deadline = write_started + renewal_window;
-        self.pending_write = Some(PendingWrite::from_lease(
-            None,
-            &lease,
-            now_ts,
-            lease_seconds,
-            write_started,
-            deadline,
-        ));
-        match self.leases.create(&PostParams::default(), &lease).await {
-            Ok(created) => {
-                self.pending_write = None;
-                self.current_lease = created
-                    .metadata
-                    .resource_version
-                    .is_some()
-                    .then_some(created);
-                Ok(ClaimOutcome::Acquired {
-                    write_started,
-                    deadline,
-                })
-            }
-            Err(err) => {
-                if is_definitive_rejection(&err) {
-                    self.pending_write = None;
-                }
-                Err(err)
-            }
-        }
+        self.write_lease(lease, renewal_window).await
     }
 
     async fn replace_lease(
@@ -459,27 +425,50 @@ impl LeaseElector {
         lease_seconds: i32,
         renewal_window: Duration,
     ) -> kube::Result<ClaimOutcome> {
-        let Some(prev_rv) = lease.metadata.resource_version.clone() else {
+        if lease.metadata.resource_version.is_none() {
             return Ok(ClaimOutcome::NotLeader);
-        };
+        }
         let spec = lease.spec.get_or_insert_with(LeaseSpec::default);
-        spec.renew_time = Some(now_ts.clone());
+        spec.renew_time = Some(now_ts);
         spec.lease_duration_seconds = Some(lease_seconds);
+        self.write_lease(lease, renewal_window).await
+    }
+
+    async fn write_lease(
+        &mut self,
+        mut lease: Lease,
+        renewal_window: Duration,
+    ) -> kube::Result<ClaimOutcome> {
+        // The same holder and timestamps can appear in multiple conditional writes.
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|err| kube::Error::Service(err.to_string().into()))?;
+        let write_id = model::hex::encode(&nonce);
+        lease
+            .metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(WRITE_ID_ANNOTATION.to_owned(), write_id.clone());
+
+        let prev_resource_version = lease.metadata.resource_version.clone();
+        let create = prev_resource_version.is_none();
         let write_started = Instant::now();
         let deadline = write_started + renewal_window;
-        self.pending_write = Some(PendingWrite::from_lease(
-            Some(prev_rv),
-            &lease,
-            now_ts,
-            lease_seconds,
+        self.pending_write = Some(PendingWrite {
+            prev_resource_version,
+            write_id,
+            spec: lease.spec.clone(),
             write_started,
             deadline,
-        ));
-        match self
-            .leases
-            .replace(&self.config.lease_name, &PostParams::default(), &lease)
-            .await
-        {
+        });
+        let params = PostParams::default();
+        let result = if create {
+            self.leases.create(&params, &lease).await
+        } else {
+            self.leases
+                .replace(&self.config.lease_name, &params, &lease)
+                .await
+        };
+        match result {
             Ok(updated) => {
                 self.pending_write = None;
                 self.observed = None;
@@ -544,3 +533,6 @@ fn timestamp_from_ms(ms: u64) -> Timestamp {
     let signed = i64::try_from(ms).unwrap_or(i64::MAX);
     Timestamp::from_millisecond(signed).unwrap_or(Timestamp::UNIX_EPOCH)
 }
+
+#[cfg(test)]
+mod tests;

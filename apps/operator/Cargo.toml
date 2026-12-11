@@ -18,6 +18,7 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 contracts = { path = "../../crates/contracts" }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["http-mtls"] }
+getrandom = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 k8s-openapi = { workspace = true }
