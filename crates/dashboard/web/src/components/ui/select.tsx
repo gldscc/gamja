@@ -37,7 +37,7 @@ export const SelectTrigger = React.forwardRef<
     <SelectPrimitive.Trigger
       ref={ref}
       className={cn(
-        'inline-flex w-full items-center justify-between gap-2 rounded-lg border px-3 text-left text-xs font-medium transition-gamja-fast focus:outline-none disabled:cursor-not-allowed disabled:opacity-50',
+        'inline-flex w-full items-center justify-between gap-2 rounded-lg border px-3 text-left text-xs font-medium transition-gamja-fast disabled:cursor-not-allowed disabled:opacity-50',
         size === 'sm' ? 'h-7 px-2.5' : 'h-8 px-3',
         isObsidian
           ? 'border-rail-border bg-rail text-rail-ink hover:bg-rail-surface focus-visible:outline-rail-ink'
