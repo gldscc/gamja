@@ -211,13 +211,23 @@ pub(super) fn apply_batch_ops(
     if ops.is_empty() {
         return Ok(());
     }
-    for chunk in ops.chunks(MAX_BATCH_WRITE_ITEMS) {
-        target.batch_write(&BatchWriteReq {
+    for (batch_index, chunk) in ops.chunks(MAX_BATCH_WRITE_ITEMS).enumerate() {
+        let resp = target.batch_write(&BatchWriteReq {
             tables: vec![BatchWriteTableOps {
                 table_id,
                 ops: chunk.to_vec(),
             }],
         })?;
+        // Do not publish a successful index/delete outcome for a partially applied batch.
+        // The worker's existing DLQ handling can replay the event against the actual table state.
+        if !resp.unprocessed.is_empty() {
+            let unprocessed: usize = resp.unprocessed.iter().map(|table| table.ops.len()).sum();
+            return Err(Error::backend_message(format!(
+                "auto-rag incomplete batch write: {unprocessed} unprocessed operations in batch {} ({} requested)",
+                batch_index + 1,
+                chunk.len(),
+            )));
+        }
     }
     Ok(())
 }
