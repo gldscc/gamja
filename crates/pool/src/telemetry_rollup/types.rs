@@ -18,7 +18,13 @@ pub const ROLLUP_1M_TTL_SECS: u64 = 86_400;
 pub const ROLLUP_5M_TTL_SECS: u64 = 604_800;
 pub const ROLLUP_1H_TTL_SECS: u64 = 2_592_000;
 
-const MAX_METRIC_NAME_BYTES: usize = 128;
+pub(super) const MAX_METRIC_NAME_BYTES: usize = 128;
+const BUCKET_FIXED_BODY_BYTES: usize = 59;
+pub(super) const MAX_ENCODED_BUCKET_BYTES: usize = ROLLUP_BUCKET_MAGIC.len()
+    + 2
+    + BUCKET_FIXED_BODY_BYTES
+    + MAX_METRIC_NAME_BYTES
+    + model::binary::BLAKE3_TRAILER_LEN;
 pub(super) const MAX_PENDING_BUCKETS: usize = 4096;
 const ROLLUP_BUCKET_MAGIC: &[u8; 4] = &Magic::PoolTelemetryRollupBucket.as_4();
 // Version 1 discarded observation timestamps; it cannot establish temporal order.
@@ -312,7 +318,7 @@ pub(super) fn encode_bucket(bucket: &RollupBucket) -> Result<Vec<u8>> {
         ROLLUP_BUCKET_MAGIC,
         ROLLUP_BUCKET_VERSION,
         Endian::Little,
-        59 + bucket.metric.len(),
+        BUCKET_FIXED_BODY_BYTES + bucket.metric.len(),
         bucket,
     )
 }

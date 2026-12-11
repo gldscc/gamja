@@ -2,6 +2,7 @@
 //! backed by a shard's `volume::Store` with non-blocking fallback to [`TelemetryRingBuffer`].
 #![forbid(unsafe_code)]
 
+mod downsample;
 mod retirement;
 mod storage;
 mod types;
@@ -21,6 +22,7 @@ use std::{
     sync::{Arc, atomic::AtomicU64},
 };
 use types::MAX_PENDING_BUCKETS;
+use volume::budget::WriteCost;
 
 /// `P2` 60-second `_gamja_ops` rollup aggregator & downsampler backed by a shard's `volume::Store`
 /// (`b"\x82ops/{1m,5m,1h}/..."`) with non-blocking fallback to `TelemetryRingBuffer`.
@@ -44,6 +46,8 @@ pub struct TelemetryRollupStore {
     pub(super) corrupt_ring_envelopes: AtomicU64,
     #[cfg(test)]
     pub(super) test_fault: std::sync::atomic::AtomicU8,
+    #[cfg(test)]
+    pub(super) test_before_prune: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl TelemetryRollupStore {
@@ -57,13 +61,30 @@ impl TelemetryRollupStore {
             corrupt_ring_envelopes: AtomicU64::new(0),
             #[cfg(test)]
             test_fault: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            test_before_prune: Mutex::new(None),
         }
     }
 
-    pub(super) fn checkpoint_batch_limit(&self) -> usize {
+    /// Items per transaction from worst-case costs. A single item is always
+    /// attempted: its actual charge is often below the worst case, and the
+    /// Store refuses an over-limit transaction before it can commit.
+    pub(super) fn rollup_batch_limit(&self, item: WriteCost, overhead: WriteCost) -> usize {
+        let limit = self.store.limits().write_limit();
         16usize
-            .min(self.store.limits().max_write_operations.saturating_sub(3))
+            .min(limit.operations.saturating_sub(overhead.operations) / item.operations)
+            .min(limit.bytes.saturating_sub(overhead.bytes) / item.bytes)
             .max(1)
+    }
+
+    /// Direct flushes charge only the merges; replay also charges checkpoint get/put.
+    pub(super) fn merge_batch_limit(&self, replay: bool) -> usize {
+        let overhead = if replay {
+            downsample::rollup_cost(2, 1)
+        } else {
+            WriteCost::default()
+        };
+        self.rollup_batch_limit(downsample::merge_cost(), overhead)
     }
 
     /// Cumulative number of spilled ring records rejected due to corrupt or unknown envelopes.

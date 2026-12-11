@@ -1,9 +1,10 @@
 use super::{
-    DownsampleReport, FlushReport, RollupBucket, RollupResolution, TelemetryRollupStore,
-    decode_rollup_key, encode_rollup_key,
+    FlushReport, RollupBucket, RollupResolution, TelemetryRollupStore, decode_rollup_key,
+    downsample::require_parent_base_staged,
+    encode_rollup_key,
     types::{
         RingRollupEnvelope, decode_bucket, decode_ring_envelope, encode_bucket,
-        encode_ring_envelope, is_expired,
+        encode_ring_envelope,
     },
 };
 use crate::telemetry_ring::RingRecord;
@@ -93,6 +94,18 @@ pub(super) fn flush_failure_action(err: &model::Error) -> FlushFailureAction {
     }
 }
 
+fn merge_bucket_tx(tx: &mut volume::Transaction<'_>, bucket: &RollupBucket) -> Result<()> {
+    require_parent_base_staged(tx, bucket)?;
+    let key = encode_rollup_key(bucket.resolution, bucket.bucket_start_ms, &bucket.metric);
+    let mut merged = bucket.clone();
+    if let Some(existing_bytes) = tx.get(&key)? {
+        let mut existing = decode_bucket(existing_bytes.as_slice())?;
+        existing.merge(bucket);
+        merged = existing;
+    }
+    tx.put(&key, &encode_bucket(&merged)?)
+}
+
 impl TelemetryRollupStore {
     pub(super) fn flush_pending_inner(&self) -> Result<FlushReport> {
         self.flush_pending_and_retire().map(|(report, _)| report)
@@ -100,7 +113,7 @@ impl TelemetryRollupStore {
 
     /// The readiness bit is true only when obsolete buckets have been durably
     /// retired. Downsampling must not read the old keyspace before that point.
-    fn flush_pending_and_retire(&self) -> Result<(FlushReport, bool)> {
+    pub(super) fn flush_pending_and_retire(&self) -> Result<(FlushReport, bool)> {
         let _flush_guard = self.flush_lock.lock();
         let mut report = FlushReport::default();
 
@@ -131,9 +144,25 @@ impl TelemetryRollupStore {
             return Ok((report, true));
         }
 
-        let batch_limit = self.checkpoint_batch_limit();
-        for chunk in pending.chunks(batch_limit) {
-            match self.write_buckets_nonblocking(chunk, true) {
+        for chunk in pending.chunks(self.merge_batch_limit(false)) {
+            // Staging writes only idempotent baselines, never the pending
+            // observations, so any retryable staging failure keeps the chunk
+            // replayable. Drop semantics apply only to an ambiguous merge.
+            let staged = self.store.snapshot().and_then(|snap| {
+                self.stage_historical_bases(
+                    &snap,
+                    RollupResolution::OneMinute,
+                    chunk.iter().map(|b| (b.bucket_start_ms, b.metric.as_str())),
+                )
+            });
+            if let Err(err) = staged {
+                if retry_class(&err) == RetryClass::Permanent {
+                    return Err(err);
+                }
+                report.spilled_to_ring += self.spill_buckets_to_ring(chunk)?;
+                continue;
+            }
+            match self.write_merge_buckets_nonblocking(chunk) {
                 Ok(n) => report.flushed_to_store += n,
                 Err(err) => match flush_failure_action(&err) {
                     FlushFailureAction::Spill => {
@@ -188,8 +217,7 @@ impl TelemetryRollupStore {
             return Ok(false);
         }
 
-        let batch_limit = self.checkpoint_batch_limit();
-        for chunk in spilled.chunks(batch_limit) {
+        for chunk in spilled.chunks(self.merge_batch_limit(true)) {
             match self.commit_ring_replay_chunk(chunk, ring_identity, checkpoint) {
                 Ok((flushed, corrupt)) => {
                     report.flushed_to_store += flushed;
@@ -223,12 +251,27 @@ impl TelemetryRollupStore {
             .iter()
             .map(|rec| {
                 let bucket = match decode_ring_envelope(&rec.payload) {
-                    Ok(env) if env.kind == 1 => Some(env.bucket),
+                    Ok(env)
+                        if env.kind == 1
+                            && env.bucket.resolution == RollupResolution::OneMinute =>
+                    {
+                        Some(env.bucket)
+                    }
                     Ok(_) | Err(_) => None,
                 };
                 (rec.seq, bucket)
             })
             .collect();
+
+        self.stage_historical_bases(
+            &self.store.snapshot()?,
+            RollupResolution::OneMinute,
+            decoded.iter().filter_map(|(_, bucket)| {
+                bucket
+                    .as_ref()
+                    .map(|b| (b.bucket_start_ms, b.metric.as_str()))
+            }),
+        )?;
 
         let mut flushed = 0usize;
         let mut corrupt = 0usize;
@@ -276,16 +319,7 @@ impl TelemetryRollupStore {
             }
 
             for bucket in merged_in_chunk.values() {
-                let key =
-                    encode_rollup_key(bucket.resolution, bucket.bucket_start_ms, &bucket.metric);
-                let mut merged = bucket.clone();
-                if let Some(existing_bytes) = tx.get(&key)? {
-                    let mut existing = decode_bucket(existing_bytes.as_slice())?;
-                    existing.merge(bucket);
-                    merged = existing;
-                }
-                let val = encode_bucket(&merged)?;
-                tx.put(&key, &val)?;
+                merge_bucket_tx(tx, bucket)?;
             }
             write_replay_checkpoint_tx(
                 tx,
@@ -297,89 +331,6 @@ impl TelemetryRollupStore {
             Ok(())
         })?;
         Ok((flushed, corrupt))
-    }
-
-    pub(super) fn downsample_and_prune_inner(&self, now_ms: u64) -> Result<DownsampleReport> {
-        let mut report = DownsampleReport::default();
-        let (flush, format_ready) = self.flush_pending_and_retire()?;
-        report.flushed_1m = flush.flushed_to_store;
-        report.spilled_to_ring = flush.spilled_to_ring;
-        report.dropped_indeterminate = flush.dropped_indeterminate;
-        report.corrupt_ring_envelopes = flush.corrupt_ring_envelopes;
-
-        if !format_ready || self.store.is_fenced() || self.store.is_draining() {
-            return Ok(report);
-        }
-
-        let batch_limit = self.checkpoint_batch_limit();
-        let Some(w5) = self.aggregate_resolution(
-            RollupResolution::OneMinute,
-            RollupResolution::FiveMinutes,
-            now_ms,
-            batch_limit,
-        )?
-        else {
-            return Ok(report);
-        };
-        report.written_5m = w5;
-
-        let Some(w1h) = self.aggregate_resolution(
-            RollupResolution::FiveMinutes,
-            RollupResolution::OneHour,
-            now_ms,
-            batch_limit,
-        )?
-        else {
-            return Ok(report);
-        };
-        report.written_1h = w1h;
-
-        report.pruned_1m =
-            self.prune_resolution(RollupResolution::OneMinute, now_ms, batch_limit)?;
-        report.pruned_5m =
-            self.prune_resolution(RollupResolution::FiveMinutes, now_ms, batch_limit)?;
-        report.pruned_1h = self.prune_resolution(RollupResolution::OneHour, now_ms, batch_limit)?;
-        Ok(report)
-    }
-
-    /// Returns `Ok(None)` when a transient store outage/congestion aborts background work non-blockingly.
-    fn aggregate_resolution(
-        &self,
-        source: RollupResolution,
-        target: RollupResolution,
-        now_ms: u64,
-        batch_limit: usize,
-    ) -> Result<Option<usize>> {
-        let entries = match self.read_all_resolution(source) {
-            Ok(v) => v,
-            Err(err) if is_transient(&err) => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        let mut aggregated: BTreeMap<(u64, String), RollupBucket> = BTreeMap::new();
-        for bucket in &entries {
-            if is_expired(source, bucket.bucket_start_ms, now_ms) {
-                continue;
-            }
-            let target_ts = target.align_ts(bucket.bucket_start_ms);
-            aggregated
-                .entry((target_ts, bucket.metric.clone()))
-                .and_modify(|acc| acc.merge(bucket))
-                .or_insert_with(|| RollupBucket {
-                    resolution: target,
-                    bucket_start_ms: target_ts,
-                    ..bucket.clone()
-                });
-        }
-        let to_write: Vec<RollupBucket> = aggregated.into_values().collect();
-        let mut written = 0usize;
-        for chunk in to_write.chunks(batch_limit) {
-            match self.write_buckets_nonblocking(chunk, false) {
-                Ok(n) => written += n,
-                Err(err) if is_transient(&err) => return Ok(None),
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(Some(written))
     }
 
     pub(super) fn query_range(
@@ -397,7 +348,8 @@ impl TelemetryRollupStore {
         cursor.extend_from_slice(resolution.prefix());
         cursor.extend_from_slice(&start_ms.to_be_bytes());
         let mut out = Vec::new();
-        self.visit_resolution_rows(resolution, Some(&cursor), |ts, row_metric, val| {
+        let snap = self.store.snapshot()?;
+        self.visit_resolution_rows(&snap, resolution, Some(&cursor), |ts, row_metric, val| {
             if ts > end_ms {
                 return Ok(false);
             }
@@ -409,23 +361,16 @@ impl TelemetryRollupStore {
         Ok(out)
     }
 
-    fn read_all_resolution(&self, resolution: RollupResolution) -> Result<Vec<RollupBucket>> {
-        let mut out = Vec::new();
-        self.visit_resolution_rows(resolution, None, |_, _, val| {
-            out.push(decode_bucket(val)?);
-            Ok(true)
-        })?;
-        Ok(out)
-    }
-
-    fn visit_resolution_rows(
+    /// Visit rows in the caller's read view, so callers that also stage
+    /// baselines while scanning reuse one admitted view.
+    pub(super) fn visit_resolution_rows(
         &self,
+        snap: &volume::Snapshot,
         resolution: RollupResolution,
         cursor: Option<&[u8]>,
         mut on_row: impl FnMut(u64, &str, &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let snap = self.store.snapshot()?;
-        let mut rows = snap.export(cursor.or(Some(resolution.prefix())))?;
+        let mut rows = volume::Export::from_snapshot(snap, cursor.or(Some(resolution.prefix())))?;
         while let Some(row) = rows.next_row()? {
             if !row.key().starts_with(resolution.prefix()) {
                 break;
@@ -440,7 +385,7 @@ impl TelemetryRollupStore {
         Ok(())
     }
 
-    fn write_rollup_tx(
+    pub(super) fn write_rollup_tx(
         &self,
         op: impl FnMut(&mut volume::Transaction<'_>) -> Result<()>,
     ) -> Result<()> {
@@ -473,67 +418,17 @@ impl TelemetryRollupStore {
         self.store.transaction(op)
     }
 
-    fn write_buckets_nonblocking(
-        &self,
-        buckets: &[RollupBucket],
-        merge_existing: bool,
-    ) -> Result<usize> {
+    fn write_merge_buckets_nonblocking(&self, buckets: &[RollupBucket]) -> Result<usize> {
         let mut count = 0usize;
         self.write_rollup_tx(|tx| {
             count = 0;
             for bucket in buckets {
-                let key =
-                    encode_rollup_key(bucket.resolution, bucket.bucket_start_ms, &bucket.metric);
-                let mut merged = bucket.clone();
-                if merge_existing && let Some(existing_bytes) = tx.get(&key)? {
-                    let mut existing = decode_bucket(existing_bytes.as_slice())?;
-                    existing.merge(bucket);
-                    merged = existing;
-                }
-                let val = encode_bucket(&merged)?;
-                if merge_existing {
-                    tx.put(&key, &val)?;
-                } else {
-                    tx.put_if_changed(&key, &val)?;
-                }
+                merge_bucket_tx(tx, bucket)?;
                 count += 1;
             }
             Ok(())
         })?;
         Ok(count)
-    }
-
-    fn prune_resolution(
-        &self,
-        resolution: RollupResolution,
-        now_ms: u64,
-        batch_limit: usize,
-    ) -> Result<usize> {
-        let Some(cutoff_ms) = now_ms.checked_sub(resolution.ttl_ms()) else {
-            return Ok(0);
-        };
-        let mut expired_keys = Vec::new();
-        self.visit_resolution_rows(resolution, None, |ts, metric, _| {
-            if ts > cutoff_ms {
-                return Ok(false);
-            }
-            expired_keys.push(encode_rollup_key(resolution, ts, metric));
-            Ok(true)
-        })?;
-        let mut deleted = 0usize;
-        for chunk in expired_keys.chunks(batch_limit) {
-            match self.store.transaction(|tx| {
-                for key in chunk {
-                    tx.delete(key)?;
-                }
-                Ok(())
-            }) {
-                Ok(()) => deleted += chunk.len(),
-                Err(err) if is_transient(&err) => break,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(deleted)
     }
 
     fn spill_buckets_to_ring(&self, buckets: &[RollupBucket]) -> Result<usize> {
@@ -557,6 +452,7 @@ impl TelemetryRollupStore {
 
 #[cfg(test)]
 mod tests {
+    use super::super::downsample::{PRUNED_1H_PREFIX, PRUNED_5M_PREFIX};
     use super::{FlushFailureAction, flush_failure_action};
     use crate::{
         Pool, RollupResolution, TelemetryRingBuffer, TelemetryRollupStore, TelemetrySample,
@@ -730,6 +626,885 @@ mod tests {
             assert_bucket(&rollups, five_minutes, 0, (9, 1021, 1, 400, 2, 179_999))?;
             assert_bucket(&rollups, five_minutes, 300_000, (2, 89, 1, 88, 1, 359_999))?;
             assert_bucket(&rollups, hour, 0, (11, 1110, 1, 400, 1, 359_999))?;
+        }
+        Ok(())
+    }
+
+    fn assert_stats(
+        rollups: &TelemetryRollupStore,
+        resolution: RollupResolution,
+        start: u64,
+        expected: (u64, u64, u64, u64),
+    ) -> Result<()> {
+        let rows = rollups.query(resolution, Some("m"), start, start, 2)?;
+        assert_eq!(rows.len(), 1);
+        let b = &rows[0];
+        assert_eq!((b.count, b.sum, b.min, b.max), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn staggered_source_expiry_preserves_finalized_rollups_across_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("rollup.img");
+        let ring_dir = dir.path().join("ring");
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let first_expiry = start + minute.ttl_ms();
+        let five_expiry = start + five.ttl_ms();
+        let hour_expiry = start + hour.ttl_ms();
+
+        {
+            let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default())?;
+            let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+            let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+            for (offset, value) in [
+                (0, 1),
+                (minute.bucket_ms(), 99),
+                (4 * minute.bucket_ms(), 30),
+                (five.bucket_ms(), 20),
+                (11 * five.bucket_ms(), 40),
+            ] {
+                rollups.record_sample(TelemetrySample::point("m", start + offset, value))?;
+            }
+            rollups.downsample_and_prune(first_expiry - 1)?;
+            assert_stats(&rollups, five, start, (3, 130, 1, 99))?;
+            assert_stats(&rollups, hour, start, (5, 190, 1, 99))?;
+
+            // A late observation is durable before the first prune. Refusal
+            // of the aggregate write must not advance the frontier or delete
+            // any children. The retry must finalize with this observation.
+            rollups.record_sample(TelemetrySample::point(
+                "m",
+                start + 2 * minute.bucket_ms(),
+                2,
+            ))?;
+            assert_eq!(rollups.flush_pending()?.flushed_to_store, 1);
+            rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+            assert_eq!(rollups.downsample_and_prune(first_expiry)?.pruned_1m, 0);
+            assert_stats(&rollups, minute, start, (1, 1, 1, 1))?;
+            assert_stats(&rollups, five, start, (3, 130, 1, 99))?;
+            assert_eq!(rollups.downsample_and_prune(first_expiry)?.pruned_1m, 1);
+            assert_stats(&rollups, five, start, (4, 132, 1, 99))?;
+            assert_stats(&rollups, hour, start, (6, 192, 1, 99))?;
+        }
+
+        {
+            let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default())?;
+            let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+            let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+            // The earliest child (the minimum) is gone. A backwards clock
+            // must not make this window mutable again.
+            assert!(
+                rollups
+                    .query(minute, Some("m"), start, start, 2)?
+                    .is_empty()
+            );
+            rollups.downsample_and_prune(first_expiry - 1)?;
+            assert_stats(&rollups, five, start, (4, 132, 1, 99))?;
+
+            // The next child is the maximum. Repeated aggregation before,
+            // at, and after each TTL boundary must retain both extrema.
+            for offset in [
+                0,
+                minute.bucket_ms() - 1,
+                minute.bucket_ms(),
+                2 * minute.bucket_ms(),
+                4 * minute.bucket_ms(),
+                4 * minute.bucket_ms() + 1,
+            ] {
+                rollups.downsample_and_prune(first_expiry + offset)?;
+                assert_stats(&rollups, five, start, (4, 132, 1, 99))?;
+                assert_stats(&rollups, hour, start, (6, 192, 1, 99))?;
+                let children =
+                    rollups.query(minute, Some("m"), start, start + five.bucket_ms() - 1, 8)?;
+                assert!(children.iter().all(|b| b.bucket_start_ms > start + offset));
+            }
+            // A different, still-retained window remains mutable even after
+            // the first window has finalized.
+            rollups.record_sample(TelemetrySample::point(
+                "m",
+                start + 6 * minute.bucket_ms(),
+                80,
+            ))?;
+            rollups.downsample_and_prune(first_expiry + 4 * minute.bucket_ms() + 2)?;
+            assert_stats(&rollups, five, start, (4, 132, 1, 99))?;
+            assert_stats(&rollups, five, start + five.bucket_ms(), (2, 100, 20, 80))?;
+            assert_stats(&rollups, hour, start, (7, 272, 1, 99))?;
+
+            // Repeat the same staggered-expiry failure path at 5m -> 1h.
+            rollups.downsample_and_prune(five_expiry - 1)?;
+            assert_stats(&rollups, five, start, (4, 132, 1, 99))?;
+            for offset in [
+                0,
+                five.bucket_ms() - 1,
+                five.bucket_ms(),
+                11 * five.bucket_ms(),
+            ] {
+                rollups.downsample_and_prune(five_expiry + offset)?;
+                assert_stats(&rollups, hour, start, (7, 272, 1, 99))?;
+                let children =
+                    rollups.query(five, Some("m"), start, start + hour.bucket_ms() - 1, 16)?;
+                assert!(children.iter().all(|b| b.bucket_start_ms > start + offset));
+            }
+            rollups.downsample_and_prune(hour_expiry - 1)?;
+            assert_stats(&rollups, hour, start, (7, 272, 1, 99))?;
+            assert_eq!(rollups.downsample_and_prune(hour_expiry)?.pruned_1h, 1);
+            let snap = rollups.store().snapshot()?;
+            for resolution in [minute, five, hour] {
+                assert!(rollups.query(resolution, None, 0, u64::MAX, 1)?.is_empty());
+                let residual = snap.scan_prefix(resolution.prefix(), None, 1)?;
+                assert!(residual.entries.is_empty());
+                assert!(residual.next_cursor.is_none());
+            }
+            for prefix in [PRUNED_5M_PREFIX, PRUNED_1H_PREFIX] {
+                let residual = snap.scan_prefix(prefix, None, 1)?;
+                assert!(residual.entries.is_empty());
+                assert!(residual.next_cursor.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    /// Seed exactly what the pre-accounting writer persisted: ordinary
+    /// aggregate and surviving child rows, with no pruned-base metadata.
+    fn seed_pre_accounting(
+        rollups: &TelemetryRollupStore,
+        source: RollupResolution,
+        target: RollupResolution,
+        start: u64,
+    ) -> Result<()> {
+        rollups.store().transaction(|tx| {
+            for (metric, historical, surviving) in [("m", 100, Some(5)), ("sparse", 99, None)] {
+                let old = TelemetrySample::point(metric, start, historical);
+                let mut parent = super::RollupBucket::from_sample(target, &old);
+                if let Some(value) = surviving {
+                    let sample =
+                        TelemetrySample::point(metric, start + 2 * source.bucket_ms(), value);
+                    let child = super::RollupBucket::from_sample(source, &sample);
+                    parent.merge(&child);
+                    tx.put(
+                        &super::encode_rollup_key(source, child.bucket_start_ms, metric),
+                        &super::encode_bucket(&child)?,
+                    )?;
+                }
+                tx.put(
+                    &super::encode_rollup_key(target, start, metric),
+                    &super::encode_bucket(&parent)?,
+                )?;
+            }
+            Ok(())
+        })?;
+        let snap = rollups.store().snapshot()?;
+        for prefix in [PRUNED_5M_PREFIX, PRUNED_1H_PREFIX] {
+            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+        }
+        Ok(())
+    }
+
+    fn verify_pre_accounting_transition(
+        source: RollupResolution,
+        target: RollupResolution,
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("rollup.img");
+        let ring_dir = dir.path().join("ring");
+        let start = target.bucket_ms();
+        let expiry = start + source.ttl_ms();
+        {
+            let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default())?;
+            let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+            let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+            // Existing valid v2 rows would already have completed retirement.
+            assert_eq!(rollups.flush_pending()?, Default::default());
+            seed_pre_accounting(&rollups, source, target, start)?;
+        }
+        {
+            let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default())?;
+            let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+            let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+
+            // Replay changes an already-aggregated, surviving child. The
+            // direct write creates a new child, including a sparse window
+            // where none of the old parent's children are still present.
+            rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+            rollups.record_sample(TelemetrySample::point(
+                "m",
+                start + 2 * source.bucket_ms() + 1,
+                1,
+            ))?;
+            assert_eq!(rollups.flush_pending()?.spilled_to_ring, 1);
+            for metric in ["m", "sparse"] {
+                rollups.record_sample(TelemetrySample::point(
+                    metric,
+                    start + source.bucket_ms(),
+                    20,
+                ))?;
+            }
+            assert_eq!(rollups.flush_pending()?.flushed_to_store, 3);
+        }
+
+        // Reopen between merging the delayed samples and downsampling. Any
+        // baseline needed before a child mutation must already be durable.
+        // Subsequent aggregation and pruning must not count old children twice.
+        let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default())?;
+        let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+        let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+        for now in [
+            expiry,
+            expiry + source.bucket_ms(),
+            expiry + 2 * source.bucket_ms(),
+        ] {
+            rollups.downsample_and_prune(now)?;
+            assert_stats(&rollups, target, start, (4, 126, 1, 100))?;
+            let rows = rollups.query(target, Some("m"), start, start, 2)?;
+            assert_eq!(
+                (rows[0].last, rows[0].last_observed_at_ms),
+                (1, start + 2 * source.bucket_ms() + 1)
+            );
+            let rows = rollups.query(target, Some("sparse"), start, start, 2)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].count, rows[0].sum, rows[0].min, rows[0].max),
+                (2, 119, 20, 99)
+            );
+            assert_eq!(
+                (rows[0].last, rows[0].last_observed_at_ms),
+                (20, start + source.bucket_ms())
+            );
+        }
+
+        rollups.downsample_and_prune(start + target.ttl_ms() + target.bucket_ms())?;
+        let snap = rollups.store().snapshot()?;
+        for prefix in [
+            source.prefix(),
+            target.prefix(),
+            if target == RollupResolution::FiveMinutes {
+                PRUNED_5M_PREFIX
+            } else {
+                PRUNED_1H_PREFIX
+            },
+        ] {
+            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pre_accounting_five_minute_parent_preserves_sparse_and_surviving_children() -> Result<()> {
+        verify_pre_accounting_transition(RollupResolution::OneMinute, RollupResolution::FiveMinutes)
+    }
+
+    #[test]
+    fn pre_accounting_hourly_parent_preserves_sparse_and_surviving_children() -> Result<()> {
+        verify_pre_accounting_transition(RollupResolution::FiveMinutes, RollupResolution::OneHour)
+    }
+
+    #[test]
+    fn pre_accounting_nested_parents_advance_under_low_write_limit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pool = Pool::create_image(
+            dir.path().join("rollup.img"),
+            64 << 20,
+            volume::Limits {
+                max_write_operations: 21,
+                ..volume::Limits::default()
+            },
+        )?;
+        let ring = Arc::new(TelemetryRingBuffer::open(dir.path().join("ring"))?);
+        let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+        assert_eq!(rollups.flush_pending()?, Default::default());
+
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let surviving_1m =
+            super::RollupBucket::from_sample(minute, &TelemetrySample::point("m", start, 5));
+        let mut parent_5m =
+            super::RollupBucket::from_sample(five, &TelemetrySample::point("m", start, 100));
+        parent_5m.merge(&surviving_1m);
+        let mut parent_1h =
+            super::RollupBucket::from_sample(hour, &TelemetrySample::point("m", start, 200));
+        parent_1h.merge(&parent_5m);
+
+        rollups.store().transaction(|tx| {
+            tx.put(
+                &super::encode_rollup_key(minute, start, "m"),
+                &super::encode_bucket(&surviving_1m)?,
+            )?;
+            tx.put(
+                &super::encode_rollup_key(five, start, "m"),
+                &super::encode_bucket(&parent_5m)?,
+            )?;
+            tx.put(
+                &super::encode_rollup_key(hour, start, "m"),
+                &super::encode_bucket(&parent_1h)?,
+            )?;
+            Ok(())
+        })?;
+        let snap = rollups.store().snapshot()?;
+        for prefix in [PRUNED_5M_PREFIX, PRUNED_1H_PREFIX] {
+            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+        }
+        drop(snap);
+
+        // Both pre-accounting parents (5m and 1h) lack accounting bases in the
+        // same window, yet max_write_operations = 21 (< old 24-op combined cost)
+        // must stage bases and advance through aggregation and pruning.
+        let report = rollups.downsample_and_prune(start + minute.ttl_ms())?;
+        assert_eq!(
+            (report.written_5m, report.written_1h, report.pruned_1m),
+            (1, 1, 1)
+        );
+        assert_stats(&rollups, five, start, (2, 105, 5, 100))?;
+        assert_stats(&rollups, hour, start, (3, 305, 5, 200))?;
+
+        let report = rollups.downsample_and_prune(start + five.ttl_ms())?;
+        assert_eq!((report.written_1h, report.pruned_5m), (1, 1));
+        assert_stats(&rollups, hour, start, (3, 305, 5, 200))?;
+
+        let report = rollups.downsample_and_prune(start + hour.ttl_ms())?;
+        assert_eq!(report.pruned_1h, 1);
+        let snap = rollups.store().snapshot()?;
+        for prefix in [
+            minute.prefix(),
+            five.prefix(),
+            hour.prefix(),
+            PRUNED_5M_PREFIX,
+            PRUNED_1H_PREFIX,
+        ] {
+            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+        }
+
+        Ok(())
+    }
+
+    fn limited_harness(
+        limits: volume::Limits,
+    ) -> Result<(tempfile::TempDir, TelemetryRollupStore)> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("rollup.img");
+        {
+            // Complete retirement under default limits, then reopen limited.
+            let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default())?;
+            let ring = Arc::new(TelemetryRingBuffer::open(dir.path().join("ring"))?);
+            let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+            assert_eq!(rollups.flush_pending()?, Default::default());
+        }
+        let pool = Pool::open(std::slice::from_ref(&img), limits)?;
+        let ring = Arc::new(TelemetryRingBuffer::open(dir.path().join("ring"))?);
+        Ok((dir, TelemetryRollupStore::new(pool.raw_store(), ring)))
+    }
+
+    #[test]
+    fn affordable_direct_write_persists_below_worst_case_replay_budget() -> Result<()> {
+        // A fresh minute merge charges four operations (base get, parent get,
+        // minute get/put); replay would add checkpoint get/put on top.
+        let (_dir, rollups) = limited_harness(volume::Limits {
+            max_write_operations: 5,
+            ..volume::Limits::default()
+        })?;
+        assert_eq!(rollups.merge_batch_limit(false), 1);
+        for (round, timestamp) in [60_000, 120_000].into_iter().enumerate() {
+            rollups.record_sample(TelemetrySample::point("m", timestamp, 10))?;
+            let report = rollups.flush_pending()?;
+            assert_eq!(
+                (report.flushed_to_store, report.spilled_to_ring),
+                (1, 0),
+                "round {round}"
+            );
+        }
+        assert_eq!(rollups.flush_pending()?, Default::default());
+        assert_eq!(rollup_totals(&rollups)?, (2, 20));
+        Ok(())
+    }
+
+    #[test]
+    fn ambiguous_baseline_staging_spills_and_replays_sample_exactly_once() -> Result<()> {
+        let five = RollupResolution::FiveMinutes;
+        let start = five.bucket_ms();
+        for fault in [COMMIT_THEN_UNKNOWN, COMMIT_THEN_IO, ABORT_THEN_UNKNOWN] {
+            let (_dir, rollups) = limited_harness(volume::Limits::default())?;
+            seed_pre_accounting(&rollups, RollupResolution::OneMinute, five, start)?;
+            // The next transaction is the standalone baseline staging write.
+            rollups.test_fault.store(fault, Ordering::SeqCst);
+            rollups.record_sample(TelemetrySample::point("m", start + 60_000, 20))?;
+            let first = rollups.flush_pending()?;
+            assert_eq!(
+                (
+                    first.flushed_to_store,
+                    first.spilled_to_ring,
+                    first.dropped_indeterminate
+                ),
+                (0, 1, 0),
+                "fault {fault}"
+            );
+            let replay = rollups.flush_pending()?;
+            assert_eq!(
+                (replay.flushed_to_store, replay.dropped_indeterminate),
+                (1, 0)
+            );
+            assert_eq!(rollups.flush_pending()?, Default::default());
+            let rows = rollups.query(
+                RollupResolution::OneMinute,
+                Some("m"),
+                start,
+                start + five.bucket_ms() - 1,
+                8,
+            )?;
+            // Seeded surviving child (5) plus the replayed sample (20).
+            let totals: (u64, u64) = rows
+                .iter()
+                .fold((0, 0), |acc, b| (acc.0 + b.count, acc.1 + b.sum));
+            assert_eq!(totals, (2, 25), "fault {fault}");
+            // Downsampling counts the seeded historical observation once.
+            rollups.downsample_and_prune(start + 2 * five.bucket_ms())?;
+            assert_stats(&rollups, five, start, (3, 125, 5, 100))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn aggregation_stages_within_the_scanning_read_view() -> Result<()> {
+        let (_dir, rollups) = limited_harness(volume::Limits {
+            max_read_views: 1,
+            ..volume::Limits::default()
+        })?;
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let start = RollupResolution::OneHour.bucket_ms();
+        // A full batch of one completed window, then a child in the next one,
+        // so recomputation (and staging) runs while the scan is still open.
+        let metrics = 16; // The per-transaction batch cap.
+        for index in 0..metrics {
+            rollups.record_sample(TelemetrySample::point(format!("m{index:02}"), start, 1))?;
+        }
+        rollups.record_sample(TelemetrySample::point("next", start + five.bucket_ms(), 2))?;
+        let now = start + 2 * five.bucket_ms();
+        for _ in 0..2 {
+            let report = rollups.downsample_and_prune(now)?;
+            assert_eq!(report.written_5m, metrics + 1);
+            assert_eq!(report.written_1h, metrics + 1);
+        }
+        let report = rollups.downsample_and_prune(start + minute.ttl_ms() + five.bucket_ms())?;
+        assert_eq!(report.pruned_1m, metrics + 1);
+        let rows = rollups.query(five, None, start, start + five.bucket_ms(), 64)?;
+        assert_eq!(rows.len(), metrics + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn initialized_five_minute_prune_fits_its_actual_nineteen_operations() -> Result<()> {
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("rollup.img");
+        let ring_dir = dir.path().join("ring");
+        {
+            // Initialize parents, their bases and 1m expiry under default limits.
+            let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default())?;
+            let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+            let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+            for (offset, value) in [(0, 1), (five.bucket_ms(), 9)] {
+                rollups.record_sample(TelemetrySample::point("m", start + offset, value))?;
+            }
+            rollups.downsample_and_prune(start + 2 * five.bucket_ms())?;
+            let report =
+                rollups.downsample_and_prune(start + minute.ttl_ms() + hour.bucket_ms())?;
+            assert_eq!(report.pruned_1m, 2);
+        }
+        // Worst-case 5m prune is 20 operations; this initialized one needs 19:
+        // source get/delete, own base get/delete, upper base get, folded base
+        // put, 12 child gets and the parent put.
+        let pool = Pool::open(
+            std::slice::from_ref(&img),
+            volume::Limits {
+                max_write_operations: 19,
+                ..volume::Limits::default()
+            },
+        )?;
+        let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+        let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+        let first_expiry = start + five.ttl_ms();
+        let report = rollups.downsample_and_prune(first_expiry)?;
+        assert_eq!(report.pruned_5m, 1);
+        assert_stats(&rollups, hour, start, (2, 10, 1, 9))?;
+        let report = rollups.downsample_and_prune(first_expiry + five.bucket_ms())?;
+        assert_eq!(report.pruned_5m, 1);
+        assert_stats(&rollups, hour, start, (2, 10, 1, 9))?;
+        assert_eq!(
+            rollups
+                .downsample_and_prune(first_expiry + 2 * five.bucket_ms())?
+                .pruned_5m,
+            0
+        );
+        assert_eq!(
+            rollups
+                .downsample_and_prune(start + hour.ttl_ms() + hour.bucket_ms())?
+                .pruned_1h,
+            1
+        );
+        let snap = rollups.store().snapshot()?;
+        for prefix in [
+            five.prefix(),
+            hour.prefix(),
+            PRUNED_5M_PREFIX,
+            PRUNED_1H_PREFIX,
+        ] {
+            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn low_budget_batches_make_progress_at_both_prune_tiers() -> Result<()> {
+        // Exercise operation and logical-byte limits separately. Use maximum
+        // metric lengths so per-item key and encoded-value costs matter.
+        for (max_write_operations, max_write_bytes) in
+            [(128, 1 << 20), (36, 1 << 20), (512, 32 << 10)]
+        {
+            let dir = tempfile::tempdir()?;
+            let pool = Pool::create_image(
+                dir.path().join("rollup.img"),
+                64 << 20,
+                volume::Limits {
+                    max_write_operations,
+                    max_write_bytes,
+                    ..volume::Limits::default()
+                },
+            )?;
+            let ring = Arc::new(TelemetryRingBuffer::open(dir.path().join("ring"))?);
+            let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+            let minute = RollupResolution::OneMinute;
+            let five = RollupResolution::FiveMinutes;
+            let hour = RollupResolution::OneHour;
+            let start = hour.bucket_ms();
+            let metrics = 20;
+            for index in 0..metrics {
+                let metric = format!("{index:0128}");
+                for (offset, value) in [(0, 1), (minute.bucket_ms(), 99), (five.bucket_ms(), 5)] {
+                    rollups.record_sample(TelemetrySample::point(
+                        &metric,
+                        start + offset,
+                        value,
+                    ))?;
+                }
+            }
+            let report = rollups.downsample_and_prune(start + minute.ttl_ms())?;
+            assert_eq!(
+                (
+                    report.flushed_1m,
+                    report.written_5m,
+                    report.written_1h,
+                    report.pruned_1m
+                ),
+                (3 * metrics, 2 * metrics, metrics, metrics)
+            );
+            let report =
+                rollups.downsample_and_prune(start + minute.ttl_ms() + five.bucket_ms())?;
+            assert_eq!(report.pruned_1m, 2 * metrics);
+            let report = rollups.downsample_and_prune(start + five.ttl_ms())?;
+            assert_eq!((report.written_1h, report.pruned_5m), (metrics, metrics));
+            let report = rollups.downsample_and_prune(start + five.ttl_ms() + five.bucket_ms())?;
+            assert_eq!(report.pruned_5m, metrics);
+            let rows = rollups.query(hour, None, start, start, metrics + 1)?;
+            assert_eq!(rows.len(), metrics);
+            for row in rows {
+                assert_eq!((row.count, row.sum, row.min, row.max), (3, 105, 1, 99));
+            }
+            assert_eq!(
+                rollups
+                    .downsample_and_prune(start + hour.ttl_ms())?
+                    .pruned_1h,
+                metrics
+            );
+            let snap = rollups.store().snapshot()?;
+            for prefix in [
+                minute.prefix(),
+                five.prefix(),
+                hour.prefix(),
+                PRUNED_5M_PREFIX,
+                PRUNED_1H_PREFIX,
+            ] {
+                let page = snap.scan_prefix(prefix, None, 1)?;
+                assert!(page.entries.is_empty());
+                assert!(page.next_cursor.is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn largest_timestamp_downsamples_without_wrapping_slots() -> Result<()> {
+        let (_dir, rollups) = harness(0)?;
+        // Keep an unrelated row near zero: overflow must not read it as a
+        // child of the final representable window.
+        rollups.record_sample(TelemetrySample::point("m", 0, 100))?;
+        rollups.record_sample(TelemetrySample::point("m", u64::MAX, 7))?;
+        for now in [u64::MAX - 1, u64::MAX] {
+            rollups.downsample_and_prune(now)?;
+            for resolution in [
+                RollupResolution::OneMinute,
+                RollupResolution::FiveMinutes,
+                RollupResolution::OneHour,
+            ] {
+                let start = resolution.align_ts(u64::MAX);
+                assert_stats(&rollups, resolution, start, (1, 7, 7, 7))?;
+                let rows = rollups.query(resolution, Some("m"), start, u64::MAX, 2)?;
+                assert_eq!(rows[0].last_observed_at_ms, u64::MAX);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_pass_finalizes_retained_children_before_pruning() -> Result<()> {
+        let (_dir, rollups) = harness(0)?;
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let expiry = start + minute.ttl_ms();
+        rollups.record_sample(TelemetrySample::point("m", start, 1))?;
+        rollups.record_sample(TelemetrySample::point("m", start + minute.bucket_ms(), 99))?;
+
+        // Even at the first child's TTL boundary, both rows are still on
+        // disk. A missing destination must be built before either is pruned,
+        // and the pruned child must remain folded on subsequent passes.
+        assert_eq!(rollups.downsample_and_prune(expiry)?.pruned_1m, 1);
+        assert_stats(&rollups, five, start, (2, 100, 1, 99))?;
+        assert_stats(&rollups, hour, start, (2, 100, 1, 99))?;
+
+        rollups.downsample_and_prune(expiry + 1)?;
+        assert_stats(&rollups, five, start, (2, 100, 1, 99))?;
+        assert_stats(&rollups, hour, start, (2, 100, 1, 99))?;
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_writes_and_ring_replay_populate_absent_and_sparse_windows_after_boundary()
+    -> Result<()> {
+        let (_dir, rollups) = harness(0)?;
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let boundary = start + minute.ttl_ms();
+
+        // Seed a sparse window for "sparse" (only minute 2) and an existing
+        // partially-pruned window for "partial" (minute 0 + minute 2).
+        // Metric "absent_direct" and "absent_replay" have no samples yet.
+        rollups.record_sample(TelemetrySample::point(
+            "sparse",
+            start + 2 * minute.bucket_ms(),
+            50,
+        ))?;
+        rollups.record_sample(TelemetrySample::point("partial", start, 1))?;
+        rollups.record_sample(TelemetrySample::point(
+            "partial",
+            start + 2 * minute.bucket_ms(),
+            99,
+        ))?;
+        assert_eq!(rollups.downsample_and_prune(boundary)?.pruned_1m, 1);
+
+        // After the window start has crossed the 1m TTL boundary, deliver
+        // delayed unexpired children via both direct flush and ring replay.
+        rollups.record_sample(TelemetrySample::point(
+            "absent_direct",
+            start + minute.bucket_ms(),
+            10,
+        ))?;
+        rollups.record_sample(TelemetrySample::point(
+            "sparse",
+            start + minute.bucket_ms(),
+            20,
+        ))?;
+        rollups.record_sample(TelemetrySample::point(
+            "partial",
+            start + 3 * minute.bucket_ms(),
+            40,
+        ))?;
+        assert_eq!(rollups.flush_pending()?.flushed_to_store, 3);
+
+        rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+        rollups.record_sample(TelemetrySample::point(
+            "absent_replay",
+            start + minute.bucket_ms(),
+            15,
+        ))?;
+        rollups.record_sample(TelemetrySample::point(
+            "sparse",
+            start + 3 * minute.bucket_ms(),
+            80,
+        ))?;
+        rollups.record_sample(TelemetrySample::point(
+            "partial",
+            start + 4 * minute.bucket_ms(),
+            60,
+        ))?;
+        assert_eq!(rollups.flush_pending()?.spilled_to_ring, 3);
+
+        rollups.downsample_and_prune(boundary + 1)?;
+        for (metric, expected) in [
+            ("absent_direct", (1, 10, 10, 10)),
+            ("absent_replay", (1, 15, 15, 15)),
+            ("sparse", (3, 150, 20, 80)),
+            ("partial", (4, 200, 1, 99)),
+        ] {
+            for resolution in [five, hour] {
+                let rows = rollups.query(resolution, Some(metric), start, start, 2)?;
+                assert_eq!(rows.len(), 1, "missing {resolution:?} bucket for {metric}");
+                let b = &rows[0];
+                assert_eq!((b.count, b.sum, b.min, b.max), expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_backlog_exceeding_one_page_and_spill_backpressure_preserve_all_children() -> Result<()>
+    {
+        let (_dir, rollups) = harness(0)?;
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let boundary = start + minute.ttl_ms();
+
+        // Seed minute 0 durably in the Store, then spill > RING_REPLAY_SCAN_LIMIT
+        // records so a valid unexpired minute-1 child for the same window sits
+        // past the first replay page.
+        rollups.record_sample(TelemetrySample::point("m", start, 1))?;
+        assert_eq!(rollups.flush_pending()?.flushed_to_store, 1);
+
+        let filler_count = super::RING_REPLAY_SCAN_LIMIT + 4;
+        for i in 0..filler_count {
+            let metric = format!("filler-{i}");
+            rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+            rollups.record_sample(TelemetrySample::point(&metric, start + five.bucket_ms(), 1))?;
+            assert_eq!(rollups.flush_pending()?.spilled_to_ring, 1);
+        }
+        rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+        rollups.record_sample(TelemetrySample::point("m", start + minute.bucket_ms(), 99))?;
+        assert_eq!(rollups.flush_pending()?.spilled_to_ring, 1);
+
+        // Pass 1 at the first child's expiry replays only the first page (256)
+        // and prunes minute 0; minute 1 for "m" is still waiting in the ring.
+        let pass1 = rollups.downsample_and_prune(boundary)?;
+        assert_eq!(pass1.flushed_1m, super::RING_REPLAY_SCAN_LIMIT);
+        assert_eq!(pass1.pruned_1m, 1);
+        assert_stats(&rollups, five, start, (1, 1, 1, 1))?;
+
+        // Pass 2 replays the remaining backlog, plus a pending bucket that hits
+        // backpressure and spills on pass 2 before replaying on pass 3.
+        rollups.record_sample(TelemetrySample::point(
+            "m",
+            start + 2 * minute.bucket_ms(),
+            50,
+        ))?;
+        let pass2 = rollups.downsample_and_prune(boundary + 1)?;
+        assert!(pass2.flushed_1m >= 5);
+        assert_stats(&rollups, five, start, (3, 150, 1, 99))?;
+        assert_stats(&rollups, hour, start, (3, 150, 1, 99))?;
+
+        // Transient refusal on a pending minute-3 sample at pass 3 spills it
+        // while minute 1 expires; pass 4 replays and incorporates it cleanly.
+        rollups.record_sample(TelemetrySample::point(
+            "m",
+            start + 3 * minute.bucket_ms(),
+            25,
+        ))?;
+        rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+        let pass3 = rollups.downsample_and_prune(boundary + minute.bucket_ms())?;
+        assert_eq!(pass3.spilled_to_ring, 1);
+        assert_eq!(pass3.pruned_1m, 1);
+
+        let pass4 = rollups.downsample_and_prune(boundary + minute.bucket_ms() + 1)?;
+        assert_eq!(pass4.flushed_1m, 1);
+        assert_stats(&rollups, five, start, (4, 175, 1, 99))?;
+        assert_stats(&rollups, hour, start, (4, 175, 1, 99))?;
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_write_overlapping_prune_is_incorporated_without_double_counting() -> Result<()> {
+        let (_dir, rollups) = harness(0)?;
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let boundary = start + minute.ttl_ms();
+
+        rollups.record_sample(TelemetrySample::point("m", start, 1))?;
+        assert_eq!(rollups.flush_pending()?.flushed_to_store, 1);
+
+        // Deterministically overlap a concurrent flush from a second handle
+        // AFTER aggregate_resolution has snapshotted and written, and right
+        // BEFORE prune_resolution deletes expired 1m rows. Include both an
+        // expired minute-0 contribution and an unexpired minute-1 contribution.
+        let writer =
+            TelemetryRollupStore::new(Arc::clone(rollups.store()), Arc::clone(rollups.ring()));
+        *rollups.test_before_prune.lock() = Some(Box::new(move || {
+            writer
+                .record_sample(TelemetrySample::point("m", start + 500, 19))
+                .unwrap();
+            writer
+                .record_sample(TelemetrySample::point("m", start + minute.bucket_ms(), 80))
+                .unwrap();
+            assert_eq!(writer.flush_pending().unwrap().flushed_to_store, 2);
+        }));
+
+        let first = rollups.downsample_and_prune(boundary)?;
+        assert_eq!(first.pruned_1m, 1);
+        // Pruning atomically folded the latest minute-0 row (1 + 19) into
+        // pruned/5m and recomputed 5m with live minute-1 (80).
+        assert_stats(&rollups, five, start, (3, 100, 1, 80))?;
+
+        // Next pass propagates the updated 5m bucket to 1h without
+        // double-counting either the pruned minute-0 or live minute-1 rows.
+        rollups.downsample_and_prune(boundary + 1)?;
+        assert_stats(&rollups, five, start, (3, 100, 1, 80))?;
+        assert_stats(&rollups, hour, start, (3, 100, 1, 80))?;
+        Ok(())
+    }
+
+    #[test]
+    fn finalization_stream_keeps_metric_groups_across_write_batches() -> Result<()> {
+        let (_dir, rollups) = harness(0)?;
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let metrics = rollups.merge_batch_limit(false) + 1;
+        for index in 0..metrics {
+            let metric = format!("batch-{index}");
+            for (offset, value) in [(0, 1), (minute.bucket_ms(), 99), (five.bucket_ms(), 5)] {
+                rollups.record_sample(TelemetrySample::point(&metric, start + offset, value))?;
+            }
+        }
+
+        let first_expiry = start + minute.ttl_ms();
+        let report = rollups.downsample_and_prune(first_expiry)?;
+        assert_eq!(
+            (report.written_5m, report.written_1h, report.pruned_1m),
+            (2 * metrics, metrics, metrics)
+        );
+        rollups.downsample_and_prune(first_expiry + minute.bucket_ms())?;
+        for (resolution, timestamp, expected) in [
+            (five, start, (2, 100, 1, 99)),
+            (five, start + five.bucket_ms(), (1, 5, 5, 5)),
+            (hour, start, (3, 105, 1, 99)),
+        ] {
+            let rows = rollups.query(resolution, None, timestamp, timestamp, metrics + 1)?;
+            assert_eq!(rows.len(), metrics);
+            for row in rows {
+                assert_eq!((row.count, row.sum, row.min, row.max), expected);
+            }
         }
         Ok(())
     }

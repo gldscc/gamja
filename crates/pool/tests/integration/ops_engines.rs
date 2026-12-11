@@ -50,6 +50,9 @@ fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_an
         (report.flushed_1m, report.written_5m, report.written_1h),
         (1, 1, 1)
     );
+    // Each materialized parent has one durable accounting baseline, even
+    // before source expiry. Repeated downsampling creates no additional keys.
+    rollups.downsample_and_prune(240_000).unwrap();
 
     let expected_buckets = [
         RollupResolution::OneMinute,
@@ -78,8 +81,9 @@ fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_an
     assert_eq!(bucket_keys, expected_buckets.len());
     // The completed v2 retirement marker is durable even on a fresh Store
     // and lives outside the resolution prefixes. An empty ring has no replay
-    // checkpoint, so there is exactly one additional ops metadata key.
-    assert_eq!(ops_keys, expected_buckets.len() + 1);
+    // checkpoint. The 5m and 1h parents each own a baseline which is
+    // initialized atomically with the parent and removed at its TTL.
+    assert_eq!(ops_keys, expected_buckets.len() + 3);
     drop(rows);
     assert_eq!(
         pool::BitRotScrubber::new(store)
