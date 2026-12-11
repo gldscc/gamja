@@ -55,28 +55,38 @@ export function latency(value: number | null | undefined): string {
   return number(value, value < 10 ? 2 : 1);
 }
 
+function validDate(ms: number): Date | null {
+  const date = new Date(ms);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+
 export function timeLabel(value: number): string {
+  const date = validDate(value);
+  if (!date) return MISSING_VALUE;
   return new Intl.DateTimeFormat('en-US', {
     hour: '2-digit',
     minute: '2-digit',
     hour12: false,
-  }).format(new Date(value));
+  }).format(date);
 }
 
-function formatIsoUtcDateTime(ms: number): string {
-  return new Date(ms).toISOString().replace('T', ' ').slice(0, 19);
+function formatIsoUtcDateTime(
+  value: number | null | undefined,
+  millisecondsPerUnit: number,
+  suffix: string,
+): string {
+  if (typeof value !== 'number' || value <= 0) return MISSING_VALUE;
+  const date = validDate(value * millisecondsPerUnit);
+  if (!date) return MISSING_VALUE;
+  return `${date.toISOString().slice(0, -5).replace('T', ' ')}${suffix}`;
 }
 
 export function utcTimestamp(ms: number | null | undefined): string {
-  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return MISSING_VALUE;
-  return `${formatIsoUtcDateTime(ms)} UTC`;
+  return formatIsoUtcDateTime(ms, 1, ' UTC');
 }
 
 export function formatUnixUtc(seconds: number | null | undefined): string {
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
-    return MISSING_VALUE;
-  }
-  return formatIsoUtcDateTime(seconds * 1000);
+  return formatIsoUtcDateTime(seconds, 1000, '');
 }
 
 export interface FormatTableKeyOptions {
@@ -221,7 +231,17 @@ const WARN_STATES = new Set([
   'suppressed_by_maintenance',
 ]);
 
-const SUCCESS_STATES = new Set(['ready', 'active', 'online', 'verified', 'ok', 'mounted', 'attached', 'executed', 'approved']);
+const SUCCESS_STATES = new Set([
+  'ready',
+  'active',
+  'online',
+  'verified',
+  'ok',
+  'mounted',
+  'attached',
+  'executed',
+  'approved',
+]);
 
 const IDLE_STATES = new Set(['unavailable', 'disabled', 'not_supported', 'manual', 'unknown']);
 
