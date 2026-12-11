@@ -1689,6 +1689,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "gamja-gw-kvstore"
+version = "0.1.0"
+dependencies = [
+ "auth",
+ "base64 0.22.1",
+ "bytes",
+ "contracts",
+ "gamja-agent",
+ "gateway-kit",
+ "getrandom 0.4.3",
+ "hmac",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "kvstore",
+ "model",
+ "pki",
+ "pool",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "streaming",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "transport",
+ "url",
+ "volume",
+]
+
+[[package]]
 name = "gamja-gw-nfs"
 version = "0.1.0"
 dependencies = [
@@ -2674,6 +2709,7 @@ dependencies = [
  "model",
  "parking_lot 0.13.0",
  "serde",
+ "tokio",
 ]
 
 [[package]]

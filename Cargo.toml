@@ -7,6 +7,7 @@ members = [
     "apps/gw-sqs",
     "apps/gw-function",
     "apps/gw-rdb",
+    "apps/gw-kvstore",
     "apps/gw-table",
     "apps/gw-nfs",
     "apps/gw-registry",

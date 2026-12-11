@@ -297,6 +297,11 @@ impl TablePort for InMemoryTablePort {
                     }
                     _ => false,
                 }
+            } else if req.key_condition.expression.contains("sk > :after") {
+                match req.key_condition.expr_attr_values.get(":after") {
+                    Some(AttributeValue::S(after)) => sk > after,
+                    _ => false,
+                }
             } else {
                 true
             };
@@ -505,6 +510,7 @@ impl TablePort for InMemoryTablePort {
 }
 
 /// Execute a string-slice command against `KvEngine`.
+#[allow(dead_code)]
 pub fn exec(engine: &KvEngine, session: &mut SessionState, parts: &[&str]) -> RespValue {
     let args: Vec<Bytes> = parts
         .iter()

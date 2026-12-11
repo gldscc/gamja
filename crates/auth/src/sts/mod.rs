@@ -249,6 +249,56 @@ impl Authority {
         Ok(role)
     }
 
+    /// Verify an external OIDC/workload JWT against `role_arn` and return a verified
+    /// [`Principal`] without persisting any STS session record to `_gamja.auth.sessions`.
+    pub async fn verify_web_identity_principal(
+        &self,
+        role_arn: &str,
+        jwt: &str,
+        session_name: &str,
+    ) -> Result<Principal> {
+        let _permit = self.enter()?;
+        let (identity, token_exp) = self.verify_external(jwt, None).await?;
+        let email_verified = identity
+            .claims
+            .get("email_verified")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse::<bool>().ok());
+        let input = VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified,
+            role_arn,
+            session_name,
+            duration_seconds: None,
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        };
+        let validated = ValidatedAssumeRoleInput::from_web_identity(&input)?;
+        let store = self.authz_store.clone();
+        let role_arn_owned = validated.role_arn.to_owned();
+        let role = self
+            .run_authz_blocking(move || {
+                store
+                    .resolve_role_by_arn(&role_arn_owned)?
+                    .filter(|r| r.enabled)
+                    .ok_or(Error::Unauthorized)
+            })
+            .await?;
+        let (_, principal, _) = self
+            .evaluate_web_identity_for_role(
+                &role,
+                &validated,
+                input.identity,
+                token_exp,
+                email_verified,
+            )
+            .await?;
+        Ok(principal)
+    }
+
     /// Issue AWS-standard `ASIA...` STS credentials for a caller whose OIDC token was already
     /// verified (e.g. by `gamja-id`'s OIDC 1.0 IdP or an external workload OIDC verifier).
     pub async fn issue_verified_web_identity(
@@ -270,15 +320,15 @@ impl Authority {
         validated.into_assumed_role_credentials(credentials)
     }
 
-    async fn issue_web_identity_for_role(
+    async fn evaluate_web_identity_for_role(
         &self,
-        role: RoleRecord,
-        validated: ValidatedAssumeRoleInput<'_>,
+        role: &RoleRecord,
+        validated: &ValidatedAssumeRoleInput<'_>,
         mut identity: crate::identity::Identity,
         token_exp: u64,
         email_verified: Option<bool>,
-    ) -> Result<TemporaryCredentials> {
-        let effective_duration = validated.effective_duration(&role)?;
+    ) -> Result<(crate::identity::Identity, Principal, u64)> {
+        let effective_duration = validated.effective_duration(role)?;
         if identity.provider != crate::identity::IdentityProvider::Local
             && self
                 .scim_enrichment(&identity)
@@ -295,69 +345,29 @@ impl Authority {
         if expires <= now_secs {
             return Err(Error::Unauthorized);
         }
-        let merged = trust::validate_and_merge_tags(
-            &identity.tags,
-            &identity.transitive_tag_keys,
-            validated.tags,
-            validated.transitive_tag_keys,
-        )?;
-        let final_source_identity =
-            match (identity.source_identity.clone(), validated.source_identity) {
-                (Some(existing), Some(explicit)) if existing != explicit => {
-                    return Err(Error::Unauthorized);
-                }
-                (Some(existing), _) => Some(existing),
-                (None, Some(explicit)) => Some(explicit.to_owned()),
-                (None, None) => None,
-            };
-        identity.tags = merged.merged;
-        identity.transitive_tag_keys = merged.transitive;
-        identity.source_identity = final_source_identity;
-        identity.validate()?;
-
-        let trust_arn =
-            format_assumed_role_user_arn(validated.role_arn, validated.role_session_name)?;
-        let trust_principal = Principal::authenticated(AuthenticatedPrincipalSpec {
-            kind: PrincipalKind::RoleSession,
-            arn: trust_arn,
-            namespace: role.namespace.clone(),
-            userid: identity.subject.clone(),
-            role_name: Some(role.name.clone()),
-            role_session_name: Some(validated.role_session_name.to_owned()),
-            source_identity: identity.source_identity.clone(),
-            issuer: (!identity.issuer.is_empty()).then(|| identity.issuer.clone()),
-            sub: (!identity.subject.is_empty()).then(|| identity.subject.clone()),
-            aud: identity.aud.clone(),
-            tags: identity.tags.clone(),
-            transitive_tag_keys: identity.transitive_tag_keys.clone(),
-            claims: crate::authz::principal_claims(&identity),
-            auth_method: match identity.provider {
-                crate::identity::IdentityProvider::Saml => AuthMethod::SamlCookie,
-                _ => AuthMethod::OidcBearer,
-            },
-            expires_at: Some(expires),
-            revocation_epoch: None,
-            scim_active: true,
-            access_key_id: None,
-            service_account_id: None,
-            peer_node_id: None,
-        })?;
-        let require_tag_session =
-            !validated.tags.is_empty() || !validated.transitive_tag_keys.is_empty();
-        trust::evaluate_role_trust(
+        let principal = trust::finalize_web_identity_principal(
             &self.authorizer,
-            &role,
-            &trust_principal,
-            &trust::TrustEvalParams {
-                action: contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
-                role_arn: validated.role_arn,
-                now_secs,
-                request_tags: &merged.request,
-                external_id: None,
-                email_verified,
-                require_tag_session,
-            },
+            role,
+            validated,
+            &mut identity,
+            now_secs,
+            expires,
+            email_verified,
         )?;
+        Ok((identity, principal, expires))
+    }
+
+    async fn issue_web_identity_for_role(
+        &self,
+        role: RoleRecord,
+        validated: ValidatedAssumeRoleInput<'_>,
+        identity: crate::identity::Identity,
+        token_exp: u64,
+        email_verified: Option<bool>,
+    ) -> Result<TemporaryCredentials> {
+        let (identity, _principal, expires) = self
+            .evaluate_web_identity_for_role(&role, &validated, identity, token_exp, email_verified)
+            .await?;
         self.persist_issued_credentials(Issued {
             identity,
             role_arn: validated.role_arn.to_owned(),
@@ -1564,5 +1574,149 @@ mod tests {
 
         store.set_get_item_hook(None);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_web_identity_principal_enforces_trust_and_performs_zero_session_writes() {
+        use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
+        use jsonwebtoken::{Algorithm, EncodingKey, Header};
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+
+        let idp = crate::test_support::MockOidcIdp::start().await;
+        let table = Arc::new(CountingMemTable::default());
+        let mut cfg = Config::new("https://auth.example.test").unwrap();
+        cfg.network.allow_insecure_loopback = true;
+        cfg.providers.oidc = Some(idp.oidc_config());
+        let auth = Authority::new(table.into_client(), cfg).await.unwrap();
+
+        let actor = ActorAuthority::root();
+        auth.authz_store()
+            .upsert_namespace(
+                &actor,
+                UpsertNamespaceInput {
+                    namespace: "tenant-ro".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+        let trusted_role = "arn:gamja:iam::tenant-ro:role/kv-reader";
+        auth.authz_store()
+            .upsert_role(
+                &actor,
+                UpsertRoleInput {
+                    namespace: "tenant-ro".into(),
+                    name: "kv-reader".into(),
+                    description: None,
+                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":["alice"]}}}]}"#.into(),
+                    attached_policies: vec![],
+                    inline_policy_json: None,
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        let untrusted_role = "arn:gamja:iam::tenant-ro:role/denied-role";
+        auth.authz_store()
+            .upsert_role(
+                &actor,
+                UpsertRoleInput {
+                    namespace: "tenant-ro".into(),
+                    name: "denied-role".into(),
+                    description: None,
+                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"gamja:sub":["someone-else"]}}}]}"#.into(),
+                    attached_policies: vec![],
+                    inline_policy_json: None,
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+
+        // Arm fail-on-write and fail-on-transact traps to prove zero session writes occur.
+        table.fail_next_write.store(true, Ordering::Release);
+        table.fail_next_transact.store(true, Ordering::Release);
+
+        // 1. Valid JWT succeeds with zero table writes and binds the exact namespace/role/sub.
+        let valid_jwt = idp.sign_jwt("alice", &["devs"]);
+        let principal = auth
+            .verify_web_identity_principal(trusted_role, &valid_jwt, "gw-kvstore")
+            .await
+            .expect("valid JWT must verify cleanly without any session write");
+        assert_eq!(principal.namespace(), "tenant-ro");
+        assert_eq!(principal.role_name(), Some("kv-reader"));
+        assert_eq!(principal.sub(), Some("alice"));
+        assert_eq!(
+            principal.arn(),
+            "arn:gamja:sts::tenant-ro:assumed-role/kv-reader/gw-kvstore"
+        );
+        assert!(
+            table.fail_next_write.load(Ordering::Acquire),
+            "verify_web_identity_principal must not call put/update/delete/batch_write"
+        );
+        assert!(
+            table.fail_next_transact.load(Ordering::Acquire),
+            "verify_web_identity_principal must not call transact_write"
+        );
+
+        let now = model::time::now_secs();
+        let sign_custom = |key: &SigningKey, claims: serde_json::Value| -> String {
+            let mut h = Header::new(Algorithm::EdDSA);
+            h.kid = Some("k1".into());
+            let der = key.to_pkcs8_der().unwrap();
+            jsonwebtoken::encode(&h, &claims, &EncodingKey::from_ed_der(der.as_bytes())).unwrap()
+        };
+
+        // 2. Bad signature (signed with a different Ed25519 key) -> Unauthorized.
+        let wrong_key = SigningKey::from_bytes(&[99u8; 32]);
+        let bad_sig_jwt = sign_custom(
+            &wrong_key,
+            json!({"iss": idp.issuer, "sub": "alice", "aud": "console", "iat": now - 1, "exp": now + 600}),
+        );
+        assert!(matches!(
+            auth.verify_web_identity_principal(trusted_role, &bad_sig_jwt, "gw-kvstore")
+                .await,
+            Err(Error::Unauthorized)
+        ));
+
+        // 3. Wrong audience (signed with real IdP key [7u8; 32]) -> Unauthorized.
+        let real_key = SigningKey::from_bytes(&[7u8; 32]);
+        let wrong_aud_jwt = sign_custom(
+            &real_key,
+            json!({"iss": idp.issuer, "sub": "alice", "aud": "other-app", "iat": now - 1, "exp": now + 600}),
+        );
+        assert!(matches!(
+            auth.verify_web_identity_principal(trusted_role, &wrong_aud_jwt, "gw-kvstore")
+                .await,
+            Err(Error::Unauthorized)
+        ));
+
+        // 4. Expired token -> Unauthorized.
+        let expired_jwt = sign_custom(
+            &real_key,
+            json!({"iss": idp.issuer, "sub": "alice", "aud": "console", "iat": now - 600, "exp": now - 10}),
+        );
+        assert!(matches!(
+            auth.verify_web_identity_principal(trusted_role, &expired_jwt, "gw-kvstore")
+                .await,
+            Err(Error::Unauthorized)
+        ));
+
+        // 5. Untrusted role (valid JWT for alice, role trust only allows someone-else) -> Unauthorized.
+        assert!(matches!(
+            auth.verify_web_identity_principal(untrusted_role, &valid_jwt, "gw-kvstore")
+                .await,
+            Err(Error::Unauthorized)
+        ));
+
+        // Confirm traps were never tripped across all failure paths either.
+        assert!(table.fail_next_write.load(Ordering::Acquire));
+        assert!(table.fail_next_transact.load(Ordering::Acquire));
     }
 }
