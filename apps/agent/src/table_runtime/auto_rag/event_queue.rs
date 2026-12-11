@@ -2,14 +2,14 @@
 
 use super::{
     DEFAULT_AUTO_RAG_BATCH_LIMIT,
-    backfill::DEFAULT_BACKFILL_PAGE_LIMIT,
+    backfill::{BucketBinding, DEFAULT_BACKFILL_PAGE_LIMIT},
     runtime::{
         AutoRagQueueStats, AutoRagRuntime, MAX_POLICY_REVISION_RETRIES, PendingPolicies,
         QueuedAutoRagItem,
     },
 };
 use contracts::{
-    auto_rag::{AutoRagEventKind, AutoRagObjectEvent, is_bucket_auto_index_policy_id},
+    auto_rag::{AutoRagEventKind, AutoRagObjectEvent},
     events::CloudEvent,
 };
 use model::{DatasetId, Error, Result, io};
@@ -129,7 +129,8 @@ impl AutoRagRuntime {
                         item.dataset_hint,
                         pending.max_object_bytes,
                     )
-                    .ok();
+                    .ok()
+                    .flatten();
             }
 
             while let Some(policy_id) = pending.ids.front() {
@@ -150,10 +151,6 @@ impl AutoRagRuntime {
         policy_id: &str,
         full_evt: &AutoRagObjectEvent,
     ) -> Result<Option<AutoRagProcessOutcome>> {
-        if self.enrolled && is_bucket_auto_index_policy_id(policy_id) {
-            return Ok(None);
-        }
-
         for _ in 0..MAX_POLICY_REVISION_RETRIES {
             let expected_epoch = *self.policy_gate.read();
             let Some(policy) = self.get_policy(policy_id)? else {
@@ -161,6 +158,18 @@ impl AutoRagRuntime {
             };
             if !policy.matches_object(&full_evt.bucket, &full_evt.object_key) {
                 return Ok(None);
+            }
+            let mut bucket_job = self.bucket_job_for_policy(&policy)?;
+            if let Some(job) = bucket_job.as_mut() {
+                if self.enrolled {
+                    return Ok(None);
+                }
+                if let BucketBinding::Broken(err) = self.recover_bucket_binding(&policy, job)? {
+                    return self
+                        .zero_egress_worker()
+                        .record_policy_failure(&policy, full_evt, &err)
+                        .map(Some);
+                }
             }
             let worker = match self.worker_for_policy_event(&policy, full_evt.kind, expected_epoch)
             {
@@ -175,14 +184,7 @@ impl AutoRagRuntime {
                         .map(Some);
                 }
             };
-            let dispatch = if is_bucket_auto_index_policy_id(policy_id) {
-                let Some(mut job) = self
-                    .zero_egress_worker()
-                    .get_bucket_job(&policy.source_bucket)?
-                else {
-                    return Ok(None);
-                };
-                self.recover_bucket_binding(&policy, &mut job)?;
+            let dispatch = if let Some(job) = bucket_job {
                 let mut outcome = None;
                 let same_provider =
                     job.active_provider_fingerprint == policy.provider_fingerprint();

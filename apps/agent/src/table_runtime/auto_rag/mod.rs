@@ -3,6 +3,7 @@
 //! `/v1/autorag/*` RPC dispatcher for `apps/agent`.
 
 mod backfill;
+mod bucket_adoption;
 #[cfg(test)]
 mod bucket_tests;
 mod bucket_toggle;

@@ -5,12 +5,13 @@
 //! metadata `\x82rag_doc/<policy_id>/g<gen>/<key>` in bounded pages: enqueues/indexes missing
 //! or stale documents and deletes orphaned documents whose S3 objects were removed.
 
-use super::{reader::AutoRagListedObject, runtime::AutoRagRuntime};
+use super::{backfill::BucketBinding, reader::AutoRagListedObject, runtime::AutoRagRuntime};
 use contracts::{
     auto_rag::{
         AutoRagEventKind, AutoRagObjectEvent, ReconcileBucketAutoIndexResp,
         auto_index_unsupported_topology, bucket_auto_index_policy_id,
     },
+    table::TableName,
     validation::validate_bucket_name,
 };
 use model::{Error, Result, io, time::now_ms};
@@ -39,21 +40,34 @@ impl AutoRagRuntime {
         bucket: &str,
     ) -> Result<ReconcileBucketAutoIndexResp> {
         let policy_id = bucket_auto_index_policy_id(bucket)?;
-        let expected_epoch = *self.policy_gate.read();
-        let policy = self.get_policy(&policy_id)?.ok_or(Error::NotFound)?;
-        if policy.source_bucket != bucket {
-            return Err(Error::NotFound);
+        let (policy, mut job, expected_epoch) = {
+            let epoch = self.policy_gate.write();
+            let policy = self.get_policy(&policy_id)?.ok_or(Error::NotFound)?;
+            if policy.source_bucket != bucket {
+                return Err(Error::NotFound);
+            }
+            if !policy.enabled {
+                return Err(Error::conflict(
+                    "cannot reconcile a disabled bucket auto-index",
+                ));
+            }
+            let worker = self.zero_egress_worker();
+            let job = match worker.get_bucket_job(bucket)? {
+                Some(job) => job,
+                None => {
+                    self.check_unshared_bucket_table(&policy_id, &policy.target_table)?;
+                    let name = TableName::parse(&policy.target_table)?;
+                    let schema = self.catalog_port().get_table_by_name(&name)?;
+                    let job = self.adopt_legacy_bucket_job(&policy, &schema)?;
+                    worker.put_bucket_job(&job)?;
+                    job
+                }
+            };
+            (policy, job, *epoch)
+        };
+        if let BucketBinding::Broken(err) = self.recover_bucket_binding(&policy, &mut job)? {
+            return Err(err);
         }
-        if !policy.enabled {
-            return Err(Error::conflict(
-                "cannot reconcile a disabled bucket auto-index",
-            ));
-        }
-        let mut job = self
-            .zero_egress_worker()
-            .get_bucket_job(bucket)?
-            .ok_or(Error::NotFound)?;
-        self.recover_bucket_binding(&policy, &mut job)?;
         if job.active_provider_fingerprint != policy.provider_fingerprint() {
             return Err(Error::conflict(
                 "cannot reconcile while the embedding provider is changing",
@@ -93,7 +107,9 @@ impl AutoRagRuntime {
                 let last_key = page.last().map(|o| o.key.clone());
                 let page_len = page.len();
                 for obj in page {
-                    if policy.matches_object(bucket, &obj.key) {
+                    if obj.size <= policy.max_object_bytes
+                        && policy.matches_object(bucket, &obj.key)
+                    {
                         bucket_buf.push_back(obj);
                     }
                 }
@@ -235,8 +251,8 @@ fn reconcile_put_object(
         None,
         policy.max_object_bytes,
     ) {
-        Ok(bytes) => bytes,
-        Err(Error::NotFound) => return Ok(()),
+        Ok(Some(bytes)) => bytes,
+        Ok(None) | Err(Error::NotFound) => return Ok(()),
         Err(err) => {
             let evt = AutoRagObjectEvent {
                 event_id: format!("reconcile-err-{ts}"),

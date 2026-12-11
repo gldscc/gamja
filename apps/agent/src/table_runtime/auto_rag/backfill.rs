@@ -20,6 +20,12 @@ use table::auto_rag::{AutoRagWorker, PolicyRevisionSuperseded, StagedBackfillChu
 /// Default listing page size per backfill checkpoint step.
 pub const DEFAULT_BACKFILL_PAGE_LIMIT: usize = 64;
 
+pub(super) enum BucketBinding {
+    Active,
+    Recovered,
+    Broken(Error),
+}
+
 impl AutoRagRuntime {
     /// Execute one bounded backfill / generation-reindex / retirement-drain / periodic-reconcile
     /// step across all persisted bucket auto-index jobs under `io::Class::Background`.
@@ -35,10 +41,16 @@ impl AutoRagRuntime {
         io::with_class(io::Class::Background, || {
             let jobs = self.zero_egress_worker().list_bucket_jobs()?;
             let mut work_done = 0usize;
+            let mut first_error = None;
             for job in jobs {
-                work_done = work_done.saturating_add(self.advance_single_job(job, page_limit)?);
+                match self.advance_single_job(job, page_limit) {
+                    Ok(work) => work_done = work_done.saturating_add(work),
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                    }
+                }
             }
-            Ok(work_done)
+            first_error.map_or(Ok(work_done), Err)
         })
     }
 
@@ -66,8 +78,10 @@ impl AutoRagRuntime {
         let Some(policy) = self.get_policy(&job.policy_id)? else {
             return Ok(work);
         };
-        if self.recover_bucket_binding(&policy, &mut job)? {
-            return Ok(1);
+        match self.recover_bucket_binding(&policy, &mut job)? {
+            BucketBinding::Active => {}
+            BucketBinding::Recovered => return Ok(1),
+            BucketBinding::Broken(_) => return Ok(0),
         }
 
         // 1. Drain and drop retired generations once `now >= drain_until_ms`.
@@ -131,18 +145,17 @@ impl AutoRagRuntime {
                 pending.generation,
             )?;
             if fail_count > 0 {
-                // Revisit this page after recovery. Matching ETags skip work already committed.
+                // Keep this page's checkpoint until all eligible objects are indexed.
+                // Matching ETags skip writes already committed by a partial attempt.
+                if pending.failed != fail_count {
+                    pending.failed = fail_count;
+                    job.pending_generation = Some(pending);
+                    job.updated_at_ms = now_ms();
+                    self.zero_egress_worker().put_bucket_job(&job)?;
+                }
                 return Ok(work);
             }
-            // Older jobs advanced past failures. Rescan the staging generation before promotion.
-            if pending.failed > 0 {
-                pending.cursor_after_key = None;
-                pending.indexed = 0;
-                pending.failed = 0;
-                job.pending_generation = Some(pending);
-                self.zero_egress_worker().put_bucket_job(&job)?;
-                return Ok(work.max(1));
-            }
+            pending.failed = 0;
             pending.indexed = pending.indexed.saturating_add(ok_count);
             work = work.saturating_add(ok_count as usize);
             let next = next_cursor.or_else(|| {
@@ -229,27 +242,33 @@ impl AutoRagRuntime {
         &self,
         policy: &AutoRagPolicy,
         job: &mut BucketAutoIndexJobRecord,
-    ) -> Result<bool> {
+    ) -> Result<BucketBinding> {
         if job.target_table != policy.target_table
             || job.policy_id != policy.policy_id
             || job.bucket != policy.source_bucket
         {
-            return Err(Error::conflict(
+            return Ok(BucketBinding::Broken(Error::conflict(
                 "bucket auto-index job does not match policy",
-            ));
+            )));
         }
         let name = TableName::parse(&job.target_table)?;
-        let binding = self.catalog_port().get_table_by_name(&name)?;
+        let binding = match self.catalog_port().get_table_by_name(&name) {
+            Ok(binding) => binding,
+            Err(Error::NotFound) => return Ok(BucketBinding::Broken(Error::NotFound)),
+            Err(err) => return Err(err),
+        };
         if let Some(pending) = job.pending_generation.clone()
             && binding.id == pending.table_id
         {
             self.checkpoint_generation_swap(job, pending)?;
-            return Ok(true);
+            return Ok(BucketBinding::Recovered);
         }
         if binding.id != job.active_table_id {
-            return Err(Error::conflict("bucket auto-index table binding changed"));
+            return Ok(BucketBinding::Broken(Error::conflict(
+                "bucket auto-index table binding changed",
+            )));
         }
-        Ok(false)
+        Ok(BucketBinding::Active)
     }
 
     fn checkpoint_generation_swap(
@@ -307,12 +326,13 @@ impl AutoRagRuntime {
         let mut pending: Vec<(AutoRagListedObject, Option<DocChunkIndexRecord>)> =
             Vec::with_capacity(matched.len());
         for (obj, prev) in matched.into_iter().zip(existing) {
-            if prev
-                .as_ref()
-                .is_some_and(|p| p.source_etag.as_deref() == Some(obj.etag.as_str()))
+            if obj.size <= policy.max_object_bytes
+                && prev
+                    .as_ref()
+                    .is_some_and(|p| p.source_etag.as_deref() == Some(obj.etag.as_str()))
             {
                 ok_total = ok_total.saturating_add(1);
-            } else {
+            } else if obj.size <= policy.max_object_bytes || prev.is_some() {
                 pending.push((obj, prev));
             }
         }
@@ -342,7 +362,7 @@ impl AutoRagRuntime {
             }
             if wave.len() == 1 || concurrency == 1 {
                 for sub_batch in wave {
-                    let (staged, skipped_ok, read_fail) = stage_backfill_sub_batch(
+                    let (staged, read_fail) = stage_backfill_sub_batch(
                         policy,
                         worker.as_ref(),
                         reader.as_ref(),
@@ -350,9 +370,7 @@ impl AutoRagRuntime {
                         target_table_id,
                         generation,
                     )?;
-                    ok_total = ok_total
-                        .saturating_add(skipped_ok)
-                        .saturating_add(staged.ok_fallback);
+                    ok_total = ok_total.saturating_add(staged.ok_fallback);
                     fail_total = fail_total
                         .saturating_add(read_fail)
                         .saturating_add(staged.failed);
@@ -373,10 +391,8 @@ impl AutoRagRuntime {
                     )
                 })?;
                 for res in results {
-                    let (staged, skipped_ok, read_fail) = res?;
-                    ok_total = ok_total
-                        .saturating_add(skipped_ok)
-                        .saturating_add(staged.ok_fallback);
+                    let (staged, read_fail) = res?;
+                    ok_total = ok_total.saturating_add(staged.ok_fallback);
                     fail_total = fail_total
                         .saturating_add(read_fail)
                         .saturating_add(staged.failed);
@@ -408,22 +424,28 @@ fn stage_backfill_sub_batch(
     sub_batch: Vec<(AutoRagListedObject, Option<DocChunkIndexRecord>)>,
     target_table_id: TableId,
     generation: u64,
-) -> Result<(StagedBackfillChunk, u64, u64)> {
+) -> Result<(StagedBackfillChunk, u64)> {
     let mut events = Vec::with_capacity(sub_batch.len());
-    let mut skipped_ok = 0u64;
     let mut read_fail = 0u64;
     for (obj, prev) in sub_batch {
         let ts = now_ms();
-        let payload = match reader.read_object(
-            &policy.source_bucket,
-            &obj.key,
-            None,
-            policy.max_object_bytes,
-        ) {
-            Ok(bytes) => bytes,
-            Err(Error::NotFound) => {
-                skipped_ok = skipped_ok.saturating_add(1);
-                continue;
+        let read = if obj.size > policy.max_object_bytes {
+            Ok(None)
+        } else {
+            reader.read_object(
+                &policy.source_bucket,
+                &obj.key,
+                None,
+                policy.max_object_bytes,
+            )
+        };
+        let (kind, payload) = match read {
+            Ok(Some(bytes)) => (AutoRagEventKind::Put, Some(bytes)),
+            Ok(None) | Err(Error::NotFound) => {
+                if prev.is_none() {
+                    continue;
+                }
+                (AutoRagEventKind::Delete, None)
             }
             Err(err) => {
                 let evt = AutoRagObjectEvent {
@@ -446,16 +468,27 @@ fn stage_backfill_sub_batch(
         };
         let evt = AutoRagObjectEvent {
             event_id: format!("backfill-{generation}-{ts}"),
-            kind: AutoRagEventKind::Put,
+            kind,
             bucket: policy.source_bucket.clone(),
             object_key: obj.key,
             etag: Some(obj.etag),
             content_type: obj.content_type,
             timestamp_ms: ts,
-            payload: Some(payload),
+            payload,
             source_chunks: None,
         };
-        events.push((evt, prev));
+        if kind == AutoRagEventKind::Delete {
+            let outcome = worker.process_event_for_generation(
+                policy,
+                &evt,
+                Some(target_table_id),
+                generation,
+                generation == 0,
+            )?;
+            read_fail = read_fail.saturating_add(u64::from(!outcome.succeeded));
+        } else {
+            events.push((evt, prev));
+        }
     }
     match worker.stage_backfill_chunk_for_generation(
         policy,
@@ -464,7 +497,7 @@ fn stage_backfill_sub_batch(
         generation,
         generation == 0,
     ) {
-        Ok(staged) => Ok((staged, skipped_ok, read_fail)),
+        Ok(staged) => Ok((staged, read_fail)),
         Err(err) if PolicyRevisionSuperseded::is_err(&err) => Err(err),
         Err(err) => Err(err),
     }

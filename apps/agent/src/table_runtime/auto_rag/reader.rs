@@ -15,13 +15,14 @@ pub struct AutoRagListedObject {
 /// Abstracts object payload reads and key-ordered bucket listing for Auto-RAG ingest,
 /// resumable backfill, and reconciliation.
 pub trait AutoRagObjectReader: Send + Sync {
+    /// Returns `None` when the current object exceeds the requested size limit.
     fn read_object(
         &self,
         bucket: &str,
         object_key: &str,
         dataset_hint: Option<DatasetId>,
         max_bytes: u64,
-    ) -> Result<Vec<u8>>;
+    ) -> Result<Option<Vec<u8>>>;
 
     /// List objects in `bucket` in lexicographical key order starting strictly after `after`.
     ///
@@ -56,7 +57,7 @@ impl AutoRagObjectReader for CatalogAutoRagObjectReader {
         object_key: &str,
         dataset_hint: Option<DatasetId>,
         max_bytes: u64,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>> {
         let dataset = match self.catalog.bucket(bucket) {
             Ok(ds) => ds,
             Err(Error::NotFound) => match dataset_hint {
@@ -67,9 +68,7 @@ impl AutoRagObjectReader for CatalogAutoRagObjectReader {
         };
         let info = self.objects.head_object(dataset, object_key)?;
         if info.size > max_bytes {
-            return Err(Error::InvalidArgument(
-                "object payload exceeds policy max_object_bytes".into(),
-            ));
+            return Ok(None);
         }
         let len = usize::try_from(info.size)
             .map_err(|_| Error::InvalidArgument("object size exceeds usize".into()))?;
@@ -77,7 +76,7 @@ impl AutoRagObjectReader for CatalogAutoRagObjectReader {
         if info.size > 0 {
             self.objects.get_range(&info, 0, info.size, &mut buf)?;
         }
-        Ok(buf)
+        Ok(Some(buf))
     }
 
     fn list_objects(

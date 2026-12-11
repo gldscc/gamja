@@ -88,15 +88,15 @@ impl AutoRagObjectReader for InMemBucketReader {
         key: &str,
         _dataset_hint: Option<DatasetId>,
         max_bytes: u64,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>> {
         let guard = self.objects.read();
         let (_, body) = guard
             .get(&(bucket.to_owned(), key.to_owned()))
             .ok_or(Error::NotFound)?;
         if body.len() as u64 > max_bytes {
-            return Err(Error::InvalidArgument("object exceeds max_bytes".into()));
+            return Ok(None);
         }
-        Ok(body.clone())
+        Ok(Some(body.clone()))
     }
 
     fn list_objects(
@@ -627,6 +627,7 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     reindex.provider_id = Some("prov-b".into());
     rt.put_bucket_auto_index(&reindex)?;
     assert_eq!(rt.step_bucket_jobs(64)?, 0);
+    assert_eq!(rt.get_bucket_auto_index("docs")?.failed, 1);
     assert_eq!(engine.get_table_schema_by_name(&name)?.id, old_id);
     assert_eq!(query_doc_chunks(&engine, old_id, "docs", "one.txt")?, 1);
 
@@ -666,6 +667,93 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     rt.step_bucket_jobs(1)?;
     let repeated = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
     assert_eq!(recovered, repeated);
+    Ok(())
+}
+
+#[test]
+fn provider_switch_skips_large_objects_at_listing_and_read_time() -> Result<()> {
+    struct StaleListing(InMemBucketReader);
+
+    impl AutoRagObjectReader for StaleListing {
+        fn read_object(
+            &self,
+            bucket: &str,
+            key: &str,
+            dataset_hint: Option<DatasetId>,
+            max_bytes: u64,
+        ) -> Result<Option<Vec<u8>>> {
+            assert_ne!(key, "listed-large.txt", "listing should rule out the read");
+            self.0.read_object(bucket, key, dataset_hint, max_bytes)
+        }
+
+        fn list_objects(
+            &self,
+            bucket: &str,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<(Vec<AutoRagListedObject>, Option<String>)> {
+            let (mut page, next) = self.0.list_objects(bucket, prefix, after, limit)?;
+            for object in &mut page {
+                if object.key == "grew-after-listing.txt" {
+                    object.size = 8;
+                }
+            }
+            Ok((page, next))
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let fx = SingleNodeFixture::create(&dir.path().join("over-limit.img"), 64 << 20)?;
+    let engine = fx.tr.engine().clone();
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
+    rt.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+    rt.set_reconcile_interval_ms(0);
+    let reader = Arc::new(StaleListing(InMemBucketReader::new()));
+    reader
+        .0
+        .put("docs", "small.txt", "small", b"eligible document".to_vec());
+    rt.attach_object_reader(reader.clone());
+
+    let mut req = put_req("docs", true);
+    req.provider_id = Some("prov-a".into());
+    req.max_object_bytes = Some(64);
+    let initial = rt.put_bucket_auto_index(&req)?;
+    rt.drain_bucket_jobs(2)?;
+    let name = TableName::parse(&initial.target_table)?;
+    let old_id = engine.get_table_schema_by_name(&name)?.id;
+
+    reader
+        .0
+        .put("docs", "listed-large.txt", "large", vec![b'x'; 65]);
+    reader
+        .0
+        .put("docs", "grew-after-listing.txt", "grown", vec![b'x'; 65]);
+    req.provider_id = Some("prov-b".into());
+    rt.put_bucket_auto_index(&req)?;
+    rt.drain_bucket_jobs(2)?;
+
+    let status = rt.get_bucket_auto_index("docs")?;
+    let new_id = engine.get_table_schema_by_name(&name)?.id;
+    assert_ne!(old_id, new_id);
+    assert_eq!(status.state, BucketAutoIndexPhase::Ready);
+    assert_eq!(status.generation, 1);
+    assert_eq!(status.failed, 0);
+    let job = rt
+        .zero_egress_worker()
+        .get_bucket_job("docs")?
+        .ok_or(Error::NotFound)?;
+    assert_eq!(job.backfill_indexed, 1);
+    assert_eq!(query_doc_chunks(&engine, new_id, "docs", "small.txt")?, 1);
+    assert_eq!(
+        query_doc_chunks(&engine, new_id, "docs", "listed-large.txt")?,
+        0
+    );
+    assert_eq!(
+        query_doc_chunks(&engine, new_id, "docs", "grew-after-listing.txt")?,
+        0
+    );
     Ok(())
 }
 
@@ -855,21 +943,23 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
         include_suffixes: Vec::new(),
         target_table: "foreign_tbl".into(),
         provider_id: None,
-        vector_index_name: None,
+        vector_index_name: Some("vec_idx".into()),
         sparse_index_name: Some("bm25_idx".into()),
         chunk_tokens: 128,
         chunk_overlap: 16,
         sparse_bm25: true,
-        dense_embed: None,
+        dense_embed: Some(dense_cfg("historical", 3)),
         max_object_bytes: 1024 * 1024,
         enabled: true,
         created_at_ms: 1,
         updated_at_ms: 1,
     };
+    let foreign_id = TableId(599);
+    engine.create_table(&default_rag_table_schema(foreign_id, &foreign_policy)?)?;
     rt.upsert_policy(&foreign_policy, UpsertPrecondition::Any)?;
     let err = rt
         .put_bucket_auto_index(&put_req("conflict", true))
-        .expect_err("must fail with AutoIndexIdConflict");
+        .unwrap_err();
     assert!(is_auto_index_id_conflict(&err));
     // Verify NOTHING was written or mutated.
     assert_eq!(
@@ -877,6 +967,23 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
         "other-bucket"
     );
     assert_eq!(count_store_prefix(&store, b"\x82rag_job/conflict")?, 0);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let enrolled =
+        AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).with_enrollment(true);
+    for (runtime, key) in [(&rt, "direct.txt"), (&enrolled, "enrolled.txt")] {
+        runtime.attach_embedder_factory(counting_embedder_factory(Arc::clone(&calls)));
+        assert!(runtime.enqueue_cloud_event(
+            put_event("other-bucket", key),
+            Some(b"legacy policy text".to_vec())
+        )?);
+        runtime.step_once(16)?;
+        assert_eq!(
+            query_doc_chunks(&engine, foreign_id, "other-bucket", key)?,
+            1
+        );
+    }
+    assert_eq!(calls.load(Ordering::Acquire), 2);
 
     // A disabled policy cannot claim a table created later or shared by a caller-ID policy.
     let disabled = rt.put_bucket_auto_index(&put_req("adopt", false))?;
@@ -946,6 +1053,151 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
         .expect_err("must fail with AutoIndexTableConflict");
     assert!(is_auto_index_table_conflict(&tbl_err));
     assert!(rt.get_policy("bucket.fresh-bkt")?.is_none());
+    Ok(())
+}
+
+fn put_event(bucket: &str, key: &str) -> CloudEvent {
+    CloudEvent::new(
+        key,
+        "s3/test",
+        "io.gamja.storage.object.put",
+        1_700_000_000_000,
+        format!("{bucket}/{key}"),
+        EventSeverity::Info,
+        serde_json::json!({"bucket": bucket, "key": key, "etag": "legacy"}),
+    )
+}
+
+#[test]
+fn same_bucket_legacy_index_adopts_on_put_and_reconcile() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fx = SingleNodeFixture::create(&dir.path().join("adoption.img"), 64 << 20)?;
+    let engine = fx.tr.engine().clone();
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY);
+    rt.attach_object_reader(Arc::new(InMemBucketReader::new()));
+    rt.set_reconcile_interval_ms(0);
+
+    for (bucket, tid, via_put) in [
+        ("adopt-on-put", TableId(601), true),
+        ("adopt-on-reconcile", TableId(602), false),
+    ] {
+        let mut policy = CreateAutoRagPolicyReq {
+            policy_id: "historical".into(),
+            source_bucket: bucket.into(),
+            prefix_filter: String::new(),
+            target_table: format!("rag.{bucket}"),
+            vector_index_name: None,
+            sparse_index_name: None,
+            chunk_tokens: 128,
+            chunk_overlap: 16,
+            sparse_bm25: true,
+            dense_embed: None,
+            max_object_bytes: 1024,
+            enabled: true,
+        }
+        .into_policy(1)?;
+        policy.policy_id = contracts::auto_rag::bucket_auto_index_policy_id(bucket)?;
+        engine.create_table(&default_rag_table_schema(tid, &policy)?)?;
+        rt.upsert_policy(&policy, UpsertPrecondition::Any)?;
+
+        assert!(rt.enqueue_cloud_event(
+            put_event(bucket, "deleted.txt"),
+            Some(b"orphaned legacy text".to_vec())
+        )?);
+        rt.step_once(16)?;
+        assert_eq!(query_doc_chunks(&engine, tid, bucket, "deleted.txt")?, 1);
+        assert!(rt.zero_egress_worker().get_bucket_job(bucket)?.is_none());
+        let legacy_doc_key = [
+            b"\x82rag_doc/".as_slice(),
+            policy.policy_id.as_bytes(),
+            b"/g0/deleted.txt",
+        ]
+        .concat();
+        fx.owner.raw_store().commit_kv_ops(
+            &[volume::KvOp::Delete(&legacy_doc_key)],
+            Duration::from_secs(1),
+        )?;
+        assert!(
+            rt.zero_egress_worker()
+                .list_indexed_docs_page(&policy.policy_id, 0, None, 1)?
+                .is_empty()
+        );
+
+        if via_put {
+            let status = rt.put_bucket_auto_index(&put_req(bucket, true))?;
+            assert_eq!(status.state, BucketAutoIndexPhase::Ready);
+        }
+        let report = rt.reconcile_bucket_auto_index(bucket)?;
+        assert_eq!(report.deleted_orphans, 1);
+        assert_eq!(
+            rt.zero_egress_worker()
+                .get_bucket_job(bucket)?
+                .ok_or(Error::NotFound)?
+                .active_table_id,
+            tid
+        );
+        assert_eq!(query_doc_chunks(&engine, tid, bucket, "deleted.txt")?, 0);
+        let manifest_prefix = [
+            b"\x82rag_idx/".as_slice(),
+            policy.policy_id.as_bytes(),
+            b"/",
+        ]
+        .concat();
+        assert_eq!(
+            count_store_prefix(&fx.owner.raw_store(), &manifest_prefix)?,
+            0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn removed_auto_index_binding_does_not_block_another_bucket() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fx = SingleNodeFixture::create(&dir.path().join("broken-binding.img"), 64 << 20)?;
+    let engine = fx.tr.engine().clone();
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY);
+    rt.set_reconcile_interval_ms(0);
+    let reader = Arc::new(InMemBucketReader::new());
+    reader.put(
+        "z-healthy",
+        "backfill.txt",
+        "backfill",
+        b"backfilled document".to_vec(),
+    );
+    rt.attach_object_reader(reader);
+
+    let broken = rt.put_bucket_auto_index(&put_req("a-broken", true))?;
+    let healthy = rt.put_bucket_auto_index(&put_req("z-healthy", true))?;
+    let broken_id = engine
+        .get_table_schema_by_name(&TableName::parse(&broken.target_table)?)?
+        .id;
+    let healthy_id = engine
+        .get_table_schema_by_name(&TableName::parse(&healthy.target_table)?)?
+        .id;
+    engine.delete_table(broken_id)?;
+    for bucket in ["a-broken", "z-healthy"] {
+        assert!(rt.enqueue_cloud_event(
+            put_event(bucket, "live.txt"),
+            Some(b"live document".to_vec())
+        )?);
+    }
+
+    rt.step_once(16)?;
+    assert_eq!(rt.queue_stats().queue_len, 0);
+    assert_eq!(rt.stats(&broken.policy_id)?.failed_events, 1);
+    assert_eq!(
+        query_doc_chunks(&engine, healthy_id, "z-healthy", "live.txt")?,
+        1
+    );
+    assert_eq!(
+        query_doc_chunks(&engine, healthy_id, "z-healthy", "backfill.txt")?,
+        1
+    );
+    assert_eq!(
+        rt.get_bucket_auto_index("z-healthy")?.state,
+        BucketAutoIndexPhase::Ready
+    );
     Ok(())
 }
 

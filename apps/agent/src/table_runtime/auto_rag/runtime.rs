@@ -4,9 +4,9 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     auto_rag::{
         AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagPolicyDlqPage,
-        AutoRagStats, AutoRagStatusReply, DEFAULT_BACKFILL_CONCURRENCY,
+        AutoRagStats, AutoRagStatusReply, BucketAutoIndexJobRecord, DEFAULT_BACKFILL_CONCURRENCY,
         DEFAULT_GENERATION_DRAIN_MS, DEFAULT_RECONCILE_INTERVAL_MS, EmbedEndpointConfig,
-        is_bucket_auto_index_policy_id,
+        bucket_auto_index_policy_id, is_bucket_auto_index_policy_id,
     },
     table::{TableId, TableSchema},
 };
@@ -243,6 +243,18 @@ impl AutoRagRuntime {
         self.fastcdc.store(Arc::new(params));
     }
 
+    pub(super) fn with_table_target<T>(
+        &self,
+        f: impl FnOnce(&dyn AutoRagTableTarget) -> Result<T>,
+    ) -> Result<T> {
+        let attached = self.table_target.load_full();
+        let target: &dyn AutoRagTableTarget = match attached.as_deref() {
+            Some(target) => target.as_ref(),
+            None => &self.engine,
+        };
+        f(target)
+    }
+
     fn attach_target_to_worker(&self, worker: AutoRagWorker) -> AutoRagWorker {
         match self.table_target.load_full() {
             Some(target) => worker.with_table_target(Arc::clone(target.as_ref())),
@@ -257,12 +269,25 @@ impl AutoRagRuntime {
         )
     }
 
+    pub(super) fn bucket_job_for_policy(
+        &self,
+        policy: &AutoRagPolicy,
+    ) -> Result<Option<BucketAutoIndexJobRecord>> {
+        if !is_bucket_auto_index_policy_id(&policy.policy_id)
+            || bucket_auto_index_policy_id(&policy.source_bucket)? != policy.policy_id
+        {
+            return Ok(None);
+        }
+        self.zero_egress_worker()
+            .get_bucket_job(&policy.source_bucket)
+    }
+
     pub(super) fn worker_for_policy(
         &self,
         policy: &AutoRagPolicy,
         expected_epoch: u64,
     ) -> Result<AutoRagWorker> {
-        let dense = if is_bucket_auto_index_policy_id(&policy.policy_id) {
+        let dense = if self.bucket_job_for_policy(policy)?.is_some() {
             match (&policy.provider_id, &policy.dense_embed) {
                 (None, None) => None,
                 (Some(id), Some(previous)) => {
@@ -355,12 +380,14 @@ impl AutoRagRuntime {
             next.created_at_ms = prev.created_at_ms;
             next.preserve_secrets_from(&prev);
         }
-        if !is_bucket_auto_index_policy_id(&next.policy_id)
-            && self
-                .zero_egress_worker()
-                .list_bucket_jobs()?
-                .iter()
-                .any(|job| job.target_table == next.target_table)
+        if self
+            .zero_egress_worker()
+            .list_bucket_jobs()?
+            .iter()
+            .any(|job| {
+                job.target_table == next.target_table
+                    && (job.policy_id != next.policy_id || job.bucket != next.source_bucket)
+            })
         {
             return Err(Error::conflict("table belongs to a bucket auto-index"));
         }

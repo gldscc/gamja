@@ -24,8 +24,7 @@ impl AutoRagRuntime {
     ///
     /// - Fails closed with `AutoIndexIdConflict` (writing nothing) if `bucket.<b>` exists with
     ///   a different `source_bucket`.
-    /// - Fails closed with `AutoIndexTableConflict` (writing nothing) if `target_table` already
-    ///   exists and is not bound to this toggle policy.
+    /// - Rejects existing targets without evidence of exclusive ownership by this policy.
     /// - Leaves any existing caller-ID policies on `bucket` completely untouched.
     /// - Starts hidden generation `n+1` backfill when the provider/embed fingerprint changes.
     pub fn put_bucket_auto_index(
@@ -84,6 +83,7 @@ impl AutoRagRuntime {
                     "bucket auto-index deletion must finish before enable",
                 ));
             }
+            self.check_unshared_bucket_table(&policy_id, &target_table)?;
             match &existing_job {
                 Some(job)
                     if existing_table
@@ -97,9 +97,17 @@ impl AutoRagRuntime {
                             && intent.incarnation == schema.incarnation
                     })
                 }) => {}
+                None if creation.is_none() => {
+                    let prev = existing_policy
+                        .as_ref()
+                        .ok_or_else(|| unowned_table(&target_table))?;
+                    let schema = existing_table
+                        .as_ref()
+                        .ok_or_else(|| unowned_table(&target_table))?;
+                    existing_job = Some(self.adopt_legacy_bucket_job(prev, schema)?);
+                }
                 _ => return Err(unowned_table(&target_table)),
             }
-            self.check_unshared_bucket_table(&policy_id, &target_table)?;
 
             let next_policy = build_toggle_policy(
                 &policy_id,
@@ -454,12 +462,16 @@ impl AutoRagRuntime {
         Ok(())
     }
 
-    fn check_unshared_bucket_table(&self, policy_id: &str, name: &str) -> Result<()> {
-        if self
-            .zero_egress_worker()
+    pub(super) fn check_unshared_bucket_table(&self, policy_id: &str, name: &str) -> Result<()> {
+        let worker = self.zero_egress_worker();
+        if worker
             .list_policies()?
             .iter()
             .any(|policy| policy.policy_id != policy_id && policy.target_table == name)
+            || worker
+                .list_bucket_jobs()?
+                .iter()
+                .any(|job| job.policy_id != policy_id && job.target_table == name)
         {
             return Err(unowned_table(name));
         }
@@ -479,7 +491,7 @@ fn validate_bucket_table_binding(
     }
 }
 
-fn unowned_table(name: &str) -> Error {
+pub(super) fn unowned_table(name: &str) -> Error {
     auto_index_table_conflict(format!(
         "target table '{name}' has no exclusive bucket auto-index binding"
     ))
