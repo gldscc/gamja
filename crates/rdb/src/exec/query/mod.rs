@@ -10,14 +10,17 @@ mod join;
 use super::{
     RdbEngine,
     pg_catalog::scan_virtual_table,
-    plan::{PlanExecSpec, PlanRequest, StreamCapConfig, order_by_matches_pk, plan_table_access},
+    plan::{
+        PlanExecSpec, PlanRequest, StreamCapConfig, expr_is_side_effect_free, order_by_matches_pk,
+        plan_table_access,
+    },
     table_eval_columns,
     transaction::StatementSession,
 };
 use crate::{
     catalog::DatabaseMeta,
     expr::{EvalContext, EvalRow, cast::to_i64, eval_expr, is_truthy},
-    sql::ast::{Expr, JoinKind, SelectStmt, TableRef},
+    sql::ast::{Expr, JoinKind, SelectItem, SelectStmt, TableRef},
 };
 use agg::{
     eval_grouped_select, eval_plain_select, expr_has_agg, select_item_has_agg, sort_projected_rows,
@@ -106,7 +109,7 @@ impl RdbEngine {
                 },
             );
         }
-        let result = self
+        let mut result = self
             .exec_select_with_ctes(
                 session,
                 &stmt,
@@ -128,6 +131,9 @@ impl RdbEngine {
                     delivery.send_autocommit(msg).await?;
                 }
             }
+        }
+        if let Some(cap) = result_cap {
+            apply_rdb_result_cap(&mut result, cap)?;
         }
         Ok(result)
     }
@@ -351,18 +357,14 @@ impl RdbEngine {
             .into_iter()
             .map(|values| RdbRow { values })
             .collect();
-        let mut result = RdbQueryResult {
+        Ok(RdbQueryResult {
             columns: proj_cols,
             rows,
             command_tag: RdbCommandTag::Select(count),
             rows_affected: count,
             tx_id: session.tx_id,
             truncated: scan_truncated,
-        };
-        if let Some(cap) = result_cap {
-            apply_rdb_result_cap(&mut result, cap);
-        }
-        Ok(result)
+        })
     }
 
     fn scan_table_ref(
@@ -453,8 +455,17 @@ impl RdbEngine {
             && plan.scans_in_pk_order();
         let pushdown_order_limit =
             opts.can_pushdown_order_limit && (sctx.stmt.order_by.is_empty() || pk_order_matched);
+        let streamable_cap = opts.result_cap.filter(|cap| {
+            !cap.is_empty()
+                && opts.inline_filter.is_none_or(expr_is_side_effect_free)
+                && sctx.stmt.lock_mode.is_none()
+                && sctx.stmt.projection.iter().all(|item| match item {
+                    SelectItem::Expr { expr, .. } => expr_is_side_effect_free(expr),
+                    _ => true,
+                })
+        });
         let (skip_offset, take_limit, stream_cap) = if pushdown_order_limit {
-            if let Some(cap) = opts.result_cap.filter(|c| !c.is_empty()) {
+            if let Some(cap) = streamable_cap {
                 let (take_limit, cap_rows) =
                     StreamCapConfig::resolve_row_limits(opts.sql_limit, cap.max_rows);
                 let cfg = StreamCapConfig::for_select(

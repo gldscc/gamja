@@ -132,11 +132,19 @@ pub(super) fn encode_execute_response(
     if let Some(cap) = active_cap
         && let Some(max_bytes) = cap.max_bytes
         && body.len() > max_bytes
-        && !rows.is_empty()
     {
+        let mut best_body = if rows.is_empty() {
+            body
+        } else {
+            build_execute_json(req, schema, res, format_json, &[])?
+        };
+        if best_body.len() > max_bytes {
+            return Err(DataApiError::bad_request(format!(
+                "result byte cap of {max_bytes} bytes is smaller than the Data API response envelope"
+            )));
+        }
         let mut lo = 0usize;
         let mut hi = rows.len();
-        let mut best_body = build_execute_json(req, schema, res, format_json, &[])?;
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
             let cand = build_execute_json(req, schema, res, format_json, &rows[..mid])?;
@@ -210,4 +218,59 @@ fn build_execute_json(
         kind: DataApiErrorKind::InternalServerErrorException,
         message: format!("response encode error: {e}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbValue};
+
+    #[test]
+    fn byte_cap_rejects_a_budget_below_the_http_envelope() {
+        for format in ["NONE", "JSON"] {
+            let req: ExecuteStatementRequest = serde_json::from_value(serde_json::json!({
+                "resourceArn": "arn:aws:rds:us-east-1:123456789012:cluster:default",
+                "secretArn": "arn:aws:secretsmanager:us-east-1:123456789012:secret:postgres",
+                "sql": "SELECT x FROM t",
+                "includeResultMetadata": true,
+                "formatRecordsAs": format,
+            }))
+            .expect("request");
+            let mut empty = RdbQueryResult::empty(RdbCommandTag::Select(0), None);
+            empty
+                .columns
+                .push(RdbColumnMeta::simple("x", RdbColumnType::Text, true));
+            let mut non_empty = empty.clone();
+            non_empty.command_tag = RdbCommandTag::Select(1);
+            non_empty.rows_affected = 1;
+            non_empty.rows.push(RdbRow {
+                values: vec![RdbValue::Text("x".into())],
+            });
+            let envelope = encode_execute_response(&req, "public", &empty, None)
+                .expect("uncapped empty result")
+                .body;
+            for result in [&empty, &non_empty] {
+                for budget in [1, envelope.len() - 1] {
+                    let cap = RdbResultCap {
+                        max_rows: None,
+                        max_bytes: Some(budget),
+                    };
+                    let Err(err) = encode_execute_response(&req, "public", result, Some(cap))
+                    else {
+                        panic!("response exceeded the byte cap");
+                    };
+                    assert!(matches!(err.kind, DataApiErrorKind::BadRequestException));
+                    assert!(err.message.contains("Data API response envelope"));
+                }
+            }
+            let cap = RdbResultCap {
+                max_rows: None,
+                max_bytes: Some(envelope.len()),
+            };
+            let capped = encode_execute_response(&req, "public", &non_empty, Some(cap))
+                .expect("exact empty envelope fits");
+            assert!(capped.truncated);
+            assert_eq!(capped.body, envelope);
+        }
+    }
 }

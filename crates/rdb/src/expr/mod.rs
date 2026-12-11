@@ -222,7 +222,9 @@ fn eval_binary(
     }
 
     if let (Expr::Row(l_elems), Expr::Row(r_elems)) = (left, right) {
-        return eval_row_comparison(op, l_elems, r_elems, row, ctx);
+        return eval_row_comparison(op, l_elems, r_elems, |left, right| {
+            Ok((eval_expr(left, row, ctx)?, eval_expr(right, row, ctx)?))
+        });
     }
     if matches!(left, Expr::Row(_)) || matches!(right, Expr::Row(_)) {
         return Err(RdbError::datatype_mismatch(
@@ -288,12 +290,11 @@ fn eval_binary(
     }
 }
 
-fn eval_row_comparison(
+pub(crate) fn eval_row_comparison(
     op: BinaryOp,
     l_elems: &[Expr],
     r_elems: &[Expr],
-    row: &EvalRow<'_>,
-    ctx: &mut EvalContext<'_>,
+    mut eval_pair: impl FnMut(&Expr, &Expr) -> RdbResult<(RdbValue, RdbValue)>,
 ) -> RdbResult<RdbValue> {
     if l_elems.len() != r_elems.len() {
         return Err(RdbError::datatype_mismatch(format!(
@@ -317,8 +318,7 @@ fn eval_row_comparison(
     }
     let mut saw_null = false;
     for (le, re) in l_elems.iter().zip(r_elems.iter()) {
-        let lv = eval_expr(le, row, ctx)?;
-        let rv = eval_expr(re, row, ctx)?;
+        let (lv, rv) = eval_pair(le, re)?;
         if lv.is_null() || rv.is_null() {
             if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
                 saw_null = true;

@@ -1,8 +1,8 @@
-//! Streaming per-statement result ceiling configuration for single-table pushdown scans.
+//! Streaming per-statement result ceilings for single-table pushdown scans.
 
+use super::analyze::resolve_table_col;
 use crate::{
     catalog::TableMeta,
-    exec::table_eval_columns,
     sql::ast::{Expr, SelectItem},
 };
 use contracts::rdb::{
@@ -10,86 +10,29 @@ use contracts::rdb::{
     rdb_query_result_envelope_bytes,
 };
 
-/// Streaming per-statement result ceiling applied inside `RowAccumulator` on single-table
-/// pushdown scans so capped queries stop before buffering excessive rows or exceeding the wire cap.
-pub(crate) struct StreamCapConfig<'a> {
-    pub(crate) cap_rows: Option<usize>,
-    pub(crate) max_frame_bytes: usize,
-    pub(crate) envelope_bytes: usize,
-    pub(crate) projected_col_indices: Option<Vec<usize>>,
-    pub(crate) can_eval_projection_inline: bool,
-    pub(crate) projection: &'a [SelectItem],
+pub(super) struct ProjectedWireCap {
+    pub(super) max_frame_bytes: usize,
+    pub(super) envelope_bytes: usize,
+    pub(super) column_indices: Vec<usize>,
 }
 
-impl<'a> StreamCapConfig<'a> {
+pub(crate) struct StreamCapConfig {
+    pub(crate) cap_rows: Option<usize>,
+    pub(super) wire: Option<ProjectedWireCap>,
+}
+
+impl StreamCapConfig {
     pub(crate) fn for_select(
         tbl: &TableMeta,
         alias: Option<&str>,
-        projection: &'a [SelectItem],
+        projection: &[SelectItem],
         tx_id: Option<RdbTxId>,
         cap_rows: Option<usize>,
         cap: RdbResultCap,
     ) -> Self {
-        let eval_cols = table_eval_columns(tbl, alias);
-        let mut out_cols = Vec::new();
-        let mut col_indices = Vec::new();
-        let mut simple_projection = true;
-        let mut side_effect_free = true;
-
-        for item in projection {
-            match item {
-                SelectItem::Wildcard => {
-                    for (idx, c) in tbl.columns.iter().enumerate() {
-                        out_cols.push(RdbColumnMeta::simple(&c.name, c.col_type.clone(), true));
-                        col_indices.push(idx);
-                    }
-                }
-                SelectItem::QualifiedWildcard(qual) => {
-                    for (idx, ((t, _), c)) in eval_cols.iter().zip(tbl.columns.iter()).enumerate() {
-                        if t.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(qual)) {
-                            out_cols.push(RdbColumnMeta::simple(&c.name, c.col_type.clone(), true));
-                            col_indices.push(idx);
-                        }
-                    }
-                }
-                SelectItem::Expr { expr, alias: ca } => {
-                    let name = ca
-                        .clone()
-                        .unwrap_or_else(|| crate::exec::query::default_expr_name(expr));
-                    if let Expr::Column { table, name: cname } = expr
-                        && let Some(idx) = tbl.column_index(cname)
-                        && table.as_deref().is_none_or(|q| {
-                            alias.is_some_and(|a| a.eq_ignore_ascii_case(q))
-                                || tbl.name.eq_ignore_ascii_case(q)
-                        })
-                    {
-                        out_cols.push(RdbColumnMeta::simple(
-                            name,
-                            tbl.columns[idx].col_type.clone(),
-                            true,
-                        ));
-                        col_indices.push(idx);
-                    } else {
-                        simple_projection = false;
-                        side_effect_free &= expr_is_side_effect_free(expr);
-                        out_cols.push(RdbColumnMeta::simple(name, RdbColumnType::Text, true));
-                    }
-                }
-            }
-        }
-        let max_frame_bytes = cap
-            .max_bytes
-            .unwrap_or(MAX_RDB_WIRE_FRAME_BYTES)
-            .min(MAX_RDB_WIRE_FRAME_BYTES);
-        let envelope_bytes =
-            rdb_query_result_envelope_bytes(&out_cols, &RdbCommandTag::Select(0), tx_id);
         Self {
             cap_rows,
-            max_frame_bytes,
-            envelope_bytes,
-            projected_col_indices: simple_projection.then_some(col_indices),
-            can_eval_projection_inline: !simple_projection && side_effect_free,
-            projection,
+            wire: ProjectedWireCap::for_select(tbl, alias, projection, tx_id, cap),
         }
     }
 
@@ -109,20 +52,72 @@ impl<'a> StreamCapConfig<'a> {
     }
 }
 
-pub(super) fn decimal_digits(n: u64) -> usize {
-    if n == 0 {
-        return 1;
+impl ProjectedWireCap {
+    fn for_select(
+        tbl: &TableMeta,
+        alias: Option<&str>,
+        projection: &[SelectItem],
+        tx_id: Option<RdbTxId>,
+        cap: RdbResultCap,
+    ) -> Option<Self> {
+        let mut out_cols = Vec::new();
+        let mut column_indices = Vec::new();
+        let mut push_col = |idx: usize, name: &str| {
+            column_indices.push(idx);
+            out_cols.push(RdbColumnMeta::simple(
+                name,
+                tbl.columns[idx].col_type.clone(),
+                true,
+            ));
+        };
+        for item in projection {
+            match item {
+                SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                    if let SelectItem::QualifiedWildcard(q) = item
+                        && !q.eq_ignore_ascii_case(alias.unwrap_or(&tbl.name))
+                    {
+                        continue;
+                    }
+                    for (idx, col) in tbl.columns.iter().enumerate() {
+                        push_col(idx, &col.name);
+                    }
+                }
+                SelectItem::Expr {
+                    expr: Expr::Column { table, name },
+                    alias: output_name,
+                } => {
+                    let idx = resolve_table_col(tbl, alias, table.as_deref(), name)?;
+                    let col = &tbl.columns[idx];
+                    if col.nullable
+                        || matches!(
+                            col.col_type,
+                            RdbColumnType::Array(_) | RdbColumnType::Vector(_)
+                        )
+                    {
+                        return None;
+                    }
+                    push_col(idx, output_name.as_deref().unwrap_or(name));
+                }
+                // The final result cap measures value-dependent projections and their metadata.
+                SelectItem::Expr { .. } => return None,
+            }
+        }
+        Some(Self {
+            max_frame_bytes: cap
+                .max_bytes
+                .unwrap_or(MAX_RDB_WIRE_FRAME_BYTES)
+                .min(MAX_RDB_WIRE_FRAME_BYTES),
+            envelope_bytes: rdb_query_result_envelope_bytes(
+                &out_cols,
+                &RdbCommandTag::Select(0),
+                tx_id,
+            ),
+            column_indices,
+        })
     }
-    let mut d = 0usize;
-    let mut v = n;
-    while v > 0 {
-        d += 1;
-        v /= 10;
-    }
-    d
 }
 
-fn expr_is_side_effect_free(expr: &Expr) -> bool {
+pub(crate) fn expr_is_side_effect_free(expr: &Expr) -> bool {
     match expr {
         Expr::Literal(_) | Expr::Param(_) | Expr::Column { .. } => true,
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::IsNull { expr, .. } => {
@@ -153,8 +148,15 @@ fn expr_is_side_effect_free(expr: &Expr) -> bool {
                 && else_expr.as_deref().is_none_or(expr_is_side_effect_free)
         }
         Expr::Array(elems) | Expr::Row(elems) => elems.iter().all(expr_is_side_effect_free),
-        Expr::Function { schema, args, .. } => {
-            schema.is_none() && args.iter().all(expr_is_side_effect_free)
+        Expr::Function {
+            schema, args, name, ..
+        } => {
+            schema
+                .as_deref()
+                .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog"))
+                && !name.eq_ignore_ascii_case("nextval")
+                && !name.eq_ignore_ascii_case("setval")
+                && args.iter().all(expr_is_side_effect_free)
         }
     }
 }

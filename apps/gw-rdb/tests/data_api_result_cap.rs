@@ -21,8 +21,7 @@ use contracts::{
         RdbCopyOutResp, RdbError, RdbFuture, RdbIsolationLevel, RdbPort, RdbQueryResult,
         RdbRequest, RdbResponse, RdbResultCap, RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId,
         RdbValue, apply_rdb_result_cap, decode_rdb_request, decode_rdb_response,
-        encode_rdb_request, encode_rdb_response, rdb_query_result_envelope_bytes,
-        rdb_row_encoded_bytes,
+        encode_rdb_request, encode_rdb_response,
     },
 };
 use gamja_gw_rdb::{
@@ -34,31 +33,25 @@ use http_body_util::{BodyExt, Full};
 use model::time::{format_amz_date, now_secs};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{io::Write, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
 use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
+use transport::{AgentEndpoint, AgentPool, AgentPoolConfig, bootstrap::load_committed_pki};
 use zeroize::Zeroizing;
 
-/// Virtual 5M-row RDB backend that round-trips every request/response through the real `GJRDB1`
-/// RPC codec (`encode_rdb_request`/`encode_rdb_response`) so tests verify exact wire frame bounds.
-struct StreamingFiveMillionBackend {
-    last_rpc_frame_bytes: Mutex<usize>,
+/// Records cap forwarding for the small request validation fixture.
+struct HeaderTestBackend {
     last_cap_received: Mutex<Option<RdbResultCap>>,
 }
 
-impl StreamingFiveMillionBackend {
+impl HeaderTestBackend {
     fn new() -> Self {
         Self {
-            last_rpc_frame_bytes: Mutex::new(0),
             last_cap_received: Mutex::new(None),
         }
-    }
-
-    fn last_rpc_frame_bytes(&self) -> usize {
-        *self.last_rpc_frame_bytes.lock()
     }
 
     fn last_cap_received(&self) -> Option<RdbResultCap> {
@@ -66,7 +59,7 @@ impl StreamingFiveMillionBackend {
     }
 }
 
-impl RdbPort for StreamingFiveMillionBackend {
+impl RdbPort for HeaderTestBackend {
     fn execute_statement_capped<'a>(
         &'a self,
         session: &'a RdbSessionContext,
@@ -121,58 +114,15 @@ impl RdbPort for StreamingFiveMillionBackend {
                     truncated: false,
                 };
                 if let Some(cap) = result_cap {
-                    apply_rdb_result_cap(&mut res, cap);
+                    apply_rdb_result_cap(&mut res, cap)?;
                 }
                 res
             } else {
-                // Simulate streaming over a 5,000,000-row table with 2 KiB payload per row.
-                const VIRTUAL_ROWS: usize = 5_000_000;
-                let cols = vec![
-                    RdbColumnMeta::simple("pk", RdbColumnType::Int8, false),
-                    RdbColumnMeta::simple("payload", RdbColumnType::Text, false),
-                ];
-                let cap = result_cap.expect("5M-row test must carry a result cap");
-                let max_rows = cap.max_rows.unwrap_or(VIRTUAL_ROWS);
-                let max_frame_bytes = cap
-                    .max_bytes
-                    .unwrap_or(MAX_RDB_WIRE_FRAME_BYTES)
-                    .min(MAX_RDB_WIRE_FRAME_BYTES);
-                let base = rdb_query_result_envelope_bytes(&cols, &RdbCommandTag::Select(0), None);
-                let body = "a".repeat(2_048);
-                let mut rows = Vec::new();
-                let mut used_rows_bytes = 0usize;
-                let mut truncated = false;
-                for i in 1..=VIRTUAL_ROWS {
-                    if rows.len() >= max_rows {
-                        truncated = true;
-                        break;
-                    }
-                    let vals = vec![RdbValue::Int8(i as i64), RdbValue::Text(body.clone())];
-                    let sep = usize::from(!rows.is_empty());
-                    let next_bytes = used_rows_bytes + sep + rdb_row_encoded_bytes(&vals);
-                    if base + next_bytes + 16 > max_frame_bytes {
-                        truncated = true;
-                        break;
-                    }
-                    used_rows_bytes = next_bytes;
-                    rows.push(RdbRow { values: vals });
-                }
-                let n = rows.len() as u64;
-                let mut res = RdbQueryResult {
-                    columns: cols,
-                    rows,
-                    command_tag: RdbCommandTag::Select(n),
-                    rows_affected: n,
-                    tx_id: None,
-                    truncated,
-                };
-                apply_rdb_result_cap(&mut res, cap);
-                res
+                panic!("unexpected fixture SQL: {sql}")
             };
 
             let resp_wire = encode_rdb_response(&RdbResponse::Query(res))
                 .expect("capped response must never exceed MAX_RDB_WIRE_FRAME_BYTES");
-            *self.last_rpc_frame_bytes.lock() = resp_wire.len();
             let RdbResponse::Query(decoded) =
                 decode_rdb_response(&resp_wire).expect("decode response")
             else {
@@ -252,7 +202,7 @@ impl RdbPort for StreamingFiveMillionBackend {
 }
 
 fn build_app(
-    backend: Arc<StreamingFiveMillionBackend>,
+    backend: Arc<HeaderTestBackend>,
     authority: Arc<auth::Authority>,
 ) -> Arc<RdsDataApiApp> {
     RdsDataApiApp::new(
@@ -422,167 +372,151 @@ const DATA_API_ALLOW_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Ef
 
 #[tokio::test]
 async fn data_api_max_rows_and_max_bytes_cap_five_million_row_select() {
-    let stack = LiveRdbStack::start().await;
+    const TOTAL_ROWS: usize = 5_000_000;
+    const SQL: &str = "SELECT * FROM five_million_table ORDER BY id";
+
+    let stack = LiveRdbStack::start_with_shards(None, 4).await;
     let authority = stack.authority();
     let (ak, sk) = mint_akia_key(&authority, "rdb-cap-tester", DATA_API_ALLOW_POLICY).await;
     authority.authorizer().record_security_sync();
     stack.sync_gw_authz();
 
-    let backend = Arc::new(StreamingFiveMillionBackend::new());
-    let app = build_app(Arc::clone(&backend), authority);
+    // The database is assigned to one shard. Give each image enough room for that assignment.
+    let router = stack.agent.microstore_router();
+    let shards = router.shards();
+    // Each root-table insert uses one operation per row and one commit-sequence write.
+    let batch_rows = shards
+        .iter()
+        .map(|shard| shard.store_limits().max_write_operations - 1)
+        .min()
+        .unwrap()
+        .min(4_000);
+    for (idx, shard) in shards.iter().enumerate() {
+        let path = stack._dir.path().join(format!("result-cap-data-{idx}.img"));
+        shard.join_online_image(&path, 2 << 30).unwrap();
+    }
+    drop(shards);
+    drop(router);
+    let material = load_committed_pki(&stack._dir.path().join("gw-rdb-pki"))
+        .unwrap()
+        .unwrap();
+    let rpc = AgentPool::direct(
+        AgentEndpoint::direct(stack.agent.rpc_addr()),
+        AgentPoolConfig::mtls(&material.ca_pem, &material.cert_pem, &material.key_pem).unwrap(),
+    )
+    .unwrap()
+    .rdb_client()
+    .unwrap();
+    let session = RdbSessionContext::default();
+    rpc.execute_statement(
+        &session,
+        "CREATE TABLE five_million_table (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
+        &[],
+    )
+    .await
+    .unwrap();
+    let mut batch = Vec::new();
+    for start in (1..=TOTAL_ROWS).step_by(batch_rows) {
+        batch.clear();
+        let end = (start + batch_rows).min(TOTAL_ROWS + 1);
+        for id in start..end {
+            writeln!(batch, "{id}\tfixture").unwrap();
+        }
+        let copied = rpc
+            .copy_in(&session, "COPY five_million_table FROM STDIN", &batch)
+            .await
+            .unwrap_or_else(|err| panic!("COPY batch at {start}: {err}"));
+        assert_eq!(copied.rows_affected, (end - start) as u64);
+    }
 
-    // AC 4: x-gamja-result-max-rows: 1000 against 5M-row SELECT *.
-    let (status, hdrs, body) = post_execute(
-        &app,
+    // Check the exact encoded result from the agent's production RPC execution path.
+    for (cap, frame_bound) in [
+        (
+            RdbResultCap {
+                max_rows: Some(1_000),
+                max_bytes: None,
+            },
+            3 * 1024 * 1024 - 1,
+        ),
+        (
+            RdbResultCap {
+                max_rows: None,
+                max_bytes: Some(1_048_576),
+            },
+            1_048_576,
+        ),
+    ] {
+        let result = rpc
+            .execute_statement_capped(&session, SQL, &[], Some(cap))
+            .await
+            .unwrap();
+        assert!(result.truncated);
+        if let Some(max_rows) = cap.max_rows {
+            assert_eq!(result.rows.len(), max_rows);
+        }
+        assert!(!result.rows.is_empty());
+        let frame = encode_rdb_response(&RdbResponse::Query(result)).unwrap();
+        assert!(frame.len() <= frame_bound && frame.len() <= MAX_RDB_WIRE_FRAME_BYTES);
+    }
+
+    let addr = stack.gw.data_api_addr();
+    for (headers, format_json) in [
+        ([(headers::RDB_RESULT_MAX_ROWS, "1000")], false),
+        ([(headers::RDB_RESULT_MAX_BYTES, "1048576")], false),
+        ([(headers::RDB_RESULT_MAX_BYTES, "65536")], true),
+    ] {
+        let mut request = execute_body(SQL);
+        if format_json {
+            request["formatRecordsAs"] = json!("JSON");
+        }
+        let (status, response_headers, body) =
+            post_live_execute(&stack, addr, &ak, &sk, &request, &headers).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert!(
+            response_headers
+                .iter()
+                .any(|(key, value)| key == headers::RDB_RESULT_TRUNCATED && value == "true")
+        );
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        if headers[0].0 == headers::RDB_RESULT_MAX_ROWS {
+            assert_eq!(parsed["records"].as_array().unwrap().len(), 1_000);
+            assert_eq!(parsed["records"][0][0]["longValue"], 1);
+            assert_eq!(parsed["records"][999][0]["longValue"], 1_000);
+        } else if format_json {
+            assert!(body.len() <= 65_536);
+            let rows: Value =
+                serde_json::from_str(parsed["formattedRecords"].as_str().unwrap()).unwrap();
+            assert!(!rows.as_array().unwrap().is_empty());
+        } else {
+            assert!(body.len() <= 1_048_576);
+            let records = parsed["records"].as_array().unwrap();
+            assert!(!records.is_empty());
+            assert!(records.iter().all(|r| r.as_array().unwrap().len() == 2));
+        }
+    }
+
+    let (status, response_headers, body) = post_live_execute(
+        &stack,
+        addr,
         &ak,
         &sk,
-        execute_body("SELECT * FROM five_million_table"),
-        &[(headers::RDB_RESULT_MAX_ROWS, "1000")],
+        &execute_body(
+            "SELECT id, body FROM five_million_table WHERE id > 4999990 ORDER BY id ASC LIMIT 10",
+        ),
+        &[(headers::RDB_RESULT_MAX_ROWS, "10")],
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        hdrs.get(headers::RDB_RESULT_TRUNCATED)
-            .and_then(|v| v.to_str().ok()),
-        Some("true")
-    );
-    let parsed: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(parsed["records"].as_array().unwrap().len(), 1_000);
-    assert_eq!(
-        backend.last_cap_received(),
-        Some(RdbResultCap {
-            max_rows: Some(1_000),
-            max_bytes: None,
-        })
-    );
-    assert!(backend.last_rpc_frame_bytes() <= MAX_RDB_WIRE_FRAME_BYTES);
-    // 1000 rows * ~2 KiB + small framing overhead is well under 3 MiB.
-    assert!(backend.last_rpc_frame_bytes() < 3 * 1024 * 1024);
-
-    // AC 5: x-gamja-result-max-bytes: 1048576 => whole-row prefix <= 1 MiB (both RPC and HTTP JSON).
-    let (status, hdrs, body) = post_execute(
-        &app,
-        &ak,
-        &sk,
-        execute_body("SELECT * FROM five_million_table"),
-        &[(headers::RDB_RESULT_MAX_BYTES, "1048576")],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        hdrs.get(headers::RDB_RESULT_TRUNCATED)
-            .and_then(|v| v.to_str().ok()),
-        Some("true")
-    );
+    assert_eq!(status, 200);
     assert!(
-        backend.last_rpc_frame_bytes() <= 1_048_576,
-        "RPC frame exceeded 1 MiB: {}",
-        backend.last_rpc_frame_bytes()
-    );
-    assert!(
-        body.len() <= 1_048_576,
-        "Data API JSON response exceeded 1 MiB: {}",
-        body.len()
+        !response_headers
+            .iter()
+            .any(|(key, _)| key == headers::RDB_RESULT_TRUNCATED)
     );
     let parsed: Value = serde_json::from_slice(&body).unwrap();
     let records = parsed["records"].as_array().unwrap();
-    assert!(!records.is_empty());
-    // Every kept row is complete (2 columns: pk and payload).
-    assert!(records.iter().all(|r| r.as_array().unwrap().len() == 2));
-
-    // Also verify formatRecordsAs: "JSON" obeys x-gamja-result-max-bytes.
-    let mut json_fmt_body = execute_body("SELECT * FROM five_million_table");
-    json_fmt_body["formatRecordsAs"] = json!("JSON");
-    let (status, hdrs, body) = post_execute(
-        &app,
-        &ak,
-        &sk,
-        json_fmt_body,
-        &[(headers::RDB_RESULT_MAX_BYTES, "65536")],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        hdrs.get(headers::RDB_RESULT_TRUNCATED)
-            .and_then(|v| v.to_str().ok()),
-        Some("true")
-    );
-    assert!(body.len() <= 65_536);
-    let parsed: Value = serde_json::from_slice(&body).unwrap();
-    let formatted_rows: Value =
-        serde_json::from_str(parsed["formattedRecords"].as_str().unwrap()).unwrap();
-    assert!(!formatted_rows.as_array().unwrap().is_empty());
-
-    // Live E2E over real gw-rdb (:8086) -> transport (:7000 mTLS) -> gamja-agent RdbEngine:
-    // create table, seed 25 rows, query with max-rows=10 and keyset seek (id > 10).
-    let (st, _, _) = post_live_execute(
-        &stack,
-        stack.gw.data_api_addr(),
-        &ak,
-        &sk,
-        &execute_body("CREATE TABLE live_cap_e2e (id BIGINT PRIMARY KEY, body TEXT NOT NULL)"),
-        &[],
-    )
-    .await;
-    assert_eq!(st, 200);
-    let values: Vec<String> = (1..=25)
-        .map(|i| format!("({i}, 'payload-{i:04}')"))
-        .collect();
-    let (st, _, _) = post_live_execute(
-        &stack,
-        stack.gw.data_api_addr(),
-        &ak,
-        &sk,
-        &execute_body(&format!(
-            "INSERT INTO live_cap_e2e (id, body) VALUES {}",
-            values.join(", ")
-        )),
-        &[],
-    )
-    .await;
-    assert_eq!(st, 200);
-
-    let (st, live_hdrs, live_body) = post_live_execute(
-        &stack,
-        stack.gw.data_api_addr(),
-        &ak,
-        &sk,
-        &execute_body("SELECT id, body FROM live_cap_e2e ORDER BY id ASC"),
-        &[(headers::RDB_RESULT_MAX_ROWS, "10")],
-    )
-    .await;
-    assert_eq!(st, 200);
-    assert!(
-        live_hdrs
-            .iter()
-            .any(|(k, v)| k == headers::RDB_RESULT_TRUNCATED && v == "true"),
-        "expected x-gamja-result-truncated: true, got {live_hdrs:?}"
-    );
-    let live_json: Value = serde_json::from_slice(&live_body).unwrap();
-    assert_eq!(live_json["records"].as_array().unwrap().len(), 10);
-
-    // Keyset seek page 2 with uncapped LIMIT 10 -> not truncated.
-    let (st, live_hdrs, live_body) = post_live_execute(
-        &stack,
-        stack.gw.data_api_addr(),
-        &ak,
-        &sk,
-        &execute_body("SELECT id, body FROM live_cap_e2e WHERE id > 10 ORDER BY id ASC LIMIT 10"),
-        &[(headers::RDB_RESULT_MAX_ROWS, "10")],
-    )
-    .await;
-    assert_eq!(st, 200);
-    assert!(
-        !live_hdrs
-            .iter()
-            .any(|(k, _)| k == headers::RDB_RESULT_TRUNCATED),
-        "exact SQL LIMIT == max_rows must not be marked truncated"
-    );
-    let live_json: Value = serde_json::from_slice(&live_body).unwrap();
-    let recs = live_json["records"].as_array().unwrap();
-    assert_eq!(recs.len(), 10);
-    assert_eq!(recs[0][0]["longValue"], 11);
-    assert_eq!(recs[9][0]["longValue"], 20);
+    assert_eq!(records.len(), 10);
+    assert_eq!(records[0][0]["longValue"], 4_999_991);
+    assert_eq!(records[9][0]["longValue"], 5_000_000);
 
     stack.shutdown().await;
 }
@@ -594,7 +528,7 @@ async fn data_api_no_headers_unchanged_invalid_headers_400_and_update_never_trun
     let (ak, sk) = mint_akia_key(&authority, "rdb-cap-tester-2", DATA_API_ALLOW_POLICY).await;
     authority.authorizer().record_security_sync();
 
-    let backend = Arc::new(StreamingFiveMillionBackend::new());
+    let backend = Arc::new(HeaderTestBackend::new());
     let app = build_app(Arc::clone(&backend), authority);
 
     // AC 6: No headers => AWS-shaped response, no x-gamja-result-truncated header, cap is None.

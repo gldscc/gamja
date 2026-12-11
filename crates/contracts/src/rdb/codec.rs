@@ -4,6 +4,7 @@ use super::types::{
     RdbColumnMeta, RdbCommandTag, RdbQueryResult, RdbRequest, RdbResponse, RdbResultCap, RdbTxId,
     RdbValue,
 };
+use super::{RdbError, RdbResult};
 use model::{
     Error, Result,
     binary::{Endian, Magic, open_sealed_frame, seal_versioned_frame},
@@ -175,17 +176,22 @@ pub fn rdb_row_values_iter_encoded_bytes(values: &[&RdbValue]) -> usize {
     })
 }
 
-fn decimal_digits(n: u64) -> usize {
-    if n == 0 {
-        return 1;
-    }
-    let mut digits = 0usize;
-    let mut cur = n;
-    while cur > 0 {
-        digits += 1;
-        cur /= 10;
-    }
-    digits
+/// RPC frame size for a read prefix given its empty frame and encoded rows (including commas).
+pub fn rdb_query_result_prefix_frame_bytes(
+    empty_frame_bytes: usize,
+    rows_bytes: usize,
+    row_count: u64,
+    command_tag: &RdbCommandTag,
+) -> usize {
+    let count_fields = if matches!(command_tag, RdbCommandTag::Select(_)) {
+        2
+    } else {
+        1
+    };
+    let count_bytes = row_count.checked_ilog10().unwrap_or(0) as usize * count_fields;
+    empty_frame_bytes
+        .saturating_add(rows_bytes)
+        .saturating_add(count_bytes)
 }
 
 fn sync_read_row_count(res: &mut RdbQueryResult) {
@@ -201,12 +207,11 @@ fn sync_read_row_count(res: &mut RdbQueryResult) {
 /// Guarantees:
 /// - Write/DDL results (`!res.command_tag.is_cappable_read()`) are returned untouched.
 /// - `rows.len() <= cap.max_rows` (when set).
-/// - Sealed `GJRDB1` frame bytes `<= cap.max_bytes.unwrap_or(MAX_RDB_WIRE_FRAME_BYTES).min(MAX_RDB_WIRE_FRAME_BYTES)`
-///   whenever at least one row can fit (or 0 rows if even row 1 would exceed the budget).
+/// - The sealed frame fits the byte budget. If the envelope alone exceeds it, returns an error.
 /// - Sets `res.truncated = true` when any row is dropped while preserving an existing `true` flag.
-pub fn apply_rdb_result_cap(res: &mut RdbQueryResult, cap: RdbResultCap) {
+pub fn apply_rdb_result_cap(res: &mut RdbQueryResult, cap: RdbResultCap) -> RdbResult<()> {
     if !res.command_tag.is_cappable_read() || cap.is_empty() {
-        return;
+        return Ok(());
     }
     if let Some(max_rows) = cap.max_rows
         && res.rows.len() > max_rows
@@ -220,7 +225,15 @@ pub fn apply_rdb_result_cap(res: &mut RdbQueryResult, cap: RdbResultCap) {
         .unwrap_or(MAX_RDB_WIRE_FRAME_BYTES)
         .min(MAX_RDB_WIRE_FRAME_BYTES);
     if rdb_query_result_frame_bytes(res) <= max_frame_bytes {
-        return;
+        return Ok(());
+    }
+    let envelope_error = || {
+        RdbError::out_of_memory(format!(
+            "result byte cap of {max_frame_bytes} bytes is smaller than the RPC response envelope"
+        ))
+    };
+    if res.rows.is_empty() {
+        return Err(envelope_error());
     }
     let is_select = matches!(res.command_tag, RdbCommandTag::Select(_));
     // Measure empty frame with `truncated: true`, `rows_affected: 0`, and `Select(0)` (when Select).
@@ -239,22 +252,21 @@ pub fn apply_rdb_result_cap(res: &mut RdbQueryResult, cap: RdbResultCap) {
         };
         rdb_query_result_frame_bytes(&probe)
     };
+    if base_empty > max_frame_bytes {
+        return Err(envelope_error());
+    }
     let mut used_rows_bytes = 0usize;
     let mut keep = 0usize;
     for (idx, row) in res.rows.iter().enumerate() {
         let sep = usize::from(idx > 0);
         let row_len = rdb_row_encoded_bytes(&row.values);
         let next_rows_bytes = used_rows_bytes.saturating_add(sep).saturating_add(row_len);
-        let next_count = (idx + 1) as u64;
-        let digit_extra = decimal_digits(next_count).saturating_sub(1);
-        let total_digits_extra = if is_select {
-            digit_extra.saturating_mul(2)
-        } else {
-            digit_extra
-        };
-        let total = base_empty
-            .saturating_add(next_rows_bytes)
-            .saturating_add(total_digits_extra);
+        let total = rdb_query_result_prefix_frame_bytes(
+            base_empty,
+            next_rows_bytes,
+            (idx + 1) as u64,
+            &res.command_tag,
+        );
         if total > max_frame_bytes {
             break;
         }
@@ -266,11 +278,7 @@ pub fn apply_rdb_result_cap(res: &mut RdbQueryResult, cap: RdbResultCap) {
         res.truncated = true;
         sync_read_row_count(res);
     }
-    while !res.rows.is_empty() && rdb_query_result_frame_bytes(res) > max_frame_bytes {
-        res.rows.pop();
-        res.truncated = true;
-        sync_read_row_count(res);
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -336,6 +344,50 @@ mod tests {
     }
 
     #[test]
+    fn rdb_result_cap_rejects_a_budget_below_the_empty_frame() {
+        let mut empty = RdbQueryResult::empty(RdbCommandTag::Select(0), None);
+        empty
+            .columns
+            .push(RdbColumnMeta::simple("x", RdbColumnType::Text, true));
+        let mut non_empty = empty.clone();
+        non_empty.rows.push(RdbRow {
+            values: vec![RdbValue::Text("x".into())],
+        });
+        sync_read_row_count(&mut non_empty);
+        for mut result in [empty.clone(), non_empty.clone()] {
+            assert!(
+                apply_rdb_result_cap(
+                    &mut result,
+                    RdbResultCap {
+                        max_rows: None,
+                        max_bytes: Some(1)
+                    },
+                )
+                .is_err()
+            );
+        }
+        // The truncated empty envelope is one byte shorter than the complete one.
+        empty.truncated = true;
+        let budget = rdb_query_result_frame_bytes(&empty);
+        apply_rdb_result_cap(
+            &mut non_empty,
+            RdbResultCap {
+                max_rows: None,
+                max_bytes: Some(budget),
+            },
+        )
+        .unwrap();
+        assert!(non_empty.truncated);
+        assert!(non_empty.rows.is_empty());
+        assert_eq!(
+            encode_rdb_response(&RdbResponse::Query(non_empty))
+                .unwrap()
+                .len(),
+            budget
+        );
+    }
+
+    #[test]
     fn rdb_frame_size_measurement_matches_encoded_bytes_and_caps_reads_only() {
         let mut res = RdbQueryResult {
             columns: vec![
@@ -365,7 +417,8 @@ mod tests {
                 max_rows: None,
                 max_bytes: Some(1_024),
             },
-        );
+        )
+        .unwrap();
         assert!(by_bytes.truncated);
         assert!(!by_bytes.rows.is_empty() && by_bytes.rows.len() < 20);
         assert_eq!(
@@ -386,7 +439,8 @@ mod tests {
                 max_rows: Some(20),
                 max_bytes: None,
             },
-        );
+        )
+        .unwrap();
         assert!(!exact_rows.truncated);
         assert_eq!(exact_rows.rows.len(), 20);
 
@@ -398,7 +452,8 @@ mod tests {
                 max_rows: Some(1),
                 max_bytes: Some(64),
             },
-        );
+        )
+        .unwrap();
         assert!(!res.truncated);
         assert_eq!(res.rows.len(), 20);
         assert_eq!(res.rows_affected, 20);

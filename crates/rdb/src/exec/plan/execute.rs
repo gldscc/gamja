@@ -2,16 +2,12 @@
 //! `BTreeIndexRange`, `VectorTopK`, `StreamingSeqScan`) with inline `WHERE` filtering,
 //! `OFFSET`/`LIMIT` early termination, and `OutOfMemory` byte-budget enforcement.
 
-use super::{
-    RdbAccessPlan,
-    cap::{StreamCapConfig, decimal_digits},
-    scan::TxScanTarget,
-};
+use super::{RdbAccessPlan, cap::StreamCapConfig, scan::TxScanTarget};
 use crate::{
     catalog::{DatabaseMeta, TableMeta},
     exec::{RdbEngine, ScannedRow, table_eval_columns, transaction::StatementSession},
     expr::{EvalContext, EvalRow, eval_expr, is_truthy},
-    sql::ast::{Expr, SelectItem},
+    sql::ast::Expr,
     storage::{
         branch_io::RangeScanSpec,
         keys::{index_entry_key, index_prefix, table_row_key, table_row_prefix},
@@ -21,8 +17,8 @@ use crate::{
 use contracts::{
     branch::AsOfPoint,
     rdb::{
-        RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbTxId, RdbValue,
-        rdb_row_encoded_bytes, rdb_row_values_iter_encoded_bytes,
+        RdbColumnType, RdbCommandTag, RdbError, RdbOutboxMessage, RdbResult, RdbTxId, RdbValue,
+        rdb_query_result_prefix_frame_bytes, rdb_row_values_iter_encoded_bytes,
     },
 };
 use std::{
@@ -42,7 +38,7 @@ pub(crate) struct PlanExecSpec<'a> {
     pub(crate) filter: Option<&'a Expr>,
     pub(crate) skip_offset: usize,
     pub(crate) take_limit: Option<usize>,
-    pub(crate) stream_cap: Option<StreamCapConfig<'a>>,
+    pub(crate) stream_cap: Option<StreamCapConfig>,
     pub(crate) session: &'a StatementSession<'a>,
     pub(crate) params: &'a [RdbValue],
 }
@@ -137,48 +133,6 @@ impl<'a> RowAccumulator<'a> {
             .is_some_and(|c| c.cap_rows.is_some())
     }
 
-    fn projected_row_wire_bytes(
-        &mut self,
-        vals: &[RdbValue],
-        cap: &StreamCapConfig<'_>,
-    ) -> RdbResult<usize> {
-        if let Some(indices) = &cap.projected_col_indices {
-            let refs: Vec<&RdbValue> = indices.iter().map(|&i| &vals[i]).collect();
-            return Ok(rdb_row_values_iter_encoded_bytes(&refs));
-        }
-        if cap.can_eval_projection_inline {
-            let erow = EvalRow {
-                columns: &self.eval_cols,
-                values: vals,
-            };
-            let mut projected = Vec::with_capacity(cap.projection.len());
-            let mut dummy = Vec::new();
-            for item in cap.projection {
-                match item {
-                    SelectItem::Wildcard => projected.extend(vals.iter().cloned()),
-                    SelectItem::QualifiedWildcard(q) => {
-                        for ((t, _), v) in self.eval_cols.iter().zip(vals.iter()) {
-                            if t.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(q)) {
-                                projected.push(v.clone());
-                            }
-                        }
-                    }
-                    SelectItem::Expr { expr, .. } => {
-                        let mut ctx = EvalContext {
-                            session: self.spec.session,
-                            params: self.spec.params,
-                            region: self.region,
-                            outbox: &mut dummy,
-                        };
-                        projected.push(eval_expr(expr, &erow, &mut ctx)?);
-                    }
-                }
-            }
-            return Ok(rdb_row_encoded_bytes(&projected));
-        }
-        Ok(rdb_row_encoded_bytes(vals))
-    }
-
     fn accept_raw(
         &mut self,
         rk: &[u8],
@@ -217,26 +171,28 @@ impl<'a> RowAccumulator<'a> {
             return Ok(ControlFlow::Continue(()));
         }
 
-        if let Some(cap) = &self.spec.stream_cap {
-            if cap.cap_rows.is_some_and(|lim| self.rows.len() >= lim) {
-                self.truncated = true;
-                return Ok(ControlFlow::Break(()));
-            }
+        if let Some(cap) = &self.spec.stream_cap
+            && cap.cap_rows.is_some_and(|lim| self.rows.len() >= lim)
+        {
+            self.truncated = true;
+            return Ok(ControlFlow::Break(()));
+        }
+        if let Some(wire) = self.spec.stream_cap.as_ref().and_then(|c| c.wire.as_ref()) {
             let sep = usize::from(!self.rows.is_empty());
-            let row_wire_len = self.projected_row_wire_bytes(&vals, cap)?;
+            let projected: Vec<&RdbValue> =
+                wire.column_indices.iter().map(|&idx| &vals[idx]).collect();
+            let row_wire_len = rdb_row_values_iter_encoded_bytes(&projected);
             let next_rows_bytes = self
                 .used_wire_rows_bytes
                 .saturating_add(sep)
                 .saturating_add(row_wire_len);
-            let next_count = (self.rows.len() + 1) as u64;
-            let digit_extra = decimal_digits(next_count)
-                .saturating_sub(1)
-                .saturating_mul(2);
-            let next_frame_bytes = cap
-                .envelope_bytes
-                .saturating_add(next_rows_bytes)
-                .saturating_add(digit_extra);
-            if next_frame_bytes > cap.max_frame_bytes {
+            let next_frame_bytes = rdb_query_result_prefix_frame_bytes(
+                wire.envelope_bytes,
+                next_rows_bytes,
+                (self.rows.len() + 1) as u64,
+                &RdbCommandTag::Select(0),
+            );
+            if next_frame_bytes > wire.max_frame_bytes {
                 self.truncated = true;
                 return Ok(ControlFlow::Break(()));
             }

@@ -102,6 +102,9 @@ pub(crate) fn is_order_pushdown_type(ty: &RdbColumnType) -> bool {
     !matches!(
         ty,
         RdbColumnType::Numeric
+            // The key encoder canonicalizes signed zero, while SQL distinguishes it.
+            | RdbColumnType::Float4
+            | RdbColumnType::Float8
             | RdbColumnType::Jsonb
             | RdbColumnType::Array(_)
             | RdbColumnType::Vector(_)
@@ -124,7 +127,23 @@ pub(super) fn eval_const_for_col(
         outbox: &mut dummy,
     };
     let raw = eval_expr(expr, &EvalRow::empty(), &mut ctx).ok()?;
-    if raw.is_null() {
+    // A round-trip comparison alone is insufficient: a float cursor can compare
+    // equal to multiple distinct BIGINT keys. Accept only comparison families
+    // whose SQL comparison preserves the stored column's key order.
+    let raw_ty = raw.inferred_type();
+    let integer = |ty: &RdbColumnType| {
+        matches!(
+            ty,
+            RdbColumnType::Int2 | RdbColumnType::Int4 | RdbColumnType::Int8
+        )
+    };
+    let timestamp =
+        |ty: &RdbColumnType| matches!(ty, RdbColumnType::Timestamp | RdbColumnType::Timestamptz);
+    if raw.is_null()
+        || !(raw_ty == *col_ty
+            || (integer(&raw_ty) && integer(col_ty))
+            || (timestamp(&raw_ty) && timestamp(col_ty)))
+    {
         return None;
     }
     let casted = cast_value(&raw, col_ty).ok()?;
@@ -140,12 +159,8 @@ pub(super) fn resolve_table_col(
     qualifier: Option<&str>,
     col_name: &str,
 ) -> Option<usize> {
-    if let Some(q) = qualifier {
-        let matches_alias = alias.is_some_and(|a| a.eq_ignore_ascii_case(q));
-        let matches_tbl = tbl.name.eq_ignore_ascii_case(q);
-        if !matches_alias && !matches_tbl {
-            return None;
-        }
+    if qualifier.is_some_and(|q| !q.eq_ignore_ascii_case(alias.unwrap_or(&tbl.name))) {
+        return None;
     }
     tbl.column_index(col_name)
 }

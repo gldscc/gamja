@@ -5,7 +5,7 @@ use crate::{
     expr::{
         EvalContext, EvalRow,
         cast::{compare_values, to_f64, to_i64},
-        eval_expr, is_truthy,
+        eval_expr, eval_row_comparison, is_truthy,
     },
     sql::ast::{Expr, SelectItem, SelectStmt},
 };
@@ -327,8 +327,13 @@ fn eval_agg_expr(
         }
     }
     if let Expr::Binary { left, op, right } = expr {
-        let lv = eval_agg_expr(left, columns, group_rows, session, params, region, outbox)?;
-        let rv = eval_agg_expr(right, columns, group_rows, session, params, region, outbox)?;
+        let mut eval =
+            |expr: &Expr| eval_agg_expr(expr, columns, group_rows, session, params, region, outbox);
+        if let (Expr::Row(lhs), Expr::Row(rhs)) = (left.as_ref(), right.as_ref()) {
+            return eval_row_comparison(*op, lhs, rhs, |l, r| Ok((eval(l)?, eval(r)?)));
+        }
+        let lv = eval(left)?;
+        let rv = eval(right)?;
         let synth = Expr::Binary {
             left: Box::new(Expr::Literal(lv)),
             op: *op,

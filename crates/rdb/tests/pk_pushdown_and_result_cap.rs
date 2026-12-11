@@ -13,8 +13,8 @@ use bytes::Bytes;
 use contracts::{
     rdb::{
         MAX_RDB_RESULT_CAP_BYTES, MAX_RDB_RESULT_CAP_ROWS, MAX_RDB_WIRE_FRAME_BYTES, RdbColumnType,
-        RdbCommandTag, RdbErrorCode, RdbPort, RdbResponse, RdbResultCap, RdbSessionContext,
-        RdbValue, encode_rdb_response,
+        RdbCommandTag, RdbErrorCode, RdbIsolationLevel, RdbPort, RdbResponse, RdbResultCap,
+        RdbSessionContext, RdbValue, encode_rdb_response,
     },
     slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
     table::{
@@ -359,8 +359,8 @@ fn int8(v: &RdbValue) -> i64 {
 
 #[tokio::test]
 async fn single_pk_order_pushdown_keyset_seek_and_restart_survival() {
-    const TOTAL_ROWS: usize = 50_000;
-    let fix = FourShardFixture::new(RdbConfig::default(), 64 << 20);
+    const TOTAL_ROWS: usize = 1_000_000;
+    let fix = FourShardFixture::new(RdbConfig::default(), 512 << 20);
     let s = sess();
     fix.engine
         .execute_statement(
@@ -403,21 +403,21 @@ async fn single_pk_order_pushdown_keyset_seek_and_restart_survival() {
         "expected <= 200 rows scanned on first page, got {scanned1}"
     );
 
-    // Cursor near the end of the table: seeks directly to pk > 49_700 (no full scan).
+    // Cursor near the end of the table: seeks directly to pk > 999_700 (no full scan).
     let before = fix.engine.rows_scanned();
     let tail = fix
         .engine
         .execute_statement(
             &s,
             "SELECT * FROM items WHERE pk > $1 ORDER BY pk LIMIT 200",
-            &[RdbValue::Int8(49_700)],
+            &[RdbValue::Int8(999_700)],
         )
         .await
         .unwrap();
     let scanned_tail = fix.engine.rows_scanned() - before;
     assert_eq!(tail.rows.len(), 200);
-    assert_eq!(int8(&tail.rows[0].values[0]), 49_701);
-    assert_eq!(int8(&tail.rows[199].values[0]), 49_900);
+    assert_eq!(int8(&tail.rows[0].values[0]), 999_701);
+    assert_eq!(int8(&tail.rows[199].values[0]), 999_900);
     assert!(
         scanned_tail <= 200,
         "expected <= 200 rows scanned near end of table, got {scanned_tail}"
@@ -430,13 +430,13 @@ async fn single_pk_order_pushdown_keyset_seek_and_restart_survival() {
         .execute_statement(
             &s,
             "SELECT * FROM items WHERE pk >= $1 AND bucket = 0 ORDER BY pk LIMIT 200",
-            &[RdbValue::Int8(48_001)],
+            &[RdbValue::Int8(998_001)],
         )
         .await
         .unwrap();
     let scanned_filtered = fix.engine.rows_scanned() - before;
     assert_eq!(filtered.rows.len(), 200);
-    assert_eq!(int8(&filtered.rows[0].values[0]), 48_001);
+    assert_eq!(int8(&filtered.rows[0].values[0]), 998_001);
     assert!(
         scanned_filtered <= 800,
         "expected <= 800 rows scanned (200 matched + 600 rejected), got {scanned_filtered}"
@@ -450,23 +450,23 @@ async fn single_pk_order_pushdown_keyset_seek_and_restart_survival() {
         .execute_statement(
             &s,
             "SELECT * FROM items WHERE pk > $1 ORDER BY pk LIMIT 200",
-            &[RdbValue::Int8(49_850)],
+            &[RdbValue::Int8(999_850)],
         )
         .await
         .unwrap();
     let scanned_restart = fix.engine.rows_scanned() - before;
     assert_eq!(after_restart.rows.len(), 150);
-    assert_eq!(int8(&after_restart.rows[0].values[0]), 49_851);
-    assert_eq!(int8(&after_restart.rows[149].values[0]), 50_000);
+    assert_eq!(int8(&after_restart.rows[0].values[0]), 999_851);
+    assert_eq!(int8(&after_restart.rows[149].values[0]), 1_000_000);
     assert!(scanned_restart <= 150);
 }
 
 #[tokio::test]
 async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
-    // 500 tenants * 100 items = 50,000 rows with composite PK (a, b).
-    const TENANTS: usize = 500;
+    // 10,000 tenants * 100 items = 1,000,000 rows with composite PK (a, b).
+    const TENANTS: usize = 10_000;
     const PER_TENANT: usize = 100;
-    let fix = FourShardFixture::new(RdbConfig::default(), 64 << 20);
+    let fix = FourShardFixture::new(RdbConfig::default(), 512 << 20);
     let s = sess();
     fix.engine
         .execute_statement(
@@ -512,14 +512,14 @@ async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
     );
     assert!(scanned1 <= 200, "first page scanned {scanned1} > 200");
 
-    // Cursor near end of table: (a, b) > (497, 50) crosses tenant boundary cleanly.
+    // Cursor near end of table: (a, b) > (9_997, 50) crosses tenant boundary cleanly.
     let before = fix.engine.rows_scanned();
     let tail = fix
         .engine
         .execute_statement(
             &s,
             "SELECT a, b FROM events WHERE (a, b) > ($1, $2) ORDER BY a, b LIMIT 200",
-            &[RdbValue::Int8(497), RdbValue::Int8(50)],
+            &[RdbValue::Int8(9_997), RdbValue::Int8(50)],
         )
         .await
         .unwrap();
@@ -527,21 +527,21 @@ async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
     assert_eq!(tail.rows.len(), 200);
     assert_eq!(
         (int8(&tail.rows[0].values[0]), int8(&tail.rows[0].values[1])),
-        (497, 51)
+        (9_997, 51)
     );
     assert_eq!(
         (
             int8(&tail.rows[49].values[0]),
             int8(&tail.rows[49].values[1])
         ),
-        (498, 0)
+        (9_998, 0)
     );
     assert_eq!(
         (
             int8(&tail.rows[199].values[0]),
             int8(&tail.rows[199].values[1])
         ),
-        (499, 50)
+        (9_999, 50)
     );
     assert!(
         scanned_tail <= 200,
@@ -555,7 +555,7 @@ async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
         .execute_statement(
             &s,
             "SELECT a, b FROM events WHERE (a, b) = ($1, $2)",
-            &[RdbValue::Int8(499), RdbValue::Int8(99)],
+            &[RdbValue::Int8(9_999), RdbValue::Int8(99)],
         )
         .await
         .unwrap();
@@ -568,7 +568,7 @@ async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
         .execute_statement(
             &s,
             "SELECT a, b FROM events WHERE ($1, $2) < (a, b) ORDER BY a, b LIMIT 5",
-            &[RdbValue::Int8(499), RdbValue::Int8(94)],
+            &[RdbValue::Int8(9_999), RdbValue::Int8(94)],
         )
         .await
         .unwrap();
@@ -578,7 +578,7 @@ async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
             int8(&flipped.rows[0].values[0]),
             int8(&flipped.rows[0].values[1])
         ),
-        (499, 95)
+        (9_999, 95)
     );
     assert!(fix.engine.rows_scanned() - before <= 5);
 
@@ -816,22 +816,28 @@ async fn engine_result_cap_bounds_streaming_reads_frame_limit_and_never_truncate
     let frame = encode_rdb_response(&RdbResponse::Query(by_bytes)).unwrap();
     assert!(frame.len() <= 64 * 1024);
 
-    // SHOW and EXPLAIN are cappable reads (tiny byte cap trims row and marks truncated).
-    let show_capped = fix
-        .engine
-        .execute_statement_capped(
-            &s,
-            "SHOW server_version",
-            &[],
-            Some(RdbResultCap {
-                max_rows: None,
-                max_bytes: Some(16),
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(show_capped.truncated);
-    assert!(show_capped.rows.is_empty());
+    for sql in [
+        "SHOW server_version",
+        "EXPLAIN SELECT * FROM big",
+        "SELECT * FROM big",
+        "SELECT * FROM big WHERE pk = 0",
+    ] {
+        let err = fix
+            .engine
+            .execute_statement_capped(
+                &s,
+                sql,
+                &[],
+                Some(RdbResultCap {
+                    max_rows: None,
+                    max_bytes: Some(1),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, RdbErrorCode::OutOfMemory);
+        assert!(err.message.contains("RPC response envelope"), "{err}");
+    }
 
     // Writes (UPDATE / DELETE) are NEVER truncated even with max_rows=1, max_bytes=32.
     fix.engine
@@ -895,4 +901,194 @@ async fn engine_result_cap_bounds_streaming_reads_frame_limit_and_never_truncate
             .unwrap_err();
         assert_eq!(err.code, RdbErrorCode::InvalidTextRepresentation);
     }
+}
+
+#[tokio::test]
+async fn pk_order_and_seek_follow_sql_comparison_and_binding() {
+    let fix = FourShardFixture::new(RdbConfig::default(), 32 << 20);
+    let s = sess();
+    for sql in [
+        "CREATE TABLE signed_zero (a FLOAT8 NOT NULL, b BIGINT NOT NULL, PRIMARY KEY (a, b))",
+        "CREATE TABLE integers (a BIGINT NOT NULL, b BIGINT NOT NULL, PRIMARY KEY (a, b))",
+        "INSERT INTO integers VALUES (9007199254740992, 0), (9007199254740993, 0)",
+    ] {
+        fix.engine.execute_statement(&s, sql, &[]).await.unwrap();
+    }
+    fix.seed_rows("postgres", "signed_zero", 2, |i| {
+        let row = if i == 0 {
+            vec![RdbValue::Float8(-0.0), RdbValue::Int8(2)]
+        } else {
+            vec![RdbValue::Float8(0.0), RdbValue::Int8(1)]
+        };
+        (row.clone(), row)
+    });
+    let first = fix
+        .engine
+        .execute_statement(&s, "SELECT b FROM signed_zero ORDER BY a, b LIMIT 1", &[])
+        .await
+        .unwrap();
+    assert_eq!(first.rows.len(), 1);
+    assert_eq!(first.rows[0].values, [RdbValue::Int8(2)]);
+
+    let err = fix
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT x.a FROM integers AS x ORDER BY integers.a, integers.b LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, RdbErrorCode::UndefinedColumn);
+    let aliased = fix
+        .engine
+        .execute_statement(
+            &s,
+            "SELECT x.a FROM integers AS x ORDER BY x.a, x.b LIMIT 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        aliased.rows[0].values,
+        [RdbValue::Int8(9_007_199_254_740_992)]
+    );
+
+    for (cmp, b) in [("<", 1), ("=", 0)] {
+        let sql = format!("SELECT a FROM integers WHERE (a, b) {cmp} ($1, $2) ORDER BY a, b");
+        let result = fix
+            .engine
+            .execute_statement(
+                &s,
+                &sql,
+                &[RdbValue::Float8(9_007_199_254_740_992.0), RdbValue::Int8(b)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(
+            result.rows[0].values,
+            [RdbValue::Int8(9_007_199_254_740_992)]
+        );
+        assert_eq!(
+            result.rows[1].values,
+            [RdbValue::Int8(9_007_199_254_740_993)]
+        );
+    }
+
+    let grouped = fix.engine.execute_statement(
+        &s,
+        "SELECT (COUNT(*), 0) > (1, 0), (COUNT(*), NULL) = (2, 0) FROM integers HAVING (COUNT(*), 0) >= (2, 0)",
+        &[],
+    ).await.unwrap();
+    assert_eq!(grouped.rows.len(), 1);
+    assert_eq!(
+        grouped.rows[0].values,
+        [RdbValue::Bool(true), RdbValue::Null]
+    );
+}
+
+#[tokio::test]
+async fn result_cap_preserves_outbox_effects_and_measures_projected_values() {
+    let fix = FourShardFixture::new(RdbConfig::default(), 32 << 20);
+    let s = sess();
+    fix.engine
+        .execute_statement(
+            &s,
+            "CREATE TABLE wide_rows (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
+            &[],
+        )
+        .await
+        .unwrap();
+    fix.seed_rows("postgres", "wide_rows", 4, |i| {
+        let key = RdbValue::Int8(i as i64);
+        (
+            vec![key.clone()],
+            vec![key, RdbValue::Text("x".repeat(8 * 1024))],
+        )
+    });
+
+    let projected = fix
+        .engine
+        .execute_statement_capped(
+            &s,
+            "SELECT pg_catalog.length('x') FROM wide_rows ORDER BY id",
+            &[],
+            Some(RdbResultCap {
+                max_rows: None,
+                max_bytes: Some(1024),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!projected.truncated);
+    assert_eq!(projected.columns[0].col_type, RdbColumnType::Int4);
+    assert_eq!(projected.rows.len(), 4);
+    assert!(
+        projected
+            .rows
+            .iter()
+            .all(|row| row.values == [RdbValue::Int4(1)])
+    );
+    assert!(
+        encode_rdb_response(&RdbResponse::Query(projected))
+            .unwrap()
+            .len()
+            <= 1024
+    );
+
+    let tx_id = fix
+        .engine
+        .begin_tx(&s, RdbIsolationLevel::ReadCommitted, false)
+        .await
+        .unwrap()
+        .tx_id;
+    let tx = RdbSessionContext {
+        tx_id: Some(tx_id),
+        ..s.clone()
+    };
+    let send = "aws_sqs.send_message('arn:aws:sqs:us-east-1:123456789012:test', id)";
+    for sql in [
+        format!("SELECT {send} FROM wide_rows ORDER BY id"),
+        format!("SELECT id FROM wide_rows WHERE {send} = 'staged' ORDER BY id"),
+    ] {
+        let result = fix
+            .engine
+            .execute_statement_capped(
+                &tx,
+                &sql,
+                &[],
+                Some(RdbResultCap {
+                    max_rows: Some(1),
+                    max_bytes: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert!(result.truncated);
+    }
+    let bodies = fix
+        .engine
+        .tx_manager()
+        .with_tx_mut(tx_id, |state| {
+            Ok(state
+                .outbox
+                .iter()
+                .map(|msg| msg.body.clone())
+                .collect::<Vec<_>>())
+        })
+        .unwrap();
+    assert_eq!(bodies, ["0", "1", "2", "3", "0", "1", "2", "3"]);
+    fix.engine.rollback_tx(&s, tx_id).await.unwrap();
+    let db = fix
+        .engine
+        .catalog()
+        .require_database("default", "postgres")
+        .unwrap();
+    assert!(
+        rdb::mvcc::list_persisted_outbox(&fix.store_for_db(db.db_id))
+            .unwrap()
+            .is_empty()
+    );
 }

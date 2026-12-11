@@ -280,7 +280,7 @@ impl RdbEngine {
                     truncated: false,
                 };
                 if let Some(cap) = result_cap {
-                    apply_rdb_result_cap(&mut res, cap);
+                    apply_rdb_result_cap(&mut res, cap)?;
                 }
                 Ok(res)
             }
@@ -311,7 +311,7 @@ impl RdbEngine {
                     truncated: false,
                 };
                 if let Some(cap) = result_cap {
-                    apply_rdb_result_cap(&mut res, cap);
+                    apply_rdb_result_cap(&mut res, cap)?;
                 }
                 Ok(res)
             }
