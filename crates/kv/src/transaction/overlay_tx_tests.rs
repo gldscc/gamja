@@ -137,7 +137,7 @@ fn overwrite_requires_headroom_for_the_full_new_value() {
                     Some(old.as_slice())
                 );
                 drop(held);
-                assert!(matches!(writer.commit(), Err(Error::Conflict(_))));
+                assert!(matches!(writer.commit_checked(), Err(Error::Conflict(_))));
             } else {
                 result.unwrap();
                 assert_eq!(
@@ -177,7 +177,7 @@ fn staged_charge_survives_consumed_guard_commit_and_rejection() {
         let mut writer = OverlayWriter::new(&store, store.snapshot().unwrap(), guard).unwrap();
         writer.put(key, &value).unwrap();
 
-        // Exercise the same commit and cleanup boundary as OverlayWriter::commit.
+        // Exercise the same commit and cleanup boundary as OverlayWriter::commit_checked.
         // At this point the staged map is still live, even though commit consumes
         // the Volume session guard and returns its durability classification.
         let OverlayWriter {
@@ -232,6 +232,58 @@ fn staged_charge_survives_consumed_guard_commit_and_rejection() {
         } else {
             assert_eq!(snap.get(key).unwrap().unwrap().as_slice(), value.as_slice());
         }
+        drop(snap);
+        store.flush_delta_overlay().unwrap();
+        assert_eq!(store.budget_stats().used_bytes, baseline);
+    }
+}
+
+#[test]
+fn guarded_commit_retains_staging_charge_and_rejects_without_leaks() {
+    let dir = tempfile::tempdir().unwrap();
+    for allowed in [false, true] {
+        let store = test_store(dir.path().join(format!("guarded-{allowed}.img")), 4 << 20);
+        let baseline = store.budget_stats().used_bytes;
+        let key = b"condition";
+        let expected = b"missing value";
+        let payload = b"payload";
+        let value = b"data";
+        let guard = store.begin_overlay_write_wait(COMMIT_TIMEOUT).unwrap();
+        let mut writer = OverlayWriter::new(&store, store.snapshot().unwrap(), guard).unwrap();
+        let writer_baseline = store.budget_stats().used_bytes;
+        let expected_len = if allowed {
+            writer.assert_absent(key).unwrap();
+            None
+        } else {
+            writer.assert_eq(key, expected).unwrap();
+            Some(expected.len())
+        };
+        let guard_charge = staging_entry_bytes(key.len(), expected_len).unwrap();
+        assert_eq!(
+            store.budget_stats().used_bytes,
+            writer_baseline + guard_charge
+        );
+        writer.put(payload, value).unwrap();
+        let payload_charge = staging_entry_bytes(payload.len(), Some(value.len())).unwrap();
+        assert_eq!(
+            store.budget_stats().used_bytes,
+            writer_baseline + guard_charge + payload_charge
+        );
+
+        let wal_before = store.overlay_wal_used_bytes().unwrap();
+        assert_eq!(writer.commit_checked().unwrap(), allowed);
+        if !allowed {
+            assert_eq!(store.overlay_wal_used_bytes().unwrap(), wal_before);
+        }
+        assert_eq!(
+            store.budget_stats().used_bytes,
+            baseline + store.overlay_pending_bytes()
+        );
+        let snap = store.snapshot().unwrap();
+        assert_eq!(
+            snap.get(payload).unwrap().as_deref(),
+            allowed.then_some(value.as_slice())
+        );
         drop(snap);
         store.flush_delta_overlay().unwrap();
         assert_eq!(store.budget_stats().used_bytes, baseline);

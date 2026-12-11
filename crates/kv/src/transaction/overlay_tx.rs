@@ -231,15 +231,6 @@ impl<'db> OverlayWriter<'db> {
         })
     }
 
-    /// Commit staged KV mutations and any preconditions atomically.
-    pub fn commit(self) -> Result<()> {
-        if self.commit_checked()? {
-            Ok(())
-        } else {
-            Err(Error::Conflict("guarded KV precondition failed".into()))
-        }
-    }
-
     /// Returns `Ok(true)` if all preconditions held and the batch committed, or
     /// `Ok(false)` when a staged precondition failed (leaving the store
     /// unmodified and rolling back commit guards).
@@ -350,7 +341,8 @@ impl StagedMutations {
     fn stage_guard(&mut self, key: &[u8], expected: Option<&[u8]>) -> Result<()> {
         let charge = staging_entry_bytes(key.len(), expected.map(<[u8]>::len))?;
         self.lease.replace_allocations(charge, 0, || {
-            self.guards.push((key.to_vec(), expected.map(<[u8]>::to_vec)));
+            self.guards
+                .push((key.to_vec(), expected.map(<[u8]>::to_vec)));
             Ok(())
         })
     }
