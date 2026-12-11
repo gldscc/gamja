@@ -58,6 +58,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("erasure", Layer::L1Contracts),
     ("vector", Layer::L1Contracts),
     ("streaming", Layer::L1Contracts),
+    ("stack", Layer::L1Contracts),
     // L2: Single-node storage core & wire transport (cross-isolated via domain rules)
     ("volume", Layer::L2CoreAndTransport),
     ("kv", Layer::L2CoreAndTransport),

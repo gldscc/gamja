@@ -1,0 +1,264 @@
+//! Lease-fenced, DAG-ordered, crash-resumable reconcile apply execution.
+
+use crate::engine::driver::{DriverRegistry, MutationFence};
+use crate::engine::error::{EngineError, StateError};
+use crate::engine::execute::{
+    ExecContext, NodeExecInput, execute_node_change, execute_prune_item, execute_retirement,
+};
+use crate::engine::graph::ResourceGraph;
+use crate::engine::plan::{Cleanup, EvaluatedPlan, plan_with_record};
+use crate::engine::state::{StackStatePort, StackTarget};
+use crate::engine::types::{
+    AppliedChange, ApplyOptions, ApplyReport, DependencyBinding, FailedChange,
+};
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+
+/// Applies a graph under an exclusive lease. All pending recovery and dependency constraints
+/// are planned read-only before the first journal or driver mutation.
+pub async fn apply<S: StackStatePort + ?Sized>(
+    target: &StackTarget,
+    graph: &ResourceGraph,
+    state: &S,
+    drivers: &DriverRegistry,
+    opts: &ApplyOptions,
+) -> Result<ApplyReport, EngineError> {
+    let initial_lease = state
+        .acquire_lease(target, &opts.holder, opts.lease_ttl)
+        .await?;
+    let lease_slot = Mutex::new(initial_lease);
+    let ctx = ExecContext {
+        target,
+        state,
+        drivers,
+        lease_slot: &lease_slot,
+    };
+    let body = apply_under_lease(ctx, graph, opts);
+    let renew = async {
+        loop {
+            tokio::time::sleep(opts.lease_renew_interval).await;
+            let current = ctx.lease();
+            match state.renew_lease(target, &current, opts.lease_ttl).await {
+                Ok(updated) => {
+                    *lease_slot.lock() = updated;
+                }
+                Err(err) => return EngineError::from(err),
+            }
+        }
+    };
+    // A ready renewal failure wins. Remote effects are additionally fenced at their
+    // authoritative commit; dropping an in-flight future alone is not a mutation fence.
+    let outcome = tokio::select! {
+        biased;
+        err = renew => Err(err),
+        res = body => res,
+    };
+    let _ = state.release_lease(target, &ctx.lease()).await;
+    outcome
+}
+
+async fn apply_under_lease<S: StackStatePort + ?Sized>(
+    ctx: ExecContext<'_, S>,
+    graph: &ResourceGraph,
+    opts: &ApplyOptions,
+) -> Result<ApplyReport, EngineError> {
+    let concurrency = opts.concurrency.max(1);
+    let original = ctx.state.load(ctx.target).await?;
+    let EvaluatedPlan {
+        plan,
+        record,
+        recovery,
+        existing,
+        mut diffs,
+        detach,
+        cleanup,
+    } = plan_with_record(graph, &original, ctx.drivers, concurrency).await?;
+
+    if let Some(expected) = &opts.expected_plan_digest
+        && *expected != plan.plan_digest
+    {
+        return Err(EngineError::PlanStale {
+            expected: expected.clone(),
+            actual: plan.plan_digest,
+        });
+    }
+    if !plan.errors.is_empty() {
+        return Err(EngineError::PlanErrors(plan.errors));
+    }
+
+    let mut report = ApplyReport {
+        generation: record.generation,
+        plan_digest: plan.plan_digest,
+        applied: Vec::new(),
+        failed: None,
+        resumed_pending: recovery.len(),
+    };
+    for entry in recovery {
+        ctx.journal(entry).await?;
+    }
+
+    // Phase 0: detach the validated old dependency closure, including eligible retiring
+    // identities. The plan already declares each kept detached current resource as Replace,
+    // and each removed one as Delete.
+    let detached: BTreeSet<_> = detach
+        .iter()
+        .flatten()
+        .filter(|task| task.prune.is_some())
+        .map(|task| task.addr.clone())
+        .collect();
+    for wave in detach {
+        let (completed, failed) =
+            run_wave(wave, concurrency, |task| execute_cleanup(ctx, task)).await?;
+        report.applied.extend(completed);
+        if failed.is_some() {
+            report.failed = failed;
+            return Ok(report);
+        }
+    }
+
+    // Phase 1: reconcile desired levels. Bind each dependent to the identities
+    // produced by its successfully completed predecessors, including recovered replacements.
+    let actions: BTreeMap<_, _> = plan
+        .changes
+        .into_iter()
+        .map(|c| (c.addr, c.action))
+        .collect();
+    let mut bound = BTreeMap::new();
+    let mut metadata_synced = false;
+    for level in graph.levels() {
+        let mut inputs = Vec::with_capacity(level.len());
+        for addr in level {
+            let node = &graph.nodes()[addr];
+            let bindings = node
+                .deps
+                .iter()
+                .map(|dep| {
+                    bound
+                        .get(dep)
+                        .cloned()
+                        .map(|id| DependencyBinding {
+                            addr: dep.clone(),
+                            id,
+                        })
+                        .ok_or_else(|| {
+                            StateError::Storage(format!("missing completed dependency {dep}"))
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            inputs.push(NodeExecInput {
+                ctx,
+                node,
+                action: actions[addr],
+                existing: existing.get(addr).cloned(),
+                inventory: record.inventory.get(addr).cloned(),
+                diff: diffs.remove(addr).unwrap_or_default(),
+                bindings,
+                detached: detached.contains(addr),
+            });
+        }
+        let (completed, failed) = run_wave(inputs, concurrency, |input| async move {
+            let addr = input.node.addr.clone();
+            Ok(execute_node_change(input)
+                .await?
+                .map(|result| (addr, result)))
+        })
+        .await?;
+        for (addr, success) in completed {
+            bound.insert(addr, success.item.id);
+            if let Some(change) = success.applied {
+                report.applied.push(change);
+            }
+            metadata_synced |= success.metadata_synced;
+        }
+        if failed.is_some() {
+            report.failed = failed;
+            return Ok(report);
+        }
+    }
+
+    // Phase 2: prune removed nodes and retire superseded identities in one reverse
+    // physical-dependency order. A failed or interrupted wave leaves retirement durable.
+    for wave in cleanup {
+        let (completed, failed) =
+            run_wave(wave, concurrency, |task| execute_cleanup(ctx, task)).await?;
+        report.applied.extend(completed);
+        if failed.is_some() {
+            report.failed = failed;
+            return Ok(report);
+        }
+    }
+
+    if !report.applied.is_empty()
+        || report.resumed_pending > 0
+        || metadata_synced
+        || record.generation == 0
+        || record.spec_digest != *graph.spec_digest()
+    {
+        let committed = ctx
+            .state
+            .commit(
+                ctx.target,
+                &ctx.lease(),
+                record.generation.saturating_add(1),
+                graph.spec_digest(),
+            )
+            .await?;
+        report.generation = committed.generation;
+    }
+    Ok(report)
+}
+
+async fn execute_cleanup<S: StackStatePort + ?Sized>(
+    ctx: ExecContext<'_, S>,
+    task: Cleanup,
+) -> Result<Result<AppliedChange, FailedChange>, EngineError> {
+    match task.prune {
+        Some(action) => execute_prune_item(ctx, task.addr, action, task.item).await,
+        None => execute_retirement(ctx, task.addr, task.item.id).await,
+    }
+}
+
+/// Stop scheduling on the first failure, but drain every already-dispatched task.
+/// An empty active set terminates the wave even if unstarted queue items remain.
+async fn run_wave<I, T, F, Fut>(
+    work: impl IntoIterator<Item = I>,
+    concurrency: usize,
+    mut execute: F,
+) -> Result<(Vec<T>, Option<FailedChange>), EngineError>
+where
+    F: FnMut(I) -> Fut,
+    Fut: Future<Output = Result<Result<T, FailedChange>, EngineError>>,
+{
+    let mut queue = work.into_iter();
+    let mut active = FuturesUnordered::new();
+    let mut completed = Vec::new();
+    let mut first_failure = None;
+    let mut first_fatal = None;
+    loop {
+        while first_failure.is_none()
+            && first_fatal.is_none()
+            && active.len() < concurrency
+            && let Some(item) = queue.next()
+        {
+            active.push(execute(item));
+        }
+        let Some(result) = active.next().await else {
+            break;
+        };
+        match result {
+            Ok(Ok(success)) => completed.push(success),
+            Ok(Err(failed)) => {
+                first_failure.get_or_insert(failed);
+            }
+            Err(fatal) => {
+                first_fatal.get_or_insert(fatal);
+            }
+        }
+    }
+    if let Some(error) = first_fatal {
+        return Err(error);
+    }
+    Ok((completed, first_failure))
+}
