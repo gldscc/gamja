@@ -48,6 +48,72 @@ pub struct S3GatewayNode {
     bootstrap: Option<BootstrapHandle>,
 }
 
+struct AutoRagBucketAutoIndexAdapter {
+    client: transport::AutoRagClient,
+}
+
+impl s3::BucketAutoIndexPort for AutoRagBucketAutoIndexAdapter {
+    fn put_bucket_auto_index(
+        &self,
+        req: &contracts::auto_rag::PutBucketAutoIndexReq,
+    ) -> Result<contracts::auto_rag::BucketAutoIndexStatus> {
+        match self
+            .client
+            .call(&contracts::auto_rag::rpc::AutoRagRpcReq::PutBucketAutoIndex(req.clone()))?
+        {
+            contracts::auto_rag::rpc::AutoRagRpcResp::BucketAutoIndexStatus(status) => Ok(*status),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for PutBucketAutoIndex".into(),
+            )),
+        }
+    }
+
+    fn get_bucket_auto_index(
+        &self,
+        bucket: &str,
+    ) -> Result<contracts::auto_rag::BucketAutoIndexStatus> {
+        match self.client.call(
+            &contracts::auto_rag::rpc::AutoRagRpcReq::GetBucketAutoIndex {
+                bucket: bucket.to_owned(),
+            },
+        )? {
+            contracts::auto_rag::rpc::AutoRagRpcResp::BucketAutoIndexStatus(status) => Ok(*status),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for GetBucketAutoIndex".into(),
+            )),
+        }
+    }
+
+    fn reconcile_bucket_auto_index(
+        &self,
+        bucket: &str,
+    ) -> Result<contracts::auto_rag::ReconcileBucketAutoIndexResp> {
+        match self.client.call(
+            &contracts::auto_rag::rpc::AutoRagRpcReq::ReconcileBucketAutoIndex {
+                bucket: bucket.to_owned(),
+            },
+        )? {
+            contracts::auto_rag::rpc::AutoRagRpcResp::ReconcileBucketAutoIndex(resp) => Ok(resp),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for ReconcileBucketAutoIndex".into(),
+            )),
+        }
+    }
+
+    fn delete_bucket_auto_index(&self, bucket: &str) -> Result<()> {
+        match self.client.call(
+            &contracts::auto_rag::rpc::AutoRagRpcReq::DeleteBucketAutoIndex {
+                bucket: bucket.to_owned(),
+            },
+        )? {
+            contracts::auto_rag::rpc::AutoRagRpcResp::Unit => Ok(()),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for DeleteBucketAutoIndex".into(),
+            )),
+        }
+    }
+}
+
 struct S3ObjectPipeline {
     objects: Arc<dyn ObjectService>,
     s3_parts: Arc<dyn ObjectService>,
@@ -207,6 +273,9 @@ impl S3GatewayNode {
         let (notif_store, notif_sink) = crate::notification::build_notification_adapters(&pool)?;
         s3_cfg.security.notification_store = Some(notif_store);
         s3_cfg.security.notification_sink = Some(notif_sink);
+        s3_cfg.security.auto_index = Some(Arc::new(AutoRagBucketAutoIndexAdapter {
+            client: pool.autorag_client()?,
+        }));
         let live_events_publisher = if let Some(ref endpoint) = config.function_endpoint {
             let live_events_publisher = pool
                 .live_events_client()?

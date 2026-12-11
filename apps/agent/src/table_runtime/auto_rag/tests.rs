@@ -248,14 +248,12 @@ impl AutoRagObjectReader for CountingObjectReader {
         _object_key: &str,
         _dataset_hint: Option<DatasetId>,
         max_bytes: u64,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>> {
         self.reads.fetch_add(1, Ordering::AcqRel);
         if (self.payload.len() as u64) > max_bytes {
-            return Err(model::Error::InvalidArgument(
-                "payload exceeds max_bytes".into(),
-            ));
+            return Ok(None);
         }
-        Ok(self.payload.clone())
+        Ok(Some(self.payload.clone()))
     }
 }
 
@@ -902,9 +900,9 @@ impl AutoRagObjectReader for HookedObjectReader {
         _object_key: &str,
         _dataset_hint: Option<DatasetId>,
         _max_bytes: u64,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>> {
         (self.on_read)();
-        Ok(self.payload.clone())
+        Ok(Some(self.payload.clone()))
     }
 }
 

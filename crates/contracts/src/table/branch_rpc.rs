@@ -5,8 +5,8 @@
 use super::{
     DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
     MultiVectorQueryReq, MultiVectorQueryResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-    ScanReq, ScanResp, TableBranchContext, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-    VectorQueryResp,
+    ScanReq, ScanResp, TableBranchContext, TableSchema, UpdateItemReq, UpdateItemResp,
+    VectorQueryReq, VectorQueryResp,
 };
 use crate::rpc_wire::{decode_rpc_wire, encode_rpc_wire};
 use model::{Error, ErrorKind, Result, binary::Magic};
@@ -54,6 +54,10 @@ pub enum BranchTableRpcReq {
         req: MultiVectorQueryReq,
         ctx: TableBranchContext,
     },
+    DescribeTable {
+        ctx: TableBranchContext,
+        table_name: String,
+    },
 }
 
 /// Borrowed wire request view routed to [`PATH_BRANCH_TABLE_CALL`].
@@ -98,6 +102,10 @@ pub enum BranchTableRpcReqRef<'a> {
         req: &'a MultiVectorQueryReq,
         ctx: &'a TableBranchContext,
     },
+    DescribeTable {
+        ctx: &'a TableBranchContext,
+        table_name: &'a String,
+    },
 }
 
 impl BranchTableRpcReq {
@@ -114,6 +122,9 @@ impl BranchTableRpcReq {
             Self::HybridQuery { req, ctx } => BranchTableRpcReqRef::HybridQuery { req, ctx },
             Self::MultiVectorQuery { req, ctx } => {
                 BranchTableRpcReqRef::MultiVectorQuery { req, ctx }
+            }
+            Self::DescribeTable { ctx, table_name } => {
+                BranchTableRpcReqRef::DescribeTable { ctx, table_name }
             }
         }
     }
@@ -170,6 +181,7 @@ pub enum BranchTableRpcResp {
     HybridQuery(HybridQueryResp),
     MultiVectorQuery(MultiVectorQueryResp),
     Err(BranchRpcError),
+    TableSchema(Box<TableSchema>),
 }
 
 pub fn encode_branch_table_rpc_req<'a>(
@@ -252,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_table_rpc_req_ref_is_zero_copy_and_wire_identical_for_all_nine_ops()
+    fn branch_table_rpc_req_ref_is_zero_copy_and_wire_identical_for_all_ten_ops()
     -> model::Result<()> {
         use crate::table::{
             AttributeValue, ConditionExpr, FilterExpr, FusionStrategy, Item, KeyCondition,
@@ -389,7 +401,8 @@ mod tests {
             explain: false,
         };
 
-        let cases: [(BranchTableRpcReqRef<'_>, BranchTableRpcReq); 9] = [
+        let table_name = String::from("orders");
+        let cases: [(BranchTableRpcReqRef<'_>, BranchTableRpcReq); 10] = [
             (
                 BranchTableRpcReqRef::PutItem {
                     req: &put_req,
@@ -480,6 +493,16 @@ mod tests {
                     ctx: ctx.clone(),
                 },
             ),
+            (
+                BranchTableRpcReqRef::DescribeTable {
+                    ctx: &ctx,
+                    table_name: &table_name,
+                },
+                BranchTableRpcReq::DescribeTable {
+                    ctx: ctx.clone(),
+                    table_name: table_name.clone(),
+                },
+            ),
         ];
 
         // Verify pointer identity: every borrowed view points directly at the caller's
@@ -548,6 +571,17 @@ mod tests {
             _ => unreachable!(),
         }
 
+        match cases[9].0 {
+            BranchTableRpcReqRef::DescribeTable {
+                ctx: c,
+                table_name: n,
+            } => {
+                assert!(std::ptr::eq(c, &ctx));
+                assert!(std::ptr::eq(n, &table_name));
+            }
+            _ => unreachable!(),
+        }
+
         for (borrowed, owned) in cases {
             let direct_owned_wire = encode_rpc_wire(Magic::BranchTableRpcWire, &owned)?;
             let borrowed_wire = encode_branch_table_rpc_req(borrowed)?;
@@ -561,6 +595,11 @@ mod tests {
             let decoded = decode_branch_table_rpc_req(&borrowed_wire)?;
             assert_eq!(decoded, owned);
         }
+        let schema =
+            crate::table::platform_specs::csi_volumes_spec().to_table_schema(TableId(7), 1)?;
+        let response = BranchTableRpcResp::TableSchema(Box::new(schema));
+        let wire = encode_branch_table_rpc_resp(&response)?;
+        assert_eq!(decode_branch_table_rpc_resp(&wire)?, response);
         Ok(())
     }
 }

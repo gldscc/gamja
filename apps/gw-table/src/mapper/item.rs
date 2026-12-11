@@ -30,13 +30,16 @@ use std::{borrow::Cow, sync::Arc};
 /// request-scoped `PinnedSchemaExecutor`.
 fn exec_with_stale_table_retry<T>(
     executor: &dyn PartitionExecutor,
-    table_name: &str,
+    retry_name: Option<&str>,
     initial_schema: Arc<TableSchema>,
     mut run: impl FnMut(&TableSchema) -> Result<T, DynamoError>,
 ) -> Result<(Arc<TableSchema>, T), DynamoError> {
     match run(&initial_schema) {
         Ok(val) => Ok((initial_schema, val)),
         Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException => {
+            let Some(table_name) = retry_name else {
+                return Err(err);
+            };
             executor.invalidate_table(initial_schema.id);
             if let Some(fresh) = executor.try_refresh_schema_on_mismatch(table_name)?
                 && fresh.id != initial_schema.id
@@ -63,16 +66,18 @@ pub(super) fn handle_put_item(
         .ok_or_else(|| DynamoError::validation("PutItem requires Item"))?;
     let item = decode_item(item_val)?;
     let table_name = require_table_name(body)?;
-    let (schema, initial_key) = resolve_schema_and_extract(executor, table_name, |s| {
-        TableKey::from_item(&item, &s.key_schema)
-            .map_err(|e| DynamoError::validation(e.to_string()))
-    })?;
+    let retry_name = branch_ctx.is_none().then_some(table_name);
+    let (schema, initial_key) =
+        resolve_schema_and_extract(executor, table_name, branch_ctx.as_ref(), |s| {
+            TableKey::from_item(&item, &s.key_schema)
+                .map_err(|e| DynamoError::validation(e.to_string()))
+        })?;
     let wcu = write_cost_wcu(estimate_item_bytes(&item));
     let condition = parse_opt_condition(obj)?;
     let return_values = decode_return_values(obj.get("ReturnValues"))?;
     let initial_id = schema.id;
     let mut initial_key = Some(initial_key);
-    let (_, resp) = exec_with_stale_table_retry(executor, table_name, schema, |s| {
+    let (_, resp) = exec_with_stale_table_retry(executor, retry_name, schema, |s| {
         let key = if s.id == initial_id {
             match initial_key.take() {
                 Some(k) => k,
@@ -113,8 +118,11 @@ pub(super) fn handle_get_item(
         .get("Key")
         .ok_or_else(|| DynamoError::validation("GetItem requires Key"))?;
     let table_name = require_table_name(body)?;
+    let retry_name = branch_ctx.is_none().then_some(table_name);
     let (schema, initial_key) =
-        resolve_schema_and_extract(executor, table_name, |s| decode_key(key_val, &s.key_schema))?;
+        resolve_schema_and_extract(executor, table_name, branch_ctx.as_ref(), |s| {
+            decode_key(key_val, &s.key_schema)
+        })?;
     let consistent_read = obj
         .get("ConsistentRead")
         .and_then(Value::as_bool)
@@ -124,7 +132,7 @@ pub(super) fn handle_get_item(
     let expr_attr_names = decode_attr_names(obj.get("ExpressionAttributeNames"))?;
     let initial_id = schema.id;
     let mut initial_key = Some(initial_key);
-    let (_, resp) = exec_with_stale_table_retry(executor, table_name, schema, |s| {
+    let (_, resp) = exec_with_stale_table_retry(executor, retry_name, schema, |s| {
         let key = if s.id == initial_id {
             match initial_key.take() {
                 Some(k) => k,
@@ -168,8 +176,11 @@ pub(super) fn handle_update_item(
         .get("Key")
         .ok_or_else(|| DynamoError::validation("UpdateItem requires Key"))?;
     let table_name = require_table_name(body)?;
+    let retry_name = branch_ctx.is_none().then_some(table_name);
     let (schema, initial_key) =
-        resolve_schema_and_extract(executor, table_name, |s| decode_key(key_val, &s.key_schema))?;
+        resolve_schema_and_extract(executor, table_name, branch_ctx.as_ref(), |s| {
+            decode_key(key_val, &s.key_schema)
+        })?;
 
     let update_expr = obj
         .get("UpdateExpression")
@@ -202,7 +213,7 @@ pub(super) fn handle_update_item(
     let return_values = decode_return_values(obj.get("ReturnValues"))?;
     let initial_id = schema.id;
     let mut initial_key = Some(initial_key);
-    let (_, resp) = exec_with_stale_table_retry(executor, table_name, schema, |s| {
+    let (_, resp) = exec_with_stale_table_retry(executor, retry_name, schema, |s| {
         let key = if s.id == initial_id {
             match initial_key.take() {
                 Some(k) => k,
@@ -242,13 +253,16 @@ pub(super) fn handle_delete_item(
         .get("Key")
         .ok_or_else(|| DynamoError::validation("DeleteItem requires Key"))?;
     let table_name = require_table_name(body)?;
+    let retry_name = branch_ctx.is_none().then_some(table_name);
     let (schema, initial_key) =
-        resolve_schema_and_extract(executor, table_name, |s| decode_key(key_val, &s.key_schema))?;
+        resolve_schema_and_extract(executor, table_name, branch_ctx.as_ref(), |s| {
+            decode_key(key_val, &s.key_schema)
+        })?;
     let condition = parse_opt_condition(obj)?;
     let return_values = decode_return_values(obj.get("ReturnValues"))?;
     let initial_id = schema.id;
     let mut initial_key = Some(initial_key);
-    let (_, resp) = exec_with_stale_table_retry(executor, table_name, schema, |s| {
+    let (_, resp) = exec_with_stale_table_retry(executor, retry_name, schema, |s| {
         let key = if s.id == initial_id {
             match initial_key.take() {
                 Some(k) => k,
@@ -284,7 +298,11 @@ pub(super) fn handle_query(
     let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let obj = as_obj(body, "Query")?;
     let table_name = require_table_name(body)?;
-    let schema = executor.resolve_schema(table_name)?;
+    let retry_name = branch_ctx.is_none().then_some(table_name);
+    let schema = match &branch_ctx {
+        Some(ctx) => executor.resolve_branch_schema(table_name, ctx)?,
+        None => executor.resolve_schema(table_name)?,
+    };
     let index_name = opt_str(obj, "IndexName");
     let consistent_read = obj
         .get("ConsistentRead")
@@ -327,7 +345,7 @@ pub(super) fn handle_query(
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
-    let (active_schema, resp) = exec_with_stale_table_retry(executor, table_name, schema, |s| {
+    let (active_schema, resp) = exec_with_stale_table_retry(executor, retry_name, schema, |s| {
         admission.admit_read(s.id, s.throughput, rcu)?;
         let last_key_schema = effective_query_key_schema(s, index_name.as_deref())?;
         let exclusive_start_key = match obj.get("ExclusiveStartKey") {

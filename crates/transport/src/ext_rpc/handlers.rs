@@ -58,7 +58,7 @@ pub(super) fn wire_route<Req, Resp, F>(
 where
     Req: Send + 'static,
     Resp: Send + 'static,
-    F: Fn(Req) -> Result<Resp> + Send + Sync + 'static,
+    F: Fn(Option<PeerRole>, Req) -> Result<Resp> + Send + Sync + 'static,
 {
     let handler = Arc::new(handler);
     let custom: Arc<dyn CustomRouteHandler> =
@@ -66,7 +66,7 @@ where
             let h = Arc::clone(&handler);
             Box::pin(run_blocking(move || {
                 let req = decode(&ctx.body)?;
-                let resp = h(req)?;
+                let resp = h(ctx.peer.map(|peer| peer.role), req)?;
                 encode(&resp)
             }))
         });
@@ -114,7 +114,7 @@ impl RpcServiceExtension for BranchRpcExtension {
             ]),
             decode_branch_rpc_req,
             encode_branch_rpc_resp,
-            move |req| h.handle_branch(req),
+            move |_, req| h.handle_branch(req),
         ))?;
 
         let ht = Arc::clone(&self.handler);
@@ -130,7 +130,7 @@ impl RpcServiceExtension for BranchRpcExtension {
             ]),
             decode_branch_table_rpc_req,
             encode_branch_table_rpc_resp,
-            move |req| ht.handle_table_branch(req),
+            move |_, req| ht.handle_table_branch(req),
         ))?;
         Ok(())
     }
@@ -172,7 +172,7 @@ impl RpcServiceExtension for ProjectionRpcExtension {
             ]),
             decode_projection_rpc_req,
             encode_projection_rpc_resp,
-            move |req| match req {
+            move |_, req| match req {
                 ProjectionRpcReq::List | ProjectionRpcReq::Get(_) => hr.handle(req),
                 _ => Err(Error::Unauthorized),
             },
@@ -191,7 +191,7 @@ impl RpcServiceExtension for ProjectionRpcExtension {
             ]),
             decode_projection_rpc_req,
             encode_projection_rpc_resp,
-            move |req| match req {
+            move |_, req| match req {
                 ProjectionRpcReq::Create(_) | ProjectionRpcReq::Delete(_) => hw.handle(req),
                 _ => Err(Error::Unauthorized),
             },
@@ -236,7 +236,9 @@ impl RpcServiceExtension for AutoRagRpcExtension {
             ]),
             decode_autorag_rpc_req,
             encode_autorag_rpc_resp,
-            move |req| match req {
+            move |role, req| match req {
+                AutoRagRpcReq::GetBucketAutoIndex { .. } => hr.handle(req),
+                _ if role == Some(PeerRole::GatewayS3) => Err(Error::Unauthorized),
                 AutoRagRpcReq::ListPolicies
                 | AutoRagRpcReq::GetStatus { .. }
                 | AutoRagRpcReq::GetStatuses { .. }
@@ -260,7 +262,7 @@ impl RpcServiceExtension for AutoRagRpcExtension {
             ]),
             decode_autorag_rpc_req,
             encode_autorag_rpc_resp,
-            move |req| match req {
+            move |_, req| match req {
                 AutoRagRpcReq::EnqueueEvent { .. } => he.handle(req),
                 _ => Err(Error::Unauthorized),
             },
@@ -276,10 +278,15 @@ impl RpcServiceExtension for AutoRagRpcExtension {
                 PeerRole::Controller,
                 PeerRole::Console,
                 PeerRole::CliAdmin,
+                PeerRole::GatewayS3,
             ]),
             decode_autorag_rpc_req,
             encode_autorag_rpc_resp,
-            move |req| match req {
+            move |role, req| match req {
+                AutoRagRpcReq::PutBucketAutoIndex(_)
+                | AutoRagRpcReq::ReconcileBucketAutoIndex { .. }
+                | AutoRagRpcReq::DeleteBucketAutoIndex { .. } => ha.handle(req),
+                _ if role == Some(PeerRole::GatewayS3) => Err(Error::Unauthorized),
                 AutoRagRpcReq::UpsertPolicy(_)
                 | AutoRagRpcReq::EnsureTableAndUpsertPolicy { .. }
                 | AutoRagRpcReq::DeletePolicy { .. }
@@ -337,7 +344,7 @@ impl RpcServiceExtension for ShieldRpcExtension {
             ExtensionRbacPolicy::roles(ALL_GATEWAY_AND_CONTROL_ROLES),
             decode_shield_rpc_req,
             encode_shield_rpc_resp,
-            move |req| match req {
+            move |_, req| match req {
                 ShieldRpcReq::Status
                 | ShieldRpcReq::GetPolicy
                 | ShieldRpcReq::ListQuarantine
@@ -354,7 +361,7 @@ impl RpcServiceExtension for ShieldRpcExtension {
             ExtensionRbacPolicy::roles(ALL_GATEWAY_AND_CONTROL_ROLES),
             decode_shield_rpc_req,
             encode_shield_rpc_resp,
-            move |req| match req {
+            move |_, req| match req {
                 ShieldRpcReq::RecordEvent(_) => he.handle(req),
                 _ => Err(Error::Unauthorized),
             },
@@ -368,7 +375,7 @@ impl RpcServiceExtension for ShieldRpcExtension {
             ExtensionRbacPolicy::roles([PeerRole::Agent, PeerRole::Controller, PeerRole::Console]),
             decode_shield_rpc_req,
             encode_shield_rpc_resp,
-            move |req| match req {
+            move |_, req| match req {
                 ShieldRpcReq::UpdatePolicy(_)
                 | ShieldRpcReq::Quarantine(_)
                 | ShieldRpcReq::Unquarantine { .. }
@@ -379,6 +386,115 @@ impl RpcServiceExtension for ShieldRpcExtension {
                 _ => Err(Error::Unauthorized),
             },
         ))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::auto_rag::CreateAutoRagPolicyReq;
+    use pki::PeerPrincipal;
+
+    struct RejectIfReached;
+
+    impl AutoRagRpcHandler for RejectIfReached {
+        fn handle(&self, _req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
+            Ok(AutoRagRpcResp::Unit)
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_identity_cannot_use_global_auto_rag_operations() -> Result<()> {
+        let mut router = MultiplexRouter::new();
+        AutoRagRpcExtension::new(Arc::new(RejectIfReached)).register(&mut router)?;
+        let policy = CreateAutoRagPolicyReq {
+            policy_id: "custom".into(),
+            source_bucket: "docs".into(),
+            prefix_filter: String::new(),
+            target_table: "docs_rag".into(),
+            vector_index_name: None,
+            sparse_index_name: None,
+            chunk_tokens: 128,
+            chunk_overlap: 16,
+            sparse_bm25: true,
+            dense_embed: None,
+            max_object_bytes: 1024,
+            enabled: true,
+        }
+        .into_policy(1)?;
+        for (path, req, allowed) in [
+            (
+                PATH_AUTORAG_ADMIN,
+                AutoRagRpcReq::UpsertPolicy(policy.clone()),
+                false,
+            ),
+            (
+                PATH_AUTORAG_ADMIN,
+                AutoRagRpcReq::EnsureTableAndUpsertPolicy {
+                    table_id: contracts::table::TableId(1),
+                    policy,
+                },
+                false,
+            ),
+            (
+                PATH_AUTORAG_ADMIN,
+                AutoRagRpcReq::DeletePolicy {
+                    policy_id: "custom".into(),
+                },
+                false,
+            ),
+            (
+                PATH_AUTORAG_ADMIN,
+                AutoRagRpcReq::ReplayDlq {
+                    policy_id: None,
+                    entry_id: None,
+                    limit: 1,
+                },
+                false,
+            ),
+            (PATH_AUTORAG_ADMIN, AutoRagRpcReq::DrainNow, false),
+            (PATH_AUTORAG_READ, AutoRagRpcReq::ListPolicies, false),
+            (
+                PATH_AUTORAG_ADMIN,
+                AutoRagRpcReq::DeleteBucketAutoIndex {
+                    bucket: "docs".into(),
+                },
+                true,
+            ),
+            (
+                PATH_AUTORAG_READ,
+                AutoRagRpcReq::GetBucketAutoIndex {
+                    bucket: "docs".into(),
+                },
+                true,
+            ),
+        ] {
+            let result = router
+                .get(path)
+                .unwrap()
+                .handler()
+                .handle(ExtensionContext {
+                    path: path.into(),
+                    headers: Default::default(),
+                    peer: Some(PeerPrincipal {
+                        fingerprint: [1; 16],
+                        role: PeerRole::GatewayS3,
+                        node_id: "gw-s3".into(),
+                    }),
+                    fingerprint: Some([1; 16]),
+                    body: contracts::auto_rag::rpc::encode_autorag_rpc_req(&req)?.into(),
+                })
+                .await;
+            if allowed {
+                assert!(result.is_ok(), "{req:?}: {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Unauthorized)),
+                    "{req:?}: {result:?}"
+                );
+            }
+        }
         Ok(())
     }
 }

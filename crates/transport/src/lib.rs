@@ -33,11 +33,14 @@ pub use client::{
 };
 pub use control::{
     ADOPT_PLATFORM_TABLES_PATH, AdoptPlatformTablesReply, AdoptPlatformTablesRequest,
-    ConsensusPeerClient, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
-    DeleteTableRequest, DeleteWormRequest, DescribeTableReply, DescribeTableRequest,
+    CREATE_GENERATION_TABLE_PATH, ConsensusPeerClient, ControllerClient,
+    CreateGenerationTableRequest, CreateTableReply, CreateTableRequest, DROP_GENERATION_TABLE_PATH,
+    DeleteTableReply, DeleteTableRequest, DeleteWormRequest, DescribeTableReply,
+    DescribeTableRequest, DropGenerationTableReply, DropGenerationTableRequest,
     ENSURE_PLATFORM_TABLE_PATH, EnsurePlatformTableRequest, ListTablesReply, ListTablesRequest,
-    ListTablesScope, QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest,
-    SplitPartitionReply, SplitPartitionRequest, TableDirectoryRequest, UnquarantineReply,
+    ListTablesScope, QuarantineRequest, RestoreWormReply, RestoreWormRequest,
+    SWAP_TABLE_GENERATION_PATH, SealWormRequest, SplitPartitionReply, SplitPartitionRequest,
+    SwapTableGenerationReply, SwapTableGenerationRequest, TableDirectoryRequest, UnquarantineReply,
     UnquarantineRequest,
 };
 pub use ext_rpc::{

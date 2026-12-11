@@ -12,8 +12,8 @@ use crate::{
         OPS_STATE, OUTBOX_EVENTS_TABLE, PARTITION_DIRECTORIES_TABLE, PLACEMENT_POLICIES_TABLE,
         PLATFORM_TABLE_IDS_TABLE, QUARANTINE_CODEC, REBALANCE_THROTTLE_CODEC, REPLICA_GROUPS_TABLE,
         SCRUB_IOPS_CODEC, SHIELD_ALERTS_TOTAL_CODEC, SHIELD_POLICY_CODEC, SNAPSHOT_SCHEDULES_TABLE,
-        TABLE_CATALOG_TABLE, TABLE_SCHEMA_PUBLICATIONS_TABLE, TABLE_SPLIT_OPS_TABLE,
-        TENANT_QUOTAS_TABLE, WORM_LOCK_CODEC,
+        TABLE_CATALOG_TABLE, TABLE_GENERATIONS_TABLE, TABLE_SCHEMA_PUBLICATIONS_TABLE,
+        TABLE_SPLIT_OPS_TABLE, TENANT_QUOTAS_TABLE, WORM_LOCK_CODEC,
         apply::{
             ops::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX},
             shield::{
@@ -145,6 +145,11 @@ fn load_catalog_snapshot(tx: &ReadTransaction) -> Result<CatalogSnapshot> {
         let name: Arc<str> = Arc::from(schema.name.as_str());
         table_catalog.table_ids.insert(schema.id, Arc::clone(&name));
         table_catalog.tables.insert(name, Arc::new(schema));
+    }
+    for gen_table in TABLE_GENERATIONS_TABLE.scan_read(tx)? {
+        table_catalog
+            .generation_tables
+            .insert(gen_table.schema.id, Arc::new(gen_table));
     }
 
     let mut partition_directory = PartitionDirectory::default();

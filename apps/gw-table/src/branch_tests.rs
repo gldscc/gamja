@@ -128,6 +128,17 @@ impl TableControlPlane for BranchBackend {
     }
 }
 impl TableBranchPort for BranchBackend {
+    fn describe_table_branch(
+        &self,
+        table_name: &str,
+        _: &TableBranchContext,
+    ) -> Result<Arc<TableSchema>, DynamoError> {
+        if table_name != "items" {
+            return Err(DynamoError::not_found(table_name));
+        }
+        Ok(Arc::new(branch_schema()))
+    }
+
     fn put_item_branch(
         &self,
         r: &PutItemReq,

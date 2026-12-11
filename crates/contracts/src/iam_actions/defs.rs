@@ -28,6 +28,8 @@ pub mod s3 {
     pub const DELETE_BUCKET_POLICY: &str = "s3:DeleteBucketPolicy";
     pub const GET_BUCKET_NOTIFICATION: &str = "s3:GetBucketNotification";
     pub const PUT_BUCKET_NOTIFICATION: &str = "s3:PutBucketNotification";
+    pub const GET_BUCKET_AUTO_INDEX: &str = "s3:GetBucketAutoIndex";
+    pub const PUT_BUCKET_AUTO_INDEX: &str = "s3:PutBucketAutoIndex";
 }
 
 /// Canonical Amazon SQS IAM action identifiers.

@@ -13,7 +13,7 @@ use crate::auto_rag::{
 };
 use contracts::{
     auto_rag::DocChunkIndexRecord,
-    table::{AttributeValue, Item, TableName},
+    table::{AttributeValue, BatchWriteOp, Item, TableId, TableName, TableSchema},
 };
 use model::{Error, Result};
 use std::{
@@ -24,11 +24,41 @@ use std::{
 impl AutoRagIndexer<'_> {
     /// Incrementally chunk, diff, optionally embed, and upsert object chunks into `target_table`.
     pub fn index_object(&self, req: IndexObjectRequest<'_>) -> Result<IndexedObjectOutcome> {
-        validate_object_request(&req)?;
-
         let table_name = TableName::parse(&req.policy.target_table)?;
         let schema = self.target.get_table_schema_by_name(&table_name)?;
-        let attrs = resolve_table_attrs(&schema, req.policy)?;
+        self.index_object_into_schema(req, &schema)
+    }
+
+    /// Incrementally chunk, diff, optionally embed, and upsert object chunks into an explicit
+    /// generation `target_table_id` (for staging generation `n+1` backfills).
+    pub fn index_object_into_table_id(
+        &self,
+        req: IndexObjectRequest<'_>,
+        target_table_id: TableId,
+    ) -> Result<IndexedObjectOutcome> {
+        let schema = self.target.get_table_schema_by_id(target_table_id)?;
+        self.index_object_into_schema(req, &schema)
+    }
+
+    fn index_object_into_schema(
+        &self,
+        req: IndexObjectRequest<'_>,
+        schema: &TableSchema,
+    ) -> Result<IndexedObjectOutcome> {
+        let (ops, outcome) = self.plan_object_write_ops(req, schema)?;
+        apply_batch_ops(self.target, schema.id, ops)?;
+        Ok(outcome)
+    }
+
+    /// Plan incremental chunk write operations and resulting [`IndexedObjectOutcome`]
+    /// for an explicit `schema` without yet committing the [`BatchWriteOp`]s.
+    pub(crate) fn plan_object_write_ops(
+        &self,
+        req: IndexObjectRequest<'_>,
+        schema: &TableSchema,
+    ) -> Result<(Vec<BatchWriteOp>, IndexedObjectOutcome)> {
+        validate_object_request(&req)?;
+        let attrs = resolve_table_attrs(schema, req.policy)?;
 
         let source_chunks: Vec<SourceChunk<'_>> = match req.exact_source_chunks {
             Some(chunks) => diff::from_exact_source_chunks(chunks),
@@ -41,7 +71,7 @@ impl AutoRagIndexer<'_> {
         let diff_res = diff::diff_source_chunks(old_hashes, &source_chunks);
 
         let pk = object_partition_key(req.bucket, req.object_key);
-        let existing_items = query_object_items(self.target, &schema, &pk)?;
+        let existing_items = query_object_items(self.target, schema, &pk)?;
 
         let mut planned = plan_chunks(&req, &source_chunks);
         if diff_res.exact_match
@@ -51,11 +81,14 @@ impl AutoRagIndexer<'_> {
                 .prev_record
                 .map(|r| r.chunk_item_keys.clone())
                 .unwrap_or_default();
-            return Ok(IndexedObjectOutcome {
-                record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
-                indexed_chunks: 0,
-                skipped_unchanged_chunks: existing_items.len() as u64,
-            });
+            return Ok((
+                Vec::new(),
+                IndexedObjectOutcome {
+                    record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
+                    indexed_chunks: 0,
+                    skipped_unchanged_chunks: existing_items.len() as u64,
+                },
+            ));
         }
 
         let (by_sk, by_body) = index_existing_items(existing_items, &attrs, &planned);
@@ -73,13 +106,14 @@ impl AutoRagIndexer<'_> {
 
         let (ops, chunk_item_keys, indexed_chunks) =
             build_chunk_write_ops(&req, &attrs, &pk, planned, by_sk);
-        apply_batch_ops(self.target, schema.id, ops)?;
-
-        Ok(IndexedObjectOutcome {
-            record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
-            indexed_chunks,
-            skipped_unchanged_chunks,
-        })
+        Ok((
+            ops,
+            IndexedObjectOutcome {
+                record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
+                indexed_chunks,
+                skipped_unchanged_chunks,
+            },
+        ))
     }
 }
 

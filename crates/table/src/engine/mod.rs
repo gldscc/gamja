@@ -9,6 +9,7 @@ pub mod cdc_gate;
 pub mod codec;
 mod cold_runtime;
 mod ddl;
+mod ddl_generation;
 pub mod gc_roots;
 pub mod hybrid;
 pub mod hybrid_search;

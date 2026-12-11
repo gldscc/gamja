@@ -4,14 +4,14 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{self, TableCounters},
-        schema_cache::{global_table_id_key, global_table_name_key},
+        schema_cache::{global_table_generation_key, global_table_id_key, global_table_name_key},
         store_io, write_tx,
     },
     keys::{self, ColdManifestKind},
 };
 use contracts::table::{
-    LocalTableIds, TableConflict, TableId, TableIdCatalog, TableSchema, TableSchemaUpdate,
-    decode_table_schema, encode_table_schema,
+    LocalTableIds, TableConflict, TableGeneration, TableId, TableIdCatalog, TableSchema,
+    TableSchemaUpdate, decode_table_schema, encode_table_schema,
 };
 use model::{Error, Result};
 
@@ -20,6 +20,7 @@ struct DeleteTablePlan {
     local_schema_key: Vec<u8>,
     global_id_key: Vec<u8>,
     global_name_key: Vec<u8>,
+    global_generation_key: Vec<u8>,
     data_keys: Vec<Vec<u8>>,
     deleted_extent_bytes: u64,
 }
@@ -39,7 +40,7 @@ fn decode_table_id_watermark(raw: &[u8]) -> Result<u64> {
 impl LocalTableIds for TableEngine {
     fn table_id_floor(&self) -> Result<(u64, u64)> {
         let max_assigned = self
-            .list_tables()?
+            .list_all_tables_including_hidden()?
             .iter()
             .map(|s| s.id.get())
             .max()
@@ -59,11 +60,43 @@ impl TableEngine {
 
     /// Creates a new logical table and persists its validated `TableSchema`.
     pub fn create_table(&self, schema: &TableSchema) -> Result<()> {
-        schema.validate()?;
-        self.with_table_io_class(schema, || self.create_table_inner(schema))
+        self.create_table_with_generation(schema, None)
     }
 
-    fn create_table_inner(&self, schema: &TableSchema) -> Result<()> {
+    /// Creates a new name-bound logical table with optional catalog [`TableGeneration`] metadata.
+    pub fn create_table_with_generation(
+        &self,
+        schema: &TableSchema,
+        generation: Option<&TableGeneration>,
+    ) -> Result<()> {
+        schema.validate()?;
+        if let Some(meta) = generation {
+            meta.validate()?;
+        }
+        self.with_table_io_class(schema, || self.create_table_inner(schema, generation, true))
+    }
+
+    /// Creates a hidden generation table with its own [`TableId`] and schema without binding
+    /// `table_names/<name>`. Hidden tables are invisible to `list_tables()` until bound via
+    /// [`Self::swap_table_name_binding`].
+    pub fn create_hidden_generation_table(
+        &self,
+        schema: &TableSchema,
+        generation: &TableGeneration,
+    ) -> Result<()> {
+        schema.validate()?;
+        generation.validate()?;
+        self.with_table_io_class(schema, || {
+            self.create_table_inner(schema, Some(generation), false)
+        })
+    }
+
+    fn create_table_inner(
+        &self,
+        schema: &TableSchema,
+        generation: Option<&TableGeneration>,
+        bind_name: bool,
+    ) -> Result<()> {
         let mut persisted_owned;
         let schema = if schema.incarnation == 0 {
             persisted_owned = schema.clone();
@@ -81,6 +114,8 @@ impl TableEngine {
         let encoded = encode_table_schema(schema)?;
         let global_id_key = global_table_id_key(schema.id)?;
         let global_name_key = global_table_name_key(&schema.name)?;
+        let global_gen_key = global_table_generation_key(schema.id)?;
+        let gen_bytes = generation.map(TableGeneration::encode).transpose()?;
         let local_schema_key = keys::meta_key(schema.id, b"schema")?;
         let counters_key = keys::meta_key(schema.id, b"counters")?;
         let split_key = keys::meta_key(schema.id, b"split_state")?;
@@ -96,11 +131,18 @@ impl TableEngine {
             let _ddl_guard = self.schema_catalog.lock_ddl();
             let _write_guard = self.lock_write_shard(schema.id);
             let (_, pending) = self.run_write_tx_locked_deferred(schema.id, &ctx, |tx| {
-                if tx.get(&global_id_key)?.is_some() || tx.get(&global_name_key)?.is_some() {
+                if tx.get(&global_id_key)?.is_some()
+                    || (bind_name && tx.get(&global_name_key)?.is_some())
+                {
                     return Err(TableConflict::TableAlreadyExists.into());
                 }
                 tx.put(&global_id_key, &encoded)?;
-                tx.put(&global_name_key, &id_bytes)?;
+                if bind_name {
+                    tx.put(&global_name_key, &id_bytes)?;
+                }
+                if let Some(ref gbytes) = gen_bytes {
+                    tx.put(&global_gen_key, gbytes)?;
+                }
                 tx.put(&local_schema_key, &encoded)?;
                 tx.put(&counters_key, &counters_bytes)?;
                 tx.put(&split_key, &split_bytes)?;
@@ -115,7 +157,12 @@ impl TableEngine {
                 Ok(())
             })?;
             let commit_gen = self.store.generation()?;
-            self.schema_catalog.record_upserted(schema, commit_gen);
+            if bind_name {
+                self.schema_catalog.record_upserted(schema, commit_gen);
+            } else {
+                self.schema_catalog
+                    .record_hidden_created(schema, commit_gen);
+            }
             (commit_gen, pending)
         };
         pending.flush();
@@ -253,6 +300,7 @@ impl TableEngine {
         let snap = self.store.snapshot()?;
         let global_id_key = global_table_id_key(table_id)?;
         let global_name_key = global_table_name_key(&schema.name)?;
+        let global_generation_key = global_table_generation_key(table_id)?;
         let prefix = keys::table_prefix(table_id)?;
         let vec_ext_prefix = keys::vec_list_extent_table_prefix(table_id)?;
         let raw_ext_prefix = keys::vec_raw_extent_table_prefix(table_id)?;
@@ -281,6 +329,7 @@ impl TableEngine {
             local_schema_key,
             global_id_key,
             global_name_key,
+            global_generation_key,
             data_keys,
             deleted_extent_bytes,
         })
@@ -340,7 +389,14 @@ impl TableEngine {
             if is_final_batch {
                 wtx.delete(&plan.local_schema_key)?;
                 wtx.delete(&plan.global_id_key)?;
-                wtx.delete(&plan.global_name_key)?;
+                if wtx.get(&plan.global_generation_key)?.is_some() {
+                    wtx.delete(&plan.global_generation_key)?;
+                }
+                if wtx.get(&plan.global_name_key)?.as_deref()
+                    == Some(&table_id.get().to_be_bytes()[..])
+                {
+                    wtx.delete(&plan.global_name_key)?;
+                }
                 self.schema_catalog.begin_delete(table_id);
             }
             releases.push(self.commit_write_tx_locked_deferred(table_id, ctx, wtx)?);

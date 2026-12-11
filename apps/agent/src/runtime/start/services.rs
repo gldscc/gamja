@@ -15,7 +15,7 @@ use crate::{
     catalog::{AdmittedObjects, AgentBranchRpc, Catalog, TableUploadActivity, UserObjectRouter},
     config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
-    table_runtime::{AgentAutoRagRpc, TableRuntimeConfig},
+    table_runtime::{AgentAutoRagRpc, AutoRagBranchReader, TableRuntimeConfig},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
@@ -27,7 +27,7 @@ use contracts::{
     routing::ShardId,
     table::TablePort,
 };
-use model::Result;
+use model::{Error, Result};
 use parking_lot::Mutex;
 use std::{
     sync::{Arc, atomic::AtomicU32},
@@ -167,14 +167,6 @@ pub(super) fn init_data_services(
     let has_tls = storage.tls_tuple().is_some();
     let (block_admin, block_router, services) =
         attach_block_services(config, storage.pool_id, router, has_tls, services)?;
-    let branch_rpc = Arc::new(AgentBranchRpc::new(
-        Arc::clone(router),
-        catalog.clone(),
-        Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
-        Arc::clone(&table_router),
-        block_router.clone(),
-    ));
-    let services = services.with_extension(&BranchRpcExtension::new(branch_rpc))?;
 
     Ok((
         DataServices {
@@ -241,6 +233,29 @@ struct OpenedTableServices {
     services: TableServices,
 }
 
+fn load_auto_rag_providers()
+-> Result<std::collections::BTreeMap<String, contracts::auto_rag::EmbedEndpointConfig>> {
+    let Some(path) = std::env::var_os(model::env::AGENT_AUTO_RAG_PROVIDERS_FILE) else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let raw = model::fs::read_bounded(
+        std::path::Path::new(&path),
+        contracts::validation::MAX_CONFIG_BYTES,
+    )?;
+    let providers: std::collections::BTreeMap<String, contracts::auto_rag::EmbedEndpointConfig> =
+        serde_json::from_slice(&raw)
+            .map_err(|_| Error::InvalidArgument("invalid agent Auto-RAG providers file".into()))?;
+    for (id, endpoint) in &providers {
+        contracts::validation::validate_identifier(
+            id,
+            contracts::auto_rag::MAX_AUTO_RAG_PROVIDER_ID_BYTES,
+            "invalid Auto-RAG provider ID in agent configuration",
+        )?;
+        endpoint.validate()?;
+    }
+    Ok(providers)
+}
+
 fn open_table_services(
     config: &AgentConfig,
     storage: &StoragePlane,
@@ -251,6 +266,8 @@ fn open_table_services(
             .replication
             .as_ref()
             .map_or(ReplicaGroupId([1; 16]), |r| r.group_id),
+        auto_rag_providers: Arc::new(load_auto_rag_providers()?),
+        enrolled: storage.bootstrap_handle.is_some(),
         ..TableRuntimeConfig::default()
     };
     // #889: an enrolled agent takes every table id from the controller catalog and fails closed
@@ -475,7 +492,22 @@ pub(super) fn init_replication_and_shield(
 
     data.table_router
         .attach_auto_rag_objects(data.catalog.clone(), user_objects);
-    let autorag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&data.table_router)));
+    let auto_rag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&data.table_router)));
+    let branch_rpc = Arc::new(AgentBranchRpc::new(
+        Arc::clone(&storage.microstore_router),
+        Arc::clone(&data.catalog),
+        Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
+        Arc::clone(&data.table_router),
+        Arc::clone(&auto_rag_rpc),
+        data.block_router.clone(),
+    ));
+    if storage.bootstrap_handle.is_none() {
+        let branch_reader: Arc<dyn AutoRagBranchReader> = branch_rpc.clone();
+        auto_rag_rpc
+            .authority_engine()?
+            .auto_rag()
+            .attach_branch_reader(Arc::downgrade(&branch_reader));
+    }
     let shield_rpc = Arc::new(AgentShieldRpc::new(Arc::clone(&shield)));
 
     let admin = Arc::new(AgentAdminService {
@@ -510,7 +542,8 @@ pub(super) fn init_replication_and_shield(
 
     services = services
         .with_objects(object_services)
-        .with_extension(&AutoRagRpcExtension::new(autorag_rpc))?
+        .with_extension(&BranchRpcExtension::new(branch_rpc))?
+        .with_extension(&AutoRagRpcExtension::new(auto_rag_rpc))?
         .with_extension(&ShieldRpcExtension::new(shield_rpc))?
         .with_agent_admin(admin.clone());
 

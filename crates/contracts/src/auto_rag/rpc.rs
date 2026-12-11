@@ -1,6 +1,9 @@
 //! Typed `:7000` RPC wire contract for `/v1/autorag/call` live Auto-RAG triggers and status.
 
-use super::{AutoRagDlqPage, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply};
+use super::{
+    AutoRagDlqPage, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply, BucketAutoIndexStatus,
+    PutBucketAutoIndexReq, ReconcileBucketAutoIndexResp,
+};
 use crate::{
     events::CloudEvent,
     rpc_wire::{decode_rpc_wire, encode_rpc_wire},
@@ -79,6 +82,20 @@ pub enum AutoRagRpcReq {
         limit: Option<usize>,
         after: Option<String>,
     },
+    /// Enable, update, or disable bucket auto-index (`bucket.<bucket>`).
+    PutBucketAutoIndex(PutBucketAutoIndexReq),
+    /// Inspect bucket auto-index status, generation, progress, and `other_policies`.
+    GetBucketAutoIndex {
+        bucket: String,
+    },
+    /// Run on-demand reconciliation for a bucket's auto-index policy.
+    ReconcileBucketAutoIndex {
+        bucket: String,
+    },
+    /// Delete the bucket's auto-index policy, metadata, and bound RAG generation tables.
+    DeleteBucketAutoIndex {
+        bucket: String,
+    },
 }
 
 /// Typed binary-framed reply returned by `/v1/autorag/call`.
@@ -95,6 +112,8 @@ pub enum AutoRagRpcResp {
     /// a `None` slot. A large first status may use the single-item `Status` reply.
     Statuses(Vec<Option<Box<AutoRagStatusReply>>>),
     PolicyDlq(AutoRagPolicyDlqPage),
+    BucketAutoIndexStatus(Box<BucketAutoIndexStatus>),
+    ReconcileBucketAutoIndex(ReconcileBucketAutoIndexResp),
 }
 
 pub fn encode_autorag_rpc_req(req: &AutoRagRpcReq) -> Result<Vec<u8>> {
@@ -170,6 +189,41 @@ mod tests {
             policy_ids: vec!["policy-1".to_owned()],
         };
         let resp = AutoRagRpcResp::Statuses(vec![None]);
+        assert_codec_contract(&req, encode_autorag_rpc_req, decode_autorag_rpc_req);
+        assert_codec_contract(&resp, encode_autorag_rpc_resp, decode_autorag_rpc_resp);
+    }
+
+    #[test]
+    fn bucket_auto_index_rpc_wire_codec_contract() {
+        use crate::auto_rag::{BucketAutoIndexPhase, BucketAutoIndexStatus, PutBucketAutoIndexReq};
+        let req = AutoRagRpcReq::PutBucketAutoIndex(PutBucketAutoIndexReq {
+            bucket: "docs".into(),
+            enabled: true,
+            target_table: Some("rag.docs".into()),
+            provider_id: Some("prov-a".into()),
+            sparse_bm25: Some(true),
+            include_prefixes: Some(vec!["guides/".into()]),
+            include_suffixes: Some(vec![".md".into()]),
+            max_object_bytes: Some(1 << 20),
+        });
+        let resp = AutoRagRpcResp::BucketAutoIndexStatus(Box::new(BucketAutoIndexStatus {
+            bucket: "docs".into(),
+            policy_id: "bucket.docs".into(),
+            enabled: true,
+            target_table: "rag.docs".into(),
+            provider_id: Some("prov-a".into()),
+            include_prefixes: vec!["guides/".into()],
+            include_suffixes: vec![".md".into()],
+            max_object_bytes: 1 << 20,
+            state: BucketAutoIndexPhase::Backfilling,
+            indexed: 10,
+            pending: 90,
+            failed: 0,
+            generation: 0,
+            provider_fingerprint: "fp-0".into(),
+            last_reconciled_ms: None,
+            other_policies: vec!["custom-1".into()],
+        }));
         assert_codec_contract(&req, encode_autorag_rpc_req, decode_autorag_rpc_req);
         assert_codec_contract(&resp, encode_autorag_rpc_resp, decode_autorag_rpc_resp);
     }

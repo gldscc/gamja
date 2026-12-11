@@ -5,18 +5,23 @@ use super::{
     read_usize_u32,
 };
 use crate::{
-    auto_rag::{AutoRagPolicy, EmbedEndpointConfig, MAX_AUTO_RAG_ID_BYTES},
+    auto_rag::{
+        AutoRagPolicy, EmbedEndpointConfig, MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_ID_BYTES,
+        MAX_AUTO_RAG_PROVIDER_ID_BYTES,
+    },
     validation::MAX_OBJECT_KEY_BYTES,
 };
 use model::{
     Error, Result,
     binary::{
-        BinaryReader, BinaryWriter, Magic, checked_u32_len, open_sealed_frame, seal_versioned_frame,
+        BinaryReader, BinaryWriter, Magic, checked_u32_len, seal_versioned_frame,
+        verify_blake3_frame,
     },
 };
 
 /// Sealed frame magic for [`AutoRagPolicy`] records under `\x82rag_policy/`.
 pub const AUTO_RAG_POLICY_MAGIC: &[u8; 8] = &Magic::AutoRagPolicy.as_8();
+const POLICY_CODEC_V2: u16 = 2;
 
 fn write_embed_config(writer: &mut BinaryWriter, cfg: &EmbedEndpointConfig) -> Result<()> {
     writer.write_str_u16(
@@ -61,7 +66,7 @@ fn read_embed_config(reader: &mut BinaryReader<'_>) -> Result<EmbedEndpointConfi
 
 /// Encode [`AutoRagPolicy`] into a compact BLAKE3-sealed binary frame.
 pub fn encode_policy(policy: &AutoRagPolicy) -> Result<Vec<u8>> {
-    seal_versioned_frame(AUTO_RAG_POLICY_MAGIC, CODEC_VERSION, ENDIAN, 256, |w| {
+    seal_versioned_frame(AUTO_RAG_POLICY_MAGIC, POLICY_CODEC_V2, ENDIAN, 256, |w| {
         w.write_str_u16(
             &policy.policy_id,
             MAX_AUTO_RAG_ID_BYTES,
@@ -118,19 +123,44 @@ pub fn encode_policy(policy: &AutoRagPolicy) -> Result<Vec<u8>> {
         w.write_bool(policy.enabled);
         w.write_u64(policy.created_at_ms, ENDIAN);
         w.write_u64(policy.updated_at_ms, ENDIAN);
+        w.write_opt_str_u16(
+            policy.provider_id.as_deref(),
+            MAX_AUTO_RAG_PROVIDER_ID_BYTES,
+            "provider_id",
+            ENDIAN,
+        )?;
+        w.write_len_u32(
+            policy.include_prefixes.len(),
+            MAX_AUTO_RAG_FILTER_RULES,
+            "include_prefixes",
+            ENDIAN,
+        )?;
+        for pfx in &policy.include_prefixes {
+            w.write_str_u16(pfx, MAX_OBJECT_KEY_BYTES, "include_prefix", ENDIAN)?;
+        }
+        w.write_len_u32(
+            policy.include_suffixes.len(),
+            MAX_AUTO_RAG_FILTER_RULES,
+            "include_suffixes",
+            ENDIAN,
+        )?;
+        for sfx in &policy.include_suffixes {
+            w.write_str_u16(sfx, MAX_OBJECT_KEY_BYTES, "include_suffix", ENDIAN)?;
+        }
         Ok(())
     })
 }
 
 /// Decode a BLAKE3-sealed binary [`AutoRagPolicy`] frame. Rejects legacy JSON fail-closed.
 pub fn decode_policy(bytes: &[u8]) -> Result<AutoRagPolicy> {
-    let mut r = open_sealed_frame(
-        bytes,
-        AUTO_RAG_POLICY_MAGIC,
-        CODEC_VERSION,
-        ENDIAN,
-        "auto_rag policy",
-    )?;
+    let payload = verify_blake3_frame(bytes, AUTO_RAG_POLICY_MAGIC, 2)?;
+    let mut r = BinaryReader::new(payload, "auto_rag policy");
+    let version = r.read_u16(ENDIAN)?;
+    if version != CODEC_VERSION && version != POLICY_CODEC_V2 {
+        return Err(Error::Corruption(
+            format!("corrupt auto_rag policy: unsupported version {version}").into(),
+        ));
+    }
     let policy_id = r
         .read_str_u16(MAX_AUTO_RAG_ID_BYTES, "policy_id", ENDIAN)?
         .to_owned();
@@ -165,6 +195,30 @@ pub fn decode_policy(bytes: &[u8]) -> Result<AutoRagPolicy> {
     let enabled = r.read_bool()?;
     let created_at_ms = r.read_u64(ENDIAN)?;
     let updated_at_ms = r.read_u64(ENDIAN)?;
+    let (provider_id, include_prefixes, include_suffixes) = if version >= POLICY_CODEC_V2 {
+        let provider_id = r
+            .read_opt_str_u16(MAX_AUTO_RAG_PROVIDER_ID_BYTES, "provider_id", ENDIAN)?
+            .map(str::to_owned);
+        let pfx_len = r.read_len_u32(MAX_AUTO_RAG_FILTER_RULES, "include_prefixes", ENDIAN)?;
+        let mut include_prefixes = Vec::with_capacity(pfx_len);
+        for _ in 0..pfx_len {
+            include_prefixes.push(
+                r.read_str_u16(MAX_OBJECT_KEY_BYTES, "include_prefix", ENDIAN)?
+                    .to_owned(),
+            );
+        }
+        let sfx_len = r.read_len_u32(MAX_AUTO_RAG_FILTER_RULES, "include_suffixes", ENDIAN)?;
+        let mut include_suffixes = Vec::with_capacity(sfx_len);
+        for _ in 0..sfx_len {
+            include_suffixes.push(
+                r.read_str_u16(MAX_OBJECT_KEY_BYTES, "include_suffix", ENDIAN)?
+                    .to_owned(),
+            );
+        }
+        (provider_id, include_prefixes, include_suffixes)
+    } else {
+        (None, Vec::new(), Vec::new())
+    };
     r.finish()?;
     Ok(AutoRagPolicy {
         policy_id,
@@ -177,6 +231,9 @@ pub fn decode_policy(bytes: &[u8]) -> Result<AutoRagPolicy> {
         chunk_overlap,
         sparse_bm25,
         dense_embed,
+        provider_id,
+        include_prefixes,
+        include_suffixes,
         max_object_bytes,
         enabled,
         created_at_ms,

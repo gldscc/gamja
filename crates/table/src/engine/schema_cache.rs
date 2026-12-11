@@ -7,7 +7,10 @@ use crate::{
     },
     keys,
 };
-use contracts::table::{TableConflict, TableId, TableName, TableSchema, decode_table_schema};
+use contracts::{
+    branch::BranchSelector,
+    table::{TableConflict, TableGeneration, TableId, TableName, TableSchema, decode_table_schema},
+};
 use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, MutexGuard};
 use std::sync::{
@@ -92,6 +95,48 @@ impl SchemaCatalog {
         self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
     }
 
+    pub(super) fn record_hidden_created(&self, schema: &TableSchema, commit_gen: u64) {
+        let arc = Arc::new(schema.clone());
+        self.ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
+        let ddl_epoch = self
+            .ddl_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.schemas.insert(
+            schema.id,
+            CachedTableSchema {
+                schema: arc,
+                verified_snap_gen: commit_gen,
+                ddl_epoch,
+            },
+        );
+        self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
+    }
+
+    pub(super) fn record_name_binding_swapped(
+        &self,
+        name: &str,
+        new_schema: &TableSchema,
+        commit_gen: u64,
+    ) {
+        let arc = Arc::new(new_schema.clone());
+        self.ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
+        let ddl_epoch = self
+            .ddl_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        self.schemas.insert(
+            new_schema.id,
+            CachedTableSchema {
+                schema: arc,
+                verified_snap_gen: commit_gen,
+                ddl_epoch,
+            },
+        );
+        self.names.insert(name.to_owned(), new_schema.id);
+        self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
+    }
+
     pub(super) fn begin_delete(&self, table_id: TableId) {
         // Bump DDL epoch and clear cached schema before committing deletion so
         // concurrent readers/writers cannot re-populate a stale cache entry across commit.
@@ -106,7 +151,8 @@ impl SchemaCatalog {
         self.ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
         self.ddl_epoch.fetch_add(1, Ordering::AcqRel);
         self.schemas.remove(&table_id);
-        self.names.remove_if(table_name, |_| true);
+        self.names
+            .remove_if(table_name, |&cur_id| cur_id == table_id);
         self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
     }
 
@@ -174,7 +220,7 @@ impl SchemaCatalog {
         if !is_live_epoch {
             return;
         }
-        let inserted = self.schemas.update_if(
+        let _ = self.schemas.update_if(
             |schemas| {
                 if self.ddl_epoch.load(Ordering::Acquire) != ddl_epoch {
                     return false;
@@ -197,9 +243,24 @@ impl SchemaCatalog {
                 );
             },
         );
-        if inserted && self.ddl_epoch.load(Ordering::Acquire) == ddl_epoch {
-            self.names.insert(schema.name.clone(), table_id);
+    }
+
+    pub(super) fn cache_name_binding(
+        &self,
+        name: &str,
+        table_id: TableId,
+        snap_gen: u64,
+        ddl_epoch: u64,
+    ) {
+        if self.ddl_epoch.load(Ordering::Acquire) == ddl_epoch
+            && snap_gen >= self.ddl_gen.load(Ordering::Acquire)
+        {
+            self.names.insert(name.to_owned(), table_id);
         }
+    }
+
+    pub(super) fn current_ddl_epoch(&self) -> u64 {
+        self.ddl_epoch.load(Ordering::Acquire)
     }
 
     pub(super) fn get_from_snap(
@@ -301,6 +362,13 @@ pub(super) fn global_table_name_key(name: &str) -> Result<Vec<u8>> {
     keys::global_meta_key(&suffix)
 }
 
+pub(super) fn global_table_generation_key(table_id: TableId) -> Result<Vec<u8>> {
+    let mut suffix = Vec::with_capacity(26);
+    suffix.extend_from_slice(b"table_generations/");
+    suffix.extend_from_slice(&table_id.get().to_be_bytes());
+    keys::global_meta_key(&suffix)
+}
+
 impl TableEngine {
     /// Looks up a table schema by `TableId` (cached in memory, verified against `volume::Snapshot`).
     pub fn get_table_schema(&self, table_id: TableId) -> Result<Arc<TableSchema>> {
@@ -376,7 +444,17 @@ impl TableEngine {
         Ok(schema)
     }
 
-    /// Looks up a table schema by validated `TableName`.
+    /// Looks up the catalog generation metadata for `table_id`, if recorded.
+    pub fn get_table_generation(&self, table_id: TableId) -> Result<Option<TableGeneration>> {
+        table_id.validate()?;
+        let snap = self.store.snapshot()?;
+        snap.get_with(
+            &global_table_generation_key(table_id)?,
+            TableGeneration::decode,
+        )
+    }
+
+    /// Looks up a table schema by validated `TableName` on `main`.
     pub fn get_table_schema_by_name(&self, name: &TableName) -> Result<Arc<TableSchema>> {
         if let Some(id) = self.schema_catalog.cached_id_by_name(name.as_str()) {
             match self.get_table_schema(id) {
@@ -387,6 +465,7 @@ impl TableEngine {
                 Err(err) => return Err(err),
             }
         }
+        let ddl_epoch = self.schema_catalog.current_ddl_epoch();
         let snap = self.store.snapshot()?;
         let raw_id = snap
             .get(&global_table_name_key(name.as_str())?)?
@@ -395,11 +474,64 @@ impl TableEngine {
             return Err(Error::corruption("invalid table_name id pointer"));
         }
         let id = TableId(model::binary::read_u64_be(raw_id.as_ref())?);
-        self.get_table_schema(id)
+        let schema = self.get_table_schema_from_snap(&snap, id)?;
+        self.schema_catalog
+            .cache_name_binding(name.as_str(), id, snap.generation(), ddl_epoch);
+        Ok(schema)
     }
 
-    /// Lists all persisted table schemas in ascending `TableId` order.
+    /// Looks up a table schema by validated `TableName` respecting a branch / `as_of` selector.
+    ///
+    /// Forked branches observe the `TableName -> TableId` generation binding captured at fork time.
+    pub fn get_table_schema_by_name_selector(
+        &self,
+        name: &TableName,
+        selector: Option<&BranchSelector>,
+    ) -> Result<Arc<TableSchema>> {
+        if branch::is_main_latest_selector(selector) {
+            return self.get_table_schema_by_name(name);
+        }
+        let sel = selector.ok_or_else(|| Error::InvalidArgument("missing selector".into()))?;
+        let snap = self.store.snapshot()?;
+        let view = branch::View::open(&snap, sel)?;
+        let raw_id = view
+            .get_key(&snap, &global_table_name_key(name.as_str())?)?
+            .ok_or(Error::NotFound)?;
+        if raw_id.len() != 8 {
+            return Err(Error::corruption("invalid table_name id pointer"));
+        }
+        let id = TableId(model::binary::read_u64_be(raw_id.as_ref())?);
+        let raw_schema = view
+            .get_key(&snap, &keys::meta_key(id, b"schema")?)?
+            .ok_or(Error::NotFound)?;
+        Ok(Arc::new(decode_table_schema(&raw_schema)?))
+    }
+
+    /// Lists all active name-bound table schemas in ascending `TableId` order.
+    ///
+    /// Unbound hidden staging/draining generation tables are never returned.
     pub fn list_tables(&self) -> Result<Vec<TableSchema>> {
+        let snap = self.store.snapshot()?;
+        let prefix = keys::global_meta_key(b"table_names/")?;
+        let mut out = Vec::new();
+        store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
+            if v.len() != 8 {
+                return Err(Error::corruption("invalid table_name id pointer"));
+            }
+            let id = TableId(model::binary::read_u64_be(v)?);
+            if let Some(schema) = snap.get_with(&global_table_id_key(id)?, decode_table_schema)? {
+                out.push(schema);
+            }
+            Ok(true)
+        })?;
+        out.sort_unstable_by_key(|s| s.id);
+        Ok(out)
+    }
+
+    /// Lists every persisted table schema including unbound hidden generation tables.
+    ///
+    /// Intended strictly for internal `TableId` floor calculations and maintenance.
+    pub fn list_all_tables_including_hidden(&self) -> Result<Vec<TableSchema>> {
         let snap = self.store.snapshot()?;
         let prefix = table_directory_prefix()?;
         let mut out = Vec::new();

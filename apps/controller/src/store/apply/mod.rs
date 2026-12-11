@@ -7,6 +7,7 @@ pub(in crate::store) mod ops;
 mod pki;
 mod platform_ids;
 pub(in crate::store) mod shield;
+mod table_generations;
 mod tables;
 
 use self::{
