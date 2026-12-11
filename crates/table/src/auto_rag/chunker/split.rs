@@ -111,16 +111,19 @@ pub(super) fn flush_unit_window(
     out.push((byte_start, byte_end, slice.to_owned()));
 }
 
-/// Retain trailing units from a flushed window without exceeding either `overlap`
+/// Retain trailing units from a flushed window in place without exceeding either `overlap`
 /// or `max_retained_tokens` (the remaining budget after incoming units and any gap).
+///
+/// Returns the total token count of the retained units.
 pub(super) fn retain_overlap_units(
-    units: &[TokenUnit],
+    units: &mut Vec<TokenUnit>,
     overlap: usize,
     max_retained_tokens: usize,
-) -> Vec<TokenUnit> {
+) -> usize {
     let budget = overlap.min(max_retained_tokens);
     if budget == 0 || units.is_empty() {
-        return Vec::new();
+        units.clear();
+        return 0;
     }
     let mut kept_tokens = 0usize;
     let mut keep_from = units.len();
@@ -135,5 +138,6 @@ pub(super) fn retain_overlap_units(
             break;
         }
     }
-    units[keep_from..].to_vec()
+    units.drain(..keep_from);
+    kept_tokens
 }
