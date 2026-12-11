@@ -1,17 +1,60 @@
 import * as React from 'react';
 import { KeyRound } from 'lucide-react';
-import { loadTopologyExtras } from '@/components/admin/adminApi';
-import type { AdminViewsSharedProps, ExtendedErasureStatus } from '@/components/admin/types';
+import type { AdminViewsSharedProps } from '@/components/admin/types';
+import { ageText, StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { PageTabs } from '@/components/layout/PageTabs';
 import { TabsContent } from '@/components/ui/tabs';
+import type { Resource } from '@/hooks/useResource';
+import { getErasureStatus, getOpsPreflight, toError } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type { PreflightReport } from '@/lib/types';
+import { createPollingController, createPollingGroup } from '@/lib/polling';
+import type { ErasureStatus, PreflightReport } from '@/lib/types';
 import { ErasureAndTiersSection } from './topology/ErasureAndTiersSection';
 import { JoinTokensCard } from './topology/JoinTokensCard';
 import { NodesTableCard } from './topology/NodesTableCard';
 import { ReplicaGroupsCard } from './topology/ReplicaGroupsCard';
 import { deriveFallbackErasure } from './topology/erasureFallback';
+
+const TOPOLOGY_REFRESH_MS = 5000;
+
+type SourceState<T> = Pick<Resource<T>, 'data' | 'error' | 'updatedAt'>;
+
+const INITIAL_SOURCE: SourceState<never> = {
+  data: undefined,
+  error: null,
+  updatedAt: null,
+};
+
+function createTopologySource<T>(
+  fetcher: (signal: AbortSignal) => Promise<T>,
+  setSource: React.Dispatch<React.SetStateAction<SourceState<T>>>,
+) {
+  return createPollingController({
+    fetcher: async (signal) => {
+      const data = await fetcher(signal);
+      if (data == null) throw new Error('Topology source returned no data');
+      return data;
+    },
+    onSuccess: (data) => setSource({ data, error: null, updatedAt: Date.now() }),
+    onError: (err) => setSource((prev) => ({ ...prev, error: toError(err) })),
+  });
+}
+
+function SourceStatus<T>({ subject, source }: { subject: string; source: SourceState<T> }) {
+  if (source.error) {
+    return <StaleNotice error={source.error} subject={subject} updatedAt={source.updatedAt} />;
+  }
+
+  return (
+    <div role="status" className="text-xs text-muted">
+      {subject} ·{' '}
+      {source.updatedAt === null
+        ? t('state.loading')
+        : t('sync.live', { age: ageText(source.updatedAt) })}
+    </div>
+  );
+}
 
 export function TopologyView({
   snapshot,
@@ -19,23 +62,29 @@ export function TopologyView({
   onTriggerAdminOp,
 }: AdminViewsSharedProps) {
   const [tab, setTab] = React.useState<'nodes' | 'tiers'>('nodes');
-  const [erasure, setErasure] = React.useState<ExtendedErasureStatus | null>(null);
-  const [preflight, setPreflight] = React.useState<PreflightReport | null>(null);
+  const [erasure, setErasure] = React.useState<SourceState<ErasureStatus>>(INITIAL_SOURCE);
+  const [preflight, setPreflight] = React.useState<SourceState<PreflightReport>>(INITIAL_SOURCE);
 
   React.useEffect(() => {
-    let active = true;
-    void loadTopologyExtras().then((res) => {
-      if (!active) return;
-      if (res.erasure) setErasure(res.erasure);
-      if (res.preflight) setPreflight(res.preflight);
-    });
+    const group = createPollingGroup([
+      createTopologySource((signal) => getErasureStatus({ signal }), setErasure),
+      createTopologySource((signal) => getOpsPreflight({ signal }), setPreflight),
+    ]);
+
+    // Poll on the view's own cadence. A tick skips only the source still in
+    // flight, so neither a slow sibling nor a new base capture delays a result.
+    void group.run('single-flight');
+    const timer = setInterval(() => {
+      if (!document.hidden) void group.run('single-flight');
+    }, TOPOLOGY_REFRESH_MS);
+
     return () => {
-      active = false;
+      clearInterval(timer);
+      group.dispose();
     };
-  }, [snapshot.captured_at_ms]);
+  }, []);
 
-  const resolvedErasure = erasure ?? deriveFallbackErasure(snapshot.agents);
-
+  const resolvedErasure = erasure.data ?? deriveFallbackErasure(snapshot.agents);
   return (
     <PageTabs
       value={tab}
@@ -77,10 +126,12 @@ export function TopologyView({
       </TabsContent>
 
       <TabsContent value="tiers" className="space-y-4">
+        <SourceStatus subject={t('topology.parity_layout')} source={erasure} />
+        <SourceStatus subject={t('topology.zero_knob_preflight')} source={preflight} />
         <ErasureAndTiersSection
           agents={snapshot.agents}
           resolvedErasure={resolvedErasure}
-          preflight={preflight}
+          preflight={preflight.data ?? null}
           onTriggerAdminOp={onTriggerAdminOp}
         />
         <ReplicaGroupsCard
