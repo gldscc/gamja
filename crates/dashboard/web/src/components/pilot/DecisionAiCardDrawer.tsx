@@ -36,6 +36,11 @@ export interface DecisionAiCardDrawerProps {
   onAfterDecision?: () => void;
 }
 
+interface UnresolvedDecision {
+  message: string;
+  afterSequence: number | undefined;
+}
+
 export function DecisionAiCardDrawer({
   open,
   onOpenChange,
@@ -49,7 +54,7 @@ export function DecisionAiCardDrawer({
   const decisionAction = useAsyncAction();
   const { reset: resetDecision } = decisionAction;
   const busy = decisionAction.loading;
-  const [unresolvedByCard, setUnresolvedByCard] = React.useState<ReadonlyMap<string, string>>(
+  const [unresolvedByCard, setUnresolvedByCard] = React.useState<ReadonlyMap<string, UnresolvedDecision>>(
     () => new Map(),
   );
 
@@ -57,20 +62,28 @@ export function DecisionAiCardDrawer({
     resetDecision();
   }, [open, card?.card_id, prescription?.prescription_id, resetDecision]);
 
-  // Polling publishes a new sync object for each successful authoritative
-  // snapshot (even when its values have not changed). Failed reads and local
-  // transient card updates are not evidence that the outcome was reconciled.
+  // Only successful snapshots from a request started after the timeout can
+  // reconcile that particular decision, including when React batches updates.
   React.useLayoutEffect(() => {
-    if (autopilotSync?.status === 'live') {
-      setUnresolvedByCard((prev) => prev.size > 0 ? new Map() : prev);
-    }
+    const sequence = autopilotSync?.requestOrder?.sequence;
+    if (autopilotSync?.status !== 'live' || sequence === undefined) return;
+    setUnresolvedByCard((prev) => {
+      if (prev.size === 0) return prev;
+      const remaining = new Map(prev);
+      for (const [id, unresolved] of prev) {
+        if (unresolved.afterSequence !== undefined && sequence > unresolved.afterSequence) {
+          remaining.delete(id);
+        }
+      }
+      return remaining.size === prev.size ? prev : remaining;
+    });
   }, [autopilotSync]);
 
   const { dossier, review, cardId, status, canConfirm } = resolveDecisionPresentation(
     card,
     prescription,
   );
-  const unresolvedMessage = cardId ? unresolvedByCard.get(cardId) : undefined;
+  const unresolvedMessage = cardId ? unresolvedByCard.get(cardId)?.message : undefined;
   const errorMsg = unresolvedMessage ?? decisionAction.error;
   const outcomeUncertain = Boolean(unresolvedMessage) || decisionAction.timedOut;
   const canSubmit = canConfirm && !busy && !unresolvedMessage;
@@ -111,7 +124,10 @@ export function DecisionAiCardDrawer({
         },
         onError: (err, message) => {
           if (err instanceof RequestTimeoutError) {
-            setUnresolvedByCard((prev) => new Map(prev).set(cardId, message));
+            // Capture the controller's live start fence, not the last rendered
+            // snapshot, before requesting the reconciliation read.
+            const afterSequence = autopilotSync?.requestOrder?.getCurrentSequence();
+            setUnresolvedByCard((prev) => new Map(prev).set(cardId, { message, afterSequence }));
             onAfterDecision?.();
           }
         },

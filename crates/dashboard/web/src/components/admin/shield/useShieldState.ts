@@ -19,7 +19,8 @@ import {
   type ShieldLocalAcknowledgement,
 } from './shieldTypes';
 
-type UncertainShieldTarget = Pick<ShieldLocalAcknowledgement, 'action' | 'target'>;
+type ShieldTarget = Pick<ShieldLocalAcknowledgement, 'action' | 'target'>;
+export type UnreconciledShieldTarget = ShieldTarget & { outcome: 'acknowledged' | 'uncertain' };
 
 export function useShieldState(csrfToken: string) {
   const { toast } = useToast();
@@ -33,11 +34,12 @@ export function useShieldState(csrfToken: string) {
   const [exemptPrincipalsText, setExemptPrincipalsText] = React.useState('');
   const [exemptBucketsText, setExemptBucketsText] = React.useState('');
   const [savingPolicy, setSavingPolicy] = React.useState(false);
-  const [uncertainTargets, setUncertainTargets] = React.useState<UncertainShieldTarget[]>([]);
+  const [unreconciledTargets, setUnreconciledTargets] = React.useState<UnreconciledShieldTarget[]>([]);
   const [statusError, setStatusError] = React.useState<Error | null>(null);
   const [statusUpdatedAt, setStatusUpdatedAt] = React.useState<number | null>(null);
   const [refreshingStatus, setRefreshingStatus] = React.useState(false);
   const statusReq = useLatestRequest();
+  const draftRevision = React.useRef({ version: 0, dirty: false });
 
   const syncPolicyDraft = React.useCallback((nextPolicy: ShieldPolicy) => {
     const normalized = normalizeShieldPolicy(nextPolicy);
@@ -47,17 +49,21 @@ export function useShieldState(csrfToken: string) {
   }, []);
 
   const refreshStatus = React.useCallback(async () => {
+    const requestedDraftVersion = draftRevision.current.version;
     setRefreshingStatus(true);
     await statusReq.run(
       () => getShieldStatus(),
       (next) => {
         const normalizedPolicy = normalizeShieldPolicy(next.policy);
         setStatus({ ...next, policy: normalizedPolicy });
-        syncPolicyDraft(normalizedPolicy);
+        // A status read observes the server, not the operator's unsaved draft.
+        if (!draftRevision.current.dirty && draftRevision.current.version === requestedDraftVersion) {
+          syncPolicyDraft(normalizedPolicy);
+        }
         setStatusUpdatedAt(Date.now());
         setStatusError(null);
-        // Only a successful, current read can reconcile uncertain targets.
-        setUncertainTargets([]);
+        // Only a successful, current read can reconcile guarded targets.
+        setUnreconciledTargets([]);
       },
       (err) => setStatusError(toError(err)),
       () => setRefreshingStatus(false),
@@ -69,29 +75,37 @@ export function useShieldState(csrfToken: string) {
   }, [refreshStatus]);
 
   const reconcileGuardedAction = React.useCallback(
-    ({ action, target }: UncertainShieldTarget) => {
-      setUncertainTargets((prev) => [...prev, { action, target }]);
-      // Supersede any read that started before the uncertain mutation settled.
+    ({ action, target }: ShieldTarget, outcome: UnreconciledShieldTarget['outcome']) => {
+      setUnreconciledTargets((prev) => [...prev, { action, target, outcome }]);
+      // Supersede any read that started before the mutation settled.
       void refreshStatus();
     },
     [refreshStatus],
   );
 
-  const patchPolicyDraft = React.useCallback((patch: Partial<ShieldPolicy>) => {
-    setPolicyDraft((prev) => ({ ...prev, ...patch }));
+  const markDraftEdited = React.useCallback(() => {
+    draftRevision.current = { version: draftRevision.current.version + 1, dirty: true };
   }, []);
+
+  const patchPolicyDraft = React.useCallback((patch: Partial<ShieldPolicy>) => {
+    markDraftEdited();
+    setPolicyDraft((prev) => ({ ...prev, ...patch }));
+  }, [markDraftEdited]);
 
   const updateExemptPrincipalsText = React.useCallback((raw: string) => {
+    markDraftEdited();
     setExemptPrincipalsText(raw);
     setPolicyDraft((prev) => ({ ...prev, exempt_principals: parseExemptList(raw) }));
-  }, []);
+  }, [markDraftEdited]);
 
   const updateExemptBucketsText = React.useCallback((raw: string) => {
+    markDraftEdited();
     setExemptBucketsText(raw);
     setPolicyDraft((prev) => ({ ...prev, exempt_buckets: parseExemptList(raw) }));
-  }, []);
+  }, [markDraftEdited]);
 
   const savePolicy = React.useCallback(async () => {
+    const submittedDraftVersion = draftRevision.current.version;
     setSavingPolicy(true);
     try {
       const nextPolicy: ShieldPolicy = {
@@ -100,7 +114,12 @@ export function useShieldState(csrfToken: string) {
         exempt_buckets: parseExemptList(exemptBucketsText),
       };
       const saved = normalizeShieldPolicy(await updateShieldPolicy(nextPolicy, csrfToken));
-      syncPolicyDraft(saved);
+      if (draftRevision.current.version === submittedDraftVersion) {
+        syncPolicyDraft(saved);
+        draftRevision.current.dirty = false;
+      }
+      // A read started before this write must not overwrite the saved draft.
+      draftRevision.current.version += 1;
       setStatus((prev) => ({ ...prev, policy: saved }));
       toast(t('shield.toast_saved'), 'success');
     } catch (err) {
@@ -138,15 +157,15 @@ export function useShieldState(csrfToken: string) {
   );
 
   const onGuardedActionAcknowledged = React.useCallback(
-    (action: GuardedShieldAction) => {
-      if (action.kind === 'restore_worm') {
-        toast(t('shield.toast_restored', { lock: action.lock.lock_id }), 'success');
+    (acknowledgement: ShieldTarget) => {
+      reconcileGuardedAction(acknowledgement, 'acknowledged');
+      if (acknowledgement.action === 'RestoreWormSnapshot') {
+        toast(t('shield.toast_restored', { lock: acknowledgement.target }), 'success');
       } else {
-        toast(t('shield.toast_released', { principal: action.principal.principal_id }), 'success');
+        toast(t('shield.toast_released', { principal: acknowledgement.target }), 'success');
       }
-      void refreshStatus();
     },
-    [toast, refreshStatus],
+    [toast, reconcileGuardedAction],
   );
 
   return {
@@ -163,7 +182,7 @@ export function useShieldState(csrfToken: string) {
     statusError,
     statusUpdatedAt,
     refreshingStatus,
-    uncertainTargets,
+    unreconciledTargets,
     reconcileGuardedAction,
     executeGuardedAction,
     onGuardedActionAcknowledged,

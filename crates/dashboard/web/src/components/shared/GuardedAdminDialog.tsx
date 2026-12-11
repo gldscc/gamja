@@ -39,7 +39,7 @@ type LocalOnlyGuardedKeys =
   | 'localTimeoutMs'
   | 'onAcknowledge'
   | 'onAcknowledged'
-  | 'outcomeUncertain';
+  | 'reconciliationMessage';
 
 export interface GuardedServerConfirmationProps
   extends ForbiddenProps<LocalOnlyGuardedKeys>,
@@ -67,8 +67,8 @@ export interface GuardedLocalAcknowledgementProps
   localTimeoutMs: number;
   onAcknowledge: (signal: AbortSignal) => Promise<void>;
   onAcknowledged?: () => void;
-  /** A reopened acknowledgement cannot submit while its previous outcome is unresolved. */
-  outcomeUncertain?: boolean;
+  /** A stale target selection cannot submit until reselected after reconciliation. */
+  reconciliationMessage?: string;
   onOutcomeUncertain?: () => void;
 }
 
@@ -190,10 +190,10 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
   const expired = remainingSecs <= 0;
   const matchesTarget = confirmText.trim() === expected && expected.length > 0;
   const busy = action.loading;
-  const externalUncertainty = kind === 'local_acknowledgement' && Boolean(props.outcomeUncertain);
-  const outcomeUncertain = action.timedOut || externalUncertainty;
-  const error = externalUncertainty ? t('op.err_local_timeout') : action.error;
-  const canSubmit = !busy && !expired && !outcomeUncertain && matchesTarget;
+  const reconciliationMessage = kind === 'local_acknowledgement' ? props.reconciliationMessage : undefined;
+  const requiresReconciliation = action.timedOut || Boolean(reconciliationMessage);
+  const error = reconciliationMessage ?? action.error;
+  const canSubmit = !busy && !expired && !requiresReconciliation && matchesTarget;
 
   async function handleConfirm(event: React.MouseEvent<HTMLButtonElement>) {
     event.preventDefault();
@@ -324,14 +324,14 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
             <div
               role="alert"
               className={
-                outcomeUncertain
+                requiresReconciliation
                   ? 'flex items-start gap-2 rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong'
                   : 'flex items-start gap-2 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong'
               }
             >
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
-                {outcomeUncertain
+                {requiresReconciliation
                   ? error
                   : expired
                     ? kind === 'server_confirmation'

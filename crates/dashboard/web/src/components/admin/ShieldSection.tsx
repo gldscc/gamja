@@ -11,7 +11,7 @@ import {
   type GuardedShieldAction,
   type ShieldLocalAcknowledgement,
 } from './shield/shieldTypes';
-import { useShieldState } from './shield/useShieldState';
+import { type UnreconciledShieldTarget, useShieldState } from './shield/useShieldState';
 import { WormLocksTableCard } from './shield/WormLocksTableCard';
 
 export interface ShieldSectionProps {
@@ -33,7 +33,7 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
     statusError,
     statusUpdatedAt,
     refreshingStatus,
-    uncertainTargets,
+    unreconciledTargets,
     reconcileGuardedAction,
     executeGuardedAction,
     onGuardedActionAcknowledged,
@@ -42,7 +42,7 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
   const [pending, setPending] = React.useState<{
     action: GuardedShieldAction;
     acknowledgement: ShieldLocalAcknowledgement;
-    outcomeUncertain: boolean;
+    reconciliationMessage: string | undefined;
   } | null>(null);
 
   function requestAction(action: GuardedShieldAction) {
@@ -50,10 +50,18 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
     if (!acknowledgement) return;
     // A confirmation reopened against stale data stays blocked. After a fresh
     // read the operator must reselect the target from the authoritative table.
-    const outcomeUncertain = uncertainTargets.some(
+    const unreconciled = unreconciledTargets.find(
       (entry) => entry.action === acknowledgement.action && entry.target === acknowledgement.target,
     );
-    setPending({ action, acknowledgement, outcomeUncertain });
+    setPending({
+      action,
+      acknowledgement,
+      reconciliationMessage: unreconciled && reconciliationMessage(unreconciled.outcome),
+    });
+  }
+
+  function reconciliationMessage(outcome: UnreconciledShieldTarget['outcome']) {
+    return t(outcome === 'acknowledged' ? 'shield.reconciliation_required' : 'op.err_local_timeout');
   }
 
   return (
@@ -63,16 +71,17 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
           error={statusError}
           subject={t('shield.title')}
           updatedAt={statusUpdatedAt}
-          onRetry={uncertainTargets.length === 0 ? () => void refreshStatus() : undefined}
+          onRetry={unreconciledTargets.length === 0 ? () => void refreshStatus() : undefined}
           retrying={refreshingStatus}
         />
       )}
-      {uncertainTargets.length > 0 && (
+      {unreconciledTargets.length > 0 && (
         <div role="alert" className="rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong">
-          <p>{t('op.err_local_timeout')}</p>
-          <ul className="my-2 list-inside list-disc font-code">
-            {uncertainTargets.map(({ action, target }) => (
-              <li key={JSON.stringify([action, target])}>{action}: {target}</li>
+          <ul className="my-2 list-inside list-disc">
+            {unreconciledTargets.map(({ action, target, outcome }) => (
+              <li key={JSON.stringify([action, target])}>
+                <span className="font-code">{action}: {target}</span> — {reconciliationMessage(outcome)}
+              </li>
             ))}
           </ul>
           <Button
@@ -126,10 +135,10 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
           impact={pending.acknowledgement.impact}
           expectedText={pending.acknowledgement.expectedText}
           localTimeoutMs={pending.acknowledgement.localTimeoutMs}
-          outcomeUncertain={pending.outcomeUncertain}
+          reconciliationMessage={pending.reconciliationMessage}
           onAcknowledge={(signal) => executeGuardedAction(pending.action, signal)}
-          onAcknowledged={() => onGuardedActionAcknowledged(pending.action)}
-          onOutcomeUncertain={() => reconcileGuardedAction(pending.acknowledgement)}
+          onAcknowledged={() => onGuardedActionAcknowledged(pending.acknowledgement)}
+          onOutcomeUncertain={() => reconcileGuardedAction(pending.acknowledgement, 'uncertain')}
         />
       )}
     </div>

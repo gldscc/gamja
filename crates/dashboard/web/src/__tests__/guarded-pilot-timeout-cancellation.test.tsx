@@ -10,6 +10,7 @@ import { PilotWidget } from '@/components/pilot/PilotWidget';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { type SyncState, useConsolePolling } from '@/hooks/useConsolePolling';
 import * as api from '@/lib/api';
 import { RequestTimeoutError } from '@/lib/api';
 import type {
@@ -455,7 +456,9 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
 
   it('DecisionAiCardDrawer retains target uncertainty across close, switch and failed refresh until a fresh poll', async () => {
     const onOpenChange = vi.fn();
-    const onAfterDecision = vi.fn();
+    let currentSequence = 1;
+    const getCurrentSequence = () => currentSequence;
+    const onAfterDecision = vi.fn(() => { currentSequence += 1; });
     vi.mocked(api.approveAutopilotCard).mockRejectedValue(new RequestTimeoutError(12_000));
     const card = CONFIGURED_AUTOPILOT_STATUS.cards[0]!;
     const otherCard = { ...card, card_id: 'card-other' };
@@ -463,7 +466,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
       open: true,
       card,
       prescription: SAMPLE_PRESCRIPTIONS[0]!,
-      autopilotSync: LIVE_SYNC,
+      autopilotSync: { ...LIVE_SYNC, requestOrder: { sequence: 1, getCurrentSequence } },
       locale: 'en' as const,
       csrfToken: 'csrf-admin',
       onOpenChange,
@@ -495,7 +498,7 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(within(drawer).queryByRole('alert')).not.toBeInTheDocument();
     expect(approve()).toBeEnabled();
 
-    const failedSync = { ...LIVE_SYNC, status: 'error' as const, error: new Error('poll unavailable') };
+    const failedSync = { ...props.autopilotSync, status: 'error' as const, error: new Error('poll unavailable') };
     rerender(<DecisionAiCardDrawer {...props} autopilotSync={failedSync} />);
     expect(within(drawer).getByRole('alert')).toHaveTextContent(/timed out/i);
     expect(approve()).toBeDisabled();
@@ -507,7 +510,9 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     fireEvent.click(within(drawer).getByRole('button', { name: 'Refresh' }));
     expect(onAfterDecision).toHaveBeenCalledTimes(2);
     expect(approve()).toBeDisabled();
-    rerender(<DecisionAiCardDrawer {...props} card={{ ...card }} autopilotSync={{ ...LIVE_SYNC }} />);
+    rerender(<DecisionAiCardDrawer {...props} card={{ ...card }} autopilotSync={{
+      ...LIVE_SYNC, requestOrder: { sequence: currentSequence, getCurrentSequence },
+    }} />);
     expect(approve()).toBeEnabled();
     expect(reject()).toBeEnabled();
     expect(api.approveAutopilotCard).toHaveBeenCalledTimes(1);
@@ -515,13 +520,15 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
   });
 
   it('Pilot launcher collapse preserves an unresolved inspector decision until a live refresh', async () => {
-    const onAfterAction = vi.fn();
+    let currentSequence = 1;
+    const getCurrentSequence = () => currentSequence;
+    const onAfterAction = vi.fn(() => { currentSequence += 1; });
     vi.mocked(api.approveAutopilotCard).mockRejectedValue(new RequestTimeoutError(12_000));
     const props = {
       workspace: 'admin' as const,
       isAdmin: true,
       autopilotStatus: CONFIGURED_AUTOPILOT_STATUS,
-      autopilotSync: LIVE_SYNC,
+      autopilotSync: { ...LIVE_SYNC, requestOrder: { sequence: 1, getCurrentSequence } },
       activeViewLabel: 'Overview',
       attachedTarget: null,
       onOpenChange: vi.fn(),
@@ -546,11 +553,92 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(within(reopened).getByRole('button', { name: 'Approve Card' })).toBeDisabled();
 
     rerender(
-      <PilotWidget {...props} open autopilotStatus={{ ...CONFIGURED_AUTOPILOT_STATUS }} autopilotSync={{ ...LIVE_SYNC }} />,
+      <PilotWidget {...props} open autopilotStatus={{ ...CONFIGURED_AUTOPILOT_STATUS }} autopilotSync={{
+        ...LIVE_SYNC, requestOrder: { sequence: currentSequence, getCurrentSequence },
+      }} />,
     );
     expect(within(reopened).getByRole('button', { name: 'Approve Card' })).toBeEnabled();
     expect(api.approveAutopilotCard).toHaveBeenCalledTimes(1);
     expect(onAfterAction).toHaveBeenCalledTimes(1);
+  });
+
+  it('Pilot does not reconcile a timeout from an earlier poll committed in the same batch and millisecond', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const earlierRead = createDeferred<AutopilotStatus>();
+    const reconciliation = createDeferred<AutopilotStatus>();
+    const retry = createDeferred<AutopilotStatus>();
+    const decision = createDeferred<unknown>();
+    vi.mocked(api.getAutopilotStatus)
+      .mockResolvedValueOnce(CONFIGURED_AUTOPILOT_STATUS)
+      .mockReturnValueOnce(earlierRead.promise)
+      .mockReturnValueOnce(reconciliation.promise)
+      .mockReturnValueOnce(retry.promise);
+    vi.mocked(api.approveAutopilotCard).mockReturnValue(decision.promise);
+
+    let refresh: (() => Promise<void>) | undefined;
+    let publishedSync: SyncState | undefined;
+    function Harness({ open }: { open: boolean }) {
+      const polling = useConsolePolling({
+        phase: 'ready', session: ADMIN_SESSION, workspace: 'admin', onSessionExpired: vi.fn(),
+      });
+      refresh = polling.refreshAdminState;
+      publishedSync = polling.autopilotSync;
+      return (
+        <DecisionAiCardDrawer
+          open={open}
+          onOpenChange={() => { /* controlled by the test */ }}
+          card={polling.autopilotStatus?.cards[0] ?? null}
+          prescription={polling.autopilotStatus?.prescriptions?.[0] ?? null}
+          autopilotSync={polling.autopilotSync}
+          locale="en"
+          csrfToken="csrf-admin"
+          onAfterDecision={polling.refreshAdminState}
+        />
+      );
+    }
+
+    const { rerender } = render(<Harness open />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve Card' }));
+    const initialSync = publishedSync;
+    expect(initialSync?.requestOrder?.sequence).toBe(1);
+    expect(api.approveAutopilotCard).toHaveBeenCalledTimes(1);
+    act(() => { void refresh!(); });
+    expect(api.getAutopilotStatus).toHaveBeenCalledTimes(2);
+
+    // Queue the pre-timeout snapshot before the timeout callback runs, without
+    // allowing React to commit either update until the enclosing act finishes.
+    await act(async () => {
+      earlierRead.resolve({ ...CONFIGURED_AUTOPILOT_STATUS });
+      await Promise.resolve();
+      decision.reject(new RequestTimeoutError(12_000));
+      await Promise.resolve();
+    });
+    expect(api.getAutopilotStatus).toHaveBeenCalledTimes(3);
+    expect(publishedSync?.requestOrder?.sequence).toBe(2);
+    expect(publishedSync?.updatedAt).toBe(initialSync?.updatedAt);
+    expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(screen.getByRole('button', { name: 'Approve Card' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Reject Card' })).toBeDisabled();
+
+    rerender(<Harness open={false} />);
+    rerender(<Harness open />);
+    expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(screen.getByRole('button', { name: 'Approve Card' })).toBeDisabled();
+    await act(async () => { reconciliation.reject(new Error('poll unavailable')); });
+    expect(screen.getByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(screen.getByRole('button', { name: 'Reject Card' })).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(api.getAutopilotStatus).toHaveBeenCalledTimes(4);
+    expect(screen.getByRole('button', { name: 'Approve Card' })).toBeDisabled();
+    await act(async () => { retry.resolve({ ...CONFIGURED_AUTOPILOT_STATUS }); });
+    expect(publishedSync?.requestOrder?.sequence).toBe(4);
+    expect(publishedSync?.updatedAt).toBe(initialSync?.updatedAt);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Approve Card' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Reject Card' })).toBeEnabled();
+    expect(api.approveAutopilotCard).toHaveBeenCalledTimes(1);
+    expect(api.rejectAutopilotCard).not.toHaveBeenCalled();
   });
 
   it('DecisionAiCardDrawer aborts in-flight mutation on card switch and ignores stale settlement', async () => {
@@ -763,6 +851,74 @@ describe('Guarded and Pilot mutation timeout uncertainty and cancellation (#1319
     expect(api.getShieldStatus).toHaveBeenCalledTimes(1);
     fireEvent.click(within(restoreDialog).getByRole('button', { name: 'Cancel' }));
     expect(policyDraft).toHaveValue('svc:unsaved-draft');
+  });
+
+  it('Shield blocks a successful action target until its delayed read reconciles without overwriting policy edits', async () => {
+    const reconciliation = createDeferred<ShieldStatusReply>();
+    vi.mocked(api.getShieldStatus)
+      .mockResolvedValueOnce(SHIELD_STATUS)
+      .mockReturnValueOnce(reconciliation.promise);
+    vi.mocked(api.unquarantineShieldPrincipal).mockResolvedValue({
+      unquarantined: true, principal: SHIELD_STATUS.quarantined_principals[0]!,
+    });
+    render(
+      <TooltipProvider>
+        <NotificationProvider>
+          <ShieldSection csrfToken="csrf-admin" />
+        </NotificationProvider>
+      </TooltipProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: 'Release' }));
+    const firstDialog = await screen.findByRole('alertdialog');
+    fireEvent.change(within(firstDialog).getByPlaceholderText('user:mallory'), {
+      target: { value: 'user:mallory' },
+    });
+    fireEvent.click(within(firstDialog).getByRole('button', { name: 'Execute' }));
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    expect(api.getShieldStatus).toHaveBeenCalledTimes(2);
+    expect(api.unquarantineShieldPrincipal).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Released principal user:mallory')).toBeInTheDocument();
+    const notice = screen.getByRole('alert');
+    expect(notice).toHaveTextContent('user:mallory');
+    expect(notice).toHaveTextContent(/action acknowledged/i);
+    expect(within(notice).getByRole('button', { name: 'Refresh' })).toBeDisabled();
+
+    // Other targets remain actionable, but the old principal row cannot replay.
+    fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+    const unrelated = await screen.findByRole('alertdialog');
+    fireEvent.change(within(unrelated).getByPlaceholderText('worm-lock-42'), {
+      target: { value: 'worm-lock-42' },
+    });
+    expect(within(unrelated).getByRole('button', { name: 'Execute' })).toBeEnabled();
+    fireEvent.click(within(unrelated).getByRole('button', { name: 'Cancel' }));
+
+    const principalsDraft = screen.getByLabelText('Exempt Principals');
+    const bucketsDraft = screen.getByLabelText('Exempt Buckets');
+    fireEvent.change(principalsDraft, { target: { value: 'svc:new-draft,  svc:other' } });
+    fireEvent.change(bucketsDraft, { target: { value: 'bucket:new-draft' } });
+    fireEvent.click(screen.getByRole('switch', { name: 'Auto WORM Freeze' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Release' }));
+    const staleSelection = await screen.findByRole('alertdialog');
+    fireEvent.change(within(staleSelection).getByPlaceholderText('user:mallory'), {
+      target: { value: 'user:mallory' },
+    });
+    const execute = within(staleSelection).getByRole('button', { name: 'Execute' });
+    expect(execute).toBeDisabled();
+    expect(within(staleSelection).getByRole('alert')).toHaveTextContent(/action acknowledged/i);
+    fireEvent.click(execute);
+    expect(api.unquarantineShieldPrincipal).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      reconciliation.resolve({ ...SHIELD_STATUS, quarantined_principals: [] });
+    });
+    expect(execute).toBeDisabled();
+    fireEvent.click(within(staleSelection).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Release' })).not.toBeInTheDocument();
+    expect(principalsDraft).toHaveValue('svc:new-draft,  svc:other');
+    expect(bucketsDraft).toHaveValue('bucket:new-draft');
+    expect(screen.getByRole('switch', { name: 'Auto WORM Freeze' })).not.toBeChecked();
+    expect(api.unquarantineShieldPrincipal).toHaveBeenCalledTimes(1);
   });
 
   it('Shield keeps uncertainty visible and blocks reopened acknowledgement through delayed and failed reads', async () => {

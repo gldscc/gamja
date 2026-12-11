@@ -629,6 +629,7 @@ export const en = {
   'shield.toast_save_failed': 'Failed to save shield policy',
   'shield.toast_restored': 'Restored WORM snapshot {lock}',
   'shield.toast_released': 'Released principal {principal}',
+  'shield.reconciliation_required': 'Action acknowledged. Refresh Shield status before selecting this target again.',
   'tables.item_json_object': 'Item JSON must be an object.',
   'tables.invalid_json': 'Invalid JSON.',
   'tables.item_saved': 'Item saved.',

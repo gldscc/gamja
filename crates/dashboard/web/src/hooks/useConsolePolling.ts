@@ -11,6 +11,7 @@ import {
 import {
   createPollingController,
   createPollingGroup,
+  type PollingController,
   type PollingGroup,
 } from '@/lib/polling';
 import type {
@@ -25,7 +26,14 @@ export interface SyncState {
   status: 'loading' | 'live' | 'error';
   updatedAt: number | null;
   error: Error | null;
+  /** Request ordering evidence for sources that reconcile guarded mutations. */
+  requestOrder?: {
+    sequence: number;
+    getCurrentSequence: () => number | undefined;
+  };
 }
+
+type AutopilotSyncState = SyncState & Required<Pick<SyncState, 'requestOrder'>>;
 
 export const INITIAL_SYNC: SyncState = { status: 'loading', updatedAt: null, error: null };
 
@@ -55,7 +63,16 @@ export function useConsolePolling({
   const [autopilotStatus, setAutopilotStatus] = React.useState<AutopilotStatus | null>(null);
   const [adminSync, setAdminSync] = React.useState<SyncState>(INITIAL_SYNC);
   const [telemetrySync, setTelemetrySync] = React.useState<SyncState>(INITIAL_SYNC);
-  const [autopilotSync, setAutopilotSync] = React.useState<SyncState>(INITIAL_SYNC);
+  const autopilotControllerRef = React.useRef<PollingController | null>(null);
+  const getCurrentAutopilotSequence = React.useCallback(
+    () => autopilotControllerRef.current?.getSequence(),
+    [],
+  );
+  const initialAutopilotSync = React.useMemo<AutopilotSyncState>(() => ({
+    ...INITIAL_SYNC,
+    requestOrder: { sequence: 0, getCurrentSequence: getCurrentAutopilotSequence },
+  }), [getCurrentAutopilotSequence]);
+  const [autopilotSync, setAutopilotSync] = React.useState<AutopilotSyncState>(initialAutopilotSync);
 
   const adminPollGroupRef = React.useRef<PollingGroup | null>(null);
   const onSessionExpiredRef = React.useRef(onSessionExpired);
@@ -94,14 +111,20 @@ export function useConsolePolling({
         setTelemetrySync((prev) => syncFailed(prev, err));
       },
     });
-    const autopilotController = createPollingController({
+    const autopilotController: PollingController = createPollingController({
       fetcher: (signal) => getAutopilotStatus({ signal }),
       onSuccess: (ap) => {
         setAutopilotStatus(ap);
-        setAutopilotSync(syncSucceeded());
+        setAutopilotSync({
+          ...syncSucceeded(),
+          requestOrder: {
+            sequence: autopilotController.getSequence(),
+            getCurrentSequence: getCurrentAutopilotSequence,
+          },
+        });
       },
       onError: (err) => {
-        setAutopilotSync((prev) => syncFailed(prev, err));
+        setAutopilotSync((prev) => ({ ...syncFailed(prev, err), requestOrder: prev.requestOrder }));
       },
     });
     const group = createPollingGroup([
@@ -110,14 +133,18 @@ export function useConsolePolling({
       autopilotController,
     ]);
     adminPollGroupRef.current = group;
+    autopilotControllerRef.current = autopilotController;
 
     return () => {
       if (adminPollGroupRef.current === group) {
         adminPollGroupRef.current = null;
       }
+      if (autopilotControllerRef.current === autopilotController) {
+        autopilotControllerRef.current = null;
+      }
       group.dispose();
     };
-  }, [phase, session?.is_admin]);
+  }, [phase, session?.is_admin, getCurrentAutopilotSequence]);
 
   const refreshAdminState = React.useCallback(async () => {
     if (!session?.is_admin) return;
@@ -146,6 +173,7 @@ export function useConsolePolling({
   const disposeAdminPolling = React.useCallback(() => {
     adminPollGroupRef.current?.dispose();
     adminPollGroupRef.current = null;
+    autopilotControllerRef.current = null;
   }, []);
 
   const clearAdminData = React.useCallback(() => {
@@ -154,8 +182,8 @@ export function useConsolePolling({
     setAutopilotStatus(null);
     setAdminSync(INITIAL_SYNC);
     setTelemetrySync(INITIAL_SYNC);
-    setAutopilotSync(INITIAL_SYNC);
-  }, []);
+    setAutopilotSync(initialAutopilotSync);
+  }, [initialAutopilotSync]);
 
   return {
     clusterSnapshot,

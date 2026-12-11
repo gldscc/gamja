@@ -631,6 +631,7 @@ export const ko = {
   'shield.toast_save_failed': '실드 정책을 저장하지 못했습니다',
   'shield.toast_restored': 'WORM 스냅샷 {lock}을(를) 복원했습니다',
   'shield.toast_released': '주체 {principal}을(를) 해제했습니다',
+  'shield.reconciliation_required': '작업이 확인되었습니다. Shield 상태를 새로 고친 후 이 대상을 다시 선택하세요.',
   'tables.item_json_object': '항목 JSON은 객체여야 합니다.',
   'tables.invalid_json': '잘못된 JSON입니다.',
   'tables.item_saved': '항목을 저장했습니다.',
