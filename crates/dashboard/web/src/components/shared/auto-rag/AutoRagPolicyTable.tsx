@@ -1,4 +1,4 @@
-import { Database, RotateCcw, Trash2 } from 'lucide-react';
+import { Database, Pencil, RotateCcw, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
@@ -14,7 +14,7 @@ import {
 import { number } from '@/lib/format';
 import type { Resource } from '@/hooks/useResource';
 import { t } from '@/lib/i18n';
-import type { AutoRagStatusReply, Locale } from '@/lib/types';
+import type { AutoRagPolicy, AutoRagStatusReply, Locale } from '@/lib/types';
 
 export interface AutoRagPolicyTableProps {
   resource: Resource<AutoRagStatusReply[]>;
@@ -25,6 +25,7 @@ export interface AutoRagPolicyTableProps {
   pageSize: number;
   onPageChange: (page: number) => void;
   onPageSizeChange: (size: number) => void;
+  onEdit: (policy: AutoRagPolicy) => void;
   onReplay: (policyId: string) => void;
   onDelete: (policyId: string) => void;
 }
@@ -38,6 +39,7 @@ export function AutoRagPolicyTable({
   pageSize,
   onPageChange,
   onPageSizeChange,
+  onEdit,
   onReplay,
   onDelete,
 }: AutoRagPolicyTableProps) {
@@ -147,17 +149,29 @@ export function AutoRagPolicyTable({
                     </div>
                   </TableCell>
                   <TableCell className="text-right">
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="text-muted hover:text-danger-strong"
-                      onClick={() => onDelete(policy.policy_id)}
-                      disabled={busy}
-                      aria-label={`${t('autorag.delete', undefined, locale)} ${policy.policy_id}`}
-                      icon={Trash2}
-                    >
-                      {t('autorag.delete', undefined, locale)}
-                    </Button>
+                    <div className="inline-flex items-center justify-end gap-1">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => onEdit(policy)}
+                        disabled={busy}
+                        aria-label={`${t('autorag.edit', undefined, locale)} ${policy.policy_id}`}
+                        icon={Pencil}
+                      >
+                        {t('autorag.edit', undefined, locale)}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-muted hover:text-danger-strong"
+                        onClick={() => onDelete(policy.policy_id)}
+                        disabled={busy}
+                        aria-label={`${t('autorag.delete', undefined, locale)} ${policy.policy_id}`}
+                        icon={Trash2}
+                      >
+                        {t('autorag.delete', undefined, locale)}
+                      </Button>
+                    </div>
                   </TableCell>
                 </TableRow>
               );
