@@ -131,9 +131,12 @@ fn nested_fences_preserve_utf8_boundaries_and_chunk_spans() {
 
     let chunks = chunk_text(doc, ContentFormat::Markdown, 256, 0);
     assert_eq!(chunks.len(), 1);
-    assert_eq!(chunks[0].byte_start, 0);
-    assert_eq!(chunks[0].byte_end, doc.len());
-    assert_eq!(chunks[0].text, doc.trim());
+    let chunk = &chunks[0];
+    let expected = doc.trim();
+    assert_eq!(chunk.byte_start, 0);
+    assert_eq!(chunk.byte_end, expected.len());
+    assert_eq!(chunk.text, expected);
+    assert_eq!(doc.get(chunk.byte_start..chunk.byte_end), Some(expected));
 }
 
 #[test]

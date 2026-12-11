@@ -11,17 +11,21 @@ pub(super) fn flush_unit_window(
     let (Some(first), Some(last)) = (units.first(), units.last()) else {
         return;
     };
-    let slice = text[first.0..last.1].trim();
+    let window = &text[first.0..last.1];
+    let left_trimmed = window.trim_start();
+    let slice = left_trimmed.trim_end();
     if slice.is_empty() {
         return;
     }
+    let byte_start = first.0 + (window.len() - left_trimmed.len());
+    let byte_end = byte_start + slice.len();
     if let Some(prev) = out.last()
-        && prev.0 == first.0
-        && prev.1 == last.1
+        && prev.0 == byte_start
+        && prev.1 == byte_end
     {
         return;
     }
-    out.push((first.0, last.1, slice.to_owned()));
+    out.push((byte_start, byte_end, slice.to_owned()));
 }
 
 pub(super) fn retain_overlap_units(
