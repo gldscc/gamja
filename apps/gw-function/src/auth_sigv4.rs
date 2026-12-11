@@ -1,8 +1,6 @@
 use auth::{authz::VerifiedServiceInvocation, sigv4::SigV4ErrorKind};
-use function::{
-    FunctionError, FunctionResult,
-    aws::router::{LAMBDA_SERVICE_PRINCIPAL, RouteAuthorization},
-};
+use contracts::authz::LAMBDA_SERVICE_PRINCIPAL;
+use function::{FunctionError, FunctionResult, aws::router::RouteAuthorization};
 use gateway_kit::{
     security::FrontDoorTransport,
     sigv4::{GatewaySigV4Authorizer, GatewaySigV4Error, SigV4AuthzInput, VerifiedSigV4Session},

@@ -64,6 +64,9 @@ impl AgentIdentityConfig {
 pub struct AgentNetworkConfig {
     #[serde(default = "default_rpc_bind")]
     pub rpc_bind: SocketAddr,
+    /// Optional internal id-vault peer endpoint for Auto-RAG credential resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_vault_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise_addr: Option<String>,
     #[serde(default = "default_metrics_bind")]
@@ -80,6 +83,7 @@ impl Default for AgentNetworkConfig {
     fn default() -> Self {
         Self {
             rpc_bind: default_rpc_bind(),
+            id_vault_url: None,
             advertise_addr: None,
             metrics_bind: default_metrics_bind(),
             heartbeat_interval_ms: default_heartbeat_ms(),

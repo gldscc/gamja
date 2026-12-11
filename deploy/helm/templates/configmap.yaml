@@ -24,6 +24,9 @@ data:
     join_candidates = {{ include "gamja.candidatePaths" . }}
     {{- end }}
     allow_console_admin = {{ .Values.agent.allowConsoleAdmin }}
+    {{- if .Values.idVault.enabled }}
+    id_vault_url = {{ printf "https://%s-id-vault:%d" $fullname (int .Values.idVault.port) | quote }}
+    {{- end }}
     {{- if eq .Values.connection.mode "direct" }}
     tls_dir = "/etc/gamja/tls"
     {{- end }}

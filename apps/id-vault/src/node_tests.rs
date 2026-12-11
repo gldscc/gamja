@@ -55,7 +55,7 @@ fn bootstrap_stays_not_ready_even_when_listener_accepts_connections() {
 #[tokio::test]
 async fn bootstrapping_node_answers_peer_rpcs_with_typed_retriable_envelope() {
     for rpc in IdVaultRpc::ALL {
-        let (status, body) = route(Method::POST, rpc.path(), PeerRole::GatewayFunction).await;
+        let (status, body) = route(Method::POST, rpc.path(), rpc.peer_roles()[0]).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{rpc:?}");
         let err = decode_domain_error(status.as_u16(), &body);
         assert!(

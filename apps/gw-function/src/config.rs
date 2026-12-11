@@ -310,22 +310,10 @@ impl FunctionGatewayConfig {
                 .map_err(|e| Error::InvalidArgument(e.detail().to_owned().into()))?;
         }
         if let Some(url) = &self.id_vault_url {
-            validate_id_vault_url(url)?;
+            gateway_kit::http::IdVaultStsClient::validate_endpoint(url)?;
         }
         Ok(())
     }
-}
-
-/// The id-vault STS peer RPC authorizes callers by their verified cluster-mTLS peer role, so the
-/// endpoint must be a bare `https://` origin.
-fn validate_id_vault_url(url: &str) -> Result<()> {
-    let parsed = transport::http_client::parse_http_url(url)?;
-    if !url.starts_with("https://") || parsed.path_and_query != "/" {
-        return Err(Error::InvalidArgument(
-            "id_vault_url must be an https:// origin".into(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

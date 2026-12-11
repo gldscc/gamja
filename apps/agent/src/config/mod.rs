@@ -224,6 +224,9 @@ impl AgentConfig {
         }
         self.datasets.validate()?;
         self.network.validate()?;
+        if let Some(url) = self.network.id_vault_url.as_deref() {
+            gateway_kit::http::IdVaultStsClient::validate_endpoint(url)?;
+        }
         self.security
             .validate(self.network.rpc_bind, self.cluster.is_some())?;
         if let Some(cluster) = &self.cluster {
@@ -253,6 +256,28 @@ mod tests {
     use super::*;
     use contracts::secret::REDACTED;
     use std::path::PathBuf;
+
+    #[test]
+    fn id_vault_endpoint_is_optional_and_uses_gateway_origin_shape() {
+        let mut cfg: AgentConfig = toml::from_str("devices = [\"/tmp/dev0.img\"]\n").unwrap();
+        assert!(cfg.network.id_vault_url.is_none());
+        cfg.apply_env_with(|key| {
+            (key == model::env::ID_VAULT_URL).then(|| "https://gamja-id:8084".to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            cfg.network.id_vault_url.as_deref(),
+            Some("https://gamja-id:8084")
+        );
+        let cfg: AgentConfig = toml::from_str(
+            "devices = [\"/tmp/dev0.img\"]\nid_vault_url = \"https://gamja-id:8084\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.network.id_vault_url.as_deref(),
+            Some("https://gamja-id:8084")
+        );
+    }
 
     #[test]
     fn agent_config_debug_redacts_cluster_join_token() {

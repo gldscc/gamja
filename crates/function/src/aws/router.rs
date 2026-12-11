@@ -25,8 +25,6 @@ use contracts::{authz::Arn, iam_actions::lambda as action};
 use http::Method;
 use model::encoding::percent_decode_utf8;
 
-pub use transport::id_vault_rpc::LAMBDA_SERVICE_PRINCIPAL;
-
 const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
 const EVENT_INVOKE_FUNCTIONS_PREFIX: &str = "/2019-09-25/functions";
 const TAGS_PREFIX: &str = "/2017-03-31/tags";

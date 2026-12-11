@@ -20,6 +20,7 @@ pub(super) struct StoragePlane {
     pub(super) bootstrap_handle: Option<BootstrapHandle>,
     pub(super) pki_material: Option<PkiMaterial>,
     pub(super) static_tls: Option<StaticTlsPem>,
+    pub(super) cluster_tls: Option<gateway_kit::http::ClusterTlsSlot>,
     pub(super) peer_pool: Arc<DirectPeerPool>,
     pub(super) slab_plane: Arc<SlabPlane>,
     pub(super) placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
@@ -73,6 +74,8 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     let server_slot: Arc<Mutex<Option<ServerHandle>>> = Arc::new(Mutex::new(None));
     let repl_slot: Arc<Mutex<Option<Arc<ReplicationCluster>>>> = Arc::new(Mutex::new(None));
     let peer_pool_slot: Arc<Mutex<Option<Arc<DirectPeerPool>>>> = Arc::new(Mutex::new(None));
+    let cluster_tls_reloader = gateway_kit::http::ClusterTlsReloader::new();
+    let cluster_tls_reload = cluster_tls_reloader.callback();
     let reload_slot = server_slot.clone();
     let reload_repl = repl_slot.clone();
     let reload_pool = peer_pool_slot.clone();
@@ -87,6 +90,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         if let Some(repl) = reload_repl.lock().as_ref() {
             repl.update_tls(ca, cert, key);
         }
+        cluster_tls_reload(cert, key, ca)?;
         Ok(())
     });
 
@@ -181,6 +185,10 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
             .as_ref()
             .map(|s| (s.ca.as_slice(), s.cert.as_slice(), s.key.as_slice()))
     };
+    let cluster_tls = match tls_pem {
+        Some((ca, cert, key)) => Some(cluster_tls_reloader.install_material(cert, key, ca)?),
+        None => None,
+    };
     let peer_pool = Arc::new(match tls_pem {
         Some((ca, cert, key)) => DirectPeerPool::new_mtls(ca, cert, key)?,
         None => DirectPeerPool::new_plaintext(),
@@ -247,6 +255,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         bootstrap_handle,
         pki_material,
         static_tls,
+        cluster_tls,
         peer_pool,
         slab_plane,
         placement_policy,

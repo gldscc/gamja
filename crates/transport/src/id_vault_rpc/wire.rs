@@ -1,7 +1,9 @@
 //! Typed JSON wire DTOs for the id-vault peer RPC routes.
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::{SecretString, secret::serialize_exposed};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 /// `AssumeRoleAsService` request. The service principal is never part of the request: id-vault
 /// derives it from the caller's verified peer role.
@@ -42,4 +44,66 @@ pub struct ServiceStsCredentials {
 #[serde(deny_unknown_fields)]
 pub struct RevokeStsCredentialRequest {
     pub access_key_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Service {
+    AutoRag,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveServiceSecretRequest {
+    pub account_id: String,
+    pub role_arn: String,
+    pub secret_arn: String,
+    pub service: Service,
+}
+
+/// The decrypted secret is zeroized on drop and never displayed through Debug.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedServiceSecret {
+    #[serde(
+        serialize_with = "serialize_value",
+        deserialize_with = "deserialize_value"
+    )]
+    pub value: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for ResolvedServiceSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResolvedServiceSecret([REDACTED])")
+    }
+}
+
+fn serialize_value<S: serde::Serializer>(value: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    let encoded = Zeroizing::new(STANDARD.encode(value));
+    serializer.serialize_str(&encoded)
+}
+
+fn deserialize_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Zeroizing<Vec<u8>>, D::Error> {
+    let encoded = Zeroizing::new(String::deserialize(deserializer)?);
+    STANDARD
+        .decode(encoded.as_bytes())
+        .map(Zeroizing::new)
+        .map_err(|_| serde::de::Error::custom("invalid secret value encoding"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportAutoRagSecretRequest {
+    pub account_id: String,
+    pub policy_id: String,
+    #[serde(serialize_with = "serialize_exposed")]
+    pub api_key: SecretString,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportedAutoRagSecret {
+    pub secret_arn: String,
+    pub role_arn: String,
 }
