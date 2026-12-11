@@ -21,6 +21,7 @@ use contracts::table::{
     TableKey, UpdateExpr,
 };
 use model::Result;
+pub use projection::CompiledProjection;
 use std::collections::BTreeMap;
 
 /// Compiled conditional write expression borrowing `expr_attr_values` with zero value cloning.
@@ -184,25 +185,6 @@ impl<'a> CompiledUpdate<'a> {
     /// Borrows the underlying update plan.
     pub fn plan(&self) -> &UpdatePlan {
         &self.plan
-    }
-}
-
-/// Compiled `ProjectionExpression` path list.
-#[derive(Clone, Debug)]
-pub struct CompiledProjection {
-    paths: Vec<AttrPath>,
-}
-
-impl CompiledProjection {
-    /// Compiles a `ProjectionExpression` string with `expr_attr_names`.
-    pub fn compile(projection_expr: &str, names: &BTreeMap<String, String>) -> Result<Self> {
-        let paths = parser::parse_projection(projection_expr, names)?;
-        Ok(Self { paths })
-    }
-
-    /// Applies the projection to `item`, returning a sparse `Item`.
-    pub fn apply(&self, item: &Item) -> Result<Item> {
-        eval::apply_projection(item, &self.paths)
     }
 }
 

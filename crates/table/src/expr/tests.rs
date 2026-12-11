@@ -46,6 +46,85 @@ fn sample_item() -> Item {
 }
 
 #[test]
+fn projection_rejects_every_order_of_overlapping_paths_before_item_lookup() {
+    let names = BTreeMap::from([
+        ("#p".into(), "a".into()),
+        ("#same".into(), "a".into()),
+        ("#child".into(), "b".into()),
+    ]);
+    let expected = "two document paths overlap in a single projection expression";
+    for (left, right) in [
+        ("a", "a"),
+        ("a.b", "a.b"),
+        ("a", "a.b"),
+        ("a[1]", "a[1].b"),
+        ("a[1]", "a[01]"),
+        ("#p", "#p.b"),
+        ("a", "#p"),
+        ("#p", "#same"),
+        ("#p", "#same.#child"),
+        ("a.b", "#p.#child"),
+    ] {
+        // Include a disjoint path in every position so overlap need not be adjacent in the input.
+        for order in [
+            [left, right, "a0"],
+            [left, "a0", right],
+            [right, left, "a0"],
+            [right, "a0", left],
+            ["a0", left, right],
+            ["a0", right, left],
+        ] {
+            let expr = order.join(", ");
+            let error = CompiledProjection::compile(&expr, &names).unwrap_err();
+            assert!(
+                matches!(error, model::Error::InvalidArgument(ref msg) if msg.as_ref() == expected),
+                "{expr}: {error:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn projection_preserves_disjoint_paths_and_omits_missing_or_incompatible_segments() {
+    let names = BTreeMap::from([
+        ("#dot".into(), "meta.note".into()),
+        ("#index".into(), "meta.items[0]".into()),
+    ]);
+    let mut item = sample_item();
+    item.insert("meta.note".into(), AttributeValue::Null);
+    item.insert("meta.items[0]".into(), AttributeValue::Null);
+
+    let expected = BTreeMap::from([
+        (
+            "meta".into(),
+            AttributeValue::M(BTreeMap::from([
+                (
+                    "items".into(),
+                    AttributeValue::L(vec![
+                        AttributeValue::M(BTreeMap::from([
+                            ("active".into(), AttributeValue::Bool(true)),
+                            ("score".into(), AttributeValue::N("42.5".into())),
+                        ])),
+                        AttributeValue::S("third".into()),
+                    ]),
+                ),
+                ("note".into(), AttributeValue::S("hello world".into())),
+            ])),
+        ),
+        ("meta.note".into(), AttributeValue::Null),
+        ("meta.items[0]".into(), AttributeValue::Null),
+    ]);
+    for expr in [
+        "#dot, #index, meta.note, meta.items[2], meta.items[0].score, meta.items[0].active, meta.items[9], meta[0], missing",
+        "missing, meta[0], meta.items[9], meta.items[0].active, meta.items[0].score, meta.items[2], meta.note, #index, #dot",
+    ] {
+        let projection = CompiledProjection::compile(expr, &names).unwrap();
+        assert_eq!(projection.apply(&item).unwrap(), expected);
+        assert!(projection.apply(&Item::new()).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn keys_ordering_prefix_isolation_and_index_codecs() {
     let tid = TableId(7);
     let (pks, sks) = (

@@ -4,7 +4,7 @@ use contracts::table::KeyScalar;
 use std::fmt;
 
 /// Single segment of an attribute document path (`a.b[0].c`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PathSegment {
     Attr(String),
     Index(usize),
