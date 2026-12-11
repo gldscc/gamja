@@ -38,6 +38,7 @@ import { ApiError, containerCommand } from '@/lib/api';
 import { formatUsageBytes, number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { ContainerRecord, Locale, UserUsageResponse } from '@/lib/types';
+import { useStorageInventoryLookup } from '../useStorageInventoryLookup';
 
 export interface BucketListPanelProps {
   buckets: string[];
@@ -81,7 +82,8 @@ export function BucketListPanel({
   const [newBucketName, setNewBucketName] = React.useState('');
   const createBucketAction = useAsyncAction({
     mapError: (err) => {
-      if (err instanceof ApiError && err.status === 409) return t('buckets.exists', undefined, locale);
+      if (err instanceof ApiError && err.status === 409)
+        return t('buckets.exists', undefined, locale);
       if (err instanceof ApiError && err.status === 403) {
         return t('buckets.name_denied', undefined, locale);
       }
@@ -136,9 +138,12 @@ export function BucketListPanel({
     );
   }
 
-  const filteredBuckets = buckets.filter((b) =>
-    (b ?? '').toLowerCase().includes(bucketFilter.trim().toLowerCase()),
-  );
+  const findContainer = useStorageInventoryLookup(containers, 'bucket');
+  const findUsage = useStorageInventoryLookup(usage?.spaces, 'bucket');
+  const filteredBuckets = React.useMemo(() => {
+    const query = bucketFilter.trim().toLowerCase();
+    return query ? buckets.filter((b) => (b ?? '').toLowerCase().includes(query)) : buckets;
+  }, [buckets, bucketFilter]);
   const pagedBuckets = paginateSlice(filteredBuckets, bucketPage, bucketPageSize);
   const summary = usage?.summary;
 
@@ -150,9 +155,7 @@ export function BucketListPanel({
             <div className="text-2xs font-medium text-muted">
               {t('user.buckets', undefined, locale)}
             </div>
-            <div className="mt-1 text-xl font-semibold tabular-nums">
-              {number(buckets.length)}
-            </div>
+            <div className="mt-1 text-xl font-semibold tabular-nums">{number(buckets.length)}</div>
           </CardContent>
         </Card>
         <Card>
@@ -167,7 +170,9 @@ export function BucketListPanel({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-2xs font-medium text-muted">{t('buckets.s3_endpoint', undefined, locale)}</div>
+            <div className="text-2xs font-medium text-muted">
+              {t('buckets.s3_endpoint', undefined, locale)}
+            </div>
             <div className="mt-1 truncate font-code text-xs font-medium text-ink">
               {s3Endpoint || '-'}
             </div>
@@ -212,7 +217,12 @@ export function BucketListPanel({
               />
             </div>
             {canCreateBucket && (
-              <Button variant="primary" size="sm" onClick={() => setCreateBucketOpen(true)} icon={Plus}>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => setCreateBucketOpen(true)}
+                icon={Plus}
+              >
                 {t('user.new_bucket', undefined, locale)}
               </Button>
             )}
@@ -249,8 +259,8 @@ export function BucketListPanel({
               />
             ) : (
               pagedBuckets.rows.map((name) => {
-                const rec = containers.find((c) => c.kind === 'bucket' && c.name === name);
-                const sp = usage?.spaces.find((s) => s.kind === 'bucket' && s.name === name);
+                const rec = findContainer(name);
+                const sp = findUsage(name);
                 return (
                   <TableRow key={name}>
                     <TableCell>
@@ -338,7 +348,11 @@ export function BucketListPanel({
               <Button variant="secondary" onClick={() => setCreateBucketOpen(false)}>
                 {t('op.cancel', undefined, locale)}
               </Button>
-              <Button type="submit" variant="primary" disabled={bucketBusy || !newBucketName.trim()}>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={bucketBusy || !newBucketName.trim()}
+              >
                 {t('user.create', undefined, locale)}
               </Button>
             </DialogFooter>

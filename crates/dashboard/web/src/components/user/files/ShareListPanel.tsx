@@ -17,6 +17,7 @@ import {
 import { formatUsageBytes } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { ContainerRecord, Locale, ShareInfo, UserUsageResponse } from '@/lib/types';
+import { useStorageInventoryLookup } from '../useStorageInventoryLookup';
 import { ShareActionDialogs } from './ShareActionDialogs';
 
 export interface ShareListPanelProps {
@@ -54,9 +55,14 @@ export function ShareListPanel({
   const [createShareOpen, setCreateShareOpen] = React.useState(false);
   const [deleteShareTarget, setDeleteShareTarget] = React.useState<ContainerRecord | null>(null);
 
-  const filtered = shares.filter((s) =>
-    `${s.name ?? ''} ${s.host ?? ''}`.toLowerCase().includes(shareFilter.trim().toLowerCase()),
-  );
+  const findContainer = useStorageInventoryLookup(containers, 'share');
+  const findUsage = useStorageInventoryLookup(usage?.spaces, 'share');
+  const filtered = React.useMemo(() => {
+    const query = shareFilter.trim().toLowerCase();
+    return query
+      ? shares.filter((s) => `${s.name ?? ''} ${s.host ?? ''}`.toLowerCase().includes(query))
+      : shares;
+  }, [shares, shareFilter]);
   const paged = paginateSlice(filtered, sharePage, sharePageSize);
 
   return (
@@ -97,7 +103,12 @@ export function ShareListPanel({
               />
             </div>
             {canCreateShare && (
-              <Button variant="primary" size="sm" onClick={() => setCreateShareOpen(true)} icon={Plus}>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => setCreateShareOpen(true)}
+                icon={Plus}
+              >
                 {t('user.new_share', undefined, locale)}
               </Button>
             )}
@@ -135,12 +146,8 @@ export function ShareListPanel({
               />
             ) : (
               paged.rows.map((share) => {
-                const rec = containers.find(
-                  (c) => c.kind === 'share' && (c.id === share.id || c.name === share.name),
-                );
-                const sp = usage?.spaces.find(
-                  (u) => u.kind === 'share' && (u.id === share.id || u.name === share.name),
-                );
+                const rec = findContainer(share.name, share.id);
+                const sp = findUsage(share.name, share.id);
                 return (
                   <TableRow key={share.id}>
                     <TableCell>
@@ -158,9 +165,11 @@ export function ShareListPanel({
                       {share.host}:{share.port}
                     </TableCell>
                     <TableCell>
-                      <span className="text-xs text-ink-2">{share.read_only
+                      <span className="text-xs text-ink-2">
+                        {share.read_only
                           ? t('files.read_only', undefined, locale)
-                          : t('files.read_write', undefined, locale)}</span>
+                          : t('files.read_write', undefined, locale)}
+                      </span>
                     </TableCell>
                     <TableCell className="text-xs tabular-nums">
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}
