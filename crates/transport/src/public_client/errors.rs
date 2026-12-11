@@ -35,7 +35,6 @@ pub enum AwsErrorCode {
     AlreadyExistsException,
     ResourceConflictException,
     ConditionalCheckFailedException,
-    TransactionCanceledException,
     TransactionConflictException,
     IdempotentParameterMismatchException,
     PreconditionFailed,
@@ -50,6 +49,8 @@ pub enum AwsErrorCode {
     RepositoryAlreadyExistsException,
     RepositoryNotEmptyException,
     ImageTagAlreadyExistsException,
+    // Transaction cancellation (ambiguous without per-item reasons)
+    TransactionCanceledException,
     // Throttling / capacity codes
     Throttling,
     ThrottlingException,
@@ -154,6 +155,9 @@ impl AwsErrorCode {
         )
     }
 
+    /// Whether this top-level code unambiguously identifies a conflict.
+    /// Transaction cancellation can also indicate validation or throughput failures,
+    /// so its top-level code remains unclassified.
     pub const fn is_conflict(self) -> bool {
         matches!(
             self,
@@ -165,7 +169,6 @@ impl AwsErrorCode {
                 | Self::AlreadyExistsException
                 | Self::ResourceConflictException
                 | Self::ConditionalCheckFailedException
-                | Self::TransactionCanceledException
                 | Self::TransactionConflictException
                 | Self::IdempotentParameterMismatchException
                 | Self::PreconditionFailed
@@ -411,7 +414,7 @@ mod tests {
                 "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
                 AwsErrorCode::TransactionCanceledException,
                 false,
-                true,
+                false,
             ),
             (
                 "com.amazonaws.dynamodb.v20120810#TransactionConflictException",
@@ -447,6 +450,42 @@ mod tests {
             assert_eq!(expected.is_not_found(), is_not_found);
             assert_eq!(expected.is_conflict(), is_conflict);
             assert!(!err.retryable());
+        }
+    }
+
+    #[test]
+    fn leaves_dynamodb_transaction_cancellation_unclassified() {
+        for reason in [
+            "ValidationError",
+            "ProvisionedThroughputExceeded",
+            "TransactionConflict",
+            "ConditionalCheckFailed",
+        ] {
+            // The gateway uses the same top-level code for each of these
+            // distinct per-item failures. Only the top-level code is retained.
+            let body = serde_json::json!({
+                "__type": "com.amazonaws.dynamodb.v20120810#TransactionCanceledException",
+                "message": "Transaction cancelled",
+                "CancellationReasons": [
+                    {"Code": "None"},
+                    {"Code": reason, "Message": "item rejected"}
+                ]
+            })
+            .to_string();
+            let resp = response(
+                StatusCode::BAD_REQUEST,
+                &[(header::CONTENT_TYPE.as_str(), "application/x-amz-json-1.0")],
+                body,
+            );
+            let error = PublicApiError::from_response(ServiceId::DynamoDb, &resp);
+            let PublicApiError::Response { status, code } = error else {
+                panic!("expected response error for {reason}, got {error:?}");
+            };
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{reason}");
+            assert_eq!(code, AwsErrorCode::TransactionCanceledException, "{reason}");
+            assert!(!code.is_conflict(), "{reason}");
+            assert!(!code.is_not_found(), "{reason}");
+            assert!(!code.is_throttling(), "{reason}");
         }
     }
 
