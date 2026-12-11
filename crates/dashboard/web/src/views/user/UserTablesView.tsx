@@ -113,7 +113,10 @@ export function UserTablesView({
   }
   const submittedQuery = submission.scope === scope ? submission.query : INITIAL_ITEM_QUERY;
   const submittedKey = JSON.stringify(submittedQuery);
-  const itemsKey = JSON.stringify([scope.key, submittedKey]);
+  // The full key isolates query results; the prefix identifies the selection
+  // affected by item mutations, independent of which query is currently shown.
+  const itemsScopePrefix = `${scope.key}\0`;
+  const itemsKey = `${itemsScopePrefix}${submittedKey}`;
 
   const itemsResource = useResource<TableItemRecord[] | null>(
     async () => {
@@ -239,6 +242,9 @@ export function UserTablesView({
             onItemPageChange={setItemPage}
             onRunQuery={runQuery}
             onRefresh={itemsResource.reload}
+            onItemsMutated={() =>
+              itemsResource.scope.invalidate((key) => key?.startsWith(itemsScopePrefix) ?? false)
+            }
           />
         </TabsContent>
 

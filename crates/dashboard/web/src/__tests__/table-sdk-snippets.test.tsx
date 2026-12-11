@@ -53,6 +53,7 @@ function ItemsPanel({ table }: { table: TableOverviewView }) {
       onItemPageChange={vi.fn()}
       onRunQuery={vi.fn()}
       onRefresh={vi.fn().mockResolvedValue(undefined)}
+      onItemsMutated={vi.fn().mockResolvedValue(undefined)}
     />
   );
 }

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { PropsWithChildren } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -28,6 +28,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     containerCommand: vi.fn(),
+    deleteUserTableItem: vi.fn(),
     getBucketQuotaIlmSummary: vi.fn(),
     getCatalog: vi.fn(),
     getShares: vi.fn(),
@@ -650,6 +651,115 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
         'csrf-user',
         undefined,
       );
+    });
+
+    it('reloads the current submitted query when a deferred delete succeeds after the query changes', async () => {
+      const user = userEvent.setup();
+      const deletion = deferred<{ ok: boolean }>();
+      const item = { pk: 'order#1', sk: 'v1' };
+      const query = { mode: 'query', ...item, limit: 100 };
+      vi.mocked(api.deleteUserTableItem).mockReturnValueOnce(deletion.promise);
+      vi.mocked(api.queryUserTableItems)
+        .mockReset()
+        .mockResolvedValueOnce({ items: [item] })
+        .mockResolvedValueOnce({ items: [{ ...item, result: 'before deletion' }] })
+        .mockResolvedValueOnce({ items: [] });
+
+      render(
+        <UserTablesView
+          csrfToken="csrf-user"
+          locale="en"
+          selectedTableName={SAMPLE_TABLE.name}
+          onSelectTableName={vi.fn()}
+        />,
+        { wrapper: Providers },
+      );
+
+      expect(await screen.findByText('order#1 / v1')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Delete item' }));
+      const confirmation = await screen.findByRole('alertdialog');
+      await user.click(within(confirmation).getByRole('button', { name: 'Delete' }));
+      expect(api.deleteUserTableItem).toHaveBeenCalledExactlyOnceWith(
+        SAMPLE_TABLE.name,
+        item,
+        'csrf-user',
+        undefined,
+      );
+      expect(toast).not.toHaveBeenCalled();
+
+      // The second submitted query settles while the item still exists.
+      await user.click(screen.getByRole('combobox', { name: 'Item query mode' }));
+      await user.click(await screen.findByRole('option', { name: 'Query' }));
+      const pkInput = screen.getByPlaceholderText('pk value');
+      fireEvent.change(pkInput, { target: { value: item.pk } });
+      fireEvent.change(screen.getByPlaceholderText('sk (optional)'), { target: { value: item.sk } });
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }));
+      expect(await screen.findByText(/"result":"before deletion"/)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Delete item' })).toBeInTheDocument();
+      expect(api.queryUserTableItems).toHaveBeenCalledTimes(2);
+      expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+        SAMPLE_TABLE.name, query, 'csrf-user', undefined,
+      );
+
+      // Invalidation must reload the submitted query, not the old scan or the draft.
+      fireEvent.change(pkInput, { target: { value: 'unsubmitted' } });
+      await act(async () => deletion.resolve({ ok: true }));
+      expect(toast).toHaveBeenCalledExactlyOnceWith('Item deleted.', 'success');
+      expect(await screen.findByText('No items returned.')).toBeInTheDocument();
+      expect(api.queryUserTableItems).toHaveBeenCalledTimes(3);
+      expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+        SAMPLE_TABLE.name, query, 'csrf-user', undefined,
+      );
+      expect(pkInput).toHaveValue('unsubmitted');
+      expect(screen.queryByText('order#1 / v1')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Edit item' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Delete item' })).not.toBeInTheDocument();
+    });
+
+    it('does not reload another table when a deferred delete succeeds after navigation', async () => {
+      const user = userEvent.setup();
+      const deletion = deferred<{ ok: boolean }>();
+      vi.mocked(api.deleteUserTableItem).mockReturnValueOnce(deletion.promise);
+      vi.mocked(api.queryUserTableItems)
+        .mockReset()
+        .mockResolvedValueOnce({ items: [{ pk: 'order#1', sk: 'v1' }] })
+        .mockResolvedValueOnce({ items: [{ pk: 'evt#1', sk: '2026' }] });
+
+      const { rerender } = render(
+        <UserTablesView
+          csrfToken="csrf-user"
+          locale="en"
+          selectedTableName={SAMPLE_TABLE.name}
+          onSelectTableName={vi.fn()}
+        />,
+        { wrapper: Providers },
+      );
+
+      expect(await screen.findByText('order#1 / v1')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Delete item' }));
+      const confirmation = await screen.findByRole('alertdialog');
+      await user.click(within(confirmation).getByRole('button', { name: 'Delete' }));
+      expect(api.deleteUserTableItem).toHaveBeenCalledTimes(1);
+      expect(toast).not.toHaveBeenCalled();
+
+      rerender(
+        <UserTablesView
+          csrfToken="csrf-user"
+          locale="en"
+          selectedTableName={SECOND_TABLE.name}
+          onSelectTableName={vi.fn()}
+        />,
+      );
+      expect(await screen.findByText('evt#1 / 2026')).toBeInTheDocument();
+      expect(api.queryUserTableItems).toHaveBeenCalledTimes(2);
+      expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+        SECOND_TABLE.name, { mode: 'scan', limit: 100 }, 'csrf-user', undefined,
+      );
+
+      await act(async () => deletion.resolve({ ok: true }));
+      expect(toast).toHaveBeenCalledExactlyOnceWith('Item deleted.', 'success');
+      expect(api.queryUserTableItems).toHaveBeenCalledTimes(2);
+      expect(screen.getByText('evt#1 / 2026')).toBeInTheDocument();
     });
 
     it('drops stale table-item failures after switching tables', async () => {

@@ -46,6 +46,7 @@ export interface TableItemsPanelProps {
   onItemPageChange: (page: number) => void;
   onRunQuery: () => void;
   onRefresh: () => Promise<void>;
+  onItemsMutated: () => Promise<void>;
 }
 
 export function TableItemsPanel({
@@ -67,6 +68,7 @@ export function TableItemsPanel({
   onItemPageChange,
   onRunQuery,
   onRefresh,
+  onItemsMutated,
 }: TableItemsPanelProps) {
   const [itemPageSize, setItemPageSize] = React.useState(10);
   const [itemEditorOpen, setItemEditorOpen] = React.useState(false);
@@ -249,7 +251,7 @@ export function TableItemsPanel({
         onItemJsonChange={setItemJson}
         deleteTarget={deleteItemTarget}
         onDeleteTargetChange={setDeleteItemTarget}
-        onRunQuery={onRefresh}
+        onRunQuery={onItemsMutated}
       />
     </>
   );
