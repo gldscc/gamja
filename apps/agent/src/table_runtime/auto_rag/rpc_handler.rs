@@ -331,9 +331,16 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }))
             }
             AutoRagRpcReq::UpsertPolicy(policy) => {
+                validate_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
                 if !self.table_router.owns_local_ddl() {
-                    self.validate_policy_target(&policy)?;
+                    let is_existing = authority
+                        .auto_rag()
+                        .get_policy(&policy.policy_id)?
+                        .is_some();
+                    if policy.enabled || !is_existing {
+                        self.validate_policy_target(&policy)?;
+                    }
                 }
                 authority.upsert_auto_rag_policy(&policy)?;
                 self.refresh_matcher(&authority)?;

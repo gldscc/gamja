@@ -1479,6 +1479,12 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         ctrl_rag.call(&AutoRagRpcReq::UpsertPolicy(rag_pol.clone())),
         Err(Error::NotFound)
     ));
+    let mut new_disabled = rag_pol.clone();
+    new_disabled.enabled = false;
+    assert!(matches!(
+        ctrl_rag.call(&AutoRagRpcReq::UpsertPolicy(new_disabled)),
+        Err(Error::NotFound)
+    ));
     assert_eq!(
         ctrl_rag.call(&AutoRagRpcReq::ListPolicies)?,
         AutoRagRpcResp::Policies(Vec::new())
@@ -1596,15 +1602,84 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         router.get_table_schema_by_name(&target_name),
         Err(Error::NotFound)
     ));
-    let mut stale_update = rag_pol;
-    stale_update.enabled = false;
+    let mut stale_enabled_update = rag_pol.clone();
+    stale_enabled_update.chunk_overlap = 16;
     assert!(matches!(
-        ctrl_rag.call(&AutoRagRpcReq::UpsertPolicy(stale_update)),
+        ctrl_rag.call(&AutoRagRpcReq::UpsertPolicy(stale_enabled_update)),
         Err(Error::NotFound)
     ));
     assert_eq!(
         ctrl_rag.call(&AutoRagRpcReq::ListPolicies)?,
         AutoRagRpcResp::Policies(con_pols)
+    );
+
+    let mut disable_update = rag_pol;
+    disable_update.enabled = false;
+    ctrl_rag
+        .call(&AutoRagRpcReq::UpsertPolicy(disable_update))
+        .expect("disabling existing policy must succeed even when target is unavailable");
+    let listed_after_disable = match ctrl_rag.call(&AutoRagRpcReq::ListPolicies)? {
+        AutoRagRpcResp::Policies(p) => p,
+        other => panic!("unexpected autorag reply: {other:?}"),
+    };
+    assert_eq!(listed_after_disable.len(), 1);
+    assert!(!listed_after_disable[0].enabled);
+
+    let queue_before = match ctrl_rag.call(&AutoRagRpcReq::QueueStats)? {
+        AutoRagRpcResp::QueueStats(s) => s,
+        other => panic!("unexpected autorag queue stats: {other:?}"),
+    };
+    s3_objs.put_object_bytes(
+        kb_ds,
+        "docs/after-disable.md",
+        b"should not be indexed while policy is disabled",
+        ObjectCondition::Any,
+        &[],
+    )?;
+    let evt_after_disable = CloudEvent::new(
+        "evt-3way-2",
+        "gamja/gw-s3",
+        "io.gamja.storage.object.put",
+        1_700_000_002_000,
+        "kbase/docs/after-disable.md",
+        EventSeverity::Info,
+        json!({"bucket": "kbase", "key": "docs/after-disable.md", "dataset_id": kb_ds.0, "etag": "et-3way-2"}),
+    );
+    s3_rag.call(&AutoRagRpcReq::EnqueueEvent {
+        event: evt_after_disable,
+        dataset_hint_id: Some(kb_ds.0),
+    })?;
+    let drained = match ctrl_rag.call(&AutoRagRpcReq::DrainNow)? {
+        AutoRagRpcResp::Drained(n) => n,
+        other => panic!("unexpected autorag drain reply: {other:?}"),
+    };
+    assert_eq!(drained, 0);
+    let queue_after = match ctrl_rag.call(&AutoRagRpcReq::QueueStats)? {
+        AutoRagRpcResp::QueueStats(s) => s,
+        other => panic!("unexpected autorag queue stats: {other:?}"),
+    };
+    assert_eq!(queue_after.enqueued_total, queue_before.enqueued_total);
+    let status_after_disable = match ctrl_rag.call(&AutoRagRpcReq::GetStatus {
+        policy_id: "ctrl-rag-3way".into(),
+    })? {
+        AutoRagRpcResp::Status(Some(s)) => s,
+        other => panic!("unexpected autorag status: {other:?}"),
+    };
+    assert_eq!(status_after_disable.stats.indexed_objects, 1);
+    assert_eq!(
+        router
+            .get_item(&GetItemReq {
+                table_id: resolved.id,
+                key: TableKey {
+                    pk: KeyScalar::String(object_partition_key("kbase", "docs/after-disable.md")),
+                    sk: Some(KeyScalar::String(chunk_sort_key(0))),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })?
+            .item,
+        None
     );
 
     // 3. Real Projection SSOT across Controller mTLS <-> Console mTLS <-> GatewayNfs mTLS!
