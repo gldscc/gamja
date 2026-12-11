@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { validateBrowserFolderName } from '@/components/shared/browserFolderName';
 import { useToast } from '@/components/shared/notifications';
 import {
   AlertDialog,
@@ -55,6 +56,7 @@ export function FileActionDialogs({
   const [folderName, setFolderName] = React.useState('');
   const [renameValue, setRenameValue] = React.useState('');
   const [busy, setBusy] = React.useState(false);
+  const folder = validateBrowserFolderName(folderName);
 
   React.useEffect(() => {
     setRenameValue(renameTarget?.name ?? '');
@@ -62,13 +64,12 @@ export function FileActionDialogs({
 
   async function handleCreateFolder(event: React.FormEvent) {
     event.preventDefault();
-    if (!folderName.trim() || busy) return;
-    const clean = folderName.trim().replace(/^\/+|\/+$/g, '');
-    if (!clean || clean.includes('/')) {
+    if (folder.kind === 'empty' || busy) return;
+    if (folder.kind === 'invalid') {
       toast(t('files.folder_invalid', undefined, locale), 'error');
       return;
     }
-    const targetPath = dirPath ? `${dirPath}/${clean}` : clean;
+    const targetPath = dirPath ? `${dirPath}/${folder.name}` : folder.name;
     setBusy(true);
     try {
       await mkdir(selectedShareId, targetPath, csrfToken, 'files');
@@ -207,7 +208,7 @@ export function FileActionDialogs({
               <Button variant="secondary" onClick={() => onMkdirOpenChange(false)}>
                 {t('op.cancel', undefined, locale)}
               </Button>
-              <Button type="submit" variant="primary" disabled={busy || !folderName.trim()}>
+              <Button type="submit" variant="primary" disabled={busy || folder.kind === 'empty'}>
                 {t('user.create', undefined, locale)}
               </Button>
             </DialogFooter>
