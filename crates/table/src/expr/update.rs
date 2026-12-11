@@ -3,14 +3,14 @@
 pub use super::decimal::decimal_add;
 use super::{
     ast::{AttrPath, PathSegment, UpdatePlan, UpdateValueExpr},
-    eval::{apply_projection, apply_projection_refs, resolve_path},
+    eval::{SetPair, apply_projection, apply_projection_refs, resolve_path},
 };
 use contracts::table::{
-    AttributeValue, Item, KeySchema, MAX_ITEM_BYTES, ReturnValues, TableKey, cmp_number_str,
+    AttributeValue, Item, KeySchema, MAX_ITEM_BYTES, ReturnValues, TableKey,
     validate_item_with_limit,
 };
 use model::{Error, Result};
-use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// Applies a compiled `UpdatePlan` atomically against `current`, enforcing the default 400 KiB limit.
 pub fn apply_update(
@@ -285,91 +285,44 @@ fn compute_add_value(
     existing: Option<&AttributeValue>,
     delta: &AttributeValue,
 ) -> Result<AttributeValue> {
-    match (existing, delta) {
+    let sets = match (existing, delta) {
         (
             None,
             AttributeValue::N(_)
             | AttributeValue::Ss(_)
             | AttributeValue::Ns(_)
             | AttributeValue::Bs(_),
-        ) => Ok(delta.clone()),
+        ) => return Ok(delta.clone()),
         (Some(AttributeValue::N(cur)), AttributeValue::N(d)) => {
-            Ok(AttributeValue::N(decimal_add(cur, d, false)?))
+            return Ok(AttributeValue::N(decimal_add(cur, d, false)?));
         }
-        (Some(AttributeValue::Ss(cur)), AttributeValue::Ss(d)) => {
-            let mut merged = cur.clone();
-            for s in d {
-                if !merged.contains(s) {
-                    merged.push(s.clone());
-                }
-            }
-            Ok(AttributeValue::Ss(merged))
-        }
-        (Some(AttributeValue::Bs(cur)), AttributeValue::Bs(d)) => {
-            let mut merged = cur.clone();
-            for b in d {
-                if !merged.contains(b) {
-                    merged.push(b.clone());
-                }
-            }
-            Ok(AttributeValue::Bs(merged))
-        }
-        (Some(AttributeValue::Ns(cur)), AttributeValue::Ns(d)) => {
-            let mut merged = cur.clone();
-            for n in d {
-                let mut dup = false;
-                for existing_n in &merged {
-                    if cmp_number_str(existing_n, n)? == Ordering::Equal {
-                        dup = true;
-                        break;
-                    }
-                }
-                if !dup {
-                    merged.push(n.clone());
-                }
-            }
-            Ok(AttributeValue::Ns(merged))
-        }
-        _ => Err(Error::InvalidArgument(
+        (Some(cur), delta) => SetPair::new(cur, delta),
+        _ => None,
+    };
+    sets.ok_or_else(|| {
+        Error::InvalidArgument(
             "ADD is only supported for matching Number or Set attribute types".into(),
-        )),
-    }
+        )
+    })?
+    .union()
 }
 
 fn compute_delete_value(
     existing: Option<&AttributeValue>,
     subset: &AttributeValue,
 ) -> Result<Option<Option<AttributeValue>>> {
-    match (existing, subset) {
-        (None, AttributeValue::Ss(_) | AttributeValue::Ns(_) | AttributeValue::Bs(_)) => Ok(None),
-        (Some(AttributeValue::Ss(cur)), AttributeValue::Ss(sub)) => {
-            let next: Vec<String> = cur.iter().filter(|s| !sub.contains(s)).cloned().collect();
-            Ok(Some((!next.is_empty()).then_some(AttributeValue::Ss(next))))
+    let sets = match (existing, subset) {
+        (None, AttributeValue::Ss(_) | AttributeValue::Ns(_) | AttributeValue::Bs(_)) => {
+            return Ok(None);
         }
-        (Some(AttributeValue::Bs(cur)), AttributeValue::Bs(sub)) => {
-            let next: Vec<Vec<u8>> = cur.iter().filter(|b| !sub.contains(b)).cloned().collect();
-            Ok(Some((!next.is_empty()).then_some(AttributeValue::Bs(next))))
-        }
-        (Some(AttributeValue::Ns(cur)), AttributeValue::Ns(sub)) => {
-            let mut next = Vec::with_capacity(cur.len());
-            for elem in cur {
-                let mut remove = false;
-                for s in sub {
-                    if cmp_number_str(elem, s)? == Ordering::Equal {
-                        remove = true;
-                        break;
-                    }
-                }
-                if !remove {
-                    next.push(elem.clone());
-                }
-            }
-            Ok(Some((!next.is_empty()).then_some(AttributeValue::Ns(next))))
-        }
-        _ => Err(Error::InvalidArgument(
-            "DELETE is only supported for matching Set attribute types".into(),
-        )),
-    }
+        (Some(cur), subset) => SetPair::new(cur, subset),
+        _ => None,
+    };
+    sets.ok_or_else(|| {
+        Error::InvalidArgument("DELETE is only supported for matching Set attribute types".into())
+    })?
+    .difference()
+    .map(Some)
 }
 
 /// Mutations keyed by their original document paths. Compiled update paths are disjoint.
