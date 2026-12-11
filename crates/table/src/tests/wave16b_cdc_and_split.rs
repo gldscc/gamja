@@ -361,7 +361,9 @@ fn wave16b_zero_cdc_on_non_gsi_user_and_platform_tables_including_sync_gsi() -> 
     assert_eq!(count_prefix(&snap2, &keys::cdc_prefix(plat_tid)?)?, 0);
     assert_eq!(engine.table_metrics(plat_tid)?.cdc_events_pending, 0);
     assert_eq!(
-        GsiApplier::new(&engine).apply_local_gsi_batch(plat_tid, 32)?,
+        GsiApplier::new(&engine)
+            .apply_local_gsi_batch(plat_tid, 32)?
+            .applied,
         0
     );
     let q = engine.query(&QueryReq {
@@ -442,8 +444,8 @@ fn wave16b_gsi_cursor_and_time_retention_slab_reclaim() -> Result<()> {
 
     // GsiApplier materializes GSIs and advances its cursor WITHOUT starving external stream!
     let applier = GsiApplier::new(&engine);
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 3);
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 0);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 3);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 0);
     assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 3);
     let polled = engine.poll_cdc(&PollCdcReq {
         table_id: tid,
@@ -503,7 +505,7 @@ fn wave16b_gsi_cursor_and_time_retention_slab_reclaim() -> Result<()> {
     );
     clock_ms.fetch_add(CDC_STREAM_RETENTION_MS, Ordering::Relaxed);
     assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 0);
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 1);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 1);
     assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 1);
     assert_eq!(
         count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
@@ -812,7 +814,7 @@ fn wave16b_nonmonotonic_cdc_clock_regression_reclaims_expired_tail_behind_live_h
 
     // Advance mandatory GSI cursor across all 4 sequences.
     let applier = GsiApplier::new(&engine);
-    assert_eq!(applier.apply_local_gsi_batch(tid, 16)?, 4);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 16)?.applied, 4);
     assert_eq!(spy.total_live_refs(), 8); // 4 primary rows + 4 out-of-line CDC records.
 
     // At base_ms + retention, seq 2..=4 are expired while seq 1 is still live for 60s.

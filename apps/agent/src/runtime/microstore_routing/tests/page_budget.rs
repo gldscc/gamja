@@ -7,17 +7,28 @@ use contracts::{
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     table::*,
 };
+use gateway_kit::ShutdownSignal;
 use model::{Error, Result};
 use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter, approval::Runtime};
 use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer, ReplicaApplier, slab::SlabFabric};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use table::{
+    engine::{
+        TableEngine,
+        hybrid::codec::{SparseDocRecord, SparseIndexMeta},
+    },
     keys,
-    workers::{GsiApplier, TtlReaper},
+    workers::TtlReaper,
 };
 
 const GROUP: ReplicaGroupId = ReplicaGroupId([81; 16]);
 const BATCH: usize = 64;
+const GSI_ROWS: usize = 2 * BATCH;
+const LEGACY_INDEXES: [&str; 4] = ["terms-a", "terms-b", "terms-c", "terms-d"];
 
 struct Replica {
     router: Arc<MicroStoreRouter>,
@@ -114,6 +125,23 @@ impl Replica {
 
     fn snapshot(&self) -> Result<volume::Snapshot> {
         self.router.shard_by_id(3).unwrap().raw_store().snapshot()
+    }
+
+    fn commit_through(&self, order: u64) -> Result<()> {
+        let log = self.applier.replicated_log();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let signal = ShutdownSignal::new();
+        // The quorum can commit while the other peer is still appending the final entry.
+        while log.last_log()?.order < order {
+            assert!(
+                Instant::now() < deadline,
+                "replica {:?} did not receive order {order}",
+                self.id
+            );
+            signal.wait_timeout(Duration::from_millis(5));
+        }
+        log.commit_through(order)?;
+        Ok(())
     }
 }
 
@@ -236,7 +264,7 @@ fn seed_gsi(replica: &Replica, table_id: TableId) -> Result<usize> {
         })
         .collect();
     tables.create_table_with_id(&schema)?;
-    for start in (0..BATCH).step_by(16) {
+    for start in (0..GSI_ROWS).step_by(16) {
         let items = (start..start + 16)
             .map(|n| {
                 let mut row = item(&format!("row-{n:02}"), "ok");
@@ -253,7 +281,7 @@ fn seed_gsi(replica: &Replica, table_id: TableId) -> Result<usize> {
         );
     }
     let runtime = tables.engine_for_table(table_id)?;
-    let prefix = GsiApplier::new(runtime.engine()).apply_local_gsi_batch(table_id, BATCH)?;
+    let prefix = runtime.gsi_apply_step()?;
     assert!((1..BATCH).contains(&prefix));
     Ok(prefix)
 }
@@ -262,17 +290,11 @@ fn assert_gsi(replica: &Replica, table_id: TableId, count: usize) -> Result<()> 
     let snap = replica.snapshot()?;
     for (index, attr) in [("by-first", "first"), ("by-second", "second")] {
         let index_id = keys::deterministic_index_id(index);
-        assert_eq!(
-            snap.scan_prefix(
-                &keys::gsi_index_prefix(table_id, index_id)?,
-                None,
-                BATCH + 1
-            )?
-            .entries
-            .len(),
-            count,
-        );
-        for n in 0..BATCH {
+        let page =
+            snap.scan_prefix(&keys::gsi_index_prefix(table_id, index_id)?, None, GSI_ROWS)?;
+        assert_eq!(page.entries.len(), count);
+        assert!(page.next_cursor.is_none());
+        for n in 0..GSI_ROWS {
             let index_key = keys::gsi_key(
                 table_id,
                 index_id,
@@ -323,7 +345,121 @@ fn assert_ttl_drained(replica: &Replica, table_id: TableId) -> Result<()> {
     for prefix in [keys::row_prefix(table_id)?, keys::ttl_prefix(table_id)?] {
         assert!(snapshot.scan_prefix(&prefix, None, 1)?.entries.is_empty());
     }
-    assert_eq!(replica.fabric.cas_index().live_bytes(), 0);
+    let cas = replica.fabric.cas_index();
+    assert_eq!(cas.live_bytes(), 0);
+    for slab_id in replica.fabric.directory().list_slab_ids(None, usize::MAX) {
+        assert_eq!(cas.slab_live_extents(slab_id).unwrap_or(0), 0);
+    }
+    Ok(())
+}
+
+fn seed_legacy_sparse_ttl(replica: &Replica, table_id: TableId) -> Result<()> {
+    let shard = replica.router.shard_by_id(3).unwrap();
+    // Standalone writes reproduce the pre-guard state without relaxing replicated approval.
+    let engine = TableEngine::new(shard.raw_store(), replica.fabric.clone());
+    let mut schema = user_schema(table_id, "legacy-sparse-ttl");
+    schema.ttl = Some(TtlSpec {
+        attr_name: "expires".into(),
+        enabled: true,
+    });
+    schema.sparse_indexes = LEGACY_INDEXES
+        .into_iter()
+        .map(|name| SparseIndexSpec {
+            name: name.into(),
+            attribute: name.into(),
+            tokenizer: SparseTokenizerMode::PreTokenizedSparse,
+            metric: SparseMetric::DotProduct,
+        })
+        .collect();
+    engine.create_table(&schema)?;
+    let mut legacy = item("legacy", "ok");
+    legacy.insert("expires".into(), AttributeValue::N("99".into()));
+    for name in LEGACY_INDEXES {
+        legacy.insert(
+            name.into(),
+            AttributeValue::SparseVector(
+                (0..keys::SPARSE_EXTENT_BUCKETS)
+                    .map(|id| (id, 1.0))
+                    .collect(),
+            ),
+        );
+    }
+    let mut ordinary = item("ordinary", "ok");
+    ordinary.insert("expires".into(), AttributeValue::N("100".into()));
+    for row in [legacy, ordinary] {
+        engine.put_item(&PutItemReq {
+            table_id,
+            item: row,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+    }
+    assert_legacy_sparse_state(replica, table_id, 4, true)
+}
+
+fn assert_legacy_sparse_state(
+    replica: &Replica,
+    table_id: TableId,
+    remaining_indexes: usize,
+    ordinary_present: bool,
+) -> Result<()> {
+    let snapshot = replica.snapshot()?;
+    let legacy_present = remaining_indexes != 0;
+    for (pk, timestamp, present) in [
+        ("legacy", 99, legacy_present),
+        ("ordinary", 100, ordinary_present),
+    ] {
+        assert_eq!(
+            snapshot.get(&keys::row_key(table_id, &key(pk))?)?.is_some(),
+            present
+        );
+        assert_eq!(
+            snapshot
+                .get(&keys::ttl_key(table_id, timestamp, &key(pk))?)?
+                .is_some(),
+            present
+        );
+    }
+    let buckets = keys::SPARSE_EXTENT_BUCKETS as usize;
+    for (n, name) in LEGACY_INDEXES.into_iter().enumerate() {
+        let index = keys::deterministic_index_id(name);
+        let present = n >= LEGACY_INDEXES.len() - remaining_indexes;
+        assert_eq!(
+            snapshot
+                .scan_prefix(
+                    &keys::sparse_extent_index_prefix(table_id, index)?,
+                    None,
+                    buckets + 1
+                )?
+                .entries
+                .len(),
+            usize::from(present) * buckets,
+        );
+        let docs = snapshot.scan_prefix(&keys::sparse_doc_prefix(table_id, index)?, None, 2)?;
+        assert_eq!(docs.entries.len(), usize::from(present));
+        if let Some((_, doc)) = docs.entries.first() {
+            let doc = SparseDocRecord::decode(doc)?;
+            assert_eq!(
+                doc.term_ids,
+                (0..keys::SPARSE_EXTENT_BUCKETS).collect::<Vec<_>>()
+            );
+        }
+        let meta = snapshot
+            .get(&keys::sparse_meta_key(table_id, index)?)?
+            .expect("sparse metadata");
+        let meta = SparseIndexMeta::decode(&meta)?;
+        assert_eq!(meta.doc_count, u64::from(present));
+        assert_eq!(meta.total_doc_len, u64::from(present) * buckets as u64);
+    }
+    if !legacy_present {
+        for prefix in [
+            keys::doc_map_prefix(table_id)?,
+            keys::doc_key_prefix(table_id)?,
+        ] {
+            assert!(snapshot.scan_prefix(&prefix, None, 1)?.entries.is_empty());
+        }
+        assert_ttl_drained(replica, table_id)?;
+    }
     Ok(())
 }
 
@@ -333,6 +469,10 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
     let a = Replica::open(dir.path(), 1)?;
     let b = Replica::open(dir.path(), 2)?;
     let c = Replica::open(dir.path(), 3)?;
+    let legacy_id = a.table_id(4000)?;
+    for replica in [&a, &b, &c] {
+        seed_legacy_sparse_ttl(replica, legacy_id)?;
+    }
     b.router.set_all_follower_mode();
     c.router.set_all_follower_mode();
     let term = AuthorityTerm(1);
@@ -351,7 +491,7 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
     let baseline = mixed_batch(&a, batch_id)?;
     let order = primary.committed_order();
     for follower in [&b, &c] {
-        follower.applier.replicated_log().commit_through(order)?;
+        follower.commit_through(order)?;
     }
     for replica in [&a, &b, &c] {
         assert_mixed_log(replica, batch_id, baseline)?;
@@ -359,21 +499,39 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
     }
 
     reap_ttl(&a, ttl_id)?;
+    let tables = a.tables();
+    let runtime = tables.engine_for_table(legacy_id)?;
+    let before = a.root.last_order();
+    assert_eq!(
+        TtlReaper::new(runtime.engine()).reap_expired_once(legacy_id, 100, BATCH)?,
+        1
+    );
+    assert_eq!(a.root.last_order(), before + 2);
+    drop((runtime, tables));
     let prefix = seed_gsi(&a, gsi_id)?;
     let order = primary.committed_order();
     for follower in [&b, &c] {
-        follower.applier.replicated_log().commit_through(order)?;
+        follower.commit_through(order)?;
     }
     for replica in [&a, &b, &c] {
         assert_mixed_contents(replica, batch_id)?;
         assert_gsi(replica, gsi_id, prefix)?;
         assert_ttl_drained(replica, ttl_id)?;
+        assert_legacy_sparse_state(replica, legacy_id, 3, false)?;
     }
 
+    a_workers
+        .shutdown()
+        .expect("drain initial primary approvals");
     let (_, step_down_order) = primary.planned_step_down(term, Duration::from_secs(5))?;
     a.router.demote_all_shards_to_follower();
     primary.shutdown();
     let term = AuthorityTerm(2);
+    // Settle routed follower proofs before this shard switches to local approval publication.
+    let next_shard = b.router.shard_by_id(3).unwrap();
+    let next_runtime = next_shard.runtime();
+    while next_runtime.checkpoint(next_runtime.checkpoint_batch_limit())? > 0 {}
+    drop(next_shard);
     b.applier.promote_to_term(term, step_down_order)?;
     let promoted = b.applier.assume_leadership(
         QuorumConfig::new(GROUP, b.id, term),
@@ -383,18 +541,22 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
     let mut b_workers = b.start_workers()?;
     let tables = b.tables();
     let runtime = tables.engine_for_table(gsi_id)?;
-    let worker = GsiApplier::new(runtime.engine());
-    assert_eq!(worker.apply_local_gsi_batch(gsi_id, BATCH)?, BATCH - prefix);
-    assert_eq!(worker.apply_local_gsi_batch(gsi_id, BATCH)?, 0);
+    let batches = runtime.gsi_apply_single_wake()?;
+    assert!(batches.first().is_some_and(|n| (1..BATCH).contains(n)));
+    assert_eq!(batches.into_iter().sum::<usize>(), GSI_ROWS - prefix);
+    let reaper = TtlReaper::new(runtime.engine());
+    assert_eq!(reaper.reap_expired_once(legacy_id, 100, BATCH)?, 1);
+    assert_eq!(reaper.reap_expired_once(legacy_id, 100, BATCH)?, 0);
 
     let order = promoted.committed_order();
     for follower in [&a, &c] {
-        follower.applier.replicated_log().commit_through(order)?;
+        follower.commit_through(order)?;
     }
+    b_workers
+        .shutdown()
+        .expect("drain promoted primary approvals");
     b.router.demote_all_shards_to_follower();
     promoted.shutdown();
-    a_workers.shutdown()?;
-    b_workers.shutdown()?;
     drop((runtime, tables, primary, promoted, a, b, c));
 
     for n in 1..=3 {
@@ -404,8 +566,9 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
         reopened.root.project_through(order)?;
         assert_eq!(reopened.snapshot()?.generation(), generation);
         assert_mixed_contents(&reopened, batch_id)?;
-        assert_gsi(&reopened, gsi_id, BATCH)?;
+        assert_gsi(&reopened, gsi_id, GSI_ROWS)?;
         assert_ttl_drained(&reopened, ttl_id)?;
+        assert_legacy_sparse_state(&reopened, legacy_id, 0, false)?;
     }
     Ok(())
 }

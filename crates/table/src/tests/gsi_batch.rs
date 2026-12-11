@@ -279,7 +279,7 @@ fn apply_local_gsi_batch_commits_10_records_and_cursor_in_single_tx() -> Result<
 
     let applier = GsiApplier::new(&engine);
     bridge.reset();
-    let applied = applier.apply_local_gsi_batch(tid, 32)?;
+    let applied = applier.apply_local_gsi_batch(tid, 32)?.applied;
     assert_eq!(applied, 10);
     // Physical-cost proof: 1 single execute_write_tx instead of N + 1 (11).
     assert_eq!(bridge.counts(), (1, 1, 1));
@@ -305,7 +305,7 @@ fn apply_local_gsi_batch_commits_10_records_and_cursor_in_single_tx() -> Result<
 
     // Subsequent poll is a zero-commit no-op.
     bridge.reset();
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 0);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 0);
     assert_eq!(bridge.counts(), (0, 0, 0));
     Ok(())
 }
@@ -342,7 +342,7 @@ fn gsi_batch_replay_and_crash_recovery_idempotency() -> Result<()> {
         applier.apply_gsi_batch(&schema, &polled.records)?;
 
         // Recovery drain picks up from cursor = 0, converges idempotently, and advances the cursor.
-        assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 5);
+        assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 5);
     }
 
     // Reopen Store from disk to verify WAL/B+Tree durability across restart.
@@ -351,7 +351,7 @@ fn gsi_batch_replay_and_crash_recovery_idempotency() -> Result<()> {
     let reopened_applier = GsiApplier::new(&reopened_engine);
 
     assert_eq!(reopened_engine.table_metrics(tid)?.cdc_events_pending, 5);
-    assert_eq!(reopened_applier.apply_local_gsi_batch(tid, 32)?, 0);
+    assert_eq!(reopened_applier.apply_local_gsi_batch(tid, 32)?.applied, 0);
 
     let live = query_gsi(&reopened_engine, tid, "gsi_all", "tag", "live")?;
     assert_eq!(live.len(), 1);
@@ -411,7 +411,7 @@ fn cdc_retention_one_second_soak_survives_k4_restart_and_failover() -> Result<()
                 ),
             )?;
             let applier = GsiApplier::new(&eng);
-            assert_eq!(applier.apply_local_gsi_batch(tid, 4)?, 1);
+            assert_eq!(applier.apply_local_gsi_batch(tid, 4)?.applied, 1);
             assert!(applier.reclaim_expired_cdc(tid, 4)? <= 1);
             assert_eq!(eng.table_metrics(tid)?.cdc_events_pending, 1);
         }
@@ -437,7 +437,7 @@ fn cdc_retention_one_second_soak_survives_k4_restart_and_failover() -> Result<()
         assert_eq!(follower.poll_cdc(&req)?, expected);
         let eng = make_engine(primary);
         let applier = GsiApplier::new(&eng);
-        assert_eq!(applier.apply_local_gsi_batch(tid, 4)?, 0);
+        assert_eq!(applier.apply_local_gsi_batch(tid, 4)?.applied, 0);
         assert_eq!(applier.reclaim_expired_cdc(tid, 4)?, 1);
         assert!(follower.poll_cdc(&req)?.records.is_empty());
         eng.delete_table(tid)?;

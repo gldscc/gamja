@@ -22,6 +22,13 @@ use volume::AppendedPageBudgetExceeded;
 pub(super) const INVALID_CDC_SEQ: &str = "invalid cdc_seq metadata";
 pub(super) const INVALID_GSI_ACK: &str = "invalid gsi-applier CDC cursor";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GsiApplyStep {
+    pub applied: usize,
+    /// The durable cursor is behind the CDC watermark observed by this pass.
+    pub has_more: bool,
+}
+
 /// Ordered CDC outbox consumer and idempotent GSI applier. Cursor advancement never deletes records.
 pub struct GsiApplier<'a> {
     pub(super) engine: &'a TableEngine,
@@ -90,12 +97,17 @@ impl<'a> GsiApplier<'a> {
     /// Consumes up to `limit` unacknowledged GSI CDC records from `table_id`, invokes `apply`
     /// once with the polled batch, and advances the GSI cursor idempotently without starving
     /// external `PollCdcReq` stream consumers.
-    pub fn apply_cdc_batch<F>(&self, table_id: TableId, limit: usize, mut apply: F) -> Result<usize>
+    pub fn apply_cdc_batch<F>(
+        &self,
+        table_id: TableId,
+        limit: usize,
+        mut apply: F,
+    ) -> Result<GsiApplyStep>
     where
         F: FnMut(&[TableStreamRecord]) -> Result<()>,
     {
         if limit == 0 {
-            return Ok(0);
+            return Ok(GsiApplyStep::default());
         }
         let snap = self.engine.store.snapshot()?;
         let cur_ack = read_u64_meta_snap(&snap, table_id, GSI_CURSOR_META, INVALID_GSI_ACK)?;
@@ -108,12 +120,15 @@ impl<'a> GsiApplier<'a> {
             limit: limit.min(contracts::table::MAX_CDC_POLL_LIMIT),
         })?;
         if polled.records.is_empty() {
-            return Ok(0);
+            return Ok(GsiApplyStep::default());
         }
         let last_seq = polled.records.last().map_or(cur_ack, |r| r.sequence);
         apply(&polled.records)?;
         self.ack_gsi_cdc(table_id, last_seq)?;
-        Ok(polled.records.len())
+        Ok(GsiApplyStep {
+            applied: polled.records.len(),
+            has_more: last_seq < polled.high_watermark,
+        })
     }
 
     /// Atomically materializes all GSI entries across `records` into `volume::Store` in a
@@ -144,16 +159,17 @@ impl<'a> GsiApplier<'a> {
 
     /// Atomically materializes a prefix of local GSI updates and advances the durable cursor.
     /// CDC records are retained independently until the time-based reaper removes them.
-    pub fn apply_local_gsi_batch(&self, table_id: TableId, limit: usize) -> Result<usize> {
+    pub fn apply_local_gsi_batch(&self, table_id: TableId, limit: usize) -> Result<GsiApplyStep> {
         if limit == 0 {
-            return Ok(0);
+            return Ok(GsiApplyStep::default());
         }
         let schema = self.engine.get_table_schema(table_id)?;
         if !has_async_gsi(&schema) {
-            return Ok(0);
+            return Ok(GsiApplyStep::default());
         }
         let snap = self.engine.store.snapshot()?;
         let cur_ack = read_u64_meta_snap(&snap, table_id, GSI_CURSOR_META, INVALID_GSI_ACK)?;
+        let high_watermark = read_u64_meta_snap(&snap, table_id, b"cdc_seq", INVALID_CDC_SEQ)?;
         let records = scan_cdc_after_snap(
             &snap,
             self.engine.slab_port().as_ref(),
@@ -163,7 +179,7 @@ impl<'a> GsiApplier<'a> {
         )?;
         drop(snap);
         if records.is_empty() {
-            return Ok(0);
+            return Ok(GsiApplyStep::default());
         }
         let ack_key = keys::meta_key(table_id, GSI_CURSOR_META)?;
         let ctx = WriteContext {
@@ -172,7 +188,7 @@ impl<'a> GsiApplier<'a> {
         };
         self.engine.bridge.before_write(&ctx)?;
         let mut prefix_limit = records.len();
-        let applied = loop {
+        let step = loop {
             let attempt = self.engine.execute_write_tx(table_id, &ctx, |tx| {
                 let schema = self.engine.get_table_schema_for_write(tx, table_id)?;
                 let latest_ack = read_u64_meta_tx(tx, table_id, GSI_CURSOR_META, INVALID_GSI_ACK)?;
@@ -180,12 +196,18 @@ impl<'a> GsiApplier<'a> {
                 let pending = &records[first_unacked..];
                 let prefix = &pending[..pending.len().min(prefix_limit)];
                 let Some(last) = prefix.last() else {
-                    return Ok(0);
+                    return Ok(GsiApplyStep {
+                        applied: 0,
+                        has_more: latest_ack < high_watermark,
+                    });
                 };
                 let ops = collapse_gsi_ops(&schema, prefix)?;
                 apply_collapsed_gsi_ops_tx(tx, ops)?;
                 tx.put(&ack_key, &last.sequence.to_be_bytes())?;
-                Ok(prefix.len())
+                Ok(GsiApplyStep {
+                    applied: prefix.len(),
+                    has_more: last.sequence < high_watermark,
+                })
             });
             match attempt {
                 // The durability path checks the complete frame, including the cursor
@@ -199,12 +221,12 @@ impl<'a> GsiApplier<'a> {
                 result => break result?,
             }
         };
-        if applied > 0 {
+        if step.applied > 0 {
             self.engine
                 .bridge
                 .after_commit(&ctx, self.engine.store.generation()?)?;
         }
-        Ok(applied)
+        Ok(step)
     }
 
     /// Atomically applies a routed batch of [`GsiMutation`] puts/deletes onto this owning
