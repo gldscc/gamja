@@ -15,8 +15,12 @@ use crate::{
     keys,
 };
 use branch::{
-    View, is_main_latest_selector,
-    keys::{OVERLAY_TOMBSTONE, PIN, TS, branch_hist_key, branch_ts_key, encode_live_value},
+    BackfillOp, BackfillReport, BackfillStepReport, ChangePage, ChangeScanStats,
+    DEFAULT_BACKFILL_BATCH, DEFAULT_PRUNE_BATCH, View, is_main_latest_selector,
+    keys::{
+        HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, HistoryChangeKind, OVERLAY_TOMBSTONE, PIN, TS,
+        branch_hist_pair_keys, branch_ts_key, encode_live_value,
+    },
 };
 use contracts::{
     branch::{BranchId, BranchSelector},
@@ -61,21 +65,140 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
         let gen_num = self.execute_write_tx(TableId(0), &ctx, |tx| {
-            let gen_num = tx
+            let snap = tx
                 .snapshot_ref()
-                .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?
-                .generation();
+                .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+            let gen_num = snap.generation();
+            let stamp_marker = branch::should_stamp_ready_marker(snap)?;
             tx.put_branch_kv(
                 &branch_ts_key(timestamp_ms, gen_num),
                 &gen_num.to_be_bytes(),
             )?;
+            if stamp_marker {
+                tx.put_branch_kv(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE)?;
+            }
             Ok(gen_num)
         })?;
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
         Ok(gen_num)
     }
 
-    /// Stage COW pre-images into `wtx` for mutated `main` keys when active branches or timestamps exist.
+    /// Enumerate main-trunk keys modified strictly after `base_generation` via `\x82branch_hgen/`.
+    ///
+    /// Fails closed with retryable [`branch::BranchHistoryIndexPending`] until the history index
+    /// format marker is committed.
+    pub fn changed_since(
+        &self,
+        key_prefix: Option<&[u8]>,
+        base_generation: u64,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<ChangePage> {
+        let snap = self.store.snapshot()?;
+        branch::changed_since(&snap, key_prefix, base_generation, cursor, limit)
+    }
+
+    /// Identical to [`Self::changed_since`], also returning seek and index-key read counters.
+    pub fn changed_since_counted(
+        &self,
+        key_prefix: Option<&[u8]>,
+        base_generation: u64,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(ChangePage, ChangeScanStats)> {
+        let snap = self.store.snapshot()?;
+        branch::changed_since_counted(&snap, key_prefix, base_generation, cursor, limit)
+    }
+
+    /// Execute one bounded, crash-resumable backfill batch from `\x82branch_hist/` to
+    /// `\x82branch_hgen/` through this engine's [`contracts::storage::KvDurabilityPort`].
+    pub fn backfill_branch_history_index_step(
+        &self,
+        batch_limit: usize,
+    ) -> Result<BackfillStepReport> {
+        branch::backfill_history_index_step_with(&self.store, batch_limit, |ops| {
+            self.commit_branch_backfill_ops(ops)
+        })
+    }
+
+    /// Run resumable `\x82branch_hist/` -> `\x82branch_hgen/` backfill to completion.
+    pub fn backfill_branch_history_index(&self) -> Result<BackfillReport> {
+        branch::backfill_history_index_with(&self.store, DEFAULT_BACKFILL_BATCH, |ops| {
+            self.commit_branch_backfill_ops(ops)
+        })
+    }
+
+    /// Run open-time backfill only when pre-existing branch history or pins exist without the
+    /// ready marker, guaranteeing zero writes on unbranched or already-indexed stores.
+    pub(crate) fn backfill_branch_history_index_if_needed(&self) -> Result<()> {
+        let snap = self.store.snapshot()?;
+        if !branch::needs_history_index_backfill(&snap)? {
+            return Ok(());
+        }
+        drop(snap);
+        self.backfill_branch_history_index()?;
+        Ok(())
+    }
+
+    /// Atomically prune `\x82branch_hist/` and `\x82branch_hgen/` entries with
+    /// `write_gen <= max_gen_inclusive` (or all retained entries when `None`).
+    pub fn prune_branch_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
+        branch::prune_history_through_with(
+            &self.store,
+            max_gen_inclusive,
+            DEFAULT_PRUNE_BATCH,
+            |keys| self.commit_branch_delete_keys(keys),
+        )
+    }
+
+    /// Atomically prune unpinned `\x82branch_hist/` and `\x82branch_hgen/` entries.
+    pub fn prune_unpinned_branch_history(&self) -> Result<usize> {
+        branch::prune_unpinned_history_with(&self.store, DEFAULT_PRUNE_BATCH, |keys| {
+            self.commit_branch_delete_keys(keys)
+        })
+    }
+
+    fn commit_branch_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let ctx = WriteContext {
+            table_id: TableId(0),
+            kind: WriteOpKind::BranchHistoryIndex,
+        };
+        self.bridge.before_write(&ctx)?;
+        self.execute_write_tx(TableId(0), &ctx, |tx| {
+            for op in ops {
+                match op {
+                    BackfillOp::Put(k, v) => tx.put_branch_kv(k, v)?,
+                    BackfillOp::Delete(k) => tx.delete_branch_kv(k)?,
+                }
+            }
+            Ok(())
+        })?;
+        self.bridge.after_commit(&ctx, self.store.generation()?)
+    }
+
+    fn commit_branch_delete_keys(&self, keys_to_delete: &[Vec<u8>]) -> Result<()> {
+        if keys_to_delete.is_empty() {
+            return Ok(());
+        }
+        let ctx = WriteContext {
+            table_id: TableId(0),
+            kind: WriteOpKind::BranchHistoryIndex,
+        };
+        self.bridge.before_write(&ctx)?;
+        self.execute_write_tx(TableId(0), &ctx, |tx| {
+            for key in keys_to_delete {
+                tx.delete_branch_kv(key)?;
+            }
+            Ok(())
+        })?;
+        self.bridge.after_commit(&ctx, self.store.generation()?)
+    }
+
+    /// Stage COW pre-images and generation-ordered change index entries into `wtx` for mutated
+    /// `main` keys when active branches or timestamps exist.
     pub(crate) fn stage_main_preimages_if_branched(&self, wtx: &mut TableWriteTx) -> Result<()> {
         let Some(snap) = wtx.snapshot_ref() else {
             return Ok(());
@@ -84,13 +207,19 @@ impl TableEngine {
             return Ok(());
         }
         let snap_gen = snap.generation();
-        let mut keys_to_capture: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        for key in wtx.staged_table_keys() {
+        let stamp_marker = branch::should_stamp_ready_marker(snap)?;
+        let mut keys_to_capture: Vec<(Vec<u8>, Option<Vec<u8>>, HistoryChangeKind)> = Vec::new();
+        for (key, is_put) in wtx.staged_table_ops() {
             let encoded = match snap.get(key)? {
                 Some(v) => Some(encode_live_value(&v)?),
                 None => None,
             };
-            keys_to_capture.push((key.to_vec(), encoded));
+            let change = if is_put {
+                HistoryChangeKind::Put
+            } else {
+                HistoryChangeKind::Delete
+            };
+            keys_to_capture.push((key.to_vec(), encoded, change));
         }
         if keys_to_capture.is_empty() {
             return Ok(());
@@ -98,10 +227,14 @@ impl TableEngine {
         let now_ms = (self.now_ms)();
         let cur_gen = self.store.generation().unwrap_or(snap_gen).max(snap_gen);
         let write_gen = cur_gen.saturating_add(1);
-        for (k, encoded_opt) in &keys_to_capture {
-            let hk = branch_hist_key(k, write_gen)?;
+        for (k, encoded_opt, change) in &keys_to_capture {
+            let (hk, hgk) = branch_hist_pair_keys(k, write_gen)?;
             let val = encoded_opt.as_deref().unwrap_or(&[OVERLAY_TOMBSTONE]);
             wtx.put_branch_kv(&hk, val)?;
+            wtx.put_branch_kv(&hgk, &change.encode())?;
+        }
+        if stamp_marker {
+            wtx.put_branch_kv(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE)?;
         }
         wtx.put_branch_kv(&branch_ts_key(now_ms, write_gen), &write_gen.to_be_bytes())
     }

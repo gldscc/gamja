@@ -111,6 +111,7 @@ pub fn create_cow_branch(
         Some(pid) => read_branch_state_snap(&pre_snap, pid)?.last_overlay_gen,
         None => 0,
     };
+    let stamp_marker = branch::should_stamp_ready_marker(&pre_snap)?;
     drop(pre_snap);
 
     let meta = BranchRef {
@@ -135,21 +136,26 @@ pub fn create_cow_branch(
     let encoded_state = state.encode();
     let ts_key = bkeys::branch_ts_key(now, base_commit_seq);
     let base_be = base_commit_seq.to_be_bytes();
+    let main_last_be = base_main_write_gen.to_be_bytes();
 
     // Fail-closed: mark pin cache PRESENT before committing the pin key so no concurrent
     // main-trunk write can skip pre-image capture.
     let pin_cache = pin_cache_for_store(store.id());
     pin_cache.note_pin_created();
-    let res = store.commit_kv_ops(
-        &[
-            KvOp::Put(&meta_key, &encoded_meta),
-            KvOp::Put(&pin_key, &encoded_state),
-            KvOp::Put(&state_key, &encoded_state),
-            KvOp::Put(&ts_key, &base_be),
-            KvOp::Put(bkeys::MAIN_LAST_GEN, &base_main_write_gen.to_be_bytes()),
-        ],
-        DEFAULT_KV_COMMIT_TIMEOUT,
-    );
+    let mut ops = vec![
+        KvOp::Put(&meta_key, &encoded_meta),
+        KvOp::Put(&pin_key, &encoded_state),
+        KvOp::Put(&state_key, &encoded_state),
+        KvOp::Put(&ts_key, &base_be),
+        KvOp::Put(bkeys::MAIN_LAST_GEN, &main_last_be),
+    ];
+    if stamp_marker {
+        ops.push(KvOp::Put(
+            bkeys::HIST_GEN_MARKER,
+            &bkeys::HIST_GEN_MARKER_VALUE,
+        ));
+    }
+    let res = store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT);
     if let Err(err) = res {
         pin_cache.note_pin_deleted();
         return Err(err);
@@ -165,6 +171,7 @@ pub fn pin_time_travel_point(store: &Arc<Store>, pin_name: &str, commit_seq: u64
     let _store_guard = store_lock.lock();
     let pre_snap = store.snapshot()?;
     let main_last_gen = read_main_last_gen_snap(&pre_snap)?.max(commit_seq);
+    let stamp_marker = branch::should_stamp_ready_marker(&pre_snap)?;
     drop(pre_snap);
 
     let now = now_ms();
@@ -181,14 +188,18 @@ pub fn pin_time_travel_point(store: &Arc<Store>, pin_name: &str, commit_seq: u64
 
     let pin_cache = pin_cache_for_store(store.id());
     pin_cache.note_pin_created();
-    let res = store.commit_kv_ops(
-        &[
-            KvOp::Put(&pin_key, &encoded_state),
-            KvOp::Put(&ts_key, &seq_be),
-            KvOp::Put(bkeys::MAIN_LAST_GEN, &main_last_be),
-        ],
-        DEFAULT_KV_COMMIT_TIMEOUT,
-    );
+    let mut ops = vec![
+        KvOp::Put(&pin_key, &encoded_state),
+        KvOp::Put(&ts_key, &seq_be),
+        KvOp::Put(bkeys::MAIN_LAST_GEN, &main_last_be),
+    ];
+    if stamp_marker {
+        ops.push(KvOp::Put(
+            bkeys::HIST_GEN_MARKER,
+            &bkeys::HIST_GEN_MARKER_VALUE,
+        ));
+    }
+    let res = store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT);
     if let Err(err) = res {
         pin_cache.note_pin_deleted();
         return Err(err);
@@ -393,6 +404,8 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
     rdb_hist_prefix.extend_from_slice(bkeys::HIST);
     rdb_hist_prefix.extend_from_slice(RDB_NS_PREFIX);
 
+    let page_limit =
+        (store.limits().max_write_operations.saturating_sub(2) / 2).clamp(1, DELETE_BATCH_LIMIT);
     let mut total_pruned = 0usize;
     let mut cursor: Option<Vec<u8>> = None;
     loop {
@@ -405,7 +418,7 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
             }
             break;
         }
-        let page = snap.scan_prefix(&rdb_hist_prefix, cursor.as_deref(), DELETE_BATCH_LIMIT)?;
+        let page = snap.scan_prefix(&rdb_hist_prefix, cursor.as_deref(), page_limit)?;
         if page.entries.is_empty() {
             drop(page);
             drop(snap);
@@ -417,6 +430,7 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
         let page_len = page.entries.len();
         let next_cursor = page.entries.last().map(|(k, _)| k.clone());
         let mut del_keys: Vec<Vec<u8>> = Vec::new();
+        let mut pruned_in_page = 0usize;
         let mut freed_toast: Vec<ExtentPtr> = Vec::new();
         for (hk, hv) in &page.entries {
             let (user_key, write_gen) = bkeys::decode_branch_hist_key(hk)?;
@@ -431,6 +445,8 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
                     freed_toast.extend(collect_toast_ptrs_raw(raw)?);
                 }
                 del_keys.push(hk.clone());
+                del_keys.push(bkeys::branch_hist_gen_key(write_gen, user_key)?);
+                pruned_in_page += 1;
             }
         }
         drop(page);
@@ -458,10 +474,10 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
             if intent.is_some() {
                 let _ = drain_rdb_release_intents(store, slab)?;
             }
-            total_pruned += del_keys.len();
+            total_pruned += pruned_in_page;
         }
         cursor = next_cursor;
-        if page_len < DELETE_BATCH_LIMIT {
+        if page_len < page_limit {
             if min_pin.is_none() {
                 prune_branch_ts_if_no_history(store)?;
             }

@@ -3,7 +3,7 @@
 
 use super::catalog::{
     BranchPinPresenceCache, has_active_child_branch_snap, read_internal_state_snap,
-    read_main_last_write_gen_snap, record_main_preimage_op,
+    read_main_last_write_gen_snap, record_main_preimage_ops,
 };
 use crate::branch::commit::{
     OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay, lock_two_overlays,
@@ -11,7 +11,7 @@ use crate::branch::commit::{
 use branch::{
     codec::{State, encode_ref},
     iter::{RangeScanner, ScanRange},
-    keys::{self, OverlayEntry},
+    keys::{self, HistoryChangeKind, OverlayEntry},
     view::{get_branch_from_snapshot, read_base_at},
 };
 use contracts::branch::{
@@ -366,9 +366,15 @@ fn apply_merge_to_main_ops(
     let mut merged_keys = 0u64;
     let mut deleted_keys = 0u64;
     let pinned = pin_cache.has_any_pins_snap(snap)?;
+    let stamp_marker = pinned && branch::should_stamp_ready_marker(snap)?;
     for (uk, val_opt) in source_entries {
         if pinned {
-            ops.push(record_main_preimage_op(snap, uk, write_gen)?);
+            let change = if val_opt.is_some() {
+                HistoryChangeKind::Put
+            } else {
+                HistoryChangeKind::Delete
+            };
+            ops.extend(record_main_preimage_ops(snap, uk, write_gen, change)?);
         }
         match val_opt {
             Some(val) => {
@@ -380,6 +386,12 @@ fn apply_merge_to_main_ops(
                 deleted_keys = deleted_keys.saturating_add(1);
             }
         }
+    }
+    if stamp_marker {
+        ops.push(OwnedKvOp::Put(
+            keys::HIST_GEN_MARKER.to_vec(),
+            keys::HIST_GEN_MARKER_VALUE.to_vec(),
+        ));
     }
     ops.push(OwnedKvOp::Put(
         keys::MAIN_LAST_GEN.to_vec(),

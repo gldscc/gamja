@@ -296,30 +296,36 @@ fn delete_main_prefix_and_toast(
         }
     }
 
-    // Also delete any `\x82branch_hist/<prefix>*` entries if unpinned.
+    // Also delete any `\x82branch_hist/<prefix>*` and matching `\x82branch_hgen/` entries if unpinned.
     let mut hist_prefix = Vec::with_capacity(bkeys::HIST.len() + prefix.len());
     hist_prefix.extend_from_slice(bkeys::HIST);
     hist_prefix.extend_from_slice(prefix);
+    let hist_page_limit = (store.limits().max_write_operations / 2).clamp(1, RECLAIM_BATCH_LIMIT);
     loop {
         let snap = store.snapshot().map_err(RdbError::from_model_error)?;
         if !snap.may_contain_prefix(&hist_prefix) {
             break;
         }
         let page = snap
-            .scan_prefix(&hist_prefix, None, RECLAIM_BATCH_LIMIT)
+            .scan_prefix(&hist_prefix, None, hist_page_limit)
             .map_err(RdbError::from_model_error)?;
         if page.entries.is_empty() {
             break;
         }
-        let mut del_keys: Vec<Vec<u8>> = Vec::with_capacity(page.entries.len());
+        let mut del_keys: Vec<Vec<u8>> = Vec::with_capacity(page.entries.len() * 2);
         let mut freed_toast: Vec<ExtentPtr> = Vec::new();
         for (hk, hv) in &page.entries {
-            if let Ok((uk, _)) = bkeys::decode_branch_hist_key(hk)
-                && is_rdb_row_key(uk)
-                && let Ok(bkeys::OverlayEntry::Live(raw)) = bkeys::decode_overlay_value(hv)
-            {
-                freed_toast
-                    .extend(collect_toast_ptrs_raw(raw).map_err(RdbError::from_model_error)?);
+            if let Ok((uk, write_gen)) = bkeys::decode_branch_hist_key(hk) {
+                if is_rdb_row_key(uk)
+                    && let Ok(bkeys::OverlayEntry::Live(raw)) = bkeys::decode_overlay_value(hv)
+                {
+                    freed_toast
+                        .extend(collect_toast_ptrs_raw(raw).map_err(RdbError::from_model_error)?);
+                }
+                del_keys.push(
+                    bkeys::branch_hist_gen_key(write_gen, uk)
+                        .map_err(RdbError::from_model_error)?,
+                );
             }
             del_keys.push(hk.clone());
         }

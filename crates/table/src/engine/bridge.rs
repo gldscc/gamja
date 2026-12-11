@@ -23,6 +23,7 @@ pub enum WriteOpKind {
     SplitImport,
     SplitSeal,
     BranchTimestamp,
+    BranchHistoryIndex,
     AutoRagMeta,
 }
 

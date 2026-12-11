@@ -133,7 +133,7 @@ impl TableEngine {
         let vector_perf = Arc::clone(cold_runtime.perf());
         #[cfg(test)]
         let spfresh_indexes = Arc::clone(vector_registry.spfresh_indexes());
-        Self {
+        let engine = Self {
             store,
             bridge,
             default_partition_id: PartitionId(1),
@@ -151,7 +151,9 @@ impl TableEngine {
             schema_fences: Arc::from([]),
             #[cfg(test)]
             spfresh_indexes,
-        }
+        };
+        let _ = engine.backfill_branch_history_index_if_needed();
+        engine
     }
 
     /// Returns a cloned handle that enforces the given `(TableId, incarnation_fingerprint)`

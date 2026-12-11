@@ -362,6 +362,7 @@ async fn main_writes_zero_history_keys_when_zero_branches_active() {
         .unwrap();
     assert_eq!(f.slab.live_refs(), 1);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::TS), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::PIN), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::OVERLAY), 0);
@@ -375,6 +376,7 @@ async fn main_writes_zero_history_keys_when_zero_branches_active() {
     assert_eq!(f.slab.dead_count(), 0);
     assert!(report.compacted_slabs >= 2);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::TS), 0);
 }
 
@@ -487,6 +489,7 @@ async fn branched_toast_survives_main_update_delete_and_slab_compact_then_reclai
         "only main's live row 1 TOAST remains"
     );
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::TS), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::PIN), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::OVERLAY), 0);
@@ -761,6 +764,7 @@ async fn ddl_truncate_and_drop_table_preserve_active_branch_toast_until_branch_d
         .unwrap();
     let _ = f.slab.compact().unwrap();
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
+    assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::PIN), 0);
     assert_eq!(f.slab.live_refs(), 0);
 }

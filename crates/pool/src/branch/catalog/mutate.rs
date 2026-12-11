@@ -13,9 +13,10 @@ use crate::{
     },
 };
 use branch::{
-    MAX_BRANCH_DEPTH,
+    BackfillOp, BackfillReport, BackfillStepReport, ChangePage, ChangeScanStats,
+    DEFAULT_BACKFILL_BATCH, DEFAULT_PRUNE_BATCH, MAX_BRANCH_DEPTH,
     codec::{State, decode_ref, encode_ref},
-    keys,
+    keys::{self, HistoryChangeKind},
     view::{get_branch_from_snapshot, resolve_as_of_snapshot},
 };
 use contracts::branch::{
@@ -28,24 +29,34 @@ use volume::{Snapshot, Transaction};
 impl BranchStore {
     /// Record a timestamp-to-generation index entry for `AsOfPoint::TimestampMs` time-travel.
     pub fn record_timestamp(&self, timestamp_ms: u64) -> Result<u64> {
+        let _catalog_guard = lock_catalog();
         let snap = self.store.snapshot()?;
         let gen_num = snap.generation();
+        let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
         drop(snap);
-        let ops = [OwnedKvOp::Put(
+        let mut ops = Vec::with_capacity(2);
+        ops.push(OwnedKvOp::Put(
             keys::branch_ts_key(timestamp_ms, gen_num).to_vec(),
             gen_num.to_be_bytes().to_vec(),
-        )];
+        ));
+        if stamp_marker {
+            ops.push(OwnedKvOp::Put(
+                keys::HIST_GEN_MARKER.to_vec(),
+                keys::HIST_GEN_MARKER_VALUE.to_vec(),
+            ));
+        }
         commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
         Ok(gen_num)
     }
 
-    /// Write a key on `main`, saving a COW pre-image in `\x82branch_hist/` whenever active
-    /// branch pins exist so pinned branches and `as_of` time-travel survive mutations and reopen.
+    /// Write a key on `main`, saving a COW pre-image in `\x82branch_hist/` and a generation-ordered
+    /// change entry in `\x82branch_hgen/` in the exact same atomic batch.
     pub fn put_main(&self, key: &[u8], value: &[u8]) -> Result<u64> {
         self.mutate_main(key, Some(value))
     }
 
-    /// Delete a key on `main`, saving a COW pre-image in `\x82branch_hist/`.
+    /// Delete a key on `main`, saving a COW pre-image in `\x82branch_hist/` and a generation-ordered
+    /// change entry in `\x82branch_hgen/` in the exact same atomic batch.
     pub fn delete_main(&self, key: &[u8]) -> Result<u64> {
         self.mutate_main(key, None)
     }
@@ -65,8 +76,14 @@ impl BranchStore {
         let _catalog_guard = lock_catalog();
         let snap = self.store.snapshot()?;
         let write_gen = snap.generation().saturating_add(1);
-        let mut ops = Vec::with_capacity(4);
-        ops.push(record_main_preimage_op(&snap, key, write_gen)?);
+        let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
+        let change = if value.is_some() {
+            HistoryChangeKind::Put
+        } else {
+            HistoryChangeKind::Delete
+        };
+        let mut ops = Vec::with_capacity(6);
+        ops.extend(record_main_preimage_ops(&snap, key, write_gen, change)?);
         ops.push(OwnedKvOp::Put(
             keys::MAIN_LAST_GEN.to_vec(),
             write_gen.to_be_bytes().to_vec(),
@@ -75,6 +92,12 @@ impl BranchStore {
             keys::branch_ts_key(now_ms, write_gen).to_vec(),
             write_gen.to_be_bytes().to_vec(),
         ));
+        if stamp_marker {
+            ops.push(OwnedKvOp::Put(
+                keys::HIST_GEN_MARKER.to_vec(),
+                keys::HIST_GEN_MARKER_VALUE.to_vec(),
+            ));
+        }
         match value {
             Some(val) => ops.push(OwnedKvOp::Put(key.to_vec(), val.to_vec())),
             None => ops.push(OwnedKvOp::Delete(key.to_vec())),
@@ -118,6 +141,7 @@ impl BranchStore {
             _ => now_ms,
         };
         let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
+        let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
         drop(snap);
 
         let branch_ref = BranchRef {
@@ -137,18 +161,26 @@ impl BranchStore {
             last_overlay_gen: 0,
         };
         let encoded_state = state.encode().to_vec();
-        let ops = [
-            OwnedKvOp::Put(meta_key, encoded_ref),
-            OwnedKvOp::Put(
-                keys::branch_pin_key(base_generation, &req.branch_id),
-                encoded_state.clone(),
-            ),
-            OwnedKvOp::Put(keys::branch_state_key(&req.branch_id), encoded_state),
-            OwnedKvOp::Put(
-                keys::branch_ts_key(now_ms, base_generation).to_vec(),
-                base_generation.to_be_bytes().to_vec(),
-            ),
-        ];
+        let mut ops = Vec::with_capacity(5);
+        ops.push(OwnedKvOp::Put(meta_key, encoded_ref));
+        ops.push(OwnedKvOp::Put(
+            keys::branch_pin_key(base_generation, &req.branch_id),
+            encoded_state.clone(),
+        ));
+        ops.push(OwnedKvOp::Put(
+            keys::branch_state_key(&req.branch_id),
+            encoded_state,
+        ));
+        ops.push(OwnedKvOp::Put(
+            keys::branch_ts_key(now_ms, base_generation).to_vec(),
+            base_generation.to_be_bytes().to_vec(),
+        ));
+        if stamp_marker {
+            ops.push(OwnedKvOp::Put(
+                keys::HIST_GEN_MARKER.to_vec(),
+                keys::HIST_GEN_MARKER_VALUE.to_vec(),
+            ));
+        }
 
         // Write-through fail-closed transition BEFORE committing the pin transaction so no
         // concurrent or subsequent block write can ever observe stale `ABSENT`.
@@ -307,6 +339,107 @@ impl BranchStore {
         )
     }
 
+    /// Enumerate main-trunk keys changed strictly after `base_generation` via `\x82branch_hgen/`.
+    ///
+    /// Fails closed with retryable [`branch::BranchHistoryIndexPending`] until the format marker
+    /// is committed.
+    pub fn changed_since(
+        &self,
+        key_prefix: Option<&[u8]>,
+        base_generation: u64,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<ChangePage> {
+        let snap = self.store.snapshot()?;
+        branch::changed_since(&snap, key_prefix, base_generation, cursor, limit)
+    }
+
+    /// Identical to [`Self::changed_since`], also returning seek and index-key read counters.
+    pub fn changed_since_counted(
+        &self,
+        key_prefix: Option<&[u8]>,
+        base_generation: u64,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(ChangePage, ChangeScanStats)> {
+        let snap = self.store.snapshot()?;
+        branch::changed_since_counted(&snap, key_prefix, base_generation, cursor, limit)
+    }
+
+    /// Execute one bounded, crash-resumable backfill batch from `\x82branch_hist/` to
+    /// `\x82branch_hgen/` through this store's [`contracts::storage::KvDurabilityPort`].
+    pub fn backfill_history_index_step(&self, batch_limit: usize) -> Result<BackfillStepReport> {
+        let _catalog_guard = lock_catalog();
+        branch::backfill_history_index_step_with(&self.store, batch_limit, |ops| {
+            self.commit_backfill_ops(ops)
+        })
+    }
+
+    /// Run resumable `\x82branch_hist/` -> `\x82branch_hgen/` backfill to completion.
+    pub fn backfill_history_index(&self) -> Result<BackfillReport> {
+        let _catalog_guard = lock_catalog();
+        branch::backfill_history_index_with(&self.store, DEFAULT_BACKFILL_BATCH, |ops| {
+            self.commit_backfill_ops(ops)
+        })
+    }
+
+    /// Run open-time backfill only when pre-existing history or branch/timestamp metadata exists
+    /// without the ready marker, guaranteeing zero writes on unbranched stores.
+    pub fn backfill_history_index_if_needed(&self) -> Result<()> {
+        let snap = self.store.snapshot()?;
+        if !branch::needs_history_index_backfill(&snap)? {
+            return Ok(());
+        }
+        drop(snap);
+        self.backfill_history_index()?;
+        Ok(())
+    }
+
+    /// Atomically prune `\x82branch_hist/` and `\x82branch_hgen/` entries with
+    /// `write_gen <= max_gen_inclusive` (or all retained history when `None`).
+    pub fn prune_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
+        let _catalog_guard = lock_catalog();
+        branch::prune_history_through_with(
+            &self.store,
+            max_gen_inclusive,
+            DEFAULT_PRUNE_BATCH,
+            |keys_to_del| self.commit_delete_keys(keys_to_del),
+        )
+    }
+
+    /// Atomically prune unpinned `\x82branch_hist/` and `\x82branch_hgen/` entries.
+    pub fn prune_unpinned_history(&self) -> Result<usize> {
+        let _catalog_guard = lock_catalog();
+        branch::prune_unpinned_history_with(&self.store, DEFAULT_PRUNE_BATCH, |keys_to_del| {
+            self.commit_delete_keys(keys_to_del)
+        })
+    }
+
+    fn commit_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let owned: Vec<OwnedKvOp> = ops
+            .iter()
+            .map(|op| match op {
+                BackfillOp::Put(k, v) => OwnedKvOp::Put(k.clone(), v.clone()),
+                BackfillOp::Delete(k) => OwnedKvOp::Delete(k.clone()),
+            })
+            .collect();
+        commit_branch_ops(&self.store, self.bridge(), &owned, false)
+    }
+
+    fn commit_delete_keys(&self, keys_to_del: &[Vec<u8>]) -> Result<()> {
+        if keys_to_del.is_empty() {
+            return Ok(());
+        }
+        let owned: Vec<OwnedKvOp> = keys_to_del
+            .iter()
+            .map(|k| OwnedKvOp::Delete(k.clone()))
+            .collect();
+        commit_branch_ops(&self.store, self.bridge(), &owned, false)
+    }
+
     fn delete_prefix_batches(&self, prefix: &[u8]) -> Result<()> {
         let batch_limit = self
             .store
@@ -338,28 +471,34 @@ pub(crate) fn record_main_preimage(
     tx: &mut Transaction<'_>,
     user_key: &[u8],
     write_gen: u64,
+    change: HistoryChangeKind,
 ) -> Result<()> {
     let old = tx.get(user_key)?;
     let encoded = match old {
         Some(bytes) => keys::encode_live_value(&bytes)?,
         None => keys::encode_tombstone().to_vec(),
     };
-    let hist_key = keys::branch_hist_key(user_key, write_gen)?;
-    tx.put(&hist_key, &encoded)
+    let (hist_key, hist_gen_key) = keys::branch_hist_pair_keys(user_key, write_gen)?;
+    tx.put(&hist_key, &encoded)?;
+    tx.put(&hist_gen_key, &change.encode())
 }
 
-pub(crate) fn record_main_preimage_op(
+pub(crate) fn record_main_preimage_ops(
     snap: &Snapshot,
     user_key: &[u8],
     write_gen: u64,
-) -> Result<OwnedKvOp> {
+    change: HistoryChangeKind,
+) -> Result<[OwnedKvOp; 2]> {
     let old = snap.get(user_key)?;
     let encoded = match old {
         Some(bytes) => keys::encode_live_value(&bytes)?,
         None => keys::encode_tombstone().to_vec(),
     };
-    let hist_key = keys::branch_hist_key(user_key, write_gen)?;
-    Ok(OwnedKvOp::Put(hist_key, encoded))
+    let (hist_key, hist_gen_key) = keys::branch_hist_pair_keys(user_key, write_gen)?;
+    Ok([
+        OwnedKvOp::Put(hist_key, encoded),
+        OwnedKvOp::Put(hist_gen_key, change.encode().to_vec()),
+    ])
 }
 
 fn validate_parent_chain_in_snap(

@@ -151,7 +151,12 @@ impl BlockOwner for NativeBlockShard {
                     let first = offset / SECTOR_BYTES as u64;
                     for (index, sector) in input.as_chunks::<SECTOR_BYTES>().0.iter().enumerate() {
                         let key = scope.sector(first + index as u64);
-                        crate::branch::record_main_preimage(tx, &key, write_gen)?;
+                        let change = if is_zero_sector(sector) {
+                            branch::keys::HistoryChangeKind::Delete
+                        } else {
+                            branch::keys::HistoryChangeKind::Put
+                        };
+                        crate::branch::record_main_preimage(tx, &key, write_gen, change)?;
                         write_sector(tx, &key, sector)?;
                     }
                     Ok(())
@@ -182,7 +187,12 @@ impl BlockOwner for NativeBlockShard {
                     let first = offset / SECTOR_BYTES as u64;
                     for sector in first..first + (bytes / SECTOR_BYTES) as u64 {
                         let key = scope.sector(sector);
-                        crate::branch::record_main_preimage(tx, &key, write_gen)?;
+                        crate::branch::record_main_preimage(
+                            tx,
+                            &key,
+                            write_gen,
+                            branch::keys::HistoryChangeKind::Delete,
+                        )?;
                         tx.delete(&key)?;
                     }
                     Ok(())
@@ -308,7 +318,7 @@ fn read_multi_sector(
     Ok(())
 }
 
-fn is_zero_sector(sector: &[u8]) -> bool {
+pub(super) fn is_zero_sector(sector: &[u8]) -> bool {
     let (words, tail) = sector.as_chunks::<8>();
     words.iter().all(|&word| u64::from_ne_bytes(word) == 0) && tail.iter().all(|&byte| byte == 0)
 }

@@ -6,7 +6,7 @@ mod pin_cache;
 mod query;
 
 pub(crate) use mutate::record_main_preimage;
-pub(crate) use mutate::record_main_preimage_op;
+pub(crate) use mutate::record_main_preimage_ops;
 pub(crate) use pin_cache::{
     BranchPinPresenceCache, for_store as pin_cache_for_store,
     has_any_pins_cached_tx as has_any_branch_pins_cached_tx,
@@ -52,23 +52,27 @@ impl BranchStore {
     /// Open a branch store with an explicit [`KvDurabilityPort`].
     pub fn with_bridge(store: Arc<Store>, bridge: Arc<dyn KvDurabilityPort>) -> Self {
         let pin_cache = pin_cache::for_store(store.id());
-        Self {
+        let this = Self {
             store,
             pin_cache,
             bridge,
             clock_ms: Arc::new(now_ms),
-        }
+        };
+        let _ = this.backfill_history_index_if_needed();
+        this
     }
 
     /// Open a branch store with an explicit deterministic millisecond clock (useful for tests).
     pub fn with_clock(store: Arc<Store>, clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         let pin_cache = pin_cache::for_store(store.id());
-        Self {
+        let this = Self {
             store,
             pin_cache,
             bridge: Arc::new(NoopKvDurabilityPort),
             clock_ms,
-        }
+        };
+        let _ = this.backfill_history_index_if_needed();
+        this
     }
 
     /// Attach a [`KvDurabilityPort`] (builder-style).

@@ -243,6 +243,12 @@ impl TableWriteTx {
         self.stage_validated_put(key, value, validate_branch_key)
     }
 
+    pub(crate) fn delete_branch_kv(&mut self, key: &[u8]) -> Result<()> {
+        validate_branch_key(key)?;
+        self.stage_entry(key, StagedValue::Delete);
+        Ok(())
+    }
+
     pub(crate) fn put_auto_rag_kv(&mut self, key: &[u8], value: Vec<u8>) -> Result<()> {
         self.stage_validated_put(key, value, validate_auto_rag_key)
     }
@@ -351,12 +357,12 @@ impl TableWriteTx {
         self.snapshot.take();
     }
 
-    /// Iterates staged `\x82tbl/` keys without allocating an intermediate mutation `Vec`.
-    pub(crate) fn staged_table_keys(&self) -> impl Iterator<Item = &[u8]> {
+    /// Iterates staged `\x82tbl/` mutations (`(key, is_put)`) without allocating an intermediate `Vec`.
+    pub(crate) fn staged_table_ops(&self) -> impl Iterator<Item = (&[u8], bool)> {
         self.staged
-            .keys()
-            .map(Vec::as_slice)
-            .filter(|k| k.starts_with(TABLE_KEY_PREFIX))
+            .iter()
+            .filter(|(k, _)| k.starts_with(TABLE_KEY_PREFIX))
+            .map(|(k, v)| (k.as_slice(), matches!(v, StagedValue::Put(_))))
     }
 }
 

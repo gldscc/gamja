@@ -1,7 +1,7 @@
 //! Writer-acquisition sector pairing for `ReadySectorPairing::AtWriter`.
 use super::{
     Access, NativeBlockShard, SECTOR_BYTES, Scope, Transaction, WRITE_WAIT, checked_end,
-    io::{load_state_from_snapshot, sector_kv_op},
+    io::{is_zero_sector, load_state_from_snapshot, sector_kv_op},
     write_sector,
 };
 use contracts::block::{BufferedSectorWrite, VolumeId, shared_approval_error};
@@ -299,6 +299,11 @@ fn stage_sector(
 ) -> Result<()> {
     owner.record_access(write.access, write.offset, SECTOR_BYTES);
     let key = scope.sector(write.offset / SECTOR_BYTES as u64);
-    crate::branch::record_main_preimage(tx, &key, preimage_gen)?;
+    let change = if is_zero_sector(sector) {
+        branch::keys::HistoryChangeKind::Delete
+    } else {
+        branch::keys::HistoryChangeKind::Put
+    };
+    crate::branch::record_main_preimage(tx, &key, preimage_gen, change)?;
     write_sector(tx, &key, sector)
 }

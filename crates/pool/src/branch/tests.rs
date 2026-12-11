@@ -2334,3 +2334,77 @@ fn fast_forward_ignores_nul_prefix_colliding_history_keys_and_keeps_exact_confli
     assert_eq!(branches.get_branch(&b_pin)?.status, BranchStatus::Active);
     Ok(())
 }
+
+#[test]
+fn branch_store_history_index_tracks_drift_gc_and_open_backfill() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("branch-hgen.img"), 64 << 20);
+    let branches = BranchStore::new(Arc::clone(&store));
+
+    // Fresh store without branches/history: zero open writes.
+    assert!(!branch::is_history_index_ready(&store.snapshot()?)?);
+
+    let b1 = BranchId::parse("feature/hgen")?;
+    let bref = branches.create_branch(&CreateBranchReq {
+        branch_id: b1.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns1".into()),
+        as_of: Some(AsOfPoint::Latest),
+    })?;
+    assert!(branch::is_history_index_ready(&store.snapshot()?)?);
+
+    let g1 = branches.put_main(b"ns1/a", b"v1")?;
+    let g2 = branches.put_main(b"ns1/b", b"v2")?;
+    let g3 = branches.delete_main(b"ns1/a")?;
+    assert!(g1 > bref.base_generation && g2 > g1 && g3 > g2);
+
+    let (page, stats) = branches.changed_since_counted(None, bref.base_generation, None, 32)?;
+    assert_eq!(stats.seeks, 1);
+    assert_eq!(stats.index_keys_read, 3);
+    assert_eq!(page.keys.len(), 3);
+    assert_eq!(page.keys[0].key, b"ns1/a");
+    assert_eq!(page.keys[0].change, branch::keys::HistoryChangeKind::Put);
+    assert_eq!(page.keys[1].key, b"ns1/b");
+    assert_eq!(page.keys[1].change, branch::keys::HistoryChangeKind::Put);
+    assert_eq!(page.keys[2].key, b"ns1/a");
+    assert_eq!(page.keys[2].change, branch::keys::HistoryChangeKind::Delete);
+
+    // Delete branch and prune unpinned history: both HIST and HIST_GEN drop to zero.
+    branches.delete_branch(&DeleteBranchReq { branch_id: b1 })?;
+    let pruned = branches.prune_unpinned_history()?;
+    assert_eq!(pruned, 3);
+    let snap = store.snapshot()?;
+    assert!(
+        !snap.may_contain_prefix(branch::keys::HIST)
+            || snap
+                .scan_prefix(branch::keys::HIST, None, 1)?
+                .entries
+                .is_empty()
+    );
+    assert!(
+        !snap.may_contain_prefix(branch::keys::HIST_GEN)
+            || snap
+                .scan_prefix(branch::keys::HIST_GEN, None, 1)?
+                .entries
+                .is_empty()
+    );
+    drop(snap);
+
+    // Simulate legacy pre-existing `_hist` without marker: opening BranchStore backfills automatically.
+    let hk = branch::keys::branch_hist_key(b"ns1/legacy", 55)?;
+    store.commit_kv_ops(
+        &[
+            volume::KvOp::Delete(branch::keys::HIST_GEN_MARKER),
+            volume::KvOp::Put(&hk, &[branch::keys::OVERLAY_TOMBSTONE]),
+            volume::KvOp::Put(b"ns1/legacy", b"live-val"),
+        ],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    let reopened = BranchStore::new(Arc::clone(&store));
+    let drift = reopened.changed_since(Some(b"ns1/"), 0, None, 16)?;
+    assert_eq!(drift.keys.len(), 1);
+    assert_eq!(drift.keys[0].generation, 55);
+    assert_eq!(drift.keys[0].key, b"ns1/legacy");
+    assert_eq!(drift.keys[0].change, branch::keys::HistoryChangeKind::Put);
+    Ok(())
+}
