@@ -340,9 +340,9 @@ fn collect_manifest_ptrs(
     let (mut position, mut count) = (0u64, 0u64);
 
     loop {
-        let entries = tx.scan_raw(Some(&after_buf[..after_len]), 16)?;
+        let page = tx.scan_raw(Some(&after_buf[..after_len]), 16)?;
         let mut last_key: Option<&[u8]> = None;
-        for (key, value) in &entries {
+        for (key, value) in &page.entries {
             if !key.starts_with(&prefix) {
                 break;
             }

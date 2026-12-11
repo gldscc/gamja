@@ -206,3 +206,76 @@ fn inline_clone_pins_extents_with_zero_slab_reads_and_survives_source_release() 
     assert_eq!(actual, body);
     Ok(())
 }
+
+#[test]
+fn raw_manifest_enumeration_crosses_pages_and_releases_scan_memory() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(volume::Store::new(
+        volume::device::Group::create_image(dir.path().join("manifest-pages"), 64 << 20)?,
+        volume::Limits {
+            cache_bytes: 0,
+            ..volume::Limits::default()
+        },
+    )?);
+    let blob = NativeBlob::initialize(store.clone())?;
+    let dataset = DatasetId(17);
+    let operation = OperationId(8);
+    let body = vec![3; 4096];
+    let original = blob.prepare(dataset, operation, &mut &body[..])?;
+    let expected_ptr = {
+        let bytes = store
+            .get(&keys::manifest_key(dataset, operation, 0))?
+            .ok_or_else(|| Error::corruption("missing seeded manifest"))?;
+        Block::decode(&bytes)?.ptrs[0]
+    };
+    let mut stage = {
+        let bytes = store
+            .get(&keys::stage(dataset, operation))?
+            .ok_or_else(|| Error::corruption("missing seeded stage"))?;
+        Stage::decode(&bytes)?
+    };
+    let rows = 33;
+    stage.chunks = rows;
+    stage.logical = rows * u64::from(expected_ptr.raw_len);
+    let receipt = stage.receipt(dataset, original.operation_id)?;
+    let db = kv::Database::raw(store.clone(), b"manifest-lease")?;
+    for native in [false, true] {
+        let tx = if native {
+            db.begin_native_write()?
+        } else {
+            db.begin_write()?
+        };
+        tx.with_raw_kv(|raw| {
+            let encoded = Block::encode_extents(1, &[expected_ptr])?;
+            for row in 1..rows {
+                raw.put(
+                    &keys::manifest_key(dataset, operation, row * u64::from(expected_ptr.raw_len)),
+                    &encoded,
+                )?;
+            }
+            raw.put(&keys::manifest_key(dataset, OperationId(9), 0), &encoded)?;
+            let baseline = store.budget_stats().used_bytes;
+            let mut ptrs = Vec::with_capacity(rows as usize);
+            collect_manifest_ptrs(raw, &receipt, &stage, &mut ptrs)?;
+            assert_eq!(ptrs, vec![expected_ptr; rows as usize]);
+            assert_eq!(store.budget_stats().used_bytes, baseline);
+
+            // Failure in a later page must drop that page's lease too.
+            raw.delete(&keys::manifest_key(
+                dataset,
+                operation,
+                16 * u64::from(expected_ptr.raw_len),
+            ))?;
+            let baseline = store.budget_stats().used_bytes;
+            ptrs.clear();
+            assert!(matches!(
+                collect_manifest_ptrs(raw, &receipt, &stage, &mut ptrs),
+                Err(Error::Corruption(_))
+            ));
+            assert_eq!(store.budget_stats().used_bytes, baseline);
+            Ok(())
+        })?;
+        drop(tx);
+    }
+    Ok(())
+}
