@@ -18,6 +18,7 @@ import {
   listAdminProjections,
   listUserAutoRag,
   listUserBranches,
+  listUserProjections,
   putUserTableItem,
   queryUserTableItems,
   renameUserFile,
@@ -315,12 +316,12 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
     );
     expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/tables/docs/multivec-search');
 
-    // Auto-RAG list normalizes missing/malformed policies payload to []
-    fetchMock.mockResolvedValueOnce(makeJsonResponse({ policies: null }));
+    // Auto-RAG list retains the valid empty envelope and encodes bucket params.
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ policies: [] }));
     expect(await listAdminAutoRag('ml-data')).toEqual([]);
     expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/admin/autorag?bucket=ml-data');
 
-    fetchMock.mockResolvedValueOnce(makeJsonResponse({}));
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ policies: [] }));
     expect(await listUserAutoRag()).toEqual([]);
     expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/user/autorag');
   });
@@ -375,21 +376,46 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
     await createUserRepository('org/app', 'csrf-s');
     expect(fetchMock.mock.calls.at(-1)?.[0]).toBe('/console/api/user/registry/command');
 
-    // Branches & projections normalize missing arrays and encode query params
-    fetchMock.mockResolvedValueOnce(makeJsonResponse({ branches: 'invalid' }));
+    // Branches & projections retain valid empty arrays and encode query params.
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ branches: [] }));
     expect(await listAdminBranches({ kind: 'bucket', target: 'ml-data' })).toEqual([]);
     expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(
       '/console/api/admin/branches?kind=bucket&target=ml-data',
     );
 
-    fetchMock.mockResolvedValueOnce(makeJsonResponse({}));
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ branches: [] }));
     expect(await listUserBranches()).toEqual([]);
 
-    fetchMock.mockResolvedValueOnce(makeJsonResponse({ projections: null }));
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ projections: [] }));
     expect(await listAdminProjections('s3_bucket')).toEqual([]);
     expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(
       '/console/api/admin/projections?source_kind=s3_bucket',
     );
+  });
+
+  it.each([
+    { label: 'admin branches', field: 'branches', list: () => listAdminBranches() },
+    { label: 'user branches', field: 'branches', list: () => listUserBranches() },
+    { label: 'admin projections', field: 'projections', list: () => listAdminProjections() },
+    { label: 'user projections', field: 'projections', list: () => listUserProjections() },
+    { label: 'admin Auto-RAG', field: 'policies', list: () => listAdminAutoRag() },
+    { label: 'user Auto-RAG', field: 'policies', list: () => listUserAutoRag() },
+  ])('rejects malformed $label envelopes without losing valid list shapes', async ({ field, list }) => {
+    for (const payload of [null, {}, { [field]: null }, { [field]: {} }, { [field]: 'invalid' }]) {
+      fetchMock.mockResolvedValueOnce(makeJsonResponse(payload));
+      const pending = list();
+      await expect(pending).rejects.toThrow(`expected ${field} array`);
+      expect(classifyLoadError(await pending.catch((error: unknown) => error))).toBe('unknown');
+    }
+    fetchMock.mockResolvedValueOnce(makeJsonResponse(null, 204));
+    await expect(list()).rejects.toThrow(`expected ${field} array`);
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ [field]: [] }));
+    await expect(list()).resolves.toEqual([]);
+    const rows = [{ id: 'row-1' }];
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({ [field]: rows }));
+    await expect(list()).resolves.toEqual(rows);
+    fetchMock.mockResolvedValueOnce(makeJsonResponse({}, 503));
+    expect(classifyLoadError(await list().catch((error: unknown) => error))).toBe('unavailable');
   });
 
   it('encodes pagination query strings for outbox events and audit logs', async () => {

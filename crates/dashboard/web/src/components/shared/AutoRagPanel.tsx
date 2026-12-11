@@ -39,7 +39,7 @@ export function AutoRagPanel({
   availableBuckets = [],
   refreshSignal = 0,
 }: AutoRagPanelProps) {
-  const { items, busy, savePolicy, deletePolicy, replayDlq } = useAutoRagPolicies({
+  const { policies, busy, savePolicy, deletePolicy, replayDlq } = useAutoRagPolicies({
     scope,
     csrfToken,
     defaultBucket,
@@ -64,8 +64,8 @@ export function AutoRagPanel({
   }, [defaultBucket, availableBuckets]);
 
   const filtered = React.useMemo(
-    () => filterAutoRagPolicies(items, defaultBucket, modeFilter),
-    [items, defaultBucket, modeFilter],
+    () => filterAutoRagPolicies(policies.data ?? [], defaultBucket, modeFilter),
+    [policies.data, defaultBucket, modeFilter],
   );
 
   async function handleSave(event: React.FormEvent) {
@@ -109,9 +109,10 @@ export function AutoRagPanel({
         </CardHeader>
 
         <AutoRagPolicyTable
+          resource={policies}
           items={filtered}
           locale={locale}
-          busy={busy}
+          busy={busy || policies.status !== 'ready' || policies.refreshing}
           page={page}
           pageSize={pageSize}
           onPageChange={setPage}

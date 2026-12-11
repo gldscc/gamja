@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/notifications';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import {
   ApiError,
   deleteAdminAutoRag,
@@ -13,7 +13,7 @@ import {
   upsertUserAutoRag,
 } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type { AutoRagStatusReply, CreateAutoRagPolicyRequest } from '@/lib/types';
+import type { CreateAutoRagPolicyRequest } from '@/lib/types';
 
 export function useAutoRagPolicies({
   scope,
@@ -27,26 +27,13 @@ export function useAutoRagPolicies({
   refreshSignal: number;
 }) {
   const { toast } = useToast();
-  const [items, setItems] = React.useState<AutoRagStatusReply[]>([]);
   const [busy, setBusy] = React.useState(false);
-  const policiesReq = useLatestRequest();
-
-  const loadPolicies = React.useCallback(async () => {
-    await policiesReq.run(
-      async () => {
-        const bucketArg = defaultBucket ?? undefined;
-        return scope === 'admin'
-          ? await Promise.resolve(listAdminAutoRag(bucketArg))
-          : await Promise.resolve(listUserAutoRag(bucketArg));
-      },
-      (list) => setItems(Array.isArray(list) ? list : []),
-      () => setItems([]),
-    );
-  }, [policiesReq, scope, defaultBucket]);
-
-  React.useEffect(() => {
-    void loadPolicies();
-  }, [loadPolicies, refreshSignal]);
+  const policies = useResource(
+    () => (scope === 'admin' ? listAdminAutoRag : listUserAutoRag)(defaultBucket ?? undefined),
+    [refreshSignal],
+    { key: JSON.stringify([scope, defaultBucket]) },
+  );
+  const loadPolicies = policies.reload;
 
   const savePolicy = React.useCallback(
     async (payload: CreateAutoRagPolicyRequest): Promise<boolean> => {
@@ -132,7 +119,7 @@ export function useAutoRagPolicies({
   );
 
   return {
-    items,
+    policies,
     busy,
     savePolicy,
     deletePolicy,

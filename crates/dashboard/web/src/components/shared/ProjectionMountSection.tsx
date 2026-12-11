@@ -41,8 +41,8 @@ export function ProjectionMountSection({
     <>
       <ProjectionStatusCard
         locale={locale}
-        projections={state.visibleProjections}
-        endpoints={state.endpoints}
+        resource={state.projections}
+        endpointHints={state.endpointHints}
         page={state.page}
         pageSize={state.pageSize}
         busy={state.busy}

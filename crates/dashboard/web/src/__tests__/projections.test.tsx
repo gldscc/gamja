@@ -2,6 +2,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProjectionPanel } from '@/components/admin/ProjectionPanel';
+import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
@@ -204,6 +205,89 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/
       configurable: true,
       value: { writeText: vi.fn().mockResolvedValue(undefined) },
     });
+  });
+
+  it('distinguishes initial load, failed load, stale rows after unmount, and valid empty retry', async () => {
+    const user = userEvent.setup();
+    let rejectLoad!: (error: Error) => void;
+    let resolveRetry!: (rows: ProjectionRef[]) => void;
+    vi.mocked(api.listUserProjections).mockReset()
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectLoad = reject; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveRetry = resolve; }))
+      .mockRejectedValueOnce(new TypeError('network offline'))
+      .mockResolvedValueOnce([]);
+    vi.mocked(api.deleteUserProjection).mockResolvedValue({
+      deleted: true, projection_id: S3_PROJECTION.projection_id,
+    });
+    wrap(<ProjectionMountSection csrfToken="csrf" locale="en" sourceKind="s3_bucket" mountOpen={false} onMountOpenChange={vi.fn()} />);
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+    expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
+
+    await act(async () => rejectLoad(new api.ApiError(503)));
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Unified Projections');
+    expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled();
+    await act(async () => resolveRetry([S3_PROJECTION]));
+    expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' }));
+    expect(await screen.findByText(/Unified Projections could not be refreshed/)).toBeInTheDocument();
+    expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
+    expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Copy export path proj-s3-ml-data' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('No active unified projections.')).toBeInTheDocument();
+    expect(screen.queryByText(S3_PROJECTION.projection_id)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Unified Projections could not be refreshed/)).not.toBeInTheDocument();
+    expect(api.deleteUserProjection).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles endpoint hints independently without delaying or invalidating the projection list', async () => {
+    const user = userEvent.setup();
+    let rejectHints!: (error: Error) => void;
+    vi.mocked(api.listUserProjections).mockReset().mockResolvedValue([S3_PROJECTION]);
+    vi.mocked(api.getUserEndpoints)
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectHints = reject; }));
+    wrap(<ProjectionMountSection csrfToken="csrf" locale="en" sourceKind="s3_bucket" mountOpen={false} onMountOpenChange={vi.fn()} />);
+    expect(await screen.findByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
+    await act(async () => rejectHints(new api.ApiError(503)));
+    expect(screen.getByText(/Service Endpoints.*unavailable/i)).toBeInTheDocument();
+    expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
+    expect(screen.queryByText(/Unified Projections could not be refreshed/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('NFS: nfs://10.0.0.10:2049')).toBeInTheDocument();
+    expect(api.listUserProjections).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { kind: 's3_bucket', target: 'other-bucket' },
+    { kind: 'oci_repository_tag', target: 'team-a/app' },
+  ] as const)('resets the scoped list on transition to $kind/$target and ignores late old results', async ({ kind, target }) => {
+    const user = userEvent.setup();
+    let resolveOld!: (rows: ProjectionRef[]) => void;
+    let rejectNew!: (error: Error) => void;
+    vi.mocked(api.listUserProjections).mockReset()
+      .mockResolvedValueOnce([S3_PROJECTION])
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }))
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectNew = reject; }));
+    vi.mocked(api.deleteUserProjection).mockResolvedValue({
+      deleted: true, projection_id: S3_PROJECTION.projection_id,
+    });
+    const props = { csrfToken: 'csrf', locale: 'en' as const, mountOpen: false, onMountOpenChange: vi.fn() };
+    const { rerender } = wrap(<ProjectionMountSection {...props} sourceKind="s3_bucket" defaultTarget={{ kind: 's3_bucket', bucketOrRepo: 'ml-data', prefixOrRef: '' }} />);
+    await user.click(await screen.findByRole('button', { name: 'Unmount proj-s3-ml-data' }));
+    await waitFor(() => expect(api.listUserProjections).toHaveBeenCalledTimes(2));
+    rerender(<ProjectionMountSection {...props} sourceKind={kind} defaultTarget={{ kind, bucketOrRepo: target, prefixOrRef: '' }} />);
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+    expect(screen.queryByText(S3_PROJECTION.projection_id)).not.toBeInTheDocument();
+    await act(async () => resolveOld([S3_PROJECTION]));
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+    await act(async () => rejectNew(new api.ApiError(403)));
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Unified Projections');
+    expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
+    expect(screen.queryByText(S3_PROJECTION.projection_id)).not.toBeInTheDocument();
   });
 
   it('BucketsView: mounts S3 bucket with CowBranchOverlay, lists projections, copies export, unmounts, zero Pilot DOM', async () => {

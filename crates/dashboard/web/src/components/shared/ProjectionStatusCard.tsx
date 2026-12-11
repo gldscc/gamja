@@ -1,4 +1,4 @@
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Copy, FolderTree, Layers, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -14,14 +14,15 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { byteText } from '@/lib/format';
+import type { Resource } from '@/hooks/useResource';
 import { t } from '@/lib/i18n';
 import type { Locale, ProjectionRef, UserEndpointsResponse } from '@/lib/types';
 import { formatProjectionSource } from './useProjectionMount';
 
 export interface ProjectionStatusCardProps {
   locale: Locale;
-  projections: ProjectionRef[];
-  endpoints: UserEndpointsResponse | null;
+  resource: Resource<ProjectionRef[]>;
+  endpointHints: Resource<UserEndpointsResponse>;
   page: number;
   pageSize: number;
   busy: boolean;
@@ -35,8 +36,8 @@ export interface ProjectionStatusCardProps {
 
 export function ProjectionStatusCard({
   locale,
-  projections,
-  endpoints,
+  resource,
+  endpointHints,
   page,
   pageSize,
   busy,
@@ -46,7 +47,11 @@ export function ProjectionStatusCard({
   onUnmount,
   onMount,
 }: ProjectionStatusCardProps) {
+  const { data, error, updatedAt, refreshing, reload } = resource;
+  const projections = data ?? [];
+  const endpoints = endpointHints.data;
   const paged = paginateSlice(projections, page, pageSize);
+  const subject = t('projections.title', undefined, locale);
 
   return (
     <Card className="overflow-hidden">
@@ -68,6 +73,26 @@ export function ProjectionStatusCard({
         </div>
       </CardHeader>
 
+      {endpointHints.error && (
+        <StaleNotice
+          error={endpointHints.error}
+          subject={t('credentials.service_endpoints', undefined, locale)}
+          updatedAt={endpointHints.updatedAt}
+          onRetry={() => void endpointHints.reload()}
+          retrying={endpointHints.refreshing}
+          className="m-3"
+        />
+      )}
+      {data !== undefined && error && (
+        <StaleNotice
+          error={error}
+          subject={subject}
+          updatedAt={updatedAt}
+          onRetry={() => void reload()}
+          retrying={refreshing}
+          className="m-3"
+        />
+      )}
       <Table>
         <TableHeader>
           <TableRow>
@@ -81,7 +106,14 @@ export function ProjectionStatusCard({
         </TableHeader>
         <TableBody>
           {paged.rows.length === 0 ? (
-            <TableEmptyRow colSpan={6} message={t('projections.empty', undefined, locale)} />
+            <TableStateRow
+              colSpan={6}
+              subject={subject}
+              loading={data === undefined && refreshing}
+              error={data === undefined ? error : null}
+              emptyMessage={t('projections.empty', undefined, locale)}
+              onRetry={() => void reload()}
+            />
           ) : (
             paged.rows.map((p) => (
               <TableRow key={p.projection_id}>
@@ -120,7 +152,7 @@ export function ProjectionStatusCard({
                     size="sm"
                     className="text-muted hover:text-danger-strong"
                     onClick={() => onUnmount(p.projection_id)}
-                    disabled={busy}
+                    disabled={busy || resource.status !== 'ready' || refreshing}
                     aria-label={`${t('projections.unmount', undefined, locale)} ${p.projection_id}`}
                     icon={Trash2}
                   >

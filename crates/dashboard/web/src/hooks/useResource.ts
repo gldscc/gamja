@@ -19,6 +19,8 @@ export interface Resource<T> {
 }
 
 export interface UseResourceOptions<T> {
+  /** Identity of the loaded resource, separate from same-resource refresh deps. */
+  key?: string;
   /**
    * Reconciles a freshly loaded snapshot with the current resource data when a
    * load succeeds (for example, to preserve streamed updates that arrived while
@@ -41,7 +43,8 @@ const INITIAL: ResourceSnapshot<never> = {
  * Latest-wins async resource that never hides failures: a failed load surfaces as
  * `status: 'error'` while preserving the previous data so views can render it as stale.
  * Built on `useLatestRequest` (the canonical stale-response guard); reloads whenever
- * `deps` change.
+ * `deps` change. Changing the optional resource key resets the snapshot rather
+ * than carrying data and errors into a different identity.
  */
 export function useResource<T>(
   load: () => Promise<T>,
@@ -53,9 +56,32 @@ export function useResource<T>(
   loadRef.current = load;
   const reconcileRef = React.useRef(options?.reconcile);
   reconcileRef.current = options?.reconcile;
-  const [snap, setSnap] = React.useState<ResourceSnapshot<T>>(INITIAL);
+  // A key change starts a fresh resource before React commits the new scope.
+  // Give each identity transition its own token, including A -> B -> A.
+  const key = options?.key;
+  const [state, setState] = React.useState(() => ({
+    scope: { key },
+    snap: INITIAL as ResourceSnapshot<T>,
+  }));
+  const scope = state.scope.key === key ? state.scope : { key };
+  const snap = state.scope === scope ? state.snap : INITIAL;
+  if (state.scope !== scope) setState({ scope, snap });
+  const scopeRef = React.useRef(scope);
+  scopeRef.current = scope;
+
+  const setSnap = React.useCallback(
+    (update: (prev: ResourceSnapshot<T>) => ResourceSnapshot<T>) => {
+      setState((prev) => {
+        if (prev.scope !== scope) return prev;
+        const next = update(prev.snap);
+        return next === prev.snap ? prev : { scope, snap: next };
+      });
+    },
+    [scope],
+  );
 
   const reload = React.useCallback(async () => {
+    if (scopeRef.current !== scope) return;
     setSnap((prev) => (prev.refreshing ? prev : { ...prev, refreshing: true }));
     await req.run(
       () => loadRef.current(),
@@ -76,14 +102,14 @@ export function useResource<T>(
           refreshing: false,
         })),
     );
-  }, [req]);
+  }, [req, scope, setSnap]);
 
   const mutate = React.useCallback((update: (prev: T | undefined) => T) => {
     setSnap((prev) => {
       const next = update(prev.data);
       return Object.is(next, prev.data) ? prev : { ...prev, data: next };
     });
-  }, []);
+  }, [setSnap]);
 
   React.useEffect(() => {
     void reload();

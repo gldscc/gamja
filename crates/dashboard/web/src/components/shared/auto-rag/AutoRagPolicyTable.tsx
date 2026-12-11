@@ -1,7 +1,7 @@
 import { Database, RotateCcw, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import {
   Table,
@@ -12,10 +12,12 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { number } from '@/lib/format';
+import type { Resource } from '@/hooks/useResource';
 import { t } from '@/lib/i18n';
 import type { AutoRagStatusReply, Locale } from '@/lib/types';
 
 export interface AutoRagPolicyTableProps {
+  resource: Resource<AutoRagStatusReply[]>;
   items: readonly AutoRagStatusReply[];
   locale: Locale;
   busy: boolean;
@@ -28,6 +30,7 @@ export interface AutoRagPolicyTableProps {
 }
 
 export function AutoRagPolicyTable({
+  resource,
   items,
   locale,
   busy,
@@ -39,9 +42,21 @@ export function AutoRagPolicyTable({
   onDelete,
 }: AutoRagPolicyTableProps) {
   const paged = paginateSlice(items, page, pageSize);
+  const { data, error, updatedAt, refreshing, reload } = resource;
+  const subject = t('autorag.title', undefined, locale);
 
   return (
     <>
+      {data !== undefined && error && (
+        <StaleNotice
+          error={error}
+          subject={subject}
+          updatedAt={updatedAt}
+          onRetry={() => void reload()}
+          retrying={refreshing}
+          className="m-3"
+        />
+      )}
       <Table>
         <TableHeader>
           <TableRow>
@@ -57,7 +72,14 @@ export function AutoRagPolicyTable({
         </TableHeader>
         <TableBody>
           {paged.rows.length === 0 ? (
-            <TableEmptyRow colSpan={8} message={t('autorag.empty', undefined, locale)} />
+            <TableStateRow
+              colSpan={8}
+              subject={subject}
+              loading={data === undefined && refreshing}
+              error={data === undefined ? error : null}
+              emptyMessage={t('autorag.empty', undefined, locale)}
+              onRetry={() => void reload()}
+            />
           ) : (
             paged.rows.map((item) => {
               const { policy, stats, dlq_entries } = item;
