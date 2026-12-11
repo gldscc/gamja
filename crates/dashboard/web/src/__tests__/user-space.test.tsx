@@ -5,12 +5,13 @@ import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { parseSharePosix, ShareActionDialogs } from '@/components/user/files/ShareActionDialogs';
 import * as api from '@/lib/api';
-import type { FileListResponse } from '@/lib/types';
+import type { FileListResponse, Locale, RegistryManifestDetail } from '@/lib/types';
 import { computeSourceFingerprint, hashRange, resumableUpload } from '@/lib/upload';
 import { BucketsView } from '@/views/user/BucketsView';
 import { CredentialsView } from '@/views/user/CredentialsView';
 import { FilesView } from '@/views/user/FilesView';
 import { RegistryView } from '@/views/user/RegistryView';
+import { ManifestDetailView } from '@/views/user/registry/ManifestDetailView';
 import { UserTablesView } from '@/views/user/UserTablesView';
 import { UserVolumesView } from '@/views/user/UserVolumesView';
 import {
@@ -481,6 +482,114 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
       </TooltipProvider>,
     );
     expect(await screen.findByText(/docker pull 'reg\.gamja\.local\/ml\/inference:v1\.0'/)).toBeInTheDocument();
+  });
+
+  describe('ManifestDetailView', () => {
+    function renderManifest(
+      flags: Pick<RegistryManifestDetail, 'manifest_truncated' | 'descriptors_truncated'>,
+      count: number,
+      locale: Locale = 'en',
+    ) {
+      const mediaType = 'application/vnd.oci.image.manifest.v1+json';
+      wrap(
+        <ManifestDetailView
+          locale={locale}
+          selectedRepo="ml/inference"
+          selectedRef="v1.0"
+          manifestResource={{
+            scope: { isCurrent: () => true, invalidate: vi.fn() },
+            status: 'ready',
+            data: {
+              configured: true,
+              items: [],
+              manifest: {
+                image: { reference: 'v1.0', digest: 'sha256:manifest', media_type: mediaType, manifest_bytes: 512 },
+                image_bytes: null,
+                platforms: [],
+                layers: Array.from({ length: count }, (_, i) => ({
+                  digest: `sha256:layer-${i}`,
+                  size: 1024,
+                  media_type: 'application/vnd.oci.image.layer.v1.tar+gzip',
+                })),
+                manifest_preview: '{}',
+                ...flags,
+              },
+            },
+            error: null,
+            updatedAt: 0,
+            refreshing: false,
+            reload: vi.fn(),
+            mutate: vi.fn(),
+          }}
+          deleteTarget={null}
+          onSelectRepo={vi.fn()}
+          onBackToRepo={vi.fn()}
+          onSetDeleteTarget={vi.fn()}
+          onDeleteImage={vi.fn()}
+        />,
+      );
+    }
+
+    it('labels the full returned descriptor slice, including its last page, as partial', async () => {
+      const user = userEvent.setup();
+      renderManifest({ manifest_truncated: false, descriptors_truncated: true }, 128);
+
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Partial result: the server returned only part of the manifest or descriptor list.',
+      );
+      expect(screen.getByRole('heading', { name: 'Returned layers (128)' })).toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: 'Layers (128)' })).not.toBeInTheDocument();
+
+      const pagination = within(screen.getByRole('navigation', { name: 'Layers pagination' }));
+      expect(pagination.getByText('1-10 / 128')).toBeInTheDocument();
+      await user.click(pagination.getByRole('button', { name: 'Last page' }));
+      expect(pagination.getByText('121-128 / 128')).toBeInTheDocument();
+      expect(screen.getByText('sha256:layer-127')).toBeInTheDocument();
+      expect(within(screen.getByRole('table')).getAllByRole('row')).toHaveLength(9);
+      expect(pagination.getByRole('button', { name: 'Next page' })).toBeDisabled();
+      expect(screen.getByRole('heading', { name: 'Returned layers (128)' })).toBeInTheDocument();
+      expect(screen.getByRole('status')).toBeInTheDocument();
+    });
+
+    it.each([
+      { manifestTruncated: true, descriptorsTruncated: false },
+      { manifestTruncated: true, descriptorsTruncated: true },
+      { manifestTruncated: true, descriptorsTruncated: undefined },
+      { manifestTruncated: false, descriptorsTruncated: true },
+    ])(
+      'labels zero returned layers as partial (manifest=$manifestTruncated, descriptors=$descriptorsTruncated)',
+      ({ manifestTruncated, descriptorsTruncated }) => {
+        renderManifest({ manifest_truncated: manifestTruncated, descriptors_truncated: descriptorsTruncated }, 0);
+
+        expect(screen.getByRole('status')).toHaveTextContent('Partial result:');
+        expect(screen.getByRole('heading', { name: 'Returned layers (0)' })).toBeInTheDocument();
+        expect(screen.getByText('No layers returned.')).toBeInTheDocument();
+        expect(screen.queryByRole('navigation', { name: 'Layers pagination' })).not.toBeInTheDocument();
+      },
+    );
+
+    it.each([
+      { count: 128, descriptorsTruncated: false },
+      { count: 0, descriptorsTruncated: false },
+      { count: 3, descriptorsTruncated: undefined },
+    ])('shows the exact count for a complete manifest with $count layers', ({ count, descriptorsTruncated }) => {
+      renderManifest({ manifest_truncated: false, descriptors_truncated: descriptorsTruncated }, count);
+
+      expect(screen.getByRole('heading', { name: `Layers (${count})` })).toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: `Returned layers (${count})` })).not.toBeInTheDocument();
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      if (count === 0) expect(screen.getByText('No layers listed.')).toBeInTheDocument();
+    });
+
+    it('localizes both the partial notice and returned layer count in Korean', () => {
+      renderManifest({ manifest_truncated: true, descriptors_truncated: false }, 0, 'ko');
+
+      expect(screen.getByRole('status')).toHaveTextContent(
+        '부분 결과: 서버가 매니페스트 또는 디스크립터 목록의 일부만 반환했습니다.',
+      );
+      expect(screen.getByRole('heading', { name: '반환된 레이어(0)' })).toBeInTheDocument();
+      expect(screen.getByText('반환된 레이어가 없습니다.')).toBeInTheDocument();
+    });
   });
 
   it('5. UserVolumesView: COW snapshot create/restore & K8s YAML copy', async () => {
