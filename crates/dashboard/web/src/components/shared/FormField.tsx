@@ -1,17 +1,32 @@
-import type * as React from 'react';
+import { useId, type ReactNode } from 'react';
 import { cn } from '@/lib/utils';
+
+interface FieldControlProps {
+  id: string;
+  'aria-labelledby': string;
+}
 
 export interface FormFieldProps {
   label: string;
-  children: React.ReactNode;
+  children: (control: FieldControlProps) => ReactNode;
   className?: string;
+  labelClassName?: string;
 }
 
-export function FormField({ label, children, className }: FormFieldProps) {
+export function FormField({ label, children, className, labelClassName }: FormFieldProps) {
+  const id = useId();
+  const labelId = `${id}-label`;
+
   return (
     <div className={cn('space-y-1.5', className)}>
-      <label className="block text-xs font-medium text-ink">{label}</label>
-      {children}
+      <label
+        id={labelId}
+        htmlFor={id}
+        className={cn('block text-xs font-medium text-ink', labelClassName)}
+      >
+        {label}
+      </label>
+      {children({ id, 'aria-labelledby': labelId })}
     </div>
   );
 }

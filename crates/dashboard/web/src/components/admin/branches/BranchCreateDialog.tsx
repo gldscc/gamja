@@ -74,71 +74,85 @@ export function BranchCreateDialog({
         </DialogHeader>
         <form onSubmit={handleSubmit} className="space-y-3">
           <FormField label={t('branches.branch_id')} className="space-y-1">
-            <Input
-              required
-              value={branchId}
-              onChange={(e) => setBranchId(e.target.value)}
-              placeholder="exp/rag-v2"
-              className="font-code text-xs"
-            />
+            {({ id }) => (
+              <Input
+                id={id}
+                required
+                value={branchId}
+                onChange={(e) => setBranchId(e.target.value)}
+                placeholder="exp/rag-v2"
+                className="font-code text-xs"
+              />
+            )}
           </FormField>
 
           <div className="grid grid-cols-2 gap-3">
             <FormField label={t('branches.scope_kind')} className="space-y-1">
-              <Select value={scopeKind} onValueChange={(v) => setScopeKind(v as BranchScopeKind)}>
-                <SelectTrigger aria-label={t('branches.scope_kind_label')}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="table">{t('branches.scope_table')}</SelectItem>
-                  <SelectItem value="bucket">{t('branches.scope_bucket')}</SelectItem>
-                  <SelectItem value="volume">{t('branches.scope_volume')}</SelectItem>
-                  <SelectItem value="namespace">{t('branches.scope_namespace')}</SelectItem>
-                </SelectContent>
-              </Select>
+              {(control) => (
+                <Select value={scopeKind} onValueChange={(v) => setScopeKind(v as BranchScopeKind)}>
+                  <SelectTrigger {...control}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="table">{t('branches.scope_table')}</SelectItem>
+                    <SelectItem value="bucket">{t('branches.scope_bucket')}</SelectItem>
+                    <SelectItem value="volume">{t('branches.scope_volume')}</SelectItem>
+                    <SelectItem value="namespace">{t('branches.scope_namespace')}</SelectItem>
+                  </SelectContent>
+                </Select>
+              )}
             </FormField>
             <FormField label={t('branches.scope_target')} className="space-y-1">
-              <Input
-                required
-                value={scopeTarget}
-                onChange={(e) => setScopeTarget(e.target.value)}
-                placeholder="docs_rag"
-                className="font-code text-xs"
-              />
+              {({ id }) => (
+                <Input
+                  id={id}
+                  required
+                  value={scopeTarget}
+                  onChange={(e) => setScopeTarget(e.target.value)}
+                  placeholder="docs_rag"
+                  className="font-code text-xs"
+                />
+              )}
             </FormField>
           </div>
 
           <div className="grid grid-cols-2 gap-3">
             <FormField label={t('branches.parent')} className="space-y-1">
-              <Select value={parentBranch} onValueChange={setParentBranch}>
-                <SelectTrigger aria-label={t('branches.parent_label')}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="main">main</SelectItem>
-                  {branches
-                    .filter((b) => b.status === 'active')
-                    .map((b) => (
-                      <SelectItem key={b.branch_id} value={b.branch_id}>
-                        {b.branch_id}
-                      </SelectItem>
-                    ))}
-                </SelectContent>
-              </Select>
+              {(control) => (
+                <Select value={parentBranch} onValueChange={setParentBranch}>
+                  <SelectTrigger {...control}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="main">main</SelectItem>
+                    {branches
+                      .filter((b) => b.status === 'active')
+                      .map((b) => (
+                        <SelectItem key={b.branch_id} value={b.branch_id}>
+                          {b.branch_id}
+                        </SelectItem>
+                      ))}
+                  </SelectContent>
+                </Select>
+              )}
             </FormField>
             <FormField label={t('branches.as_of')} className="space-y-1">
-              <Input
-                value={asOfRaw}
-                onChange={(e) => setAsOfRaw(e.target.value)}
-                placeholder={t('branches.as_of_placeholder')}
-                aria-label={t('branches.as_of')}
-                aria-invalid={asOfError !== null}
-                className="font-code text-xs tabular-nums"
-              />
-              {asOfError && (
-                <p role="alert" className="text-xs text-danger-strong">
-                  {asOfError}
-                </p>
+              {({ id }) => (
+                <>
+                  <Input
+                    id={id}
+                    value={asOfRaw}
+                    onChange={(e) => setAsOfRaw(e.target.value)}
+                    placeholder={t('branches.as_of_placeholder')}
+                    aria-invalid={asOfError !== null}
+                    className="font-code text-xs tabular-nums"
+                  />
+                  {asOfError && (
+                    <p role="alert" className="text-xs text-danger-strong">
+                      {asOfError}
+                    </p>
+                  )}
+                </>
               )}
             </FormField>
           </div>

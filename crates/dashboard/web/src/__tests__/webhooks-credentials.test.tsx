@@ -92,9 +92,7 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
     // Delete hook
     await user.click(await screen.findByRole('button', { name: 'More actions: Ingest Hook' }));
     await user.click(await screen.findByRole('menuitem', { name: 'Delete Ingest Hook' }));
-    await waitFor(() =>
-      expect(api.deleteUserWebhook).toHaveBeenCalledWith('hook-1', 'csrf-user'),
-    );
+    await waitFor(() => expect(api.deleteUserWebhook).toHaveBeenCalledWith('hook-1', 'csrf-user'));
     expect(await screen.findByText('Deleted Ingest Hook.')).toBeInTheDocument();
   });
 
@@ -111,7 +109,7 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
 
     await user.type(within(sheet).getByPlaceholderText('rag-ingest-hook'), 'slack-alerts');
     await user.type(within(sheet).getByPlaceholderText('RAG Pipeline Trigger'), 'Slack Alerts');
-    await user.click(within(sheet).getByRole('combobox', { name: 'Webhook provider preset' }));
+    await user.click(within(sheet).getByRole('combobox', { name: 'Provider Preset' }));
     await user.click(await screen.findByRole('option', { name: 'Slack' }));
     await user.type(
       within(sheet).getByPlaceholderText('https://hooks.example.com/events'),

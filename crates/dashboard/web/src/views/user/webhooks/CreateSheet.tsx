@@ -38,13 +38,7 @@ export interface CreateSheetProps {
   onSubmit: (input: CreateUserWebhookInput) => Promise<boolean>;
 }
 
-export function CreateSheet({
-  open,
-  onOpenChange,
-  saving,
-  locale,
-  onSubmit,
-}: CreateSheetProps) {
+export function CreateSheet({ open, onOpenChange, saving, locale, onSubmit }: CreateSheetProps) {
   const [hookId, setHookId] = React.useState('');
   const [hookName, setHookName] = React.useState('');
   const [preset, setPreset] = React.useState<HookPreset>('webhook');
@@ -107,99 +101,133 @@ export function CreateSheet({
         <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-4">
             <FormField label={t('webhooks.field_id', undefined, locale)}>
-              <Input
-                required
-                value={hookId}
-                onChange={(e) => setHookId(e.target.value)}
-                placeholder="rag-ingest-hook"
-                className="font-code"
-              />
+              {({ id }) => (
+                <Input
+                  id={id}
+                  required
+                  value={hookId}
+                  onChange={(e) => setHookId(e.target.value)}
+                  placeholder="rag-ingest-hook"
+                  className="font-code"
+                />
+              )}
             </FormField>
 
             <FormField label={t('webhooks.field_name', undefined, locale)}>
-              <Input
-                required
-                value={hookName}
-                onChange={(e) => setHookName(e.target.value)}
-                placeholder="RAG Pipeline Trigger"
-              />
+              {({ id }) => (
+                <Input
+                  id={id}
+                  required
+                  value={hookName}
+                  onChange={(e) => setHookName(e.target.value)}
+                  placeholder="RAG Pipeline Trigger"
+                />
+              )}
             </FormField>
 
             <FormField label={t('webhooks.field_preset', undefined, locale)}>
-              <Select value={preset} onValueChange={(v) => setPreset(v as HookPreset)}>
-                <SelectTrigger aria-label={t('webhooks.preset_aria', undefined, locale)}>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="webhook">{t('webhooks.preset_webhook', undefined, locale)}</SelectItem>
-                  <SelectItem value="slack">Slack</SelectItem>
-                  <SelectItem value="discord">Discord</SelectItem>
-                </SelectContent>
-              </Select>
+              {(control) => (
+                <Select value={preset} onValueChange={(v) => setPreset(v as HookPreset)}>
+                  <SelectTrigger {...control}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="webhook">
+                      {t('webhooks.preset_webhook', undefined, locale)}
+                    </SelectItem>
+                    <SelectItem value="slack">Slack</SelectItem>
+                    <SelectItem value="discord">Discord</SelectItem>
+                  </SelectContent>
+                </Select>
+              )}
             </FormField>
 
             <FormField label={t('webhooks.field_url', undefined, locale)}>
-              <Input
-                type="url"
-                required
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://hooks.example.com/events"
-                className="font-code"
-              />
+              {({ id }) => (
+                <Input
+                  id={id}
+                  type="url"
+                  required
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="https://hooks.example.com/events"
+                  className="font-code"
+                />
+              )}
             </FormField>
 
-            <FormField label={t('webhooks.field_filter', undefined, locale)} className="space-y-2">
-              <div className="flex flex-wrap gap-1.5">
-                {PRESET_EVENTS.map((evName) => {
-                  const active = activeTokens.has(evName);
-                  return (
-                    <Button
-                      key={evName}
-                      type="button"
-                      size="sm"
-                      variant={active ? 'primary' : 'secondary'}
-                      onClick={() => toggleEventToken(evName)}
-                      className="font-code text-2xs"
-                    >
-                      {evName}
-                    </Button>
-                  );
-                })}
-              </div>
-              <Input
-                value={eventFilter}
-                onChange={(e) => setEventFilter(e.target.value)}
-                placeholder="object.created, table.item.*"
-                className="font-code text-xs"
-              />
-            </FormField>
+            <fieldset>
+              <legend className="sr-only">{t('webhooks.field_filter', undefined, locale)}</legend>
+              <FormField
+                label={t('webhooks.field_filter', undefined, locale)}
+                className="space-y-2"
+              >
+                {({ id }) => (
+                  <>
+                    <div className="flex flex-wrap gap-1.5">
+                      {PRESET_EVENTS.map((evName) => {
+                        const active = activeTokens.has(evName);
+                        return (
+                          <Button
+                            key={evName}
+                            type="button"
+                            size="sm"
+                            variant={active ? 'primary' : 'secondary'}
+                            onClick={() => toggleEventToken(evName)}
+                            className="font-code text-2xs"
+                          >
+                            {evName}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                    <Input
+                      id={id}
+                      value={eventFilter}
+                      onChange={(e) => setEventFilter(e.target.value)}
+                      placeholder="object.created, table.item.*"
+                      className="font-code text-xs"
+                    />
+                  </>
+                )}
+              </FormField>
+            </fieldset>
 
             <div className="grid grid-cols-2 gap-3">
               <FormField label={t('webhooks.field_dedup', undefined, locale)}>
-                <Input
-                  type="number"
-                  min={0}
-                  max={86400}
-                  value={dedupSecs}
-                  onChange={(e) => setDedupSecs(e.target.value)}
-                  className="font-code tabular-nums"
-                />
+                {({ id }) => (
+                  <Input
+                    id={id}
+                    type="number"
+                    min={0}
+                    max={86400}
+                    value={dedupSecs}
+                    onChange={(e) => setDedupSecs(e.target.value)}
+                    className="font-code tabular-nums"
+                  />
+                )}
               </FormField>
-              <div className="flex items-end justify-between rounded-lg border border-line px-3 py-2">
-                <span className="text-xs font-medium text-ink">{t('webhooks.enabled', undefined, locale)}</span>
-                <Switch checked={enabled} onCheckedChange={setEnabled} aria-label={t('webhooks.enabled_aria', undefined, locale)} />
-              </div>
+              <FormField
+                label={t('webhooks.enabled', undefined, locale)}
+                className="flex items-end justify-between space-y-0 rounded-lg border border-line px-3 py-2"
+              >
+                {(control) => (
+                  <Switch {...control} checked={enabled} onCheckedChange={setEnabled} />
+                )}
+              </FormField>
             </div>
 
             <FormField label={t('webhooks.field_secret', undefined, locale)}>
-              <Input
-                type="password"
-                autoComplete="new-password"
-                value={secret}
-                onChange={(e) => setSecret(e.target.value)}
-                placeholder={t('webhooks.secret_ph', undefined, locale)}
-              />
+              {({ id }) => (
+                <Input
+                  id={id}
+                  type="password"
+                  autoComplete="new-password"
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  placeholder={t('webhooks.secret_ph', undefined, locale)}
+                />
+              )}
             </FormField>
           </SheetBody>
           <SheetFooter>

@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Clock, GitBranch, Plus, X } from 'lucide-react';
+import { FormField } from '@/components/shared/FormField';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import {
@@ -34,9 +35,7 @@ export interface BranchTimeTravelBarProps {
 }
 
 export type ParsedAsOfMs =
-  | { kind: 'absent' }
-  | { kind: 'valid'; value: number }
-  | { kind: 'invalid'; message: string };
+  { kind: 'absent' } | { kind: 'valid'; value: number } | { kind: 'invalid'; message: string };
 
 const AS_OF_INVALID_MESSAGE = 'As-Of must be a positive integer epoch timestamp in milliseconds';
 
@@ -179,9 +178,7 @@ export function BranchTimeTravelBar({
               onClick={() => onAsOfInputChange('')}
               aria-label={t('branches.clear_as_of_aria', undefined, locale)}
               icon={X}
-            >
-              
-            </Button>
+            ></Button>
           )}
         </div>
         {barAsOfError && (
@@ -190,7 +187,13 @@ export function BranchTimeTravelBar({
           </p>
         )}
 
-        <Button type="button" variant="secondary" size="sm" onClick={() => setCreateOpen(true)} icon={Plus}>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onClick={() => setCreateOpen(true)}
+          icon={Plus}
+        >
           {t('branches.new', undefined, locale)}
         </Button>
       </div>
@@ -204,53 +207,53 @@ export function BranchTimeTravelBar({
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreateBranch} className="space-y-3">
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-ink">
-                {t('branches.branch_id', undefined, locale)}
-              </label>
-              <Input
-                required
-                value={newBranchId}
-                onChange={(e) => setNewBranchId(e.target.value)}
-                placeholder="exp/feature-1"
-                className="font-code text-xs"
-              />
-            </div>
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-ink">
-                {t('branches.parent', undefined, locale)}
-              </label>
-              <Select value={parentBranch} onValueChange={setParentBranch}>
-                <SelectTrigger aria-label={t('branches.parent', undefined, locale)} className="font-code text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {branchOptions.map((name) => (
-                    <SelectItem key={name} value={name}>
-                      {name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-ink">
-                {t('branches.as_of', undefined, locale)}
-              </label>
-              <Input
-                value={createAsOf}
-                onChange={(e) => setCreateAsOf(e.target.value)}
-                placeholder={t('branches.as_of_placeholder', undefined, locale)}
-                aria-label={t('branches.as_of', undefined, locale)}
-                aria-invalid={createAsOfError !== null}
-                className="font-code text-xs tabular-nums"
-              />
-              {createAsOfError && (
-                <p role="alert" className="text-xs text-danger-strong">
-                  {createAsOfError}
-                </p>
+            <FormField label={t('branches.branch_id', undefined, locale)} className="space-y-1">
+              {({ id }) => (
+                <Input
+                  id={id}
+                  required
+                  value={newBranchId}
+                  onChange={(e) => setNewBranchId(e.target.value)}
+                  placeholder="exp/feature-1"
+                  className="font-code text-xs"
+                />
               )}
-            </div>
+            </FormField>
+            <FormField label={t('branches.parent', undefined, locale)} className="space-y-1">
+              {(control) => (
+                <Select value={parentBranch} onValueChange={setParentBranch}>
+                  <SelectTrigger {...control} className="font-code text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {branchOptions.map((name) => (
+                      <SelectItem key={name} value={name}>
+                        {name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+            </FormField>
+            <FormField label={t('branches.as_of', undefined, locale)} className="space-y-1">
+              {({ id }) => (
+                <>
+                  <Input
+                    id={id}
+                    value={createAsOf}
+                    onChange={(e) => setCreateAsOf(e.target.value)}
+                    placeholder={t('branches.as_of_placeholder', undefined, locale)}
+                    aria-invalid={createAsOfError !== null}
+                    className="font-code text-xs tabular-nums"
+                  />
+                  {createAsOfError && (
+                    <p role="alert" className="text-xs text-danger-strong">
+                      {createAsOfError}
+                    </p>
+                  )}
+                </>
+              )}
+            </FormField>
             <DialogFooter>
               <Button type="button" variant="secondary" onClick={() => setCreateOpen(false)}>
                 {t('op.cancel', undefined, locale)}

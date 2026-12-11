@@ -1,3 +1,4 @@
+import { FormField } from '@/components/shared/FormField';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { t } from '@/lib/i18n';
@@ -10,73 +11,74 @@ export interface DenseEmbedFieldsProps {
   onPatch: (patch: Partial<AutoRagFormState>) => void;
 }
 
-export function DenseEmbedFields({
-  form,
-  locale,
-  onPatch,
-}: DenseEmbedFieldsProps) {
+export function DenseEmbedFields({ form, locale, onPatch }: DenseEmbedFieldsProps) {
   return (
     <div className="space-y-3 rounded-lg border border-line bg-canvas p-3">
-      <div className="space-y-1">
-        <label className="block text-xs font-medium text-ink">
-          {t('autorag.embed_url', undefined, locale)}
-        </label>
-        <Input
-          required
-          value={form.embedUrl}
-          onChange={(e) => onPatch({ embedUrl: e.target.value })}
-          placeholder="https://api.example.com/v1/embeddings"
-          className="font-code text-xs"
-        />
-      </div>
-      <div className="grid grid-cols-2 gap-3">
-        <div className="space-y-1">
-          <label className="block text-xs font-medium text-ink">
-            {t('autorag.embed_model', undefined, locale)}
-          </label>
+      <FormField label={t('autorag.embed_url', undefined, locale)} className="space-y-1">
+        {({ id }) => (
           <Input
+            id={id}
             required
-            value={form.embedModel}
-            onChange={(e) => onPatch({ embedModel: e.target.value })}
-            placeholder="text-embedding-3-small"
+            value={form.embedUrl}
+            onChange={(e) => onPatch({ embedUrl: e.target.value })}
+            placeholder="https://api.example.com/v1/embeddings"
             className="font-code text-xs"
           />
-        </div>
-        <div className="space-y-1">
-          <label className="block text-xs font-medium text-ink">
-            {t('autorag.embed_dims', undefined, locale)}
-          </label>
+        )}
+      </FormField>
+      <div className="grid grid-cols-2 gap-3">
+        <FormField label={t('autorag.embed_model', undefined, locale)} className="space-y-1">
+          {({ id }) => (
+            <Input
+              id={id}
+              required
+              value={form.embedModel}
+              onChange={(e) => onPatch({ embedModel: e.target.value })}
+              placeholder="text-embedding-3-small"
+              className="font-code text-xs"
+            />
+          )}
+        </FormField>
+        <FormField label={t('autorag.embed_dims', undefined, locale)} className="space-y-1">
+          {({ id }) => (
+            <Input
+              id={id}
+              type="number"
+              min={1}
+              max={16384}
+              value={form.embedDims}
+              onChange={(e) => onPatch({ embedDims: e.target.value })}
+              className="font-code text-xs tabular-nums"
+            />
+          )}
+        </FormField>
+      </div>
+      <FormField label={t('autorag.embed_key', undefined, locale)} className="space-y-1">
+        {({ id }) => (
           <Input
-            type="number"
-            min={1}
-            max={16384}
-            value={form.embedDims}
-            onChange={(e) => onPatch({ embedDims: e.target.value })}
-            className="font-code text-xs tabular-nums"
+            id={id}
+            type="password"
+            value={form.embedKey}
+            onChange={(e) => onPatch({ embedKey: e.target.value })}
+            placeholder="sk-..."
+            autoComplete="off"
+            className="font-code text-xs"
           />
-        </div>
-      </div>
-      <div className="space-y-1">
-        <label className="block text-xs font-medium text-ink">
-          {t('autorag.embed_key', undefined, locale)}
-        </label>
-        <Input
-          type="password"
-          value={form.embedKey}
-          onChange={(e) => onPatch({ embedKey: e.target.value })}
-          placeholder="sk-..."
-          autoComplete="off"
-          className="font-code text-xs"
-        />
-      </div>
-      <div className="flex items-center justify-between">
-        <span className="text-xs text-muted">{t('autorag.allow_loopback', undefined, locale)}</span>
-        <Switch
-          checked={form.allowLoopback}
-          onCheckedChange={(allowLoopback) => onPatch({ allowLoopback })}
-          aria-label={t('autorag.allow_loopback', undefined, locale)}
-        />
-      </div>
+        )}
+      </FormField>
+      <FormField
+        label={t('autorag.allow_loopback', undefined, locale)}
+        className="flex items-center justify-between space-y-0"
+        labelClassName="font-normal text-muted"
+      >
+        {(control) => (
+          <Switch
+            {...control}
+            checked={form.allowLoopback}
+            onCheckedChange={(allowLoopback) => onPatch({ allowLoopback })}
+          />
+        )}
+      </FormField>
     </div>
   );
 }
