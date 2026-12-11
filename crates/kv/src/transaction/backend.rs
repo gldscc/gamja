@@ -16,7 +16,9 @@ pub trait RawKv {
     fn get(&mut self, key: &[u8]) -> Result<Option<volume::Value>>;
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
     fn delete(&mut self, key: &[u8]) -> Result<()>;
-    fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+    /// Return a bounded, lease-retaining page. Borrow its entries while the
+    /// page is alive and drop it to return its memory budget.
+    fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<volume::Scan>;
     fn attach_commit_guard(&mut self, guard: Box<dyn volume::CommitGuard>);
 }
 
@@ -41,9 +43,8 @@ impl RawKv for OverlayWriter<'_> {
         OverlayWriter::delete(self, key)
     }
 
-    fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let batch = OverlayWriter::scan(self, &[], after, Bound::Unbounded, false, limit)?;
-        Ok(batch.entries().to_vec())
+    fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<volume::Scan> {
+        OverlayWriter::scan(self, &[], after, Bound::Unbounded, false, limit)
     }
 
     fn attach_commit_guard(&mut self, guard: Box<dyn volume::CommitGuard>) {
@@ -72,10 +73,8 @@ impl RawKv for volume::Transaction<'_> {
         volume::Transaction::delete(self, key)
     }
 
-    fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        Ok(volume::Transaction::scan(self, after, limit)?
-            .entries
-            .clone())
+    fn scan_raw(&mut self, after: Option<&[u8]>, limit: usize) -> Result<volume::Scan> {
+        volume::Transaction::scan(self, after, limit)
     }
 
     fn attach_commit_guard(&mut self, guard: Box<dyn volume::CommitGuard>) {
@@ -109,6 +108,7 @@ impl KvWriteOps for OverlayWriter<'_> {
         limit: usize,
     ) -> Result<ScanBatch> {
         OverlayWriter::scan(self, prefix, Some(cursor), opposite, reverse, limit)
+            .map(ScanBatch::from)
     }
 
     fn retain_bytes(&self, bytes: &[u8]) -> Result<volume::Value> {
@@ -149,7 +149,7 @@ impl KvWriteOps for volume::Transaction<'_> {
             reverse,
             limit,
         )?;
-        Ok(ScanBatch::Volume(Arc::new(scan)))
+        Ok(ScanBatch::from(scan))
     }
 
     fn retain_bytes(&self, bytes: &[u8]) -> Result<volume::Value> {
@@ -298,7 +298,7 @@ impl Source<'_, '_> {
                     reverse,
                     limit,
                 )?;
-                ScanBatch::Volume(Arc::new(scan))
+                ScanBatch::from(scan)
             }
             Self::Write(writer) => writer
                 .transaction_ref()?

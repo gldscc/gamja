@@ -442,6 +442,138 @@ fn overlay_tx_merges_staged_and_snapshot_for_get_scan_reverse_and_range() {
 }
 
 #[test]
+fn raw_manifest_pages_retain_leases_and_cursor_progress_on_both_backends() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        Store::new(
+            Group::create_image(dir.path().join("manifest-pages.img"), 64 << 20).unwrap(),
+            Limits {
+                cache_bytes: 0,
+                ..Limits::default()
+            },
+        )
+        .unwrap(),
+    );
+    let db = Database::raw(store.clone(), b"raw-manifest").unwrap();
+    let key = |n: u8| [0x80, b'm', n];
+    let payload = vec![0xA5; 8 << 10];
+    let seed = db.begin_native_write().unwrap();
+    seed.with_raw_kv(|raw| {
+        for n in 0..34 {
+            raw.put(&key(n * 2), &payload)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    seed.commit().unwrap();
+
+    for native in [false, true] {
+        let tx = if native {
+            db.begin_native_write().unwrap()
+        } else {
+            db.begin_write().unwrap()
+        };
+        tx.with_raw_kv(|raw| {
+            raw.delete(&key(0))?;
+            raw.put(&key(4), b"replacement")?;
+            raw.put(&key(3), b"inserted")?;
+            let baseline = store.budget_stats().used_bytes;
+            let mut cursor = Some(vec![0x80, b'm']);
+            let mut visited = Vec::new();
+            loop {
+                let page: volume::Scan = raw.scan_raw(cursor.as_deref(), 16)?;
+                let charged = page
+                    .entries
+                    .iter()
+                    .map(|(key, value)| key.capacity() + value.capacity())
+                    .sum::<usize>();
+                assert!(store.budget_stats().used_bytes >= baseline + charged);
+                for (key, value) in &page.entries {
+                    assert_eq!(&key[..2], &[0x80, b'm']);
+                    match key[2] {
+                        3 => assert_eq!(value, b"inserted"),
+                        4 => assert_eq!(value, b"replacement"),
+                        _ => assert_eq!(value, &payload),
+                    }
+                    visited.push(key[2]);
+                }
+                cursor = page.next_cursor.clone();
+                if let Some(next) = &cursor {
+                    assert_eq!(Some(next), page.entries.last().map(|(key, _)| key));
+                }
+                drop(page);
+                assert_eq!(store.budget_stats().used_bytes, baseline);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(visited, [vec![2, 3], (4..68).step_by(2).collect()].concat());
+            Ok(())
+        })
+        .unwrap();
+        // Uncommitted inserts, replacements and deletes do not escape this read traversal.
+        drop(tx);
+    }
+}
+
+#[test]
+fn typed_staged_merge_releases_accumulated_page_and_lookahead_on_result_limit_error() {
+    use std::ops::Bound;
+
+    const MAP: TableDefinition<u64, &[u8]> = TableDefinition::new("leased-range");
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        Store::new(
+            Group::create_image(dir.path().join("range-limit.img"), 64 << 20).unwrap(),
+            Limits {
+                cache_bytes: 0,
+                max_result_bytes: 96 << 10,
+                ..Limits::default()
+            },
+        )
+        .unwrap(),
+    );
+    let db = Database::raw(store.clone(), b"typed-range").unwrap();
+    let payload = vec![0xB7; 8 << 10];
+    let seed = db.begin_native_write().unwrap();
+    {
+        let mut table = seed.open_table(MAP).unwrap();
+        for n in 1..=8 {
+            table.insert(n * 2, payload.as_slice()).unwrap();
+        }
+    }
+    seed.commit().unwrap();
+
+    for reverse in [false, true] {
+        let tx = db.begin_write().unwrap();
+        let mut table = tx.open_table(MAP).unwrap();
+        for n in 1..=8 {
+            table.insert(n * 2 - 1, payload.as_slice()).unwrap();
+        }
+        let baseline = store.budget_stats().used_bytes;
+        {
+            let mut range = table
+                .range((Bound::Excluded(0), Bound::Excluded(17)))
+                .unwrap();
+            let result = if reverse {
+                range.next_back()
+            } else {
+                range.next()
+            };
+            assert!(matches!(result, Some(Err(Error::ResourceExhausted(_)))));
+        }
+        assert_eq!(store.budget_stats().used_bytes, baseline);
+        drop(table);
+        assert!(
+            tx.commit().is_err(),
+            "failed range must not publish staged keys"
+        );
+    }
+    let rd = db.begin_read().unwrap();
+    assert_eq!(rd.open_table(MAP).unwrap().len().unwrap(), 8);
+}
+
+#[test]
 fn concurrent_multi_namespace_wal_group_commit() {
     let dir = tempfile::tempdir().unwrap();
     let (_seed, store) = raw(&dir.path().join("multi-ns.img"));

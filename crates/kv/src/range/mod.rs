@@ -747,7 +747,13 @@ mod tests {
                     let expected_mat = if exact_full_mat {
                         exp.len()
                     } else {
+                        // WAL staging first materializes the source page, then copies only
+                        // selected staged puts under the merged page's lease.
                         committed_in_range
+                            + exp
+                                .iter()
+                                .filter(|row| !committed_rows.contains(row))
+                                .count()
                     };
 
                     let mat_before = native_value_materializations();
@@ -1028,7 +1034,10 @@ mod tests {
                     .collect();
                 assert_eq!(fwd, exp_patched, "native={native} fwd mismatch");
                 assert_eq!(volume::tree::overflow_value_reads() - ov_before, 0);
-                assert_eq!(native_value_materializations() - mat_before, expected.len());
+                assert_eq!(
+                    native_value_materializations() - mat_before,
+                    expected.len() + usize::from(!native)
+                );
 
                 let ov_before = volume::tree::overflow_value_reads();
                 let mat_before = native_value_materializations();
@@ -1043,7 +1052,10 @@ mod tests {
                     .collect();
                 assert_eq!(rev, exp_patched_rev, "native={native} rev mismatch");
                 assert_eq!(volume::tree::overflow_value_reads() - ov_before, 0);
-                assert_eq!(native_value_materializations() - mat_before, expected.len());
+                assert_eq!(
+                    native_value_materializations() - mat_before,
+                    expected.len() + usize::from(!native)
+                );
 
                 let ov_before = volume::tree::overflow_value_reads();
                 let mat_before = native_value_materializations();
@@ -1078,6 +1090,7 @@ mod tests {
         fn check_page<'r, 'd: 'r>(
             label: &str,
             page: u64,
+            staged_copies: usize,
             mut range_fn: impl FnMut(Bound<u64>, Bound<u64>) -> super::Range<'r, 'd, u64, &'static [u8]>,
         ) {
             // In-range 65th row is a 40 KiB overflow value: excluding the boundary key starts a
@@ -1097,7 +1110,7 @@ mod tests {
             );
             assert_eq!(
                 native_value_materializations() - mat_before,
-                RANGE_PREFETCH_BATCH,
+                RANGE_PREFETCH_BATCH + staged_copies,
                 "{label}: fwd lookahead materialized extra row"
             );
 
@@ -1116,7 +1129,7 @@ mod tests {
             );
             assert_eq!(
                 native_value_materializations() - mat_before,
-                RANGE_PREFETCH_BATCH,
+                RANGE_PREFETCH_BATCH + staged_copies,
                 "{label}: rev lookahead materialized extra row"
             );
 
@@ -1130,7 +1143,7 @@ mod tests {
             assert_eq!(volume::tree::overflow_value_reads() - ov_before, 0);
             assert_eq!(
                 native_value_materializations() - mat_before,
-                RANGE_PREFETCH_BATCH
+                RANGE_PREFETCH_BATCH + staged_copies
             );
         }
 
@@ -1138,27 +1151,27 @@ mod tests {
         {
             let rd = db.begin_read().unwrap();
             let tbl = rd.open_table(BIG_ITEMS).unwrap();
-            check_page("read-tx", page, |l, u| tbl.range((l, u)).unwrap());
+            check_page("read-tx", page, 0, |l, u| tbl.range((l, u)).unwrap());
         }
         // 2. WriteTransaction (overlay, clean)
         {
             let wr = db.begin_write().unwrap();
             let tbl = wr.open_table(BIG_ITEMS).unwrap();
-            check_page("overlay-clean", page, |l, u| tbl.range((l, u)).unwrap());
+            check_page("overlay-clean", page, 0, |l, u| tbl.range((l, u)).unwrap());
         }
         // 3. WriteTransaction (overlay, staged update in-range)
         {
             let wr = db.begin_write().unwrap();
             let mut tbl = wr.open_table(BIG_ITEMS).unwrap();
             tbl.insert(32, &b"staged32"[..]).unwrap();
-            check_page("overlay-dirty", page, |l, u| tbl.range((l, u)).unwrap());
+            check_page("overlay-dirty", page, 1, |l, u| tbl.range((l, u)).unwrap());
         }
         // 4. WriteTransaction (native CoW, staged update in-range)
         {
             let wr = db.begin_native_write().unwrap();
             let mut tbl = wr.open_table(BIG_ITEMS).unwrap();
             tbl.insert(32, &b"native32"[..]).unwrap();
-            check_page("native-dirty", page, |l, u| tbl.range((l, u)).unwrap());
+            check_page("native-dirty", page, 0, |l, u| tbl.range((l, u)).unwrap());
         }
     }
 
@@ -1223,7 +1236,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_wal_exact_full_page_releases_snapshot_lease_before_merge_admission() {
+    fn staged_wal_exact_full_page_transfers_snapshot_leases_during_merge() {
         let dir = tempfile::tempdir().unwrap();
         let img = dir.path().join("staged-exact-full-page.img");
         let page = RANGE_PREFETCH_BATCH as u64;
@@ -1323,7 +1336,8 @@ mod tests {
 
         // The first staged insertion occupies one merged slot. The second staged insertion fills
         // the last merged slot while the penultimate committed row is retained as lookahead and the
-        // final committed row remains in the snapshot page. Both must be released before admission.
+        // final committed row remains in the snapshot page. Their leases must be released
+        // before returning the merged page; the selected rows transfer their source charges.
         drop(tbl);
         {
             let mut tbl = wr.open_table(BIG_ITEMS).unwrap();
@@ -1354,7 +1368,7 @@ mod tests {
             );
             assert_eq!(
                 native_value_materializations() - mat_before,
-                RANGE_PREFETCH_BATCH
+                RANGE_PREFETCH_BATCH + 2
             );
         }
     }

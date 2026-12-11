@@ -200,7 +200,7 @@ mod tests {
         tx.commit().unwrap();
 
         let snap2 = store.snapshot().unwrap();
-        let scan = ScanBatch::Volume(Arc::new(snap2.scan(None, 8).unwrap()));
+        let scan = ScanBatch::from(snap2.scan(None, 8).unwrap());
         assert_eq!(scan.entries().len(), 2);
         let gk0 = AccessGuard::<u64>::raw_scan_key(scan.clone(), 0, 1, Kind::U64).unwrap();
         let gv0 = AccessGuard::<&str>::raw_row(scan.clone(), 0, Kind::String).unwrap();
