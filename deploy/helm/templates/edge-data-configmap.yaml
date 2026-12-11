@@ -1,4 +1,5 @@
 {{- if include "gamja.edgeDataEnabled" . }}
+{{- include "gamja.validateKvstoreHost" . }}
 {{- $fullname := include "gamja.fullname" . }}
 {{- $routes := include "gamja.edgeDataRoutes" . | fromJsonArray }}
 apiVersion: v1
@@ -25,10 +26,13 @@ data:
 
     [router]
     # The shared data host (`ingress.consoleHost`) is served in unified path-dispatch mode; the
-    # Admin Console host is denied here and belongs to `--role control`.
+    # Admin Console and KVStore control hosts are denied here and belong to `--role control`.
     unified_root_redirect = true
     {{- with .Values.ingress.adminConsoleHost }}
     admin_console_host = {{ . | quote }}
+    {{- end }}
+    {{- with include "gamja.dedicatedKvstoreHost" . }}
+    kvstore_host = {{ . | quote }}
     {{- end }}
     {{- range $routes }}
     {{- if .host }}
@@ -41,17 +45,27 @@ data:
     {{- $svc := printf "%s-%s" $fullname .component }}
     {{ .upstreamKey }} = { addr = {{ printf "%s:%d" $svc (int .port) | quote }}, sni = {{ $svc | quote }} }
     {{- end }}
-    {{- if .Values.rdb.enabled }}
+    {{- if or .Values.rdb.enabled .Values.kvstore.enabled }}
+    {{- $tcpTlsDir := ternary "/run/gamja/pgwire-tls" "/run/gamja/kvstore-tls" .Values.rdb.enabled }}
 
-    # PostgreSQL clients connect with TLS directly to this data Edge, which dials the private
-    # gw-rdb pgwire listener as an enrolled PeerRole::Edge. HTTP stays plaintext from Ingress.
+    # PostgreSQL pgwire and Valkey/Redis RESP clients connect with TLS directly to this data Edge,
+    # which dials private gw-rdb / gw-kvstore listeners as an enrolled PeerRole::Edge.
     [tcp]
-    tls_cert_path = "/run/gamja/pgwire-tls/tls.crt"
-    tls_key_path = "/run/gamja/pgwire-tls/tls.key"
+    tls_cert_path = {{ printf "%s/tls.crt" $tcpTlsDir | quote }}
+    tls_key_path = {{ printf "%s/tls.key" $tcpTlsDir | quote }}
+    {{- if .Values.rdb.enabled }}
 
     [tcp.pgwire]
     bind = {{ printf "0.0.0.0:%d" (int .Values.rdb.port) | quote }}
     {{- $svc := printf "%s-gw-rdb" $fullname }}
     default_upstream = { addr = {{ printf "%s:%d" $svc (int .Values.rdb.port) | quote }}, sni = {{ $svc | quote }} }
+    {{- end }}
+    {{- if .Values.kvstore.enabled }}
+
+    [tcp.kvstore]
+    bind = {{ printf "0.0.0.0:%d" (int .Values.kvstore.port) | quote }}
+    {{- $svc := printf "%s-gw-kvstore" $fullname }}
+    default_upstream = { addr = {{ printf "%s:%d" $svc (int .Values.kvstore.port) | quote }}, sni = {{ $svc | quote }} }
+    {{- end }}
     {{- end }}
 {{- end }}

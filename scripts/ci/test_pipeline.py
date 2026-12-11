@@ -105,7 +105,10 @@ class DeploySelectionTests(unittest.TestCase):
                 mock.patch.object(deploy, "check_helm_function"), \
                 mock.patch.object(deploy, "check_helm_edge_data"), \
                 mock.patch.object(deploy, "render_helm_docs", return_value=[
-                    {"kind": "ConfigMap", "data": {"gw-rdb.toml": '[pg_tls]\nmode = "edge_mtls"'}}
+                    {"kind": "ConfigMap", "data": {
+                        "gw-rdb.toml": '[pg_tls]\nmode = "edge_mtls"',
+                        "gw-kvstore.toml": '[tls]\nmode = "edge_mtls"',
+                    }}
                 ]):
             deploy.check_helm(root, selected)
             self.assertEqual(run.call_args.args[0][-2:], ["--binaries", "gamja-gw-sqs"])

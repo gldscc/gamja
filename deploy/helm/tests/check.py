@@ -139,6 +139,7 @@ def validate_msa_configs(bin_dir: Path, selected: tuple[str, ...], docs):
         "gw-sqs.toml": "gamja-gw-sqs",
         "gw-function.toml": "gamja-gw-function",
         "gw-rdb.toml": "gamja-gw-rdb",
+        "gw-kvstore.toml": "gamja-gw-kvstore",
         "id-vault.toml": "gamja-id",
     }
     env = clean_gamja_env()
@@ -561,9 +562,10 @@ EDGE_DATA_ROUTES = {
 EDGE_CONTROL_ROUTES = {
     "console-admin": (8080, "admin_console"),
     "id-vault": (8084, "id_vault"),
+    "gw-kvstore": (8088, "gw_kvstore"),
 }
 # Every Edge-fronted listener requests its Service DNS name as SAN for the Edge's SNI.
-EDGE_FRONTED = ("console-user", "console-admin", "gw-s3", "gw-registry", "gw-webdav", "gw-table", "gw-sqs", "gw-function", "gw-rdb")
+EDGE_FRONTED = ("console-user", "console-admin", "gw-s3", "gw-registry", "gw-webdav", "gw-table", "gw-sqs", "gw-function", "gw-rdb", "gw-kvstore")
 
 
 def check_edge_role(docs, role, *, config_key, pgwire=False):
@@ -590,31 +592,35 @@ def check_edge_role(docs, role, *, config_key, pgwire=False):
     return cfg
 
 
-def check_edge_routes(docs, role, routes, *, pgwire_port=None):
+def check_edge_routes(docs, role, routes, *, pgwire_port=None, kvstore_port=None):
     """Each route target admits only its Edge role on its port; the role egresses only to those."""
     for comp, port in routes.items():
         from_edge = one(docs, "NetworkPolicy", suffix=f"-{comp}-from-edge-{role}")["spec"]
         assert from_edge["ingress"][0]["ports"] == [{"port": port, "protocol": "TCP"}], (comp, role)
     egress = one(docs, "NetworkPolicy", suffix=f"-edge-{role}-egress")["spec"]["egress"]
     egress_ports = {p["port"] for rule in egress for p in rule["ports"]}
-    assert egress_ports == {7443, 53} | set(routes.values()) | ({pgwire_port} if pgwire_port else set()), (role, egress_ports)
+    tcp_ports = ({pgwire_port} if pgwire_port else set()) | ({kvstore_port} if kvstore_port else set())
+    assert egress_ports == {7443, 53} | set(routes.values()) | tcp_ports, (role, egress_ports)
 
 
-def check_edge_data(docs, dedicated_hosts, admin_host):
+def check_edge_data(docs, dedicated_hosts, admin_host, *, kvstore_host=None):
     """#646/#647: ingress -> edge-data (plaintext h2c) -> User Portal + every data-plane gateway as PeerRole::Edge."""
     one(docs, "ServiceAccount", suffix="-edge")
     cfg = check_edge_role(docs, "data", config_key="edge-data.toml", pgwire=True)
-    assert cfg["router"] == {
+    expected_router = {
         "unified_root_redirect": True,
         "admin_console_host": admin_host,
         **dedicated_hosts,
-    }, cfg["router"]
+    }
+    if kvstore_host:
+        expected_router["kvstore_host"] = kvstore_host
+    assert cfg["router"] == expected_router, cfg["router"]
     for comp, (port, _, upstream_key) in EDGE_DATA_ROUTES.items():
         assert cfg["upstreams"][upstream_key] == {
             "addr": f"test-gamja-{comp}:{port}", "sni": f"test-gamja-{comp}",
         }, (comp, cfg["upstreams"].get(upstream_key))
     assert set(cfg["upstreams"]) == {u for _, _, u in EDGE_DATA_ROUTES.values()}, cfg["upstreams"]
-    check_edge_routes(docs, "data", {comp: port for comp, (port, _, _) in EDGE_DATA_ROUTES.items()}, pgwire_port=5432)
+    check_edge_routes(docs, "data", {comp: port for comp, (port, _, _) in EDGE_DATA_ROUTES.items()}, pgwire_port=5432, kvstore_port=6379)
     for comp in EDGE_FRONTED:
         gw = one(docs, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]["containers"][0]
         gw_env = {e["name"]: e.get("value") for e in gw["env"]}
@@ -624,10 +630,13 @@ def check_edge_data(docs, dedicated_hosts, admin_host):
     assert function_cfg["table_endpoint"] == "https://test-gamja-gw-table:8000"
 
 
-def check_edge_control(docs, admin_host):
-    """#647: the Admin Console host and the data host's control paths -> edge-control -> console-admin / gamja-id."""
+def check_edge_control(docs, admin_host, *, kvstore_host=None):
+    """#647/#701: the Admin Console host, kvstore host, and the data host's control paths -> edge-control -> console-admin / gamja-id / gamja-gw-kvstore."""
     cfg = check_edge_role(docs, "control", config_key="edge-control.toml")
-    assert cfg["router"] == {"admin_console_host": admin_host}, cfg["router"]
+    expected_router = {"admin_console_host": admin_host, "kvstore_enabled": True}
+    if kvstore_host:
+        expected_router["kvstore_host"] = kvstore_host
+    assert cfg["router"] == expected_router, cfg["router"]
     # Restricted id-vault management entry point: empty by default -> 403 for every client.
     assert cfg["id_vault_admin_cidrs"] == [], cfg.get("id_vault_admin_cidrs")
     assert cfg["upstreams"] == {
@@ -639,7 +648,7 @@ def check_edge_control(docs, admin_host):
     assert not [sa for sa in all_of(docs, "ServiceAccount") if sa["metadata"]["name"].startswith("test-gamja-edge-")]
 
 
-def check_pgwire_route(docs, *, port, tls_secret, client_cidrs, http_ingress):
+def check_pgwire_route(docs, *, port, tls_secret, client_cidrs, http_ingress, kvstore_port=None):
     """Client TLS -> data Edge Service/pod -> enrolled mTLS -> RDB Service/pod; no direct client route."""
     edge_dep = one(docs, "Deployment", suffix="-edge-data")["spec"]["template"]
     rdb_dep = one(docs, "Deployment", suffix="-gw-rdb")["spec"]["template"]
@@ -651,11 +660,17 @@ def check_pgwire_route(docs, *, port, tls_secret, client_cidrs, http_ingress):
     assert edge_cfg["role"] == "data" and edge_cfg["upstream_tls"] is True
     assert edge_cfg["downstream_tls"] == {"mode": "plaintext"}
     assert edge_cfg["bind"] == ("0.0.0.0:8443" if http_ingress else "127.0.0.1:8443")
-    assert edge_cfg["tcp"] == {
+    expected_tcp = {
         "tls_cert_path": "/run/gamja/pgwire-tls/tls.crt",
         "tls_key_path": "/run/gamja/pgwire-tls/tls.key",
         "pgwire": {"bind": f"0.0.0.0:{port}", "default_upstream": {"addr": f"test-gamja-gw-rdb:{port}", "sni": "test-gamja-gw-rdb"}},
-    }, edge_cfg["tcp"]
+    }
+    if kvstore_port is not None:
+        expected_tcp["kvstore"] = {
+            "bind": f"0.0.0.0:{kvstore_port}",
+            "default_upstream": {"addr": f"test-gamja-gw-kvstore:{kvstore_port}", "sni": "test-gamja-gw-kvstore"},
+        }
+    assert edge_cfg["tcp"] == expected_tcp, edge_cfg["tcp"]
     assert rdb_cfg["pg_tls"] == {"mode": "edge_mtls"} and rdb_cfg["bind"] == f"0.0.0.0:{port}"
     assert [v for v in edge_pod["volumes"] if "secret" in v] == [{
         "name": "pgwire-tls", "secret": {"secretName": tls_secret, "defaultMode": 0o440, "items": [
@@ -673,7 +688,8 @@ def check_pgwire_route(docs, *, port, tls_secret, client_cidrs, http_ingress):
         assert {"name": "pgwire", "containerPort": port, "protocol": "TCP"} in pod["spec"]["containers"][0]["ports"]
     rdb_env = {e["name"]: e.get("value") for e in rdb_dep["spec"]["containers"][0]["env"]}
     assert rdb_env["GAMJA_CERT_DNS"] == "test-gamja-gw-rdb,test-gamja-gw-rdb.storage.svc"
-    assert {p["name"] for p in services["edge-data"]["ports"]} == ({"http", "pgwire", "metrics"} if http_ingress else {"pgwire", "metrics"})
+    expected_ports = {"pgwire", "metrics"} | ({"http"} if http_ingress else set()) | ({"kvstore"} if kvstore_port is not None else set())
+    assert {p["name"] for p in services["edge-data"]["ports"]} == expected_ports
     pg_port = [{"port": port, "protocol": "TCP"}]
     edge_selector = {"matchLabels": services["edge-data"]["selector"]}
     rdb_selector = {"matchLabels": services["gw-rdb"]["selector"]}
@@ -697,7 +713,190 @@ def check_pgwire_route(docs, *, port, tls_secret, client_cidrs, http_ingress):
         assert not all_of(docs, "Ingress")
         assert not [d for d in docs if d["metadata"]["name"].endswith("-edge-control")]
         assert one(docs, "NetworkPolicy", suffix="-public-http")["spec"]["ingress"] == []
-        check_edge_routes(docs, "data", {}, pgwire_port=port)
+        check_edge_routes(docs, "data", {}, pgwire_port=port, kvstore_port=kvstore_port)
+
+
+def check_kvstore_route(docs, *, port, api_port, tls_secret, client_cidrs, http_ingress, rdb_port=None):
+    """#701: Client RESP TLS -> data Edge Service/pod -> enrolled mTLS -> gw-kvstore; HTTP control -> edge-control."""
+    edge_dep = one(docs, "Deployment", suffix="-edge-data")["spec"]["template"]
+    kv_dep = one(docs, "Deployment", suffix="-gw-kvstore")["spec"]["template"]
+    edge_pod = edge_dep["spec"]
+    assert_projected_k8s_sa_token(edge_pod, "test-gamja-edge")
+    edge_container = edge_pod["containers"][0]
+    edge_cfg = tomllib.loads(one(docs, "ConfigMap", suffix="-edge-data")["data"]["edge-data.toml"])
+    kv_cfg = tomllib.loads(config_map(docs)["gw-kvstore.toml"])
+    tls_name = "pgwire-tls" if rdb_port is not None else "kvstore-tls"
+    tls_dir = f"/run/gamja/{tls_name}"
+    assert edge_cfg["role"] == "data" and edge_cfg["upstream_tls"] is True
+    assert edge_cfg["downstream_tls"] == {"mode": "plaintext"}
+    assert edge_cfg["bind"] == ("0.0.0.0:8443" if http_ingress else "127.0.0.1:8443")
+    assert edge_cfg["tcp"]["tls_cert_path"] == f"{tls_dir}/tls.crt"
+    assert edge_cfg["tcp"]["tls_key_path"] == f"{tls_dir}/tls.key"
+    assert edge_cfg["tcp"]["kvstore"] == {
+        "bind": f"0.0.0.0:{port}",
+        "default_upstream": {"addr": f"test-gamja-gw-kvstore:{port}", "sni": "test-gamja-gw-kvstore"},
+    }, edge_cfg["tcp"]
+    assert kv_cfg["tls"] == {"mode": "edge_mtls"}
+    assert kv_cfg["bind"] == f"0.0.0.0:{port}" and kv_cfg["api_bind"] == f"0.0.0.0:{api_port}"
+    assert kv_cfg["public_endpoint_host"] == "test-gamja-edge-data.storage.svc"
+    assert kv_cfg["public_endpoint_port"] == port
+    assert [v for v in edge_pod["volumes"] if "secret" in v] == [{
+        "name": tls_name, "secret": {"secretName": tls_secret, "defaultMode": 0o440, "items": [
+            {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
+        ]},
+    }]
+    assert {"name": tls_name, "mountPath": tls_dir, "readOnly": True} in edge_container["volumeMounts"]
+    services = {}
+    for component, pod, port_name in (("edge-data", edge_dep, "kvstore"), ("gw-kvstore", kv_dep, "resp")):
+        svc = one(docs, "Service", suffix=f"-{component}")["spec"]
+        services[component] = svc
+        assert svc["type"] == "ClusterIP"
+        assert all(pod["metadata"]["labels"][key] == val for key, val in svc["selector"].items())
+        assert {"name": port_name, "port": port, "targetPort": port_name, "protocol": "TCP"} in svc["ports"]
+        assert {"name": port_name, "containerPort": port, "protocol": "TCP"} in pod["spec"]["containers"][0]["ports"]
+    kv_env = {e["name"]: e.get("value") for e in kv_dep["spec"]["containers"][0]["env"]}
+    assert kv_env["GAMJA_CERT_DNS"] == "test-gamja-gw-kvstore,test-gamja-gw-kvstore.storage.svc"
+    expected_ports = {"kvstore", "metrics"} | ({"http"} if http_ingress else set()) | ({"pgwire"} if rdb_port is not None else set())
+    assert {p["name"] for p in services["edge-data"]["ports"]} == expected_ports
+    resp_port = [{"port": port, "protocol": "TCP"}]
+    edge_selector = {"matchLabels": services["edge-data"]["selector"]}
+    kv_selector = {"matchLabels": services["gw-kvstore"]["selector"]}
+    client_np = one(docs, "NetworkPolicy", suffix="-edge-data-kvstore")["spec"]
+    assert client_np == {"podSelector": edge_selector, "policyTypes": ["Ingress"], "ingress": [{
+        "from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/instance": "test", "app.kubernetes.io/part-of": "gamja"}}},
+                 *[{"ipBlock": {"cidr": cidr}} for cidr in client_cidrs]],
+        "ports": resp_port,
+    }]}
+    kv_np = one(docs, "NetworkPolicy", suffix="-gw-kvstore-resp-from-edge-data")["spec"]
+    assert kv_np == {"podSelector": kv_selector, "policyTypes": ["Ingress"], "ingress": [{"from": [{"podSelector": edge_selector}], "ports": resp_port}]}
+    edge_egress = one(docs, "NetworkPolicy", suffix="-edge-data-egress")["spec"]
+    assert edge_egress["podSelector"] == edge_selector
+    assert [rule for rule in edge_egress["egress"] if resp_port[0] in rule["ports"]] == [{"to": [{"podSelector": kv_selector}], "ports": resp_port}]
+    kv_ingress = [np["metadata"]["name"] for np in all_of(docs, "NetworkPolicy")
+                  if any(resp_port[0] in rule.get("ports", []) for rule in np["spec"].get("ingress", []))]
+    assert set(kv_ingress) == {"test-gamja-edge-data-kvstore", "test-gamja-gw-kvstore-resp-from-edge-data"}, kv_ingress
+    if http_ingress:
+        ctrl_cfg = tomllib.loads(one(docs, "ConfigMap", suffix="-edge-control")["data"]["edge-control.toml"])
+        assert ctrl_cfg["router"]["kvstore_enabled"] is True
+        assert ctrl_cfg["upstreams"]["gw_kvstore"] == {"addr": f"test-gamja-gw-kvstore:{api_port}", "sni": "test-gamja-gw-kvstore"}
+        ctrl_np = one(docs, "NetworkPolicy", suffix="-gw-kvstore-from-edge-control")["spec"]
+        assert ctrl_np["ingress"][0]["ports"] == [{"port": api_port, "protocol": "TCP"}]
+    else:
+        assert edge_cfg["upstreams"] == {}
+        assert not all_of(docs, "Ingress")
+        assert not [d for d in docs if d["metadata"]["name"].endswith("-edge-control")]
+        assert one(docs, "NetworkPolicy", suffix="-public-http")["spec"]["ingress"] == []
+        check_edge_routes(docs, "data", {}, pgwire_port=rdb_port, kvstore_port=port)
+
+
+def check_kvstore_tls_credentials():
+    """#701: kvstore requires a dedicated data-only TLS Secret, distinct from Ingress TLS and shared with pgwire when both enabled."""
+    tls_secret = "gamja-kvstore-tls"
+    ingress_secret = "gamja-tls"
+    admin_host = "admin.gamja.example.invalid"
+    kvstore = {"enabled": True, "tlsSecretName": tls_secret}
+    ingress = {"enabled": True, "className": "nginx", "tlsSecretName": ingress_secret, "adminConsoleHost": admin_host}
+    combined = {"ingress": {**ingress, "trustedOuterCIDRs": ["10.240.10.0/24"]}}
+    network_policy = {"enabled": True}
+
+    docs = render({**combined, "kvstore": kvstore, "networkPolicy": network_policy})
+    check_kvstore_route(docs, port=6379, api_port=8088, tls_secret=tls_secret, client_cidrs=[], http_ingress=True)
+    check_edge_role(docs, "control", config_key="edge-control.toml")
+
+    # kvstore RESP works without configuring any Ingress TLS credential.
+    docs = render({"kvstore": kvstore, "networkPolicy": network_policy})
+    check_kvstore_route(docs, port=6379, api_port=8088, tls_secret=tls_secret, client_cidrs=[], http_ingress=False)
+
+    # Both rdb and kvstore enabled with the same TLS Secret succeed.
+    both = render({
+        "rdb": {"enabled": True, "pgwireTlsSecretName": tls_secret},
+        "kvstore": kvstore,
+        "networkPolicy": network_policy,
+    })
+    check_kvstore_route(both, port=6379, api_port=8088, tls_secret=tls_secret, client_cidrs=[], http_ingress=False, rdb_port=5432)
+
+    # Both rdb and kvstore enabled with different TLS Secrets fail closed.
+    mismatch = {
+        "rdb": {"enabled": True, "pgwireTlsSecretName": "gamja-pgwire-tls"},
+        "kvstore": kvstore,
+    }
+    assert "must reference the same data-only TLS Secret" in render(mismatch, ok=False)
+
+    missing = "kvstore.enabled requires existing kvstore.tlsSecretName"
+    for values in ({}, {"ingress": {"tlsSecretName": ingress_secret}}, combined):
+        assert missing in render({**values, "kvstore": {"enabled": True}}, ok=False)
+    assert missing in render({"kvstore": {**kvstore, "tlsSecretName": " "}}, ok=False)
+    reused = {**combined, "kvstore": {**kvstore, "tlsSecretName": ingress_secret}}
+    assert "kvstore.tlsSecretName must differ from ingress.tlsSecretName" in render(reused, ok=False)
+
+    # Console-enabled with shared/absent kvstoreHost (including case-only match to consoleHost):
+    # /v1/kvstore on consoleHost and / on adminConsoleHost both route to edge-control without duplicating hosts.
+    for shared_host in ("", "GAMJA.example.invalid"):
+        shared_docs = render({
+            "ingress": {**combined["ingress"], "kvstoreHost": shared_host},
+            "kvstore": kvstore,
+            "networkPolicy": network_policy,
+        })
+        shared_ing = one(shared_docs, "Ingress")["spec"]
+        shared_hosts = [r["host"] for r in shared_ing["rules"]]
+        assert len(shared_hosts) == len(set(shared_hosts)), shared_hosts
+        console_rule = next(r for r in shared_ing["rules"] if r["host"] == "gamja.example.invalid")
+        assert any(
+            p["path"] == "/v1/kvstore" and p["backend"]["service"]["name"] == "test-gamja-edge-control"
+            for p in console_rule["http"]["paths"]
+        ), console_rule
+        shared_data_cfg = tomllib.loads(one(shared_docs, "ConfigMap", suffix="-edge-data")["data"]["edge-data.toml"])
+        assert "kvstore_host" not in shared_data_cfg["router"], shared_data_cfg["router"]
+
+    # Console-disabled with kvstore + ingress requires a dedicated kvstoreHost distinct from consoleHost.
+    no_console_base = {
+        "console": {"enabled": False},
+        "ingress": {
+            "enabled": True,
+            "className": "nginx",
+            "tlsSecretName": ingress_secret,
+            "trustedOuterCIDRs": ["10.240.10.0/24"],
+        },
+        "kvstore": kvstore,
+        "networkPolicy": network_policy,
+    }
+    assert "ingress.kvstoreHost is required" in render(no_console_base, ok=False)
+    assert "ingress.kvstoreHost must differ from ingress.consoleHost" in render(
+        {**no_console_base, "ingress": {**no_console_base["ingress"], "kvstoreHost": "GAMJA.example.invalid"}},
+        ok=False,
+    )
+    kv_only_host = "kvstore.gamja.example.invalid"
+    no_console_docs = render({
+        **no_console_base,
+        "ingress": {**no_console_base["ingress"], "kvstoreHost": kv_only_host},
+    })
+    check_kvstore_route(no_console_docs, port=6379, api_port=8088, tls_secret=tls_secret, client_cidrs=[], http_ingress=True)
+    no_console_ing = one(no_console_docs, "Ingress")["spec"]
+    assert kv_only_host in no_console_ing["tls"][0]["hosts"], no_console_ing["tls"]
+    kv_rule = next(r for r in no_console_ing["rules"] if r["host"] == kv_only_host)
+    assert kv_rule["http"]["paths"] == [{
+        "path": "/",
+        "pathType": "Prefix",
+        "backend": {"service": {"name": "test-gamja-edge-control", "port": {"name": "http"}}},
+    }], kv_rule
+    no_console_ctrl = tomllib.loads(one(no_console_docs, "ConfigMap", suffix="-edge-control")["data"]["edge-control.toml"])
+    assert no_console_ctrl["router"] == {"kvstore_enabled": True, "kvstore_host": kv_only_host}, no_console_ctrl["router"]
+    no_console_data = tomllib.loads(one(no_console_docs, "ConfigMap", suffix="-edge-data")["data"]["edge-data.toml"])
+    assert no_console_data["router"]["kvstore_host"] == kv_only_host, no_console_data["router"]
+
+    # Dedicated kvstoreHost must not collide with any enabled data-plane host (exact, case-insensitive, or S3 subdomain).
+    data_host_collisions = [
+        ({"s3": {"enabled": True}}, "s3.gamja.example.invalid", "gw-s3"),
+        ({"s3": {"enabled": True}}, "S3.GAMJA.EXAMPLE.INVALID", "gw-s3"),
+        ({"s3": {"enabled": True}}, "bucket.s3.gamja.example.invalid", "gw-s3"),
+        ({"table": {"enabled": True}, "ingress": {"tableHost": "table.gamja.example.invalid"}}, "TABLE.gamja.example.invalid", "gw-table"),
+        ({"idVault": {"enabled": True}, "ingress": {"idVaultHost": "id.gamja.example.invalid"}}, "id.gamja.example.invalid", "id-vault"),
+    ]
+    for extra_vals, colliding_host, comp in data_host_collisions:
+        merged_ingress = {**combined["ingress"], **extra_vals.get("ingress", {}), "kvstoreHost": colliding_host}
+        bad = {**combined, **extra_vals, "ingress": merged_ingress, "kvstore": kvstore}
+        err = render(bad, ok=False)
+        assert f"must differ from enabled {comp} data host" in err, (colliding_host, comp, err)
 
 
 def check_pgwire_tls_credentials():
@@ -740,12 +939,19 @@ def check_app_version_image_tags():
     csi_app_ver = read_chart_app_version(CSI_CHART)
 
     # 1. deploy/helm default tags derive from Chart.AppVersion; explicit tag override wins.
-    docs = render({"sqs": {"enabled": True}, "rdb": {"enabled": True, "pgwireTlsSecretName": "gamja-pgwire-tls"}, "idVault": {"enabled": True}})
+    docs = render({
+        "sqs": {"enabled": True},
+        "rdb": {"enabled": True, "pgwireTlsSecretName": "gamja-pgwire-tls"},
+        "kvstore": {"enabled": True, "tlsSecretName": "gamja-pgwire-tls"},
+        "idVault": {"enabled": True},
+    })
     by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
     agent_img = by_id[("StatefulSet", "test-gamja-agent")]["spec"]["template"]["spec"]["containers"][0]["image"]
     sqs_img = by_id[("Deployment", "test-gamja-gw-sqs")]["spec"]["template"]["spec"]["containers"][0]["image"]
+    kvstore_img = by_id[("Deployment", "test-gamja-gw-kvstore")]["spec"]["template"]["spec"]["containers"][0]["image"]
     assert agent_img == f"ghcr.io/gldscc/gamja-agent:{helm_app_ver}", agent_img
     assert sqs_img == f"ghcr.io/gldscc/gamja-gw-sqs:{helm_app_ver}", sqs_img
+    assert kvstore_img == f"ghcr.io/gldscc/gamja-gw-kvstore:{helm_app_ver}", kvstore_img
 
     override_docs = render({"images": {"agent": {"tag": "v9.9.9-override"}}})
     override_by_id = {(d["kind"], d["metadata"]["name"]): d for d in override_docs}
@@ -955,6 +1161,7 @@ def main():
         "sqs": {"enabled": True},
         "function": {"enabled": True, "enableIpv6Egress": True, "internalGatewayAccess": {"enabled": True}},
         "rdb": {"enabled": True, "pgwireTlsSecretName": "gamja-pgwire-tls"},
+        "kvstore": {"enabled": True, "tlsSecretName": "gamja-pgwire-tls"},
         "idVault": {
             "enabled": True,
             "replicaCount": 2,
@@ -972,6 +1179,7 @@ def main():
             "sqsHost": "sqs.gamja.example.com",
             "functionHost": "function.gamja.example.com",
             "rdbDataHost": "rds-data.gamja.example.com",
+            "kvstoreHost": "kvstore.gamja.example.com",
             "idVaultHost": "id.gamja.example.com",
             "tlsSecretName": "gamja-tls",
             "trustedOuterCIDRs": ["10.240.10.0/24"],
@@ -982,6 +1190,7 @@ def main():
             "httpPodSelector": {"matchLabels": {"app.kubernetes.io/name": "ingress-controller"}},
             "nfsCIDRs": ["10.242.1.25/32"],
             "rdbCIDRs": ["10.242.2.25/32"],
+            "kvstoreCIDRs": ["10.242.3.25/32"],
             "metricsCIDRs": ["10.240.99.0/24"],
         },
     })
@@ -1004,9 +1213,9 @@ def main():
     assert len(ipv6_blocks) == 1 and "2002::/16" in ipv6_blocks[0]["except"], ipv6_blocks
     check_agent_pod_security(production)
     assert set(config_map(production)) == {
-        "agent.toml", "console.toml", "gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml", "id-vault.toml",
+        "agent.toml", "console.toml", "gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml", "gw-kvstore.toml", "id-vault.toml",
     }
-    for comp in ("console-user", "console-admin", "gw-s3", "gw-nfs", "gw-registry", "gw-webdav", "gw-table", "gw-sqs", "gw-function", "gw-rdb", "id-vault"):
+    for comp in ("console-user", "console-admin", "gw-s3", "gw-nfs", "gw-registry", "gw-webdav", "gw-table", "gw-sqs", "gw-function", "gw-rdb", "gw-kvstore", "id-vault"):
         dep = one(production, "Deployment", suffix=f"-{comp}")["spec"]["template"]["spec"]
         assert_projected_k8s_sa_token(dep, f"test-gamja-{comp}")
         one(production, "Service", suffix=f"-{comp}")
@@ -1031,6 +1240,7 @@ def main():
     control_on_data = {(path, kind) for path, kind, be in data_paths if be == edge_control_be}
     assert ("/console/api/admin", "Prefix") in control_on_data and ("/scim", "Prefix") in control_on_data, control_on_data
     assert ("/auth/v1/authz", "Prefix") in control_on_data, control_on_data
+    assert ("/v1/kvstore", "Prefix") in control_on_data, control_on_data
     # Internal-only id-vault management is never forwarded to edge-control by the public Ingress:
     # on the data host it falls through to edge-data, whose router denies it.
     assert not any(p.startswith(("/v1/sys", "/v1/idp")) for p, _ in control_on_data), control_on_data
@@ -1041,13 +1251,15 @@ def main():
         "function_host": "function.gamja.example.com", "rdb_data_host": "rds-data.gamja.example.com",
         "id_vault_host": "id.gamja.example.com",
     }
-    assert set(backends_by_host) == set(dedicated_hosts.values()) | {"gamja.example.com", "admin.gamja.example.com"}
+    assert set(backends_by_host) == set(dedicated_hosts.values()) | {"gamja.example.com", "admin.gamja.example.com", "kvstore.gamja.example.com"}
+    assert backends_by_host["kvstore.gamja.example.com"] == [("/", "Prefix", edge_control_be)]
     for host in dedicated_hosts.values():
         assert {be for _, _, be in backends_by_host[host]} == {edge_data_be}, (host, backends_by_host[host])
-    check_edge_data(production, dedicated_hosts, "admin.gamja.example.com")
-    check_edge_control(production, "admin.gamja.example.com")
+    check_edge_data(production, dedicated_hosts, "admin.gamja.example.com", kvstore_host="kvstore.gamja.example.com")
+    check_edge_control(production, "admin.gamja.example.com", kvstore_host="kvstore.gamja.example.com")
     assert len(ing["tls"]) == 1 and ing["tls"][0]["secretName"] == "gamja-tls" and "admin.gamja.example.com" in ing["tls"][0]["hosts"]
-    check_pgwire_route(production, port=5432, tls_secret="gamja-pgwire-tls", client_cidrs=["10.242.2.25/32"], http_ingress=True)
+    check_pgwire_route(production, port=5432, tls_secret="gamja-pgwire-tls", client_cidrs=["10.242.2.25/32"], http_ingress=True, kvstore_port=6379)
+    check_kvstore_route(production, port=6379, api_port=8088, tls_secret="gamja-pgwire-tls", client_cidrs=["10.242.3.25/32"], http_ingress=True, rdb_port=5432)
     check_console_split(production)
     # #962: gamja-id serves the user auth front door, so it checks CSRF/Origin against the public origin.
     check_id_vault_service_readiness(
@@ -1103,7 +1315,7 @@ def main():
     nfs_np = one(production, "NetworkPolicy", suffix="-gw-nfs")["spec"]
     assert nfs_np["ingress"][0]["ports"] == [{"port": 2049, "protocol": "TCP"}]
     validate_msa_configs(bin_dir, binaries, production)
-    for gw_toml in ("gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml"):
+    for gw_toml in ("gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml", "gw-kvstore.toml"):
         gw_cfg = tomllib.loads(config_map(production)[gw_toml])
         assert gw_cfg["authz"] == {
             "bootstrap_file": "/etc/gamja/authz/bootstrap.json",
@@ -1174,6 +1386,14 @@ def main():
         {"rdb": {"enabled": True, "port": 8443, "pgwireTlsSecretName": "gamja-pgwire-tls"}},  # cannot share Edge HTTP listener
         {"rdb": {"enabled": True, "port": 2049, "pgwireTlsSecretName": "gamja-pgwire-tls"}},  # never NFS on Edge
         {**ingress_base, "rdb": {"enabled": True, "port": 15432, "pgwireTlsSecretName": "gamja-pgwire-tls"}, "edgeControl": {"port": 15432}},  # public HTTP policy cannot permit pgwire
+        {"kvstore": {"enabled": True, "tlsMode": "direct", "tlsSecretName": "gamja-kvstore-tls"}},  # no plaintext RESP in Helm
+        {"kvstore": {"enabled": True, "tlsSecretName": "gamja-kvstore-tls"}, "connection": {"mode": "direct", "directTlsSecret": "direct-tls"}},
+        {"kvstore": {"enabled": True, "port": 8443, "tlsSecretName": "gamja-kvstore-tls"}},  # cannot share Edge HTTP listener
+        {"kvstore": {"enabled": True, "port": 2049, "tlsSecretName": "gamja-kvstore-tls"}},  # never NFS on Edge
+        {"kvstore": {"enabled": True, "port": 8088, "apiPort": 8088, "tlsSecretName": "gamja-kvstore-tls"}},
+        {"rdb": {"enabled": True, "port": 6379, "pgwireTlsSecretName": "gamja-data-tls"}, "kvstore": {"enabled": True, "port": 6379, "tlsSecretName": "gamja-data-tls"}},
+        {**ingress_base, "kvstore": {"enabled": True, "port": 16379, "tlsSecretName": "gamja-kvstore-tls"}, "edgeControl": {"port": 16379}},
+        {**ingress_base, "kvstore": {"enabled": True, "tlsSecretName": "gamja-kvstore-tls"}, "ingress": {**ingress_base["ingress"], "kvstoreHost": "admin.gamja.example.invalid"}},
         {"auth": {"authz": {"bootstrapFile": "bootstrap.json"}}},
         {"auth": {"authz": {"bootstrapFile": "../escape.json", "bootstrapConfigMap": "authz-bootstrap"}}},
         {"auth": {"authz": {"securityMaxStalenessSecs": 0}}},
@@ -1228,6 +1448,7 @@ def main():
     for bad in invalid:
         render(bad, ok=False)
     check_pgwire_tls_credentials()
+    check_kvstore_tls_credentials()
     ingress_only = render({**ingress_base, "networkPolicy": {"enabled": True}})
     check_edge_role(ingress_only, "data", config_key="edge-data.toml")
     check_edge_role(ingress_only, "control", config_key="edge-control.toml")

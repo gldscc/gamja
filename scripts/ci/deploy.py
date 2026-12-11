@@ -134,6 +134,7 @@ def check_service_env_config(bin_dir: Path, binaries: tuple[str, ...], service_n
         "gamja-gw-sqs": "gamja-gw-sqs",
         "gamja-gw-function": "gamja-gw-function",
         "gamja-gw-rdb": "gamja-gw-rdb",
+        "gamja-gw-kvstore": "gamja-gw-kvstore",
         "gamja-id": "gamja-id",
     }
     binary_name = binary_map.get(service_name)
@@ -230,7 +231,7 @@ def check_component_manifest():
                 raise SystemExit(
                     f"deploy/helm/values.yaml {section}.metricsPort={sec_vals['metricsPort']} != SSOT {expected_ports['metrics']}"
                 )
-            for key, helm_key in (("rpc", "rpcPort"), ("http", "port"), ("nfs", "port"), ("pgwire", "port"), ("dataApi", "dataApiPort"), ("https", "port")):
+            for key, helm_key in (("rpc", "rpcPort"), ("http", "port"), ("nfs", "port"), ("pgwire", "port"), ("dataApi", "dataApiPort"), ("resp", "port"), ("api", "apiPort"), ("https", "port")):
                 if key in expected_ports and int(sec_vals[helm_key]) != expected_ports[key]:
                     raise SystemExit(
                         f"deploy/helm/values.yaml {section}.{helm_key}={sec_vals[helm_key]} != SSOT {expected_ports[key]}"
@@ -498,7 +499,7 @@ def check_compose_host_port_overrides(compose: list[str]):
         rendered = json.loads(
             run(
                 compose + ["--env-file", ".env.example", "-f", "compose.yaml", *overlay,
-                           "--profile", "nfs", "--profile", "rdb", "config", "--format", "json"],
+                           "--profile", "nfs", "--profile", "rdb", "--profile", "kvstore", "config", "--format", "json"],
                 cwd=DOCKER_DIR,
                 environment=override_env,
             )
@@ -535,11 +536,12 @@ def check_docker(bin_dir: Path, binaries: tuple[str, ...]):
         ("sqs", ["-f", "compose.yaml", "--profile", "sqs"], set(), {"gamja-gw-sqs"}),
         ("function", ["-f", "compose.yaml", "--profile", "function"], set(), {"gamja-gw-function"}),
         ("rdb", ["-f", "compose.yaml", "--profile", "rdb"], set(), {"gamja-gw-rdb"}),
+        ("kvstore", ["-f", "compose.yaml", "--profile", "kvstore"], set(), {"gamja-gw-kvstore"}),
         ("id-vault", ["-f", "compose.yaml", "--profile", "id-vault"], set(), {"gamja-id"}),
-        ("direct", ["-f", "compose.yaml", "-f", "compose.direct.yaml", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "function", "--profile", "rdb", "--profile", "id-vault"],
-         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb", "gamja-id", "gamja-edge-data", "gamja-edge-control"}),
-        ("ha", ["-f", "compose.yaml", "-f", "compose.ha.yaml", "--profile", "init", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "function", "--profile", "rdb", "--profile", "id-vault"],
-         {"gamja-gw-nfs"}, {"gamja-controller-1", "gamja-controller-2", "gamja-controller-3", "gamja-agent-1", "gamja-agent-2", "gamja-agent-3", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb", "gamja-id", "init-ha-controllers"}),
+        ("direct", ["-f", "compose.yaml", "-f", "compose.direct.yaml", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "function", "--profile", "rdb", "--profile", "kvstore", "--profile", "id-vault"],
+         {"gamja-gw-nfs"}, {"gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb", "gamja-gw-kvstore", "gamja-id", "gamja-edge-data", "gamja-edge-control"}),
+        ("ha", ["-f", "compose.yaml", "-f", "compose.ha.yaml", "--profile", "init", "--profile", "nfs", "--profile", "registry", "--profile", "webdav", "--profile", "table", "--profile", "sqs", "--profile", "function", "--profile", "rdb", "--profile", "kvstore", "--profile", "id-vault"],
+         {"gamja-gw-nfs"}, {"gamja-controller-1", "gamja-controller-2", "gamja-controller-3", "gamja-agent-1", "gamja-agent-2", "gamja-agent-3", "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb", "gamja-gw-kvstore", "gamja-id", "init-ha-controllers"}),
     ]
 
     clean_env = clean_gamja_env()
@@ -947,6 +949,11 @@ def check_helm(bin_dir: Path, binaries: tuple[str, ...]):
                       if d["kind"] == "ConfigMap" and "gw-rdb.toml" in d.get("data", {}))
     if tomllib.loads(rdb_config).get("pg_tls") != {"mode": "edge_mtls"}:
         raise SystemExit("Helm gamja-gw-rdb pgwire must use only enrolled Edge mTLS")
+    kv_docs = render_helm_docs("--set", "kvstore.enabled=true", "--set", "kvstore.tlsSecretName=gamja-kvstore-tls")
+    kv_config = next(d["data"]["gw-kvstore.toml"] for d in kv_docs
+                     if d["kind"] == "ConfigMap" and "gw-kvstore.toml" in d.get("data", {}))
+    if tomllib.loads(kv_config).get("tls") != {"mode": "edge_mtls"}:
+        raise SystemExit("Helm gamja-gw-kvstore RESP must use only enrolled Edge mTLS")
 
 
 def main(argv=None):

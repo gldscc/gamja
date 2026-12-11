@@ -1,5 +1,6 @@
 {{- if include "gamja.edgeControlEnabled" . }}
 {{- include "gamja.validateAdminConsoleHost" . }}
+{{- include "gamja.validateKvstoreHost" . }}
 {{- $fullname := include "gamja.fullname" . }}
 {{- $routes := include "gamja.edgeControlRoutes" . | fromJsonArray }}
 apiVersion: v1
@@ -28,7 +29,15 @@ data:
     mode = "plaintext"
 
     [router]
+    {{- if .Values.console.enabled }}
     admin_console_host = {{ .Values.ingress.adminConsoleHost | quote }}
+    {{- end }}
+    {{- if .Values.kvstore.enabled }}
+    kvstore_enabled = true
+    {{- with include "gamja.dedicatedKvstoreHost" . }}
+    kvstore_host = {{ . | quote }}
+    {{- end }}
+    {{- end }}
 
     [upstreams]
     {{- range $routes }}

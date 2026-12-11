@@ -49,6 +49,10 @@ images:
     repository: ghcr.io/gldscc/gamja-gw-rdb
     tag: ""
     pullPolicy: IfNotPresent
+  gwKvstore:
+    repository: ghcr.io/gldscc/gamja-gw-kvstore
+    tag: ""
+    pullPolicy: IfNotPresent
   idVault:
     repository: ghcr.io/gldscc/gamja-id
     tag: ""
@@ -599,6 +603,55 @@ rdb:
     targetMemoryUtilizationPercentage: null
     behavior: {}
 
+# Opt-in Valkey/Redis RESP2/RESP3 + ElastiCache Control-Plane Gateway (`gamja-gw-kvstore`, :6379 RESP + :8088 control API + :9090 probes/metrics).
+# Clients connect with RESP TLS to `<fullname>-edge-data:<kvstore.port>` (not gw-kvstore); control API traffic
+# traverses `<fullname>-edge-control` over HTTP/2 cluster mTLS.
+# Requires cluster enrollment and an existing data-only TLS Secret, even when HTTP Ingress is disabled.
+kvstore:
+  enabled: false
+  replicaCount: 1
+  port: 6379
+  # The RESP listener consumes the same enrolled cluster identity as its HTTP control-plane listener.
+  tlsMode: edge_mtls
+  # Existing TLS Secret (tls.crt/tls.key) in the release namespace, required when kvstore.enabled.
+  # Must differ from ingress.tlsSecretName when HTTP Ingress is enabled; when both rdb.enabled and
+  # kvstore.enabled are true, rdb.pgwireTlsSecretName and kvstore.tlsSecretName must reference the same Secret.
+  tlsSecretName: ""
+  apiPort: 8088
+  metricsPort: 9090
+  # Client-facing shared Edge RESP endpoint advertised by ElastiCache/native cluster APIs.
+  # Empty defaults to `<fullname>-edge-data.<namespace>.svc` and `kvstore.port`.
+  publicEndpointHost: ""
+  publicEndpointPort: 0
+  region: us-east-1
+  cluster: default
+  maxConnections: 256
+  maxBlockingWorkers: 32
+  drainTimeoutSeconds: 30
+  resources:
+    requests:
+      cpu: 50m
+      memory: 48Mi
+      ephemeral-storage: 256Mi
+    limits:
+      cpu: "2"
+      memory: 192Mi
+      ephemeral-storage: 2Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
+
 # Opt-in IdP + Vault Secrets/KMS/STS Service (`gamja-id`, :8084 HTTP + :9090 probes/metrics).
 # Multi-replica deployments (`replicaCount > 1`) MUST configure envelope auto-unseal via `unsealKeySecret`;
 # manual Shamir unseal keeps shares/root KEK in pod-local RAM (requires `replicaCount: 1`).
@@ -675,6 +728,7 @@ networkPolicy:
   httpPodSelector: null
   nfsCIDRs: []
   rdbCIDRs: [] # Additional client CIDRs allowed to the data Edge pgwire listener, never gw-rdb.
+  kvstoreCIDRs: [] # Additional client CIDRs allowed to the data Edge kvstore RESP TLS listener, never gw-kvstore.
   metricsCIDRs: []
   metricsNamespaceSelector: null
   metricsPodSelector: null
@@ -713,6 +767,7 @@ ingress:
   sqsHost: "" # Optional separate host for SQS HTTP gateway.
   functionHost: "" # Optional separate host for the Lambda API (`gamja-gw-function:8087`).
   rdbDataHost: "" # Optional separate host for RDS Data API HTTP gateway (`gamja-gw-rdb:8086`).
+  kvstoreHost: "" # Optional separate host for KVStore / ElastiCache control-plane HTTP gateway (`gamja-gw-kvstore:8088` via edge-control).
   idVaultHost: "" # Optional separate host for IdP + Vault KMS/Secrets/STS (`gamja-id:8084`).
   tlsSecretName: "" # Existing TLS Secret (tls.crt/tls.key) for HTTP Ingress only.
   # Ingress controller Pod CIDRs trusted by gamja-edge for the outer X-Forwarded-For hop only;

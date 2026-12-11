@@ -53,6 +53,7 @@ COMPONENTS=(cli:gamja:gamja:gamja-cli:local controller:gamja-controller:gamja-co
   gw-table:gamja-gw-table:gamja-gw-table:gamja-gw-table:local gw-sqs:gamja-gw-sqs:gamja-gw-sqs:gamja-gw-sqs:local
   gw-function:gamja-gw-function:gamja-gw-function:gamja-gw-function:local
   gw-rdb:gamja-gw-rdb:gamja-gw-rdb:gamja-gw-rdb:local
+  gw-kvstore:gamja-gw-kvstore:gamja-gw-kvstore:gamja-gw-kvstore:local
   id-vault:gamja-id:gamja-id:gamja-id:local)
 # service -> PeerRole join-token role : node id : .env token key.
 ENROLL=(gamja-agent:agent:gamja-agent-1:GAMJA_AGENT_JOIN_TOKEN
@@ -67,6 +68,7 @@ ENROLL=(gamja-agent:agent:gamja-agent-1:GAMJA_AGENT_JOIN_TOKEN
   gamja-gw-sqs:gateway-sqs:gamja-gw-sqs-1:GAMJA_GW_SQS_JOIN_TOKEN
   gamja-gw-function:gateway-function:gamja-gw-function-1:GAMJA_GW_FUNCTION_JOIN_TOKEN
   gamja-gw-rdb:gateway-rdb:gamja-gw-rdb-1:GAMJA_GW_RDB_JOIN_TOKEN
+  gamja-gw-kvstore:gateway-kvstore:gamja-gw-kvstore-1:GAMJA_GW_KVSTORE_JOIN_TOKEN
   gamja-id:id-vault:gamja-id-vault-1:GAMJA_ID_VAULT_JOIN_TOKEN)
 
 log() { printf '[smoke-edge] %s\n' "$*" >&2; }
@@ -76,7 +78,7 @@ compose() {
   [[ -f "${WORK}/.env" ]] || fail "internal: ${WORK}/.env missing; write_env must run before compose"
   docker compose -p "${PROJECT}" --env-file "${WORK}/.env" -f "${DOCKER_DIR}/compose.yaml" \
     --profile registry --profile webdav --profile table --profile sqs --profile function --profile rdb \
-    --profile id-vault "$@"
+    --profile kvstore --profile id-vault "$@"
 }
 
 cleanup() {
@@ -311,6 +313,26 @@ with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
 PYTHON
 }
 
+# The kvstore profile must answer a RESP PING over the public TLS listener and the
+# private, enrolled mTLS upstream (`gamja-edge-data:6379` -> `gamja-gw-kvstore:6379`).
+assert_kvstore_tls_route() {
+  python3 - "${KVSTORE_PORT}" "${PUBLIC_HOST}" "${WORK}/data-ca.crt" <<'PYTHON'
+import socket
+import ssl
+import sys
+
+port, host, ca = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+context = ssl.create_default_context(cafile=ca)
+with socket.create_connection(("127.0.0.1", port), timeout=10) as raw:
+    with context.wrap_socket(raw, server_hostname=host) as tls:
+        tls.sendall(b"*1\r\n$4\r\nPING\r\n")
+        reply = tls.recv(64)
+        if reply != b"+PONG\r\n":
+            raise SystemExit(f"kvstore RESP PING did not reach private mTLS gateway: {reply!r}")
+PYTHON
+  log "kvstore RESP/TLS PING -> +PONG via gamja-edge-data"
+}
+
 # route NAME CODE_RE BODY_RE curl-args...: the status must match CODE_RE and, when BODY_RE is
 # non-empty, the body must match it (the Edge's own deny is a bare 404, so a protocol-shaped
 # answer proves the request crossed the Edge mTLS hop to the intended upstream).
@@ -403,39 +425,44 @@ edge_counter() {
 
 # Control-plane paths must be served by gamja-edge-control (request counter rises, deny counter
 # flat) and denied on gamja-edge-data (404, zero lateral admin exposure).
-# via_edge_control NAME CODE_RE URL
+# via_edge_control NAME CODE_RE URL [curl-args...]
 via_edge_control() {
+  local name="$1" code_re="$2" url="$3"; shift 3
   local before denied_before after denied_after
   before="$(edge_counter gamja-edge-control gamja_edge_requests_total)"
   denied_before="$(edge_counter gamja-edge-control gamja_edge_denied_total)"
-  route "$1" "$2" '' "$3"
+  route "${name}" "${code_re}" '' "$@" "${url}"
   after="$(edge_counter gamja-edge-control gamja_edge_requests_total)"
   denied_after="$(edge_counter gamja-edge-control gamja_edge_denied_total)"
-  log "$1: gamja-edge-control requests_total ${before} -> ${after}, denied_total ${denied_before} -> ${denied_after}"
-  awk -v a="${after}" -v b="${before}" 'BEGIN { exit !(a > b) }' || fail "$1 did not reach gamja-edge-control"
-  [[ "${denied_after}" == "${denied_before}" ]] || fail "gamja-edge-control denied $1"
+  log "${name}: gamja-edge-control requests_total ${before} -> ${after}, denied_total ${denied_before} -> ${denied_after}"
+  awk -v a="${after}" -v b="${before}" 'BEGIN { exit !(a > b) }' || fail "${name} did not reach gamja-edge-control"
+  [[ "${denied_after}" == "${denied_before}" ]] || fail "gamja-edge-control denied ${name}"
 }
 
 assert_control_and_isolation() {
   # Data edge must deny control-plane paths (404).
   route admin-api-data-edge-denied 404 'denied on data role' "https://localhost:${HTTPS_PORT}/console/api/cluster/snapshot"
   route scim-data-edge-denied 404 'denied on data role' "https://localhost:${HTTPS_PORT}/scim/v2/Users"
-  # Control edge serves admin APIs and SCIM 2.0 provisioning (`/scim/v2/*`).
+  route kvstore-data-edge-denied 404 'denied on data role' "https://localhost:${HTTPS_PORT}/v1/kvstore/clusters"
+  # Control edge serves admin APIs, SCIM 2.0 provisioning (`/scim/v2/*`), and KVStore control APIs.
   via_edge_control admin-api-control-edge 401 "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/console/api/cluster/snapshot"
   via_edge_control scim-control-edge '[1-4][0-9][0-9]' "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/scim/v2/Users"
+  via_edge_control kvstore-control-edge 401 "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/v1/kvstore/clusters"
+  via_edge_control kvstore-elasticache-control-edge '401|403' \
+    "https://${ADMIN_HOST}:${ADMIN_HTTPS_PORT}/?Action=DescribeCacheClusters&Version=2015-02-02" -X POST
 }
 
 assert_edge_metric() {
   local count
   count="$(edge_counter gamja-edge-data gamja_edge_upstream_mtls_handshakes_total)"
-  log "gamja_edge_upstream_mtls_handshakes_total=${count}"
+  log "gamja-edge-data gamja_edge_upstream_mtls_handshakes_total=${count}"
   awk -v c="${count}" 'BEGIN { exit !(c > 0) }' || fail "edge-data established no mTLS upstream connections"
 }
 
 assert_plaintext_rejected() {
   local target host port
   for target in gamja-gw-table:8000 gamja-gw-s3:9000 gamja-gw-registry:5000 gamja-gw-webdav:8081 \
-    gamja-console-user:8080 gamja-console-admin:8080; do
+    gamja-gw-kvstore:8088 gamja-console-user:8080 gamja-console-admin:8080; do
     IFS=: read -r host port <<<"${target}"
     if internal_http_get "${host}" "${port}" / 2>/dev/null | grep -q '^HTTP/'; then
       fail "plaintext HTTP to ${target} from the Compose network was served"
@@ -454,12 +481,13 @@ main() {
   export_edge_bundles
   assert_public_tls_hostname
   assert_pgwire_tls_route
+  assert_kvstore_tls_route
   assert_routes
   assert_admin_login_and_mutation
   assert_control_and_isolation
   assert_edge_metric
   assert_plaintext_rejected
-  log "PASS: verified public TLS hostname, pgwire TLS, API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-edge-{data,control} rustls TLS -> mTLS; data/control isolation enforced; id-vault management rejected; metric > 0; plaintext rejected"
+  log "PASS: verified public TLS hostname, pgwire TLS, kvstore RESP/TLS & control API, API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-edge-{data,control} rustls TLS -> mTLS; data/control isolation enforced; id-vault management rejected; metric > 0; plaintext rejected"
 }
 
 main "$@"

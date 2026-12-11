@@ -614,3 +614,226 @@ fn zero_nfs_surface_in_upstream_services() {
         assert!(!svc.as_str().contains("nfs"));
     }
 }
+
+#[test]
+fn kvstore_control_routing_host_sigv4_disabled_and_conflicts() {
+    let cfg = RouterConfig {
+        admin_console_host: Some("admin.gamja.local".into()),
+        kvstore_host: Some("kvstore.gamja.local".into()),
+        kvstore_enabled: true,
+        ..RouterConfig::unified_default()
+    };
+
+    let kv_auth = sigv4_header("kvstore");
+    let ec_auth = sigv4_header("elasticache");
+    let iam_auth = sigv4_header("iam");
+    let s3_auth = sigv4_header("s3");
+
+    // Dedicated kvstore_host routes to GwKvstore on Control role (plain or matching SigV4).
+    for auth in [None, Some(kv_auth.as_str()), Some(ec_auth.as_str())] {
+        assert_eq!(
+            route(
+                EdgeRole::Control,
+                &cfg,
+                &RequestMeta {
+                    method: "POST",
+                    host: Some("kvstore.gamja.local"),
+                    path: "/",
+                    authorization: auth,
+                    ..RequestMeta::default()
+                }
+            ),
+            RouteTarget::Proxy(UpstreamService::GwKvstore)
+        );
+    }
+
+    // Matching SigV4 services on shared host route to GwKvstore on Control role.
+    for auth in [kv_auth.as_str(), ec_auth.as_str()] {
+        assert_eq!(
+            route(
+                EdgeRole::Control,
+                &cfg,
+                &RequestMeta {
+                    method: "POST",
+                    path: "/",
+                    authorization: Some(auth),
+                    ..RequestMeta::default()
+                }
+            ),
+            RouteTarget::Proxy(UpstreamService::GwKvstore)
+        );
+    }
+
+    // Data role denies kvstore_host fail-closed.
+    assert!(matches!(
+        route(
+            EdgeRole::Data,
+            &cfg,
+            &RequestMeta {
+                method: "GET",
+                host: Some("kvstore.gamja.local"),
+                path: "/v1/kvstore/clusters",
+                ..RequestMeta::default()
+            }
+        ),
+        RouteTarget::Deny { status: 404, .. }
+    ));
+
+    // Conflicting control paths or SigV4 services on kvstore routes are denied even when enabled.
+    let enabled_with_rdb = RouterConfig {
+        rdb_mgmt_enabled: true,
+        ..cfg.clone()
+    };
+    for conflicting in [
+        RequestMeta {
+            method: "GET",
+            host: Some("kvstore.gamja.local"),
+            path: "/v1/sys/seal-status",
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            path: "/v1/sys/seal-status",
+            query: Some("Action=DescribeCacheClusters&Version=2015-02-02"),
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            host: Some("kvstore.gamja.local"),
+            path: "/console/",
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            host: Some("kvstore.gamja.local"),
+            path: "/v1/rdb/clusters",
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            path: "/console/api/admin/users",
+            query: Some("Action=DescribeCacheClusters&Version=2015-02-02"),
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            path: "/v1/rdb/clusters",
+            query: Some("Action=DescribeCacheClusters&Version=2015-02-02"),
+            ..RequestMeta::default()
+        },
+    ] {
+        assert!(
+            matches!(
+                route(EdgeRole::Control, &enabled_with_rdb, &conflicting),
+                RouteTarget::Deny { status: 404, .. }
+            ),
+            "conflicting kvstore signal must be denied: {conflicting:?}"
+        );
+    }
+    for conflicting in [iam_auth.as_str(), s3_auth.as_str()] {
+        assert!(matches!(
+            route(
+                EdgeRole::Control,
+                &cfg,
+                &RequestMeta {
+                    method: "GET",
+                    path: "/v1/kvstore/clusters",
+                    authorization: Some(conflicting),
+                    ..RequestMeta::default()
+                }
+            ),
+            RouteTarget::Deny { status: 404, .. }
+        ));
+    }
+
+    // With kvstore_enabled=false, every kvstore signal is denied fail-closed on Control
+    // (including dedicated host at root/non-root and conflicting service classifications).
+    let disabled = RouterConfig {
+        kvstore_enabled: false,
+        rdb_mgmt_enabled: true,
+        ..cfg
+    };
+    for meta in [
+        RequestMeta {
+            method: "GET",
+            host: Some("kvstore.gamja.local"),
+            path: "/",
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            host: Some("kvstore.gamja.local"),
+            path: "/v1/kvstore/clusters",
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            host: Some("kvstore.gamja.local"),
+            path: "/console/",
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            host: Some("kvstore.gamja.local"),
+            path: "/console/api/admin/users",
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            host: Some("kvstore.gamja.local"),
+            path: "/v1/rdb/clusters",
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "POST",
+            host: Some("kvstore.gamja.local"),
+            path: "/",
+            authorization: Some(&iam_auth),
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            path: "/v1/kvstore/clusters",
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            path: "/v1/kvstore/clusters",
+            authorization: Some(&iam_auth),
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "POST",
+            path: "/",
+            authorization: Some(&ec_auth),
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "POST",
+            path: "/",
+            query: Some("Action=DescribeCacheClusters&Version=2015-02-02"),
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "POST",
+            path: "/",
+            query: Some("Action=DescribeCacheClusters&Version=2015-02-02"),
+            authorization: Some(&iam_auth),
+            ..RequestMeta::default()
+        },
+        RequestMeta {
+            method: "GET",
+            path: "/console/",
+            query: Some("Action=DescribeCacheClusters&Version=2015-02-02"),
+            ..RequestMeta::default()
+        },
+    ] {
+        assert!(
+            matches!(
+                route(EdgeRole::Control, &disabled, &meta),
+                RouteTarget::Deny { status: 404, .. }
+            ),
+            "kvstore_enabled=false must deny {meta:?}"
+        );
+    }
+}
