@@ -1,13 +1,14 @@
 //! Sealed BLAKE3 binary codec for durable [`super::S3ObjectEvent`] records (`Magic::S3ObjectEvent`).
 #![forbid(unsafe_code)]
 
-use super::{ObjectCreatedKind, ObjectRemovedKind, S3ObjectEvent, S3ObjectEventKind};
+use super::{ObjectCreatedKind, ObjectRemovedKind, S3EventOwner, S3ObjectEvent, S3ObjectEventKind};
 use model::{
     DatasetId, Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
 };
 
-const CODEC_VERSION: u16 = 2;
+const CODEC_VERSION: u16 = 3;
+const PREVIOUS_CODEC_VERSION: u16 = 2;
 const LABEL: &str = "S3ObjectEvent";
 const MAX_BUCKET_BYTES: usize = 256;
 const MAX_KEY_BYTES: usize = 4096;
@@ -71,6 +72,54 @@ fn read_opt_str(
     }
 }
 
+/// Encode the event owner in durable event and approval records.
+pub fn write_owner(w: &mut BinaryWriter, owner: &S3EventOwner) -> Result<()> {
+    match owner {
+        S3EventOwner::Unverified => w.write_u8(0),
+        S3EventOwner::Verified {
+            namespace,
+            bucket_generation,
+        } => {
+            crate::authz::validate_namespace(namespace)?;
+            w.write_u8(1);
+            w.write_str_u16(
+                namespace,
+                MAX_PRINCIPAL_BYTES,
+                "owner namespace",
+                Endian::Big,
+            )?;
+            w.write_str_u16(
+                bucket_generation,
+                MAX_BUCKET_BYTES,
+                "owner generation",
+                Endian::Big,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Decode the event owner from a durable event or approval record.
+pub fn read_owner(r: &mut BinaryReader<'_>) -> Result<S3EventOwner> {
+    match r.read_u8()? {
+        0 => Ok(S3EventOwner::Unverified),
+        1 => {
+            let namespace = r.read_str_u16(MAX_PRINCIPAL_BYTES, "owner namespace", Endian::Big)?;
+            crate::authz::validate_namespace(namespace)
+                .map_err(|_| Error::corruption("invalid event owner namespace"))?;
+            let bucket_generation =
+                r.read_str_u16(MAX_BUCKET_BYTES, "owner generation", Endian::Big)?;
+            Ok(S3EventOwner::Verified {
+                namespace: namespace.to_owned(),
+                bucket_generation: bucket_generation.to_owned(),
+            })
+        }
+        _ => Err(Error::corruption("invalid S3 event owner tag")),
+    }
+}
+
+pub const MAX_ENCODED_OWNER_BYTES: usize = 5 + MAX_PRINCIPAL_BYTES + MAX_BUCKET_BYTES;
+
 /// Encode [`S3ObjectEvent`] into a BLAKE3-sealed `GJS3EV01` binary frame.
 pub fn encode_s3_object_event(event: &S3ObjectEvent) -> Result<Vec<u8>> {
     if event.bucket.is_empty() || event.bucket.len() > MAX_BUCKET_BYTES {
@@ -114,6 +163,7 @@ pub fn encode_s3_object_event(event: &S3ObjectEvent) -> Result<Vec<u8>> {
                 Endian::Big,
             )?;
             w.write_u64(event.at_ms, Endian::Big);
+            write_owner(w, &event.owner)?;
             Ok(())
         },
     )
@@ -121,10 +171,18 @@ pub fn encode_s3_object_event(event: &S3ObjectEvent) -> Result<Vec<u8>> {
 
 /// Decode a BLAKE3-sealed `GJS3EV01` binary frame into an [`S3ObjectEvent`].
 pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
+    let version = if raw
+        .get(Magic::S3ObjectEvent.as_bytes().len()..)
+        .is_some_and(|rest| rest.starts_with(&PREVIOUS_CODEC_VERSION.to_be_bytes()))
+    {
+        PREVIOUS_CODEC_VERSION
+    } else {
+        CODEC_VERSION
+    };
     let mut r = open_sealed_frame(
         raw,
         Magic::S3ObjectEvent.as_bytes(),
-        CODEC_VERSION,
+        version,
         Endian::Big,
         LABEL,
     )?;
@@ -145,6 +203,11 @@ pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
     let event = tag_to_event_kind(r.read_u8()?)?;
     let principal = r.read_str_u16(MAX_PRINCIPAL_BYTES, "principal", Endian::Big)?;
     let at_ms = r.read_u64(Endian::Big)?;
+    let owner = if version == CODEC_VERSION {
+        read_owner(&mut r)?
+    } else {
+        S3EventOwner::Unverified
+    };
     r.finish()?;
     Ok(S3ObjectEvent {
         seq,
@@ -157,6 +220,7 @@ pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
         size,
         event,
         principal: principal.to_owned(),
+        owner,
         at_ms,
     })
 }
@@ -179,6 +243,10 @@ mod tests {
                 content_type: None,
                 size: 12_345,
                 event: S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Put),
+                owner: S3EventOwner::Verified {
+                    namespace: "example-tenant".to_owned(),
+                    bucket_generation: "12:1:7".to_owned(),
+                },
                 principal: "static:AKIA0000000000000001".into(),
                 at_ms: 1_700_000_000_123,
             },
@@ -192,6 +260,7 @@ mod tests {
                 content_type: None,
                 size: 0,
                 event: S3ObjectEventKind::ObjectRemoved(ObjectRemovedKind::Delete),
+                owner: S3EventOwner::Unverified,
                 principal: "gamja:s3".into(),
                 at_ms: 1_700_000_001_000,
             },
@@ -205,6 +274,7 @@ mod tests {
                 content_type: None,
                 size: 5_000_000,
                 event: S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::CompleteMultipartUpload),
+                owner: S3EventOwner::Unverified,
                 principal: "arn:gamja:iam::team-a:role/uploader".into(),
                 at_ms: 1_700_000_002_000,
             },
@@ -218,6 +288,7 @@ mod tests {
                 content_type: None,
                 size: 77,
                 event: S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Copy),
+                owner: S3EventOwner::Unverified,
                 principal: "gamja:s3".into(),
                 at_ms: 1_700_000_003_000,
             },
@@ -231,6 +302,7 @@ mod tests {
                 content_type: None,
                 size: 0,
                 event: S3ObjectEventKind::ObjectRemoved(ObjectRemovedKind::DeleteMarkerCreated),
+                owner: S3EventOwner::Unverified,
                 principal: "gamja:s3".into(),
                 at_ms: 1_700_000_004_000,
             },

@@ -7,10 +7,7 @@ use super::super::{
         MicroStoreObjectRouter, MicroStoreTableRouter,
     },
     quota::AgentQuotaRuntime,
-    s3_events::{
-        HttpFunctionEventInvoker, LazyReadonlyAuthority, S3EventDispatcherRuntime,
-        S3EventSubscriberRegistry,
-    },
+    s3_events::{HttpFunctionEventInvoker, S3EventDispatcherRuntime, S3EventSubscriberRegistry},
     shield::AgentShieldRuntime,
     telemetry::AgentTelemetryEngine,
 };
@@ -62,7 +59,6 @@ pub(super) struct DataServices {
     pub(super) telemetry_engine: Arc<AgentTelemetryEngine>,
     pub(super) rdb_engine: Arc<rdb::RdbEngine>,
     pub(super) live_events_ring: Arc<contracts::events::LiveEventRing>,
-    pub(super) platform_tables: contracts::table::PlatformTableClient,
     pub(super) autorag_rpc: Arc<AgentAutoRagRpc>,
     pub(super) s3_event_registry: Arc<S3EventSubscriberRegistry>,
 }
@@ -228,7 +224,6 @@ pub(super) fn init_data_services(
             telemetry_engine: housekeeping.telemetry_engine,
             rdb_engine,
             live_events_ring,
-            platform_tables,
             autorag_rpc,
             s3_event_registry,
         },
@@ -551,25 +546,18 @@ pub(super) fn init_replication_and_shield(
             .auto_rag()
             .attach_branch_reader(Arc::downgrade(&branch_reader));
     }
-    let lazy_authority = Arc::new(LazyReadonlyAuthority::new(data.platform_tables.clone()));
     let http_invoker = config
         .network
         .s3_function_endpoint
         .as_deref()
         .map(|endpoint| {
-            HttpFunctionEventInvoker::new(
-                endpoint,
-                Arc::clone(&lazy_authority),
-                storage.cluster_tls.clone(),
-            )
-            .map(Arc::new)
+            HttpFunctionEventInvoker::new(endpoint, storage.cluster_tls.clone()).map(Arc::new)
         })
         .transpose()?;
     let s3_event_dispatcher = Arc::new(S3EventDispatcherRuntime::new(
         Arc::clone(&storage.microstore_router),
         Arc::clone(&data.s3_event_registry),
         Arc::clone(&auto_rag_rpc),
-        lazy_authority,
         http_invoker,
         storage
             .bootstrap_handle

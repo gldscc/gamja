@@ -25,6 +25,7 @@ struct Identity {
     _lease: Option<Arc<dyn Send + Sync>>,
     bucket: Option<String>,
     dataset: Option<DatasetId>,
+    event_owner: contracts::s3_events::S3EventOwner,
     access_key: String,
     principal: String,
     session_token: Option<String>,
@@ -105,15 +106,16 @@ impl S3Access for Access {
                     (None, None) => {}
                     _ => return Err(s3s::s3_error!(InvalidToken)),
                 }
-                let allowed = if let Some(policy) = policy {
+                let authorization = if let Some(policy) = policy {
                     run_blocking_sync(|| policy(&auth_ctx))
                 } else {
                     provider
                         .authorize_context(&access_key, session_token.as_deref(), &auth_ctx)
                         .await
+                        .map(provider::PutAuthorization::from)
                 }
                 .map_err(provider_error)?;
-                if !allowed {
+                if !authorization.allowed {
                     return Err(s3s::s3_error!(AccessDenied));
                 }
                 Identity {
@@ -123,6 +125,7 @@ impl S3Access for Access {
                     access_key,
                     principal: credential.principal,
                     session_token,
+                    event_owner: authorization.owner,
                     is_anonymous: false,
                 }
             }
@@ -145,6 +148,7 @@ impl S3Access for Access {
                     access_key: String::new(),
                     principal: "anonymous".to_owned(),
                     session_token: None,
+                    event_owner: contracts::s3_events::S3EventOwner::Unverified,
                     is_anonymous: true,
                 }
             }
@@ -240,6 +244,37 @@ pub(crate) fn authorize<T>(
     resolve_bucket(state, bucket)
 }
 
+pub(crate) fn authorize_put<T>(
+    state: &State,
+    request: &S3Request<T>,
+    bucket: &str,
+) -> S3Result<(DatasetId, contracts::s3_events::S3EventOwner)> {
+    let dataset = authorize(state, request, bucket, true)?;
+    let owner = request
+        .extensions
+        .get::<Identity>()
+        .filter(|identity| {
+            identity.dataset == Some(dataset) && identity.bucket.as_deref() == Some(bucket)
+        })
+        .map(|identity| identity.event_owner.clone())
+        .unwrap_or_default();
+    let contracts::s3_events::S3EventOwner::Verified {
+        bucket_generation, ..
+    } = &owner
+    else {
+        return Ok((dataset, owner));
+    };
+    let bound_dataset = bucket_generation
+        .split(':')
+        .next()
+        .and_then(|part| part.parse::<u64>().ok());
+    if bound_dataset == Some(dataset.0) {
+        Ok((dataset, owner))
+    } else {
+        Ok((dataset, contracts::s3_events::S3EventOwner::Unverified))
+    }
+}
+
 fn validated_identity<T>(request: &S3Request<T>) -> S3Result<&Identity> {
     let identity = request
         .extensions
@@ -333,6 +368,7 @@ pub async fn authenticate_in_process<T>(
         access_key: credentials.access_key.clone(),
         principal: cred.principal,
         session_token: None,
+        event_owner: contracts::s3_events::S3EventOwner::Unverified,
         is_anonymous: false,
     });
     Ok(())
@@ -579,6 +615,7 @@ pub(crate) fn insert_test_identity<T>(
         access_key: access_key.to_owned(),
         principal: principal.to_owned(),
         session_token: None,
+        event_owner: contracts::s3_events::S3EventOwner::Unverified,
         is_anonymous: false,
     });
 }
@@ -773,6 +810,7 @@ mod tests {
             access_key: "ak".into(),
             principal: "user:ak".into(),
             session_token: None,
+            event_owner: contracts::s3_events::S3EventOwner::Unverified,
             is_anonymous: false,
         });
         assert_eq!(

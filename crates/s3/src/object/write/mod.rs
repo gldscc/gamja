@@ -1,7 +1,10 @@
 mod batch;
 
 use super::{now, reject_unsupported_headers, storage_error, validate_body, validate_metadata};
-use crate::{Gateway, authentication::authorize};
+use crate::{
+    Gateway,
+    authentication::{authorize, authorize_put},
+};
 use base64::Engine;
 pub(crate) use batch::delete_objects_with_outcomes;
 use contracts::object_meta::ObjectMeta;
@@ -11,7 +14,7 @@ pub(crate) async fn put(
     gateway: &Gateway,
     req: S3Request<PutObjectInput>,
 ) -> S3Result<S3Response<PutObjectOutput>> {
-    let dataset = authorize(&gateway.state, &req, &req.input.bucket, true)?;
+    let (dataset, event_owner) = authorize_put(&gateway.state, &req, &req.input.bucket)?;
     reject_unsupported_headers(&req.headers)?;
     let content_encoding = super::encoding::request(
         req.input.content_encoding.as_deref(),
@@ -112,25 +115,28 @@ pub(crate) async fn put(
         sse_kid_out = Some(sse_meta.key_id.clone());
         sse_kms_meta = Some(sse_meta);
     }
-    gateway
-        .put_staged(
-            dataset,
-            req.input.key,
-            staged,
-            ObjectMeta {
-                version: contracts::object_meta::S3_METADATA_VERSION,
-                etag: etag.clone(),
-                content_type: req
-                    .input
-                    .content_type
-                    .unwrap_or_else(|| "application/octet-stream".to_owned()),
-                content_encoding,
-                metadata,
-                modified: now(),
-                sse_kms: sse_kms_meta,
-                checksums,
-            },
-            expected,
+    crate::server::PUBLICATION_OWNER
+        .scope(
+            event_owner,
+            gateway.put_staged(
+                dataset,
+                req.input.key,
+                staged,
+                ObjectMeta {
+                    version: contracts::object_meta::S3_METADATA_VERSION,
+                    etag: etag.clone(),
+                    content_type: req
+                        .input
+                        .content_type
+                        .unwrap_or_else(|| "application/octet-stream".to_owned()),
+                    content_encoding,
+                    metadata,
+                    modified: now(),
+                    sse_kms: sse_kms_meta,
+                    checksums,
+                },
+                expected,
+            ),
         )
         .await?;
     Ok(S3Response::new(PutObjectOutput {

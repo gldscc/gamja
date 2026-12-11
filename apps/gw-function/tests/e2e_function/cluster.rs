@@ -135,3 +135,97 @@ async fn async_destination_reaches_gw_sqs_over_cluster_mtls_as_gateway_function(
         "{roles:?}"
     );
 }
+
+#[tokio::test]
+async fn s3_event_route_requires_agent_peer_and_verified_owner() {
+    use contracts::s3_events::{FUNCTION_S3_EVENT_INVOKE_PATH, FunctionS3EventInvocation};
+    use gateway_kit::http::test_support::h2_send;
+
+    let fixture = Fixture::start_clustered().await;
+    let pki = fixture.cluster.as_ref().unwrap();
+    let addr = fixture.addr();
+    let send = |role, path: &str, source_account: Option<&str>| {
+        let client = pki.slot(role, "s3-event-test");
+        let request = http::Request::post(format!("https://localhost:{}{path}", addr.port()))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(
+                serde_json::to_vec(&FunctionS3EventInvocation {
+                    function_arn: "arn:aws:lambda:us-east-1:root:function:s3-peer-target".into(),
+                    bucket: "allowed-bucket".into(),
+                    source_account: source_account.map(str::to_owned),
+                    payload_json: "{}".into(),
+                })
+                .unwrap(),
+            )))
+            .unwrap();
+        async move { h2_send(&client, addr, request).await }
+    };
+    assert_eq!(
+        send(
+            PeerRole::GatewayS3,
+            FUNCTION_S3_EVENT_INVOKE_PATH,
+            Some("root")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN,
+    );
+    assert_eq!(
+        send(
+            PeerRole::Agent,
+            "/2015-03-31/functions/s3-peer-target/invocations",
+            Some("root")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN,
+    );
+    let missing_owner = send(PeerRole::Agent, FUNCTION_S3_EVENT_INVOKE_PATH, None).await;
+    assert_eq!(missing_owner.status(), StatusCode::FORBIDDEN);
+    assert!(String::from_utf8_lossy(missing_owner.body()).contains("OwnerUnverified"));
+
+    assert_status(
+        &fixture
+            .create(
+                "s3-peer-target",
+                ROLE,
+                3,
+                &[("index.js", "exports.handler = () => true;")],
+            )
+            .await,
+        StatusCode::CREATED,
+    );
+    assert_status(
+        &fixture
+            .request(
+                Method::POST,
+                &format!("{FUNCTIONS}/s3-peer-target/policy"),
+                Some(json!({
+                    "StatementId": "allow-s3-peer",
+                    "Action": "lambda:InvokeFunction",
+                    "Principal": "s3.amazonaws.com",
+                    "SourceArn": "arn:aws:s3:::allowed-bucket",
+                    "SourceAccount": "root"
+                })),
+                &[],
+            )
+            .await,
+        StatusCode::CREATED,
+    );
+    assert_eq!(
+        send(
+            PeerRole::Agent,
+            FUNCTION_S3_EVENT_INVOKE_PATH,
+            Some("different-account")
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN,
+    );
+    assert_eq!(
+        send(PeerRole::Agent, FUNCTION_S3_EVENT_INVOKE_PATH, Some("root"))
+            .await
+            .status(),
+        StatusCode::ACCEPTED,
+    );
+}

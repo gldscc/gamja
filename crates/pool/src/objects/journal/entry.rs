@@ -12,8 +12,12 @@ use volume::{Store, budget::MemoryLease, journal::Record};
 
 pub(super) const MUTATION_BYTES: usize = 4 + 32 + 4 + 32;
 const HAS_S3_SOURCE: u32 = 1 << 31;
+const DESCRIPTOR_V2: u32 = 1 << 30;
 const MAX_BUCKET_BYTES: usize = 256;
-const MAX_SOURCE_BYTES: usize = 5 + MAX_BUCKET_BYTES + MAX_CALLER_PRINCIPAL_BYTES;
+const MAX_SOURCE_BYTES: usize = 5
+    + MAX_BUCKET_BYTES
+    + MAX_CALLER_PRINCIPAL_BYTES
+    + contracts::s3_events::codec::MAX_ENCODED_OWNER_BYTES;
 pub(super) const MAX_DESCRIPTOR_BYTES: usize =
     4 + MAX_RESULT_BYTES + MAX_FRAMES * PTR_DELTA_BYTES + MAX_SOURCE_BYTES;
 pub(super) const DESCRIPTOR_MEMORY: usize = 2 * MAX_DESCRIPTOR_BYTES + 1024;
@@ -38,7 +42,7 @@ pub(super) fn encode_descriptor(
     if source.is_some() {
         object_len |= HAS_S3_SOURCE;
     }
-    bytes.write_u32(object_len, Endian::Big);
+    bytes.write_u32(object_len | DESCRIPTOR_V2, Endian::Big);
     bytes.as_mut_vec().extend(object);
     if let Some(source) = source {
         bytes.write_u8(source.kind.tag());
@@ -49,6 +53,7 @@ pub(super) fn encode_descriptor(
             "S3 principal",
             Endian::Big,
         )?;
+        contracts::s3_events::codec::write_owner(&mut bytes, &source.owner)?;
     }
     for ptr in ptrs {
         ptr.encode_into(bytes.as_mut_vec())?;
@@ -146,7 +151,15 @@ impl Entry {
         let mut descriptor = self.parse_descriptor(memory, &bytes)?;
         drop(bytes);
         let source_bytes = descriptor.source.as_ref().map_or(0, |source| {
-            source.bucket.capacity() + source.principal.capacity()
+            source.bucket.capacity()
+                + source.principal.capacity()
+                + match &source.owner {
+                    contracts::s3_events::S3EventOwner::Unverified => 0,
+                    contracts::s3_events::S3EventOwner::Verified {
+                        namespace,
+                        bucket_generation,
+                    } => namespace.capacity() + bucket_generation.capacity(),
+                }
         });
         descriptor.memory.resize(
             descriptor.object.key.capacity()
@@ -163,7 +176,12 @@ impl Entry {
             Error::corruption("Native S3 journal object descriptor length differs")
         })?;
         let flags = u32::from_be_bytes(*size);
-        let size = (flags & !HAS_S3_SOURCE) as usize;
+        if flags & DESCRIPTOR_V2 == 0 {
+            return Err(Error::corruption(
+                "unsupported S3 approval descriptor version",
+            ));
+        }
+        let size = (flags & !(HAS_S3_SOURCE | DESCRIPTOR_V2)) as usize;
         let (object, tail) = contents
             .split_at_checked(size)
             .filter(|_| size <= MAX_RESULT_BYTES)
@@ -181,6 +199,7 @@ impl Entry {
                 kind,
                 bucket: bucket.to_owned(),
                 principal: principal.to_owned(),
+                owner: contracts::s3_events::codec::read_owner(&mut tail)?,
             })
         } else {
             None

@@ -47,6 +47,7 @@ pub(crate) use staging::{Quota, StagedBody};
 pub(crate) use util::{internal, random_id, safe_id};
 
 tokio::task_local! {
+    pub(crate) static PUBLICATION_OWNER: contracts::s3_events::S3EventOwner;
     static PUBLICATION_KIND: contracts::s3_events::ObjectCreatedKind;
 }
 
@@ -67,6 +68,7 @@ pub(crate) fn storage_task<T: Send + 'static>(
     let principal = middleware::capture_request_principal();
     let kind = contracts::s3_events::publication_kind()
         .or_else(|| PUBLICATION_KIND.try_with(|kind| *kind).ok());
+    let owner = PUBLICATION_OWNER.try_with(Clone::clone).unwrap_or_default();
     let queue = trace.as_ref().map(|trace| trace.span(Stage::StorageQueue));
     tokio::task::spawn_blocking(move || {
         drop(queue);
@@ -77,14 +79,16 @@ pub(crate) fn storage_task<T: Send + 'static>(
         let storage = trace.as_ref().map(|trace| trace.span(Stage::Storage));
         let result = middleware::with_request_scope_sync(scope, || {
             middleware::with_request_principal_sync(principal.as_deref(), || {
-                contracts::s3_events::with_publication_kind(kind, || {
-                    with_trace(trace.clone(), || {
-                        model::io::with_class(Class::S3, || {
-                            if let Some(upload) = upload {
-                                upload.with_sync(work)
-                            } else {
-                                work()
-                            }
+                contracts::s3_events::with_publication_owner(owner, || {
+                    contracts::s3_events::with_publication_kind(kind, || {
+                        with_trace(trace.clone(), || {
+                            model::io::with_class(Class::S3, || {
+                                if let Some(upload) = upload {
+                                    upload.with_sync(work)
+                                } else {
+                                    work()
+                                }
+                            })
                         })
                     })
                 })

@@ -150,6 +150,7 @@ impl MetadataStore {
             .map(|bucket| S3EventPublicationSource {
                 kind,
                 bucket: bucket.to_string(),
+                owner: contracts::s3_events::publication_owner(),
                 principal: self.s3_events.current_principal(),
             }))
     }
@@ -201,6 +202,7 @@ impl MetadataStore {
                 content_type,
                 size: receipt.logical_bytes,
                 event: S3ObjectEventKind::ObjectCreated(source.kind),
+                owner: source.owner.clone(),
                 principal: source.principal.clone(),
                 at_ms: now_ms(),
             },
@@ -238,6 +240,7 @@ impl MetadataStore {
                 content_type: None,
                 size: 0,
                 event: S3ObjectEventKind::ObjectRemoved(kind),
+                owner: contracts::s3_events::publication_owner(),
                 principal: self.s3_events.current_principal(),
                 at_ms: now_ms(),
             },

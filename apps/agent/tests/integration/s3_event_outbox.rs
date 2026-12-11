@@ -17,8 +17,8 @@ use contracts::{
     containers::{Create, Directory, Kind as ContainerKind},
     s3_events::{
         BucketNotificationConfig, FunctionNotificationRule, S3_EVENT_KEY_PREFIX,
-        S3_EVENT_RETENTION_MS, S3_EVENT_SUBSCRIBER_FUNCTION, decode_s3_event_cursor_value,
-        encode_s3_event_cursor_key,
+        S3_EVENT_RETENTION_MS, S3_EVENT_SUBSCRIBER_FUNCTION, S3EventOwner,
+        decode_s3_event_cursor_value, encode_s3_event_cursor_key, with_publication_owner,
     },
     table::{
         AttributeValue, PlatformTableClient, PutItemReq, ReturnValues, TableId,
@@ -155,11 +155,11 @@ fn platform(node: &AgentNode) -> Result<PlatformTableClient> {
     )))
 }
 
-fn open_test_auth(node: &AgentNode, rt: &tokio::runtime::Runtime) -> Result<Arc<auth::Authority>> {
-    rt.block_on(auth::Authority::new(
-        platform(node)?,
-        auth::Config::new("https://test.gamja.internal")?,
-    ))
+fn event_owner(dataset: DatasetId, revision: u64) -> S3EventOwner {
+    S3EventOwner::Verified {
+        namespace: "tenant-from-record".to_owned(),
+        bucket_generation: format!("{}:{revision}:1", dataset.0),
+    }
 }
 
 fn put_function_notification(
@@ -170,18 +170,10 @@ fn put_function_notification(
     function_arn: &str,
     events: &[&str],
 ) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let authority = open_test_auth(node, &rt)?;
-    let live_id = format!("{}:{revision}", dataset.0);
-    let owner = authority
-        .authz_store()
-        .record_bucket_owner(bucket, "root", &live_id)?;
     put_function_rule(
         node,
         bucket,
-        format!("{live_id}:{}", owner.generation),
+        format!("{}:{revision}:1", dataset.0),
         function_arn,
         events,
     )
@@ -310,7 +302,7 @@ fn k4_multishard_outbox_delivers_function_and_autorag_and_prunes_to_zero_residua
     dispatcher.registry().refresh()?;
 
     // Write PUT + DELETE on every subscribed shard and PUT on the unsubscribed bucket.
-    let objects = test_pki().objects(node.rpc_addr(), 1, "user")?;
+    let objects = test_pki().s3_objects(node.rpc_addr(), "user")?;
     objects.put_object_bytes(
         DatasetId(unsub.dataset),
         "ignored/no-event.txt",
@@ -318,18 +310,22 @@ fn k4_multishard_outbox_delivers_function_and_autorag_and_prunes_to_zero_residua
         ObjectCondition::Any,
         &[],
     )?;
-    for (shard_id, (_bucket, dataset, _rev)) in &shard_buckets {
+    for (shard_id, (_bucket, dataset, rev)) in &shard_buckets {
         let key = format!("docs/item-{shard_id}.md");
         let payload = format!("# Shard {shard_id}\n\nDurable commit-time S3 event outbox test.");
-        objects.put_object_bytes(
-            *dataset,
-            &key,
-            payload.as_bytes(),
-            ObjectCondition::Any,
-            &[],
-        )?;
+        with_publication_owner(event_owner(*dataset, *rev), || {
+            objects.put_object_bytes(
+                *dataset,
+                &key,
+                payload.as_bytes(),
+                ObjectCondition::Any,
+                &[],
+            )
+        })?;
         if *shard_id != 0 {
-            objects.delete_object(*dataset, &key, ObjectCondition::Any)?;
+            with_publication_owner(event_owner(*dataset, *rev), || {
+                objects.delete_object(*dataset, &key, ObjectCondition::Any)
+            })?;
         }
     }
     wait_checkpoints_idle(node, Duration::from_secs(10));
@@ -418,14 +414,19 @@ fn dispatcher_crash_mid_batch_and_gateway_kill_redeliver_from_durable_cursor() -
 
         // Simulate a stateless gw-s3 client completing 10 PUTs and immediately dying (dropped).
         {
-            let gw_client = test_pki().objects(node.rpc_addr(), 1, "user")?;
+            let gw_client = test_pki().s3_objects(node.rpc_addr(), "user")?;
             for i in 0..10 {
-                gw_client.put_object_bytes(
-                    DatasetId(created.dataset),
-                    &format!("batch/obj-{i:02}.txt"),
-                    format!("payload-{i}").as_bytes(),
-                    ObjectCondition::Any,
-                    &[],
+                with_publication_owner(
+                    event_owner(DatasetId(created.dataset), created.revision),
+                    || {
+                        gw_client.put_object_bytes(
+                            DatasetId(created.dataset),
+                            &format!("batch/obj-{i:02}.txt"),
+                            format!("payload-{i}").as_bytes(),
+                            ObjectCondition::Any,
+                            &[],
+                        )
+                    },
                 )?;
             }
         }
@@ -529,14 +530,19 @@ fn outbox_24h_retention_expires_undelivered_events_and_exposes_openmetrics() -> 
         &["s3:ObjectCreated:Put"],
     )?;
 
-    let objects = test_pki().objects(node.rpc_addr(), 1, "user")?;
+    let objects = test_pki().s3_objects(node.rpc_addr(), "user")?;
     for i in 0..5 {
-        objects.put_object_bytes(
-            DatasetId(created.dataset),
-            &format!("expire/obj-{i}.txt"),
-            b"will-expire",
-            ObjectCondition::Any,
-            &[],
+        with_publication_owner(
+            event_owner(DatasetId(created.dataset), created.revision),
+            || {
+                objects.put_object_bytes(
+                    DatasetId(created.dataset),
+                    &format!("expire/obj-{i}.txt"),
+                    b"will-expire",
+                    ObjectCondition::Any,
+                    &[],
+                )
+            },
         )?;
     }
     wait_checkpoints_idle(&node, Duration::from_secs(10));
@@ -625,14 +631,16 @@ fn burst_50k_puts_delivers_all_events_zero_dropped_and_zero_residual() -> Result
             logical_bytes: payload.len() as u64,
             content_hash,
         };
-        shard.pool().metadata().commit_native_object(
-            owner,
-            dataset,
-            &key,
-            ObjectCondition::Any,
-            &[],
-            |_tx| Ok(receipt.clone()),
-        )?;
+        with_publication_owner(event_owner(dataset, created.revision), || {
+            shard.pool().metadata().commit_native_object(
+                owner,
+                dataset,
+                &key,
+                ObjectCondition::Any,
+                &[],
+                |_tx| Ok(receipt.clone()),
+            )
+        })?;
     }
 
     assert!(
@@ -674,150 +682,128 @@ fn auth_session_rows(node: &AgentNode) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
 }
 
 #[test]
-fn signed_function_dispatch_requires_endpoint_authority_and_matching_owner() -> Result<()> {
-    use gamja_agent::runtime::s3_events::{HttpFunctionEventInvoker, LazyReadonlyAuthority};
-    use std::{
-        io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-    };
-
-    let k4 = K4AgentNode::start("s3evt-signed")?;
+fn unverified_function_event_does_not_block_verified_event_on_same_shard() -> Result<()> {
+    let k4 = K4AgentNode::start("s3evt-verified-owner")?;
     let node = k4.node();
     let dispatcher = node.s3_event_dispatcher().unwrap();
-    let catalog = test_pki().catalog(node.rpc_addr())?;
-    let valid = catalog.create(create_bucket_req("signed-valid"))?;
-    let stale = catalog.create(create_bucket_req("signed-stale"))?;
-    let unverified = catalog.create(create_bucket_req("signed-unverified"))?;
-    let function = "arn:gamja:function:us-east-1:tenant-a:function:accept";
-    let objects = test_pki().objects(node.rpc_addr(), 1, "user")?;
-    for bucket in [&valid, &stale, &unverified] {
-        put_function_rule(
-            node,
-            &bucket.name,
-            format!("{}:{}:1", bucket.dataset, bucket.revision),
-            function,
-            &["s3:ObjectCreated:Put"],
-        )?;
-        contracts::shield::with_caller_principal("verified-uploader", || {
-            objects.put_object_bytes(
-                DatasetId(bucket.dataset),
-                "data.txt",
-                b"body",
-                ObjectCondition::Any,
-                &[],
-            )
-        })?;
-    }
+    let bucket = test_pki()
+        .catalog(node.rpc_addr())?
+        .create(create_bucket_req("event-owner"))?;
+    let dataset = DatasetId(bucket.dataset);
+    let function = "arn:gamja:function:us-east-1:root:function:accept";
+    put_function_notification(
+        node,
+        &bucket.name,
+        dataset,
+        bucket.revision,
+        function,
+        &["s3:ObjectCreated:Put"],
+    )?;
+
+    let console = test_pki().objects(node.rpc_addr(), 1, "user")?;
+    let owner = event_owner(dataset, bucket.revision);
+    let unauthorized = with_publication_owner(owner.clone(), || {
+        console.put_object_bytes(dataset, "forged", b"body", ObjectCondition::Any, &[])
+    });
+    assert!(matches!(unauthorized, Err(Error::Unauthorized)));
+    console.put_object_bytes(dataset, "unverified", b"body", ObjectCondition::Any, &[])?;
     wait_checkpoints_idle(node, Duration::from_secs(10));
 
-    let http = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    http.set_nonblocking(true)?;
+    let s3 = test_pki().s3_objects(node.rpc_addr(), "user")?;
+    with_publication_owner(owner, || {
+        s3.put_object_bytes(dataset, "verified", b"body", ObjectCondition::Any, &[])
+    })?;
+    wait_checkpoints_idle(node, Duration::from_secs(10));
+    dispatcher.drain_all_shards_once()?;
+    assert_eq!(dispatcher.metrics().snapshot().rejected_function, 1);
+    assert_eq!(
+        count_s3_event_keys_all_shards(node)?,
+        1,
+        "verified event waits for an endpoint"
+    );
+    assert!(auth_session_rows(node)?.is_empty());
+
+    let invoker = Arc::new(RecordingFunctionInvoker::default());
+    dispatcher.set_function_invoker(Some(invoker.clone()));
+    assert!(wait_until(Duration::from_secs(10), || {
+        invoker.snapshot().len() == 1 && count_s3_event_keys_all_shards(node).ok() == Some(0)
+    }));
+    let delivered = invoker.snapshot();
+    assert_eq!(
+        delivered[0].source_account.as_deref(),
+        Some("tenant-from-record")
+    );
+    let payload: serde_json::Value = serde_json::from_str(&delivered[0].payload_json).unwrap();
+    assert_eq!(payload["Records"][0]["s3"]["object"]["key"], "verified");
+    assert!(auth_session_rows(node)?.is_empty());
+    k4.shutdown()
+}
+
+#[test]
+fn function_invoker_keeps_failures_when_route_or_endpoint_is_unavailable() -> Result<()> {
+    use gamja_agent::runtime::s3_events::HttpFunctionEventInvoker;
+    use gateway_kit::http::{ClusterTlsReloader, HttpServerConfig, serve_api_http};
+    use pki::{CaAuthority, PeerRole};
+    use std::sync::atomic::AtomicBool;
+
+    let now = model::time::now_secs();
+    let (_, ca) = CaAuthority::generate("function-invoker-test", now)?;
+    let slot = |serial, role, node_id| -> Result<_> {
+        let (cert, key) = super::sign_leaf(&ca, now, serial, role, node_id)?;
+        ClusterTlsReloader::new().install_material(&cert, &key, ca.cert_pem().as_bytes())
+    };
+    let client = slot(2, PeerRole::Agent, "event-source")?;
+    let server = slot(3, PeerRole::GatewayFunction, "function")?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let authority = Arc::new(LazyReadonlyAuthority::new(platform(node)?));
-    authority.attach_tokio_handle(rt.handle().clone());
-    let invoker = Arc::new(HttpFunctionEventInvoker::new(
-        &format!("http://{}", http.local_addr()?),
-        authority,
-        None,
-    )?);
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    let reached_agent_route = Arc::new(AtomicBool::new(false));
+    let reached = reached_agent_route.clone();
+    let (addr, server_task) = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(serve_api_http(
+            listener,
+            Some(server),
+            HttpServerConfig::api(4, Duration::from_secs(2), Duration::from_secs(2))
+                .with_allowed_roles([PeerRole::Agent]),
+            stopping,
+            move |request, _| {
+                reached.store(
+                    request.uri().path() == contracts::s3_events::FUNCTION_S3_EVENT_INVOKE_PATH,
+                    Ordering::Release,
+                );
+                async {
+                    http::Response::builder()
+                        .status(http::StatusCode::NOT_FOUND)
+                        .body(http_body_util::Full::new(bytes::Bytes::new()))
+                        .unwrap()
+                }
+            },
+        ));
+        Ok::<_, Error>((addr, task))
+    })?;
+
+    let invoker =
+        HttpFunctionEventInvoker::new(&format!("https://localhost:{}", addr.port()), Some(client))?;
     invoker.attach_tokio_handle(rt.handle().clone());
-    dispatcher.set_function_invoker(Some(invoker.clone()));
-    dispatcher.drain_all_shards_once()?;
-    assert_eq!(count_s3_event_keys_all_shards(node)?, 3);
+    let invocation = FunctionInvocation {
+        function_arn: "arn:gamja:function:us-east-1:root:function:missing".to_owned(),
+        bucket: "test-bucket".to_owned(),
+        source_account: Some("tenant-from-record".to_owned()),
+        payload_json: "{}".to_owned(),
+    };
+    let missing_route = invoker.invoke(invocation.clone());
+    stop.send_replace(true);
+    rt.block_on(server_task).map_err(Error::backend)??;
+    assert!(reached_agent_route.load(Ordering::Acquire));
     assert!(
-        platform(node)?
-            .resolve_readonly(&contracts::table::platform_specs::auth_sessions_spec().name)?
-            .is_none()
+        matches!(missing_route, Err(Error::Backend(message)) if message.to_string().contains("HTTP 404"))
     );
-    assert_eq!(
-        http.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
-
-    dispatcher.set_function_invoker(None);
-    let authority = open_test_auth(node, &rt)?;
-    authority.authz_store().record_bucket_owner(
-        &valid.name,
-        "tenant-a",
-        &format!("{}:{}", valid.dataset, valid.revision),
-    )?;
-    authority
-        .authz_store()
-        .record_bucket_owner(&stale.name, "tenant-b", "999999:1")?;
-    let sessions = auth_session_rows(node)?;
-    assert!(!sessions.is_empty());
-    dispatcher.drain_all_shards_once()?;
-    assert_eq!(count_s3_event_keys_all_shards(node)?, 3);
-    assert_eq!(auth_session_rows(node)?, sessions);
-
-    dispatcher.set_function_invoker(Some(invoker));
-    let mut accepted = None;
-    assert!(
-        wait_until(Duration::from_secs(10), || {
-            accepted = http.accept().ok().map(|(stream, _)| stream);
-            accepted.is_some()
-        }),
-        "the verified bucket never produced a signed HTTP request"
-    );
-    let mut stream = accepted.unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut reader = BufReader::new(&mut stream);
-    let mut start_line = String::new();
-    reader.read_line(&mut start_line)?;
-    let mut tokens = start_line.split_whitespace();
-    assert_eq!(tokens.next(), Some("POST"));
-    let path = tokens.next().unwrap();
-    let mut headers = http::HeaderMap::new();
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        if line == "\r\n" {
-            break;
-        }
-        let (name, value) = line.split_once(':').unwrap();
-        headers.insert(
-            http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            http::HeaderValue::from_str(value.trim()).unwrap(),
-        );
-    }
-    assert_eq!(headers["x-amz-invocation-type"], "Event");
-    let mut body = vec![0; headers["content-length"].to_str().unwrap().parse().unwrap()];
-    reader.read_exact(&mut body)?;
-    let verified = auth::authz::verify_service_invocation_headers(
-        &authority,
-        "POST",
-        path,
-        "Event",
-        &headers,
-        &body,
-        model::time::now_secs(),
-    )?;
-    assert_eq!(verified.claims.service_principal, "s3.amazonaws.com");
-    assert_eq!(verified.claims.source_account, "tenant-a");
-    assert_eq!(
-        verified.claims.source_arn,
-        contracts::authz::Arn::s3_bucket(&valid.name).to_gamja_arn()
-    );
-    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(
-        payload["Records"][0]["userIdentity"]["principalId"],
-        "verified-uploader"
-    );
-    stream.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
-    assert!(wait_until(
-        Duration::from_secs(10),
-        || count_s3_event_keys_all_shards(node).ok() == Some(2)
-    ));
-    assert_eq!(
-        http.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
-    assert_eq!(auth_session_rows(node)?, sessions);
-    dispatcher.set_function_invoker(None);
-    k4.shutdown()
+    assert!(invoker.invoke(invocation).is_err());
+    Ok(())
 }
 
 #[test]
@@ -835,16 +821,20 @@ fn pending_events_cannot_target_recreated_bucket() -> Result<()> {
         function,
         &["s3:ObjectCreated:*", "s3:ObjectRemoved:*"],
     )?;
-    let objects = test_pki().objects(node.rpc_addr(), 1, "user")?;
-    objects.put_object_bytes(
-        first_dataset,
-        "old",
-        b"prior instance",
-        ObjectCondition::Any,
-        &[],
-    )?;
+    let objects = test_pki().s3_objects(node.rpc_addr(), "user")?;
+    with_publication_owner(event_owner(first_dataset, first.revision), || {
+        objects.put_object_bytes(
+            first_dataset,
+            "old",
+            b"prior instance",
+            ObjectCondition::Any,
+            &[],
+        )
+    })?;
     wait_checkpoints_idle(node, Duration::from_secs(10));
-    objects.delete_object(first_dataset, "old", ObjectCondition::Any)?;
+    with_publication_owner(event_owner(first_dataset, first.revision), || {
+        objects.delete_object(first_dataset, "old", ObjectCondition::Any)
+    })?;
     wait_checkpoints_idle(node, Duration::from_secs(10));
     assert_eq!(count_s3_event_keys_all_shards(node)?, 2);
     catalog.delete(ContainerKind::Bucket, &first.name, first.revision)?;
@@ -863,12 +853,17 @@ fn pending_events_cannot_target_recreated_bucket() -> Result<()> {
     node.s3_event_dispatcher()
         .unwrap()
         .set_function_invoker(Some(invoker.clone()));
-    objects.put_object_bytes(
-        DatasetId(replacement.dataset),
-        "new",
-        b"replacement",
-        ObjectCondition::Any,
-        &[],
+    with_publication_owner(
+        event_owner(DatasetId(replacement.dataset), replacement.revision),
+        || {
+            objects.put_object_bytes(
+                DatasetId(replacement.dataset),
+                "new",
+                b"replacement",
+                ObjectCondition::Any,
+                &[],
+            )
+        },
     )?;
     assert!(wait_until(Duration::from_secs(10), || {
         invoker.snapshot().len() == 1 && count_s3_event_keys_all_shards(node).ok() == Some(0)
@@ -921,14 +916,16 @@ fn live_expansion_installs_and_drains_outbox_on_added_shard() -> Result<()> {
     node.s3_event_dispatcher()
         .unwrap()
         .set_function_invoker(Some(invoker.clone()));
-    let objects = test_pki().objects(node.rpc_addr(), 1, "user")?;
-    objects.put_object_bytes(
-        dataset,
-        "after-expansion",
-        b"body",
-        ObjectCondition::Any,
-        &[],
-    )?;
+    let objects = test_pki().s3_objects(node.rpc_addr(), "user")?;
+    with_publication_owner(event_owner(dataset, target.revision), || {
+        objects.put_object_bytes(
+            dataset,
+            "after-expansion",
+            b"body",
+            ObjectCondition::Any,
+            &[],
+        )
+    })?;
     assert!(wait_until(Duration::from_secs(10), || {
         invoker.snapshot().len() == 1 && count_s3_event_keys_all_shards(node).ok() == Some(0)
     }));
@@ -952,8 +949,10 @@ fn failed_registry_refresh_keeps_pending_events_and_blocks_untracked_publication
         function,
         &["s3:ObjectCreated:Put"],
     )?;
-    let objects = test_pki().objects(node.rpc_addr(), 1, "user")?;
-    objects.put_object_bytes(dataset, "pending", b"preserved", ObjectCondition::Any, &[])?;
+    let objects = test_pki().s3_objects(node.rpc_addr(), "user")?;
+    with_publication_owner(event_owner(dataset, bucket.revision), || {
+        objects.put_object_bytes(dataset, "pending", b"preserved", ObjectCondition::Any, &[])
+    })?;
     wait_checkpoints_idle(node, Duration::from_secs(10));
     assert_eq!(count_s3_event_keys_all_shards(node)?, 1);
 
@@ -1087,16 +1086,7 @@ fn object_rpc_delivers_all_publication_kinds_on_optimized_and_streamed_paths() -
     let catalog = Arc::new(test_pki().catalog(node.rpc_addr())?);
     let bucket = catalog.create(create_bucket_req("event-publications"))?;
     let dataset = DatasetId(bucket.dataset);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let authority = open_test_auth(node, &rt)?;
-    let live_id = format!("{}:{}", dataset.0, bucket.revision);
-    let owner = authority
-        .authz_store()
-        .record_bucket_owner(&bucket.name, "root", &live_id)?;
-    let generation = format!("{live_id}:{}", owner.generation);
+    let generation = format!("{}:{}:1", dataset.0, bucket.revision);
     let rules = [
         ("s3:ObjectCreated:Put", "put"),
         ("s3:ObjectCreated:Copy", "copy"),
@@ -1134,52 +1124,55 @@ fn object_rpc_delivers_all_publication_kinds_on_optimized_and_streamed_paths() -
     let domain = cloning.domain_id();
     let condition = ObjectCondition::Any;
 
-    with_caller_principal("verified-s3-caller", || -> Result<()> {
-        for (index, tag) in ["optimized", "streamed"].into_iter().enumerate() {
-            let source_key = format!("{tag}/source");
-            let target_key = format!("{tag}/copy");
-            let bytes = b"source bytes";
-            let source = objects
-                .put_object_bytes(dataset, &source_key, bytes, condition, &[])?
-                .into_info();
-            wait_checkpoints_idle(node, Duration::from_secs(10));
-            if index == 0 {
-                cloning.clone_object(domain, &source, &target_key, condition, &[])?;
-            } else {
-                with_publication_kind(Some(ObjectCreatedKind::Copy), || {
-                    objects.put_object(
-                        dataset,
-                        &target_key,
-                        &mut Cursor::new(bytes),
-                        condition,
-                        &[],
-                    )
-                })?;
-            }
+    with_publication_owner(event_owner(dataset, bucket.revision), || {
+        with_caller_principal("verified-s3-caller", || -> Result<()> {
+            for (index, tag) in ["optimized", "streamed"].into_iter().enumerate() {
+                let source_key = format!("{tag}/source");
+                let target_key = format!("{tag}/copy");
+                let bytes = b"source bytes";
+                let source = objects
+                    .put_object_bytes(dataset, &source_key, bytes, condition, &[])?
+                    .into_info();
+                wait_checkpoints_idle(node, Duration::from_secs(10));
+                if index == 0 {
+                    cloning.clone_object(domain, &source, &target_key, condition, &[])?;
+                } else {
+                    with_publication_kind(Some(ObjectCreatedKind::Copy), || {
+                        objects.put_object(
+                            dataset,
+                            &target_key,
+                            &mut Cursor::new(bytes),
+                            condition,
+                            &[],
+                        )
+                    })?;
+                }
 
-            let part = parts
-                .put_object_bytes(dataset, &format!("{tag}/part"), bytes, condition, &[])?
-                .into_info();
-            let request = PublicationRequest {
-                dataset_id: dataset,
-                key: format!("{tag}/multipart"),
-                request_id: ChunkId([index as u8 + 1; 32]),
-                signature: ChunkId([index as u8 + 3; 32]),
-                condition,
-                application_metadata: Vec::new(),
-            };
-            if index == 0 {
-                publication.put_composed_once(&request, domain, &[part])?;
-            } else {
-                with_publication_kind(Some(ObjectCreatedKind::CompleteMultipartUpload), || {
-                    publication.put_object_once(&request, &mut Cursor::new(bytes))
-                })?;
+                let part = parts
+                    .put_object_bytes(dataset, &format!("{tag}/part"), bytes, condition, &[])?
+                    .into_info();
+                let request = PublicationRequest {
+                    dataset_id: dataset,
+                    key: format!("{tag}/multipart"),
+                    request_id: ChunkId([index as u8 + 1; 32]),
+                    signature: ChunkId([index as u8 + 3; 32]),
+                    condition,
+                    application_metadata: Vec::new(),
+                };
+                if index == 0 {
+                    publication.put_composed_once(&request, domain, &[part])?;
+                } else {
+                    with_publication_kind(
+                        Some(ObjectCreatedKind::CompleteMultipartUpload),
+                        || publication.put_object_once(&request, &mut Cursor::new(bytes)),
+                    )?;
+                }
+                parts.delete_object(dataset, &format!("{tag}/part"), condition)?;
+                objects.delete_object(dataset, &source_key, condition)?;
+                objects.delete_object(dataset, &target_key, condition)?;
             }
-            parts.delete_object(dataset, &format!("{tag}/part"), condition)?;
-            objects.delete_object(dataset, &source_key, condition)?;
-            objects.delete_object(dataset, &target_key, condition)?;
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
     assert!(wait_until(Duration::from_secs(10), || {
         invoker.snapshot().len() == 10 && count_s3_event_keys_all_shards(node).ok() == Some(0)

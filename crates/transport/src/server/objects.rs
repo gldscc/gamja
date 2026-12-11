@@ -64,10 +64,53 @@ fn publication_kind(
     contracts::s3_events::ObjectCreatedKind::from_wire_name(raw).map(Some)
 }
 
+pub(super) fn publication_owner(
+    request: &RpcRequest,
+) -> Result<contracts::s3_events::S3EventOwner> {
+    use contracts::s3_events::S3EventOwner;
+    let mut values = request
+        .headers()
+        .get_all(contracts::headers::S3_PUBLICATION_OWNER)
+        .iter();
+    let Some(value) = values.next() else {
+        return Ok(S3EventOwner::Unverified);
+    };
+    if !request
+        .peer()
+        .is_some_and(|peer| peer.principal.role == pki::PeerRole::GatewayS3)
+    {
+        return Err(Error::Unauthorized);
+    }
+    let invalid = || Error::InvalidArgument("invalid S3 publication owner".into());
+    if values.next().is_some() {
+        return Err(invalid());
+    }
+    let (namespace, generation) = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.split_once(':'))
+        .ok_or_else(invalid)?;
+    contracts::authz::validate_namespace(namespace)?;
+    let mut fields = generation.split(':');
+    if !(0..3).all(|_| {
+        fields
+            .next()
+            .is_some_and(|field| field.parse::<u64>().is_ok())
+    }) || fields.next().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(S3EventOwner::Verified {
+        namespace: namespace.to_owned(),
+        bucket_generation: generation.to_owned(),
+    })
+}
+
 pub(super) async fn call(
     request: RpcRequest,
     service: Arc<dyn ObjectService>,
     state: &ServerState,
+    owner: contracts::s3_events::S3EventOwner,
 ) -> Response<ResponseBody> {
     let principal = match super::extract_caller_principal(request.headers()) {
         Ok(p) => p,
@@ -79,7 +122,11 @@ pub(super) async fn call(
     };
     work::message_class(request.into_body(), state, Class::S3, move |bytes| {
         contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
-            contracts::s3_events::with_publication_kind(kind, || dispatch(service.as_ref(), bytes))
+            contracts::s3_events::with_publication_owner(owner, || {
+                contracts::s3_events::with_publication_kind(kind, || {
+                    dispatch(service.as_ref(), bytes)
+                })
+            })
         })
     })
     .await
@@ -89,6 +136,7 @@ pub(super) async fn clone_op(
     request: RpcRequest,
     service: Arc<dyn ObjectService>,
     state: &ServerState,
+    owner: contracts::s3_events::S3EventOwner,
 ) -> Response<ResponseBody> {
     let principal = match super::extract_caller_principal(request.headers()) {
         Ok(p) => p,
@@ -96,7 +144,9 @@ pub(super) async fn clone_op(
     };
     work::message_class(request.into_body(), state, Class::S3, move |bytes| {
         contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
-            dispatch_clone(service.as_ref(), bytes)
+            contracts::s3_events::with_publication_owner(owner, || {
+                dispatch_clone(service.as_ref(), bytes)
+            })
         })
     })
     .await
@@ -260,6 +310,7 @@ pub(super) async fn write(
     request: RpcRequest,
     service: Arc<dyn ObjectService>,
     state: &ServerState,
+    owner: contracts::s3_events::S3EventOwner,
 ) -> Response<ResponseBody> {
     let principal = match super::extract_caller_principal(request.headers()) {
         Ok(p) => p,
@@ -277,43 +328,48 @@ pub(super) async fn write(
         4 + wire::MAX_OBJECT_WRITE_HEADER,
         move |input| {
             contracts::shield::with_optional_caller_principal(principal.as_deref(), || {
-                contracts::s3_events::with_publication_kind(kind, || {
-                    let mut header = [0; 4];
-                    input.read_exact(&mut header)?;
-                    let length = u32::from_le_bytes(header) as usize;
-                    if length > wire::MAX_OBJECT_WRITE_HEADER {
-                        return Err(Error::InvalidArgument("oversized object RPC header".into()));
-                    }
-                    let mut header = vec![0; length];
-                    input.read_exact(&mut header)?;
-                    let (command, mut d) = Decoder::request(&header)?;
-                    let mut input = wire::input::BoundedInput::new(input, max_stream_bytes);
-                    let object = match command {
-                        wire::WRITE_OBJECT => {
-                            let (dataset, key, condition, metadata) =
-                                (d.dataset()?, d.string()?, d.condition()?, d.metadata()?);
-                            d.finish()?;
-                            service.put_object(dataset, &key, &mut input, condition, &metadata)?
-                        }
-                        wire::WRITE_OBJECT_ONCE => {
-                            let request = d.publication_request()?;
-                            d.finish()?;
-                            service
-                                .publication()
-                                .ok_or(Error::InvalidArgument(
-                                    "owner has no durable publication capability".into(),
-                                ))?
-                                .put_object_once(&request, &mut input)?
-                        }
-                        _ => {
+                contracts::s3_events::with_publication_owner(owner, || {
+                    contracts::s3_events::with_publication_kind(kind, || {
+                        let mut header = [0; 4];
+                        input.read_exact(&mut header)?;
+                        let length = u32::from_le_bytes(header) as usize;
+                        if length > wire::MAX_OBJECT_WRITE_HEADER {
                             return Err(Error::InvalidArgument(
-                                "unknown object write command".into(),
+                                "oversized object RPC header".into(),
                             ));
                         }
-                    };
-                    let mut result = Encoder::response();
-                    result.publication_result(object.info())?;
-                    result.finish()
+                        let mut header = vec![0; length];
+                        input.read_exact(&mut header)?;
+                        let (command, mut d) = Decoder::request(&header)?;
+                        let mut input = wire::input::BoundedInput::new(input, max_stream_bytes);
+                        let object = match command {
+                            wire::WRITE_OBJECT => {
+                                let (dataset, key, condition, metadata) =
+                                    (d.dataset()?, d.string()?, d.condition()?, d.metadata()?);
+                                d.finish()?;
+                                service
+                                    .put_object(dataset, &key, &mut input, condition, &metadata)?
+                            }
+                            wire::WRITE_OBJECT_ONCE => {
+                                let request = d.publication_request()?;
+                                d.finish()?;
+                                service
+                                    .publication()
+                                    .ok_or(Error::InvalidArgument(
+                                        "owner has no durable publication capability".into(),
+                                    ))?
+                                    .put_object_once(&request, &mut input)?
+                            }
+                            _ => {
+                                return Err(Error::InvalidArgument(
+                                    "unknown object write command".into(),
+                                ));
+                            }
+                        };
+                        let mut result = Encoder::response();
+                        result.publication_result(object.info())?;
+                        result.finish()
+                    })
                 })
             })
         },

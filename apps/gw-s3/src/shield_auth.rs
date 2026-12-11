@@ -66,7 +66,7 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
             },
             policy: Box::new(move |ctx: &s3::S3AuthContext<'_>| {
                 if sync_tracker.is_stale_configured(now_ms()) {
-                    return Ok(false);
+                    return Ok(false.into());
                 }
                 let read_only = is_read_only_s3_action(ctx.action);
                 if is_session_quarantined(
@@ -76,7 +76,7 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
                     &access_owned,
                     !read_only,
                 ) {
-                    return Ok(false);
+                    return Ok(false.into());
                 }
                 if let Some(authz_principal) = session.authz_principal() {
                     eval_authorizer_with_policies(
@@ -86,8 +86,11 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
                         session.inline_policy_json(),
                         session.session_policy_json(),
                     )
+                    .map(s3::PutAuthorization::from)
                 } else {
-                    session.allows(ctx.action, ctx.resource)
+                    session
+                        .allows(ctx.action, ctx.resource)
+                        .map(s3::PutAuthorization::from)
                 }
             }),
         }))

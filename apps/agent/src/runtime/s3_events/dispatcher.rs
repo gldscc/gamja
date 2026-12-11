@@ -7,7 +7,7 @@
 
 use super::{
     BucketSubscriberConfig, FunctionEventInvoker, FunctionInvocation, HttpFunctionEventInvoker,
-    LazyReadonlyAuthority, S3EventDispatcherMetrics, S3EventSubscriberRegistry,
+    RejectReason, S3EventDispatcherMetrics, S3EventSubscriberRegistry,
 };
 use crate::table_runtime::AgentAutoRagRpc;
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -16,9 +16,10 @@ use contracts::{
         EventRequestContext, FunctionS3EventInput, S3_EVENT_DISPATCH_BATCH_MAX,
         S3_EVENT_KEY_PREFIX, S3_EVENT_RETENTION_MS, S3_EVENT_SUBSCRIBER_AUTO_RAG,
         S3_EVENT_SUBSCRIBER_CONTROLLER, S3_EVENT_SUBSCRIBER_FUNCTION, S3_EVENT_SUBSCRIBERS,
-        S3ObjectEvent, build_function_s3_event_record_json_from, decode_s3_event_cursor_value,
-        decode_s3_event_key, decode_s3_object_event, encode_s3_event_cursor_key,
-        encode_s3_event_cursor_value, encode_s3_event_key, function_rule_matches,
+        S3EventOwner, S3ObjectEvent, build_function_s3_event_record_json_from,
+        decode_s3_event_cursor_value, decode_s3_event_key, decode_s3_object_event,
+        encode_s3_event_cursor_key, encode_s3_event_cursor_value, encode_s3_event_key,
+        function_rule_matches,
     },
     storage::KvBatchOp,
 };
@@ -54,6 +55,7 @@ pub struct ShardDispatchReport {
 enum DeliveryOutcome {
     Delivered,
     Skipped,
+    Rejected(RejectReason),
 }
 
 #[derive(Default)]
@@ -62,6 +64,7 @@ struct SubscriberAdvance {
     dispatched: usize,
     expired: usize,
     hit_batch_cap: bool,
+    rejections: Vec<(RejectReason, String, u64)>,
 }
 
 /// Node-wide coordinator owning the per-shard S3 object-event outbox dispatchers and metrics.
@@ -69,7 +72,6 @@ pub struct S3EventDispatcherRuntime {
     router: Arc<MicroStoreRouter>,
     registry: Arc<S3EventSubscriberRegistry>,
     auto_rag_rpc: Arc<AgentAutoRagRpc>,
-    authority: Arc<LazyReadonlyAuthority>,
     function_invoker: ArcSwapOption<Arc<dyn FunctionEventInvoker>>,
     http_invoker: Option<Arc<HttpFunctionEventInvoker>>,
     controller: Option<transport::ControllerClient>,
@@ -83,7 +85,6 @@ impl S3EventDispatcherRuntime {
         router: Arc<MicroStoreRouter>,
         registry: Arc<S3EventSubscriberRegistry>,
         auto_rag_rpc: Arc<AgentAutoRagRpc>,
-        authority: Arc<LazyReadonlyAuthority>,
         http_invoker: Option<Arc<HttpFunctionEventInvoker>>,
         controller: Option<transport::ControllerClient>,
     ) -> Self {
@@ -98,7 +99,6 @@ impl S3EventDispatcherRuntime {
             router,
             registry,
             auto_rag_rpc,
-            authority,
             function_invoker,
             http_invoker,
             controller,
@@ -113,9 +113,8 @@ impl S3EventDispatcherRuntime {
         self.clock.store(Arc::new(clock));
     }
 
-    /// Attach the running agent's Tokio runtime handle to the HTTP invoker and lazy IAM authority.
+    /// Attach the running agent's Tokio runtime handle to the HTTP invoker.
     pub fn attach_tokio_handle(&self, handle: tokio::runtime::Handle) {
-        self.authority.attach_tokio_handle(handle.clone());
         if let Some(ref inv) = self.http_invoker {
             inv.attach_tokio_handle(handle);
         }
@@ -268,6 +267,18 @@ impl S3EventDispatcherRuntime {
         let fn_adv = &advances[0];
         let rag_adv = &advances[1];
 
+        for (reason, bucket, seq) in &fn_adv.rejections {
+            self.metrics.reject_function(*reason);
+            model::log::warn(
+                "gamja-agent",
+                "S3 object event rejected by the Function subscriber",
+                &[
+                    model::log::Field::str("bucket", bucket),
+                    model::log::Field::u64("seq", *seq),
+                    model::log::Field::str("reason", reason.as_str()),
+                ],
+            );
+        }
         if fn_adv.dispatched > 0 {
             self.metrics
                 .dispatched_function
@@ -318,6 +329,7 @@ impl S3EventDispatcherRuntime {
             dispatched: 0,
             expired: 0,
             hit_batch_cap: false,
+            rejections: Vec::new(),
         };
         let mut processed_all = true;
 
@@ -346,6 +358,10 @@ impl S3EventDispatcherRuntime {
                     adv.new_cursor = seq;
                 }
                 Ok(DeliveryOutcome::Skipped) => {
+                    adv.new_cursor = seq;
+                }
+                Ok(DeliveryOutcome::Rejected(reason)) => {
+                    adv.rejections.push((reason, event.bucket, seq));
                     adv.new_cursor = seq;
                 }
                 Err(err) => {
@@ -418,14 +434,19 @@ impl S3EventDispatcherRuntime {
         if matching.is_empty() {
             return Ok(DeliveryOutcome::Skipped);
         }
-        let verified = self
-            .authority
-            .resolve_verified_bucket(&cfg.bucket_name, &cfg.live_id)?;
+        let S3EventOwner::Verified {
+            namespace,
+            bucket_generation,
+        } = &event.owner
+        else {
+            return Ok(DeliveryOutcome::Rejected(RejectReason::OwnerUnverified));
+        };
+        if bucket_generation.rsplit_once(':').map(|(live, _)| live) != Some(cfg.live_id.as_str()) {
+            return Ok(DeliveryOutcome::Rejected(RejectReason::OwnerUnverified));
+        }
         let active_rules: Vec<_> = matching
             .into_iter()
-            .filter(|rule| {
-                rule.bucket_generation.as_deref() == Some(verified.bucket_generation.as_str())
-            })
+            .filter(|rule| rule.bucket_generation.as_deref() == Some(bucket_generation.as_str()))
             .collect();
         if active_rules.is_empty() {
             return Ok(DeliveryOutcome::Skipped);
@@ -454,16 +475,17 @@ impl S3EventDispatcherRuntime {
                 size,
                 e_tag: event.etag.as_deref(),
                 version_id: event.version_id.as_deref(),
-                owner_principal_id: &verified.owner_namespace,
+                owner_principal_id: namespace,
                 ctx: &ctx,
                 at_ms: event.at_ms,
                 seq,
             });
-            invoker.invoke(FunctionInvocation::from_verified(
-                rule.function_arn.clone(),
-                &verified,
+            invoker.invoke(FunctionInvocation {
+                function_arn: rule.function_arn.clone(),
+                bucket: event.bucket.clone(),
+                source_account: Some(namespace.clone()),
                 payload_json,
-            ))?;
+            })?;
         }
         Ok(DeliveryOutcome::Delivered)
     }

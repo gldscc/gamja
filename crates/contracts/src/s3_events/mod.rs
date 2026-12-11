@@ -16,9 +16,31 @@ pub use notification::{
 use crate::branch::BRANCH_ENVELOPE_PREFIX;
 use model::{DatasetId, Error, Result};
 use parking_lot::Mutex;
-use std::{cell::Cell, collections::BTreeSet, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    sync::Arc,
+};
 
 pub use crate::storage::{S3_EVENT_CURSOR_PREFIX, S3_EVENT_KEY_PREFIX};
+
+/// Peer mTLS endpoint for enqueuing a committed S3 event in Function.
+pub const FUNCTION_S3_EVENT_INVOKE_PATH: &str = "/v1/internal/function/s3-event/invoke";
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionS3EventInvocation {
+    pub function_arn: String,
+    pub bucket: String,
+    pub source_account: Option<String>,
+    pub payload_json: String,
+}
+
+impl FunctionS3EventInvocation {
+    pub fn source_bucket_arn(&self) -> String {
+        crate::authz::Arn::s3_bucket(&self.bucket).to_gamja_arn()
+    }
+}
 
 /// Canonical per-shard dispatcher subscriber ID for S3 -> Function (`gw-function`) triggers.
 pub const S3_EVENT_SUBSCRIBER_FUNCTION: &str = "function-trigger";
@@ -86,6 +108,7 @@ impl ObjectCreatedKind {
 }
 
 thread_local! {
+    static PUBLICATION_OWNER: RefCell<S3EventOwner> = const { RefCell::new(S3EventOwner::Unverified) };
     static PUBLICATION_KIND: Cell<Option<ObjectCreatedKind>> = const { Cell::new(None) };
 }
 
@@ -103,6 +126,32 @@ pub fn with_publication_kind<T>(kind: Option<ObjectCreatedKind>, f: impl FnOnce(
         }
     }
     let _restore = Restore(PUBLICATION_KIND.replace(kind));
+    f()
+}
+
+/// The bucket owner verified at publication, with the generation used by notification rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum S3EventOwner {
+    #[default]
+    Unverified,
+    Verified {
+        namespace: String,
+        bucket_generation: String,
+    },
+}
+
+pub fn publication_owner() -> S3EventOwner {
+    PUBLICATION_OWNER.with(|owner| owner.borrow().clone())
+}
+
+pub fn with_publication_owner<T>(owner: S3EventOwner, f: impl FnOnce() -> T) -> T {
+    struct Restore(S3EventOwner);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PUBLICATION_OWNER.replace(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(PUBLICATION_OWNER.replace(owner));
     f()
 }
 
@@ -151,6 +200,7 @@ pub struct S3EventPublicationSource {
     pub kind: ObjectCreatedKind,
     pub bucket: String,
     pub principal: String,
+    pub owner: S3EventOwner,
 }
 
 /// Durable S3 object mutation record written atomically with the object publication record.
@@ -166,6 +216,7 @@ pub struct S3ObjectEvent {
     pub size: u64,
     pub event: S3ObjectEventKind,
     pub principal: String,
+    pub owner: S3EventOwner,
     pub at_ms: u64,
 }
 

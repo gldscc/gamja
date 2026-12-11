@@ -744,8 +744,10 @@ impl contracts::s3_events::S3EventSubscriberLookup for S3ApprovalSubscriber {
 }
 
 #[test]
-fn s3_outbox_checkpoint_busy_preserves_owned_guard_and_replays_principal() -> Result<()> {
-    use contracts::s3_events::{decode_s3_object_event, encode_s3_event_key};
+fn s3_outbox_checkpoint_busy_preserves_owned_guard_and_replays_owner_and_principal() -> Result<()> {
+    use contracts::s3_events::{
+        S3EventOwner, decode_s3_object_event, encode_s3_event_key, with_publication_owner,
+    };
     use std::{cell::RefCell, sync::mpsc};
 
     let dir = tempfile::tempdir()?;
@@ -756,14 +758,20 @@ fn s3_outbox_checkpoint_busy_preserves_owned_guard_and_replays_principal() -> Re
         .metadata
         .attach_s3_event_subscribers(Arc::new(S3ApprovalSubscriber(dataset)));
     let workers = DispatchWorkers::start(&rt, 1);
-    contracts::shield::with_caller_principal("verified-caller", || {
-        rt.user_objects().put_object_bytes(
-            dataset,
-            "replayed",
-            b"payload",
-            ObjectCondition::Any,
-            &[],
-        )
+    let owner = S3EventOwner::Verified {
+        namespace: "bucket-account".to_owned(),
+        bucket_generation: "7:4:3".to_owned(),
+    };
+    with_publication_owner(owner.clone(), || {
+        contracts::shield::with_caller_principal("verified-caller", || {
+            rt.user_objects().put_object_bytes(
+                dataset,
+                "replayed",
+                b"payload",
+                ObjectCondition::Any,
+                &[],
+            )
+        })
     })?;
     assert_eq!(rt.pending_status()?.total, 1);
     workers.shutdown()?;
@@ -814,6 +822,7 @@ fn s3_outbox_checkpoint_busy_preserves_owned_guard_and_replays_principal() -> Re
     assert_eq!(event.dataset, dataset);
     assert_eq!(event.bucket, "approval-replay");
     assert_eq!(event.principal, "verified-caller");
+    assert_eq!(event.owner, owner);
     assert_eq!(event.key, "replayed");
     Ok(())
 }
@@ -867,6 +876,7 @@ fn s3_outbox_promotion_incorporates_replicated_cursor_and_pending_event() -> Res
     let dataset = DatasetId(7);
     let pending = encode_s3_event_key(101);
     let pending_event = S3ObjectEvent {
+        owner: contracts::s3_events::S3EventOwner::Unverified,
         seq: 101,
         dataset,
         bucket: "approval-replay".into(),
