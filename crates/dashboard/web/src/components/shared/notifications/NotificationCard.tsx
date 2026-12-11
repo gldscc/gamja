@@ -44,10 +44,11 @@ function ToneIcon({ tone }: { tone: NotifyTone }) {
 
 export interface NotificationCardProps {
   item: NotificationItem;
+  visible?: boolean;
   onDismiss: (id: string) => void;
 }
 
-export function NotificationCard({ item, onDismiss }: NotificationCardProps) {
+export function NotificationCard({ item, visible = true, onDismiss }: NotificationCardProps) {
   const { tone } = item;
   const runAction = () => {
     item.action?.onClick();
@@ -57,6 +58,8 @@ export function NotificationCard({ item, onDismiss }: NotificationCardProps) {
   return (
     <div
       role={tone === 'error' ? 'alert' : 'status'}
+      data-notify-id={item.id}
+      data-notify-visible={visible ? 'true' : 'false'}
       className={cn(
         'notify-card notify-enter pointer-events-auto relative shrink-0 overflow-hidden rounded-xl border shadow-lg',
         TONE_CLASSES[tone],
@@ -104,7 +107,9 @@ export function NotificationCard({ item, onDismiss }: NotificationCardProps) {
           key={item.revision}
           data-testid="notify-timer"
           aria-hidden="true"
-          onAnimationEnd={() => onDismiss(item.id)}
+          onAnimationEnd={() => {
+            if (visible) onDismiss(item.id);
+          }}
           className={cn(
             'notify-timer absolute inset-x-0 bottom-0 h-0.5 opacity-60',
             BAR_CLASSES[tone],

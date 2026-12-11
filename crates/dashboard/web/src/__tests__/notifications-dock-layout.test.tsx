@@ -155,6 +155,10 @@ describe('Notification dock & Pilot shared geometry authority', () => {
       'components/shared/notifications/dock.ts',
       'components/shared/notifications/NotificationProvider.tsx',
       'components/pilot/PilotWidget.tsx',
+      'components/pilot/Header.tsx',
+      'components/pilot/PrescriptionsSection.tsx',
+      'components/pilot/MessageList.tsx',
+      'components/pilot/InputBar.tsx',
     ];
     const forbiddenGeometryLiterals = [
       /\b392px\b/,
@@ -176,10 +180,9 @@ describe('Notification dock & Pilot shared geometry authority', () => {
   });
 
   it('binds every dock envelope to the shared CSS tokens, including responsive overrides', () => {
+    const cssSource = readFileSync(GLOBALS_CSS_PATH, 'utf8');
     const rules = readDockStyles();
     const wide = readMedia(rules, SELECTOR.panelNotifications);
-    const short = readMedia(rules, '.dock-panel-prescriptions');
-    expect(short.conditionText).toBe('(max-height: 36rem)');
 
     const panelWidth = 'min(var(--dock-panel-width), calc(100vw - 2 * var(--dock-panel-edge)))';
     const fullPanelHeight =
@@ -199,10 +202,27 @@ describe('Notification dock & Pilot shared geometry authority', () => {
       bottom: 'var(--dock-panel-edge)',
       width: panelWidth,
       height: fullPanelHeight,
+      'container-type': 'size',
+      'container-name': 'dock-panel',
     });
     expectDeclarations(rules, SELECTOR.activePanel, {
       height:
         'min(var(--dock-panel-max-height), calc(100vh - 2 * var(--dock-panel-edge) - var(--dock-compact-notify-max-height) - var(--dock-panel-gap)))',
+    });
+    expectDeclarations(rules, `.${DOCK_CLASS.panelPrescriptionsSection}`, {
+      display: 'flex',
+      'flex-direction': 'column',
+      'min-height': '1.75rem',
+      overflow: 'hidden',
+    });
+    expectDeclarations(rules, `.${DOCK_CLASS.panelPrescriptions}`, {
+      'min-height': '0px',
+      'max-height': '10rem',
+      'overflow-y': 'auto',
+    });
+    expectDeclarations(rules, `.${DOCK_CLASS.panelMessages}`, {
+      'min-height': '2.5rem',
+      'overflow-y': 'auto',
     });
     expectDeclarations(rules, SELECTOR.notifications, {
       position: 'fixed',
@@ -232,11 +252,13 @@ describe('Notification dock & Pilot shared geometry authority', () => {
         'min(var(--dock-stack-max-width), calc(100vw - var(--dock-panel-edge) - var(--dock-panel-width) - var(--dock-panel-gap) - var(--dock-edge)))',
       'max-height': 'calc(100vh - 2 * var(--dock-panel-edge))',
     });
-    expectDeclarations(short.cssRules, '.dock-panel-prescriptions', { 'max-height': '4.5rem' });
-    expectDeclarations(short.cssRules, '.dock-panel-chips', {
-      'max-height': '2.75rem',
-      'overflow-y': 'auto',
-    });
+
+    // Panel compaction keys off actual panel container height (not viewport height) and pauses
+    // countdowns on notifications scrolled outside the bounded dock list.
+    expect(cssSource).not.toContain('@media (max-height: 36rem)');
+    expect(cssSource).toContain('@container dock-panel (max-height: 28rem)');
+    expect(cssSource).toContain('@container dock-panel (max-height: 15.5rem)');
+    expect(cssSource).toContain(".notify-card[data-notify-visible='false'] .notify-timer");
   });
 
   it('synchronizes PilotWidget and NotificationProvider dock state without inline styles', async () => {

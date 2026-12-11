@@ -1,6 +1,8 @@
 declare module 'node:fs' {
   export function existsSync(path: string): boolean;
+  export function mkdtempSync(prefix: string): string;
   export function readFileSync(path: string, encoding: 'utf8'): string;
+  export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function readdirSync(
     path: string,
     options: { withFileTypes: true },
@@ -9,6 +11,27 @@ declare module 'node:fs' {
     isDirectory(): boolean;
     isFile(): boolean;
   }>;
+}
+
+declare module 'node:os' {
+  export function tmpdir(): string;
+}
+
+declare module 'node:child_process' {
+  export interface ChildProcess {
+    stderr: {
+      on(event: 'data', listener: (chunk: { toString(encoding?: string): string }) => void): void;
+    } | null;
+    exitCode: number | null;
+    killed: boolean;
+    kill(signal?: string): boolean;
+    once(event: 'exit' | 'error', listener: (...args: unknown[]) => void): void;
+  }
+  export function spawn(
+    command: string,
+    args: readonly string[],
+    options?: { stdio?: readonly string[] },
+  ): ChildProcess;
 }
 
 declare module 'node:path' {

@@ -17,6 +17,14 @@ export const DOCK_CLASS = {
   launcher: 'dock-launcher',
   launcherTrigger: 'dock-launcher-trigger',
   panel: 'dock-panel',
+  panelHeader: 'dock-panel-header',
+  panelDecisionBar: 'dock-panel-decision-bar',
+  panelPrescriptionsSection: 'dock-panel-prescriptions-section',
+  panelPrescriptionsToggle: 'dock-panel-prescriptions-toggle',
+  panelPrescriptions: 'dock-panel-prescriptions',
+  panelMessages: 'dock-panel-messages',
+  panelInput: 'dock-panel-input',
+  panelChips: 'dock-panel-chips',
 } as const;
 
 export interface DockContextValue {

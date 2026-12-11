@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { DOCK_CLASS } from '@/components/shared/notifications';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -55,7 +56,12 @@ export const MessageList = React.memo(function MessageList({
   scrollEndRef,
 }: MessageListProps) {
   return (
-    <div className="flex-1 space-y-3 overflow-y-auto bg-canvas p-3.5">
+    <div
+      className={cn(
+        DOCK_CLASS.panelMessages,
+        'min-h-0 flex-1 space-y-3 overflow-y-auto bg-canvas p-3.5',
+      )}
+    >
       {messages.length === 0 ? (
         <p className="px-1 pt-1 text-xs text-subtle">
           {t('autopilot.empty_conversation', undefined, locale)}

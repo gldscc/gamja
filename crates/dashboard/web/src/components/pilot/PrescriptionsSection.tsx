@@ -1,6 +1,7 @@
 import type * as React from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
+import { DOCK_CLASS } from '@/components/shared/notifications';
 import { t } from '@/lib/i18n';
 import type {
   AutopilotApprovalCard,
@@ -38,12 +39,15 @@ export function PrescriptionsSection({
   onInspect,
 }: PrescriptionsSectionProps) {
   return (
-    <div className="shrink-0 border-b border-line bg-canvas">
+    <div className={cn(DOCK_CLASS.panelPrescriptionsSection, 'border-b border-line bg-canvas')}>
       <button
         type="button"
         onClick={onToggleOpen}
         aria-expanded={open}
-        className="flex w-full items-center justify-between px-3 py-1.5 text-left text-2xs font-semibold text-ink transition-gamja-fast hover:bg-soft"
+        className={cn(
+          DOCK_CLASS.panelPrescriptionsToggle,
+          'flex w-full shrink-0 items-center justify-between px-3 py-1.5 text-left text-2xs font-semibold text-ink transition-gamja-fast hover:bg-soft',
+        )}
       >
         <span className="flex items-center gap-1.5">
           <span>{t('autopilot.prescriptions', undefined, locale)}</span>
@@ -57,7 +61,12 @@ export function PrescriptionsSection({
       </button>
 
       {open && (
-        <div className="dock-panel-prescriptions max-h-40 divide-y divide-line-soft overflow-y-auto px-3 pb-2">
+        <div
+          className={cn(
+            DOCK_CLASS.panelPrescriptions,
+            'divide-y divide-line-soft px-3 pb-2',
+          )}
+        >
           {visiblePrescriptions.length === 0 && extraCards.length === 0 ? (
             <p className="py-1 text-2xs text-muted">
               {t('autopilot.no_prescriptions', undefined, locale)}

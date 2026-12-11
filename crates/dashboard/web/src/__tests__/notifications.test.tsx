@@ -11,6 +11,7 @@ import {
   useNotifications,
 } from '@/components/shared/notifications';
 import { MAX_VISIBLE_NOTIFICATIONS } from '@/components/shared/notifications/model';
+import { NotificationCard } from '@/components/shared/notifications/NotificationCard';
 import type { SyncState } from '@/hooks/useConsolePolling';
 import { useSyncNotifications } from '@/hooks/useSyncNotifications';
 import { ApiError } from '@/lib/api';
@@ -73,14 +74,32 @@ describe('NotificationProvider', () => {
     expect(within(region()).queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('dismisses when the countdown animation ends', () => {
+  it('dismisses when the countdown animation ends while visible, and holds while hidden', () => {
     const { api } = renderWithApi();
     act(() => api().toast('Copied'));
     // jsdom has no AnimationEvent, so React listens for the vendor-prefixed name there.
+    const card = within(region()).getByRole('status');
+    expect(card).toHaveAttribute('data-notify-id');
+    expect(card).toHaveAttribute('data-notify-visible', 'true');
     const timer = screen.getByTestId('notify-timer');
     fireEvent.animationEnd(timer);
     fireEvent(timer, new Event('webkitAnimationEnd', { bubbles: true }));
     expect(within(region()).queryByRole('status')).not.toBeInTheDocument();
+
+    const onDismiss = vi.fn();
+    render(
+      <NotificationCard
+        item={{ id: 'hidden-1', tone: 'info', title: 'Hidden toast', count: 1, revision: 0 }}
+        visible={false}
+        onDismiss={onDismiss}
+      />,
+    );
+    const hiddenCard = screen.getByRole('status');
+    expect(hiddenCard).toHaveAttribute('data-notify-visible', 'false');
+    const hiddenTimer = screen.getByTestId('notify-timer');
+    fireEvent.animationEnd(hiddenTimer);
+    fireEvent(hiddenTimer, new Event('webkitAnimationEnd', { bubbles: true }));
+    expect(onDismiss).not.toHaveBeenCalled();
   });
 
   it('dedups by key: identical repeats count up, a changed message replaces in place', () => {
