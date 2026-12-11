@@ -780,6 +780,183 @@ fn backfill_handles_interleaved_nul_containing_raw_keys_matching_fresh_writer() 
 }
 
 #[test]
+fn backfill_handles_bidirectional_prefix_overlap_and_shorter_key_adjacency() {
+    // Part 1: Minimal adjacency regression — ONLY `b"k\0"` at gen 1 and `b"k"` at gen 256.
+    // `hist(b"k\0", 1)` sorts immediately before `hist(b"k", 256)`, and `hist(b"k", 256)` starts
+    // with `branch_hist_prefix(b"k\0")` leaving only 7 suffix bytes (`[0, 0, 0, 0, 0, 1, 0]`).
+    {
+        let (_dir_fresh, fresh) = temp_store("adj-fresh.img", 16 << 20);
+        let (_dir_leg1, legacy_b1) = temp_store("adj-leg1.img", 16 << 20);
+        let (_dir_leg2, legacy_b8) = temp_store("adj-leg8.img", 16 << 20);
+
+        let k_nul = b"k\x00".as_slice();
+        let k_short = b"k".as_slice();
+        let hk_k_nul_1 = keys::branch_hist_key(k_nul, 1).unwrap();
+        let hk_k_256 = keys::branch_hist_key(k_short, 256).unwrap();
+        let pfx_k_nul = keys::branch_hist_prefix(k_nul).unwrap();
+        assert!(hk_k_nul_1 < hk_k_256);
+        assert!(hk_k_256.starts_with(&pfx_k_nul));
+        assert_eq!(hk_k_256.len() - pfx_k_nul.len(), 7);
+
+        for (store, write_gen_idx) in [(&fresh, true), (&legacy_b1, false), (&legacy_b8, false)] {
+            apply_main_mutation(store, k_nul, Some(b"k-nul-v1"), 1, write_gen_idx);
+            apply_main_mutation(store, k_short, Some(b"k-v256"), 256, write_gen_idx);
+        }
+
+        backfill_history_index(&legacy_b1, 1).unwrap();
+        backfill_history_index(&legacy_b8, 8).unwrap();
+
+        let expected = collect_all_changes(&fresh, None, 0, 16);
+        assert_eq!(expected.len(), 2);
+        assert_eq!(expected[0].key, k_nul);
+        assert_eq!(expected[0].generation, 1);
+        assert_eq!(expected[0].change, keys::HistoryChangeKind::Put);
+        assert_eq!(expected[1].key, k_short);
+        assert_eq!(expected[1].generation, 256);
+        assert_eq!(expected[1].change, keys::HistoryChangeKind::Put);
+
+        for legacy in [&legacy_b1, &legacy_b8] {
+            assert_eq!(collect_all_changes(legacy, None, 0, 16), expected);
+            assert_eq!(
+                scan_all_prefix(legacy, keys::HIST_GEN),
+                scan_all_prefix(&fresh, keys::HIST_GEN)
+            );
+        }
+    }
+
+    // Part 2: Both directions of prefix overlap, exact zero-padded bound hit, scan past bound,
+    // multi-byte shorter suffix, chained shorter + longer interleaving, and u64::MAX overflow end.
+    let (_dir_fresh, fresh_store) = temp_store("bidir-fresh.img", 16 << 20);
+    let (_dir_legacy_1, legacy_store_1) = temp_store("bidir-legacy-b1.img", 16 << 20);
+    let (_dir_legacy_4, legacy_store_4) = temp_store("bidir-legacy-b4.img", 16 << 20);
+
+    // Direction A (shorter key inside longer key's prefix, exact zero-padded bound hit at 65536)
+    // combined with Direction B (longer key inside shorter key's prefix between gen 256 and 700).
+    let k_short = b"k".as_slice();
+    let k_nul = b"k\x00".as_slice();
+    let k_longer = b"k\x00\x00\x00\x00\x00\x00\x00\x01\x01".as_slice();
+    assert!(
+        keys::branch_hist_key(k_nul, 1).unwrap() < keys::branch_hist_key(k_short, 256).unwrap()
+            && keys::branch_hist_key(k_short, 256).unwrap()
+                < keys::branch_hist_key(k_nul, 65_536).unwrap()
+    );
+    assert!(
+        keys::branch_hist_key(k_short, 256).unwrap()
+            < keys::branch_hist_key(k_longer, 500).unwrap()
+            && keys::branch_hist_key(k_longer, 500).unwrap()
+                < keys::branch_hist_key(k_short, 700).unwrap()
+    );
+
+    // Shorter key interleaving where the next exact version is strictly after the zero-padded bound.
+    let p_short = b"p".as_slice();
+    let p_nul = b"p\x00".as_slice();
+    assert!(
+        keys::branch_hist_key(p_nul, 1).unwrap() < keys::branch_hist_key(p_short, 256).unwrap()
+            && keys::branch_hist_key(p_short, 256).unwrap()
+                < keys::branch_hist_key(p_nul, 65_537).unwrap()
+    );
+
+    // 6-byte shorter suffix with non-NUL trailing byte in longer key (`q\0\x01` vs `q`).
+    let q_short = b"q".as_slice();
+    let q_nul_one = b"q\x00\x01".as_slice();
+    let q_interleaved_gen = (1u64 << 56) + 2;
+    let q_next_exact_gen = 0x0000_0000_0002_0000u64;
+    let hk_q_interleaved = keys::branch_hist_key(q_short, q_interleaved_gen).unwrap();
+    let pfx_q_nul_one = keys::branch_hist_prefix(q_nul_one).unwrap();
+    assert!(hk_q_interleaved.starts_with(&pfx_q_nul_one));
+    assert_eq!(hk_q_interleaved.len() - pfx_q_nul_one.len(), 6);
+    assert!(
+        keys::branch_hist_key(q_nul_one, 1).unwrap() < hk_q_interleaved
+            && hk_q_interleaved < keys::branch_hist_key(q_nul_one, q_next_exact_gen).unwrap()
+    );
+
+    // Chained interleaving: shorter key (`s` at 256 -> bound 0x1_0000) followed by longer key
+    // (`s\0\0...01_00_05` -> bound 0x1_0006) before `s\0`'s next version at 0x1_0006.
+    let s_short = b"s".as_slice();
+    let s_nul = b"s\x00".as_slice();
+    let s_longer = b"s\x00\x00\x00\x00\x00\x00\x00\x01\x00\x05".as_slice();
+    assert!(
+        keys::branch_hist_key(s_nul, 1).unwrap() < keys::branch_hist_key(s_short, 256).unwrap()
+            && keys::branch_hist_key(s_short, 256).unwrap()
+                < keys::branch_hist_key(s_longer, 300).unwrap()
+            && keys::branch_hist_key(s_longer, 300).unwrap()
+                < keys::branch_hist_key(s_nul, 0x1_0006).unwrap()
+    );
+
+    // Shorter key with 7x 0xFF suffix (`r` at 0x00ff_ffff_ffff_ffff -> bound 0xffff_ffff_ffff_ff00)
+    // followed by exact version of `r\0` at 0xffff_ffff_ffff_ff00.
+    let r_short = b"r".as_slice();
+    let r_nul = b"r\x00".as_slice();
+    let r_max_short_gen = 0x00ff_ffff_ffff_ffffu64;
+    let r_next_exact_gen = 0xffff_ffff_ffff_ff00u64;
+    assert!(
+        keys::branch_hist_key(r_nul, 1).unwrap()
+            < keys::branch_hist_key(r_short, r_max_short_gen).unwrap()
+            && keys::branch_hist_key(r_short, r_max_short_gen).unwrap()
+                < keys::branch_hist_key(r_nul, r_next_exact_gen).unwrap()
+    );
+
+    // Overflow end case: shorter key (`w` at 0x00ff_ffff_ffff_ffff) followed by longer key whose
+    // 8-byte suffix prefix is `[0xFF; 8]`, with no subsequent version of `w\0` (falls back to live).
+    let w_short = b"w".as_slice();
+    let w_nul = b"w\x00".as_slice();
+    let w_overflow_longer = b"w\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff".as_slice();
+    assert!(
+        keys::branch_hist_key(w_nul, 1).unwrap()
+            < keys::branch_hist_key(w_short, r_max_short_gen).unwrap()
+            && keys::branch_hist_key(w_short, r_max_short_gen).unwrap()
+                < keys::branch_hist_key(w_overflow_longer, 2).unwrap()
+    );
+
+    type ScriptOp<'a> = (u64, &'a [u8], Option<&'a [u8]>);
+    let script: &[ScriptOp<'_>] = &[
+        (1, k_nul, Some(b"k-nul-v1")),
+        (1, p_nul, Some(b"p-nul-v1")),
+        (1, q_nul_one, Some(b"q-nul-one-v1")),
+        (1, s_nul, Some(b"s-nul-v1")),
+        (1, r_nul, Some(b"r-nul-v1")),
+        (1, w_nul, Some(b"w-nul-live")),
+        (2, w_overflow_longer, Some(b"w-overflow")),
+        (256, k_short, Some(b"k-v256")),
+        (256, p_short, Some(b"p-v256")),
+        (256, s_short, Some(b"s-v256")),
+        (300, s_longer, Some(b"s-longer-v300")),
+        (500, k_longer, Some(b"k-longer-v500")),
+        (700, k_short, None),                // Delete `k` (live `k` absent!)
+        (65_536, k_nul, None),               // Delete `k\0` at exact zero-padded bound
+        (65_537, p_nul, None),               // Delete `p\0` strictly after zero-padded bound
+        (0x1_0006, s_nul, None),             // Delete `s\0` after chained shorter+longer
+        (q_next_exact_gen, q_nul_one, None), // Delete `q\0\x01` at 6-byte zero-padded bound
+        (q_interleaved_gen, q_short, Some(b"q-interleaved")),
+        (r_max_short_gen, r_short, Some(b"r-max-short")),
+        (r_max_short_gen, w_short, Some(b"w-max-short")),
+        (r_next_exact_gen, r_nul, None), // Delete `r\0` at 0xffff_ffff_ffff_ff00
+    ];
+    for &(g, key, val) in script {
+        apply_main_mutation(&fresh_store, key, val, g, true);
+        apply_main_mutation(&legacy_store_1, key, val, g, false);
+        apply_main_mutation(&legacy_store_4, key, val, g, false);
+    }
+
+    backfill_history_index(&legacy_store_1, 1).unwrap();
+    backfill_history_index(&legacy_store_4, 4).unwrap();
+
+    let fresh_changes = collect_all_changes(&fresh_store, None, 0, 64);
+    for legacy_store in [&legacy_store_1, &legacy_store_4] {
+        assert_eq!(
+            collect_all_changes(legacy_store, None, 0, 64),
+            fresh_changes,
+            "legacy backfill must match fresh writer across bidirectional prefix overlaps"
+        );
+        assert_eq!(
+            scan_all_prefix(legacy_store, keys::HIST_GEN),
+            scan_all_prefix(&fresh_store, keys::HIST_GEN)
+        );
+        assert_hist_and_hist_gen_exact_bijection(legacy_store);
+    }
+}
+
+#[test]
 fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
     let (_dir, store) = temp_store("owner-scope.img", 16 << 20);
 

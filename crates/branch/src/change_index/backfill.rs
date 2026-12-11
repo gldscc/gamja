@@ -60,6 +60,26 @@ fn decode_change_from_next_preimage(raw: &[u8]) -> Result<HistoryChangeKind> {
     }
 }
 
+/// Computes the smallest generation `g` whose exact history key `hist_pfx || g.to_be_bytes()`
+/// sorts strictly after `hist_pfx || rem`, or `None` when no such `u64` generation exists.
+fn next_exact_version_gen_after_suffix(rem: &[u8]) -> Option<u64> {
+    if rem.len() < 8 {
+        // Shorter decoded user key: `rem` has `0..8` bytes, so right-padding with zeros gives the
+        // smallest 8-byte big-endian generation strictly greater than `rem` (same prefix, longer).
+        let mut padded = [0u8; 8];
+        padded[..rem.len()].copy_from_slice(rem);
+        Some(u64::from_be_bytes(padded))
+    } else {
+        // Longer decoded user key (`rem.len() >= 9`; `rem.len() == 8` cannot occur because
+        // `decoded_uk != user_key`): any 8-byte generation with `g <= rem[..8]` sorts at or before
+        // `rem`, so the first candidate strictly after `rem` is `rem[..8] + 1` (or `None` when
+        // `rem[..8] == [0xFF; 8]`).
+        let mut prefix = [0u8; 8];
+        prefix.copy_from_slice(&rem[..8]);
+        u64::from_be_bytes(prefix).checked_add(1)
+    }
+}
+
 fn find_next_version_change_kind(
     snap: &Snapshot,
     user_key: &[u8],
@@ -69,13 +89,11 @@ fn find_next_version_change_kind(
     let mut current_hk = first_interleaved_hk.to_vec();
     loop {
         // `current_hk` starts with `hist_pfx = \x82branch_hist/<user_key>\0` and decodes to a
-        // longer key (`decoded_uk != user_key`), so `rem = &current_hk[hist_pfx.len()..]` has at
-        // least 9 bytes (`<8-byte prefix><extra>\0<8-byte gen>`). Any later exact version
-        // `hist_pfx || next_gen.to_be_bytes()` strictly greater than `current_hk` must satisfy
-        // `next_gen > u64::from_be_bytes(rem[..8])`.
+        // different user key (`decoded_uk != user_key`). Depending on whether `decoded_uk` is
+        // shorter or longer than `user_key`, `rem = &current_hk[hist_pfx.len()..]` has either
+        // fewer than 8 bytes or more than 8 bytes.
         let rem = &current_hk[hist_pfx.len()..];
-        let prefix_gen = model::binary::read_u64_be(&rem[..8])?;
-        let Some(min_next_gen) = prefix_gen.checked_add(1) else {
+        let Some(min_next_gen) = next_exact_version_gen_after_suffix(rem) else {
             return Ok(None);
         };
         let candidate = keys::branch_hist_key(user_key, min_next_gen)?;
@@ -104,9 +122,10 @@ fn infer_change_kind(
         if next_uk == user_key {
             return decode_change_from_next_preimage(next_hv);
         }
-        // Longer user keys containing `\0` (starting with `<user_key>\0`) can sort between two
-        // versions of `user_key` under the legacy `\x82branch_hist/<user_key>\0<gen>` encoding.
-        // Only keys inside `branch_hist_prefix(user_key)` can interleave before a later version.
+        // Under the legacy `\x82branch_hist/<user_key>\0<gen>` encoding, both longer user keys
+        // starting with `<user_key>\0` and shorter user keys whose `\0<gen>` tail matches the
+        // trailing bytes of `<user_key>\0` can sort inside `branch_hist_prefix(user_key)` before
+        // a later version of `user_key`.
         let hist_pfx = keys::branch_hist_prefix(user_key)?;
         if next_hk.starts_with(&hist_pfx)
             && let Some(kind) = find_next_version_change_kind(snap, user_key, &hist_pfx, next_hk)?
