@@ -9,10 +9,9 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
-import { getOpsDoctor, getOpsPreflight } from '@/lib/api';
+import { getOpsDoctor } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import { isAbortError } from '@/lib/polling';
-import type { DoctorCheckItem, DoctorReport, PreflightReport } from '@/lib/types';
+import type { DoctorReport } from '@/lib/types';
 
 function DoctorSummaryTile({
   label,
@@ -39,7 +38,6 @@ export function DoctorDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const [doctor, setDoctor] = React.useState<DoctorReport | null>(null);
-  const [preflight, setPreflight] = React.useState<PreflightReport | null>(null);
   const diagAction = useAsyncAction({
     mapError: () => t('doctor.unavailable'),
   });
@@ -47,21 +45,8 @@ export function DoctorDialog({
   const loading = diagAction.loading;
   const error = diagAction.error;
 
-  const runDiagnostics = React.useCallback(async () => {
-    const res = await runDiagAction(async (signal) => {
-      const [docRes, preRes] = await Promise.all([
-        getOpsDoctor({ signal }),
-        getOpsPreflight({ signal }).catch((err) => {
-          if (isAbortError(err) || signal.aborted) throw err;
-          return null;
-        }),
-      ]);
-      return { docRes, preRes };
-    });
-    if (res.ok) {
-      setDoctor(res.value.docRes);
-      setPreflight(res.value.preRes);
-    }
+  const runDiagnostics = React.useCallback(() => {
+    return runDiagAction((signal) => getOpsDoctor({ signal }), { onSuccess: setDoctor });
   }, [runDiagAction]);
 
   React.useEffect(() => {
@@ -73,7 +58,7 @@ export function DoctorDialog({
     return () => resetDiagAction();
   }, [open, runDiagnostics, resetDiagAction]);
 
-  const checks: DoctorCheckItem[] = doctor?.checks ?? preflight?.checks ?? [];
+  const checks = doctor?.checks ?? [];
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -124,10 +109,7 @@ export function DoctorDialog({
               <div className="py-6 text-center text-xs text-muted">{t('doctor.no_checks')}</div>
             ) : (
               checks.map((item) => (
-                <div
-                  key={item.id}
-                  className="rounded-lg border border-line bg-surface p-3 text-xs"
-                >
+                <div key={item.id} className="rounded-lg border border-line bg-surface p-3 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
                       {item.status === 'pass' ? (
@@ -137,19 +119,13 @@ export function DoctorDialog({
                       ) : (
                         <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-danger" />
                       )}
-                      <span className="font-code font-semibold text-ink">
-                        {item.id}
-                      </span>
+                      <span className="font-code font-semibold text-ink">{item.id}</span>
                     </div>
-                    <span className="font-code text-2xs uppercase text-muted">
-                      {item.category}
-                    </span>
+                    <span className="font-code text-2xs uppercase text-muted">{item.category}</span>
                   </div>
                   <div className="mt-1 text-ink">{item.summary}</div>
                   {item.remediation && (
-                    <div className="mt-1 text-2xs text-muted">
-                      {item.remediation}
-                    </div>
+                    <div className="mt-1 text-2xs text-muted">{item.remediation}</div>
                   )}
                 </div>
               ))
@@ -158,7 +134,13 @@ export function DoctorDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="secondary" size="sm" onClick={() => void runDiagnostics()} disabled={loading} icon={RefreshCw}>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => void runDiagnostics()}
+            disabled={loading}
+            icon={RefreshCw}
+          >
             {t('doctor.rerun')}
           </Button>
           <Button variant="primary" size="sm" onClick={() => onOpenChange(false)}>
