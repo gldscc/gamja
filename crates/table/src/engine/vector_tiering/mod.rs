@@ -3,6 +3,8 @@
 
 mod cache;
 pub(crate) mod codec;
+#[cfg(test)]
+mod raw_fetch_tests;
 
 pub use cache::ColdPostingCache;
 pub(crate) use cache::{
@@ -29,7 +31,7 @@ use model::{
     io,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -442,6 +444,8 @@ impl TableEngine {
             return Ok(());
         }
         let raw_stride = raw_encoding.bytes_per_vec(dim);
+        // Track membership separately so the batch retains first-seen chunk order.
+        let mut pending = HashSet::new();
         let mut missing_keys: Vec<(PostingListId, usize)> = Vec::new();
         let mut ptrs = Vec::new();
         for &(_, list_id, slot) in targets {
@@ -451,7 +455,7 @@ impl TableEngine {
             let already_loaded = meta
                 .get(&list_id)
                 .is_some_and(|e| e.cold_raw_chunks.contains_key(&sub_idx));
-            if !already_loaded && !missing_keys.contains(&(list_id, sub_idx)) {
+            if !already_loaded && pending.insert((list_id, sub_idx)) {
                 let raw_ptr = entry.raw_ptrs.get(sub_idx).ok_or_else(|| {
                     Error::corruption("cold raw vector chunk missing for posting list")
                 })?;
