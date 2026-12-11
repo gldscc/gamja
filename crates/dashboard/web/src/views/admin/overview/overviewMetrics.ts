@@ -1,10 +1,12 @@
 import { buildHeatmapSlots } from '@/components/admin/TelemetryCharts';
 import type {
+  ReadWriteChartPoint,
+  ReadWriteChartSeries,
+} from '@/components/admin/telemetry/ReadWriteDualChart';
+import type {
   CapacityWaterfall,
   ExtendedTelemetrySummary,
   QosPipeStats,
-  ReadWritePoint,
-  ReadWriteSeries,
   WorkloadMix,
 } from '@/components/admin/types';
 import { percent } from '@/lib/format';
@@ -43,7 +45,7 @@ export interface OverviewMetrics {
   memPct: number | null;
   vecQueries: number;
   vecRecall: number | null;
-  rwSeries: ReadWriteSeries;
+  rwSeries: ReadWriteChartSeries;
   /** Recent measured points only; empty when fewer than two samples exist. */
   iopsSpark: number[];
   bwSpark: number[];
@@ -58,14 +60,20 @@ export interface OverviewMetrics {
 
 const SPARK_POINTS = 16;
 
-function mapSamplesToPoints(samples: TelemetrySample[]): ReadWritePoint[] {
-  return samples.map((s) => ({
-    ts_ms: s.at_ms,
-    read_bps: (s.read_iops ?? 0) * 4096,
-    write_bps: (s.write_iops ?? 0) * 4096,
-    read_iops: s.read_iops ?? 0,
-    write_iops: s.write_iops ?? 0,
-  }));
+function isMeasuredRate(v: number | null | undefined): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+}
+
+function mapSamplesToPoints(samples: TelemetrySample[]): ReadWriteChartPoint[] {
+  return samples
+    .filter((s) => isMeasuredRate(s.read_iops) || isMeasuredRate(s.write_iops))
+    .map((s) => ({
+      ts_ms: s.at_ms,
+      read_bps: null,
+      write_bps: null,
+      read_iops: isMeasuredRate(s.read_iops) ? s.read_iops : 0,
+      write_iops: isMeasuredRate(s.write_iops) ? s.write_iops : 0,
+    }));
 }
 
 /** First strictly positive candidate, or `null` when no source reports one. */
@@ -74,6 +82,17 @@ function firstPositive(...candidates: Array<number | null | undefined>): number 
     if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v;
   }
   return null;
+}
+
+/** First positive measured rate, falling back to measured zero, or `null` when unavailable. */
+function firstMeasuredRate(...candidates: Array<number | null | undefined>): number | null {
+  let zero: number | null = null;
+  for (const v of candidates) {
+    if (!isMeasuredRate(v)) continue;
+    if (v > 0) return v;
+    if (zero === null) zero = 0;
+  }
+  return zero;
 }
 
 function sumOrNull<T>(items: readonly T[] | undefined, pick: (item: T) => number): number | null {
@@ -156,7 +175,7 @@ function computeThroughputAndLatency(
   const bandP50 = ext?.p50_ms ?? snapshot.p50_ms;
   const bandRwSeries = ext?.read_write_series ?? snapshot.read_write_series;
 
-  const rwSeries: ReadWriteSeries =
+  const rwSeries: ReadWriteChartSeries =
     bandRwSeries &&
     (bandRwSeries['15m'].length > 0 || bandRwSeries['1h'].length > 0 || bandRwSeries['6h'].length > 0)
       ? bandRwSeries
@@ -168,39 +187,42 @@ function computeThroughputAndLatency(
   const latestRwPoint = rwSeries['15m'].at(-1) ?? rwSeries['1h'].at(-1) ?? rwSeries['6h'].at(-1);
 
   const telNodes = ext?.nodes && ext.nodes.length > 0 ? ext.nodes : null;
-  // Throughput is reported when per-node telemetry, a node snapshot or a series point exists.
-  const throughputReported = Boolean(telNodes || nodeSnap || latestRwPoint);
+  const sumNodes = (pick: (n: NonNullable<typeof telNodes>[number]) => number) =>
+    telNodes ? telNodes.reduce((acc, n) => acc + pick(n), 0) : null;
 
-  let readIops: number | null = null;
-  let writeIops: number | null = null;
-  let totalIops: number | null = null;
-  let readBps: number | null = null;
-  let writeBps: number | null = null;
-  let totalBps: number | null = null;
-  if (throughputReported) {
-    // Every candidate is a measurement; the first positive one wins, otherwise 0 is reported.
-    const sumNodes = (pick: (n: NonNullable<typeof telNodes>[number]) => number) =>
-      telNodes ? telNodes.reduce((acc, n) => acc + pick(n), 0) : null;
-    readIops =
-      firstPositive(sumNodes((n) => n.iops_read), nodeSnap?.performance.read_iops, latestRwPoint?.read_iops) ?? 0;
-    writeIops =
-      firstPositive(sumNodes((n) => n.iops_write), nodeSnap?.performance.write_iops, latestRwPoint?.write_iops) ??
-      0;
-    totalIops = firstPositive(ext?.total_iops) ?? readIops + writeIops;
-    readBps =
-      firstPositive(
-        sumNodes((n) => n.throughput_read_bps),
-        nodeSnap?.performance.read_bytes_per_second,
-        latestRwPoint?.read_bps,
-      ) ?? 0;
-    writeBps =
-      firstPositive(
-        sumNodes((n) => n.throughput_write_bps),
-        nodeSnap?.performance.write_bytes_per_second,
-        latestRwPoint?.write_bps,
-      ) ?? 0;
-    totalBps = firstPositive(ext?.total_bandwidth_bps) ?? readBps + writeBps;
-  }
+  const readIops = firstMeasuredRate(
+    sumNodes((n) => n.iops_read),
+    nodeSnap?.performance.read_iops,
+    latestRwPoint?.read_iops,
+  );
+  const writeIops = firstMeasuredRate(
+    sumNodes((n) => n.iops_write),
+    nodeSnap?.performance.write_iops,
+    latestRwPoint?.write_iops,
+  );
+  const combinedIops =
+    readIops !== null || writeIops !== null ? (readIops ?? 0) + (writeIops ?? 0) : null;
+  const totalIops = firstMeasuredRate(
+    telNodes ? ext?.total_iops : firstPositive(ext?.total_iops),
+    combinedIops,
+  );
+
+  const readBps = firstMeasuredRate(
+    sumNodes((n) => n.throughput_read_bps),
+    nodeSnap?.performance.read_bytes_per_second,
+    latestRwPoint?.read_bps,
+  );
+  const writeBps = firstMeasuredRate(
+    sumNodes((n) => n.throughput_write_bps),
+    nodeSnap?.performance.write_bytes_per_second,
+    latestRwPoint?.write_bps,
+  );
+  const combinedBps =
+    readBps !== null || writeBps !== null ? (readBps ?? 0) + (writeBps ?? 0) : null;
+  const totalBps = firstMeasuredRate(
+    telNodes ? ext?.total_bandwidth_bps : firstPositive(ext?.total_bandwidth_bps),
+    combinedBps,
+  );
 
   const agentP99s = snapshot.agents
     .map((a) => a.p99_ms)
@@ -302,7 +324,11 @@ export function computeOverviewMetrics(
 
   const pts15m = perf.rwSeries['15m'];
   const iopsSpark = spark(pts15m.map((p) => p.read_iops + p.write_iops));
-  const bwSpark = spark(pts15m.map((p) => p.read_bps + p.write_bps));
+  const bwSpark = spark(
+    pts15m
+      .filter((p) => isMeasuredRate(p.read_bps) || isMeasuredRate(p.write_bps))
+      .map((p) => (p.read_bps ?? 0) + (p.write_bps ?? 0)),
+  );
   const latSpark = spark(
     (nodeSnap?.history ?? [])
       .map((h) => h.p99_ms)

@@ -1,14 +1,27 @@
 import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { byteText, compact, timeLabel } from '@/lib/format';
-import type { ReadWritePoint, ReadWriteSeries } from '../types';
+import { byteText, compact, MISSING_VALUE, timeLabel } from '@/lib/format';
 import {
   buildLinearSeriesPath,
   buildLinearTimeAxis,
   buildLinearYTicks,
   type LinearChartBox,
 } from './svgScale';
+
+export interface ReadWriteChartPoint {
+  ts_ms: number;
+  read_bps: number | null;
+  write_bps: number | null;
+  read_iops: number;
+  write_iops: number;
+}
+
+export interface ReadWriteChartSeries {
+  '15m': readonly ReadWriteChartPoint[];
+  '1h': readonly ReadWriteChartPoint[];
+  '6h': readonly ReadWriteChartPoint[];
+}
 
 const CHART_BOX: LinearChartBox = {
   width: 560,
@@ -22,37 +35,22 @@ const CHART_BOX: LinearChartBox = {
 export function ReadWriteDualChart({
   series,
 }: {
-  series: ReadWriteSeries;
+  series: ReadWriteChartSeries;
 }) {
   const [range, setRange] = React.useState<'15m' | '1h' | '6h'>('15m');
-  const points: ReadWritePoint[] = series[range] ?? [];
+  const points: readonly ReadWriteChartPoint[] = series[range] ?? [];
 
   const { width: w, height: h, padLeft: padL, padRight: padR } = CHART_BOX;
 
-  const maxVal = Math.max(
-    1,
-    ...points.flatMap((p) => [
-      p.read_iops + p.write_iops > 0 ? p.read_iops : p.read_bps,
-      p.read_iops + p.write_iops > 0 ? p.write_iops : p.write_bps,
-    ]),
-  );
-  const useIops = points.some((p) => p.read_iops > 0 || p.write_iops > 0);
+  const hasMeasuredBps = points.some((p) => p.read_bps !== null || p.write_bps !== null);
+  const useIops = !hasMeasuredBps || points.some((p) => p.read_iops > 0 || p.write_iops > 0);
+  const readValue = (p: ReadWriteChartPoint) => (useIops ? p.read_iops : (p.read_bps ?? 0));
+  const writeValue = (p: ReadWriteChartPoint) => (useIops ? p.write_iops : (p.write_bps ?? 0));
+  const maxVal = Math.max(1, ...points.flatMap((p) => [readValue(p), writeValue(p)]));
 
   const timeAxis = buildLinearTimeAxis(points, CHART_BOX);
-  const readPath = buildLinearSeriesPath(
-    points,
-    (p) => (useIops ? p.read_iops : p.read_bps),
-    maxVal,
-    CHART_BOX,
-    timeAxis,
-  );
-  const writePath = buildLinearSeriesPath(
-    points,
-    (p) => (useIops ? p.write_iops : p.write_bps),
-    maxVal,
-    CHART_BOX,
-    timeAxis,
-  );
+  const readPath = buildLinearSeriesPath(points, readValue, maxVal, CHART_BOX, timeAxis);
+  const writePath = buildLinearSeriesPath(points, writeValue, maxVal, CHART_BOX, timeAxis);
   const latest = points[points.length - 1];
 
   const yTicks = buildLinearYTicks(maxVal, CHART_BOX, (val) =>
@@ -69,7 +67,13 @@ export function ReadWriteDualChart({
             </svg>
             <span>{t('overview.read')}</span>
             <span className="tabular-nums text-muted">
-              {latest ? (useIops ? `${compact(latest.read_iops)} ${t('overview.kpi.ops_per_sec')}` : `${byteText(latest.read_bps, true)}/s`) : '-'}
+              {latest
+                ? useIops
+                  ? `${compact(latest.read_iops)} ${t('overview.kpi.ops_per_sec')}`
+                  : latest.read_bps !== null
+                    ? `${byteText(latest.read_bps, true)}/s`
+                    : MISSING_VALUE
+                : MISSING_VALUE}
             </span>
           </span>
           <span className="inline-flex items-center gap-1.5 font-medium text-muted">
@@ -86,7 +90,13 @@ export function ReadWriteDualChart({
             </svg>
             <span>{t('overview.write')}</span>
             <span className="tabular-nums text-muted">
-              {latest ? (useIops ? `${compact(latest.write_iops)} ${t('overview.kpi.ops_per_sec')}` : `${byteText(latest.write_bps, true)}/s`) : '-'}
+              {latest
+                ? useIops
+                  ? `${compact(latest.write_iops)} ${t('overview.kpi.ops_per_sec')}`
+                  : latest.write_bps !== null
+                    ? `${byteText(latest.write_bps, true)}/s`
+                    : MISSING_VALUE
+                : MISSING_VALUE}
             </span>
           </span>
         </div>
