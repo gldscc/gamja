@@ -14,6 +14,7 @@ import {
 } from '@/components/shared/vectorQuery';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { VectorHybridWorkbench } from '@/components/user/tables/VectorHybridWorkbench';
+import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
 import * as api from '@/lib/api';
 import type { HybridScoredItem, HybridSearchResponse, TableOverviewView } from '@/lib/types';
 import { SAMPLE_TABLE } from './fixtures';
@@ -969,7 +970,7 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
           query_vectors: [[0.2, 0.8]],
         }),
         'csrf-user',
-        branchOpts,
+        { ...branchOpts, signal: expect.any(AbortSignal) },
       ),
     );
     expect(await screen.findByText('ColBertMaxSim')).toBeInTheDocument();
@@ -1033,6 +1034,406 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
     ).not.toBeInTheDocument();
   });
 
+  function userWorkbench(
+    activeTable = SAMPLE_TABLE,
+    branchRequestOptions: ValidatedBranchOptions = undefined,
+  ) {
+    return (
+      <TooltipProvider>
+        <NotificationProvider>
+          <VectorHybridWorkbench
+            activeTable={activeTable}
+            tableEndpoint="https://table.gamja.local"
+            csrfToken="csrf-user"
+            branchRequestOptions={branchRequestOptions}
+          />
+        </NotificationProvider>
+      </TooltipProvider>
+    );
+  }
+
+  const searchResponse: HybridSearchResponse = {
+    table: SAMPLE_TABLE.name,
+    table_id: SAMPLE_TABLE.table_id,
+    items: makeHits(1),
+    plan: { execution_path: 'IvfRaBitQ4', estimated_candidates: 128, selectivity_bps: 8500 },
+  };
+
+  it('hides completed hits and plans on edits, edit-and-revert, and a failed replacement', async () => {
+    const user = userEvent.setup();
+    const failed = deferredSearch();
+    const search = vi.mocked(api.userHybridSearchTable);
+    search.mockResolvedValueOnce(searchResponse).mockReturnValueOnce(failed.promise);
+    render(userWorkbench());
+
+    const run = screen.getByRole('button', { name: 'Run Search' });
+    await user.click(run);
+    expect(await screen.findByText('doc#1')).toBeInTheDocument();
+    expect(screen.getByText('IvfRaBitQ4')).toBeInTheDocument();
+
+    const topK = screen.getByRole('spinbutton');
+    fireEvent.change(topK, { target: { value: '20' } });
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
+
+    fireEvent.change(topK, { target: { value: '10' } });
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+
+    await user.click(run);
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    await act(async () => failed.reject(new api.ApiError(500)));
+    expect(screen.getByText('Search failed (500)')).toBeInTheDocument();
+    expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('switch', { name: 'Explain plan' }));
+    expect(screen.queryByText('Search failed (500)')).not.toBeInTheDocument();
+  });
+
+  it('cancels an invalid dense edit and ignores its late success while a replacement is pending', async () => {
+    const user = userEvent.setup();
+    const first = deferredSearch();
+    const second = deferredSearch();
+    const search = vi.mocked(api.userHybridSearchTable);
+    search.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    render(userWorkbench());
+
+    const run = screen.getByRole('button', { name: 'Run Search' });
+    await user.click(run);
+    const signal = search.mock.calls[0][3]?.signal;
+    expect(signal?.aborted).toBe(false);
+
+    const input = screen.getByDisplayValue('0.1, 0.2, 0.3, 0.4');
+    fireEvent.change(input, { target: { value: 'bad' } });
+    expect(signal?.aborted).toBe(true);
+    expect(run).toBeEnabled();
+    await user.click(run);
+    expect(
+      await screen.findByText('Dense vector element 1 must be a finite number'),
+    ).toBeInTheDocument();
+    expect(search).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(input, { target: { value: '0.5, 0.6, 0.7, 0.8' } });
+    expect(
+      screen.queryByText('Dense vector element 1 must be a finite number'),
+    ).not.toBeInTheDocument();
+    await user.click(run);
+    expect(search.mock.calls[1][3]?.signal?.aborted).toBe(false);
+
+    await act(async () => first.resolve(searchResponse));
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
+    expect(run).toBeDisabled();
+
+    await act(async () =>
+      second.resolve({ ...searchResponse, items: makeHits(2).slice(1), plan: null }),
+    );
+    expect(screen.getByText('doc#2')).toBeInTheDocument();
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    expect(run).toBeEnabled();
+  });
+
+  it.each([
+    'mode',
+    'dense index',
+    'top-k',
+    'sparse text',
+    'payload operator',
+    'payload attribute',
+    'payload minimum',
+    'payload maximum',
+    'explain',
+    'multi-vector index',
+    'multi-vector input',
+  ] as const)('aborts an in-flight search on %s edit', async (field) => {
+    const user = userEvent.setup();
+    const pending = deferredSearch();
+    const multi = field === 'multi-vector index' || field === 'multi-vector input';
+    const search = vi.mocked(multi ? api.userMultiVecSearchTable : api.userHybridSearchTable);
+    search.mockReturnValueOnce(pending.promise);
+    const table = {
+      ...SAMPLE_TABLE,
+      vector_indexes: [
+        ...SAMPLE_TABLE.vector_indexes,
+        { ...SAMPLE_TABLE.vector_indexes[0], name: 'other_dense' },
+      ],
+      multi_vector_indexes: [
+        ...SAMPLE_TABLE.multi_vector_indexes,
+        { ...SAMPLE_TABLE.multi_vector_indexes[0], name: 'other_multi' },
+      ],
+      payload_indexes: PAYLOAD_INDEXES,
+    };
+    render(userWorkbench(table));
+    async function select(label: string, option: string | RegExp) {
+      await user.click(screen.getByRole('combobox', { name: label }));
+      await user.click(await screen.findByRole('option', { name: option }));
+    }
+
+    if (multi) await select('Vector query mode', 'ColBERT MaxSim');
+    if (field === 'sparse text') await select('Vector query mode', 'Hybrid BM25 + RRF');
+    if (field.startsWith('payload ') && field !== 'payload operator') {
+      await select('Payload filter operator', 'Range');
+      fireEvent.change(screen.getByPlaceholderText('Payload attribute'), {
+        target: { value: 'price' },
+      });
+      fireEvent.change(screen.getByPlaceholderText('Min value'), { target: { value: '10' } });
+      fireEvent.change(screen.getByPlaceholderText('Max value'), { target: { value: '20' } });
+    }
+
+    const run = screen.getByRole('button', { name: 'Run Search' });
+    await user.click(run);
+    const signal = search.mock.calls[0][3]?.signal;
+    expect(signal?.aborted).toBe(false);
+
+    switch (field) {
+      case 'mode':
+        await select('Vector query mode', 'ColBERT MaxSim');
+        break;
+      case 'dense index':
+        await select('Dense index', /other_dense/);
+        break;
+      case 'top-k':
+        fireEvent.change(screen.getByRole('spinbutton'), { target: { value: '30' } });
+        break;
+      case 'sparse text':
+        fireEvent.change(screen.getByDisplayValue('nvme latency'), { target: { value: 'ssd' } });
+        break;
+      case 'payload operator':
+        await select('Payload filter operator', 'Eq');
+        break;
+      case 'payload attribute':
+        fireEvent.change(screen.getByPlaceholderText('Payload attribute'), {
+          target: { value: 'tenant' },
+        });
+        break;
+      case 'payload minimum':
+        fireEvent.change(screen.getByPlaceholderText('Min value'), { target: { value: '12' } });
+        break;
+      case 'payload maximum':
+        fireEvent.change(screen.getByPlaceholderText('Max value'), { target: { value: '18' } });
+        break;
+      case 'explain':
+        await user.click(screen.getByRole('switch', { name: 'Explain plan' }));
+        break;
+      case 'multi-vector index':
+        await select('Multi-vector index', /other_multi/);
+        break;
+      case 'multi-vector input':
+        fireEvent.change(screen.getByDisplayValue('[[0.1, 0.2], [0.3, 0.4]]'), {
+          target: { value: '[]' },
+        });
+        break;
+    }
+    expect(signal?.aborted).toBe(true);
+    expect(run).toBeEnabled();
+
+    // Even a transport that rejects after cancellation must not surface a stale error.
+    await act(async () => pending.reject(new api.ApiError(429)));
+    expect(screen.queryByText('Search failed (429)')).not.toBeInTheDocument();
+    expect(run).toBeEnabled();
+  });
+
+  it.each(['table', 'table identity', 'branch', 'as-of', 'invalid branch input'] as const)(
+    'aborts pending work when the %s selection changes',
+    async (selection) => {
+      const user = userEvent.setup();
+      const pending = deferredSearch();
+      const search = vi.mocked(api.userHybridSearchTable);
+      search.mockReturnValueOnce(pending.promise);
+      const branchOpts = { branchName: 'exp-rag', asOfMs: 1_700_000_000_000 };
+      const { rerender } = render(userWorkbench(SAMPLE_TABLE, branchOpts));
+      const run = screen.getByRole('button', { name: 'Run Search' });
+      await user.click(run);
+      const options = search.mock.calls[0][3];
+      expect(options).toEqual({ ...branchOpts, signal: expect.any(AbortSignal) });
+      expect(options?.signal?.aborted).toBe(false);
+
+      const table =
+        selection === 'table'
+          ? { ...SAMPLE_TABLE, name: 'other_rag', table_id: 2 }
+          : selection === 'table identity'
+            ? { ...SAMPLE_TABLE, table_id: 2 }
+            : SAMPLE_TABLE;
+      const nextOptions =
+        selection === 'branch'
+          ? { ...branchOpts, branchName: 'other-branch' }
+          : selection === 'as-of'
+            ? { ...branchOpts, asOfMs: branchOpts.asOfMs + 1 }
+            : selection === 'invalid branch input'
+              ? null
+              : branchOpts;
+      rerender(userWorkbench(table, nextOptions));
+      expect(options?.signal?.aborted).toBe(true);
+      await act(async () => pending.resolve(searchResponse));
+      expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+      expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
+      if (nextOptions === null) {
+        expect(run).toBeDisabled();
+        // Even a programmatic form submit must not dispatch an invalid branch.
+        fireEvent.submit(run.closest('form')!);
+        expect(search).toHaveBeenCalledTimes(1);
+      } else {
+        expect(run).toBeEnabled();
+      }
+    },
+  );
+
+  it.each(['hybrid', 'multi-vector'] as const)('aborts a pending %s search on unmount', async (kind) => {
+    const user = userEvent.setup();
+    const pending = deferredSearch();
+    const search = vi.mocked(
+      kind === 'hybrid' ? api.userHybridSearchTable : api.userMultiVecSearchTable,
+    );
+    search.mockReturnValueOnce(pending.promise);
+    const { unmount } = render(userWorkbench());
+    if (kind === 'multi-vector') {
+      await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+      await user.click(await screen.findByRole('option', { name: 'ColBERT MaxSim' }));
+    }
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    const signal = search.mock.calls[0][3]?.signal;
+    expect(signal?.aborted).toBe(false);
+    unmount();
+    expect(signal?.aborted).toBe(true);
+    await act(async () => pending.resolve(searchResponse));
+  });
+
+  it('retains selected indices, filters, pending work and results on same-query metadata refresh', async () => {
+    const user = userEvent.setup();
+    const pending = deferredSearch();
+    const replacement = deferredSearch();
+    const search = vi.mocked(api.userHybridSearchTable);
+    search.mockReturnValueOnce(pending.promise).mockReturnValueOnce(replacement.promise);
+    const table = {
+      ...SAMPLE_TABLE,
+      vector_indexes: [
+        ...SAMPLE_TABLE.vector_indexes,
+        { ...SAMPLE_TABLE.vector_indexes[0], name: 'other_dense' },
+      ],
+      payload_indexes: PAYLOAD_INDEXES,
+    };
+    const branchOpts = { branchName: 'exp-rag', asOfMs: 1_700_000_000_000 };
+    const { rerender } = render(userWorkbench(table, branchOpts));
+    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+    await user.click(await screen.findByRole('option', { name: 'Hybrid BM25 + RRF' }));
+    await user.click(screen.getByRole('combobox', { name: 'Dense index' }));
+    await user.click(await screen.findByRole('option', { name: /other_dense/ }));
+    await user.click(screen.getByRole('combobox', { name: 'Payload filter operator' }));
+    await user.click(await screen.findByRole('option', { name: 'Eq' }));
+    fireEvent.change(screen.getByPlaceholderText('Payload attribute'), {
+      target: { value: 'price' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('Value'), { target: { value: '42' } });
+    const run = screen.getByRole('button', { name: 'Run Search' });
+    await user.click(run);
+    const signal = search.mock.calls[0][3]?.signal;
+
+    const refresh = {
+      ...table,
+      vector_indexes: table.vector_indexes.map((index) => ({ ...index })),
+      sparse_indexes: [
+        { ...table.sparse_indexes[0], name: 'new_sparse' },
+        ...table.sparse_indexes,
+      ],
+      payload_indexes: table.payload_indexes.map((index) => ({ ...index })),
+    };
+    rerender(userWorkbench(refresh, { ...branchOpts }));
+    expect(signal?.aborted).toBe(false);
+    expect(run).toBeDisabled();
+    await act(async () => pending.resolve({ ...searchResponse, items: makeHits(6) }));
+    await user.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(screen.getByText('doc#6')).toBeInTheDocument();
+
+    rerender(userWorkbench({ ...refresh, metrics: { ...refresh.metrics } }, { ...branchOpts }));
+    expect(screen.getByText('doc#6')).toBeInTheDocument();
+    expect(screen.getByText('IvfRaBitQ4')).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Dense index' })).toHaveTextContent('other_dense');
+    expect(screen.getByPlaceholderText('Payload attribute')).toHaveValue('price');
+    expect(run).toBeEnabled();
+    expect(search).toHaveBeenCalledTimes(1);
+
+    await user.click(run);
+    expect(screen.queryByText('doc#6')).not.toBeInTheDocument();
+    expect(search).toHaveBeenLastCalledWith(
+      table.name,
+      expect.objectContaining({
+        dense_index: 'other_dense',
+        sparse_index: 'bm25_idx',
+        payload_filter: { Eq: { attribute: 'price', value: 42 } },
+      }),
+      'csrf-user',
+      { ...branchOpts, signal: expect.any(AbortSignal) },
+    );
+    const replacementSignal = search.mock.calls[1][3]?.signal;
+    rerender(userWorkbench({ ...refresh, vector_indexes: SAMPLE_TABLE.vector_indexes }, branchOpts));
+    expect(replacementSignal?.aborted).toBe(true);
+    expect(screen.getByRole('combobox', { name: 'Dense index' })).toHaveTextContent('vec_idx');
+    await act(async () => replacement.resolve(searchResponse));
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+  });
+
+  it('preserves valid no-filter results when a metadata refresh leaves a hidden raw attribute unchanged', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.userHybridSearchTable).mockResolvedValueOnce(searchResponse);
+    const { rerender } = render(userWorkbench());
+
+    const operator = screen.getByRole('combobox', { name: 'Payload filter operator' });
+    await user.click(operator);
+    await user.click(await screen.findByRole('option', { name: 'Eq' }));
+    fireEvent.change(screen.getByPlaceholderText('Payload attribute'), {
+      target: { value: 'not_indexed' },
+    });
+    await user.click(operator);
+    await user.click(await screen.findByRole('option', { name: 'No filter' }));
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    expect(await screen.findByText('doc#1')).toBeInTheDocument();
+
+    rerender(userWorkbench({ ...SAMPLE_TABLE }));
+    expect(screen.getByText('doc#1')).toBeInTheDocument();
+    await user.click(operator);
+    await user.click(await screen.findByRole('option', { name: 'Eq' }));
+    expect(screen.getByPlaceholderText('Payload attribute')).toHaveValue('not_indexed');
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+  });
+
+  it('preserves the selected multi-vector index on metadata refresh and invalidates a dimension change', async () => {
+    const user = userEvent.setup();
+    const search = vi.mocked(api.userMultiVecSearchTable);
+    search.mockResolvedValueOnce(searchResponse);
+    const otherIndex = { ...SAMPLE_TABLE.multi_vector_indexes[0], name: 'other_multi' };
+    const table = {
+      ...SAMPLE_TABLE,
+      multi_vector_indexes: [...SAMPLE_TABLE.multi_vector_indexes, otherIndex],
+    };
+    const { rerender } = render(userWorkbench(table));
+    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+    await user.click(await screen.findByRole('option', { name: 'ColBERT MaxSim' }));
+    await user.click(screen.getByRole('combobox', { name: 'Multi-vector index' }));
+    await user.click(await screen.findByRole('option', { name: /other_multi/ }));
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    expect(await screen.findByText('doc#1')).toBeInTheDocument();
+
+    rerender(
+      userWorkbench({
+        ...table,
+        multi_vector_indexes: table.multi_vector_indexes.map((index) => ({ ...index })),
+      }),
+    );
+    expect(screen.getByText('doc#1')).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Multi-vector index' })).toHaveTextContent('other_multi');
+
+    rerender(
+      userWorkbench({
+        ...table,
+        multi_vector_indexes: [
+          ...SAMPLE_TABLE.multi_vector_indexes,
+          { ...otherIndex, dimensions: 3 },
+        ],
+      }),
+    );
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Multi-vector index' })).toHaveTextContent('other_multi');
+  });
+
   it('renders no payload attribute control when filter is inactive and exactly one when active across modes', async () => {
     const user = userEvent.setup();
     const tableWithPayloads: TableOverviewView = {
@@ -1073,7 +1474,7 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
       tableWithPayloads.name,
       expect.objectContaining({ payload_filter: null }),
       'csrf-user',
-      undefined,
+      { signal: expect.any(AbortSignal) },
     );
 
     // Enable filter in Dense mode: exactly one editable attribute input.
@@ -1094,7 +1495,7 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
         payload_filter: { Eq: { attribute: 'category', value: 'docs' } },
       }),
       'csrf-user',
-      undefined,
+      { signal: expect.any(AbortSignal) },
     );
 
     // Switching across modes while active keeps exactly one attribute input with the same value.
@@ -1118,7 +1519,7 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
       tableWithPayloads.name,
       expect.objectContaining({ payload_filter: null }),
       'csrf-user',
-      undefined,
+      { signal: expect.any(AbortSignal) },
     );
   });
 });
