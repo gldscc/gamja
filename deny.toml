@@ -1,6 +1,7 @@
 # Gamja supply-chain policy for cargo-deny (v0.16+ schema v2).
 
 [graph]
+exclude = ["workspace-hack"]
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
