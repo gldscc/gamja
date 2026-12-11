@@ -7,6 +7,7 @@ mod pipeline;
 #[cfg(test)]
 mod tests;
 
+use super::object_digest_hex;
 use crate::engine::TableEngine;
 use contracts::{
     auto_rag::{AutoRagPolicy, DocChunkIndexRecord},
@@ -90,11 +91,7 @@ pub fn object_partition_key(bucket: &str, object_key: &str) -> String {
     if candidate.len() <= MAX_PARTITION_KEY_BYTES {
         candidate
     } else {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(bucket.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(object_key.as_bytes());
-        let digest = model::hex::encode(hasher.finalize().as_bytes());
+        let digest = object_digest_hex(bucket, object_key);
         format!("rag#{bucket}#h#{digest}")
     }
 }
