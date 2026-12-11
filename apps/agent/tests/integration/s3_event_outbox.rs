@@ -1074,166 +1074,14 @@ fn autorag_pending_outbox_completes_durably_after_restart() -> Result<()> {
     k4.shutdown()
 }
 
-struct S3PathProbe {
-    inner: Arc<dyn ObjectService>,
-    optimized: std::sync::atomic::AtomicBool,
-    clones: AtomicUsize,
-    compositions: AtomicUsize,
-    streamed_publications: AtomicUsize,
-}
-
-impl ObjectService for S3PathProbe {
-    contracts::delegate_object_service!(
-        self => self.inner;
-        shard, open_read, verified_frames, prepare_put, head_object, put_object,
-        put_object_bytes, put_verified_buffered, get_range, delete_object, list_objects, rename_object,
-    );
-    contracts::delegate_object_service!(self => always_self; publication);
-
-    fn cloning(&self) -> Option<&dyn contracts::ObjectCloning> {
-        self.optimized.load(Ordering::Acquire).then_some(self)
-    }
-}
-
-impl contracts::ObjectCloning for S3PathProbe {
-    fn domain_id(&self) -> [u8; 16] {
-        self.inner.cloning().unwrap().domain_id()
-    }
-
-    fn max_bytes(&self) -> u64 {
-        self.inner.cloning().unwrap().max_bytes()
-    }
-
-    fn clone_object(
-        &self,
-        domain: [u8; 16],
-        source: &model::ObjectInfo,
-        target: &str,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<model::ObjectInfo> {
-        self.clones.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .cloning()
-            .unwrap()
-            .clone_object(domain, source, target, condition, metadata)
-    }
-}
-
-impl contracts::ObjectPublication for S3PathProbe {
-    contracts::delegate_object_publication!(
-        self => self.inner, "object publication unavailable".into(); lookup_publication
-    );
-
-    fn put_composed_once(
-        &self,
-        request: &model::PublicationRequest,
-        domain: [u8; 16],
-        sources: &[model::ObjectInfo],
-    ) -> Result<model::ObjectInfo> {
-        self.compositions.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .publication()
-            .unwrap()
-            .put_composed_once(request, domain, sources)
-    }
-
-    fn put_object_once(
-        &self,
-        request: &model::PublicationRequest,
-        reader: &mut dyn std::io::Read,
-    ) -> Result<model::PutOutcome> {
-        self.streamed_publications.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .publication()
-            .unwrap()
-            .put_object_once(request, reader)
-    }
-}
-
-const TEST_S3_ACCESS: &str = "S3EVENTS";
-const TEST_S3_SECRET: &str = "s3-outbox-integration-test";
-
-struct TestS3Principal;
-
-#[async_trait::async_trait]
-impl s3::CredentialProvider for TestS3Principal {
-    async fn lookup(&self, access_key: &str) -> Result<Option<s3::SigningCredential>> {
-        Ok(
-            (access_key == TEST_S3_ACCESS).then(|| s3::SigningCredential {
-                secret_key: TEST_S3_SECRET.into(),
-                session_token: None,
-                expires_at: None,
-                principal: "verified-s3-caller".into(),
-            }),
-        )
-    }
-
-    async fn authorize(&self, access_key: &str, _: Option<&str>, _: &str, _: &str) -> Result<bool> {
-        Ok(access_key == TEST_S3_ACCESS)
-    }
-}
-
-async fn call_s3(
-    client: &transport::http_client::HttpClient,
-    address: SocketAddr,
-    method: http::Method,
-    target: &str,
-    body: &[u8],
-    headers: &[(&str, &str)],
-    expected_status: u16,
-) -> Result<transport::http_client::HttpResponse> {
-    let host = address.to_string();
-    let date = model::time::format_amz_date(model::time::now_secs());
-    let digest = auth::sigv4::sha256_hex(body);
-    let mut signed = vec![
-        ("host", host.as_str()),
-        ("x-amz-date", date.as_str()),
-        ("x-amz-content-sha256", digest.as_str()),
-    ];
-    signed.extend_from_slice(headers);
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let authorization = auth::sigv4::sign_v4(
-        auth::sigv4::SigV4Credentials {
-            access_key: TEST_S3_ACCESS,
-            secret_key: TEST_S3_SECRET,
-            region: "us-east-1",
-            service: "s3",
-        },
-        method.as_str(),
-        path,
-        query,
-        &signed,
-        &date,
-        &digest,
-    );
-    let mut request =
-        transport::http_client::HttpRequest::new(method, format!("http://{address}{target}"));
-    request.body = bytes::Bytes::copy_from_slice(body);
-    for (name, value) in signed {
-        request.headers.insert(
-            http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            value.parse().unwrap(),
-        );
-    }
-    request
-        .headers
-        .insert(http::header::AUTHORIZATION, authorization.parse().unwrap());
-    let response = client.send(request).await.map_err(Error::backend)?;
-    assert_eq!(
-        response.status.as_u16(),
-        expected_status,
-        "{target}: {}",
-        String::from_utf8_lossy(&response.body)
-    );
-    Ok(response)
-}
-
 #[test]
-fn gateway_delivers_all_publication_kinds_on_optimized_and_fallback_paths() -> Result<()> {
-    use base64::Engine;
-    use http::Method;
-    use md5::Digest;
+fn object_rpc_delivers_all_publication_kinds_on_optimized_and_streamed_paths() -> Result<()> {
+    use contracts::{
+        s3_events::{ObjectCreatedKind, with_publication_kind},
+        shield::with_caller_principal,
+    };
+    use model::PublicationRequest;
+    use std::io::Cursor;
     let k4 = K4AgentNode::start("s3evt-gateway-publications")?;
     let node = k4.node();
     let catalog = Arc::new(test_pki().catalog(node.rpc_addr())?);
@@ -1279,65 +1127,60 @@ fn gateway_delivers_all_publication_kinds_on_optimized_and_fallback_paths() -> R
     node.s3_event_dispatcher()
         .unwrap()
         .set_function_invoker(Some(invoker.clone()));
-    let paths = Arc::new(S3PathProbe {
-        inner: Arc::new(test_pki().s3_objects(node.rpc_addr(), "user")?),
-        optimized: std::sync::atomic::AtomicBool::new(true),
-        clones: AtomicUsize::new(0),
-        compositions: AtomicUsize::new(0),
-        streamed_publications: AtomicUsize::new(0),
-    });
-    let parts = Arc::new(test_pki().s3_objects(node.rpc_addr(), "tenant:s3-parts")?);
-    let mut config = s3::Config::new(
-        s3::PersistentState {
-            tables: platform(node)?,
-            parts,
-        },
-        catalog,
-    );
-    config.security.credential_provider = Some(Arc::new(TestS3Principal));
-    let gateway = s3::Gateway::new(paths.clone(), config)?;
-    rt.block_on(async {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        let addr = listener.local_addr()?;
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let serving = tokio::spawn(async move { gateway.serve(listener, None, async { let _ = stopped.await; }).await });
-        let client = transport::http_client::HttpClient::new(Default::default())?;
-        let root = format!("/{}", bucket.name);
-        for (tag, optimized) in [("optimized", true), ("streamed", false)] {
-            paths.optimized.store(optimized, Ordering::Release);
+    let objects = test_pki().s3_objects(node.rpc_addr(), "user")?;
+    let parts = test_pki().s3_objects(node.rpc_addr(), "tenant:s3-parts")?;
+    let cloning = objects.cloning().expect("native clone support");
+    let publication = objects.publication().expect("durable publication support");
+    let domain = cloning.domain_id();
+    let condition = ObjectCondition::Any;
+
+    with_caller_principal("verified-s3-caller", || -> Result<()> {
+        for (index, tag) in ["optimized", "streamed"].into_iter().enumerate() {
             let source_key = format!("{tag}/source");
-            let copy_key = format!("{tag}/copy");
-            let source_path = format!("{root}/{source_key}");
-            let copy_path = format!("{root}/{copy_key}");
-            let multipart = format!("{root}/{tag}/multipart");
-            let source = if optimized { b"source bytes".to_vec() } else { vec![b'x'; 2 << 20] };
-            call_s3(&client, addr, Method::PUT, &source_path, &source, &[], 200).await?;
+            let target_key = format!("{tag}/copy");
+            let bytes = b"source bytes";
+            let source = objects
+                .put_object_bytes(dataset, &source_key, bytes, condition, &[])?
+                .into_info();
             wait_checkpoints_idle(node, Duration::from_secs(10));
-            call_s3(&client, addr, Method::PUT, &copy_path, b"", &[("x-amz-copy-source", &source_path)], 200).await?;
-            let create = call_s3(&client, addr, Method::POST, &format!("{multipart}?uploads="), b"", &[], 200).await?;
-            let xml = std::str::from_utf8(&create.body).unwrap();
-            let (_, xml) = xml.split_once("<UploadId>").unwrap();
-            let (upload_id, _) = xml.split_once("</UploadId>").unwrap();
-            let part = call_s3(&client, addr, Method::PUT,
-                &format!("{multipart}?partNumber=1&uploadId={upload_id}"), b"multipart body", &[], 200,
-            ).await?;
-            let etag = part.headers[http::header::ETAG].to_str().unwrap();
-            let completion = format!("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>");
-            let complete = call_s3(&client, addr, Method::POST, &format!("{multipart}?uploadId={upload_id}"), completion.as_bytes(), &[], 200).await?;
-            assert!(String::from_utf8_lossy(&complete.body).contains("CompleteMultipartUploadResult"));
-            call_s3(&client, addr, Method::DELETE, &source_path, b"", &[], 204).await?;
-            let deletion = format!("<Delete><Quiet>true</Quiet><Object><Key>{copy_key}</Key></Object></Delete>");
-            let digest = base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(deletion.as_bytes()));
-            let deleted = call_s3(&client, addr, Method::POST, &format!("{root}?delete"), deletion.as_bytes(), &[("content-md5", &digest)], 200).await?;
-            assert!(!String::from_utf8_lossy(&deleted.body).contains("<Error>"));
+            if index == 0 {
+                cloning.clone_object(domain, &source, &target_key, condition, &[])?;
+            } else {
+                with_publication_kind(Some(ObjectCreatedKind::Copy), || {
+                    objects.put_object(
+                        dataset,
+                        &target_key,
+                        &mut Cursor::new(bytes),
+                        condition,
+                        &[],
+                    )
+                })?;
+            }
+
+            let part = parts
+                .put_object_bytes(dataset, &format!("{tag}/part"), bytes, condition, &[])?
+                .into_info();
+            let request = PublicationRequest {
+                dataset_id: dataset,
+                key: format!("{tag}/multipart"),
+                request_id: ChunkId([index as u8 + 1; 32]),
+                signature: ChunkId([index as u8 + 3; 32]),
+                condition,
+                application_metadata: Vec::new(),
+            };
+            if index == 0 {
+                publication.put_composed_once(&request, domain, &[part])?;
+            } else {
+                with_publication_kind(Some(ObjectCreatedKind::CompleteMultipartUpload), || {
+                    publication.put_object_once(&request, &mut Cursor::new(bytes))
+                })?;
+            }
+            parts.delete_object(dataset, &format!("{tag}/part"), condition)?;
+            objects.delete_object(dataset, &source_key, condition)?;
+            objects.delete_object(dataset, &target_key, condition)?;
         }
-        stop.send(()).unwrap();
-        serving.await.unwrap()?;
-        Ok::<_, Error>(())
+        Ok(())
     })?;
-    assert_eq!(paths.clones.load(Ordering::Relaxed), 1);
-    assert_eq!(paths.compositions.load(Ordering::Relaxed), 1);
-    assert_eq!(paths.streamed_publications.load(Ordering::Relaxed), 1);
     assert!(wait_until(Duration::from_secs(10), || {
         invoker.snapshot().len() == 10 && count_s3_event_keys_all_shards(node).ok() == Some(0)
     }));

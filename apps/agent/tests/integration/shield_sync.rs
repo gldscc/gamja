@@ -365,7 +365,7 @@ fn agent_single_shield_detector_propagates_mtls_principal_and_forwards_alert_to_
                     200,
                     serde_json::to_vec(&*shield_h.lock()).unwrap(),
                 ),
-                "/v1/ctrl/events/ingest" => {
+                contracts::events::OUTBOX_INGEST_PATH => {
                     let evt: CloudEvent = serde_json::from_slice(&req.body).unwrap();
                     let rec = OutboxEventRecord {
                         seq: 1,

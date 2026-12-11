@@ -1936,9 +1936,7 @@ name = "gamja-agent"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
- "async-trait",
  "auth",
- "base64 0.22.1",
  "blake3",
  "bytes",
  "contracts",
@@ -1946,7 +1944,6 @@ dependencies = [
  "filesystem",
  "gateway-kit",
  "http",
- "md-5",
  "metadata",
  "model",
  "objects",
@@ -1956,7 +1953,6 @@ dependencies = [
  "pool",
  "rdb",
  "replication",
- "s3",
  "serde",
  "serde_json",
  "sqs",
