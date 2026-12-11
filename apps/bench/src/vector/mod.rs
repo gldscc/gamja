@@ -1,7 +1,9 @@
+mod branch;
 pub(crate) mod data;
 mod sota;
 
 use self::{
+    branch::{BranchVectorReport, bench_branch_vector_search},
     data::{
         DIM_DENSE, DIM_MV, DenseCorpus, LatencySummary, MV_QUERY_TOKENS, MV_TOKENS_PER_DOC, NPROBE,
         NUM_DENSE_DOCS, NUM_MV_DOCS, NUM_NEEDLE_DOCS, OVERSAMPLE, TOP_K, build_hybrid_schema,
@@ -107,6 +109,7 @@ pub struct VectorBenchReport {
     pub cascade_early_stopping: CascadeEarlyStopReport,
     pub concurrent_microbatch_gemm: MicroBatchGemmReport,
     pub multi_partition_pushdown: MultiPartitionPushdownReport,
+    pub branch_aware_vector: BranchVectorReport,
 }
 
 fn bench_dense(engine: &TableEngine, tid: TableId, corpus: &DenseCorpus) -> Result<DenseReport> {
@@ -563,7 +566,7 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
         store.block_container(),
         Some(Arc::clone(&store)),
     )?);
-    let engine = Arc::new(TableEngine::new(store, slab));
+    let engine = Arc::new(TableEngine::new(Arc::clone(&store), slab));
 
     let tid_hybrid = TableId(101);
     let tid_mv = TableId(102);
@@ -590,6 +593,8 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
     let cascade = bench_cascade_early_stopping(&engine, tid_hybrid, &corpus, &dense_truth)?;
     let microbatch = bench_concurrent_microbatch_gemm(&engine, tid_hybrid, &corpus, &dense_truth)?;
     let pushdown = bench_multi_partition_pushdown(args, &corpus, &dense_truth)?;
+    let branch_aware =
+        bench_branch_vector_search(&store, &engine, tid_hybrid, &corpus, args.settings.seed)?;
 
     let errors = dense.latency.errors
         + hybrid.latency.errors
@@ -601,7 +606,11 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
         + microbatch.serial_latency.errors
         + microbatch.concurrent_latency.errors
         + pushdown.unpushed_latency.errors
-        + pushdown.pushdown_latency.errors;
+        + pushdown.pushdown_latency.errors
+        + branch_aware.main_dense_latency.errors
+        + branch_aware.branch_dense_latency.errors
+        + branch_aware.main_hybrid_latency.errors
+        + branch_aware.branch_hybrid_latency.errors;
 
     let report = VectorBenchReport {
         format_version: 1,
@@ -615,6 +624,7 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
         cascade_early_stopping: cascade,
         concurrent_microbatch_gemm: microbatch,
         multi_partition_pushdown: pushdown,
+        branch_aware_vector: branch_aware,
     };
 
     let out_bytes = serde_json::to_vec_pretty(&report)?;
@@ -624,4 +634,5 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
 
 pub fn human(report: &VectorBenchReport) {
     sota::human(report);
+    branch::human(&report.branch_aware_vector);
 }

@@ -6,6 +6,8 @@ mod sparse;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use dense::{DensePrefilterRequest, score_dense_prefilter_exact_for_ids};
+
 use self::{
     dense::{DenseLegInput, run_dense_leg},
     sparse::{MultivecLegInput, SparseLegInput, run_multivec_leg, run_sparse_leg},
@@ -168,7 +170,7 @@ pub(crate) fn execute_leg(
     }
 }
 
-fn plan_payload_filter(
+pub(crate) fn plan_payload_filter(
     engine: &TableEngine,
     snap: &Snapshot,
     schema: &TableSchema,

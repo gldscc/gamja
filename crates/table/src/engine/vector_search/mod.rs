@@ -11,6 +11,7 @@ mod rerank;
 pub(crate) use cache::{CachedSpfreshIndex, LoadedSearchList, SpfreshIndexGeneration};
 pub(crate) use delta::VecDeltaTracker;
 pub(crate) use hybrid::DenseHybridQuery;
+pub(crate) use query::MainDenseCandidates;
 
 use self::{
     cache::select_target_list_ids,

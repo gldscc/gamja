@@ -26,17 +26,35 @@ struct ResolvedVectorQuery {
     target_pk: Option<KeyScalar>,
 }
 
+/// Candidate hits and per-source counts returned by querying main's dense ANN index.
+pub(crate) struct MainDenseCandidates {
+    pub(crate) candidates: Vec<(f32, TableKey)>,
+    pub(crate) probed_lists: usize,
+    pub(crate) delta_returned: usize,
+    pub(crate) spfresh_returned: usize,
+}
+
 impl TableEngine {
     pub(crate) fn vector_query_impl(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
         req.validate()?;
         let resolved = self.resolve_vector_query_snapshot(req)?;
         let vidx = find_vidx(&resolved.schema, &req.index_name)?;
-        let (candidates, probed_lists) =
-            self.gather_vector_candidates(&resolved.snap, req, vidx, resolved.target_pk.as_ref())?;
+        let filter_multiplier = if req.filter.is_some() { 16 } else { 1 };
+        let main = self.gather_vector_candidates_with_k(
+            &resolved.snap,
+            req,
+            vidx,
+            resolved.target_pk.as_ref(),
+            req.top_k,
+            filter_multiplier,
+        )?;
         let hits =
-            self.hydrate_vector_hits(&resolved.snap, req, &resolved.schema, vidx, candidates)?;
+            self.hydrate_vector_hits(&resolved.snap, req, &resolved.schema, vidx, main.candidates)?;
         self.record_vector_query(req.table_id);
-        Ok(VectorQueryResp { hits, probed_lists })
+        Ok(VectorQueryResp {
+            hits,
+            probed_lists: main.probed_lists,
+        })
     }
 
     fn resolve_vector_query_snapshot(&self, req: &VectorQueryReq) -> Result<ResolvedVectorQuery> {
@@ -76,21 +94,22 @@ impl TableEngine {
         })
     }
 
-    fn gather_vector_candidates(
+    pub(crate) fn gather_vector_candidates_with_k(
         &self,
         snap: &Snapshot,
         req: &VectorQueryReq,
         vidx: &VectorIndexSpec,
         target_pk: Option<&KeyScalar>,
-    ) -> Result<(Vec<(f32, TableKey)>, usize)> {
+        effective_top_k: usize,
+        filter_multiplier: usize,
+    ) -> Result<MainDenseCandidates> {
         let vidx_id = keys::deterministic_index_id(&vidx.name);
         let metric = vidx.metric;
         let delta_tracker = self.vec_delta_tracker(req.table_id, vidx_id);
         let observed_delta_state = delta_tracker.snapshot_state();
 
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
-        let filter_multiplier = if req.filter.is_some() { 16 } else { 1 };
-        let delta_cap = req.top_k.saturating_mul(filter_multiplier).max(1);
+        let delta_cap = effective_top_k.saturating_mul(filter_multiplier).max(1);
         let mut candidates: Vec<(f32, TableKey)> = Vec::with_capacity(delta_cap);
 
         scan_hot_vec_delta(
@@ -112,15 +131,17 @@ impl TableEngine {
                 candidates: &mut candidates,
             },
         )?;
+        let delta_returned = candidates.len();
 
         let mut probed_lists = 0usize;
+        let mut spfresh_returned = 0usize;
         if let Some(scan) = self.scan_spfresh_index(
             snap,
             SpfreshScanSpec {
                 table_id: req.table_id,
                 vidx_id,
                 query: &req.vector,
-                top_k: req.top_k,
+                top_k: effective_top_k,
                 req_nprobe: req.nprobe,
                 oversample: req.oversample.unwrap_or(4).max(1),
                 filter_multiplier,
@@ -130,6 +151,7 @@ impl TableEngine {
             &delta_shadowed,
         )? {
             probed_lists = scan.probed;
+            spfresh_returned = scan.hits.len();
             collect_hits(
                 RerankCollectCtx {
                     snap,
@@ -144,7 +166,12 @@ impl TableEngine {
         }
 
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| cmp_table_key(&a.1, &b.1)));
-        Ok((candidates, probed_lists))
+        Ok(MainDenseCandidates {
+            candidates,
+            probed_lists,
+            delta_returned,
+            spfresh_returned,
+        })
     }
 
     fn hydrate_vector_hits(

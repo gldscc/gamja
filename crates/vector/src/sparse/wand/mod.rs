@@ -19,7 +19,7 @@ use super::bm25::{Bm25Params, PostingList, bm25_idf, bm25_tf};
 use crate::{Error, Result};
 
 pub use doc_lens::{DEFAULT_MAX_DENSE_DOCS, DocLenTable};
-pub use search::wand_search_lists_with_scratch;
+pub use search::{wand_search_lists_with_df_and_scratch, wand_search_lists_with_scratch};
 
 /// Execution counters collected during Block-Max WAND search.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -2,8 +2,8 @@
 //! `SparseBlockMaxWand` / `MultiVectorMaxSim` -> `FusionStrategy` & conditional hydration)
 //! with thread-local scratch buffer reuse.
 
-mod fusion;
-mod legs;
+pub(crate) mod fusion;
+pub(crate) mod legs;
 
 use self::{
     fusion::{
@@ -47,7 +47,9 @@ thread_local! {
     static HYBRID_SCRATCH: RefCell<HybridSearchScratch> = RefCell::new(HybridSearchScratch::new());
 }
 
-fn with_hybrid_scratch<R>(f: impl FnOnce(&mut HybridSearchScratch) -> Result<R>) -> Result<R> {
+pub(crate) fn with_hybrid_scratch<R>(
+    f: impl FnOnce(&mut HybridSearchScratch) -> Result<R>,
+) -> Result<R> {
     HYBRID_SCRATCH.with(|cell| match cell.try_borrow_mut() {
         Ok(mut scratch) => f(&mut scratch),
         Err(_) => {
