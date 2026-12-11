@@ -424,7 +424,8 @@ mod tests {
     -> Result<()> {
         use crate::{
             auto_rag::{
-                AutoRagDocMeta, BucketAutoIndexJobRecord, PendingGeneration, RetiringGeneration,
+                AutoRagDocMeta, BucketAutoIndexJobRecord, GenerationRetirement, PendingGeneration,
+                RetiringGeneration,
             },
             table::{TableGeneration, TableId},
         };
@@ -435,6 +436,8 @@ mod tests {
             target_table: "rag.docs".into(),
             active_generation: 2,
             active_table_id: TableId(202),
+            owned: true,
+            activated_at: 1_700_000_000_000,
             active_provider_fingerprint: "fp-gen-2".into(),
             backfill_cursor_after_key: Some("guides/0010.txt".into()),
             backfill_done: true,
@@ -453,6 +456,9 @@ mod tests {
             retiring_generations: vec![RetiringGeneration {
                 generation: 1,
                 table_id: TableId(201),
+                activated_at: Some(0),
+                state: GenerationRetirement::Dropped,
+                owned: true,
                 swapped_at_ms: 1_700_000_000_000,
                 drain_until_ms: 1_700_000_330_000,
             }],

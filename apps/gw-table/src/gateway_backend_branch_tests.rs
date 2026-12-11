@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
-    atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
 };
 use transport::{BranchRpcExtension, BranchRpcHandler, MultiplexServices, ServerHandle};
 
@@ -27,6 +27,7 @@ struct BranchProbe {
     fork: Mutex<Option<(BranchRef, TableSchema)>>,
     descriptions: AtomicUsize,
     last_query: Mutex<Option<(u64, usize)>>,
+    retired: AtomicBool,
 }
 
 impl BranchRpcHandler for BranchProbe {
@@ -69,6 +70,11 @@ impl BranchRpcHandler for BranchProbe {
                 if let Some((_, schema)) = match_fork(ctx.branch_name.as_deref())
                     && req.table_id == schema.id
                 {
+                    if self.retired.load(Ordering::Acquire) {
+                        return Ok(BranchTableRpcResp::Err(BranchRpcError::from_model(
+                            &contracts::auto_rag::auto_index_generation_retired("orders", 0),
+                        )));
+                    }
                     *self.last_query.lock() = Some((req.table_id.get(), req.vector.len()));
                     return Ok(BranchTableRpcResp::VectorQuery(VectorQueryResp {
                         hits: Vec::new(),
@@ -120,6 +126,7 @@ impl Fixture {
             ))),
             descriptions: AtomicUsize::new(0),
             last_query: Mutex::new(None),
+            retired: AtomicBool::new(false),
         });
         let services = MultiplexServices::default()
             .with_extension(&BranchRpcExtension::new(branch.clone()))
@@ -169,6 +176,26 @@ fn branch_schema_preserves_fork_generation_after_warm_main_swap() {
     fixture
         .query("orders", Some("feature"), &[1.0, 0.0])
         .unwrap();
+    assert_eq!(fixture.branch.descriptions.load(Ordering::Relaxed), 1);
+    fixture.server.shutdown().unwrap();
+}
+
+#[test]
+fn retired_generation_surfaces_terminal_error_with_cached_branch_schema() {
+    let fixture = Fixture::new();
+    fixture
+        .query("orders", Some("feature"), &[1.0, 0.0])
+        .unwrap();
+    fixture.branch.retired.store(true, Ordering::Release);
+    let error = fixture
+        .query("orders", Some("feature"), &[1.0, 0.0])
+        .unwrap_err();
+    assert_eq!(error.code, DynamoErrorCode::ValidationException);
+    assert!(
+        error
+            .message
+            .starts_with(contracts::auto_rag::AUTO_INDEX_GENERATION_RETIRED_CODE)
+    );
     assert_eq!(fixture.branch.descriptions.load(Ordering::Relaxed), 1);
     fixture.server.shutdown().unwrap();
 }

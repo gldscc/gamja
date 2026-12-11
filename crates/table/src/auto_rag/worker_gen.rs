@@ -360,6 +360,24 @@ impl AutoRagWorker {
             .commit_auto_rag_tx(|tx| tx.put_auto_rag_kv(&key, encoded))
     }
 
+    /// Compare and replace a job at the replicated metadata owner.
+    pub fn compare_and_put_bucket_job(
+        &self,
+        expected: &BucketAutoIndexJobRecord,
+        next: &BucketAutoIndexJobRecord,
+    ) -> Result<()> {
+        let key = job_key(&expected.bucket);
+        let encoded = encode_job_inline(next)?;
+        let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&expected.policy_id)].lock();
+        self.engine.commit_auto_rag_tx(|tx| {
+            let current = tx.get(&key)?.ok_or(Error::NotFound)?;
+            if decode_bucket_job(&current)? != *expected {
+                return Err(Error::conflict("bucket auto-index generation changed"));
+            }
+            tx.put_auto_rag_kv(&key, encoded)
+        })
+    }
+
     /// List all persisted bucket auto-index job records.
     pub fn list_bucket_jobs(&self) -> Result<Vec<BucketAutoIndexJobRecord>> {
         let snap = self.engine.store().snapshot()?;

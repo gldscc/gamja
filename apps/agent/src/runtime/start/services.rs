@@ -174,6 +174,13 @@ pub(super) fn init_data_services(
         Arc::clone(&table_router),
         block_router.clone(),
     ));
+    if storage.bootstrap_handle.is_none() {
+        let branch_reader: Arc<dyn crate::table_runtime::AutoRagBranchReader> = branch_rpc.clone();
+        table_router
+            .metadata_authority_engine()?
+            .auto_rag()
+            .attach_branch_reader(Arc::downgrade(&branch_reader));
+    }
     let services = services.with_extension(&BranchRpcExtension::new(branch_rpc))?;
 
     Ok((
@@ -501,6 +508,9 @@ pub(super) fn init_replication_and_shield(
     data.table_router
         .attach_auto_rag_objects(data.catalog.clone(), user_objects);
     let autorag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&data.table_router)));
+    if storage.bootstrap_handle.is_none() {
+        autorag_rpc.authority_engine()?;
+    }
     let shield_rpc = Arc::new(AgentShieldRpc::new(Arc::clone(&shield)));
 
     let admin = Arc::new(AgentAdminService {

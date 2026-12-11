@@ -735,8 +735,7 @@ mod tests {
             "TopK": 5,
             "IncludeItem": false
         });
-        let admission =
-            TableAdmissionController::new(1024, 16 * 1024 * 1024, 1000, 1000, 10).unwrap();
+        let admission = TableAdmissionController::new(16 * 1024 * 1024, 1000, 1000, 10).unwrap();
         assert!(handle_target_query_vectors(&body, &backend, &backend, &admission).is_ok());
         assert_eq!(port.last_vector_query.load(Ordering::Acquire), 11);
 

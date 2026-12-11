@@ -4,11 +4,13 @@
 
 mod backfill;
 mod bucket_adoption;
+mod bucket_policy;
 #[cfg(test)]
 mod bucket_tests;
 mod bucket_toggle;
 mod catalog_port;
 mod event_queue;
+mod generation;
 mod reader;
 mod reconcile;
 mod rpc_handler;
@@ -18,6 +20,8 @@ mod tests;
 
 pub use backfill::DEFAULT_BACKFILL_PAGE_LIMIT;
 pub use catalog_port::AutoRagCatalogPort;
+pub use generation::AutoRagBranchReader;
+pub(crate) use generation::BranchGeneration;
 pub use reader::{AutoRagListedObject, AutoRagObjectReader, CatalogAutoRagObjectReader};
 pub use rpc_handler::AgentAutoRagRpc;
 pub(super) use runtime::UpsertPrecondition;

@@ -15,7 +15,9 @@ use contracts::{
     validation::validate_bucket_name,
 };
 use model::{Error, Result, io, time::now_ms};
-use std::{cmp::Ordering, collections::VecDeque, sync::Arc};
+use std::{
+    cmp::Ordering, collections::VecDeque, sync::Arc, sync::atomic::Ordering as AtomicOrdering,
+};
 
 const RECONCILE_PAGE_SIZE: usize = 256;
 
@@ -41,8 +43,8 @@ impl AutoRagRuntime {
     ) -> Result<ReconcileBucketAutoIndexResp> {
         let policy_id = bucket_auto_index_policy_id(bucket)?;
         let (policy, mut job, expected_epoch) = {
-            let epoch = self.policy_gate.write();
-            let policy = self.get_policy(&policy_id)?.ok_or(Error::NotFound)?;
+            let mut epoch = self.policy_gate.write();
+            let mut policy = self.get_policy(&policy_id)?.ok_or(Error::NotFound)?;
             if policy.source_bucket != bucket {
                 return Err(Error::NotFound);
             }
@@ -58,8 +60,11 @@ impl AutoRagRuntime {
                     self.check_unshared_bucket_table(&policy_id, &policy.target_table)?;
                     let name = TableName::parse(&policy.target_table)?;
                     let schema = self.catalog_port().get_table_by_name(&name)?;
+                    policy = self.trusted_legacy_policy(&policy, None)?;
                     let job = self.adopt_legacy_bucket_job(&policy, &schema)?;
-                    worker.put_bucket_job(&job)?;
+                    worker.put_bucket_policy_and_job(&policy, &job)?;
+                    *epoch = epoch.saturating_add(1);
+                    self.policy_epoch.store(*epoch, AtomicOrdering::Release);
                     job
                 }
             };

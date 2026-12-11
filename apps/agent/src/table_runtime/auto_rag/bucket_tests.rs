@@ -3,10 +3,11 @@
 //! and Law 4 Multi-Shard (`K = 4`) + Restart + Zero-Residual verification.
 
 use super::{
-    AgentAutoRagRpc, AutoRagEmbedderFactory, AutoRagListedObject, AutoRagObjectReader,
-    AutoRagRuntime, DEFAULT_AUTO_RAG_QUEUE_CAPACITY, UpsertPrecondition,
+    AgentAutoRagRpc, AutoRagBranchReader, AutoRagEmbedderFactory, AutoRagListedObject,
+    AutoRagObjectReader, AutoRagRuntime, DEFAULT_AUTO_RAG_QUEUE_CAPACITY, UpsertPrecondition,
 };
 use crate::{
+    catalog::{AgentBranchRpc, Catalog},
     runtime::microstore_routing::MicroStoreTableRouter,
     table_runtime::{TableRuntime, TableRuntimeConfig},
 };
@@ -14,16 +15,20 @@ use contracts::{
     agent::OnlineGcRequest,
     auto_rag::{
         AutoRagPolicy, BucketAutoIndexPhase, CreateAutoRagPolicyReq, EmbedEndpointConfig,
-        PutBucketAutoIndexReq, is_auto_index_id_conflict, is_auto_index_table_conflict,
-        is_auto_index_unsupported_topology,
+        GenerationRetirement, PutBucketAutoIndexReq, is_auto_index_id_conflict,
+        is_auto_index_table_conflict, is_auto_index_unsupported_topology,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
+    branch::{AsOfPoint, BranchId, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq},
+    branch_rpc::{BranchRpcReq, BranchRpcResp},
+    containers::UploadActivity,
     events::{CloudEvent, EventSeverity},
     replication::ReplicaGroupId,
     slab::SlabPort,
     table::{
-        AttributeType, AttributeValue, EmbeddedTableIdCatalog, KeyAttribute, KeyCondition,
-        KeySchema, PartitionId, QueryReq, TableId, TableName, TablePort, TableSchema, TableSpec,
+        AttributeType, AttributeValue, BranchTableRpcReq, BranchTableRpcResp,
+        EmbeddedTableIdCatalog, KeyAttribute, KeyCondition, KeySchema, PartitionId, PutItemReq,
+        QueryReq, TableBranchContext, TableId, TableName, TablePort, TableSchema, TableSpec,
         UnreachableTableIdAuthority, VectorQueryReq, VectorSearchPort,
     },
 };
@@ -47,14 +52,21 @@ use table::{
     auto_rag::{ChunkEmbedder, default_rag_table_schema, object_partition_key},
     keys,
 };
-use transport::AutoRagRpcHandler;
+use transport::{AutoRagRpcHandler, BranchRpcHandler};
 use volume::Limits;
 
 type ObjectMap = BTreeMap<(String, String), (String, Vec<u8>)>;
 
-#[allow(clippy::disallowed_methods)]
-fn test_sleep(d: Duration) {
-    std::thread::sleep(d);
+struct EmptyBranchReader;
+
+impl AutoRagBranchReader for EmptyBranchReader {
+    fn list_branches(&self) -> Result<Vec<BranchRef>> {
+        Ok(Vec::new())
+    }
+
+    fn describe_binding(&self, _: &BranchId, _: &str) -> Result<Option<TableId>> {
+        unreachable!("there are no branches")
+    }
 }
 
 struct InMemBucketReader {
@@ -438,7 +450,9 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
     rt.attach_object_reader(reader.clone());
     rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
     rt.set_backfill_concurrency(4);
-    rt.set_generation_drain_ms(50);
+    rt.set_generation_drain_ms(u64::MAX);
+    let no_branches: Arc<dyn AutoRagBranchReader> = Arc::new(EmptyBranchReader);
+    rt.attach_branch_reader(Arc::downgrade(&no_branches));
     rt.set_reconcile_interval_ms(0);
 
     // Gen 0 with dim=4.
@@ -474,6 +488,10 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
     let q_g0 = Arc::clone(&saw_gen0);
     let q_g1 = Arc::clone(&saw_gen1);
     let q_fail = Arc::clone(&failed_or_empty);
+    let (observed_tx, mut observed_rx) = tokio::sync::mpsc::channel(2);
+    let observer = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
     let reader_handle = std::thread::spawn(move || {
         while !q_stop.load(Ordering::Acquire) {
             // Resolve `name -> TableId` once and query against that TableId's vector dimensions.
@@ -500,9 +518,11 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
             match res {
                 Ok(resp) if !resp.hits.is_empty() => {
                     if dims == 4 {
-                        q_g0.fetch_add(1, Ordering::Relaxed);
-                    } else if dims == 8 {
-                        q_g1.fetch_add(1, Ordering::Relaxed);
+                        if q_g0.fetch_add(1, Ordering::Relaxed) == 0 {
+                            observed_tx.blocking_send(4).expect("generation observer");
+                        }
+                    } else if dims == 8 && q_g1.fetch_add(1, Ordering::Relaxed) == 0 {
+                        observed_tx.blocking_send(8).expect("generation observer");
                     }
                 }
                 _ => {
@@ -513,13 +533,23 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
     });
 
     // Step gen 1 backfill across multiple ticks through the atomic CAS swap.
-    for _ in 0..8 {
-        rt.step_bucket_jobs(8)?;
-        test_sleep(Duration::from_millis(2));
-    }
-    rt.drain_bucket_jobs(16)?;
-    // Let reader observe post-swap gen 1 queries before stopping.
-    test_sleep(Duration::from_millis(15));
+    assert_eq!(
+        observer
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(30), observed_rx.recv()).await
+            })
+            .unwrap(),
+        Some(4)
+    );
+    rt.drain_bucket_jobs(8)?;
+    assert_eq!(
+        observer
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(30), observed_rx.recv()).await
+            })
+            .unwrap(),
+        Some(8)
+    );
     stop_reader.store(true, Ordering::Release);
     reader_handle.join().expect("reader thread");
 
@@ -544,9 +574,9 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
     assert_ne!(gen0_id, gen1_id);
     assert_eq!(engine.list_tables()?.len(), 1);
 
-    // Wait past drain window (50ms) and step to retire + drop old gen 0 table and its manifests.
-    test_sleep(Duration::from_millis(70));
-    rt.step_bucket_jobs(16)?;
+    // Advance the drain to its deadline without waiting on wall time.
+    let mut job = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
+    assert_eq!(rt.drain_retired_generations(&mut job, u64::MAX)?, 1);
 
     // Old gen0_id is dropped -> direct access returns retryable `Error::NotFound`, while re-resolving
     // by name immediately yields `gen1_id` and succeeds!
@@ -663,7 +693,14 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     assert_eq!(recovered.active_table_id, pending.table_id);
     assert_eq!(recovered.active_generation, pending.generation);
     assert!(recovered.pending_generation.is_none());
-    assert_eq!(recovered.retiring_generations.len(), 1);
+    assert_eq!(
+        recovered
+            .retiring_generations
+            .iter()
+            .filter(|ret| ret.state == GenerationRetirement::Pending)
+            .count(),
+        1
+    );
     rt.step_bucket_jobs(1)?;
     let repeated = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
     assert_eq!(recovered, repeated);
@@ -1125,7 +1162,7 @@ fn same_bucket_legacy_index_adopts_on_put_and_reconcile() -> Result<()> {
 
         if via_put {
             let status = rt.put_bucket_auto_index(&put_req(bucket, true))?;
-            assert_eq!(status.state, BucketAutoIndexPhase::Ready);
+            assert_eq!(status.state, BucketAutoIndexPhase::Backfilling);
         }
         let report = rt.reconcile_bucket_auto_index(bucket)?;
         assert_eq!(report.deleted_orphans, 1);
@@ -1148,6 +1185,235 @@ fn same_bucket_legacy_index_adopts_on_put_and_reconcile() -> Result<()> {
             0
         );
     }
+    Ok(())
+}
+
+fn legacy_dense_policy(bucket: &str, config: EmbedEndpointConfig) -> Result<AutoRagPolicy> {
+    let mut policy = CreateAutoRagPolicyReq {
+        policy_id: "historical".into(),
+        source_bucket: bucket.into(),
+        prefix_filter: String::new(),
+        target_table: format!("rag.{bucket}"),
+        vector_index_name: None,
+        sparse_index_name: None,
+        chunk_tokens: 128,
+        chunk_overlap: 16,
+        sparse_bm25: true,
+        dense_embed: Some(config),
+        max_object_bytes: 1024,
+        enabled: true,
+    }
+    .into_policy(1)?;
+    policy.policy_id = contracts::auto_rag::bucket_auto_index_policy_id(bucket)?;
+    Ok(policy)
+}
+
+#[test]
+fn borrowed_legacy_table_keeps_mixed_rows_and_resumes_partial_backfill() -> Result<()> {
+    use contracts::table::{GetItemReq, KeyScalar, ReturnValues, TableKey};
+
+    let dir = tempfile::tempdir()?;
+    let fx = SingleNodeFixture::create(&dir.path().join("borrowed.img"), 64 << 20)?;
+    let engine = fx.tr.engine();
+    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
+    let reader = Arc::new(InMemBucketReader::new());
+    rag.attach_object_reader(reader.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    rag.attach_embedder_factory(counting_embedder_factory(Arc::clone(&calls)));
+    rag.set_reconcile_interval_ms(0);
+
+    let policy = legacy_dense_policy("borrowed", dense_cfg("model-4", 4))?;
+    let tid = TableId(601);
+    engine.create_table(&default_rag_table_schema(tid, &policy)?)?;
+    rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
+    for key in ["existing.txt", "missing.txt"] {
+        reader.put("borrowed", key, "legacy", b"searchable document".to_vec());
+    }
+    assert!(rag.enqueue_cloud_event(
+        put_event("borrowed", "existing.txt"),
+        Some(b"searchable document".to_vec())
+    )?);
+    rag.step_once(4)?;
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+
+    let unrelated = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("unrelated".into())),
+        ("sk".into(), AttributeValue::S("user-row".into())),
+        ("body".into(), AttributeValue::S("user-managed".into())),
+    ]);
+    engine.put_item(&PutItemReq {
+        table_id: tid,
+        item: unrelated.clone(),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+
+    let status = rag.put_bucket_auto_index(&put_req("borrowed", true))?;
+    assert_eq!(status.state, BucketAutoIndexPhase::Backfilling);
+    assert_eq!(status.provider_id.as_deref(), Some("prov-a"));
+    assert!(
+        !rag.zero_egress_worker()
+            .get_bucket_job("borrowed")?
+            .unwrap()
+            .owned
+    );
+    rag.step_bucket_jobs(1)?;
+    let progress = rag.get_bucket_auto_index("borrowed")?;
+    assert_eq!(progress.state, BucketAutoIndexPhase::Backfilling);
+    assert_eq!(progress.indexed, 1);
+    rag.drain_bucket_jobs(1)?;
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+    assert_eq!(
+        rag.get_bucket_auto_index("borrowed")?.state,
+        BucketAutoIndexPhase::Ready
+    );
+    let results = engine.vector_query(&VectorQueryReq {
+        table_id: tid,
+        index_name: contracts::auto_rag::DEFAULT_VECTOR_IDX.into(),
+        partition_key: None,
+        vector: vec![1.0; 4],
+        top_k: 5,
+        nprobe: None,
+        oversample: None,
+        filter: None,
+        consistent_read: true,
+        include_vector: false,
+        include_item: true,
+    })?;
+    assert_eq!(results.hits.len(), 2);
+
+    let mut switch = put_req("borrowed", true);
+    switch.provider_id = Some("prov-b".into());
+    for error in [
+        rag.put_bucket_auto_index(&switch).unwrap_err(),
+        rag.delete_bucket_auto_index("borrowed").unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::Conflict(message)
+            if message.starts_with("AutoIndexLegacyTableNotOwned:") && message.contains("new target_table")));
+    }
+    assert_eq!(
+        rag.reconcile_bucket_auto_index("borrowed")?.deleted_orphans,
+        0
+    );
+    assert!(
+        !rag.put_bucket_auto_index(&put_req("borrowed", false))?
+            .enabled
+    );
+    assert!(
+        rag.zero_egress_worker()
+            .get_bucket_job("borrowed")?
+            .is_none()
+    );
+    assert!(rag.reconcile_bucket_auto_index("borrowed").is_err());
+    assert_eq!(
+        query_doc_chunks(engine, tid, "borrowed", "existing.txt")?,
+        1
+    );
+    assert_eq!(query_doc_chunks(engine, tid, "borrowed", "missing.txt")?, 1);
+    assert_eq!(
+        engine
+            .get_item(&GetItemReq {
+                table_id: tid,
+                key: TableKey {
+                    pk: KeyScalar::String("unrelated".into()),
+                    sk: Some(KeyScalar::String("user-row".into()))
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            })?
+            .item,
+        Some(unrelated)
+    );
+
+    switch.target_table = Some("rag.borrowed.fresh".into());
+    let fresh = rag.put_bucket_auto_index(&switch)?;
+    assert_eq!(fresh.state, BucketAutoIndexPhase::Backfilling);
+    rag.drain_bucket_jobs(1)?;
+    let job = rag
+        .zero_egress_worker()
+        .get_bucket_job("borrowed")?
+        .unwrap();
+    assert!(job.owned);
+    assert_ne!(job.active_table_id, tid);
+    assert_eq!(
+        query_doc_chunks(engine, job.active_table_id, "borrowed", "existing.txt")?,
+        1
+    );
+    assert_eq!(
+        query_doc_chunks(engine, job.active_table_id, "borrowed", "missing.txt")?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_legacy_index_accepts_live_ingest_after_adoption() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fx = SingleNodeFixture::create(&dir.path().join("empty-legacy.img"), 64 << 20)?;
+    let engine = fx.tr.engine();
+    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
+    rag.attach_object_reader(Arc::new(InMemBucketReader::new()));
+    rag.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+    let policy = legacy_dense_policy("empty-legacy", dense_cfg("model-4", 4))?;
+    let tid = TableId(601);
+    let mut schema = default_rag_table_schema(tid, &policy)?;
+    schema.vector_indexes[0].nlist = 4;
+    engine.create_table(&schema)?;
+    rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
+    assert_eq!(
+        rag.put_bucket_auto_index(&put_req("empty-legacy", true))?
+            .state,
+        BucketAutoIndexPhase::Backfilling
+    );
+    rag.drain_bucket_jobs(4)?;
+    assert!(rag.enqueue_cloud_event(
+        put_event("empty-legacy", "new.txt"),
+        Some(b"new object".to_vec())
+    )?);
+    rag.step_once(4)?;
+    assert_eq!(query_doc_chunks(engine, tid, "empty-legacy", "new.txt")?, 1);
+    Ok(())
+}
+
+#[test]
+fn failed_legacy_dense_reconcile_leaves_live_ingest_working() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fx = SingleNodeFixture::create(&dir.path().join("legacy-reconcile.img"), 64 << 20)?;
+    let engine = fx.tr.engine();
+    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY);
+    rag.attach_object_reader(Arc::new(InMemBucketReader::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    rag.attach_embedder_factory(counting_embedder_factory(Arc::clone(&calls)));
+    let policy = legacy_dense_policy("legacy-dense", dense_cfg("unregistered", 4))?;
+    let tid = TableId(601);
+    engine.create_table(&default_rag_table_schema(tid, &policy)?)?;
+    rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
+
+    assert!(matches!(
+        rag.reconcile_bucket_auto_index("legacy-dense"),
+        Err(Error::Conflict(_))
+    ));
+    let persisted = rag.get_policy(&policy.policy_id)?.unwrap();
+    assert_eq!(
+        persisted.provider_fingerprint(),
+        policy.provider_fingerprint()
+    );
+    assert!(persisted.enabled);
+    assert!(
+        rag.zero_egress_worker()
+            .get_bucket_job("legacy-dense")?
+            .is_none()
+    );
+    assert!(rag.enqueue_cloud_event(
+        put_event("legacy-dense", "new.txt"),
+        Some(b"live object".to_vec())
+    )?);
+    rag.step_once(4)?;
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert_eq!(query_doc_chunks(engine, tid, "legacy-dense", "new.txt")?, 1);
     Ok(())
 }
 
@@ -1277,6 +1543,13 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
         ));
     }
 
+    let catalog = Catalog::open(
+        Arc::clone(&router.primary_shard().owner),
+        Arc::clone(&router),
+        &toml::from_str("devices = []").unwrap(),
+        None,
+        Arc::new(NoUploads),
+    )?;
     let table_router = Arc::new(
         MicroStoreTableRouter::new(
             Arc::clone(&router),
@@ -1284,7 +1557,7 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
                 auto_rag_providers: bucket_providers(),
                 ..TableRuntimeConfig::default()
             },
-            slab,
+            Arc::clone(&slab),
             None,
         )
         .with_table_id_authority(Arc::new(EmbeddedTableIdCatalog)),
@@ -1333,7 +1606,18 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
     auth_rt
         .auto_rag()
         .attach_embedder_factory(counting_embedder_factory(calls));
-    auth_rt.auto_rag().set_generation_drain_ms(20);
+    let rag = auth_rt.auto_rag();
+    rag.set_generation_drain_ms(u64::MAX);
+    rag.generation_clock_ms.store(1_000, Ordering::Relaxed);
+    let branch_rpc = Arc::new(AgentBranchRpc::new(
+        Arc::clone(&router),
+        catalog,
+        slab,
+        Arc::clone(&table_router),
+        None,
+    ));
+    let branch_reader: Arc<dyn AutoRagBranchReader> = branch_rpc.clone();
+    rag.attach_branch_reader(Arc::downgrade(&branch_reader));
     auth_rt.auto_rag().set_reconcile_interval_ms(0);
 
     let mut r0 = put_req("k4docs", true);
@@ -1347,6 +1631,16 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
     let g0_id = table_router.get_table_schema_by_name(&tname)?.id;
     assert_eq!(table_router.list_tables()?.len(), 1);
 
+    let fork_at = 1_100;
+    table_router
+        .engine_for_table(g0_id)?
+        .engine()
+        .record_branch_timestamp(fork_at)?;
+    let held = fork_branch(&branch_rpc, tname.as_str(), "held", fork_at)?;
+    let original = query_branch_vectors(&branch_rpc, &held, g0_id, 4)?;
+    assert!(!original.hits.is_empty());
+
+    rag.generation_clock_ms.store(1_200, Ordering::Relaxed);
     let mut r1 = put_req("k4docs", true);
     r1.provider_id = Some("p1".into());
     rpc.handle(AutoRagRpcReq::PutBucketAutoIndex(r1))?;
@@ -1357,16 +1651,226 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
     assert_ne!(g0_id, g1_id);
     assert_eq!(table_router.list_tables()?.len(), 1);
 
-    test_sleep(Duration::from_millis(35));
-    auth_rt.auto_rag().step_bucket_jobs(16)?;
+    let old_shard = router.shard_for_key_healthy(&g0_id.0.to_be_bytes())?;
+    let new_shard = router.shard_for_key_healthy(&g1_id.0.to_be_bytes())?;
+    assert_ne!(old_shard.shard_id, new_shard.shard_id);
+    let worker = rag.zero_egress_worker();
+    let mut job = worker.get_bucket_job("k4docs")?.unwrap();
+    assert!(job.activated_at > fork_at);
+
+    assert_eq!(rag.drain_retired_generations(&mut job, u64::MAX)?, 0);
+    assert_eq!(
+        worker
+            .get_bucket_job("k4docs")?
+            .unwrap()
+            .retiring_generations[0]
+            .state,
+        GenerationRetirement::Pending
+    );
+    assert!(table_router.get_table_schema(g0_id).is_ok());
+    assert_eq!(
+        query_branch_vectors(&branch_rpc, &held, g0_id, 4)?,
+        original
+    );
+
+    // A fork created while the generation is back in Pending can still use it.
+    let old_scope = g0_id.get().to_string();
+    let deferred = fork_branch(&branch_rpc, &old_scope, "deferred", fork_at)?;
+    assert_eq!(
+        query_branch_vectors(&branch_rpc, &deferred, g0_id, 4)?,
+        original
+    );
+    for branch_id in [held, deferred] {
+        branch_rpc.handle_branch(BranchRpcReq::DeleteBranch(DeleteBranchReq { branch_id }))?;
+    }
+
+    let unavailable: Arc<dyn AutoRagBranchReader> = Arc::new(UnavailableBranches);
+    rag.attach_branch_reader(Arc::downgrade(&unavailable));
+    assert_eq!(rag.drain_retired_generations(&mut job, u64::MAX)?, 0);
+    assert_eq!(
+        worker
+            .get_bucket_job("k4docs")?
+            .unwrap()
+            .retiring_generations[0]
+            .state,
+        GenerationRetirement::Pending
+    );
+    assert!(table_router.get_table_schema(g0_id).is_ok());
+
+    // Inject a real fork after listing and before drop. Its gateway DescribeTable and
+    // a vector request carrying a cached TableId both see the durable retiring fence.
+    let during_drain: Arc<dyn AutoRagBranchReader> = Arc::new(ForkAfterBranchList {
+        rpc: Arc::clone(&branch_rpc),
+        table: tname.clone(),
+        scope: old_scope,
+        fork_at,
+        g0_id,
+    });
+    rag.attach_branch_reader(Arc::downgrade(&during_drain));
+    assert_eq!(rag.drain_retired_generations(&mut job, u64::MAX)?, 1);
+    assert_eq!(
+        worker
+            .get_bucket_job("k4docs")?
+            .unwrap()
+            .retiring_generations[0]
+            .state,
+        GenerationRetirement::Dropped
+    );
     assert!(matches!(
         table_router.get_table_schema(g0_id),
         Err(Error::NotFound)
     ));
+
+    // Route the historical fork to the new shard, which has no old name binding.
+    // Its selected generation must still come from Auto-RAG's tombstone.
+    let current_engine = table_router.engine_for_table(g1_id)?;
+    current_engine.engine().record_branch_timestamp(fork_at)?;
+    let historical = fork_branch(&branch_rpc, tname.as_str(), "historical", fork_at)?;
+    assert_retired_describe(&branch_rpc, &tname, &historical)?;
+    assert_retired(query_branch_vectors(&branch_rpc, &historical, g0_id, 4).unwrap_err());
+    current_engine
+        .engine()
+        .record_branch_timestamp(job.activated_at)?;
+    let current = fork_branch(&branch_rpc, tname.as_str(), "current", job.activated_at)?;
+    let described = branch_rpc.handle_table_branch(BranchTableRpcReq::DescribeTable {
+        ctx: branch_ctx(&current),
+        table_name: tname.to_string(),
+    })?;
+    assert!(matches!(described, BranchTableRpcResp::TableSchema(schema) if schema.id == g1_id));
+    assert!(
+        !query_branch_vectors(&branch_rpc, &current, g1_id, 8)?
+            .hits
+            .is_empty()
+    );
     assert_eq!(
         query_doc_chunks(table_router.as_ref(), g1_id, "k4docs", "f-00.txt")?,
         1
     );
+    assert_eq!(
+        count_store_prefix(&old_shard.owner.raw_store(), &keys::table_prefix(g0_id)?)?,
+        0
+    );
+    assert_eq!(
+        count_store_prefix(
+            &router.primary_shard().owner.raw_store(),
+            b"\x82rag_doc/bucket.k4docs/g0/"
+        )?,
+        0
+    );
     let _ = workers.shutdown();
     Ok(())
+}
+
+struct NoUploads;
+
+impl UploadActivity for NoUploads {
+    fn has_pending(&self, _: DatasetId) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+struct UnavailableBranches;
+
+impl AutoRagBranchReader for UnavailableBranches {
+    fn list_branches(&self) -> Result<Vec<BranchRef>> {
+        Err(Error::backend_message("injected branch list failure"))
+    }
+
+    fn describe_binding(&self, _: &BranchId, _: &str) -> Result<Option<TableId>> {
+        unreachable!("list failed")
+    }
+}
+
+struct ForkAfterBranchList {
+    rpc: Arc<AgentBranchRpc>,
+    table: TableName,
+    scope: String,
+    fork_at: u64,
+    g0_id: TableId,
+}
+
+impl AutoRagBranchReader for ForkAfterBranchList {
+    fn list_branches(&self) -> Result<Vec<BranchRef>> {
+        let branches = AutoRagBranchReader::list_branches(self.rpc.as_ref())?;
+        let late = fork_branch(&self.rpc, &self.scope, "late-in-drain", self.fork_at)?;
+        assert_retired_describe(&self.rpc, &self.table, &late)?;
+        assert_retired(query_branch_vectors(&self.rpc, &late, self.g0_id, 4).unwrap_err());
+        Ok(branches)
+    }
+
+    fn describe_binding(&self, branch: &BranchId, table: &str) -> Result<Option<TableId>> {
+        self.rpc.describe_binding(branch, table)
+    }
+}
+
+fn fork_branch(rpc: &AgentBranchRpc, scope: &str, name: &str, as_of: u64) -> Result<BranchId> {
+    let branch_id = BranchId::parse(name)?;
+    let response = rpc.handle_branch(BranchRpcReq::CreateBranch(CreateBranchReq {
+        branch_id: branch_id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Table(scope.to_string()),
+        as_of: Some(AsOfPoint::TimestampMs(as_of)),
+    }))?;
+    assert!(matches!(response, BranchRpcResp::CreatedBranch(_)));
+    Ok(branch_id)
+}
+
+fn branch_ctx(branch: &BranchId) -> TableBranchContext {
+    TableBranchContext {
+        branch_name: Some(branch.to_string()),
+        as_of_ms: None,
+    }
+}
+
+fn query_branch_vectors(
+    rpc: &AgentBranchRpc,
+    branch: &BranchId,
+    table_id: TableId,
+    dimensions: usize,
+) -> Result<contracts::table::VectorQueryResp> {
+    let mut vector = vec![0.0; dimensions];
+    vector[0] = 1.0;
+    match rpc.handle_table_branch(BranchTableRpcReq::VectorQuery {
+        req: VectorQueryReq {
+            table_id,
+            index_name: contracts::auto_rag::DEFAULT_VECTOR_IDX.into(),
+            partition_key: None,
+            vector,
+            top_k: 5,
+            nprobe: None,
+            oversample: None,
+            filter: None,
+            consistent_read: true,
+            include_vector: false,
+            include_item: true,
+        },
+        ctx: branch_ctx(branch),
+    })? {
+        BranchTableRpcResp::VectorQuery(response) => Ok(response),
+        BranchTableRpcResp::Err(error) => Err(error.into_model()),
+        response => panic!("unexpected branch response {response:?}"),
+    }
+}
+
+fn assert_retired_describe(
+    rpc: &AgentBranchRpc,
+    table: &TableName,
+    branch: &BranchId,
+) -> Result<()> {
+    let BranchTableRpcResp::Err(error) =
+        rpc.handle_table_branch(BranchTableRpcReq::DescribeTable {
+            ctx: branch_ctx(branch),
+            table_name: table.to_string(),
+        })?
+    else {
+        panic!("historical generation should be retired");
+    };
+    assert_retired(error.into_model());
+    Ok(())
+}
+
+fn assert_retired(error: Error) {
+    assert!(
+        matches!(error, Error::InvalidArgument(message) if message.starts_with("AutoIndexGenerationRetired:"))
+    );
 }

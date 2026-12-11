@@ -9,7 +9,8 @@ use super::{
 use contracts::{
     auto_rag::{
         AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, BucketAutoIndexJobRecord,
-        DocChunkIndexRecord, MAX_AUTO_RAG_OBJECT_BYTES, PendingGeneration, RetiringGeneration,
+        DocChunkIndexRecord, GenerationRetirement, MAX_AUTO_RAG_OBJECT_BYTES, PendingGeneration,
+        RetiringGeneration, auto_index_legacy_table_not_owned,
     },
     table::{MAX_BATCH_WRITE_ITEMS, TableId, TableName},
 };
@@ -84,38 +85,7 @@ impl AutoRagRuntime {
             BucketBinding::Broken(_) => return Ok(0),
         }
 
-        // 1. Drain and drop retired generations once `now >= drain_until_ms`.
-        if !job.retiring_generations.is_empty() {
-            let catalog = self.catalog_port();
-            let worker = self.zero_egress_worker();
-            let mut retiring = std::mem::take(&mut job.retiring_generations).into_iter();
-            let mut remaining = Vec::new();
-            let mut changed = false;
-            while let Some(ret) = retiring.next() {
-                if now >= ret.drain_until_ms {
-                    match catalog.delete_hidden_generation_table(ret.table_id) {
-                        Ok(()) | Err(Error::NotFound) => {}
-                        Err(err) => {
-                            remaining.push(ret);
-                            remaining.extend(retiring);
-                            job.retiring_generations = remaining;
-                            let _ = worker.put_bucket_job(&job);
-                            return Err(err);
-                        }
-                    }
-                    worker.delete_generation_manifests(&job.policy_id, ret.generation)?;
-                    changed = true;
-                    work = work.saturating_add(1);
-                } else {
-                    remaining.push(ret);
-                }
-            }
-            job.retiring_generations = remaining;
-            if changed {
-                job.updated_at_ms = now;
-                worker.put_bucket_job(&job)?;
-            }
-        }
+        work += self.drain_retired_generations(&mut job, now)?;
 
         if !policy.enabled {
             return Ok(work);
@@ -141,8 +111,8 @@ impl AutoRagRuntime {
                 &worker,
                 &reader,
                 &objects,
-                pending.table_id,
-                pending.generation,
+                (pending.table_id, pending.generation),
+                false,
             )?;
             if fail_count > 0 {
                 // Keep this page's checkpoint until all eligible objects are indexed.
@@ -198,8 +168,8 @@ impl AutoRagRuntime {
                 &worker,
                 &reader,
                 &objects,
-                job.active_table_id,
-                job.active_generation,
+                (job.active_table_id, job.active_generation),
+                !job.owned,
             )?;
             job.backfill_indexed = job.backfill_indexed.saturating_add(ok_count);
             job.backfill_failed = job.backfill_failed.saturating_add(fail_count);
@@ -276,13 +246,21 @@ impl AutoRagRuntime {
         job: &mut BucketAutoIndexJobRecord,
         pending: PendingGeneration,
     ) -> Result<()> {
+        if !job.owned {
+            return Err(auto_index_legacy_table_not_owned(&job.target_table));
+        }
         let swap_ts = now_ms();
         job.retiring_generations.push(RetiringGeneration {
             generation: job.active_generation,
             table_id: job.active_table_id,
+            activated_at: Some(job.activated_at),
+            owned: true,
+            state: GenerationRetirement::Pending,
             swapped_at_ms: swap_ts,
             drain_until_ms: swap_ts.saturating_add(self.generation_drain_ms()),
         });
+        // Publish the activation boundary with the authoritative Auto-RAG binding.
+        job.activated_at = self.generation_activation_time();
         job.active_generation = pending.generation;
         job.active_table_id = pending.table_id;
         job.active_provider_fingerprint = pending.provider_fingerprint;
@@ -301,9 +279,10 @@ impl AutoRagRuntime {
         worker: &Arc<AutoRagWorker>,
         reader: &Arc<dyn AutoRagObjectReader>,
         objects: &[AutoRagListedObject],
-        target_table_id: TableId,
-        generation: u64,
+        target: (TableId, u64),
+        preserve_existing: bool,
     ) -> Result<(u64, u64)> {
+        let (target_table_id, generation) = target;
         let matched: Vec<AutoRagListedObject> = objects
             .iter()
             .filter(|o| policy.matches_object(&policy.source_bucket, &o.key))
@@ -326,10 +305,11 @@ impl AutoRagRuntime {
         let mut pending: Vec<(AutoRagListedObject, Option<DocChunkIndexRecord>)> =
             Vec::with_capacity(matched.len());
         for (obj, prev) in matched.into_iter().zip(existing) {
-            if obj.size <= policy.max_object_bytes
-                && prev
-                    .as_ref()
-                    .is_some_and(|p| p.source_etag.as_deref() == Some(obj.etag.as_str()))
+            if (preserve_existing && prev.is_some())
+                || (obj.size <= policy.max_object_bytes
+                    && prev
+                        .as_ref()
+                        .is_some_and(|p| p.source_etag.as_deref() == Some(obj.etag.as_str())))
             {
                 ok_total = ok_total.saturating_add(1);
             } else if obj.size <= policy.max_object_bytes || prev.is_some() {

@@ -1,4 +1,6 @@
-use super::{catalog_port::AutoRagCatalogPort, reader::AutoRagObjectReader};
+use super::{
+    catalog_port::AutoRagCatalogPort, generation::AutoRagBranchReader, reader::AutoRagObjectReader,
+};
 use crate::table_runtime::embedder::HttpChunkEmbedder;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -93,6 +95,7 @@ pub struct AutoRagRuntime {
     pub(super) queue: Mutex<VecDeque<Arc<Mutex<QueuedAutoRagItem>>>>,
     pub(super) wake_signal: ShutdownSignal,
     pub(super) reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
+    pub(super) branch_reader: ArcSwapOption<Weak<dyn AutoRagBranchReader>>,
     table_target: ArcSwapOption<Arc<dyn AutoRagTableTarget>>,
     catalog_port: ArcSwapOption<Arc<dyn AutoRagCatalogPort>>,
     embedder_factory: ArcSwapOption<AutoRagEmbedderFactory>,
@@ -105,6 +108,8 @@ pub struct AutoRagRuntime {
     pub(super) policy_epoch: AtomicU64,
     backfill_concurrency: AtomicUsize,
     generation_drain_ms: AtomicU64,
+    #[cfg(test)]
+    pub(super) generation_clock_ms: AtomicU64,
     reconcile_interval_ms: AtomicU64,
     pub(super) enqueued_total: AtomicU64,
     pub(super) dropped_full_total: AtomicU64,
@@ -120,6 +125,7 @@ impl AutoRagRuntime {
             queue: Mutex::new(VecDeque::new()),
             wake_signal: ShutdownSignal::new(),
             reader: ArcSwapOption::empty(),
+            branch_reader: ArcSwapOption::empty(),
             table_target: ArcSwapOption::empty(),
             catalog_port: ArcSwapOption::empty(),
             embedder_factory: ArcSwapOption::empty(),
@@ -132,6 +138,8 @@ impl AutoRagRuntime {
             policy_epoch: AtomicU64::new(1),
             backfill_concurrency: AtomicUsize::new(DEFAULT_BACKFILL_CONCURRENCY),
             generation_drain_ms: AtomicU64::new(DEFAULT_GENERATION_DRAIN_MS),
+            #[cfg(test)]
+            generation_clock_ms: AtomicU64::new(0),
             reconcile_interval_ms: AtomicU64::new(DEFAULT_RECONCILE_INTERVAL_MS),
             enqueued_total: AtomicU64::new(0),
             dropped_full_total: AtomicU64::new(0),
@@ -142,6 +150,10 @@ impl AutoRagRuntime {
 
     pub fn wake_signal(&self) -> ShutdownSignal {
         self.wake_signal.clone()
+    }
+
+    pub fn attach_branch_reader(&self, reader: Weak<dyn AutoRagBranchReader>) {
+        self.branch_reader.store(Some(Arc::new(reader)));
     }
 
     pub fn attach_object_reader(&self, reader: Arc<dyn AutoRagObjectReader>) {
@@ -204,6 +216,17 @@ impl AutoRagRuntime {
         self.generation_drain_ms.store(drain_ms, Ordering::Relaxed);
     }
 
+    pub(super) fn generation_activation_time(&self) -> u64 {
+        #[cfg(test)]
+        {
+            let timestamp = self.generation_clock_ms.load(Ordering::Relaxed);
+            if timestamp != 0 {
+                return timestamp;
+            }
+        }
+        model::time::now_ms()
+    }
+
     pub(super) fn generation_drain_ms(&self) -> u64 {
         self.generation_drain_ms.load(Ordering::Relaxed)
     }
@@ -241,18 +264,6 @@ impl AutoRagRuntime {
 
     pub fn set_fastcdc_params(&self, params: FastCdcParams) {
         self.fastcdc.store(Arc::new(params));
-    }
-
-    pub(super) fn with_table_target<T>(
-        &self,
-        f: impl FnOnce(&dyn AutoRagTableTarget) -> Result<T>,
-    ) -> Result<T> {
-        let attached = self.table_target.load_full();
-        let target: &dyn AutoRagTableTarget = match attached.as_deref() {
-            Some(target) => target.as_ref(),
-            None => &self.engine,
-        };
-        f(target)
     }
 
     fn attach_target_to_worker(&self, worker: AutoRagWorker) -> AutoRagWorker {

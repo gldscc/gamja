@@ -29,6 +29,26 @@ pub const AUTO_INDEX_ID_CONFLICT_CODE: &str = "AutoIndexIdConflict";
 /// Canonical conflict error code when the target RAG table already exists and is not bound to this policy.
 pub const AUTO_INDEX_TABLE_CONFLICT_CODE: &str = "AutoIndexTableConflict";
 
+/// Wire error code for destructive operations against a borrowed table.
+pub const AUTO_INDEX_LEGACY_TABLE_NOT_OWNED_CODE: &str = "AutoIndexLegacyTableNotOwned";
+
+/// Wire error code for a point-in-time query whose generation has been retired.
+pub const AUTO_INDEX_GENERATION_RETIRED_CODE: &str = "AutoIndexGenerationRetired";
+
+/// Reject a destructive operation while the table is borrowed from a legacy policy.
+pub fn auto_index_legacy_table_not_owned(table: &str) -> Error {
+    Error::conflict(format!(
+        "{AUTO_INDEX_LEGACY_TABLE_NOT_OWNED_CODE}: table '{table}' is borrowed; disable auto-index, then re-enable with a new target_table to run a full backfill"
+    ))
+}
+
+/// A retired generation cannot become queryable by retrying against another replica.
+pub fn auto_index_generation_retired(table: &str, generation: u64) -> Error {
+    Error::InvalidArgument(
+        format!("{AUTO_INDEX_GENERATION_RETIRED_CODE}: table '{table}' generation {generation} is unavailable").into()
+    )
+}
+
 /// Error code for operations that require single-node bucket auto-index support.
 pub const AUTO_INDEX_UNSUPPORTED_TOPOLOGY_CODE: &str = "AutoIndexUnsupportedTopology";
 
@@ -53,6 +73,9 @@ pub const DEFAULT_BACKFILL_CONCURRENCY: usize = 4;
 
 /// Default periodic reconciliation interval (6 hours).
 pub const DEFAULT_RECONCILE_INTERVAL_MS: u64 = 6 * 3600 * 1000;
+
+/// Maximum historical and draining generations in one bounded bucket binding record.
+pub const MAX_BUCKET_GENERATION_HISTORY: usize = 1024;
 
 /// Default minimum drain window before dropping a retired generation table
 /// (`>= 300s max request timeout + 30s clock skew`).
@@ -219,12 +242,25 @@ pub struct ReconcileBucketAutoIndexResp {
     pub reconciled_at_ms: u64,
 }
 
-/// Retired generation awaiting drain completion before table + manifest drop.
+/// Durable retirement fence for an owned generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GenerationRetirement {
+    #[default]
+    Pending,
+    Retiring,
+    Dropped,
+}
+
+/// Historical generation or an abandoned staging table awaiting cleanup.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetiringGeneration {
     pub generation: u64,
     pub table_id: TableId,
+    /// None for a staging table that never served queries.
+    pub activated_at: Option<u64>,
+    pub state: GenerationRetirement,
+    pub owned: bool,
     pub swapped_at_ms: u64,
     pub drain_until_ms: u64,
 }
@@ -260,6 +296,9 @@ pub struct BucketAutoIndexJobRecord {
     pub target_table: String,
     pub active_generation: u64,
     pub active_table_id: TableId,
+    /// Borrowed legacy tables never participate in destructive lifecycle operations.
+    pub owned: bool,
+    pub activated_at: u64,
     pub active_provider_fingerprint: String,
     pub backfill_cursor_after_key: Option<String>,
     pub backfill_done: bool,

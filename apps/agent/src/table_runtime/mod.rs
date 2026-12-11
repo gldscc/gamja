@@ -11,11 +11,13 @@ mod platform;
 mod split_ops;
 mod workers;
 
+pub(crate) use auto_rag::BranchGeneration;
 use auto_rag::UpsertPrecondition;
 pub use auto_rag::{
-    AgentAutoRagRpc, AutoRagCatalogPort, AutoRagEmbedderFactory, AutoRagListedObject,
-    AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime, CatalogAutoRagObjectReader,
-    DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY, DEFAULT_BACKFILL_PAGE_LIMIT,
+    AgentAutoRagRpc, AutoRagBranchReader, AutoRagCatalogPort, AutoRagEmbedderFactory,
+    AutoRagListedObject, AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime,
+    CatalogAutoRagObjectReader, DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
+    DEFAULT_BACKFILL_PAGE_LIMIT,
 };
 pub use bridge::PoolDurabilityBridge;
 pub use embedder::HttpChunkEmbedder;

@@ -6,7 +6,8 @@ use super::{CODEC_VERSION, ENDIAN, MAX_BUCKET_BYTES, MAX_ETAG_BYTES, MAX_TABLE_O
 use crate::{
     auto_rag::{
         AutoRagDocMeta, BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord,
-        MAX_AUTO_RAG_ID_BYTES, PendingGeneration, RetiringGeneration,
+        GenerationRetirement, MAX_AUTO_RAG_ID_BYTES, MAX_BUCKET_GENERATION_HISTORY,
+        PendingGeneration, RetiringGeneration,
     },
     table::{MAX_GENERATION_FINGERPRINT_BYTES, TableGeneration, TableId, TableName},
     validation::MAX_OBJECT_KEY_BYTES,
@@ -21,8 +22,6 @@ pub const AUTO_RAG_JOB_MAGIC: &[u8; 8] = &Magic::AutoRagJob.as_8();
 
 /// Sealed frame magic for [`AutoRagDocMeta`] under `\x82rag_doc/`.
 pub const AUTO_RAG_DOC_MAGIC: &[u8; 8] = &Magic::AutoRagDoc.as_8();
-
-const MAX_RETIRING_GENERATIONS: usize = 64;
 
 fn write_pending_generation(w: &mut BinaryWriter, pending: &PendingGeneration) -> Result<()> {
     w.write_u64(pending.generation, ENDIAN);
@@ -110,7 +109,7 @@ pub fn encode_bucket_job(job: &BucketAutoIndexJobRecord) -> Result<Vec<u8>> {
         }
         w.write_len_u32(
             job.retiring_generations.len(),
-            MAX_RETIRING_GENERATIONS,
+            MAX_BUCKET_GENERATION_HISTORY,
             "retiring_generations",
             ENDIAN,
         )?;
@@ -128,6 +127,20 @@ pub fn encode_bucket_job(job: &BucketAutoIndexJobRecord) -> Result<Vec<u8>> {
             }
         }
         w.write_u64(job.updated_at_ms, ENDIAN);
+        w.write_bool(job.owned);
+        w.write_u64(job.activated_at, ENDIAN);
+        for ret in &job.retiring_generations {
+            w.write_bool(ret.activated_at.is_some());
+            if let Some(timestamp) = ret.activated_at {
+                w.write_u64(timestamp, ENDIAN);
+            }
+            w.write_bool(ret.owned);
+            w.write_u8(match ret.state {
+                GenerationRetirement::Pending => 0,
+                GenerationRetirement::Retiring => 1,
+                GenerationRetirement::Dropped => 2,
+            });
+        }
         Ok(())
     })
 }
@@ -175,12 +188,19 @@ pub fn decode_bucket_job(bytes: &[u8]) -> Result<BucketAutoIndexJobRecord> {
             ));
         }
     };
-    let ret_len = r.read_len_u32(MAX_RETIRING_GENERATIONS, "retiring_generations", ENDIAN)?;
+    let ret_len = r.read_len_u32(
+        MAX_BUCKET_GENERATION_HISTORY,
+        "retiring_generations",
+        ENDIAN,
+    )?;
     let mut retiring_generations = Vec::with_capacity(ret_len);
     for _ in 0..ret_len {
         retiring_generations.push(RetiringGeneration {
             generation: r.read_u64(ENDIAN)?,
             table_id: TableId(r.read_u64(ENDIAN)?),
+            activated_at: None,
+            state: GenerationRetirement::Pending,
+            owned: false,
             swapped_at_ms: r.read_u64(ENDIAN)?,
             drain_until_ms: r.read_u64(ENDIAN)?,
         });
@@ -195,6 +215,39 @@ pub fn decode_bucket_job(bytes: &[u8]) -> Result<BucketAutoIndexJobRecord> {
         }
     };
     let updated_at_ms = r.read_u64(ENDIAN)?;
+    let (owned, activated_at) = if r.remaining().is_empty() {
+        // Old generation-zero records did not distinguish creation from legacy adoption.
+        // Treat ambiguous ownership as borrowed so an upgrade cannot drop a legacy table.
+        let mut activation = 0;
+        for ret in &mut retiring_generations {
+            ret.owned = ret.generation != 0;
+            if ret.swapped_at_ms != ret.drain_until_ms {
+                ret.activated_at = Some(activation);
+                activation = ret.swapped_at_ms;
+            }
+        }
+        (active_generation != 0, activation)
+    } else {
+        let owned = r.read_bool()?;
+        let activated_at = r.read_u64(ENDIAN)?;
+        for ret in &mut retiring_generations {
+            if r.read_bool()? {
+                ret.activated_at = Some(r.read_u64(ENDIAN)?);
+            }
+            ret.owned = r.read_bool()?;
+            ret.state = match r.read_u8()? {
+                0 => GenerationRetirement::Pending,
+                1 => GenerationRetirement::Retiring,
+                2 => GenerationRetirement::Dropped,
+                _ => {
+                    return Err(Error::corruption(
+                        "invalid auto-index generation retirement state",
+                    ));
+                }
+            };
+        }
+        (owned, activated_at)
+    };
     r.finish()?;
     Ok(BucketAutoIndexJobRecord {
         bucket,
@@ -202,6 +255,8 @@ pub fn decode_bucket_job(bytes: &[u8]) -> Result<BucketAutoIndexJobRecord> {
         target_table,
         active_generation,
         active_table_id,
+        owned,
+        activated_at,
         active_provider_fingerprint,
         backfill_cursor_after_key,
         backfill_done,

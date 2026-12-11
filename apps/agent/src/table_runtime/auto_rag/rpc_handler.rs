@@ -253,7 +253,7 @@ impl AgentAutoRagRpc {
 
     /// Resolves the single canonical replicated shard owning all Auto-RAG policy/stats/idx/DLQ
     /// metadata and ensures cross-shard `MicroStoreTableRouter` chunk routing is attached.
-    fn authority_engine(&self) -> Result<Arc<TableRuntime>> {
+    pub(crate) fn authority_engine(&self) -> Result<Arc<TableRuntime>> {
         let rt = self.table_router.metadata_authority_engine()?;
         if !rt.auto_rag().has_table_target() {
             rt.auto_rag()
