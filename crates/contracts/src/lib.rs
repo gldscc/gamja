@@ -106,8 +106,7 @@ pub use branch::{
     ApplyReport, AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchMergeApplier,
     BranchPort, BranchRef, BranchScope, BranchSelector, BranchStatus, CreateBranchReq,
     DeleteBranchReq, DiffBranchReq, DiffKey, DiffPage, MAIN_BRANCH, MemberService, MergeBranchReq,
-    MergeCtx, MergeReport, MergeStrategy, S3MergeEvent, S3MergeNotifier, TypedChange,
-    TypedChangePayload,
+    MergeCtx, MergeReport, MergeStrategy, TableMergePort, TypedChange, TypedChangePayload,
 };
 #[cfg(feature = "control")]
 pub use quarantine::QuarantineSet;

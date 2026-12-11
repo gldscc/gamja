@@ -62,6 +62,7 @@ pub fn encode_ref(meta: &BranchRef) -> Result<Vec<u8>> {
                 BranchStatus::Active => 0,
                 BranchStatus::Merged => 1,
                 BranchStatus::Deleted => 2,
+                BranchStatus::Merging => 3,
             });
             Ok(())
         })();
@@ -116,6 +117,7 @@ pub fn decode_ref(bytes: &[u8]) -> Result<BranchRef> {
         0 => BranchStatus::Active,
         1 => BranchStatus::Merged,
         2 => BranchStatus::Deleted,
+        3 => BranchStatus::Merging,
         other => {
             return Err(Error::Corruption(
                 format!("corrupt BranchRef: unknown status tag {other}").into(),
@@ -135,7 +137,12 @@ pub fn decode_ref(bytes: &[u8]) -> Result<BranchRef> {
     })
 }
 
-/// Durable per-page checkpoint record for resumable, idempotent branch merges.
+/// Fingerprint the encoded durable table row for three-way validation under the table writer.
+pub fn row_etag(raw: &[u8]) -> String {
+    model::hex::encode(blake3::hash(raw).as_bytes())
+}
+
+/// Durable service checkpoint record for resumable, idempotent branch merges.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MergeProgress {
     pub merge_id: String,
@@ -148,6 +155,35 @@ pub struct MergeProgress {
     pub completed: bool,
     pub committed_generation: Option<u64>,
     pub merged_at_ms: u64,
+}
+
+impl MergeProgress {
+    /// Advance only on a strictly ordered service result with matching merge identity.
+    pub fn advance(
+        &mut self,
+        ctx: &contracts::branch::MergeCtx,
+        report: contracts::branch::ApplyReport,
+    ) -> Result<()> {
+        if self.completed
+            || self.merge_id != ctx.merge_id
+            || self.source_branch != ctx.source_branch
+            || self.target_branch != ctx.target_branch
+            || self.strategy != ctx.strategy
+            || self
+                .next_cursor
+                .as_ref()
+                .is_some_and(|prior| prior >= &ctx.cursor)
+            || report.applied.saturating_add(report.skipped) != 1
+        {
+            return Err(Error::Conflict(
+                "merge checkpoint does not admit service result".into(),
+            ));
+        }
+        self.next_cursor = Some(ctx.cursor.clone());
+        self.applied = self.applied.saturating_add(report.applied);
+        self.skipped = self.skipped.saturating_add(report.skipped);
+        Ok(())
+    }
 }
 
 /// Encodes [`MergeProgress`] into a `GJBM01` BLAKE3-sealed binary frame.

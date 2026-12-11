@@ -2,25 +2,22 @@
 //! Typed `:7000` `BranchRpcHandler` exposing shard-aware [`MicroStoreBranchRouter`],
 //! `pool::block`, and `TableRuntime` branch operations over `/v1/branch/call` and `/v1/branch/table`.
 
-use super::{AgentS3MergeNotifier, Catalog, MicroStoreBranchRouter};
+use super::MicroStoreBranchRouter;
 use crate::{
     runtime::microstore_routing::{MicroStoreBlockRouter, MicroStoreTableRouter},
     table_runtime::{AgentAutoRagRpc, AutoRagBranchReader, BranchGeneration, TableRuntime},
 };
 use contracts::{
-    ObjectService,
     block::{BlockBranchCloneResp, VolumeId},
     branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus, CreateBranchReq},
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     slab::SlabPort,
-    sqs::SqsPort,
     table::{
         BranchRpcError, BranchTableRpcReq, BranchTableRpcResp, TableBranchContext, TableId,
         TableSchema,
     },
 };
 use model::{Error, Result};
-use pool::MicroStoreRouter;
 use std::sync::Arc;
 use transport::BranchRpcHandler;
 
@@ -36,22 +33,14 @@ pub struct AgentBranchRpc {
 
 impl AgentBranchRpc {
     pub fn new(
-        router: Arc<MicroStoreRouter>,
-        catalog: Arc<Catalog>,
+        branch_router: MicroStoreBranchRouter,
         slab: Arc<dyn SlabPort>,
         table_router: Arc<MicroStoreTableRouter>,
         auto_rag_rpc: Arc<AgentAutoRagRpc>,
         block_router: Option<Arc<MicroStoreBlockRouter>>,
-        objects: Arc<dyn ObjectService>,
-        sqs: Arc<dyn SqsPort>,
     ) -> Self {
-        let notifier = Arc::new(AgentS3MergeNotifier::new(Arc::clone(&table_router), sqs));
-        let branch_router = Arc::new(
-            MicroStoreBranchRouter::new(router, catalog, Arc::clone(&table_router))
-                .with_s3_merge_pipeline(objects, Some(notifier)),
-        );
         Self {
-            branch_router,
+            branch_router: Arc::new(branch_router),
             slab,
             table_router,
             auto_rag_rpc,

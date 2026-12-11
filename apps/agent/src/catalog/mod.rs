@@ -11,7 +11,6 @@ mod epoch_tests;
 mod kv_store;
 mod retire;
 mod routing;
-mod s3_merge_notifier;
 
 pub use active::AdmissionLease;
 pub use branch::BranchObjectRouter;
@@ -20,7 +19,6 @@ pub use branch_rpc::AgentBranchRpc;
 pub use contracts::files::LOCAL_INODE_MAX;
 pub use kv_store::TableUploadActivity;
 pub use routing::{AdmittedObjects, UserObjectRouter};
-pub use s3_merge_notifier::AgentS3MergeNotifier;
 
 use crate::{config::AgentConfig, runtime::microstore_routing::MicroStoreObjectRouter};
 use active::{

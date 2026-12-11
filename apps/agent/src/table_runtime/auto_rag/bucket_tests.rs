@@ -1821,8 +1821,11 @@ impl K4BucketFixture {
         );
         let rag = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
         let branch = Arc::new(AgentBranchRpc::new(
-            Arc::clone(&self.router),
-            catalog,
+            crate::catalog::MicroStoreBranchRouter::new(
+                Arc::clone(&self.router),
+                catalog,
+                Arc::clone(&table_router),
+            ),
             Arc::clone(&self.slab),
             Arc::clone(&table_router),
             Arc::clone(&rag),
@@ -2080,8 +2083,11 @@ fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
     );
     let rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
     let branch_rpc = AgentBranchRpc::new(
-        Arc::clone(&router),
-        catalog,
+        crate::catalog::MicroStoreBranchRouter::new(
+            Arc::clone(&router),
+            catalog,
+            Arc::clone(&table_router),
+        ),
         slab,
         Arc::clone(&table_router),
         Arc::clone(&rpc),
@@ -2373,8 +2379,11 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
     rag.set_generation_drain_ms(u64::MAX);
     rag.generation_clock_ms.store(1_000, Ordering::Relaxed);
     let branch_rpc = Arc::new(AgentBranchRpc::new(
-        Arc::clone(&router),
-        catalog,
+        crate::catalog::MicroStoreBranchRouter::new(
+            Arc::clone(&router),
+            catalog,
+            Arc::clone(&table_router),
+        ),
         slab,
         Arc::clone(&table_router),
         Arc::clone(&rpc),

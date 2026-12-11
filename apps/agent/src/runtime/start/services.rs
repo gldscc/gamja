@@ -12,7 +12,10 @@ use super::super::{
 };
 use super::storage::StoragePlane;
 use crate::{
-    catalog::{AdmittedObjects, AgentBranchRpc, Catalog, TableUploadActivity, UserObjectRouter},
+    catalog::{
+        AdmittedObjects, AgentBranchRpc, Catalog, MicroStoreBranchRouter, TableUploadActivity,
+        UserObjectRouter,
+    },
     config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
     table_runtime::{AgentAutoRagRpc, AutoRagBranchReader, TableRuntimeConfig},
@@ -491,11 +494,16 @@ pub(super) fn init_replication_and_shield(
         .with_scope("protocol:function", data.function_objects.clone());
 
     data.table_router
-        .attach_auto_rag_objects(data.catalog.clone(), user_objects);
+        .attach_auto_rag_objects(data.catalog.clone(), user_objects.clone());
     let auto_rag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&data.table_router)));
-    let branch_rpc = Arc::new(AgentBranchRpc::new(
+    let branch_router = MicroStoreBranchRouter::new(
         Arc::clone(&storage.microstore_router),
         Arc::clone(&data.catalog),
+        Arc::clone(&data.table_router),
+    )
+    .with_s3_merge_pipeline(user_objects);
+    let branch_rpc = Arc::new(AgentBranchRpc::new(
+        branch_router,
         Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
         Arc::clone(&data.table_router),
         Arc::clone(&auto_rag_rpc),

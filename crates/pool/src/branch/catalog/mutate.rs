@@ -113,6 +113,11 @@ impl BranchStore {
         let now_ms = self.now_ms();
 
         let _catalog_guard = lock_catalog();
+        let _parent_guard = req
+            .parent_branch
+            .as_ref()
+            .filter(|parent| !parent.is_main())
+            .map(lock_overlay);
         let snap = self.store.snapshot()?;
         let resolved_as_of_gen = match req.as_of {
             Some(AsOfPoint::Generation(g)) => {
@@ -212,16 +217,21 @@ impl BranchStore {
         }
         drop(snap_check);
         let branch_ref = self.get_branch(&req.branch_id)?;
+        if branch_ref.status == BranchStatus::Merging {
+            return Err(Error::Conflict(
+                "cannot delete a branch with an unfinished merge".into(),
+            ));
+        }
         if branch_ref.status != BranchStatus::Deleted {
             let active_branches = self.list_branches(None)?;
             for other in &active_branches {
                 if other.branch_id != req.branch_id
-                    && other.status == BranchStatus::Active
+                    && other.status != BranchStatus::Deleted
                     && other.parent_branch.as_ref() == Some(&req.branch_id)
                 {
                     return Err(Error::Conflict(
                         format!(
-                            "cannot delete branch '{}' while child branch '{}' is active",
+                            "cannot delete branch '{}' while child branch '{}' is retained",
                             req.branch_id, other.branch_id
                         )
                         .into(),
@@ -315,6 +325,7 @@ impl BranchStore {
             OwnedKvOp::Delete(pin_key),
             OwnedKvOp::Delete(meta_key),
             OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
+            OwnedKvOp::Delete(keys::branch_merge_binding_key(&branch_ref.branch_id)),
         ];
         commit_branch_ops(&self.store, self.bridge(), &final_ops, true)?;
         self.pin_cache.note_pin_deleted();
@@ -332,7 +343,14 @@ impl BranchStore {
         req: &DiffBranchReq,
     ) -> Result<(DiffPage, DiffReadStats)> {
         req.validate()?;
-        diff_merge::diff_branches_with_stats(&self.store, &self.registry, req)
+        let before = self.store.logical_key_reads();
+        let page = diff_merge::diff_branches(&self.store, &self.registry, req)?;
+        Ok((
+            page,
+            DiffReadStats {
+                logical_key_reads: self.store.logical_key_reads().saturating_sub(before),
+            },
+        ))
     }
 
     /// Merge `source_branch` into `target_branch` through registered per-service write-path appliers.
@@ -348,15 +366,43 @@ impl BranchStore {
         req: &MergeBranchReq,
         page_size: usize,
     ) -> Result<(MergeReport, DiffReadStats)> {
+        self.merge_branch_checked(req, page_size, |_| Ok(()))
+    }
+
+    /// Routed callers validate merge-ID uniqueness across shards while the canonical execution
+    /// lock is held. A single-store caller has no additional shards to check.
+    pub fn merge_branch_checked(
+        &self,
+        req: &MergeBranchReq,
+        page_size: usize,
+        check_identity: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<(MergeReport, DiffReadStats)> {
         req.validate()?;
-        diff_merge::merge_branch_with_page_size(
+        let before = self.store.logical_key_reads();
+        let report = diff_merge::merge_branch_with_page_size(
             &self.store,
             self.bridge(),
             &self.registry,
             req,
             self.now_ms(),
             page_size,
-        )
+            check_identity,
+        )?;
+        Ok((
+            report,
+            DiffReadStats {
+                logical_key_reads: self.store.logical_key_reads().saturating_sub(before),
+            },
+        ))
+    }
+
+    /// A retained merge identity is never reusable on another shard or incarnation.
+    pub fn has_merge_id(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .store
+            .snapshot()?
+            .get_with(&keys::branch_merge_key(id)?, |_| Ok(()))?
+            .is_some())
     }
 
     /// Enumerate main-trunk keys changed strictly after `base_generation` via `\x82branch_hgen/`.
