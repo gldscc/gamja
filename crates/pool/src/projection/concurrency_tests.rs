@@ -49,10 +49,16 @@ fn alice() -> ProjectionActor<'static> {
     ProjectionActor::new("alice", &[])
 }
 
+fn mount_incarnation(pool: &Pool, pid: &ProjectionId) -> Result<u128> {
+    let (_, mounted, _) = pool.projection_store().read_projection(pid)?;
+    Ok(mounted.incarnation)
+}
+
 fn next_inode_counter(pool: &Pool, branch: &BranchId, pid: &ProjectionId) -> Result<u64> {
+    let inc = mount_incarnation(pool, pid)?;
     let view = BranchOverlayView::open(pool.raw_store(), branch, None)?;
     let raw = view
-        .get(&keys::proj_next_inode_key(pid))?
+        .get(&keys::proj_next_inode_key(pid, inc))?
         .ok_or(Error::NotFound)?;
     super::overlay::decode_inode_id(&raw)
 }
@@ -161,7 +167,8 @@ fn create_waits_for_branch_mutation_section_and_never_reuses_reserved_id() -> Re
     let contender = pool.projection_store();
 
     let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
-    let nkey = keys::proj_next_inode_key(&pid);
+    let inc = mount_incarnation(&pool, &pid)?;
+    let nkey = keys::proj_next_inode_key(&pid, inc);
     let reserved = next_inode_counter(&pool, &branch, &pid)?;
     let (started_tx, started_rx) = mpsc::channel();
     let created = thread::scope(|scope| -> Result<u64> {

@@ -805,30 +805,43 @@ fn projection_ref_binary_codec_roundtrips_and_rejects_corrupt_or_legacy_json() -
         },
     ];
 
-    for sample in samples {
+    for (idx, sample) in samples.into_iter().enumerate() {
+        let catalog_entry = keys::ProjectionCatalogRecord {
+            record: sample.clone(),
+            incarnation: (idx as u128) + 1,
+        };
         model::binary::assert_sealed_codec_contract(
-            &sample,
+            &catalog_entry,
             model::binary::Magic::PoolProjectionRef,
-            keys::encode_projection_ref,
-            keys::decode_projection_ref,
+            keys::encode_catalog_record,
+            keys::decode_catalog_record,
         );
 
-        let encoded = keys::encode_projection_ref(&sample)?;
+        let encoded = keys::encode_catalog_record(&catalog_entry)?;
         assert_eq!(&encoded[..8], b"GJPREF01");
+
+        // Zero mount incarnation must be rejected fail-closed.
+        assert!(matches!(
+            keys::encode_catalog_record(&keys::ProjectionCatalogRecord {
+                record: sample.clone(),
+                incarnation: 0,
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
 
         // Legacy JSON payload must be rejected fail-closed.
         let legacy_json = serde_json::to_vec(&sample).unwrap();
         assert!(matches!(
-            keys::decode_projection_ref(&legacy_json),
+            keys::decode_catalog_record(&legacy_json),
             Err(Error::Corruption(_))
         ));
 
-        // Wrong version with valid BLAKE3 trailer must fail closed.
+        // Wrong version (including v1 without incarnation) with valid BLAKE3 trailer must fail closed.
         let mut wrong_ver_body = encoded[8..encoded.len() - 32].to_vec();
-        wrong_ver_body[0..2].copy_from_slice(&2u16.to_be_bytes());
+        wrong_ver_body[0..2].copy_from_slice(&1u16.to_be_bytes());
         let wrong_ver = model::binary::seal_blake3_frame(&encoded[..8], &wrong_ver_body);
         assert!(matches!(
-            keys::decode_projection_ref(&wrong_ver),
+            keys::decode_catalog_record(&wrong_ver),
             Err(Error::Corruption(_))
         ));
     }
@@ -1086,8 +1099,9 @@ fn projection_tree_builder_deep_tree_is_linear_and_materializes_exact_paths() ->
     // Streamed KV batch encoding materializes identical full_path values on decode while keeping
     // peak staged bytes bounded by the commit batch budget instead of Theta(D^2) total path bytes.
     let pid = ProjectionId::parse("deep-tree")?;
-    let leaf_key = super::keys::proj_inode_key(&pid, leaf_node.inode);
-    let mut encoder = super::tree_builder::TreeKvBatchEncoder::new(&pid, &built);
+    let inc = 42u128;
+    let leaf_key = super::keys::proj_inode_key(&pid, inc, leaf_node.inode);
+    let mut encoder = super::tree_builder::TreeKvBatchEncoder::new(&pid, inc, &built);
     let mut batch = Vec::new();
     let batch_op_cap = 32;
     let batch_byte_cap = 8 * 1024;
@@ -1262,7 +1276,7 @@ fn projection_late_encode_failure_cleans_staged_rows_and_retry_is_clean() -> Res
     proj.delete_projection(&DeleteProjectionReq {
         projection_id: pid.clone(),
     })?;
-    let orphan_key = keys::proj_inode_key(&pid, 999);
+    let orphan_key = keys::proj_inode_key(&pid, 1, 999);
     let raw_store = pool.raw_store();
     let guard = raw_store.begin_overlay_write_wait(crate::WRITE_WAIT)?;
     guard
@@ -1404,7 +1418,7 @@ fn mounted_path_components_match_lookup_byte_limit() -> Result<()> {
             Err(Error::InvalidArgument(_))
         ));
         assert!(matches!(
-            keys::proj_dentry_key(&pid, 1, invalid),
+            keys::proj_dentry_key(&pid, 1, 1, invalid),
             Err(Error::InvalidArgument(_))
         ));
     }
@@ -1429,11 +1443,13 @@ fn mounted_path_legacy_invalid_names_fail_closed_but_can_be_unmounted() -> Resul
         ))?;
         // Emulate the old mount encoder's persisted dentry and inode, bypassing
         // the newly validated key constructor only in this fixture.
+        let (_, mounted, _) = proj.read_projection(&pid)?;
+        let inc = mounted.incarnation;
         let mut node = proj.lookup(&pid, 1, "old", "alice", &[])?;
-        let old_key = keys::proj_dentry_key(&pid, 1, "old")?;
-        let mut invalid_key = keys::proj_dentry_prefix(&pid, 1);
+        let old_key = keys::proj_dentry_key(&pid, inc, 1, "old")?;
+        let mut invalid_key = keys::proj_dentry_prefix(&pid, inc, 1);
         invalid_key.extend_from_slice(invalid.as_bytes());
-        let inode_key = keys::proj_inode_key(&pid, node.inode);
+        let inode_key = keys::proj_inode_key(&pid, inc, node.inode);
         let inode_value = node.inode.to_be_bytes();
         node.name = invalid.clone();
         node.full_path = format!("/{invalid}");
@@ -1507,7 +1523,10 @@ fn mounted_path_legacy_invalid_export_fails_closed_but_can_be_unmounted() -> Res
     record.export_path = format!("/{}", "a".repeat(256));
     // The pre-fix mount accepted this export path; reproduce its catalog row.
     let key = keys::proj_meta_key(&pid);
-    let encoded = keys::encode_projection_ref(&record)?;
+    let encoded = keys::encode_catalog_record(&keys::ProjectionCatalogRecord {
+        record,
+        incarnation: 1,
+    })?;
     let store = pool.raw_store();
     let guard = store.begin_overlay_write_wait(crate::WRITE_WAIT)?;
     guard
@@ -1530,5 +1549,372 @@ fn mounted_path_legacy_invalid_export_fails_closed_but_can_be_unmounted() -> Res
             .entries
             .is_empty()
     );
+    Ok(())
+}
+
+#[test]
+fn remount_onto_retained_branch_isolates_overlay_state_and_preserves_unrelated_branch_data()
+-> Result<()> {
+    use crate::branch::{BranchOverlayView, BranchStore};
+    use contracts::branch::{BranchScope, CreateBranchReq};
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("remount-retained-branch.img");
+    let pid = ProjectionId::parse("shared-proj")?;
+    let sibling_pid = ProjectionId::parse("sibling-proj")?;
+    let branch_id = BranchId::parse("retained-branch")?;
+    let actor = ProjectionActor::new("alice", &[]);
+    let unrelated_key = b"app/unrelated/config";
+    let unrelated_val = b"keep-me-intact";
+
+    {
+        let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
+        let branches = BranchStore::new(pool.raw_store());
+        branches.create_branch(&CreateBranchReq {
+            branch_id: branch_id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Namespace("shared".into()),
+            as_of: None,
+        })?;
+
+        // Write unrelated KV data directly into the retained branch overlay.
+        let view = BranchOverlayView::open(pool.raw_store(), &branch_id, None)?;
+        view.write_batch(&[(unrelated_key.as_slice(), Some(unrelated_val.as_slice()))])?;
+
+        // Mount a sibling projection on the same branch and mutate it.
+        let sibling_span = prepare_span(&pool, DatasetId(91), 0x100, 0, b"sibling-base")?;
+        let proj = pool.projection_store();
+        proj.create_projection(&mount_spec(
+            sibling_pid.as_str(),
+            "/sibling",
+            ProjectionMode::CowBranchOverlay {
+                branch_id: branch_id.clone(),
+            },
+            false,
+            vec![entry("keep.txt", 12, vec![sibling_span])],
+        ))?;
+        let sib_file = proj.lookup(&sibling_pid, 1, "keep.txt", "alice", &[])?;
+        proj.write_overlay(&sibling_pid, sib_file.inode, 0, b"sibling-ovly", actor)?;
+
+        // Mount 1 of `pid` on the retained branch.
+        let old_a = prepare_span(&pool, DatasetId(91), 0x101, 0, b"old-a")?;
+        let old_b = prepare_span(&pool, DatasetId(91), 0x102, 0, b"old-b")?;
+        let old_sub = prepare_span(&pool, DatasetId(91), 0x103, 0, b"old-sub")?;
+        proj.create_projection(&mount_spec(
+            pid.as_str(),
+            "/shared",
+            ProjectionMode::CowBranchOverlay {
+                branch_id: branch_id.clone(),
+            },
+            false,
+            vec![
+                entry("a.txt", 5, vec![old_a]),
+                entry("b.txt", 5, vec![old_b]),
+                entry("dir/sub.txt", 7, vec![old_sub]),
+            ],
+        ))?;
+        let first_inc = proj.read_projection(&pid)?.1.incarnation;
+
+        // Mutate mount 1 in the branch overlay:
+        // - overwrite `a.txt` (inode 2) so branch overlay holds stale inode 2 data,
+        // - unlink `b.txt` (inode 3) so branch overlay holds tombstones for `b.txt` and inode 3,
+        // - create `extra.txt` so branch overlay holds an extra dentry/inode and advances next_inode.
+        let a_node = proj.lookup(&pid, 1, "a.txt", "alice", &[])?;
+        proj.write_overlay(&pid, a_node.inode, 0, b"MUTATED-A", actor)?;
+        proj.unlink_overlay(&pid, 1, "b.txt", "alice", &[])?;
+        let extra = proj.create_overlay_file(&pid, 1, "extra.txt", 0o644, "alice", &[])?;
+        proj.write_overlay(&pid, extra.inode, 0, b"stale-extra", actor)?;
+
+        // Unmount `pid` while retaining `branch_id`.
+        proj.delete_projection(&DeleteProjectionReq {
+            projection_id: pid.clone(),
+        })?;
+        proj.release_reclaimed_projection(&pid)?;
+
+        // Remount the same `pid` onto the retained branch with a different base tree that
+        // reuses inode 2 (`c.txt`) and inode 3 (`b.txt`, previously tombstoned).
+        let new_c = prepare_span(&pool, DatasetId(91), 0x201, 0, b"fresh-c")?;
+        let new_b = prepare_span(&pool, DatasetId(91), 0x202, 0, b"fresh-b")?;
+        proj.create_projection(&mount_spec(
+            pid.as_str(),
+            "/shared",
+            ProjectionMode::CowBranchOverlay {
+                branch_id: branch_id.clone(),
+            },
+            false,
+            vec![
+                entry("c.txt", 7, vec![new_c]),
+                entry("b.txt", 7, vec![new_b]),
+            ],
+        ))?;
+        let second_inc = proj.read_projection(&pid)?.1.incarnation;
+        assert_ne!(first_inc, second_inc);
+
+        // Fresh mount exposes ONLY its new tree (no stale `a.txt`, `extra.txt`, `dir`, or tombstones).
+        let names: Vec<String> = proj
+            .readdir(&pid, 1, "alice", &[])?
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, vec!["b.txt", "c.txt"]);
+
+        let c_node = proj.lookup(&pid, 1, "c.txt", "alice", &[])?;
+        let mut c_buf = Vec::new();
+        proj.read_range(&pid, c_node.inode, 0, 64, actor, &mut c_buf)?;
+        assert_eq!(c_buf, b"fresh-c");
+
+        let b_node = proj.lookup(&pid, 1, "b.txt", "alice", &[])?;
+        let mut b_buf = Vec::new();
+        proj.read_range(&pid, b_node.inode, 0, 64, actor, &mut b_buf)?;
+        assert_eq!(b_buf, b"fresh-b");
+
+        for stale in ["a.txt", "extra.txt", "dir"] {
+            assert!(matches!(
+                proj.lookup(&pid, 1, stale, "alice", &[]),
+                Err(Error::NotFound)
+            ));
+        }
+
+        // New overlay writes on mount 2 work cleanly in the isolated namespace.
+        let fresh_file = proj.create_overlay_file(&pid, 1, "mount2.txt", 0o644, "alice", &[])?;
+        proj.write_overlay(&pid, fresh_file.inode, 0, b"mount2-data", actor)?;
+
+        // Unrelated branch KV data and sibling projection remain completely intact.
+        assert_eq!(view.get(unrelated_key)?, Some(unrelated_val.to_vec()));
+        let mut sib_buf = Vec::new();
+        proj.read_range(&sibling_pid, sib_file.inode, 0, 64, actor, &mut sib_buf)?;
+        assert_eq!(sib_buf, b"sibling-ovly");
+    }
+
+    // Reopen from disk and confirm the remounted incarnation and unrelated branch data survive restart.
+    let reopened = Pool::open(std::slice::from_ref(&img), Limits::default())?;
+    let proj = reopened.projection_store();
+    let names: Vec<String> = proj
+        .readdir(&pid, 1, "alice", &[])?
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, vec!["b.txt", "c.txt", "mount2.txt"]);
+
+    let mount2 = proj.lookup(&pid, 1, "mount2.txt", "alice", &[])?;
+    let mut m2_buf = Vec::new();
+    proj.read_range(&pid, mount2.inode, 0, 64, actor, &mut m2_buf)?;
+    assert_eq!(m2_buf, b"mount2-data");
+
+    let view = BranchOverlayView::open(reopened.raw_store(), &branch_id, None)?;
+    assert_eq!(view.get(unrelated_key)?, Some(unrelated_val.to_vec()));
+    let sib_file = proj.lookup(&sibling_pid, 1, "keep.txt", "alice", &[])?;
+    let mut sib_buf = Vec::new();
+    proj.read_range(&sibling_pid, sib_file.inode, 0, 64, actor, &mut sib_buf)?;
+    assert_eq!(sib_buf, b"sibling-ovly");
+    Ok(())
+}
+
+#[test]
+fn remount_onto_child_branch_isolates_ancestor_overlay_state() -> Result<()> {
+    use crate::branch::{BranchOverlayView, BranchStore};
+    use contracts::branch::{BranchScope, CreateBranchReq};
+
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("remount-child-branch.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+    let pid = ProjectionId::parse("ancestor-proj")?;
+    let parent_branch = BranchId::parse("parent-b")?;
+    let child_branch = BranchId::parse("child-b")?;
+    let actor = ProjectionActor::new("alice", &[]);
+    let parent_kv_key = b"app/parent/state";
+    let parent_kv_val = b"inherited-value";
+
+    let branches = BranchStore::new(pool.raw_store());
+    branches.create_branch(&CreateBranchReq {
+        branch_id: parent_branch.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ancestor".into()),
+        as_of: None,
+    })?;
+    BranchOverlayView::open(pool.raw_store(), &parent_branch, None)?
+        .write_batch(&[(parent_kv_key.as_slice(), Some(parent_kv_val.as_slice()))])?;
+
+    let proj = pool.projection_store();
+    let old_a = prepare_span(&pool, DatasetId(92), 0x301, 0, b"old-a")?;
+    let old_b = prepare_span(&pool, DatasetId(92), 0x302, 0, b"old-b")?;
+    proj.create_projection(&mount_spec(
+        pid.as_str(),
+        "/ancestor",
+        ProjectionMode::CowBranchOverlay {
+            branch_id: parent_branch.clone(),
+        },
+        false,
+        vec![
+            entry("a.txt", 5, vec![old_a]),
+            entry("b.txt", 5, vec![old_b]),
+        ],
+    ))?;
+    let a_node = proj.lookup(&pid, 1, "a.txt", "alice", &[])?;
+    proj.write_overlay(&pid, a_node.inode, 0, b"stale-parent-a", actor)?;
+    proj.unlink_overlay(&pid, 1, "b.txt", "alice", &[])?;
+    proj.delete_projection(&DeleteProjectionReq {
+        projection_id: pid.clone(),
+    })?;
+
+    branches.create_branch(&CreateBranchReq {
+        branch_id: child_branch.clone(),
+        parent_branch: Some(parent_branch),
+        scope: BranchScope::Namespace("ancestor-child".into()),
+        as_of: None,
+    })?;
+
+    let new_c = prepare_span(&pool, DatasetId(92), 0x401, 0, b"child-c")?;
+    let new_b = prepare_span(&pool, DatasetId(92), 0x402, 0, b"child-b")?;
+    proj.create_projection(&mount_spec(
+        pid.as_str(),
+        "/ancestor",
+        ProjectionMode::CowBranchOverlay {
+            branch_id: child_branch.clone(),
+        },
+        false,
+        vec![
+            entry("c.txt", 7, vec![new_c]),
+            entry("b.txt", 7, vec![new_b]),
+        ],
+    ))?;
+
+    let names: Vec<String> = proj
+        .readdir(&pid, 1, "alice", &[])?
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, vec!["b.txt", "c.txt"]);
+
+    let b_node = proj.lookup(&pid, 1, "b.txt", "alice", &[])?;
+    let mut b_buf = Vec::new();
+    proj.read_range(&pid, b_node.inode, 0, 64, actor, &mut b_buf)?;
+    assert_eq!(b_buf, b"child-b");
+
+    let c_node = proj.lookup(&pid, 1, "c.txt", "alice", &[])?;
+    let mut c_buf = Vec::new();
+    proj.read_range(&pid, c_node.inode, 0, 64, actor, &mut c_buf)?;
+    assert_eq!(c_buf, b"child-c");
+
+    // Unrelated parent branch data remains visible through the child branch.
+    assert_eq!(
+        BranchOverlayView::open(pool.raw_store(), &child_branch, None)?.get(parent_kv_key)?,
+        Some(parent_kv_val.to_vec())
+    );
+    Ok(())
+}
+
+/// Rewrites every mount-incarnation inode key of `pid` into the pre-incarnation
+/// `<id>\0i<inode>` layout (or back), reproducing an incompatible persisted image.
+fn swap_projection_inode_layout(pool: &Pool, pid: &ProjectionId, to_legacy: bool) -> Result<usize> {
+    let store = pool.raw_store();
+    let snap = store.snapshot()?;
+    let inc = keys::decode_catalog_record(
+        snap.get(&keys::proj_meta_key(pid))?
+            .ok_or(Error::NotFound)?
+            .as_ref(),
+    )?
+    .incarnation;
+    let prefix = keys::proj_inode_prefix(pid);
+    let scan = snap.scan_prefix(&prefix, None, 128)?;
+    let mut moves = Vec::new();
+    for (key, value) in scan.entries.iter() {
+        let suffix = &key[prefix.len()..];
+        let inode = match (to_legacy, suffix.len()) {
+            (true, 25) if suffix[16] == b'i' => &suffix[17..],
+            (false, 9) if suffix[0] == b'i' => &suffix[1..],
+            _ => continue,
+        };
+        let inode = model::binary::read_u64_be(inode)?;
+        let mut legacy = prefix.clone();
+        legacy.push(b'i');
+        legacy.extend_from_slice(&inode.to_be_bytes());
+        let current = keys::proj_inode_key(pid, inc, inode);
+        let (from, to) = if to_legacy {
+            (current, legacy)
+        } else {
+            (legacy, current)
+        };
+        moves.push((from, to, value.to_vec()));
+    }
+    let mut ops = Vec::with_capacity(moves.len() * 2);
+    for (from, to, value) in &moves {
+        ops.push(volume::KvOp::Delete(from));
+        ops.push(volume::KvOp::Put(to, value));
+    }
+    let guard = store.begin_overlay_write_wait(crate::WRITE_WAIT)?;
+    guard
+        .commit_kv_ops(&ops, crate::WRITE_WAIT)
+        .map_err(volume::KvCommitFailure::into_error)?;
+    Ok(moves.len())
+}
+
+#[test]
+fn online_gc_refuses_pre_incarnation_projection_roots_without_reclaiming_data() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("legacy-roots.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+    let pid = ProjectionId::parse("legacy-roots")?;
+    let file_bytes = pattern_bytes(64 * 1024, 77);
+    let objects = pool.user_objects();
+    let obj = objects
+        .put_object(
+            DatasetId(1),
+            "legacy/data.bin",
+            &mut Cursor::new(&file_bytes),
+            ObjectCondition::Any,
+            &[],
+        )?
+        .into_info();
+    let ObjectReference::Blob(receipt) = obj.reference else {
+        panic!("expected blob reference")
+    };
+    let span = ProjectedChunkSpan::from_receipt(0, file_bytes.len() as u64, &receipt);
+    let proj = pool.projection_store();
+    proj.create_projection(&mount_spec(
+        pid.as_str(),
+        "/legacy-roots",
+        ProjectionMode::ReadOnly,
+        false,
+        vec![entry("data.bin", file_bytes.len(), vec![span])],
+    ))?;
+    let inode = proj.lookup(&pid, 1, "data.bin", "alice", &[])?.inode;
+    // The projection is now the only root keeping the object's data alive.
+    objects.delete_object(DatasetId(1), "legacy/data.bin", ObjectCondition::Any)?;
+
+    assert!(swap_projection_inode_layout(&pool, &pid, true)? >= 2);
+    let snap = pool.raw_store().snapshot()?;
+    assert!(matches!(
+        visit_projection_live_receipts(&snap, &mut |_| Ok(())),
+        Err(Error::Corruption(_))
+    ));
+    pool.raw_store().seal_active_data_segments()?;
+    assert!(matches!(
+        OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+            .run_once(OnlineGcRequest::default()),
+        Err(Error::Corruption(_))
+    ));
+
+    // GC refused before sweeping: restoring the current layout recovers every byte.
+    assert!(swap_projection_inode_layout(&pool, &pid, false)? >= 2);
+    let mut out = Vec::new();
+    proj.read_range(
+        &pid,
+        inode,
+        0,
+        file_bytes.len() as u64,
+        ProjectionActor::new("alice", &[]),
+        &mut out,
+    )?;
+    assert_eq!(out, file_bytes);
+    let gc = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+        .run_once(OnlineGcRequest::default())?;
+    assert!(gc.ran && gc.reclaimed_bytes == 0);
     Ok(())
 }

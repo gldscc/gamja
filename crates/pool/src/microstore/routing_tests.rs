@@ -781,7 +781,7 @@ fn backfill_skips_confirmed_reclaimed_projections_even_with_zero_spare_capacity(
     // Simulate an indeterminate create that staged an inode row over the reclaimed marker.
     owner.store.commit_kv_ops(
         &[volume::KvOp::Put(
-            &crate::projection::keys::proj_inode_key(&reclaimed_staged, 1),
+            &crate::projection::keys::proj_inode_key(&reclaimed_staged, 1, 1),
             b"staged-inode",
         )],
         routing::ROUTE_COMMIT_WAIT,

@@ -18,7 +18,8 @@ use model::{
 pub use contracts::storage::{PROJ_INODE_PREFIX, PROJ_PREFIX};
 
 const PROJ_REF_MAGIC: &[u8; 8] = &Magic::PoolProjectionRef.as_8();
-const PROJ_REF_VERSION: u16 = 1;
+const PROJ_REF_VERSION: u16 = 2;
+const INCARNATION_BYTES: usize = std::mem::size_of::<u128>();
 const SOURCE_S3_BUCKET: u8 = 0;
 const SOURCE_OCI_REPO_TAG: u8 = 1;
 const MODE_READ_ONLY: u8 = 0;
@@ -28,6 +29,14 @@ const MAX_PROJECTION_TOKEN_BYTES: usize = 256;
 const INODE_MAGIC: &[u8; 5] = &Magic::PoolProjectionInode.as_5();
 const KIND_DIR: u8 = 0;
 const KIND_FILE: u8 = 1;
+
+/// Durable catalog entry pairing the public [`ProjectionRef`] with the mount-unique
+/// incarnation that isolates each mount's inode and COW overlay namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectionCatalogRecord {
+    pub record: ProjectionRef,
+    pub incarnation: u128,
+}
 
 /// `\x82proj/<projection_id>`
 pub fn proj_meta_key(id: &ProjectionId) -> Vec<u8> {
@@ -51,33 +60,42 @@ pub fn proj_inode_prefix(id: &ProjectionId) -> Vec<u8> {
     proj_inode_prefix_bytes(id.as_bytes())
 }
 
-/// `\x82proj_inode/<projection_id>\0i<inode_u64_be>`
-pub fn proj_inode_key(id: &ProjectionId, inode: u64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(PROJ_INODE_PREFIX.len() + id.as_bytes().len() + 10);
+fn mount_key(id: &ProjectionId, incarnation: u128, tag: u8, extra: usize) -> Vec<u8> {
+    let mut key = Vec::with_capacity(
+        PROJ_INODE_PREFIX.len() + id.as_bytes().len() + 1 + INCARNATION_BYTES + 1 + extra,
+    );
     key.extend_from_slice(PROJ_INODE_PREFIX);
     key.extend_from_slice(id.as_bytes());
     key.push(0);
-    key.push(b'i');
+    key.extend_from_slice(&incarnation.to_be_bytes());
+    key.push(tag);
+    key
+}
+
+/// `\x82proj_inode/<projection_id>\0<incarnation_u128_be>i<inode_u64_be>`
+pub fn proj_inode_key(id: &ProjectionId, incarnation: u128, inode: u64) -> Vec<u8> {
+    let mut key = mount_key(id, incarnation, b'i', 8);
     key.extend_from_slice(&inode.to_be_bytes());
     key
 }
 
-/// `\x82proj_inode/<projection_id>\0d<parent_inode_u64_be>\0`
-pub fn proj_dentry_prefix(id: &ProjectionId, parent_inode: u64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(PROJ_INODE_PREFIX.len() + id.as_bytes().len() + 11);
-    key.extend_from_slice(PROJ_INODE_PREFIX);
-    key.extend_from_slice(id.as_bytes());
-    key.push(0);
-    key.push(b'd');
+/// `\x82proj_inode/<projection_id>\0<incarnation_u128_be>d<parent_inode_u64_be>\0`
+pub fn proj_dentry_prefix(id: &ProjectionId, incarnation: u128, parent_inode: u64) -> Vec<u8> {
+    let mut key = mount_key(id, incarnation, b'd', 9);
     key.extend_from_slice(&parent_inode.to_be_bytes());
     key.push(0);
     key
 }
 
-/// `\x82proj_inode/<projection_id>\0d<parent_inode_u64_be>\0<name>`
-pub fn proj_dentry_key(id: &ProjectionId, parent_inode: u64, name: &str) -> Result<Vec<u8>> {
+/// `\x82proj_inode/<projection_id>\0<incarnation_u128_be>d<parent_inode_u64_be>\0<name>`
+pub fn proj_dentry_key(
+    id: &ProjectionId,
+    incarnation: u128,
+    parent_inode: u64,
+    name: &str,
+) -> Result<Vec<u8>> {
     validate_entry_name(name)?;
-    let prefix = proj_dentry_prefix(id, parent_inode);
+    let prefix = proj_dentry_prefix(id, incarnation, parent_inode);
     let total = prefix
         .len()
         .checked_add(name.len())
@@ -91,47 +109,42 @@ pub fn proj_dentry_key(id: &ProjectionId, parent_inode: u64, name: &str) -> Resu
     Ok(key)
 }
 
-/// `\x82proj_inode/<projection_id>\0n`
-pub fn proj_next_inode_key(id: &ProjectionId) -> Vec<u8> {
-    let mut key = Vec::with_capacity(PROJ_INODE_PREFIX.len() + id.as_bytes().len() + 2);
-    key.extend_from_slice(PROJ_INODE_PREFIX);
-    key.extend_from_slice(id.as_bytes());
-    key.push(0);
-    key.push(b'n');
-    key
+/// `\x82proj_inode/<projection_id>\0<incarnation_u128_be>n`
+pub fn proj_next_inode_key(id: &ProjectionId, incarnation: u128) -> Vec<u8> {
+    mount_key(id, incarnation, b'n', 0)
 }
 
-/// `\x82proj_inode/<projection_id>\0r<inode_u64_be>\0`
-pub fn proj_overlay_receipt_prefix(id: &ProjectionId, inode: u64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(PROJ_INODE_PREFIX.len() + id.as_bytes().len() + 11);
-    key.extend_from_slice(PROJ_INODE_PREFIX);
-    key.extend_from_slice(id.as_bytes());
-    key.push(0);
-    key.push(b'r');
+/// `\x82proj_inode/<projection_id>\0<incarnation_u128_be>r<inode_u64_be>\0`
+pub fn proj_overlay_receipt_prefix(id: &ProjectionId, incarnation: u128, inode: u64) -> Vec<u8> {
+    let mut key = mount_key(id, incarnation, b'r', 9);
     key.extend_from_slice(&inode.to_be_bytes());
     key.push(0);
     key
 }
 
-/// `\x82proj_inode/<projection_id>\0r<inode_u64_be>\0<operation_id_u128_be>`
-pub fn proj_overlay_receipt_key(id: &ProjectionId, inode: u64, op_id: u128) -> Vec<u8> {
-    let mut key = Vec::with_capacity(PROJ_INODE_PREFIX.len() + id.as_bytes().len() + 27);
-    key.extend_from_slice(&proj_overlay_receipt_prefix(id, inode));
+/// `\x82proj_inode/<projection_id>\0<incarnation_u128_be>r<inode_u64_be>\0<operation_id_u128_be>`
+pub fn proj_overlay_receipt_key(
+    id: &ProjectionId,
+    incarnation: u128,
+    inode: u64,
+    op_id: u128,
+) -> Vec<u8> {
+    let mut key = mount_key(id, incarnation, b'r', 25);
+    key.extend_from_slice(&inode.to_be_bytes());
+    key.push(0);
     key.extend_from_slice(&op_id.to_be_bytes());
     key
 }
 
 /// Projection-owned durable receipt retirement intents, keyed by inode (including deleted inodes).
-/// `\x82proj_inode/<projection_id>\0c`
-pub(crate) fn proj_retirement_prefix(id: &ProjectionId) -> Vec<u8> {
-    let mut key = proj_inode_prefix(id);
-    key.push(b'c');
-    key
+/// `\x82proj_inode/<projection_id>\0<incarnation_u128_be>c`
+pub(crate) fn proj_retirement_prefix(id: &ProjectionId, incarnation: u128) -> Vec<u8> {
+    mount_key(id, incarnation, b'c', 0)
 }
 
-/// `\x82proj_inode/<projection_id>\0c<inode_u64_be>`: an empty value denotes pending retirement.
-pub(crate) fn proj_retirement_key(id: &ProjectionId, inode: u64) -> Vec<u8> {
-    let mut key = proj_retirement_prefix(id);
+/// `\x82proj_inode/<projection_id>\0<incarnation_u128_be>c<inode_u64_be>`: an empty value denotes pending retirement.
+pub(crate) fn proj_retirement_key(id: &ProjectionId, incarnation: u128, inode: u64) -> Vec<u8> {
+    let mut key = mount_key(id, incarnation, b'c', 8);
     key.extend_from_slice(&inode.to_be_bytes());
     key
 }
@@ -150,20 +163,42 @@ pub(crate) fn decode_overlay_receipt_operation(key: &[u8], prefix: &[u8]) -> Res
     model::binary::read_u128_be(suffix)
 }
 
-fn projection_record_suffix(key: &[u8]) -> Option<&[u8]> {
-    let rest = key.strip_prefix(PROJ_INODE_PREFIX)?;
-    let sep = rest.iter().position(|&b| b == 0)?;
-    Some(&rest[sep + 1..])
+/// Role of a persisted `\x82proj_inode/` record, derived from its mount-incarnation key layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectionRecordKey {
+    /// `<incarnation>i<inode>`: the receipt-reachability authority for GC.
+    Inode,
+    /// `<incarnation>r<inode>\0<operation>`: a receipt index row, never an independent root.
+    OverlayReceipt,
+    /// Dentry, inode allocator, or retirement intent rows; they carry no receipts.
+    Namespace,
 }
 
-/// Returns `true` if `key` encodes a `\x82proj_inode/<id>\0i<inode_u64_be>` record.
-pub fn is_inode_record_key(key: &[u8]) -> bool {
-    projection_record_suffix(key).is_some_and(|suffix| suffix.len() == 9 && suffix[0] == b'i')
-}
-
-pub(crate) fn is_overlay_receipt_record_key(key: &[u8]) -> bool {
-    projection_record_suffix(key)
-        .is_some_and(|suffix| suffix.len() == 26 && suffix[0] == b'r' && suffix[9] == 0)
+/// Classify a key for GC and history reachability.
+///
+/// Returns `Ok(None)` for keys outside `\x82proj_inode/`. Every key inside that keyspace must
+/// match the mount-incarnation layout exactly; anything else (including pre-incarnation
+/// records) is incompatible persisted storage and fails closed so GC can never silently omit
+/// projection roots and reclaim their data.
+pub(crate) fn classify_projection_record_key(key: &[u8]) -> Result<Option<ProjectionRecordKey>> {
+    let Some(rest) = key.strip_prefix(PROJ_INODE_PREFIX) else {
+        return Ok(None);
+    };
+    let incompatible =
+        || Error::Corruption("incompatible projection record key layout; refusing GC".into());
+    let sep = rest.iter().position(|&b| b == 0).ok_or_else(incompatible)?;
+    let suffix = rest[sep + 1..]
+        .get(INCARNATION_BYTES..)
+        .ok_or_else(incompatible)?;
+    let (&tag, body) = suffix.split_first().ok_or_else(incompatible)?;
+    let kind = match (tag, body.len()) {
+        (b'i', 8) => ProjectionRecordKey::Inode,
+        (b'r', 25) if body[8] == 0 => ProjectionRecordKey::OverlayReceipt,
+        (b'd', len) if len > 9 && body[8] == 0 => ProjectionRecordKey::Namespace,
+        (b'n', 0) | (b'c', 8) => ProjectionRecordKey::Namespace,
+        _ => return Err(incompatible()),
+    };
+    Ok(Some(kind))
 }
 
 /// The inode span list is the reachability authority for projection overlay receipts.
@@ -210,7 +245,13 @@ fn read_str_list(r: &mut BinaryReader<'_>, field: &'static str) -> Result<Vec<St
     Ok(out)
 }
 
-pub fn encode_projection_ref(record: &ProjectionRef) -> Result<Vec<u8>> {
+pub(crate) fn encode_catalog_record(entry: &ProjectionCatalogRecord) -> Result<Vec<u8>> {
+    if entry.incarnation == 0 {
+        return Err(Error::InvalidArgument(
+            "projection mount incarnation must be non-zero".into(),
+        ));
+    }
+    let record = &entry.record;
     let encoded = seal_versioned_frame(PROJ_REF_MAGIC, PROJ_REF_VERSION, Endian::Big, 256, |w| {
         w.write_str_u16(
             record.projection_id.as_str(),
@@ -276,6 +317,7 @@ pub fn encode_projection_ref(record: &ProjectionRef) -> Result<Vec<u8>> {
         w.write_u64_be(record.total_bytes);
         w.write_u64_be(record.copied_bytes);
         w.write_u64_be(record.created_at_ms);
+        w.write_u128_be(entry.incarnation);
         Ok(())
     })?;
     if encoded.len() > volume::tree::MAX_VALUE_BYTES {
@@ -286,7 +328,7 @@ pub fn encode_projection_ref(record: &ProjectionRef) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
-pub fn decode_projection_ref(bytes: &[u8]) -> Result<ProjectionRef> {
+pub(crate) fn decode_catalog_record(bytes: &[u8]) -> Result<ProjectionCatalogRecord> {
     let mut r = open_sealed_frame(
         bytes,
         PROJ_REF_MAGIC,
@@ -371,18 +413,27 @@ pub fn decode_projection_ref(bytes: &[u8]) -> Result<ProjectionRef> {
     let total_bytes = r.read_u64_be()?;
     let copied_bytes = r.read_u64_be()?;
     let created_at_ms = r.read_u64_be()?;
+    let incarnation = r.read_u128_be()?;
+    if incarnation == 0 {
+        return Err(Error::Corruption(
+            "corrupt projection catalog record: zero mount incarnation".into(),
+        ));
+    }
     r.finish()?;
-    Ok(ProjectionRef {
-        projection_id,
-        export_path,
-        source,
-        mode,
-        rbac,
-        file_count,
-        dir_count,
-        total_bytes,
-        copied_bytes,
-        created_at_ms,
+    Ok(ProjectionCatalogRecord {
+        record: ProjectionRef {
+            projection_id,
+            export_path,
+            source,
+            mode,
+            rbac,
+            file_count,
+            dir_count,
+            total_bytes,
+            copied_bytes,
+            created_at_ms,
+        },
+        incarnation,
     })
 }
 
@@ -520,22 +571,26 @@ mod tests {
     #[test]
     fn projection_keys_keep_persisted_bytes_and_replicated_admission() -> Result<()> {
         let id = ProjectionId::parse("p1")?;
+        let inc = 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20;
         let inode = 0x0102_0304_0506_0708;
         let op_id = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
         let persisted: [(Vec<u8>, &[u8]); 5] = [
             (proj_meta_key(&id), b"\x82proj/p1"),
             (
-                proj_inode_key(&id, inode),
-                b"\x82proj_inode/p1\0i\x01\x02\x03\x04\x05\x06\x07\x08",
+                proj_inode_key(&id, inc, inode),
+                b"\x82proj_inode/p1\0\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20i\x01\x02\x03\x04\x05\x06\x07\x08",
             ),
             (
-                proj_dentry_key(&id, inode, "file")?,
-                b"\x82proj_inode/p1\0d\x01\x02\x03\x04\x05\x06\x07\x08\0file",
+                proj_dentry_key(&id, inc, inode, "file")?,
+                b"\x82proj_inode/p1\0\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20d\x01\x02\x03\x04\x05\x06\x07\x08\0file",
             ),
-            (proj_next_inode_key(&id), b"\x82proj_inode/p1\0n"),
             (
-                proj_overlay_receipt_key(&id, inode, op_id),
-                b"\x82proj_inode/p1\0r\x01\x02\x03\x04\x05\x06\x07\x08\0\
+                proj_next_inode_key(&id, inc),
+                b"\x82proj_inode/p1\0\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20n",
+            ),
+            (
+                proj_overlay_receipt_key(&id, inc, inode, op_id),
+                b"\x82proj_inode/p1\0\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20r\x01\x02\x03\x04\x05\x06\x07\x08\0\
                   \x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10",
             ),
         ];
@@ -543,14 +598,28 @@ mod tests {
             assert_eq!(key.as_slice(), *expected);
         }
 
+        let kinds = persisted
+            .iter()
+            .map(|(key, _)| classify_projection_record_key(key))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(kinds[0], None);
+        assert_eq!(kinds[1], Some(ProjectionRecordKey::Inode));
+        assert_eq!(kinds[2], Some(ProjectionRecordKey::Namespace));
+        assert_eq!(kinds[3], Some(ProjectionRecordKey::Namespace));
+        assert_eq!(kinds[4], Some(ProjectionRecordKey::OverlayReceipt));
+        assert_eq!(
+            classify_projection_record_key(&proj_retirement_key(&id, inc, inode))?,
+            Some(ProjectionRecordKey::Namespace)
+        );
+
         assert_eq!(proj_inode_prefix(&id), b"\x82proj_inode/p1\0");
         assert_eq!(
-            proj_dentry_prefix(&id, inode),
-            b"\x82proj_inode/p1\0d\x01\x02\x03\x04\x05\x06\x07\x08\0",
+            proj_dentry_prefix(&id, inc, inode),
+            b"\x82proj_inode/p1\0\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20d\x01\x02\x03\x04\x05\x06\x07\x08\0",
         );
         assert_eq!(
-            proj_overlay_receipt_prefix(&id, inode),
-            b"\x82proj_inode/p1\0r\x01\x02\x03\x04\x05\x06\x07\x08\0",
+            proj_overlay_receipt_prefix(&id, inc, inode),
+            b"\x82proj_inode/p1\0\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f\x20r\x01\x02\x03\x04\x05\x06\x07\x08\0",
         );
 
         let ops = persisted
@@ -572,5 +641,26 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn pre_incarnation_projection_keys_fail_closed() {
+        // Pre-incarnation layouts: `<id>\0i<inode>`, `<id>\0n`, `<id>\0r<inode>\0<op>`.
+        let legacy: [&[u8]; 4] = [
+            b"\x82proj_inode/p1\0i\x01\x02\x03\x04\x05\x06\x07\x08",
+            b"\x82proj_inode/p1\0n",
+            b"\x82proj_inode/p1\0r\x01\x02\x03\x04\x05\x06\x07\x08\0\
+              \x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10",
+            b"\x82proj_inode/p1",
+        ];
+        for key in legacy {
+            assert!(
+                matches!(
+                    classify_projection_record_key(key),
+                    Err(Error::Corruption(_))
+                ),
+                "{key:?}"
+            );
+        }
     }
 }

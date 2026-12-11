@@ -89,8 +89,9 @@ mod tests {
                 entries: entries.clone(),
             }))
         };
-        let ro_ref =
-            proj.create_projection(&spec("ro-reader-test", "/ro", ProjectionMode::ReadOnly)?)?;
+        let ro_id = ProjectionId::parse("ro-reader-test")?;
+        proj.create_projection(&spec(ro_id.as_str(), "/ro", ProjectionMode::ReadOnly)?)?;
+        let (_, ro_ref, _) = proj.read_projection(&ro_id)?;
         let ro_dir = lookup_child(store.snapshot()?, &ro_ref, 1, "dir")?;
         assert_eq!(ro_dir.kind, ProjectedInodeKind::Directory);
         let all_ro = list_dir(store.snapshot()?, &ro_ref, ro_dir.inode)?;
@@ -125,13 +126,15 @@ mod tests {
             (100, false, total_files - 100, true, 0)
         );
 
-        let cow_ref = proj.create_projection(&spec(
-            "cow-reader-test",
+        let cow_id = ProjectionId::parse("cow-reader-test")?;
+        proj.create_projection(&spec(
+            cow_id.as_str(),
             "/cow",
             ProjectionMode::CowBranchOverlay {
                 branch_id: BranchId::parse("proj-overlay-b1")?,
             },
         )?)?;
+        let (_, cow_ref, _) = proj.read_projection(&cow_id)?;
         let cow_dir = lookup_child(store.snapshot()?, &cow_ref, 1, "dir")?;
         let durability: std::sync::Arc<dyn contracts::storage::KvDurabilityPort> =
             std::sync::Arc::new(contracts::storage::NoopKvDurabilityPort);
@@ -194,8 +197,9 @@ mod tests {
         )?;
         let (proj, store) = (pool.projection_store(), pool.raw_store());
         let file_name = |i| format!("file-{i:016x}.txt");
-        let record = proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-            projection_id: ProjectionId::parse("merged-scan-limit")?,
+        let pid = ProjectionId::parse("merged-scan-limit")?;
+        proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+            projection_id: pid.clone(),
             export_path: "/cow".into(),
             source: ProjectionSource::S3Bucket {
                 bucket: "b".into(),
@@ -213,6 +217,7 @@ mod tests {
                 })
                 .collect(),
         }))?;
+        let (_, record, _) = proj.read_projection(&pid)?;
 
         let exact = list_dir_page(
             store.snapshot()?,

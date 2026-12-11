@@ -51,14 +51,24 @@ fn cow_projection_req(id: &str, branch: &str) -> Result<CreateProjectionReq> {
     }))
 }
 
+fn mount_incarnation(pool: &Pool, projection_id: &ProjectionId) -> Result<u128> {
+    let raw = pool
+        .raw_store()
+        .snapshot()?
+        .get(&keys::proj_meta_key(projection_id))?
+        .ok_or(Error::NotFound)?;
+    Ok(keys::decode_catalog_record(raw.as_ref())?.incarnation)
+}
+
 fn live_overlay_receipt_ops(
     pool: &Pool,
     branch_id: &BranchId,
     projection_id: &ProjectionId,
     inode_id: u64,
 ) -> Result<Vec<u128>> {
+    let inc = mount_incarnation(pool, projection_id)?;
     let view = BranchOverlayView::open(pool.raw_store(), branch_id, None)?;
-    let prefix = keys::proj_overlay_receipt_prefix(projection_id, inode_id);
+    let prefix = keys::proj_overlay_receipt_prefix(projection_id, inc, inode_id);
     let rows = view.scan_merged(&prefix, None, 1024)?;
     let mut ops = Vec::new();
     for (key, _) in rows {
@@ -520,9 +530,10 @@ fn assert_interrupted_retirement(kind: RetirementKind) -> Result<()> {
         }
         assert_eq!(bridge.committed.load(Ordering::SeqCst), 1);
 
+        let inc = mount_incarnation(&pool, &pid)?;
         let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
         assert_eq!(
-            view.get(&keys::proj_retirement_key(&pid, inode))?,
+            view.get(&keys::proj_retirement_key(&pid, inc, inode))?,
             Some(vec![])
         );
         let remaining = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?;
@@ -559,8 +570,12 @@ fn assert_interrupted_retirement(kind: RetirementKind) -> Result<()> {
     }
     let proj = pool.projection_store();
     proj.get_projection(&pid)?; // Reopen the projection; no retry by the former entry name.
+    let inc = mount_incarnation(&pool, &pid)?;
     let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
-    assert_eq!(view.get(&keys::proj_retirement_key(&pid, inode))?, None);
+    assert_eq!(
+        view.get(&keys::proj_retirement_key(&pid, inc, inode))?,
+        None
+    );
     let remaining: HashSet<_> = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?
         .into_iter()
         .collect();
@@ -635,14 +650,15 @@ fn child_history_cleanup_obeys_actual_write_bytes_and_transfer_limits() -> Resul
                 )?;
             }
             historical = live_overlay_receipt_ops(&pool, &parent, &pid, inode)?;
+            let inc = mount_incarnation(&pool, &pid)?;
             let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
-            let ikey = keys::proj_inode_key(&pid, inode);
+            let ikey = keys::proj_inode_key(&pid, inc, inode);
             let node = keys::decode_inode(&view.get(&ikey)?.ok_or(Error::NotFound)?)?;
             // Vary pre-image sizes without changing the live spans or operation count.
             // Every receipt fits alone; retiring all 12 with child history cannot fit CAP.
             for (i, receipt) in keys::inode_receipts(&node).enumerate() {
                 let receipt = receipt?;
-                let key = keys::proj_overlay_receipt_key(&pid, inode, receipt.operation_id.0);
+                let key = keys::proj_overlay_receipt_key(&pid, inc, inode, receipt.operation_id.0);
                 view.put_receipt(&key, &receipt, &vec![0xA5; 18 * 1024 + i * 1024])?;
             }
             BranchStore::new(pool.raw_store()).create_branch(&CreateBranchReq {
@@ -685,8 +701,12 @@ fn child_history_cleanup_obeys_actual_write_bytes_and_transfer_limits() -> Resul
         roots.insert(parent_ops[0]);
         assert_eq!(branch_gc_root_ops(&pool)?, roots);
         assert_eq!(read_all(&pool, &pid, inode, data.len() as u64)?, data);
+        let inc = mount_incarnation(&pool, &pid)?;
         let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
-        assert_eq!(view.get(&keys::proj_retirement_key(&pid, inode))?, None);
+        assert_eq!(
+            view.get(&keys::proj_retirement_key(&pid, inc, inode))?,
+            None
+        );
     }
     Ok(())
 }
@@ -794,9 +814,10 @@ fn exact_fixed_batch_op_cap_with_child_history_publishes_and_resumes_cleanup() -
             interrupted.lookup(&pid, ROOT_INODE, "target.bin", "alice", &[]),
             Err(Error::NotFound)
         ));
+        let inc = mount_incarnation(&pool, &pid)?;
         let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
         assert_eq!(
-            view.get(&keys::proj_retirement_key(&pid, unlink_inode))?,
+            view.get(&keys::proj_retirement_key(&pid, inc, unlink_inode))?,
             Some(vec![])
         );
         assert_eq!(
@@ -808,9 +829,10 @@ fn exact_fixed_batch_op_cap_with_child_history_publishes_and_resumes_cleanup() -
     let pool = Pool::open(std::slice::from_ref(&image), exact_limits)?;
     let proj = pool.projection_store();
     proj.get_projection(&pid)?;
+    let inc = mount_incarnation(&pool, &pid)?;
     let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
     assert_eq!(
-        view.get(&keys::proj_retirement_key(&pid, unlink_inode))?,
+        view.get(&keys::proj_retirement_key(&pid, inc, unlink_inode))?,
         None
     );
     assert!(live_overlay_receipt_ops(&pool, &parent, &pid, unlink_inode)?.is_empty());
@@ -917,9 +939,10 @@ fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> 
                 interrupted.lookup(&pid, ROOT_INODE, "target", "alice", &[]),
                 Err(Error::NotFound)
             ));
+            let inc = mount_incarnation(&pool, &pid)?;
             let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
             assert_eq!(
-                view.get(&keys::proj_retirement_key(&pid, target_inode))?,
+                view.get(&keys::proj_retirement_key(&pid, inc, target_inode))?,
                 Some(vec![])
             );
             assert_eq!(
@@ -936,9 +959,10 @@ fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> 
         pool.projection_store()
             .with_durability(resume_bridge)
             .get_projection(&pid)?;
+        let inc = mount_incarnation(&pool, &pid)?;
         let view = BranchOverlayView::open(pool.raw_store(), &parent, None)?;
         assert_eq!(
-            view.get(&keys::proj_retirement_key(&pid, target_inode))?,
+            view.get(&keys::proj_retirement_key(&pid, inc, target_inode))?,
             None
         );
         assert!(live_overlay_receipt_ops(&pool, &parent, &pid, target_inode)?.is_empty());
@@ -949,5 +973,56 @@ fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> 
         let expected_roots: HashSet<u128> = probe_hist.into_iter().chain(target_hist).collect();
         assert_eq!(branch_gc_root_ops(&pool)?, expected_roots);
     }
+    Ok(())
+}
+
+#[test]
+fn branch_history_gc_refuses_pre_incarnation_projection_inode_roots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("legacy-branch.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+    let proj = pool.projection_store();
+    let pid = ProjectionId::parse("legacy-branch")?;
+    let branch = BranchId::parse("legacy-b")?;
+    proj.create_projection(&cow_projection_req(pid.as_str(), branch.as_str())?)?;
+    let inode = proj
+        .create_overlay_file(&pid, ROOT_INODE, "data.bin", 0o644, "alice", &[])?
+        .inode;
+    proj.write_overlay(
+        &pid,
+        inode,
+        0,
+        b"legacy-root-data",
+        ProjectionActor::new("alice", &[]),
+    )?;
+    let live_op = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?[0];
+    assert!(branch_gc_root_ops(&pool)?.contains(&live_op));
+
+    // Reproduce a pre-incarnation `<id>\0i<inode>` overlay row holding the receipt root.
+    let inc = mount_incarnation(&pool, &pid)?;
+    let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
+    let current = keys::proj_inode_key(&pid, inc, inode);
+    let value = view.get(&current)?.ok_or(Error::NotFound)?;
+    let mut legacy = keys::proj_inode_prefix(&pid);
+    legacy.push(b'i');
+    legacy.extend_from_slice(&inode.to_be_bytes());
+    view.write_batch(&[
+        (current.as_slice(), None),
+        (legacy.as_slice(), Some(value.as_slice())),
+    ])?;
+
+    assert!(matches!(
+        branch_gc_root_ops(&pool),
+        Err(Error::Corruption(_))
+    ));
+    pool.raw_store().seal_active_data_segments()?;
+    assert!(matches!(
+        crate::gc::OnlineGcEngine::for_pool(&pool, crate::gc::OnlineGcConfig::default())?
+            .run_once(contracts::agent::OnlineGcRequest::default()),
+        Err(Error::Corruption(_))
+    ));
     Ok(())
 }
