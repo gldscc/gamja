@@ -88,18 +88,25 @@ export function UserTablesView({
     [tables, selectedTableName],
   );
 
+  const parsedAsOf = React.useMemo(() => parseAsOfMs(asOfInput), [asOfInput]);
+
   const branchRequestOptions = React.useMemo(() => {
-    const asOfMs = parseAsOfMs(asOfInput);
+    const asOfMs = parsedAsOf.kind === 'valid' ? parsedAsOf.value : undefined;
     const hasBranch = Boolean(selectedBranch && selectedBranch !== 'main');
-    if (!hasBranch && !asOfMs) return undefined;
+    if (!hasBranch && asOfMs === undefined) return undefined;
     return {
       ...(hasBranch ? { branchName: selectedBranch } : {}),
-      ...(asOfMs ? { asOfMs } : {}),
+      ...(asOfMs !== undefined ? { asOfMs } : {}),
     };
-  }, [selectedBranch, asOfInput]);
+  }, [selectedBranch, parsedAsOf]);
 
   const loadItems = React.useCallback(
     async (tableName: string, mode: 'scan' | 'query' | 'get', pk: string, sk: string) => {
+      if (parsedAsOf.kind === 'invalid') {
+        itemsReq.invalidate();
+        setItemsLoading(false);
+        return;
+      }
       setItemsLoading(true);
       await itemsReq.run(
         () =>
@@ -127,7 +134,7 @@ export function UserTablesView({
         () => setItemsLoading(false),
       );
     },
-    [branchRequestOptions, csrfToken, itemsReq, toast, locale],
+    [branchRequestOptions, csrfToken, itemsReq, parsedAsOf, toast, locale],
   );
 
   React.useEffect(() => {

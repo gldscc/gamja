@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { FormField } from '@/components/shared/FormField';
 import { Button } from '@/components/ui/button';
 import {
@@ -43,9 +44,12 @@ export function BranchCreateDialog({
   const [scopeKind, setScopeKind] = React.useState<BranchScopeKind>(defaultScopeKind);
   const [scopeTarget, setScopeTarget] = React.useState('');
   const [asOfRaw, setAsOfRaw] = React.useState('');
+  const parsedAsOf = parseAsOfMs(asOfRaw);
+  const asOfError = parsedAsOf.kind === 'invalid' ? parsedAsOf.message : null;
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
+    if (parsedAsOf.kind === 'invalid') return;
     const ok = await onSubmit({
       branchId,
       parentBranch,
@@ -127,8 +131,15 @@ export function BranchCreateDialog({
                 value={asOfRaw}
                 onChange={(e) => setAsOfRaw(e.target.value)}
                 placeholder={t('branches.as_of_placeholder')}
+                aria-label={t('branches.as_of')}
+                aria-invalid={asOfError !== null}
                 className="font-code text-xs tabular-nums"
               />
+              {asOfError && (
+                <p role="alert" className="text-xs text-danger-strong">
+                  {asOfError}
+                </p>
+              )}
             </FormField>
           </div>
 
@@ -139,7 +150,7 @@ export function BranchCreateDialog({
             <Button
               type="submit"
               variant="primary"
-              disabled={busy || !branchId.trim() || !scopeTarget.trim()}
+              disabled={busy || !branchId.trim() || !scopeTarget.trim() || asOfError !== null}
             >
               {t('user.create')}
             </Button>

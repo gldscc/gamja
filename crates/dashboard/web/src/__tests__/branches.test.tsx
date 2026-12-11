@@ -1,7 +1,8 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BranchPanel } from '@/components/admin/BranchPanel';
+import { BranchTimeTravelBar, parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
@@ -734,5 +735,216 @@ describe('Console Branch & Time-Travel UI (Admin DataView + User Space)', () => 
         expect.objectContaining({ branchName: 'exp/rag-v2' }),
       ),
     );
+  });
+});
+
+describe('Branch as-of validation and creation', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('parseAsOfMs distinguishes absent, valid positive safe integers, and invalid inputs', () => {
+    expect(parseAsOfMs('')).toEqual({ kind: 'absent' });
+    expect(parseAsOfMs('   \t ')).toEqual({ kind: 'absent' });
+
+    expect(parseAsOfMs('1')).toEqual({ kind: 'valid', value: 1 });
+    expect(parseAsOfMs(' 1700000000500 ')).toEqual({ kind: 'valid', value: 1_700_000_000_500 });
+    expect(parseAsOfMs(String(Number.MAX_SAFE_INTEGER))).toEqual({
+      kind: 'valid',
+      value: Number.MAX_SAFE_INTEGER,
+    });
+
+    for (const invalid of [
+      '2026-01-01',
+      'yesterday',
+      '0',
+      '-1',
+      '+1700000000500',
+      '1700000000.5',
+      '1e12',
+      '0x10',
+      'NaN',
+      'Infinity',
+      '9007199254740992',
+    ]) {
+      const parsed = parseAsOfMs(invalid);
+      expect(parsed.kind, `expected "${invalid}" to be invalid`).toBe('invalid');
+      if (parsed.kind === 'invalid') {
+        expect(parsed.message).toMatch(/positive integer/i);
+      }
+    }
+  });
+
+  it('Admin creation rejects malformed as-of text and distinguishes blank vs valid timestamps', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.listAdminBranches).mockResolvedValue([]);
+    vi.mocked(api.createAdminBranch).mockResolvedValue(SAMPLE_BRANCH);
+
+    wrap(<BranchPanel csrfToken="csrf-admin" />);
+    await screen.findByText('No COW branches created.');
+
+    // Malformed nonnumeric text blocks submission and explains why
+    await user.click(screen.getByRole('button', { name: 'New branch' }));
+    let dlg = await screen.findByRole('dialog');
+    await user.type(within(dlg).getByPlaceholderText('exp/rag-v2'), 'exp/bad-ts');
+    await user.type(within(dlg).getByPlaceholderText('docs_rag'), 'docs_rag');
+    const asOfInput = within(dlg).getByLabelText('As-Of (ms)');
+    await user.type(asOfInput, '2026-01-01');
+
+    expect(asOfInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(dlg).getByRole('alert')).toHaveTextContent(/positive integer/i);
+    expect(within(dlg).getByRole('button', { name: 'Create' })).toBeDisabled();
+
+    fireEvent.submit(dlg.querySelector('form')!);
+    expect(api.createAdminBranch).not.toHaveBeenCalled();
+
+    // Clearing to blank intentionally omits as_of
+    await user.clear(asOfInput);
+    await user.type(asOfInput, '   ');
+    expect(within(dlg).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(dlg).getByRole('button', { name: 'Create' })).toBeEnabled();
+    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => expect(api.createAdminBranch).toHaveBeenCalledTimes(1));
+    const [blankReq] = vi.mocked(api.createAdminBranch).mock.calls[0];
+    expect(blankReq).toEqual({
+      branch_id: 'exp/bad-ts',
+      scope: { kind: 'table', target: 'docs_rag' },
+    });
+    expect(blankReq).not.toHaveProperty('as_of');
+
+    // Valid positive safe-integer timestamp serializes as_of
+    await user.click(screen.getByRole('button', { name: 'New branch' }));
+    dlg = await screen.findByRole('dialog');
+    await user.type(within(dlg).getByPlaceholderText('exp/rag-v2'), 'exp/pit-ts');
+    await user.type(within(dlg).getByPlaceholderText('docs_rag'), 'docs_rag');
+    await user.type(within(dlg).getByLabelText('As-Of (ms)'), '1700000000500');
+    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => expect(api.createAdminBranch).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.createAdminBranch).mock.calls[1][0]).toEqual({
+      branch_id: 'exp/pit-ts',
+      scope: { kind: 'table', target: 'docs_rag' },
+      as_of: { kind: 'timestamp_ms', value: 1_700_000_000_500 },
+    });
+  });
+
+  it('User creation rejects malformed as-of text and distinguishes blank vs valid timestamps', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.listUserBranches).mockResolvedValue([]);
+    vi.mocked(api.createUserBranch).mockImplementation(async (req) => ({
+      ...SAMPLE_BRANCH,
+      branch_id: req.branch_id,
+      scope: req.scope,
+    }));
+
+    wrap(
+      <BranchTimeTravelBar
+        csrfToken="csrf-user"
+        locale="en"
+        scope={{ kind: 'bucket', target: 'ml-data' }}
+        selectedBranch="main"
+        onSelectBranch={vi.fn()}
+        asOfInput=""
+        onAsOfInputChange={vi.fn()}
+      />,
+    );
+
+    // Malformed nonnumeric text blocks submission and explains why
+    await user.click(screen.getByRole('button', { name: 'New branch' }));
+    let dlg = await screen.findByRole('dialog');
+    await user.type(within(dlg).getByPlaceholderText('exp/feature-1'), 'exp/user-bad');
+    const asOfInput = within(dlg).getByLabelText('As-Of (ms)');
+    await user.type(asOfInput, '2026-01-01');
+
+    expect(asOfInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(dlg).getByRole('alert')).toHaveTextContent(/positive integer/i);
+    expect(within(dlg).getByRole('button', { name: 'Create' })).toBeDisabled();
+
+    fireEvent.submit(dlg.querySelector('form')!);
+    expect(api.createUserBranch).not.toHaveBeenCalled();
+
+    // Clearing to blank intentionally omits as_of
+    await user.clear(asOfInput);
+    expect(within(dlg).queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => expect(api.createUserBranch).toHaveBeenCalledTimes(1));
+    const [blankReq] = vi.mocked(api.createUserBranch).mock.calls[0];
+    expect(blankReq).toEqual({
+      branch_id: 'exp/user-bad',
+      scope: { kind: 'bucket', target: 'ml-data' },
+    });
+    expect(blankReq).not.toHaveProperty('as_of');
+
+    // Valid positive safe-integer timestamp serializes as_of
+    await user.click(screen.getByRole('button', { name: 'New branch' }));
+    dlg = await screen.findByRole('dialog');
+    await user.type(within(dlg).getByPlaceholderText('exp/feature-1'), 'exp/user-pit');
+    await user.type(within(dlg).getByLabelText('As-Of (ms)'), '1700000000500');
+    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => expect(api.createUserBranch).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.createUserBranch).mock.calls[1][0]).toEqual({
+      branch_id: 'exp/user-pit',
+      scope: { kind: 'bucket', target: 'ml-data' },
+      as_of: { kind: 'timestamp_ms', value: 1_700_000_000_500 },
+    });
+  });
+
+  it('User BucketsView and UserTablesView do not silently query latest on malformed as-of text', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getCatalog).mockResolvedValue({
+      buckets: ['ml-data'],
+      prefixes: [],
+      objects: [{ key: 'weights.bin', size: 512, modified_unix_seconds: 1_700_000_000, version: 'v1' }],
+    });
+    vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
+    vi.mocked(api.getBucketQuotaIlmSummary).mockResolvedValue({ bucket: 'ml-data', ilm_rules: [] });
+    vi.mocked(api.listUserBranches).mockResolvedValue([]);
+
+    const bucketRender = wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket="ml-data"
+        onSelectBucket={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText('weights.bin')).toBeInTheDocument();
+    const callsAfterMount = vi.mocked(api.getCatalog).mock.calls.length;
+
+    const bucketAsOf = screen.getByLabelText('As-Of timestamp ms');
+    await user.type(bucketAsOf, 'not-a-date');
+    expect(bucketAsOf).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toHaveTextContent(/positive integer/i);
+    expect(vi.mocked(api.getCatalog).mock.calls.length).toBe(callsAfterMount);
+    bucketRender.unmount();
+
+    vi.mocked(api.getUserTables).mockResolvedValue({ tables: [SAMPLE_TABLE], can_create: true });
+    vi.mocked(api.getUserEndpoints).mockResolvedValue({ table: 'https://table.gamja.local' });
+    vi.mocked(api.queryUserTableItems).mockResolvedValue({
+      items: [{ pk: 'doc#1', sk: 'v1' }],
+      count: 1,
+      next_cursor: null,
+    });
+
+    wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName="docs_rag"
+        onSelectTableName={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText('doc#1 / v1')).toBeInTheDocument();
+    const tableCallsAfterMount = vi.mocked(api.queryUserTableItems).mock.calls.length;
+
+    const tableAsOf = screen.getByLabelText('As-Of timestamp ms');
+    await user.type(tableAsOf, 'not-a-date');
+    expect(tableAsOf).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toHaveTextContent(/positive integer/i);
+    expect(vi.mocked(api.queryUserTableItems).mock.calls.length).toBe(tableCallsAfterMount);
   });
 });

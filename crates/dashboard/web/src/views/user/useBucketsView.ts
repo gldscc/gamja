@@ -108,10 +108,15 @@ export function useBucketsView({
 
   const loadObjects = React.useCallback(
     async (bucket: string, targetPrefix: string, branch = selectedBranch, asOfRaw = asOfInput) => {
+      const parsedAsOf = parseAsOfMs(asOfRaw);
+      if (parsedAsOf.kind === 'invalid') {
+        objectsReq.invalidate();
+        setLoadingObjects(false);
+        return;
+      }
       const token = objectsReq.begin();
       setLoadingObjects(true);
       try {
-        const asOfMs = parseAsOfMs(asOfRaw);
         const res = await getCatalog(
           {
             bucket,
@@ -123,7 +128,7 @@ export function useBucketsView({
           {
             csrf: csrfToken,
             ...(branch && branch !== 'main' ? { branchName: branch } : {}),
-            ...(asOfMs ? { asOfMs } : {}),
+            ...(parsedAsOf.kind === 'valid' ? { asOfMs: parsedAsOf.value } : {}),
           },
         );
         if (!objectsReq.isCurrent(token)) return;
