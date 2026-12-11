@@ -2,13 +2,13 @@
 
 #![forbid(unsafe_code)]
 
-use super::{ByteCursor, write_f32_slice};
+use super::{read_f32_vec, write_f32_slice};
 use crate::{
     DistanceMetric, Error, QuantizerKind, RawEncoding, Result,
     spfresh::{CentroidDirectory, DIRECTORY_MAGIC, DirEntry, NlistTarget, SpfreshConfig},
 };
 use model::{
-    binary::{read_u16_le, seal_blake3_frame_with, verify_blake3_frame},
+    binary::{ByteCursor, seal_blake3_frame_with, verify_blake3_frame},
     int_hash_set_with_capacity,
 };
 
@@ -83,21 +83,21 @@ impl CentroidDirectory {
         )?;
         let mut cur = ByteCursor::new(body);
 
-        let version = cur.read_u32()?;
+        let version = cur.read_u32_le()?;
         if version != DIR_FORMAT_VERSION {
             return Err(Error::Corruption(
                 format!("unsupported SPFresh directory format version {version}").into(),
             ));
         }
-        let max_list_size = cur.read_u32()? as usize;
-        let min_list_size = cur.read_u32()? as usize;
-        let k_neighbors = cur.read_u32()? as usize;
-        let dim = cur.read_u32()? as usize;
+        let max_list_size = cur.read_u32_le()? as usize;
+        let min_list_size = cur.read_u32_le()? as usize;
+        let k_neighbors = cur.read_u32_le()? as usize;
+        let dim = cur.read_u32_le()? as usize;
         let metric = DistanceMetric::from_u8(cur.read_u8()?)?;
         let quantizer_kind = QuantizerKind::from_u8(cur.read_u8()?)?;
         let raw_encoding = RawEncoding::from_u8(cur.read_u8()?)?;
         let tag = cur.read_u8()?;
-        let nlist = read_u16_le(cur.read_bytes(2)?)?;
+        let nlist = cur.read_u16_le()?;
         let nlist_target = match (tag, nlist) {
             (0, 0) => NlistTarget::Unconfigured,
             (1, nlist) => NlistTarget::Configured(nlist),
@@ -107,10 +107,10 @@ impl CentroidDirectory {
                 ));
             }
         };
-        let rotation_seed = cur.read_u64()?;
-        let next_list_id = cur.read_u32()?;
-        let global_version = cur.read_u64()?;
-        let entry_count = cur.read_u32()? as usize;
+        let rotation_seed = cur.read_u64_le()?;
+        let next_list_id = cur.read_u32_le()?;
+        let global_version = cur.read_u64_le()?;
+        let entry_count = cur.read_u32_le()? as usize;
 
         let config = SpfreshConfig {
             max_list_size,
@@ -136,11 +136,11 @@ impl CentroidDirectory {
         let expected_rem = entry_count
             .checked_mul(per_entry)
             .ok_or_else(|| Error::Corruption("directory entries length overflow".into()))?;
-        if cur.remaining() != expected_rem {
+        if cur.len() != expected_rem {
             return Err(Error::Corruption(
                 format!(
                     "SPFresh directory length mismatch: expected {expected_rem} entry bytes, got {}",
-                    cur.remaining()
+                    cur.len()
                 )
                 .into(),
             ));
@@ -149,15 +149,15 @@ impl CentroidDirectory {
         let mut entries = Vec::with_capacity(entry_count);
         let mut seen_ids = int_hash_set_with_capacity(entry_count);
         for _ in 0..entry_count {
-            let list_id = cur.read_u32()?;
+            let list_id = cur.read_u32_le()?;
             if !seen_ids.insert(list_id) {
                 return Err(Error::Corruption(
                     format!("duplicate list_id {list_id} in SPFresh directory").into(),
                 ));
             }
-            let entry_version = cur.read_u64()?;
-            let count = cur.read_u32()?;
-            let centroid = cur.read_f32_vec(dim)?;
+            let entry_version = cur.read_u64_le()?;
+            let count = cur.read_u32_le()?;
+            let centroid = read_f32_vec(&mut cur, dim)?;
             entries.push(DirEntry {
                 list_id,
                 version: entry_version,
@@ -165,6 +165,7 @@ impl CentroidDirectory {
                 centroid,
             });
         }
+        cur.finish()?;
 
         Ok(Self {
             config,
