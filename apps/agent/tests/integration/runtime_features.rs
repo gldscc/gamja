@@ -1195,12 +1195,13 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
             CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
             ProjectionMode, ProjectionRbacScope, ProjectionRef, ProjectionSource,
         },
+        table::{PartitionDirectoryPort, TableIdCatalog, TableSchema, TableSpec},
     };
     use pki::{CaAuthority, PeerRole, now_secs};
     use std::net::{IpAddr, Ipv4Addr};
     use transport::{
-        ControllerHttpResponse, MultiplexServices, ServerConfig, bootstrap::write_pki_files_atomic,
-        start_controller_tls,
+        ControllerHttpResponse, DescribeTableReply, DescribeTableRequest, MultiplexServices,
+        ServerConfig, bootstrap::write_pki_files_atomic, start_controller_tls,
     };
 
     let dir = tempfile::tempdir()?;
@@ -1220,8 +1221,10 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     let pki_dir = dir.path().join("agent-pki");
     write_pki_files_atomic(&pki_dir, &ca_pem, &ag_cert, &ag_key)?;
 
-    // Minimal mTLS controller stub for agent heartbeat startup.
-    let ctrl_handler = Arc::new(|req: transport::ControllerHttpRequest| {
+    let table_catalog = Arc::new(Mutex::new(Vec::<DescribeTableReply>::new()));
+    let controller_catalog = Arc::clone(&table_catalog);
+    let ctrl_handler = Arc::new(move |req: transport::ControllerHttpRequest| {
+        let catalog = Arc::clone(&controller_catalog);
         Box::pin(async move {
             match req.path.as_str() {
                 "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
@@ -1249,6 +1252,21 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
                     serde_json::to_vec(&json!({ "scrub_iops_limits": [] })).unwrap(),
                 ),
                 "/v1/ctrl/ops/quotas/list" => ControllerHttpResponse::json(200, b"[]".to_vec()),
+                "/v1/ctrl/tables/describe" => {
+                    let selector: DescribeTableRequest = serde_json::from_slice(&req.body).unwrap();
+                    selector.validate().unwrap();
+                    let catalog = catalog.lock();
+                    let reply = catalog
+                        .iter()
+                        .find(|entry| {
+                            selector.table_id == Some(entry.schema.id)
+                                || selector.table_name.as_deref() == Some(&entry.schema.name)
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("controller fixture has no table for {selector:?}")
+                        });
+                    ControllerHttpResponse::json(200, serde_json::to_vec(reply).unwrap())
+                }
                 "/v1/ctrl/ops/shield/status" => ControllerHttpResponse::json(
                     200,
                     serde_json::to_vec(&contracts::security_shield::ShieldStatusReply {
@@ -1281,6 +1299,22 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     .unwrap();
     cfg.network.metrics_bind = None;
     let node = AgentNode::start(cfg)?;
+    let rt = node.table_runtime().unwrap();
+    // Enrolled agents resolve table names against the controller's catalog.
+    let register_table = |schema: TableSchema| -> Result<()> {
+        let directory = rt.get_directory(schema.id)?;
+        table_catalog
+            .lock()
+            .push(DescribeTableReply { schema, directory });
+        Ok(())
+    };
+    let orders_id = TableIdCatalog::next_user_id(rt.table_id_watermark()?, 0)?;
+    let orders = j::<TableSpec>(
+        r#"{"name":"orders","key_schema":{"partition_key":{"name":"pk","kind":"String"}}}"#,
+    )
+    .into_schema(orders_id);
+    rt.create_table(&orders)?;
+    register_table(rt.get_table_schema(orders_id)?)?;
 
     let ctrl_pool = DirectPeerPool::new_mtls(&ca_pem, &ctrl_cert, &ctrl_key)?;
     let con_pool = DirectPeerPool::new_mtls(&ca_pem, &con_cert, &con_key)?;
@@ -1365,12 +1399,11 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     )?
     .with_scope("user")?;
 
-    let rt = node.table_runtime().unwrap();
     let rag_pol = j::<CreateAutoRagPolicyReq>(
         r#"{"policy_id":"ctrl-rag-3way","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_3way_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
     )
     .into_policy(1_700_000_000_000)?;
-    let _ = rt.ensure_auto_rag_table(TableId(976), &rag_pol)?;
+    register_table(rt.ensure_auto_rag_table(TableId(976), &rag_pol)?)?;
     ctrl_rag.call(&AutoRagRpcReq::UpsertPolicy(rag_pol))?;
     let con_pols: Vec<AutoRagPolicy> = match con_rag.call(&AutoRagRpcReq::ListPolicies)? {
         AutoRagRpcResp::Policies(p) => p,
