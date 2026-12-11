@@ -24,6 +24,7 @@ pub use object::{
 };
 pub use projection_port::ProjectedFilesAdapter;
 pub use store::{FileSystem, read_export_identity};
+pub use trees::LinkBytePrecondition;
 
 #[cfg(test)]
 mod tests;

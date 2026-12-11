@@ -4,7 +4,7 @@
 use crate::support::{Workers, create_image};
 use contracts::{
     files::{FileKind, FileSetAttributes},
-    ops::QUOTA_BASELINE_READY_KEY,
+    ops::{QUOTA_BASELINE_READY_KEY, quota_dataset_bytes_key},
     storage::{KvBatchOp, KvDurabilityPort},
 };
 use filesystem::BLOCK_BYTES;
@@ -156,6 +156,152 @@ fn legacy_baseline_rejects_missing_live_filesystem_tables_without_retirement_fen
         runtime.commit_replicated_batch(
             FILES.0,
             &[KvBatchOp::Delete(QUOTA_BASELINE_READY_KEY)],
+            64,
+        )?;
+        workers.shutdown()?;
+    }
+    assert!(matches!(open(&image), Err(Error::Corruption(_))));
+    Ok(())
+}
+
+#[test]
+fn legacy_store_reconciles_inconsistent_and_zero_baseline_counters_before_replay() -> Result<()> {
+    const ZERO_LEGACY: DatasetId = DatasetId(33);
+    const PENDING_ONLY: DatasetId = DatasetId(34);
+    let dir = tempfile::tempdir()?;
+    let image = create_image(
+        dir.path(),
+        "legacy-reconcile.img",
+        32 << 20,
+        Limits::default(),
+    )?;
+    let base_file = vec![2u8; BLOCK_BYTES];
+    let pending_file = vec![4u8; BLOCK_BYTES];
+    let pending_records;
+    {
+        let runtime = open(&image)?;
+        let workers = Workers::start(&runtime, 2, false);
+        let objects = runtime.user_objects();
+        objects.put_object_bytes(
+            BUCKET,
+            "base",
+            &[1u8; OBJECT_BASE],
+            ObjectCondition::Missing,
+            &[],
+        )?;
+        let files = runtime.filesystem(FILES, true)?;
+        let inode = files.create_node(
+            files.root(),
+            "f",
+            FileKind::File,
+            &FileSetAttributes::default(),
+            None,
+        )?;
+        files.write(inode, 0, &base_file)?;
+        files.link(inode, files.root(), "f-link")?;
+        drain(&runtime)?;
+
+        // Outstanding approvals at the legacy cut-over (including a dataset with 0 checkpointed
+        // bytes and only a pending approval).
+        objects.put_object_bytes(
+            BUCKET,
+            "pending",
+            &[3u8; OBJECT_PENDING],
+            ObjectCondition::Missing,
+            &[],
+        )?;
+        objects.put_object_bytes(
+            PENDING_ONLY,
+            "first-pending",
+            &[6u8; OBJECT_PENDING],
+            ObjectCondition::Missing,
+            &[],
+        )?;
+        files.write(inode, base_file.len() as u64, &pending_file)?;
+        pending_records = runtime.pending_status()?.total;
+        assert!(pending_records >= 2, "object puts must stay pending");
+
+        // Reproduce a store written by the previous production ledger (no ready marker):
+        // - BUCKET already reflects the uncheckpointed approval (higher than checkpointed total)
+        // - FILES holds a stale lower legacy value
+        // - ZERO_LEGACY holds a nonzero legacy counter despite having 0 checkpointed bytes
+        // - PENDING_ONLY holds a nonzero legacy counter reflecting its pending approval
+        let bucket_key = quota_dataset_bytes_key(BUCKET);
+        let files_key = quota_dataset_bytes_key(FILES);
+        let zero_key = quota_dataset_bytes_key(ZERO_LEGACY);
+        let pending_only_key = quota_dataset_bytes_key(PENDING_ONLY);
+        let bucket_legacy = ((OBJECT_BASE + OBJECT_PENDING) as u64).to_be_bytes();
+        let files_legacy = 123u64.to_be_bytes();
+        let zero_legacy = 9_999u64.to_be_bytes();
+        let pending_only_legacy = (OBJECT_PENDING as u64).to_be_bytes();
+        runtime.commit_replicated_batch(
+            BUCKET.0,
+            &[
+                KvBatchOp::Put(&bucket_key, &bucket_legacy),
+                KvBatchOp::Put(&files_key, &files_legacy),
+                KvBatchOp::Put(&zero_key, &zero_legacy),
+                KvBatchOp::Put(&pending_only_key, &pending_only_legacy),
+                KvBatchOp::Delete(QUOTA_BASELINE_READY_KEY),
+            ],
+            64,
+        )?;
+        drop((files, objects));
+        workers.shutdown()?;
+    }
+
+    let total_file = base_file.len() + pending_file.len();
+    {
+        let runtime = open(&image)?;
+        let workers = Workers::start(&runtime, 2, false);
+        assert_eq!(runtime.pending_status()?.total, pending_records);
+        assert_totals(&runtime, total_file)?;
+        assert_eq!(runtime.durable_dataset_bytes(ZERO_LEGACY)?, None);
+        assert_eq!(
+            runtime.durable_dataset_bytes(PENDING_ONLY)?,
+            Some(OBJECT_PENDING as u64)
+        );
+        drain(&runtime)?;
+        assert_totals(&runtime, total_file)?;
+        assert_eq!(runtime.durable_dataset_bytes(ZERO_LEGACY)?, None);
+        assert_eq!(
+            runtime.durable_dataset_bytes(PENDING_ONLY)?,
+            Some(OBJECT_PENDING as u64)
+        );
+        workers.shutdown()?;
+    }
+
+    // Reopening after migration preserves exact totals without double counting.
+    let runtime = open(&image)?;
+    let workers = Workers::start(&runtime, 2, false);
+    assert_totals(&runtime, total_file)?;
+    assert_eq!(runtime.durable_dataset_bytes(ZERO_LEGACY)?, None);
+    assert_eq!(
+        runtime.durable_dataset_bytes(PENDING_ONLY)?,
+        Some(OBJECT_PENDING as u64)
+    );
+    workers.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn legacy_baseline_rejects_corrupt_counter_value_length() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = create_image(
+        dir.path(),
+        "corrupt-counter.img",
+        32 << 20,
+        Limits::default(),
+    )?;
+    {
+        let runtime = open(&image)?;
+        let workers = Workers::start(&runtime, 2, false);
+        let bucket_key = quota_dataset_bytes_key(BUCKET);
+        runtime.commit_replicated_batch(
+            BUCKET.0,
+            &[
+                KvBatchOp::Put(&bucket_key, &[1, 2, 3]),
+                KvBatchOp::Delete(QUOTA_BASELINE_READY_KEY),
+            ],
             64,
         )?;
         workers.shutdown()?;

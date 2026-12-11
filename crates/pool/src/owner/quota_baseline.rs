@@ -1,14 +1,19 @@
-//! One-time durable `QUOTA_DATASET_BYTES` baseline initialization at Pool open.
+//! One-time durable `QUOTA_DATASET_BYTES` baseline migration at Pool open.
 //!
 //! Invariant: a dataset's counter is either present, or absent with
 //! [`contracts::ops::QUOTA_BASELINE_READY_KEY`] present (a valid zero baseline). Counter staging
-//! fails closed otherwise. A store written before per-dataset accounting has checkpointed bytes
-//! but no counters, and may hold uncheckpointed approval-journal records. Before journal
-//! recovery or any accounted mutation can run, this module writes each dataset's baseline from
-//! the checkpointed metadata snapshot (which excludes those pending records), then the marker.
-//! Pending records later add exactly their own deltas at checkpoint, so nothing is counted twice.
+//! fails closed otherwise. A store written before atomic per-dataset accounting either has no
+//! counters or holds legacy absolute-write counters that may disagree with the checkpointed
+//! metadata snapshot (including reflecting approved-but-not-yet-checkpointed mutations or leaving
+//! nonzero keys for zero-byte datasets). Before journal recovery or any accounted mutation can
+//! run, this module reconciles every counter to the checkpointed metadata snapshot (which excludes
+//! pending journal records), then publishes the marker. Pending records later add exactly their
+//! own deltas at checkpoint, so nothing is counted twice.
 use super::Pool;
-use contracts::ops::{QUOTA_BASELINE_READY_KEY, quota_dataset_bytes_key};
+use contracts::ops::{
+    QUOTA_BASELINE_READY_KEY, QUOTA_DATASET_BYTES_KEY_LEN, QUOTA_DATASET_BYTES_PREFIX,
+    decode_quota_dataset_bytes_key, quota_dataset_bytes_key,
+};
 use model::{DatasetId, Error, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,6 +23,18 @@ use volume::{KvGuard, KvOp, Snapshot, Store};
 
 const BASELINE_COMMIT_WAIT: Duration = Duration::from_secs(5);
 const BASELINE_BATCH: usize = 10;
+
+enum BaselineOp {
+    Put {
+        key: [u8; QUOTA_DATASET_BYTES_KEY_LEN],
+        expected: Option<[u8; 8]>,
+        value: [u8; 8],
+    },
+    Delete {
+        key: [u8; QUOTA_DATASET_BYTES_KEY_LEN],
+        expected: [u8; 8],
+    },
+}
 
 /// Checkpointed logical bytes per dataset: user metadata object receipts plus the visible files
 /// of every registered filesystem, matching exactly what the owning crates stage per mutation.
@@ -109,27 +126,78 @@ impl Pool {
             Some(retiring) => retiring,
             None => retiring_datasets(&snapshot)?,
         };
-        let mut pending = Vec::new();
         let (totals, snapshot) = checkpointed_dataset_bytes(snapshot, &retiring)?;
+        let mut existing = BTreeMap::<DatasetId, [u8; 8]>::new();
+        crate::scan::scan_prefix_paged(&snapshot, QUOTA_DATASET_BYTES_PREFIX).visit(
+            |key, value| {
+                let dataset = decode_quota_dataset_bytes_key(key)
+                    .ok_or_else(|| Error::corruption("invalid quota dataset key"))?;
+                let raw: [u8; 8] = value.try_into().map_err(|_| {
+                    Error::corruption("corrupt durable quota dataset counter length")
+                })?;
+                existing.insert(dataset, raw);
+                Ok(())
+            },
+        )?;
+        let mut pending = Vec::new();
         for (dataset, bytes) in totals {
-            let key = quota_dataset_bytes_key(dataset);
             if bytes == 0 {
                 continue;
             }
-            match snapshot.get(&key)? {
-                None => pending.push((key, bytes.to_be_bytes())),
-                Some(existing) if existing.as_slice() == bytes.to_be_bytes() => {}
-                Some(_) => return Err(Error::corruption("inconsistent quota baseline")),
+            let key = quota_dataset_bytes_key(dataset);
+            let value = bytes.to_be_bytes();
+            match existing.remove(&dataset) {
+                None => pending.push(BaselineOp::Put {
+                    key,
+                    expected: None,
+                    value,
+                }),
+                Some(prev) if prev == value => {}
+                Some(prev) => pending.push(BaselineOp::Put {
+                    key,
+                    expected: Some(prev),
+                    value,
+                }),
             }
+        }
+        // Reconcile any legacy counter key whose checkpointed total is zero (including datasets
+        // absent from `totals` or fenced for retirement) so publishing the ready marker never
+        // leaves a stale nonzero baseline behind.
+        for (dataset, expected) in existing {
+            pending.push(BaselineOp::Delete {
+                key: quota_dataset_bytes_key(dataset),
+                expected,
+            });
         }
         drop(snapshot);
         for chunk in pending.chunks(BASELINE_BATCH) {
-            let ops: Vec<KvOp<'_>> = chunk
-                .iter()
-                .map(|(key, value)| KvOp::Put(key.as_slice(), value.as_slice()))
-                .collect();
-            let mut guards = vec![KvGuard::Absent(QUOTA_BASELINE_READY_KEY)];
-            guards.extend(chunk.iter().map(|(key, _)| KvGuard::Absent(key)));
+            let mut ops = Vec::with_capacity(chunk.len());
+            let mut guards = Vec::with_capacity(chunk.len() + 1);
+            guards.push(KvGuard::Absent(QUOTA_BASELINE_READY_KEY));
+            for op in chunk {
+                match op {
+                    BaselineOp::Put {
+                        key,
+                        expected: None,
+                        value,
+                    } => {
+                        guards.push(KvGuard::Absent(key.as_slice()));
+                        ops.push(KvOp::Put(key.as_slice(), value.as_slice()));
+                    }
+                    BaselineOp::Put {
+                        key,
+                        expected: Some(prev),
+                        value,
+                    } => {
+                        guards.push(KvGuard::Equal(key.as_slice(), prev.as_slice()));
+                        ops.push(KvOp::Put(key.as_slice(), value.as_slice()));
+                    }
+                    BaselineOp::Delete { key, expected } => {
+                        guards.push(KvGuard::Equal(key.as_slice(), expected.as_slice()));
+                        ops.push(KvOp::Delete(key.as_slice()));
+                    }
+                }
+            }
             if !store.commit_kv_ops_checked(&guards, &ops, BASELINE_COMMIT_WAIT)? {
                 return Err(Error::Conflict(
                     "quota baseline changed during owner open".into(),

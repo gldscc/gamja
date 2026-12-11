@@ -2,7 +2,7 @@
 mod copy;
 mod retire;
 mod usage;
-pub use usage::snapshot_visible_file_bytes;
+pub use usage::{LinkBytePrecondition, snapshot_visible_file_bytes};
 pub(crate) use usage::{
     retired_directory_in, staged_tree_bytes_at, visible_file_at, visible_file_in,
 };

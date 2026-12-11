@@ -1784,3 +1784,134 @@ fn retired_inode_writes_and_shared_links_account_exactly_across_owner_restart() 
     reopened.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn visibility_changing_link_enforces_hard_limit_and_precondition_while_ordinary_link_succeeds()
+-> Result<()> {
+    use contracts::files::{
+        EntryCondition, FilesError, FilesTreePort, TreeEditKind, TreeEditRequest, TreeEntrySpec,
+    };
+    use std::sync::atomic::AtomicBool;
+    let (env, _dir) = MultiShardEnv::create(4)?;
+    let ds = env.create_share("link-admission")?;
+    let shard = env.router.shard_for_dataset_healthy(ds)?;
+    let fs = shard.filesystem(ds, true)?;
+    fs.suspend_reclamation();
+    let create = |parent, name: &str, kind| {
+        fs.create_node(parent, name, kind, &FileSetAttributes::default(), None)
+    };
+    let visible = create(ROOT_INODE, "visible", FileKind::File)?;
+    let src = create(ROOT_INODE, "src", FileKind::Directory)?;
+    let dst = create(ROOT_INODE, "dst", FileKind::Directory)?;
+    let source = create(src, "source", FileKind::File)?;
+    let shared = create(dst, "shared", FileKind::File)?;
+    fs.write(visible, 0, &[1; 40])?;
+    fs.write(source, 0, &[2; 20])?;
+    fs.write(shared, 0, &[3; 100])?;
+    fs.link(shared, ROOT_INODE, "outside")?;
+    let port = env.quota.wrap_files(ds, fs.clone());
+    port.tree_edit(
+        &TreeEditRequest {
+            kind: TreeEditKind::CopyTree,
+            source: TreeEntrySpec {
+                parent: ROOT_INODE,
+                name: "src".into(),
+                condition: EntryCondition::Any,
+            },
+            target: TreeEntrySpec {
+                parent: ROOT_INODE,
+                name: "dst".into(),
+                condition: EntryCondition::Any,
+            },
+            epoch: fs.live_epoch()?,
+            recursive: true,
+        },
+        &AtomicBool::new(false),
+    )?;
+    // Remove the last live link to `shared`; its retired link in `dst` retains the inode.
+    // Live files are `visible` (40) + `src/source` (20) + copied `dst/source` (20) = 80 bytes.
+    port.remove(ROOT_INODE, "outside")?;
+    env.quota.reload_durable_counters()?;
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(80));
+    assert_eq!(env.quota.tracked_dataset_bytes(ds), 80);
+
+    // Enforce hard limit right at current live usage (80 bytes).
+    let scope = pool::QuotaScope::Volume("link-admission".into());
+    env.quota.sync_from_quotas(&[TenantQuota {
+        tenant_id: "volume:link-admission".into(),
+        limits: QuotaRule {
+            soft_bytes: 0,
+            hard_bytes: 80,
+            max_iops: 0,
+            max_bandwidth_bps: 0,
+            warn_at_pct: 80,
+        },
+    }])?;
+
+    // 1. Ordinary hard link of an already-visible file adds 0 bytes and succeeds at hard limit.
+    port.link(visible, ROOT_INODE, "visible-hardlink")?;
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(80));
+    assert_eq!(env.quota.enforcer().usage(&scope)?.logical_bytes, 80);
+
+    // 2. Visibility-changing link of retained `shared` (100 bytes) must be rejected at hard limit.
+    assert!(matches!(
+        port.link(shared, ROOT_INODE, "restored-blocked"),
+        Err(FilesError::NoSpace)
+    ));
+    assert!(matches!(
+        fs.lookup(ROOT_INODE, "restored-blocked"),
+        Err(FilesError::NotFound)
+    ));
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(80));
+    assert_eq!(env.quota.enforcer().usage(&scope)?.logical_bytes, 80);
+
+    // 3. Owner-side precondition rejects a concurrent size change between pre-check and commit.
+    let stale_precondition = fs.link_byte_precondition(shared, ROOT_INODE)?;
+    assert_eq!(stale_precondition.add_bytes, 100);
+    fs.write(shared, 100, &[4; 20])?;
+    assert!(matches!(
+        fs.link_with_precondition(shared, ROOT_INODE, "stale-precond", stale_precondition),
+        Err(filesystem::model::Error::Conflict)
+    ));
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(80));
+
+    // 4. Stale-usage fence blocks a visibility-changing link even when the hard limit has headroom.
+    env.quota.sync_from_quotas(&[TenantQuota {
+        tenant_id: "volume:link-admission".into(),
+        limits: QuotaRule {
+            soft_bytes: 0,
+            hard_bytes: 500,
+            max_iops: 0,
+            max_bandwidth_bps: 0,
+            warn_at_pct: 80,
+        },
+    }])?;
+    env.quota.stale_datasets.lock().insert(ds);
+    env.quota
+        .inject_refresh_failure
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert!(matches!(
+        port.link(shared, ROOT_INODE, "stale-fenced"),
+        Err(FilesError::NoSpace)
+    ));
+    assert!(matches!(
+        fs.lookup(ROOT_INODE, "stale-fenced"),
+        Err(FilesError::NotFound)
+    ));
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(80));
+
+    // 5. After refresh recovers and headroom exists, the visibility-changing link succeeds.
+    env.quota
+        .inject_refresh_failure
+        .store(false, std::sync::atomic::Ordering::Release);
+    port.link(shared, ROOT_INODE, "restored-ok")?;
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(200));
+    assert_eq!(env.quota.tracked_dataset_bytes(ds), 200);
+    assert_eq!(env.quota.enforcer().usage(&scope)?.logical_bytes, 200);
+
+    drop(port);
+    fs.resume_reclamation();
+    drop((fs, shard));
+    env.shutdown()?;
+    Ok(())
+}

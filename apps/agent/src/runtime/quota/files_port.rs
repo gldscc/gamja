@@ -206,10 +206,29 @@ impl FilesMetaPort for QuotaFilesPort {
 
     fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
         let scopes = self.quota.resolve_scopes(self.dataset, true);
-        self.inner.link(inode, directory, name)?;
-        // Ordinary hard links have no usage delta. A retained inode with only retired
-        // links can become visible again, so the owner total is authoritative here too.
-        self.settle_delta(&scopes, 0, QuotaReservation::default());
+        let owner = self
+            .quota
+            .catalog
+            .filesystem_by_dataset(self.dataset, false)
+            .map_err(FilesError::from)?;
+        let precondition = owner
+            .link_byte_precondition(inode, directory)
+            .map_err(FilesError::from)?;
+        let reservation = if precondition.add_bytes > 0 {
+            self.quota
+                .admit_known_write(self.dataset, &scopes, precondition.add_bytes, 0)
+                .map_err(Self::map_quota_err)?
+        } else {
+            QuotaReservation::default()
+        };
+        owner
+            .link_with_precondition(inode, directory, name, precondition)
+            .map_err(FilesError::from)?;
+        self.settle_delta(
+            &scopes,
+            signed_delta(precondition.add_bytes, 0),
+            reservation,
+        );
         Ok(())
     }
 

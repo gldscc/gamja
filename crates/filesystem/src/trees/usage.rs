@@ -199,18 +199,15 @@ pub(crate) fn visible_file_at(tx: &ReadTransaction, node: &Node) -> Result<bool>
     Ok(links != 0)
 }
 
-/// A detached directory may still have a retained inode, but cannot be used as a
-/// destination for new namespace mutations. Private copy stages remain writable.
-pub(crate) fn retired_directory_in(tx: &WriteTransaction, node: &Node) -> Result<bool> {
+fn retired_directory(
+    node: &Node,
+    has_retired: bool,
+    mut load: impl FnMut(u64) -> Result<Node>,
+) -> Result<bool> {
     if node.attrs.nlink == 0 {
         return Ok(true);
     }
-    if tx
-        .open_table(RETIRED_TREES)
-        .map_err(backend)?
-        .is_empty()
-        .map_err(backend)?
-    {
+    if !has_retired {
         return Ok(false);
     }
     let mut cursor = node.clone();
@@ -221,9 +218,37 @@ pub(crate) fn retired_directory_in(tx: &WriteTransaction, node: &Node) -> Result
         if cursor.attrs.inode == contracts::files::ROOT_INODE {
             return Ok(false);
         }
-        cursor = node_in(tx, cursor.parent)?;
+        cursor = load(cursor.parent)?;
     }
     Err(corrupt("invalid directory ancestry"))
+}
+
+/// A detached directory may still have a retained inode, but cannot be used as a
+/// destination for new namespace mutations. Private copy stages remain writable.
+pub(crate) fn retired_directory_in(tx: &WriteTransaction, node: &Node) -> Result<bool> {
+    let has_retired = !tx
+        .open_table(RETIRED_TREES)
+        .map_err(backend)?
+        .is_empty()
+        .map_err(backend)?;
+    retired_directory(node, has_retired, |inode| node_in(tx, inode))
+}
+
+pub(crate) fn retired_directory_at(tx: &ReadTransaction, node: &Node) -> Result<bool> {
+    let has_retired = !tx
+        .open_table(RETIRED_TREES)
+        .map_err(backend)?
+        .is_empty()
+        .map_err(backend)?;
+    retired_directory(node, has_retired, |inode| read_node(tx, inode))
+}
+
+/// Stable owner-side precondition for quota-admitted [`crate::FileSystem::link_with_precondition`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkBytePrecondition {
+    pub generation: u64,
+    pub change: u64,
+    pub add_bytes: u64,
 }
 
 // Accumulate only link multiplicities per inode, not individual names. All
@@ -337,6 +362,43 @@ fn retire_visible_tree_at(tx: &ReadTransaction, root: u64) -> Result<u64> {
 }
 
 impl<M: NamespacePort, B: BlobPort> crate::FileSystem<M, B> {
+    /// Measure the live logical byte increase that `link(inode, parent, _)` would stage,
+    /// using the same authoritative visibility predicate as `link`, together with a stable
+    /// precondition that `link_with_precondition` rechecks atomically before committing.
+    pub fn link_byte_precondition(&self, inode: u64, parent: u64) -> Result<LinkBytePrecondition> {
+        self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
+            let tx = self.database.begin_read().map_err(backend)?;
+            let parent_node = read_node(&tx, parent)?;
+            if parent_node.attrs.kind != FileKind::Directory {
+                return Err(Error::NotDirectory);
+            }
+            if retired_directory_at(&tx, &parent_node)? {
+                return Err(Error::Stale);
+            }
+            let node = read_node(&tx, inode)?;
+            if node.attrs.kind == FileKind::Directory {
+                return Err(Error::Permission);
+            }
+            if node.attrs.nlink == 0 {
+                return Err(Error::Stale);
+            }
+            let was_visible = visible_file_at(&tx, &node)?;
+            let add_bytes = if node.attrs.kind == FileKind::File
+                && !was_visible
+                && !super::private_at(&tx, &node)?
+            {
+                node.attrs.size
+            } else {
+                0
+            };
+            Ok(LinkBytePrecondition {
+                generation: node.attrs.generation,
+                change: node.attrs.change,
+                add_bytes,
+            })
+        })
+    }
+
     /// Exact replacement credit for quota admission, at the caller's live epoch.
     /// Settle outstanding approved writes first so the admitted snapshot includes
     /// their bytes, just as the eventual root swap does. The swap rechecks the epoch.
