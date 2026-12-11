@@ -167,9 +167,9 @@ impl RdbEngine {
         self.catalog.put_index(&session.cluster, meta)
     }
 
-    /// Prepare all backing unique B-tree metadata for a new (empty) table
-    /// before publishing any of its catalog records.
-    pub(super) fn prepare_unique_indexes_for_table(
+    /// Synthesize backing unique B-tree metadata for column-level and table-level
+    /// UNIQUE constraints on a new (empty) table before catalog publication.
+    pub(super) fn synthesize_unique_indexes_for_table(
         &self,
         session: &StatementSession<'_>,
         db: &DatabaseMeta,

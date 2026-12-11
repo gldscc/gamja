@@ -477,7 +477,7 @@ impl RdbEngine {
             schema_version: 1,
             created_at_ms: now_ms(),
         };
-        let indexes = self.prepare_unique_indexes_for_table(session, &db, &meta)?;
+        let indexes = self.synthesize_unique_indexes_for_table(session, &db, &meta)?;
         session.check_timeout()?;
         // Publish the table and its empty backing indexes as one
         // non-interruptible DDL section.
