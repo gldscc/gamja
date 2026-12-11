@@ -15,7 +15,7 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 impl AutoRagIndexer<'_> {
     /// Atomically delete ALL derived chunk items for `(bucket, object_key)` from `target_table`.
@@ -89,13 +89,50 @@ impl AutoRagIndexer<'_> {
     }
 }
 
-fn build_chunk_item(
+/// A queried row with shareable payload buffers and the remaining attributes intact.
+pub(super) struct ExistingItem {
+    fields: Item,
+    pub(super) body: Option<Rc<String>>,
+    pub(super) emb: Option<Rc<Vec<f32>>>,
+}
+
+impl ExistingItem {
+    pub(super) fn new(
+        mut fields: Item,
+        body_attr: &str,
+        vec_attr_dim: Option<&(String, usize)>,
+    ) -> Self {
+        let body = match fields.remove_entry(body_attr) {
+            Some((_, AttributeValue::S(text))) => Some(Rc::new(text)),
+            other => {
+                fields.extend(other);
+                None
+            }
+        };
+        let emb = vec_attr_dim.and_then(|(attr, _)| match fields.remove_entry(attr) {
+            Some((_, AttributeValue::V(vec))) => Some(Rc::new(vec)),
+            other => {
+                fields.extend(other);
+                None
+            }
+        });
+        Self { fields, body, emb }
+    }
+
+    fn matches(&self, fields: &Item, chunk: &PlannedChunk<'_>, writes_body: bool) -> bool {
+        self.fields == *fields
+            && self.body.as_deref() == writes_body.then_some(&*chunk.text)
+            && self.emb == chunk.cached_emb
+    }
+}
+
+fn build_chunk_fields(
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
     pk: &str,
     sk: &str,
     idx: usize,
-    chunk: PlannedChunk,
+    chunk: &PlannedChunk<'_>,
 ) -> Item {
     let mut item = Item::new();
     item.insert(attrs.pk_attr.clone(), AttributeValue::S(pk.to_owned()));
@@ -115,18 +152,18 @@ fn build_chunk_item(
     item.insert("chunk_index".to_owned(), AttributeValue::N(idx.to_string()));
     item.insert(
         "chunk_hash".to_owned(),
-        AttributeValue::S(chunk.chunk_hash.as_ref().to_owned()),
+        AttributeValue::S((*chunk.chunk_hash).clone()),
     );
     item.insert(
         "source_chunk_hash".to_owned(),
-        AttributeValue::S(chunk.source_chunk_hash.as_ref().to_owned()),
+        AttributeValue::S(chunk.source_chunk_hash.to_owned()),
     );
-    item.insert(
-        attrs.body_attr.clone(),
-        AttributeValue::S(chunk.text.as_ref().to_owned()),
-    );
-    if let (Some((vec_attr, _)), Some(emb)) = (&attrs.vec_attr_dim, chunk.cached_emb) {
-        item.insert(vec_attr.clone(), AttributeValue::V(emb.to_vec()));
+    // Preserve the insertion precedence of payload attributes on custom schemas.
+    item.remove(&attrs.body_attr);
+    if let Some((vec_attr, _)) = &attrs.vec_attr_dim
+        && chunk.cached_emb.is_some()
+    {
+        item.remove(vec_attr);
     }
     item
 }
@@ -135,29 +172,51 @@ pub(super) fn build_chunk_write_ops(
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
     pk: &str,
-    planned: Vec<PlannedChunk>,
-    mut by_sk: BTreeMap<String, Item>,
+    planned: Vec<PlannedChunk<'_>>,
+    mut by_sk: BTreeMap<String, ExistingItem>,
 ) -> (Vec<BatchWriteOp>, Vec<(String, String)>, u64) {
-    let mut ops: Vec<BatchWriteOp> = Vec::new();
+    let mut changed = Vec::new();
     let mut chunk_item_keys: Vec<(String, String)> = Vec::with_capacity(planned.len());
-    let mut indexed_chunks = 0u64;
 
     for (idx, chunk) in planned.into_iter().enumerate() {
         let sk = chunk_sort_key(idx);
-        let item = build_chunk_item(req, attrs, pk, &sk, idx, chunk);
-        let unchanged_at_slot = by_sk.remove(&sk).is_some_and(|old| old == item);
+        let fields = build_chunk_fields(req, attrs, pk, &sk, idx, &chunk);
+        let writes_body = !attrs
+            .vec_attr_dim
+            .as_ref()
+            .is_some_and(|(attr, _)| attr == &attrs.body_attr && chunk.cached_emb.is_some());
+        let unchanged_at_slot = by_sk
+            .remove(&sk)
+            .is_some_and(|old| old.matches(&fields, &chunk, writes_body));
         chunk_item_keys.push((pk.to_owned(), sk));
         if !unchanged_at_slot {
-            ops.push(BatchWriteOp::Put(item));
-            indexed_chunks = indexed_chunks.saturating_add(1);
+            changed.push((fields, chunk, writes_body));
         }
     }
 
-    // Every remaining row is outside the new plan.
-    ops.extend(by_sk.into_keys().map(|sk| {
+    // Drop the remaining old rows before taking ownership of changed payloads.
+    let stale_keys: Vec<_> = by_sk.into_keys().collect();
+    let indexed_chunks = changed.len() as u64;
+    let mut ops = Vec::with_capacity(changed.len() + stale_keys.len());
+    for (mut fields, chunk, writes_body) in changed {
+        if writes_body {
+            fields.insert(
+                attrs.body_attr.clone(),
+                AttributeValue::S(Rc::unwrap_or_clone(chunk.text)),
+            );
+        }
+        if let (Some((vec_attr, _)), Some(emb)) = (&attrs.vec_attr_dim, chunk.cached_emb) {
+            fields.insert(
+                vec_attr.clone(),
+                AttributeValue::V(Rc::unwrap_or_clone(emb)),
+            );
+        }
+        ops.push(BatchWriteOp::Put(fields));
+    }
+    ops.extend(stale_keys.into_iter().map(|old_sk| {
         BatchWriteOp::Delete(TableKey {
             pk: KeyScalar::String(pk.to_owned()),
-            sk: Some(KeyScalar::String(sk)),
+            sk: Some(KeyScalar::String(old_sk)),
         })
     }));
     (ops, chunk_item_keys, indexed_chunks)
@@ -207,14 +266,14 @@ pub(super) fn apply_batch_ops(
     table_id: TableId,
     ops: Vec<BatchWriteOp>,
 ) -> Result<()> {
-    if ops.is_empty() {
-        return Ok(());
-    }
-    for (batch_index, chunk) in ops.chunks(MAX_BATCH_WRITE_ITEMS).enumerate() {
+    let mut ops = ops.into_iter();
+    for batch_number in 1..=ops.len().div_ceil(MAX_BATCH_WRITE_ITEMS) {
+        let batch: Vec<_> = ops.by_ref().take(MAX_BATCH_WRITE_ITEMS).collect();
+        let requested = batch.len();
         let resp = target.batch_write(&BatchWriteReq {
             tables: vec![BatchWriteTableOps {
                 table_id,
-                ops: chunk.to_vec(),
+                ops: batch,
             }],
         })?;
         // Do not publish a successful index/delete outcome for a partially applied batch.
@@ -222,9 +281,7 @@ pub(super) fn apply_batch_ops(
         if !resp.unprocessed.is_empty() {
             let unprocessed: usize = resp.unprocessed.iter().map(|table| table.ops.len()).sum();
             return Err(Error::backend_message(format!(
-                "auto-rag incomplete batch write: {unprocessed} unprocessed operations in batch {} ({} requested)",
-                batch_index + 1,
-                chunk.len(),
+                "auto-rag incomplete batch write: {unprocessed} unprocessed operations in batch {batch_number} ({requested} requested)",
             )));
         }
     }

@@ -222,16 +222,16 @@ impl TableWriteTx {
     fn stage_validated_put(
         &mut self,
         key: &[u8],
-        value: &[u8],
+        value: impl AsRef<[u8]> + Into<Vec<u8>>,
         validate_key: fn(&[u8]) -> Result<()>,
     ) -> Result<()> {
         validate_key(key)?;
-        if value.len() > MAX_VALUE_BYTES {
+        if value.as_ref().len() > MAX_VALUE_BYTES {
             return Err(Error::InvalidArgument(
                 "table value exceeds volume max value bytes".into(),
             ));
         }
-        self.stage_entry(key, StagedValue::Put(value.to_vec()));
+        self.stage_entry(key, StagedValue::Put(value.into()));
         Ok(())
     }
 
@@ -243,7 +243,7 @@ impl TableWriteTx {
         self.stage_validated_put(key, value, validate_branch_key)
     }
 
-    pub(crate) fn put_auto_rag_kv(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+    pub(crate) fn put_auto_rag_kv(&mut self, key: &[u8], value: Vec<u8>) -> Result<()> {
         self.stage_validated_put(key, value, validate_auto_rag_key)
     }
 
@@ -267,14 +267,7 @@ impl TableWriteTx {
 
     /// Stages an owned value put for a borrowed key without copying the value buffer.
     pub(crate) fn put_value_owned(&mut self, key: &[u8], value: Vec<u8>) -> Result<()> {
-        validate_table_key(key)?;
-        if value.len() > MAX_VALUE_BYTES {
-            return Err(Error::InvalidArgument(
-                "table value exceeds volume max value bytes".into(),
-            ));
-        }
-        self.stage_entry(key, StagedValue::Put(value));
-        Ok(())
+        self.stage_validated_put(key, value, validate_table_key)
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {

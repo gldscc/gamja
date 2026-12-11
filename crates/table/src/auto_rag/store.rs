@@ -197,7 +197,7 @@ mod tests {
         engine.commit_auto_rag_tx(|tx| {
             let old = tx.get(key)?;
             let stored = payload.store_tx(tx, old.as_deref())?;
-            tx.put_auto_rag_kv(key, &stored)
+            tx.put_auto_rag_kv(key, stored)
         })
     }
 
@@ -358,7 +358,7 @@ mod tests {
             let stored = replacement.store_tx(tx, prior.as_deref())?;
             aborted_ptrs = decode_slab_row_ptrs(&stored)?;
             assert_eq!(aborted_ptrs.len(), 2);
-            tx.put_auto_rag_kv(&key, &stored)?;
+            tx.put_auto_rag_kv(&key, stored)?;
             Err(Error::Conflict("abort tagged replacement".into()))
         });
         assert!(matches!(err, Err(Error::Conflict(_))));
@@ -377,11 +377,12 @@ mod tests {
 
     #[test]
     fn tagged_inline_reuses_owned_capacity_and_borrows_body() -> Result<()> {
-        let (_dir, _store, slab, engine) = fixture("tagged-inline.img")?;
+        let (_dir, store, slab, engine) = fixture("tagged-inline.img")?;
         assert!(matches!(
             TaggedPayload::encode(|_| Ok(Vec::new())),
             Err(Error::InvalidArgument(_))
         ));
+        let key = idx_key("inline-policy", "bucket", "object");
         engine.commit_auto_rag_tx(|tx| {
             let mut original_ptr = None;
             // Even a body beginning with a slab marker is ordinary tagged inline metadata.
@@ -402,8 +403,17 @@ mod tests {
                 }
                 other => panic!("expected inline body, got {other:?}"),
             }
+            tx.put_auto_rag_kv(&key, raw)?;
+            assert_eq!(
+                tx.with_value(&key, |bytes| Ok(bytes.as_ptr()))?,
+                original_ptr
+            );
             Ok(())
         })?;
+        assert_eq!(
+            store.snapshot()?.get(&key)?.as_deref(),
+            Some(&[0x00, 0x03, 0x12, 0x34][..])
+        );
         assert_eq!(slab_live_extent_count(&slab), 0);
         Ok(())
     }

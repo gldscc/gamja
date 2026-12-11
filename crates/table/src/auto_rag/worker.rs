@@ -138,9 +138,9 @@ impl AutoRagWorker {
             ..AutoRagStats::default()
         })?;
         self.engine.commit_auto_rag_tx(|tx| {
-            tx.put_auto_rag_kv(&pkey, &encoded_policy)?;
+            tx.put_auto_rag_kv(&pkey, encoded_policy)?;
             if !tx.contains_key(&skey)? {
-                tx.put_auto_rag_kv(&skey, &encoded_stats)?;
+                tx.put_auto_rag_kv(&skey, encoded_stats)?;
             }
             Ok(())
         })?;
@@ -516,8 +516,8 @@ impl AutoRagWorker {
             let encoded_stats = encode_stats_inline(&stats)?;
             let old_raw = tx.get(key)?;
             let stored = payload.store_tx(tx, old_raw.as_deref())?;
-            tx.put_auto_rag_kv(key, &stored)?;
-            tx.put_auto_rag_kv(&skey, &encoded_stats)
+            tx.put_auto_rag_kv(key, stored)?;
+            tx.put_auto_rag_kv(&skey, encoded_stats)
         })
     }
 
@@ -568,7 +568,7 @@ impl AutoRagWorker {
             match encoded_rec {
                 Some(payload) => {
                     let stored = payload.store_tx(tx, old_idx.as_deref())?;
-                    tx.put_auto_rag_kv(&idx_k, &stored)?;
+                    tx.put_auto_rag_kv(&idx_k, stored)?;
                 }
                 None => {
                     release_slab_blob_tx(tx, old_idx.as_deref())?;
@@ -582,7 +582,7 @@ impl AutoRagWorker {
                 release_slab_blob_tx(tx, old_dlq.as_deref())?;
                 tx.delete_auto_rag_kv(dlq_k)?;
             }
-            tx.put_auto_rag_kv(&skey, &encoded_stats)
+            tx.put_auto_rag_kv(&skey, encoded_stats)
         })
     }
 }
