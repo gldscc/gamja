@@ -1339,6 +1339,7 @@ dependencies = [
  "http",
  "model",
  "parking_lot 0.13.0",
+ "pki",
  "rawzip",
  "serde",
  "serde_json",

@@ -22,6 +22,7 @@ use codec::{StoredDedupRecord, StoredDedupRecordRef, StoredMessageRecord, Stored
 use contracts::sqs::{SendMessageResp, SqsError, SqsResult};
 use model::time::Clock;
 use parking_lot::Mutex;
+use receive::MoveClaim;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
@@ -50,6 +51,7 @@ pub(crate) struct MsgIndex {
     pub(crate) receipt_gen: u64,
     pub(crate) visibility_timer_id: Option<u64>,
     pub(crate) visible_at_ms: u64,
+    pub(crate) move_claim: MoveClaim,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,6 +196,8 @@ pub struct QueueRuntime {
     pub(crate) ready_count: AtomicUsize,
     pub(crate) inflight_count: AtomicUsize,
     pub(crate) delayed_count: AtomicUsize,
+    pub(crate) move_claim_count: AtomicUsize,
+    pub(crate) move_claim_epoch: AtomicU64,
     pub(crate) fenced: AtomicBool,
     pub(crate) write_fence: parking_lot::RwLock<bool>,
 }
@@ -357,8 +361,14 @@ impl QueueRuntime {
             // publication. Use the same message gate through both commit and publication.
             let _standard_op = (!queue.fifo).then(|| self.msg_ops.lock(cell_idx, seq));
             let sequence_number = fifo_ticket.as_ref().map(|_| format!("{seq:020}"));
-            let message_id =
-                format_message_id(&self.qhash, cell, seq, now, group_id.as_deref(), &md5_body);
+            let message_id = refill::format_message_id(
+                &self.qhash,
+                cell,
+                seq,
+                now,
+                group_id.as_deref(),
+                &md5_body,
+            );
             let (payload, slab_guard) = self.durable.store_payload_staged(req.message_body)?;
             let visible_at_ms = now.saturating_add(u64::from(delay_secs) * 1000);
 
@@ -459,6 +469,7 @@ impl QueueRuntime {
                             receipt_gen: 1,
                             visibility_timer_id: None,
                             visible_at_ms,
+                            move_claim: MoveClaim::None,
                         },
                     );
                 } else {
@@ -570,7 +581,7 @@ impl QueueRuntime {
         self.ready_count.store(0, Ordering::Relaxed);
         self.inflight_count.store(0, Ordering::Relaxed);
         self.delayed_count.store(0, Ordering::Relaxed);
-
+        self.reset_move_claims();
         self.durable.purge_queue_records(&self.qhash)?;
         Ok(())
     }
@@ -584,32 +595,4 @@ fn send_resp_from_dedup(existing: StoredDedupRecord) -> SendMessageResp {
         md5_of_message_system_attributes: existing.md5_of_system_attributes,
         sequence_number: existing.sequence_number,
     }
-}
-
-fn format_message_id(
-    qhash: &[u8; 8],
-    cell: u16,
-    seq: u64,
-    ts_ms: u64,
-    group_id: Option<&str>,
-    md5_body: &str,
-) -> String {
-    let mut h = Sha256::new();
-    h.update(qhash);
-    h.update(cell.to_be_bytes());
-    h.update(seq.to_be_bytes());
-    h.update(ts_ms.to_be_bytes());
-    if let Some(g) = group_id {
-        h.update(g.as_bytes());
-    }
-    h.update(md5_body.as_bytes());
-    let d = h.finalize();
-    format!(
-        "{}-{}-{}-{}-{}",
-        model::hex::encode(&d[0..4]),
-        model::hex::encode(&d[4..6]),
-        model::hex::encode(&d[6..8]),
-        model::hex::encode(&d[8..10]),
-        model::hex::encode(&d[10..16]),
-    )
 }

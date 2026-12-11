@@ -3,21 +3,22 @@
 mod ack;
 
 use super::{
-    CellShard, MsgState, NUM_CELLS, QueueRuntime, TentativePopGuard, enqueue_ready_in_shard,
+    MsgState, NUM_CELLS, QueueRuntime, TentativePopGuard, enqueue_ready_in_shard,
     peek::{build_system_attributes, filter_requested_attrs, filter_requested_msg_attrs},
     wheel::TimerKind,
 };
 use crate::catalog::QueueRecord;
+pub(crate) use ack::MoveClaim;
 use contracts::sqs::{
-    MoveMessageByCursorReq, ReceiveMessageReq, ReceiveResponseBudget, SqsError, SqsMessage,
+    ClaimMessageByCursorReq, ReceiveMessageReq, ReceiveResponseBudget, SqsError, SqsMessage,
     SqsResult,
 };
-use std::{collections::HashSet, sync::atomic::Ordering};
+use std::sync::atomic::Ordering;
 
 #[derive(Clone, Copy)]
 enum ReceiveKind<'a> {
     Delivery,
-    Move(Option<&'a MoveMessageByCursorReq>),
+    Move(Option<&'a ClaimMessageByCursorReq>),
 }
 
 impl QueueRuntime {
@@ -30,12 +31,12 @@ impl QueueRuntime {
         self.receive(queue, req, ReceiveKind::Delivery)
     }
 
-    /// Both redrive APIs use the receive authority, without a live timer during handoff.
+    /// Both redrive APIs use the receive authority; external cursor claims keep a lease timer.
     pub(crate) fn receive_for_move(
         &self,
         queue: &QueueRecord,
         req: &ReceiveMessageReq,
-        exact: Option<&MoveMessageByCursorReq>,
+        exact: Option<&ClaimMessageByCursorReq>,
     ) -> SqsResult<Vec<SqsMessage>> {
         self.receive(queue, req, ReceiveKind::Move(exact))
     }
@@ -47,7 +48,12 @@ impl QueueRuntime {
         kind: ReceiveKind<'_>,
     ) -> SqsResult<Vec<SqsMessage>> {
         let _write_guard = self.acquire_write_guard()?;
-        let moving = matches!(kind, ReceiveKind::Move(_));
+        let move_claim = match kind {
+            ReceiveKind::Delivery => MoveClaim::None,
+            ReceiveKind::Move(None) => MoveClaim::Internal,
+            ReceiveKind::Move(Some(_)) => MoveClaim::ExternalExact,
+        };
+        let moving = move_claim != MoveClaim::None;
         let exact = match kind {
             ReceiveKind::Move(Some(req)) => {
                 if queue.fifo {
@@ -107,9 +113,9 @@ impl QueueRuntime {
             let (mut popped, needs_refill) = {
                 let mut shard = self.cells[cell_idx].lock();
                 let items = if let Some(stored) = selected.as_ref() {
-                    ack::pop_exact_standard(&mut shard, stored)
+                    ack::pop_exact_standard(&mut shard, stored, move_claim)
                 } else {
-                    pop_from_shard(&mut shard, queue.fifo, max - out.len())
+                    ack::pop_from_shard(&mut shard, queue.fifo, max - out.len(), move_claim)
                 };
                 if !items.is_empty() {
                     shard.tentative_pop_count =
@@ -117,6 +123,10 @@ impl QueueRuntime {
                     self.ready_count.fetch_sub(items.len(), Ordering::Relaxed);
                     self.inflight_count
                         .fetch_add(items.len(), Ordering::Relaxed);
+                    if moving {
+                        self.move_claim_count
+                            .fetch_add(items.len(), Ordering::SeqCst);
+                    }
                 }
                 let can_refill = shard.non_inflight_count() < self.max_resident_per_cell
                     || shard.msgs.values().any(|m| m.state == MsgState::Delayed);
@@ -140,13 +150,22 @@ impl QueueRuntime {
                     );
                 }
                 let mut shard = self.cells[cell_idx].lock();
-                let more = pop_from_shard(&mut shard, queue.fifo, max - out.len() - popped.len());
+                let more = ack::pop_from_shard(
+                    &mut shard,
+                    queue.fifo,
+                    max - out.len() - popped.len(),
+                    move_claim,
+                );
                 if !more.is_empty() {
                     shard.tentative_pop_count =
                         shard.tentative_pop_count.saturating_add(more.len());
                     reservation.add(more.len());
                     self.ready_count.fetch_sub(more.len(), Ordering::Relaxed);
                     self.inflight_count.fetch_add(more.len(), Ordering::Relaxed);
+                    if moving {
+                        self.move_claim_count
+                            .fetch_add(more.len(), Ordering::SeqCst);
+                    }
                     popped.extend(more);
                 }
             }
@@ -379,12 +398,11 @@ impl QueueRuntime {
                 }
 
                 // Durable commit point: publish the receive to the runtime (timer or Ready lane).
-                if moving {
+                if move_claim == MoveClaim::Internal {
                     let mut shard = self.cells[cell_idx].lock();
                     if let Some(idx) = shard.msgs.get_mut(&seq) {
                         idx.receipt_gen = prospective_gen;
                         idx.visible_at_ms = vis_deadline;
-                        // No timer while a source-owned synchronous transfer is active.
                     }
                     reservation.release_in_shard(&mut shard, 1);
                 } else if vis_timeout == 0 {
@@ -414,12 +432,13 @@ impl QueueRuntime {
                 } else {
                     let mut shard = self.cells[cell_idx].lock();
                     if let Some(idx) = shard.msgs.get_mut(&seq) {
+                        idx.receipt_gen = prospective_gen;
                         let tid = self.wheel.lock().schedule(
                             vis_deadline,
                             self.pk.clone(),
                             cell_idx as u16,
                             seq,
-                            receipt_gen,
+                            prospective_gen,
                             TimerKind::VisibilityExpire,
                         );
                         idx.visibility_timer_id = Some(tid);
@@ -446,9 +465,11 @@ impl QueueRuntime {
         reservation: &mut TentativePopGuard<'_>,
     ) {
         let mut notify_fifo = false;
-        let removed = {
+        let (removed, was_claim) = {
             let mut shard = self.cells[cell_idx].lock();
-            let existed = shard.msgs.remove(&seq).is_some();
+            let removed = shard.msgs.remove(&seq);
+            let existed = removed.is_some();
+            let was_claim = removed.is_some_and(|idx| idx.move_claim != MoveClaim::None);
             if existed
                 && fifo
                 && let Some(g) = group_id
@@ -464,12 +485,15 @@ impl QueueRuntime {
                 }
             }
             reservation.release_in_shard(&mut shard, 1);
-            existed
+            (existed, was_claim)
         };
         if removed {
             self.inflight_count.fetch_sub(1, Ordering::Relaxed);
         }
-        if notify_fifo {
+        if was_claim {
+            self.finish_move_claims(1);
+        }
+        if notify_fifo || was_claim {
             self.waiters.notify_waiters();
         }
     }
@@ -501,18 +525,27 @@ impl QueueRuntime {
             return;
         }
         let mut restored = 0usize;
+        let mut restored_claims = 0usize;
         {
             let mut shard = self.cells[cell_idx].lock();
             reservation.release_all_in_shard(&mut shard);
             for (seq, _, group_id) in items.iter().rev() {
-                if exact && ack::spill_failed_exact(&mut shard, *seq, self.max_resident_per_cell) {
-                    restored += 1;
-                    continue;
+                if exact {
+                    let (spilled, was_claim) =
+                        ack::spill_failed_exact(&mut shard, *seq, self.max_resident_per_cell);
+                    if spilled {
+                        restored += 1;
+                        restored_claims += usize::from(was_claim);
+                        continue;
+                    }
                 }
                 if let Some(idx) = shard.msgs.get_mut(seq)
                     && idx.state == MsgState::Inflight
                 {
                     idx.state = MsgState::Ready;
+                    if std::mem::replace(&mut idx.move_claim, MoveClaim::None) != MoveClaim::None {
+                        restored_claims += 1;
+                    }
                     if fifo && let Some(g) = group_id {
                         let is_new = !shard.fifo_groups.contains_key(g);
                         let lane = shard.fifo_groups.entry(g.clone()).or_default();
@@ -531,77 +564,10 @@ impl QueueRuntime {
         if restored > 0 {
             self.inflight_count.fetch_sub(restored, Ordering::Relaxed);
             self.ready_count.fetch_add(restored, Ordering::Relaxed);
+            self.finish_move_claims(restored_claims);
             self.waiters.notify_waiters();
         }
     }
-}
-
-fn pop_from_shard(
-    shard: &mut CellShard,
-    fifo: bool,
-    max: usize,
-) -> Vec<(u64, u64, Option<String>)> {
-    let mut out = Vec::with_capacity(max);
-    if !fifo {
-        while out.len() < max {
-            let Some(seq) = shard.standard_ready.pop_front() else {
-                break;
-            };
-            if let Some(idx) = shard.msgs.get_mut(&seq)
-                && idx.state == MsgState::Ready
-            {
-                idx.state = MsgState::Inflight;
-                out.push((seq, idx.receipt_gen, idx.group_id.clone()));
-            }
-        }
-        return out;
-    }
-
-    // FIFO: round-robin across eligible (non-inflight) MessageGroupIds, allowing multiple messages
-    // from an eligible group within the same ReceiveMessage batch while blocking concurrent receivers.
-    let mut batch_groups: HashSet<String> = HashSet::new();
-    let mut idle_rotations = 0usize;
-    while out.len() < max {
-        let group_count = shard.fifo_group_order.len();
-        if group_count == 0 || idle_rotations >= group_count {
-            break;
-        }
-        let Some(g) = shard.fifo_group_order.pop_front() else {
-            break;
-        };
-        let mut popped_any = false;
-        let mut keep_group = true;
-        if let Some(lane) = shard.fifo_groups.get_mut(&g) {
-            let eligible = lane.inflight_count == 0 || batch_groups.contains(&g);
-            if eligible
-                && let Some(seq) = lane.ready.pop_front()
-                && let Some(idx) = shard.msgs.get_mut(&seq)
-                && idx.state == MsgState::Ready
-            {
-                idx.state = MsgState::Inflight;
-                lane.inflight_count += 1;
-                batch_groups.insert(g.clone());
-                out.push((seq, idx.receipt_gen, Some(g.clone())));
-                popped_any = true;
-            }
-            if lane.ready.is_empty() && lane.inflight_count == 0 {
-                keep_group = false;
-            }
-        } else {
-            keep_group = false;
-        }
-        if keep_group {
-            shard.fifo_group_order.push_back(g);
-        } else {
-            shard.fifo_groups.remove(&g);
-        }
-        if popped_any {
-            idle_rotations = 0;
-        } else {
-            idle_rotations += 1;
-        }
-    }
-    out
 }
 
 fn encode_receipt_handle(pk: &str, cell: u16, seq: u64, receipt_gen: u64) -> String {

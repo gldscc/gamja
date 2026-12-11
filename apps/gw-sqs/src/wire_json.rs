@@ -477,7 +477,7 @@ pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> 
                 .collect();
             json!({ "Results": arr })
         }
-        SqsRpcResponse::PeekMessages(_) | SqsRpcResponse::MoveMessageByCursor(_) => {
+        SqsRpcResponse::PeekMessages(_) | SqsRpcResponse::ClaimMessageByCursor(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "Internal SQS response has no AWS JSON representation",

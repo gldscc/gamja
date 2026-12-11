@@ -6,15 +6,16 @@ use super::{
     types::{
         AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
         ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
-        ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq,
-        DeleteMessageBatchResp, DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq,
-        GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq,
+        ChangeMessageVisibilityReq, ClaimMessageByCursorReq, ClaimMessageByCursorResp,
+        CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq, DeleteMessageBatchResp,
+        DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
+        GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq,
         ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq, ListMessageMoveTasksResp,
-        ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp, MoveMessageByCursorReq,
-        MoveMessageByCursorResp, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
-        ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
-        SendMessageBatchResp, SendMessageReq, SendMessageResp, SetQueueAttributesReq,
-        StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
+        ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp, PeekMessagesReq,
+        PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp,
+        RemovePermissionReq, SendMessageBatchReq, SendMessageBatchResp, SendMessageReq,
+        SendMessageResp, SetQueueAttributesReq, StartMessageMoveTaskReq, StartMessageMoveTaskResp,
+        TagQueueReq, UntagQueueReq,
     },
 };
 use std::{future::Future, pin::Pin};
@@ -95,15 +96,15 @@ pub trait SqsPort: Send + Sync {
         })
     }
 
-    /// Exclusively move a previously peeked message to a destination queue, deleting the source
-    /// only after destination durability. Restricted to internal system callers.
-    fn move_message_by_cursor<'a>(
+    /// Exclusively claim a previously peeked message on its source owner without incrementing
+    /// receive counters. Restricted to internal system callers.
+    fn claim_message_by_cursor<'a>(
         &'a self,
-        _req: &'a MoveMessageByCursorReq,
-    ) -> SqsFuture<'a, MoveMessageByCursorResp> {
+        _req: &'a ClaimMessageByCursorReq,
+    ) -> SqsFuture<'a, ClaimMessageByCursorResp> {
         Box::pin(async {
             Err(SqsError::internal(
-                "move_message_by_cursor is not implemented by this SqsPort",
+                "claim_message_by_cursor is not implemented by this SqsPort",
             ))
         })
     }

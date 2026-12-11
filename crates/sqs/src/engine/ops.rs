@@ -4,13 +4,13 @@ use super::SqsEngine;
 use contracts::sqs::{
     AddPermissionReq, BatchResultErrorEntry, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
     ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
-    ChangeMessageVisibilityBatchResultEntry, ChangeMessageVisibilityReq, CreateQueueReq,
-    CreateQueueResp, DeleteMessageBatchReq, DeleteMessageBatchResp, DeleteMessageBatchResultEntry,
-    DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
-    GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp,
-    ListMessageMoveTasksReq, ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp,
-    ListQueuesReq, ListQueuesResp, MAX_BATCH_ENTRIES, MoveMessageByCursorReq,
-    MoveMessageByCursorResp, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
+    ChangeMessageVisibilityBatchResultEntry, ChangeMessageVisibilityReq, ClaimMessageByCursorReq,
+    ClaimMessageByCursorResp, CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq,
+    DeleteMessageBatchResp, DeleteMessageBatchResultEntry, DeleteMessageReq, DeleteQueueReq,
+    GetQueueAttributesReq, GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp,
+    ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq,
+    ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp,
+    MAX_BATCH_ENTRIES, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
     ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
     SendMessageBatchResp, SendMessageBatchResultEntry, SendMessageReq, SendMessageResp,
     SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture, SqsPort, SqsResult,
@@ -389,10 +389,10 @@ impl SqsPort for SqsEngine {
         })
     }
 
-    fn move_message_by_cursor<'a>(
+    fn claim_message_by_cursor<'a>(
         &'a self,
-        req: &'a MoveMessageByCursorReq,
-    ) -> SqsFuture<'a, MoveMessageByCursorResp> {
-        Box::pin(async move { self.move_by_cursor_impl(req) })
+        req: &'a ClaimMessageByCursorReq,
+    ) -> SqsFuture<'a, ClaimMessageByCursorResp> {
+        Box::pin(async move { self.claim_by_cursor_impl(req) })
     }
 }

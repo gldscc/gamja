@@ -4,6 +4,7 @@ use super::{
     CellShard, EXPIRED_DELETE_BATCH_SIZE, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
     codec::PayloadStorage,
     enqueue_ready_in_shard,
+    receive::MoveClaim,
     store::{CellDurableStore, msg_key, queue_hash},
     wheel::{TimerKind, TimingWheel},
 };
@@ -138,6 +139,7 @@ impl QueueRuntime {
                         receipt_gen: 1,
                         visibility_timer_id: Some(tid),
                         visible_at_ms: msg.visible_at_ms,
+                        move_claim: MoveClaim::None,
                     },
                 );
                 inflight_cnt += 1;
@@ -174,6 +176,7 @@ impl QueueRuntime {
                         receipt_gen: 1,
                         visibility_timer_id: vis_timer,
                         visible_at_ms: msg.visible_at_ms,
+                        move_claim: MoveClaim::None,
                     },
                 );
             } else {
@@ -238,6 +241,8 @@ impl QueueRuntime {
             ready_count: AtomicUsize::new(ready_cnt),
             inflight_count: AtomicUsize::new(inflight_cnt),
             delayed_count: AtomicUsize::new(delayed_cnt),
+            move_claim_count: AtomicUsize::new(0),
+            move_claim_epoch: AtomicU64::new(0),
             fenced: AtomicBool::new(false),
             write_fence: parking_lot::RwLock::new(false),
         })
@@ -377,6 +382,7 @@ impl QueueRuntime {
                         receipt_gen: 1,
                         visibility_timer_id: None,
                         visible_at_ms: msg.visible_at_ms,
+                        move_claim: MoveClaim::None,
                     },
                 );
                 loaded_ready += 1;
@@ -405,6 +411,7 @@ impl QueueRuntime {
                         receipt_gen: 1,
                         visibility_timer_id: None,
                         visible_at_ms: msg.visible_at_ms,
+                        move_claim: MoveClaim::None,
                     },
                 );
             }
@@ -533,4 +540,35 @@ impl QueueRuntime {
             }
         }
     }
+}
+
+pub(super) fn format_message_id(
+    qhash: &[u8; 8],
+    cell: u16,
+    seq: u64,
+    ts_ms: u64,
+    group_id: Option<&str>,
+    md5_body: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut h = Sha256::new();
+    h.update(qhash);
+    h.update(cell.to_be_bytes());
+    h.update(seq.to_be_bytes());
+    h.update(ts_ms.to_be_bytes());
+    if let Some(g) = group_id {
+        h.update(g.as_bytes());
+    }
+    h.update(md5_body.as_bytes());
+    let d = h.finalize();
+    use model::hex::encode as hex;
+    format!(
+        "{}-{}-{}-{}-{}",
+        hex(&d[0..4]),
+        hex(&d[4..6]),
+        hex(&d[6..8]),
+        hex(&d[8..10]),
+        hex(&d[10..16])
+    )
 }

@@ -9,10 +9,21 @@ use super::super::{
 };
 use crate::catalog::QueueRecord;
 use contracts::sqs::{SqsError, SqsErrorCode, SqsResult};
-use std::sync::atomic::Ordering;
+use std::{collections::HashSet, sync::atomic::Ordering};
 
 /// Guarded-commit attempts before a receipt operation gives up under concurrent record rewrites.
 const MAX_GUARDED_ATTEMPTS: usize = 8;
+
+/// Ownership classification for an inflight message reservation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MoveClaim {
+    #[default]
+    None,
+    /// In-process `StartMessageMoveTask` claim (timerless while task runs).
+    Internal,
+    /// External cross-owner `ClaimMessageByCursor` claim (timed recovery lease; spill-preserving release).
+    ExternalExact,
+}
 
 /// Runtime view of the receipt at validation time.
 enum ReceiptCheck {
@@ -23,6 +34,27 @@ enum ReceiptCheck {
 }
 
 impl QueueRuntime {
+    pub(crate) fn has_active_move_claims(&self) -> bool {
+        self.move_claim_count.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn move_claim_epoch(&self) -> u64 {
+        self.move_claim_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn finish_move_claims(&self, count: usize) {
+        if count > 0 {
+            self.move_claim_epoch.fetch_add(1, Ordering::SeqCst);
+            self.move_claim_count.fetch_sub(count, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn reset_move_claims(&self) {
+        self.move_claim_epoch.fetch_add(1, Ordering::SeqCst);
+        self.move_claim_count.store(0, Ordering::SeqCst);
+        self.waiters.notify_waiters();
+    }
+
     pub fn delete_message(&self, queue: &QueueRecord, receipt_handle: &str) -> SqsResult<()> {
         self.delete_message_inner(queue, receipt_handle, false)
             .map(|_| ())
@@ -117,6 +149,9 @@ impl QueueRuntime {
         {
             return;
         }
+        if idx.move_claim == MoveClaim::Internal {
+            idx.move_claim = MoveClaim::ExternalExact;
+        }
         idx.visibility_timer_id = Some(self.wheel.lock().schedule(
             idx.visible_at_ms,
             self.pk.clone(),
@@ -207,6 +242,9 @@ impl QueueRuntime {
         }) {
             return Err(not_inflight());
         }
+        if require_timer.is_none() && idx.move_claim == MoveClaim::Internal {
+            return Err(not_inflight());
+        }
         if idx.receipt_gen != receipt_gen {
             return Err(if require_timer.is_some() {
                 not_inflight()
@@ -226,43 +264,55 @@ impl QueueRuntime {
         seq: u64,
         receipt_gen: u64,
     ) {
-        let mut shard = self.cells[cell_idx].lock();
-        if shard
-            .msgs
-            .get(&seq)
-            .is_none_or(|idx| idx.receipt_gen != receipt_gen)
-        {
-            return;
-        }
-        let Some(idx) = shard.msgs.remove(&seq) else {
-            return;
-        };
-        match idx.state {
-            MsgState::Ready => {
-                self.ready_count.fetch_sub(1, Ordering::Relaxed);
+        let mut notify_waiters = false;
+        let was_claim = {
+            let mut shard = self.cells[cell_idx].lock();
+            if shard
+                .msgs
+                .get(&seq)
+                .is_none_or(|idx| idx.receipt_gen != receipt_gen)
+            {
+                return;
             }
-            MsgState::Inflight => {
-                self.inflight_count.fetch_sub(1, Ordering::Relaxed);
-                if queue.fifo
-                    && let Some(ref g) = idx.group_id
-                    && let Some(lane) = shard.fifo_groups.get_mut(g)
-                {
-                    lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                    if lane.inflight_count == 0
-                        && (!lane.ready.is_empty()
-                            || shard.spill_cursor_seq.is_some()
-                            || shard.delayed_retry_seq.is_some())
+            let Some(idx) = shard.msgs.remove(&seq) else {
+                return;
+            };
+            let was_claim = idx.move_claim != MoveClaim::None;
+            match idx.state {
+                MsgState::Ready => {
+                    self.ready_count.fetch_sub(1, Ordering::Relaxed);
+                }
+                MsgState::Inflight => {
+                    self.inflight_count.fetch_sub(1, Ordering::Relaxed);
+                    if queue.fifo
+                        && let Some(ref g) = idx.group_id
+                        && let Some(lane) = shard.fifo_groups.get_mut(g)
                     {
-                        self.waiters.notify_waiters();
+                        lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                        if lane.inflight_count == 0
+                            && (!lane.ready.is_empty()
+                                || shard.spill_cursor_seq.is_some()
+                                || shard.delayed_retry_seq.is_some())
+                        {
+                            notify_waiters = true;
+                        }
                     }
                 }
+                MsgState::Delayed => {
+                    self.delayed_count.fetch_sub(1, Ordering::Relaxed);
+                }
             }
-            MsgState::Delayed => {
-                self.delayed_count.fetch_sub(1, Ordering::Relaxed);
+            if let Some(tid) = idx.visibility_timer_id {
+                self.wheel.lock().cancel(tid);
             }
+            was_claim
+        };
+        if was_claim {
+            self.finish_move_claims(1);
+            notify_waiters = true;
         }
-        if let Some(tid) = idx.visibility_timer_id {
-            self.wheel.lock().cancel(tid);
+        if notify_waiters {
+            self.waiters.notify_waiters();
         }
     }
 
@@ -278,7 +328,7 @@ impl QueueRuntime {
         exact: bool,
     ) -> SqsResult<()> {
         let mut shard = self.cells[(cell as usize) % NUM_CELLS].lock();
-        let spill = exact && shard.non_inflight_count() >= self.max_resident_per_cell;
+        let non_inflight = shard.non_inflight_count();
         let Some(idx) = shard.msgs.get_mut(&seq) else {
             return Err(not_inflight());
         };
@@ -308,6 +358,9 @@ impl QueueRuntime {
             self.wheel_wake.notify_one();
             return Ok(());
         }
+        let prev_claim = std::mem::replace(&mut idx.move_claim, MoveClaim::None);
+        let spill = (exact || prev_claim == MoveClaim::ExternalExact)
+            && non_inflight >= self.max_resident_per_cell;
         idx.state = MsgState::Ready;
         idx.receipt_gen = idx.receipt_gen.saturating_add(1);
         let group_id = idx.group_id.clone();
@@ -329,6 +382,9 @@ impl QueueRuntime {
         drop(shard);
         self.inflight_count.fetch_sub(1, Ordering::Relaxed);
         self.ready_count.fetch_add(1, Ordering::Relaxed);
+        if prev_claim != MoveClaim::None {
+            self.finish_move_claims(1);
+        }
         self.waiters.notify_waiters();
         Ok(())
     }
@@ -375,12 +431,14 @@ fn decode_receipt_handle(handle: &str) -> SqsResult<(String, u16, u64, u64)> {
 pub(super) fn pop_exact_standard(
     shard: &mut CellShard,
     stored: &StoredMessageRecord,
+    move_claim: MoveClaim,
 ) -> Vec<(u64, u64, Option<String>)> {
     if let Some(idx) = shard.msgs.get_mut(&stored.seq) {
         if idx.state != MsgState::Ready {
             return Vec::new();
         }
         idx.state = MsgState::Inflight;
+        idx.move_claim = move_claim;
         let receipt_gen = idx.receipt_gen;
         shard.standard_ready.retain(|seq| *seq != stored.seq);
         return vec![(stored.seq, receipt_gen, None)];
@@ -393,6 +451,7 @@ pub(super) fn pop_exact_standard(
             receipt_gen: 1,
             visibility_timer_id: None,
             visible_at_ms: stored.visible_at_ms,
+            move_claim,
         },
     );
     vec![(stored.seq, 1, None)]
@@ -400,16 +459,90 @@ pub(super) fn pop_exact_standard(
 
 /// Exact cursor claims may target spilled rows even with a full resident working set.
 /// A failed claim must return to spill, not accumulate extra Ready index entries.
-pub(super) fn spill_failed_exact(shard: &mut CellShard, seq: u64, cap: usize) -> bool {
+pub(super) fn spill_failed_exact(shard: &mut CellShard, seq: u64, cap: usize) -> (bool, bool) {
     if shard.non_inflight_count() < cap
         || shard
             .msgs
             .get(&seq)
             .is_none_or(|idx| idx.state != MsgState::Inflight)
     {
-        return false;
+        return (false, false);
     }
-    shard.msgs.remove(&seq);
+    let was_claim = shard
+        .msgs
+        .remove(&seq)
+        .is_some_and(|idx| idx.move_claim != MoveClaim::None);
     shard.record_spill(seq);
-    true
+    (true, was_claim)
+}
+
+pub(super) fn pop_from_shard(
+    shard: &mut CellShard,
+    fifo: bool,
+    max: usize,
+    move_claim: MoveClaim,
+) -> Vec<(u64, u64, Option<String>)> {
+    let mut out = Vec::with_capacity(max);
+    if !fifo {
+        while out.len() < max {
+            let Some(seq) = shard.standard_ready.pop_front() else {
+                break;
+            };
+            if let Some(idx) = shard.msgs.get_mut(&seq)
+                && idx.state == MsgState::Ready
+            {
+                idx.state = MsgState::Inflight;
+                idx.move_claim = move_claim;
+                out.push((seq, idx.receipt_gen, idx.group_id.clone()));
+            }
+        }
+        return out;
+    }
+
+    // FIFO: round-robin across eligible (non-inflight) MessageGroupIds, allowing multiple messages
+    // from an eligible group within the same ReceiveMessage batch while blocking concurrent receivers.
+    let mut batch_groups: HashSet<String> = HashSet::new();
+    let mut idle_rotations = 0usize;
+    while out.len() < max {
+        let group_count = shard.fifo_group_order.len();
+        if group_count == 0 || idle_rotations >= group_count {
+            break;
+        }
+        let Some(g) = shard.fifo_group_order.pop_front() else {
+            break;
+        };
+        let mut popped_any = false;
+        let mut keep_group = true;
+        if let Some(lane) = shard.fifo_groups.get_mut(&g) {
+            let eligible = lane.inflight_count == 0 || batch_groups.contains(&g);
+            if eligible
+                && let Some(seq) = lane.ready.pop_front()
+                && let Some(idx) = shard.msgs.get_mut(&seq)
+                && idx.state == MsgState::Ready
+            {
+                idx.state = MsgState::Inflight;
+                idx.move_claim = move_claim;
+                lane.inflight_count += 1;
+                batch_groups.insert(g.clone());
+                out.push((seq, idx.receipt_gen, Some(g.clone())));
+                popped_any = true;
+            }
+            if lane.ready.is_empty() && lane.inflight_count == 0 {
+                keep_group = false;
+            }
+        } else {
+            keep_group = false;
+        }
+        if keep_group {
+            shard.fifo_group_order.push_back(g);
+        } else {
+            shard.fifo_groups.remove(&g);
+        }
+        if popped_any {
+            idle_rotations = 0;
+        } else {
+            idle_rotations += 1;
+        }
+    }
+    out
 }

@@ -28,6 +28,31 @@ pub fn payload_digest(payload: &[u8]) -> String {
     model::hex::encode(&model::crypto::sha256(payload))
 }
 
+/// Owned `'static` future for a single invocation-record persistence write.
+pub type InvocationWriteFuture = Pin<Box<dyn Future<Output = FunctionResult<()>> + Send + 'static>>;
+/// Synchronous cancellation hook for queued off-reactor invocation persistence.
+pub type QueuedWriteCancel = Box<dyn FnOnce() + Send>;
+
+/// Owned persistence future returned by [`InvocationRecordStore::begin_put_invocation_record`],
+/// optionally paired with a synchronous cancel hook for queued off-reactor work.
+pub struct PendingInvocationWrite {
+    future: InvocationWriteFuture,
+    cancel_queued: Option<QueuedWriteCancel>,
+}
+
+impl PendingInvocationWrite {
+    pub fn new(future: InvocationWriteFuture, cancel_queued: Option<QueuedWriteCancel>) -> Self {
+        Self {
+            future,
+            cancel_queued,
+        }
+    }
+
+    pub fn into_parts(self) -> (InvocationWriteFuture, Option<QueuedWriteCancel>) {
+        (self.future, self.cancel_queued)
+    }
+}
+
 /// Durable persistence port for `_gamja.function.invocations`.
 #[async_trait]
 pub trait InvocationRecordStore: Send + Sync + 'static {
@@ -42,23 +67,27 @@ pub trait InvocationRecordStore: Send + Sync + 'static {
 
     /// Begin persisting one invocation record and return an owned `'static` future so the
     /// caller does not hold an `Arc<dyn InvocationRecordStore>` across `.await`.
-    /// Durable implementations register blocking ownership synchronously here and return a
-    /// future that holds no store handle; their wait methods also cover queued work.
+    /// Durable implementations register blocking ownership synchronously here and provide a
+    /// `cancel_queued` hook that drops queued (not yet started) work synchronously so `Drop`
+    /// never deadlocks a saturated blocking pool waiting on queued tasks.
     fn begin_put_invocation_record(
         self: Arc<Self>,
         record: InvocationRecord,
-    ) -> Pin<Box<dyn Future<Output = FunctionResult<()>> + Send + 'static>> {
-        Box::pin(async move { self.put_invocation_record(record).await })
+    ) -> PendingInvocationWrite {
+        PendingInvocationWrite::new(
+            Box::pin(async move { self.put_invocation_record(record).await }),
+            None,
+        )
     }
 
-    /// Wait asynchronously for any in-flight background blocking work spawned by
-    /// [`Self::put_invocation_record`] (e.g. `tokio::task::spawn_blocking`) to finish and release
-    /// its store handles, even after the outer async task was cancelled/aborted.
+    /// Wait asynchronously for any already-running background blocking work spawned by
+    /// [`Self::put_invocation_record`] to finish and release its store handles.
     async fn wait_in_flight(&self) {}
 
-    /// Wait synchronously for all in-flight background blocking work spawned by
-    /// [`Self::put_invocation_record`] to finish and release its store handles. Safe to call from
-    /// `Drop` even on a `current_thread` Tokio runtime because blocking work runs off-reactor.
+    /// Wait synchronously for any already-running background blocking work spawned by
+    /// [`Self::put_invocation_record`] to finish and release its store handles. Queued work must
+    /// be cancelled beforehand via [`PendingInvocationWrite`]'s cancel hook so `Drop` never
+    /// deadlocks when called from the runtime's blocking pool.
     fn wait_in_flight_blocking(&self) {}
 }
 
@@ -76,6 +105,8 @@ struct WriterState {
     worker_running: bool,
     /// Target `(namespace, function_name)` of the single currently executing persistence write.
     in_flight: Option<(String, String)>,
+    /// Synchronous cancel hook for queued off-reactor work owned by the active persistence write.
+    in_flight_cancel: Option<QueuedWriteCancel>,
     /// Active full-function delete fences keyed by `(namespace, function_name)` -> refcount.
     deleting: HashMap<(String, String), usize>,
 }
@@ -172,6 +203,7 @@ impl BoundedInvocationWriter {
                 drain_on_close: false,
                 worker_running: false,
                 in_flight: None,
+                in_flight_cancel: None,
                 deleting: HashMap::new(),
             }),
             wake: Notify::new(),
@@ -312,6 +344,10 @@ impl BoundedInvocationWriter {
             {
                 handle.abort();
                 let _ = handle.await;
+                let cancel = self.shared.state.lock().in_flight_cancel.take();
+                if let Some(cancel) = cancel {
+                    cancel();
+                }
                 if let Some(store) = store_for_wait {
                     store.wait_in_flight().await;
                     drop(store);
@@ -325,12 +361,12 @@ impl BoundedInvocationWriter {
 
 impl Drop for BoundedInvocationWriter {
     fn drop(&mut self) {
-        let store = {
+        let (store, cancel) = {
             let mut state = self.shared.state.lock();
             state.closed = true;
             state.drain_on_close = false;
             state.queue.clear();
-            state.store.take()
+            (state.store.take(), state.in_flight_cancel.take())
         };
         self.shared.wake.notify_one();
         self.shared.idle_notify.notify_waiters();
@@ -338,9 +374,13 @@ impl Drop for BoundedInvocationWriter {
         if let Some(handle) = self.task.lock().take() {
             handle.abort();
         }
-        // Even on a `current_thread` runtime (or after task abort), wait synchronously for any
-        // already-spawned blocking persistence thread to finish and drop its store clone before
-        // releasing our final `Arc` reference.
+        // Cancel queued (not yet started) persistence synchronously before waiting so Drop on a
+        // blocking pool thread never deadlocks waiting for a task queued behind itself.
+        if let Some(cancel) = cancel {
+            cancel();
+        }
+        // Wait synchronously only for an already-running blocking persistence thread to finish and
+        // drop its store clone before releasing our final `Arc` reference.
         if let Some(store) = store {
             store.wait_in_flight_blocking();
             drop(store);
@@ -356,6 +396,7 @@ impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock();
         state.in_flight = None;
+        state.in_flight_cancel = None;
         self.shared.idle_notify.notify_waiters();
     }
 }
@@ -383,11 +424,13 @@ async fn run_consumer(shared: Arc<WriterShared>) {
                         continue;
                     }
                     if let Some(store) = state.store.clone() {
-                        state.in_flight =
-                            Some((record.namespace.clone(), record.function_name.clone()));
+                        let key = (record.namespace.clone(), record.function_name.clone());
                         // Register blocking persistence while the state lock is held, so
-                        // Drop cannot observe an idle gate before a picked write registers.
-                        picked = Some(store.begin_put_invocation_record(record));
+                        // Drop can cancel queued work or observe a running write atomically.
+                        let (fut, cancel) = store.begin_put_invocation_record(record).into_parts();
+                        state.in_flight = Some(key);
+                        state.in_flight_cancel = cancel;
+                        picked = Some(fut);
                         break;
                     }
                     state.queue.clear();

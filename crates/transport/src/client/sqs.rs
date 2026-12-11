@@ -4,12 +4,12 @@ use super::{ClientConfig, Connection};
 use contracts::sqs::{
     AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
     ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp, ChangeMessageVisibilityReq,
-    CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq, DeleteMessageBatchResp,
-    DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
-    GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp,
-    ListMessageMoveTasksReq, ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp,
-    ListQueuesReq, ListQueuesResp, MAX_SQS_WIRE_FRAME_BYTES, MoveMessageByCursorReq,
-    MoveMessageByCursorResp, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
+    ClaimMessageByCursorReq, ClaimMessageByCursorResp, CreateQueueReq, CreateQueueResp,
+    DeleteMessageBatchReq, DeleteMessageBatchResp, DeleteMessageReq, DeleteQueueReq,
+    GetQueueAttributesReq, GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp,
+    ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq,
+    ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp,
+    MAX_SQS_WIRE_FRAME_BYTES, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
     ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
     SendMessageBatchResp, SendMessageReq, SendMessageResp, SetQueueAttributesReq, SqsError,
     SqsFuture, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse, StartMessageMoveTaskReq,
@@ -43,7 +43,7 @@ pub const PATH_SQS_START_MOVE_TASK: &str = "/v1/sqs/start_move_task";
 pub const PATH_SQS_CANCEL_MOVE_TASK: &str = "/v1/sqs/cancel_move_task";
 pub const PATH_SQS_LIST_MOVE_TASKS: &str = "/v1/sqs/list_move_tasks";
 pub const PATH_SQS_PEEK_MESSAGES: &str = "/v1/sqs/peek_messages";
-pub const PATH_SQS_MOVE_MESSAGE_BY_CURSOR: &str = "/v1/sqs/move_message_by_cursor";
+pub const PATH_SQS_CLAIM_MESSAGE_BY_CURSOR: &str = "/v1/sqs/claim_message_by_cursor";
 pub const PATH_SQS_AUTHZ_INFO: &str = "/v1/sqs/authz_info";
 
 #[derive(Clone)]
@@ -198,7 +198,7 @@ fn request_queue_url(req: &SqsRpcRequest) -> Option<&str> {
         SqsRpcRequest::ListQueueTags(r) => Some(&r.queue_url),
         SqsRpcRequest::ListDeadLetterSourceQueues(r) => Some(&r.queue_url),
         SqsRpcRequest::PeekMessages(r) => Some(&r.queue_url),
-        SqsRpcRequest::MoveMessageByCursor(r) => Some(&r.queue_url),
+        SqsRpcRequest::ClaimMessageByCursor(r) => Some(&r.queue_url),
         SqsRpcRequest::GetQueueAuthzInfo { queue_url } => Some(queue_url),
         _ => None,
     }
@@ -434,11 +434,11 @@ impl SqsPort for SqsRpcClient {
         PeekMessages
     );
     sqs_unary!(
-        move_message_by_cursor,
-        MoveMessageByCursorReq,
-        MoveMessageByCursorResp,
-        PATH_SQS_MOVE_MESSAGE_BY_CURSOR,
-        MoveMessageByCursor
+        claim_message_by_cursor,
+        ClaimMessageByCursorReq,
+        ClaimMessageByCursorResp,
+        PATH_SQS_CLAIM_MESSAGE_BY_CURSOR,
+        ClaimMessageByCursor
     );
 
     fn get_queue_authz_info<'a>(&'a self, queue_url: &'a str) -> SqsFuture<'a, QueueAuthzInfo> {

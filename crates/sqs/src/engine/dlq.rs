@@ -4,10 +4,11 @@
 use super::SqsEngine;
 use crate::{catalog::QueueRecord, cell::QueueRuntime};
 use contracts::sqs::{
-    CancelMessageMoveTaskReq, CancelMessageMoveTaskResp, ListMessageMoveTasksReq,
-    ListMessageMoveTasksResp, MessageMoveTaskInfo, MoveMessageByCursorReq, MoveMessageByCursorResp,
-    ReceiveMessageReq, SqsError, SqsErrorCode, SqsMessage, SqsResult, StartMessageMoveTaskReq,
-    StartMessageMoveTaskResp, canonical_queue_arn, is_system_queue, queue_aws_arn, wire_queue_arn,
+    CancelMessageMoveTaskReq, CancelMessageMoveTaskResp, ClaimMessageByCursorReq,
+    ClaimMessageByCursorResp, ListMessageMoveTasksReq, ListMessageMoveTasksResp,
+    MAX_VISIBILITY_TIMEOUT_SECS, MessageMoveTaskInfo, ReceiveMessageReq, SqsError, SqsErrorCode,
+    SqsMessage, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp, canonical_queue_arn,
+    is_system_queue, queue_aws_arn, wire_queue_arn,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,42 +19,69 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Notify;
 
-fn move_receive_req(source: &QueueRecord, max: u32) -> ReceiveMessageReq {
+const DEFAULT_MOVE_CLAIM_TIMEOUT_SECS: u32 = 30;
+
+pub(crate) struct MoveCancel {
+    cancelled: AtomicBool,
+    pub(crate) wake: Notify,
+}
+
+impl MoveCancel {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            wake: Notify::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.wake.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+fn move_receive_req(source: &QueueRecord, max: u32, visibility_timeout: u32) -> ReceiveMessageReq {
     ReceiveMessageReq {
         queue_url: source.queue_url.clone(),
         attribute_names: vec!["All".into()],
         message_system_attribute_names: vec!["All".into()],
         message_attribute_names: vec!["All".into()],
         max_number_of_messages: Some(max),
-        // Durable recovery deadline if a process stops during the synchronous handoff.
-        visibility_timeout: Some(30),
+        // Durable recovery deadline if a process stops during handoff.
+        visibility_timeout: Some(visibility_timeout),
         wait_time_seconds: Some(0),
         receive_request_attempt_id: None,
     }
 }
 
 impl SqsEngine {
-    pub(crate) fn move_by_cursor_impl(
+    pub(crate) fn claim_by_cursor_impl(
         &self,
-        req: &MoveMessageByCursorReq,
-    ) -> SqsResult<MoveMessageByCursorResp> {
+        req: &ClaimMessageByCursorReq,
+    ) -> SqsResult<ClaimMessageByCursorResp> {
+        let vis_timeout = req
+            .visibility_timeout
+            .unwrap_or(DEFAULT_MOVE_CLAIM_TIMEOUT_SECS);
+        if vis_timeout == 0 || vis_timeout > MAX_VISIBILITY_TIMEOUT_SECS {
+            return Err(SqsError::invalid_param(format!(
+                "VisibilityTimeout must be between 1 and {MAX_VISIBILITY_TIMEOUT_SECS}"
+            )));
+        }
         let (source, rt) = self.resolve_queue(&req.queue_url)?;
-        let (dest, dest_rt) = self.resolve_queue(&req.destination_queue_url)?;
-        if source.pk == dest.pk {
-            return Err(SqsError::invalid_param(
-                "Source and destination must differ",
-            ));
-        }
-        let mut claimed = rt.receive_for_move(&source, &move_receive_req(&source, 1), Some(req))?;
-        let Some(msg) = claimed.pop() else {
-            return Ok(MoveMessageByCursorResp { moved: false });
-        };
-        if let Err(err) = transfer_claimed(&rt, &source, &dest_rt, &dest, &msg) {
-            let _ = rt.release_move_receipt(&source, &msg.receipt_handle, true);
-            return Err(err);
-        }
-        Ok(MoveMessageByCursorResp { moved: true })
+        let mut claimed = rt.receive_for_move(
+            &source,
+            &move_receive_req(&source, 1, vis_timeout),
+            Some(req),
+        )?;
+        Ok(ClaimMessageByCursorResp {
+            message: claimed.pop(),
+        })
     }
 
     pub(super) fn redrive_to_dlq(
@@ -178,7 +206,7 @@ impl SqsEngine {
         };
         self.catalog.put_move_task(&task_id, &info)?;
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(MoveCancel::new());
         self.active_move_cancels
             .lock()
             .insert(source_arn.clone(), Arc::clone(&cancel_flag));
@@ -214,8 +242,8 @@ impl SqsEngine {
         else {
             return Err(SqsError::invalid_param("Invalid TaskHandle"));
         };
-        if let Some(flag) = self.active_move_cancels.lock().get(&info.source_arn) {
-            flag.store(true, Ordering::SeqCst);
+        if let Some(cancel) = self.active_move_cancels.lock().get(&info.source_arn) {
+            cancel.cancel();
         }
         if info.status == "RUNNING" {
             info.status = "CANCELLING".to_owned();
@@ -264,11 +292,10 @@ async fn run_move_task(
     task_id: String,
     mut info: MessageMoveTaskInfo,
     source_queue: QueueRecord,
-    cancel_flag: Arc<AtomicBool>,
+    cancel: Arc<MoveCancel>,
 ) {
     let source_arn = info.source_arn.clone();
-    if let Err(err) =
-        execute_move_loop(&engine, &task_id, &mut info, &source_queue, &cancel_flag).await
+    if let Err(err) = execute_move_loop(&engine, &task_id, &mut info, &source_queue, &cancel).await
     {
         info.status = "FAILED".to_owned();
         info.failure_reason = Some(err.message);
@@ -282,7 +309,7 @@ async fn execute_move_loop(
     task_id: &str,
     info: &mut MessageMoveTaskInfo,
     source_queue: &QueueRecord,
-    cancel_flag: &AtomicBool,
+    cancel: &MoveCancel,
 ) -> SqsResult<u64> {
     let source_rt = engine.get_or_open_runtime(source_queue)?;
     let fallback_sources = if info.destination_arn.is_none() {
@@ -297,20 +324,39 @@ async fn execute_move_loop(
     let per_sec = info.max_number_of_messages_per_second;
 
     loop {
-        if cancel_flag.load(Ordering::SeqCst) || *stop_rx.borrow() {
+        let cancel_notified = cancel.wake.notified();
+        tokio::pin!(cancel_notified);
+        cancel_notified.as_mut().enable();
+        if cancel.is_cancelled() || *stop_rx.borrow() {
             info.status = "CANCELLED".to_owned();
             engine.catalog.put_move_task(task_id, info)?;
             return Ok(info.approximate_number_of_messages_moved);
         }
 
+        let waiter_notified = source_rt.waiters.notified();
+        tokio::pin!(waiter_notified);
+        waiter_notified.as_mut().enable();
+        let claim_epoch = source_rt.move_claim_epoch();
+
         let batch_max = per_sec.map_or(10, |r| r.clamp(1, 10));
         let msgs = source_rt.receive_for_move(
             source_queue,
-            &move_receive_req(source_queue, batch_max),
+            &move_receive_req(source_queue, batch_max, DEFAULT_MOVE_CLAIM_TIMEOUT_SECS),
             None,
         )?;
 
         if msgs.is_empty() {
+            if source_rt.has_active_move_claims() {
+                tokio::select! {
+                    () = &mut waiter_notified => {}
+                    () = &mut cancel_notified => {}
+                    _ = stop_rx.changed() => {}
+                }
+                continue;
+            }
+            if source_rt.move_claim_epoch() != claim_epoch {
+                continue;
+            }
             info.status = "COMPLETED".to_owned();
             engine.catalog.put_move_task(task_id, info)?;
             return Ok(info.approximate_number_of_messages_moved);
@@ -351,6 +397,7 @@ async fn execute_move_loop(
             let delay_ms = ((moved_in_batch.saturating_mul(1000)) / u64::from(rate)).max(10);
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                () = &mut cancel_notified => {}
                 _ = stop_rx.changed() => {}
             }
         } else {

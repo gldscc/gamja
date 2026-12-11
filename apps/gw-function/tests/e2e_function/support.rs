@@ -1316,50 +1316,40 @@ impl SqsPort for InMemorySqsPort {
             })
         })
     }
-    fn move_message_by_cursor<'a>(
+    fn claim_message_by_cursor<'a>(
         &'a self,
-        req: &'a contracts::sqs::MoveMessageByCursorReq,
-    ) -> SqsFuture<'a, contracts::sqs::MoveMessageByCursorResp> {
+        req: &'a contracts::sqs::ClaimMessageByCursorReq,
+    ) -> SqsFuture<'a, contracts::sqs::ClaimMessageByCursorResp> {
         Box::pin(async move {
             let seq = req
                 .cursor
                 .parse::<u64>()
                 .map_err(|_| SqsError::invalid_param("Invalid peek cursor"))?;
+            let vis = u64::from(req.visibility_timeout.unwrap_or(30));
+            let now = tokio::time::Instant::now();
             let mut queues = self.queues.lock();
-            let Some(index) = queues.get(&req.queue_url).and_then(|msgs| {
-                msgs.iter().position(|m| {
-                    m.seq == seq
-                        && m.id == req.message_id
-                        && m.visible_at <= tokio::time::Instant::now()
-                })
+            let Some(msg) = queues.get_mut(&req.queue_url).and_then(|msgs| {
+                msgs.iter_mut()
+                    .find(|m| m.seq == seq && m.id == req.message_id && m.visible_at <= now)
             }) else {
-                return Ok(contracts::sqs::MoveMessageByCursorResp { moved: false });
+                return Ok(contracts::sqs::ClaimMessageByCursorResp { message: None });
             };
-            let body = queues
-                .get(&req.queue_url)
-                .ok_or_else(|| SqsError::internal("source queue disappeared"))?[index]
-                .body
-                .clone();
-            let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            queues
-                .entry(req.destination_queue_url.clone())
-                .or_default()
-                .push(StoredMsg {
-                    seq: id,
-                    id: format!("msg-{id}"),
-                    receipt_handle: format!("rh-{id}"),
-                    body,
-                    receive_count: 0,
-                    first_receive_ms: None,
-                    sent_ts_ms: model::time::now_ms(),
-                    visible_at: tokio::time::Instant::now(),
-                });
-            queues
-                .get_mut(&req.queue_url)
-                .ok_or_else(|| SqsError::internal("source queue disappeared"))?
-                .remove(index);
-            self.notify.notify_waiters();
-            Ok(contracts::sqs::MoveMessageByCursorResp { moved: true })
+            msg.visible_at = now + Duration::from_secs(vis);
+            let mut attributes = std::collections::BTreeMap::new();
+            attributes.insert("SentTimestamp".into(), msg.sent_ts_ms.to_string());
+            attributes.insert(
+                "ApproximateReceiveCount".into(),
+                msg.receive_count.to_string(),
+            );
+            Ok(contracts::sqs::ClaimMessageByCursorResp {
+                message: Some(SqsMessage {
+                    message_id: msg.id.clone(),
+                    receipt_handle: msg.receipt_handle.clone(),
+                    body: msg.body.clone(),
+                    attributes,
+                    ..Default::default()
+                }),
+            })
         })
     }
 }

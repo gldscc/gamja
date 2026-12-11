@@ -24,7 +24,7 @@ use model::time::{Clock, SystemClock};
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -90,7 +90,7 @@ pub struct SqsEngine {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) queue_locks: Mutex<HashMap<String, Arc<QueueLifecycleGate>>>,
     pub(crate) runtimes: Mutex<HashMap<String, Arc<QueueRuntime>>>,
-    pub(crate) active_move_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub(crate) active_move_cancels: Mutex<HashMap<String, Arc<dlq::MoveCancel>>>,
     pub(crate) self_weak: Mutex<std::sync::Weak<Self>>,
     pub(crate) stop_tx: watch::Sender<bool>,
     timer_task: Mutex<Option<JoinHandle<()>>>,

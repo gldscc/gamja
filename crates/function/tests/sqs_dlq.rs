@@ -15,13 +15,13 @@ use std::{
 };
 
 use contracts::sqs::{
-    ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageReq,
-    FUNCTION_ASYNC_QUEUE_NAME, FUNCTION_DLQ_QUEUE_NAME, GetQueueUrlReq, GetQueueUrlResp,
-    MoveMessageByCursorReq, MoveMessageByCursorResp, PeekMessagesReq, PeekMessagesResp,
-    PeekedSqsMessage, ReceiveMessageReq, ReceiveMessageResp, SYSTEM_QUEUE_NAMESPACE,
-    SendMessageReq, SendMessageResp, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture,
-    SqsMessage, SqsPort, StartMessageMoveTaskReq, StartMessageMoveTaskResp,
-    function_account_dlq_queue_name, queue_gamja_arn,
+    ChangeMessageVisibilityReq, ClaimMessageByCursorReq, ClaimMessageByCursorResp, CreateQueueReq,
+    CreateQueueResp, DeleteMessageReq, FUNCTION_ASYNC_QUEUE_NAME, FUNCTION_DLQ_QUEUE_NAME,
+    GetQueueUrlReq, GetQueueUrlResp, PeekMessagesReq, PeekMessagesResp, PeekedSqsMessage,
+    ReceiveMessageReq, ReceiveMessageResp, SYSTEM_QUEUE_NAMESPACE, SendMessageReq, SendMessageResp,
+    SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture, SqsMessage, SqsPort,
+    StartMessageMoveTaskReq, StartMessageMoveTaskResp, function_account_dlq_queue_name,
+    queue_gamja_arn,
 };
 use function::{
     dlq::DeadLetterQueue,
@@ -329,53 +329,39 @@ impl SqsPort for MockSqs {
         })
     }
 
-    fn move_message_by_cursor<'a>(
+    fn claim_message_by_cursor<'a>(
         &'a self,
-        req: &'a MoveMessageByCursorReq,
-    ) -> SqsFuture<'a, MoveMessageByCursorResp> {
+        req: &'a ClaimMessageByCursorReq,
+    ) -> SqsFuture<'a, ClaimMessageByCursorResp> {
         Box::pin(async move {
             let seq = req
                 .cursor
                 .parse::<u64>()
                 .map_err(|_| SqsError::invalid_param("Invalid peek cursor"))?;
             let mut queues = self.queues.lock();
-            let Some(index) = queues.get(&req.queue_url).and_then(|q| {
+            let Some(msg) = queues.get_mut(&req.queue_url).and_then(|q| {
                 q.messages
-                    .iter()
-                    .position(|m| m.seq == seq && m.id == req.message_id && m.visible)
+                    .iter_mut()
+                    .find(|m| m.seq == seq && m.id == req.message_id && m.visible)
             }) else {
-                return Ok(MoveMessageByCursorResp { moved: false });
+                return Ok(ClaimMessageByCursorResp { message: None });
             };
-            if self.fail_send_to_queue.lock().as_deref() == Some(&req.destination_queue_url) {
-                return Err(SqsError::internal("injected send failure"));
-            }
-            let body = queues
-                .get(&req.queue_url)
-                .ok_or_else(|| SqsError::internal("source queue disappeared"))?
-                .messages[index]
-                .body
-                .clone();
-            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            queues
-                .entry(req.destination_queue_url.clone())
-                .or_default()
-                .messages
-                .push(Msg {
-                    seq,
-                    id: format!("m-{seq}"),
-                    receipt_handle: format!("rh-{seq}"),
-                    body,
-                    receive_count: 0,
-                    first_receive_ms: None,
-                    sent_ts_ms: self.now(),
-                    visible: true,
-                });
-            queues
-                .get_mut(&req.queue_url)
-                .ok_or_else(|| SqsError::internal("source queue disappeared"))?
-                .messages
-                .remove(index);
-            Ok(MoveMessageByCursorResp { moved: true })
+            msg.visible = false;
+            let mut attrs = BTreeMap::new();
+            attrs.insert("SentTimestamp".into(), msg.sent_ts_ms.to_string());
+            attrs.insert(
+                "ApproximateReceiveCount".into(),
+                msg.receive_count.to_string(),
+            );
+            Ok(ClaimMessageByCursorResp {
+                message: Some(SqsMessage {
+                    message_id: msg.id.clone(),
+                    receipt_handle: msg.receipt_handle.clone(),
+                    body: msg.body.clone(),
+                    attributes: attrs,
+                    ..Default::default()
+                }),
+            })
         })
     }
 
@@ -1050,82 +1036,185 @@ mod real_storage {
             .await
             .unwrap();
         let ns = "redrive-race";
-        let (_, arn) = queue_a.ensure_account_dlq(ns).await.unwrap();
+        let (dlq_url, arn) = queue_a.ensure_account_dlq(ns).await.unwrap();
+
+        let wait_task_completed = |expected_handle: String, expected_moved: u64| {
+            let engine = engine.clone();
+            let arn = arn.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let tasks = engine
+                            .list_message_move_tasks(&ListMessageMoveTasksReq {
+                                source_arn: arn.clone(),
+                                max_results: Some(10),
+                            })
+                            .await
+                            .unwrap();
+                        let info = tasks
+                            .results
+                            .iter()
+                            .find(|t| t.task_handle.as_deref() == Some(expected_handle.as_str()))
+                            .expect("move task listed");
+                        if info.status == "COMPLETED" {
+                            assert_eq!(info.approximate_number_of_messages_moved, expected_moved);
+                            break;
+                        }
+                        assert_eq!(info.status, "RUNNING");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        // 1. Overlapping rejection path: hold the filtered destination write, start an unfiltered
+        //    StartMessageMoveTask, assert it stays RUNNING while the claim is held, then reject
+        //    the held destination write and assert the unfiltered task picks up the released claim.
         queue_a
-            .enqueue_dead_letter(ns, failed(ns, "target", "once"))
+            .enqueue_dead_letter(ns, failed(ns, "target", "recovered-after-reject"))
             .await
             .unwrap();
-
-        // A rejected destination commit must release the source claim without deleting it.
+        let (entered, release) = router.destination_gate.hold_next();
         router
             .destination_gate
             .reject_once
             .store(true, Ordering::SeqCst);
-        assert!(
-            queue_a
-                .redrive_dead_letters(ns, Some("target"), Some(1), None)
+        let qa = queue_a.clone();
+        let rejected = tokio::spawn(async move {
+            qa.redrive_dead_letters(ns, Some("target"), Some(1), None)
                 .await
-                .is_err()
-        );
+        });
+        entered.await.unwrap();
+        let task_handle = queue_b
+            .redrive_dead_letters(ns, None, None, None)
+            .await
+            .unwrap()
+            .task_handle
+            .expect("unfiltered redrive starts move task");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let running = engine
+            .list_message_move_tasks(&ListMessageMoveTasksReq {
+                source_arn: arn.clone(),
+                max_results: Some(10),
+            })
+            .await
+            .unwrap();
         assert_eq!(
-            queue_b
-                .list_dead_letters(ns, None, None, 10)
-                .await
+            running
+                .results
+                .iter()
+                .find(|t| t.task_handle.as_deref() == Some(task_handle.as_str()))
                 .unwrap()
-                .dead_letters
-                .len(),
-            1
+                .status,
+            "RUNNING",
+            "unfiltered move task must not complete while a concurrent move claim owns the message"
         );
+        release.send(()).unwrap();
+        assert!(rejected.await.unwrap().is_err());
+        wait_task_completed(task_handle, 1).await;
+        assert_empty(&router, &function_account_dlq_queue_name(ns));
+        let deliveries = queue_b.poll(10, 0, 30).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].envelope.request_id, "recovered-after-reject");
+        queue_b.ack(&deliveries[0].receipt_handle).await.unwrap();
+        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
 
-        // Block the first filtered request *inside* the destination durability port after its
-        // source receipt has been claimed. Even advancing beyond the legacy visibility lease
-        // must not allow a second filtered request or an unfiltered move task to steal it.
+        // 2. Overlapping success path: hold the filtered destination write, verify concurrent
+        //    filtered redrive sees 0 and unfiltered move task stays RUNNING until the claim is
+        //    deleted after destination durability, then completes with moved=0 and 1 delivery.
+        queue_a
+            .enqueue_dead_letter(ns, failed(ns, "target", "once"))
+            .await
+            .unwrap();
         let (entered, release) = router.destination_gate.hold_next();
+        let qa = queue_a.clone();
         let first = tokio::spawn(async move {
-            queue_a
-                .redrive_dead_letters(ns, Some("target"), Some(1), None)
+            qa.redrive_dead_letters(ns, Some("target"), Some(1), None)
                 .await
                 .unwrap()
         });
         entered.await.unwrap();
-        clock.advance(31_000);
-        engine.drive_wheel_once();
         let concurrent = queue_b
             .redrive_dead_letters(ns, Some("target"), Some(1), None)
             .await
             .unwrap();
         assert_eq!(concurrent.redriven_count, Some(0));
-        let task = queue_b
+        let task_handle = queue_b
             .redrive_dead_letters(ns, None, None, None)
             .await
+            .unwrap()
+            .task_handle
+            .expect("unfiltered redrive starts move task");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let running = engine
+            .list_message_move_tasks(&ListMessageMoveTasksReq {
+                source_arn: arn.clone(),
+                max_results: Some(10),
+            })
+            .await
             .unwrap();
-        assert!(task.task_handle.is_some());
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let tasks = engine
-                    .list_message_move_tasks(&ListMessageMoveTasksReq {
-                        source_arn: arn.clone(),
-                        max_results: Some(10),
-                    })
-                    .await
-                    .unwrap();
-                let info = &tasks.results[0];
-                if info.status == "COMPLETED" {
-                    assert_eq!(info.approximate_number_of_messages_moved, 0);
-                    break;
-                }
-                assert_eq!(info.status, "RUNNING");
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        assert_eq!(
+            running
+                .results
+                .iter()
+                .find(|t| t.task_handle.as_deref() == Some(task_handle.as_str()))
+                .unwrap()
+                .status,
+            "RUNNING",
+            "unfiltered move task must wait until active claim finishes"
+        );
         release.send(()).unwrap();
         assert_eq!(first.await.unwrap().redriven_count, Some(1));
+        wait_task_completed(task_handle, 0).await;
         assert_empty(&router, &function_account_dlq_queue_name(ns));
         let deliveries = queue_b.poll(10, 0, 30).await.unwrap();
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].envelope.request_id, "once");
+        queue_b.ack(&deliveries[0].receipt_handle).await.unwrap();
+        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+
+        // 3. Orphaned claim lease expiry: if a filtered caller crashes after claiming, the timed
+        //    recovery lease returns the message to Ready without bumping receive count and wakes
+        //    a waiting unfiltered move task to complete the move.
+        queue_a
+            .enqueue_dead_letter(ns, failed(ns, "target", "orphan-claim"))
+            .await
+            .unwrap();
+        let peek = engine
+            .peek_messages(&PeekMessagesReq {
+                queue_url: dlq_url.clone(),
+                max_number_of_messages: Some(1),
+                cursor: None,
+            })
+            .await
+            .unwrap();
+        let entry = &peek.messages[0];
+        let claimed = engine
+            .claim_message_by_cursor(&ClaimMessageByCursorReq {
+                queue_url: dlq_url.clone(),
+                cursor: entry.cursor.clone(),
+                message_id: entry.message.message_id.clone(),
+                visibility_timeout: Some(30),
+            })
+            .await
+            .unwrap();
+        assert!(claimed.message.is_some());
+        let task_handle = queue_b
+            .redrive_dead_letters(ns, None, None, None)
+            .await
+            .unwrap()
+            .task_handle
+            .expect("unfiltered redrive starts move task");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        clock.advance(31_000);
+        engine.drive_wheel_once();
+        wait_task_completed(task_handle, 1).await;
+        assert_empty(&router, &function_account_dlq_queue_name(ns));
+        let deliveries = queue_b.poll(10, 0, 30).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].envelope.request_id, "orphan-claim");
         queue_b.ack(&deliveries[0].receipt_handle).await.unwrap();
         assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
         engine.shutdown().await;
@@ -1494,5 +1583,359 @@ mod real_storage {
             }
         }
         promoted.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn filtered_redrive_routes_to_separate_source_and_destination_leaders() {
+        use contracts::{
+            controller::ReplicaGroupRecord,
+            replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
+        };
+        use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
+        use std::{
+            collections::HashMap,
+            net::{IpAddr, Ipv4Addr, SocketAddr},
+            sync::atomic::AtomicUsize,
+        };
+        use transport::{
+            AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig,
+            start_multiplex_tls,
+        };
+
+        struct LeaderFencedDurability {
+            leader_idx: usize,
+            queue_pk: String,
+            owners: Arc<Mutex<HashMap<String, usize>>>,
+            locked_owners: Arc<AtomicBool>,
+            foreign_writes: Arc<AtomicUsize>,
+            gate: Arc<WriteGate>,
+        }
+        impl KvDurabilityPort for LeaderFencedDurability {
+            fn before_write(&self, commit_seq: u64) -> Result<()> {
+                let mut owners = self.owners.lock();
+                if let Some(&owner) = owners.get(&self.queue_pk) {
+                    if owner != self.leader_idx {
+                        self.foreign_writes.fetch_add(1, Ordering::SeqCst);
+                        return Err(model::Error::Conflict(
+                            format!(
+                                "leader {} does not own queue {} (owner {})",
+                                self.leader_idx, self.queue_pk, owner
+                            )
+                            .into(),
+                        ));
+                    }
+                } else if !self.locked_owners.load(Ordering::SeqCst) {
+                    owners.insert(self.queue_pk.clone(), self.leader_idx);
+                } else {
+                    self.foreign_writes.fetch_add(1, Ordering::SeqCst);
+                    return Err(model::Error::Conflict(
+                        format!(
+                            "unexpected queue {} on leader {}",
+                            self.queue_pk, self.leader_idx
+                        )
+                        .into(),
+                    ));
+                }
+                drop(owners);
+                self.gate.before_write(commit_seq)
+            }
+            fn after_commit(&self, a: u64, b: u64) -> Result<()> {
+                self.gate.after_commit(a, b)
+            }
+        }
+
+        struct LeaderRouter {
+            leader_idx: usize,
+            store: Arc<Store>,
+            gate: Arc<WriteGate>,
+            owners: Arc<Mutex<HashMap<String, usize>>>,
+            locked_owners: Arc<AtomicBool>,
+            foreign_writes: Arc<AtomicUsize>,
+        }
+        impl SqsStoreRouter for LeaderRouter {
+            fn open_queue_handles(
+                &self,
+                key: &[u8],
+            ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
+                let queue_pk = std::str::from_utf8(key).unwrap().to_owned();
+                Ok((
+                    self.store.clone(),
+                    Arc::new(LeaderFencedDurability {
+                        leader_idx: self.leader_idx,
+                        queue_pk,
+                        owners: self.owners.clone(),
+                        locked_owners: self.locked_owners.clone(),
+                        foreign_writes: self.foreign_writes.clone(),
+                        gate: self.gate.clone(),
+                    }),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
+        let catalog_store = Arc::new(
+            Store::new(
+                Group::create_image(dir.path().join("catalog.img"), 32 << 20).unwrap(),
+                Limits::default(),
+            )
+            .unwrap(),
+        );
+        let catalog = Arc::new(TableEngine::new(catalog_store, slab.clone()));
+        let owners = Arc::new(Mutex::new(HashMap::new()));
+        let locked_owners = Arc::new(AtomicBool::new(false));
+        let foreign_writes = Arc::new(AtomicUsize::new(0));
+        let stores: [Arc<Store>; 2] = std::array::from_fn(|idx| {
+            Arc::new(
+                Store::new(
+                    Group::create_image(dir.path().join(format!("leader-{idx}.img")), 32 << 20)
+                        .unwrap(),
+                    Limits::default(),
+                )
+                .unwrap(),
+            )
+        });
+        let gates: [Arc<WriteGate>; 2] = std::array::from_fn(|_| Arc::new(WriteGate::default()));
+        let engines: [Arc<SqsEngine>; 2] = std::array::from_fn(|idx| {
+            SqsEngine::open_with_router_and_clock(
+                Arc::new(LeaderRouter {
+                    leader_idx: idx,
+                    store: stores[idx].clone(),
+                    gate: gates[idx].clone(),
+                    owners: owners.clone(),
+                    locked_owners: locked_owners.clone(),
+                    foreign_writes: foreign_writes.clone(),
+                }),
+                slab.clone(),
+                catalog.clone(),
+                catalog.clone(),
+                SqsConfig::default(),
+                Arc::new(ManualClock(AtomicU64::new(6_000_000))),
+            )
+        });
+
+        let (ca_mat, ca) =
+            CaAuthority::generate("Gamja-SplitLeader-Test-CA", model::time::now_secs()).unwrap();
+        let ca_pem = ca_mat.cert_pem.into_bytes();
+        let issue = |serial: u64, role: PeerRole, node: &str| {
+            let kp = generate_keypair_and_pop(|_| b"split-leader-pop".to_vec()).unwrap();
+            let dns = ["localhost".to_owned()];
+            let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
+            let signed = ca
+                .sign_leaf(&LeafCertSpec {
+                    serial,
+                    role,
+                    node_id: node,
+                    dns_names: &dns,
+                    ip_addrs: &ips,
+                    pubkey_sec1: &kp.pubkey_sec1,
+                    now_unix_secs: model::time::now_secs(),
+                    ttl_secs: 3600,
+                })
+                .unwrap();
+            (signed.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec())
+        };
+
+        let mut servers = Vec::new();
+        let mut addrs = Vec::new();
+        for (idx, engine) in engines.iter().enumerate() {
+            let (srv_cert, srv_key) =
+                issue(10 + idx as u64, PeerRole::Agent, &format!("agent-{idx}"));
+            let ext = sqs::SqsRpcExtension::new(engine.clone());
+            let services = MultiplexServices::builder()
+                .with_extension(&ext)
+                .unwrap()
+                .build();
+            let mut cfg = ServerConfig::mtls(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+            cfg.request_timeout = Duration::from_secs(10);
+            let server = start_multiplex_tls(cfg, services, &srv_cert, &srv_key, &ca_pem).unwrap();
+            addrs.push(server.address());
+            servers.push(server);
+        }
+
+        let (cli_cert, cli_key) = issue(30, PeerRole::GatewayFunction, "gw-fn-split");
+        let rep0 = ReplicaId([1; 16]);
+        let rep1 = ReplicaId([2; 16]);
+        let pool = AgentPool::new(
+            vec![
+                AgentEndpoint {
+                    node_id: "agent-0".into(),
+                    address: addrs[0],
+                    is_primary: true,
+                    ready: true,
+                    replica_id: Some(rep0),
+                },
+                AgentEndpoint {
+                    node_id: "agent-1".into(),
+                    address: addrs[1],
+                    is_primary: false,
+                    ready: true,
+                    replica_id: Some(rep1),
+                },
+            ],
+            AgentPoolConfig::mtls(&ca_pem, &cli_cert, &cli_key).unwrap(),
+        )
+        .unwrap();
+        pool.replace_group_leaders(
+            1,
+            &[
+                ReplicaGroupRecord {
+                    group_id: ReplicaGroupId([10; 16]),
+                    leader_replica: rep0,
+                    term: AuthorityTerm(1),
+                    members: vec![rep0],
+                    erasure: None,
+                    last_promotion_ms: 1,
+                    sub_quorum_fail_closed: false,
+                },
+                ReplicaGroupRecord {
+                    group_id: ReplicaGroupId([20; 16]),
+                    leader_replica: rep1,
+                    term: AuthorityTerm(1),
+                    members: vec![rep1],
+                    erasure: None,
+                    last_promotion_ms: 1,
+                    sub_quorum_fail_closed: false,
+                },
+            ],
+        )
+        .unwrap();
+
+        let sqs_client: Arc<dyn SqsPort> = Arc::new(pool.sqs_client().unwrap());
+        let queue = SqsAsyncInvocationQueue::ensure(sqs_client.clone(), REGION)
+            .await
+            .unwrap();
+
+        // Discover the destination owner (_gamja.function.async) via an actual routed write.
+        queue
+            .enqueue(sample_env("probe", "probe-fn", "probe-0"))
+            .await
+            .unwrap();
+        let probe = queue.poll(1, 0, 30).await.unwrap().pop().unwrap();
+        queue.ack(&probe.receipt_handle).await.unwrap();
+        let async_pk =
+            sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, FUNCTION_ASYNC_QUEUE_NAME);
+        let dest_leader = *owners.lock().get(&async_pk).expect("async owner recorded");
+
+        // Find an account namespace whose DLQ routes to the OTHER replica-group leader.
+        let mut split_ns = None;
+        for i in 0..64 {
+            let candidate = format!("split-acct-{i}");
+            let dlq_pk = sqs::catalog::SqsCatalog::queue_pk(
+                SYSTEM_QUEUE_NAMESPACE,
+                &function_account_dlq_queue_name(&candidate),
+            );
+            queue
+                .enqueue_dead_letter(&candidate, failed(&candidate, "target", "cross-leader"))
+                .await
+                .unwrap();
+            let dlq_leader = *owners.lock().get(&dlq_pk).expect("dlq owner recorded");
+            if dlq_leader != dest_leader {
+                split_ns = Some((candidate, dlq_leader, dlq_pk));
+                break;
+            }
+            // Clean up same-leader candidate so all queues stay tidy.
+            let moved = queue
+                .redrive_dead_letters(&candidate, Some("target"), Some(1), None)
+                .await
+                .unwrap();
+            assert_eq!(moved.redriven_count, Some(1));
+            let d = queue.poll(1, 0, 30).await.unwrap().pop().unwrap();
+            queue.ack(&d.receipt_handle).await.unwrap();
+        }
+        let (ns, src_leader, dlq_pk) =
+            split_ns.expect("found account DLQ routed to separate leader from async queue");
+        assert_ne!(src_leader, dest_leader);
+        locked_owners.store(true, Ordering::SeqCst);
+
+        // 1. Hold the destination write on `dest_leader` and verify the source claim stays held on
+        //    `src_leader` until the destination owner decides; rejecting releases the source claim.
+        let (entered, release) = gates[dest_leader].hold_next();
+        gates[dest_leader].reject_once.store(true, Ordering::SeqCst);
+        let q1 = queue.clone();
+        let ns1 = ns.clone();
+        let held = tokio::spawn(async move {
+            q1.redrive_dead_letters(&ns1, Some("target"), Some(1), None)
+                .await
+        });
+        entered.await.unwrap();
+        // While destination write is held on dest_leader, another filtered redrive sees 0 available.
+        let concurrent = queue
+            .redrive_dead_letters(&ns, Some("target"), Some(1), None)
+            .await
+            .unwrap();
+        assert_eq!(concurrent.redriven_count, Some(0));
+        let (dlq_url, _) = queue.ensure_account_dlq(&ns).await.unwrap();
+        let held_attrs = engines[src_leader]
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: dlq_url.clone(),
+                attribute_names: vec![
+                    "ApproximateNumberOfMessages".into(),
+                    "ApproximateNumberOfMessagesNotVisible".into(),
+                ],
+            })
+            .await
+            .unwrap();
+        assert_eq!(held_attrs.attributes["ApproximateNumberOfMessages"], "0");
+        assert_eq!(
+            held_attrs.attributes["ApproximateNumberOfMessagesNotVisible"],
+            "1"
+        );
+        release.send(()).unwrap();
+        assert!(held.await.unwrap().is_err());
+        let released_attrs = engines[src_leader]
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: dlq_url,
+                attribute_names: vec![
+                    "ApproximateNumberOfMessages".into(),
+                    "ApproximateNumberOfMessagesNotVisible".into(),
+                ],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            released_attrs.attributes["ApproximateNumberOfMessages"],
+            "1"
+        );
+        assert_eq!(
+            released_attrs.attributes["ApproximateNumberOfMessagesNotVisible"],
+            "0"
+        );
+
+        // 2. Successful filtered redrive transfers from src_leader to dest_leader with 0 foreign
+        //    writes on either leader and exact 0 durable residual on both stores after ack.
+        let moved = queue
+            .redrive_dead_letters(&ns, Some("target"), Some(1), None)
+            .await
+            .unwrap();
+        assert_eq!(moved.redriven_count, Some(1));
+        assert_eq!(
+            foreign_writes.load(Ordering::SeqCst),
+            0,
+            "filtered redrive must route every write to its owning replica-group leader"
+        );
+        let deliveries = queue.poll(10, 0, 30).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].envelope.request_id, "cross-leader");
+        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
+
+        for (idx, pk) in [(src_leader, &dlq_pk), (dest_leader, &async_pk)] {
+            let durable = CellDurableStore::new(stores[idx].clone(), slab.clone());
+            let mut count = 0;
+            durable
+                .visit_queue_messages(&queue_hash(pk), |_| {
+                    count += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(count, 0, "leader {idx} queue {pk} has residual messages");
+        }
+
+        for engine in &engines {
+            engine.shutdown().await;
+        }
+        for server in servers {
+            server.shutdown().unwrap();
+        }
     }
 }

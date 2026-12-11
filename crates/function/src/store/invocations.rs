@@ -1,7 +1,10 @@
 //! `_gamja.function.invocations` TTL table persistence over `PlatformTableClient`.
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use contracts::table::{
@@ -10,7 +13,10 @@ use contracts::table::{
     platform_specs::FUNCTION_INVOCATIONS_TTL_ATTR,
 };
 use parking_lot::{Condvar, Mutex};
-use tokio::sync::Notify;
+use tokio::{
+    sync::{Notify, oneshot},
+    task::AbortHandle,
+};
 
 use super::{
     metadata::{FunctionKey, PlatformFunctionMetadataStore},
@@ -19,7 +25,7 @@ use super::{
 };
 use crate::{
     FunctionResult,
-    invocations::InvocationRecordStore,
+    invocations::{InvocationRecordStore, PendingInvocationWrite},
     ports::Page,
     record::{InvocationRecord, InvocationSource, InvocationStatus},
 };
@@ -36,46 +42,97 @@ pub(super) const FUNCTION_INSTANCE_ID_ATTR: &str = "instance_id";
 /// Maximum single-table delete batches per `purge_invocation_partition` pass (`10 * 100 = 1_000` rows).
 const MAX_PURGE_BATCHES_PER_PASS: usize = 10;
 
-/// Tracks active `tokio::task::spawn_blocking` invocation persistence calls so shutdown and
-/// synchronous `Drop` (including on `current_thread` runtimes) can deterministically wait for
-/// blocking threads to release their cloned `PlatformFunctionMetadataStore` handles.
+struct PendingBlockingWrite {
+    store: PlatformFunctionMetadataStore,
+    record: InvocationRecord,
+    tx: oneshot::Sender<FunctionResult<()>>,
+}
+
+#[derive(Default)]
+struct GateState {
+    next_id: u64,
+    queued: HashMap<u64, PendingBlockingWrite>,
+    running: usize,
+}
+
+/// Tracks queued and running `tokio::task::spawn_blocking` invocation persistence calls.
+///
+/// Queued payloads live inside `state.queued` rather than in the `spawn_blocking` closure so
+/// synchronous cancellation (including from `Drop` on a saturated single-thread blocking pool) can
+/// drop the cloned store handle immediately without waiting for a blocking thread to dequeue the
+/// task, while `wait_blocking` / `wait_async` wait solely for already-running worker threads.
 #[derive(Default)]
 pub(super) struct InFlightBlockingGate {
-    active: Mutex<usize>,
+    state: Mutex<GateState>,
     cv: Condvar,
     notify: Notify,
 }
 
-pub(super) struct InFlightBlockingGuard {
+struct RunningGuard {
     gate: Arc<InFlightBlockingGate>,
 }
 
-/// Capture as one object so cancellation of a queued (not yet started) blocking task
-/// also drops the backing store before publishing gate completion.
-struct BlockingWrite {
-    store: PlatformFunctionMetadataStore,
-    _guard: InFlightBlockingGuard,
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock();
+        state.running = state.running.saturating_sub(1);
+        if state.running == 0 {
+            self.gate.cv.notify_all();
+            self.gate.notify.notify_waiters();
+        }
+    }
 }
 
-impl BlockingWrite {
-    fn run(self, record: InvocationRecord) -> FunctionResult<()> {
-        self.store.put_invocation_record_sync(record)
+struct QueuedCancelGuard {
+    gate: Arc<InFlightBlockingGate>,
+    abort: AbortHandle,
+    id: u64,
+}
+
+impl Drop for QueuedCancelGuard {
+    fn drop(&mut self) {
+        self.abort.abort();
+        self.gate.cancel_queued(self.id);
     }
 }
 
 impl InFlightBlockingGate {
-    pub(super) fn enter(self: &Arc<Self>) -> InFlightBlockingGuard {
-        let mut active = self.active.lock();
-        *active += 1;
-        InFlightBlockingGuard {
-            gate: Arc::clone(self),
-        }
+    fn enqueue(&self, pending: PendingBlockingWrite) -> u64 {
+        let mut state = self.state.lock();
+        let id = state.next_id;
+        state.next_id = id.wrapping_add(1);
+        state.queued.insert(id, pending);
+        id
+    }
+
+    fn cancel_queued(&self, id: u64) {
+        let removed = self.state.lock().queued.remove(&id);
+        drop(removed);
+    }
+
+    fn run_queued(self: Arc<Self>, id: u64) {
+        let pending = {
+            let mut state = self.state.lock();
+            let Some(pending) = state.queued.remove(&id) else {
+                return;
+            };
+            state.running += 1;
+            pending
+        };
+        // `_running` is declared before `store` so even on unwind, `store` drops first.
+        let _running = RunningGuard {
+            gate: Arc::clone(&self),
+        };
+        let PendingBlockingWrite { store, record, tx } = pending;
+        let result = store.put_invocation_record_sync(record);
+        drop(store);
+        let _ = tx.send(result);
     }
 
     pub(super) fn wait_blocking(&self) {
-        let mut active = self.active.lock();
-        while *active > 0 {
-            self.cv.wait(&mut active);
+        let mut state = self.state.lock();
+        while state.running > 0 {
+            self.cv.wait(&mut state);
         }
     }
 
@@ -84,21 +141,10 @@ impl InFlightBlockingGate {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if *self.active.lock() == 0 {
+            if self.state.lock().running == 0 {
                 return;
             }
             notified.await;
-        }
-    }
-}
-
-impl Drop for InFlightBlockingGuard {
-    fn drop(&mut self) {
-        let mut active = self.gate.active.lock();
-        *active = active.saturating_sub(1);
-        if *active == 0 {
-            self.gate.cv.notify_all();
-            self.gate.notify.notify_waiters();
         }
     }
 }
@@ -321,32 +367,48 @@ impl PlatformFunctionMetadataStore {
         Ok(true)
     }
 
-    fn spawn_put_invocation_record(
-        &self,
-        record: InvocationRecord,
-    ) -> impl Future<Output = FunctionResult<()>> + Send + 'static {
-        let write = BlockingWrite {
+    fn spawn_put_invocation_record(&self, record: InvocationRecord) -> PendingInvocationWrite {
+        let gate = Arc::clone(&self.invocation_write_gate);
+        let (tx, rx) = oneshot::channel();
+        let id = gate.enqueue(PendingBlockingWrite {
             store: self.clone(),
-            _guard: self.invocation_write_gate.enter(),
+            record,
+            tx,
+        });
+        let run_gate = Arc::clone(&gate);
+        let handle = tokio::task::spawn_blocking(move || run_gate.run_queued(id));
+        let abort = handle.abort_handle();
+        let cancel_gate = Arc::clone(&gate);
+        let cancel_abort = abort.clone();
+        let cancel = Box::new(move || {
+            cancel_abort.abort();
+            cancel_gate.cancel_queued(id);
+        });
+        let fut = async move {
+            let _cancel_guard = QueuedCancelGuard { gate, abort, id };
+            match rx.await {
+                Ok(result) => result,
+                Err(_) => Err(service_error("invocation record write cancelled")),
+            }
         };
-        let handle = tokio::task::spawn_blocking(move || write.run(record));
-        async move { handle.await.map_err(service_error)? }
+        PendingInvocationWrite::new(Box::pin(fut), Some(cancel))
     }
 }
 
 #[async_trait]
 impl InvocationRecordStore for PlatformFunctionMetadataStore {
     async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()> {
-        self.spawn_put_invocation_record(record).await
+        let (fut, _cancel) = self.spawn_put_invocation_record(record).into_parts();
+        fut.await
     }
 
     fn begin_put_invocation_record(
         self: Arc<Self>,
         record: InvocationRecord,
-    ) -> Pin<Box<dyn Future<Output = FunctionResult<()>> + Send + 'static>> {
-        let fut = self.spawn_put_invocation_record(record);
+    ) -> PendingInvocationWrite {
+        let pending = self.spawn_put_invocation_record(record);
         drop(self);
-        Box::pin(fut)
+        pending
     }
 
     async fn list_invocation_records(

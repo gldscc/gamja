@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 ///   async invocation queue and default DLQ (`CreateQueue`, `GetQueueUrl`, `SetQueueAttributes`,
 ///   `SendMessage`, `ReceiveMessage`, `DeleteMessage`, `ChangeMessageVisibility`,
 ///   `StartMessageMoveTask` with explicit source and destination, `PeekMessages`, and
-///   `MoveMessageByCursor`), strictly within `(namespace = "_gamja",
+///   `ClaimMessageByCursor`), strictly within `(namespace = "_gamja",
 ///   queue_name = "_gamja.function.*")` and with no cross-queue redrive associations.
 /// - [`PeerRole::GatewaySqs`] and [`PeerRole::GatewayS3`] are strictly denied access to any
 ///   reserved system queue (`namespace == "_gamja"` or `queue_name` starting with `"_gamja."`),
@@ -153,10 +153,8 @@ fn authorize_gateway_function(req: &SqsRpcRequest) -> Result<()> {
             let (ns, name) = parse_url_identity(&r.queue_url)?;
             require_function_queue(&ns, &name)
         }
-        SqsRpcRequest::MoveMessageByCursor(r) => {
+        SqsRpcRequest::ClaimMessageByCursor(r) => {
             let (ns, name) = parse_url_identity(&r.queue_url)?;
-            require_function_queue(&ns, &name)?;
-            let (ns, name) = parse_url_identity(&r.destination_queue_url)?;
             require_function_queue(&ns, &name)
         }
         SqsRpcRequest::DeleteQueue(_)
@@ -266,7 +264,7 @@ fn authorize_tenant_gateway(engine: &SqsEngine, req: &SqsRpcRequest) -> Result<(
             }
             Ok(())
         }
-        SqsRpcRequest::PeekMessages(_) | SqsRpcRequest::MoveMessageByCursor(_) => {
+        SqsRpcRequest::PeekMessages(_) | SqsRpcRequest::ClaimMessageByCursor(_) => {
             Err(Error::Unauthorized)
         }
     }

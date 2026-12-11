@@ -457,18 +457,22 @@ impl DlqSourceReceiveMetadata {
     }
 }
 
-/// Internal exclusive move of a previously peeked message by exact cursor and message ID.
+/// Internal exclusive claim of a previously peeked message by exact cursor and message ID.
+/// Routed strictly to the source queue's owner; callers deliver to the destination queue's
+/// owner via `SendMessage` before deleting (or releasing via `ChangeMessageVisibility(0)`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MoveMessageByCursorReq {
+pub struct ClaimMessageByCursorReq {
     pub queue_url: String,
-    pub destination_queue_url: String,
     pub cursor: String,
     pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility_timeout: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MoveMessageByCursorResp {
-    pub moved: bool,
+pub struct ClaimMessageByCursorResp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<SqsMessage>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

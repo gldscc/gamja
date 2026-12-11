@@ -1493,6 +1493,153 @@ fn bounded_invocation_writer_releases_blocking_handles_on_current_thread_drop_an
     }
 }
 
+#[test]
+fn bounded_invocation_writer_drop_on_saturated_single_blocking_thread_cancels_queued_write() {
+    use async_trait::async_trait;
+    use function::{
+        FunctionResult,
+        invocations::{
+            BoundedInvocationWriter, InvocationRecordStore, PendingInvocationWrite, payload_digest,
+        },
+        metrics::FunctionMetrics,
+        record::{InvocationRecord, InvocationSource, InvocationStatus},
+    };
+    use parking_lot::Mutex;
+    use std::{sync::mpsc, time::Duration};
+
+    struct NotifyOnBeginStore {
+        inner: Arc<PlatformFunctionMetadataStore>,
+        began: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    #[async_trait]
+    impl InvocationRecordStore for NotifyOnBeginStore {
+        async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()> {
+            self.inner.put_invocation_record(record).await
+        }
+
+        async fn list_invocation_records(
+            &self,
+            namespace: &str,
+            function_name: &str,
+            limit: usize,
+        ) -> FunctionResult<Vec<InvocationRecord>> {
+            self.inner
+                .list_invocation_records(namespace, function_name, limit)
+                .await
+        }
+
+        fn begin_put_invocation_record(
+            self: Arc<Self>,
+            record: InvocationRecord,
+        ) -> PendingInvocationWrite {
+            let inner = Arc::clone(&self.inner);
+            let began = self.began.lock().take();
+            drop(self);
+            let pending = inner.begin_put_invocation_record(record);
+            if let Some(tx) = began {
+                let _ = tx.send(());
+            }
+            pending
+        }
+
+        async fn wait_in_flight(&self) {
+            self.inner.wait_in_flight().await;
+        }
+
+        fn wait_in_flight_blocking(&self) {
+            self.inner.wait_in_flight_blocking();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tables = sharded::ShardedTables::open(&path);
+            let store = Arc::new(
+                PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+                    tables.clone(),
+                    tables.clone(),
+                ))
+                .unwrap(),
+            );
+            let function = record(NS, "queued-fn");
+            store.create_function(function.clone()).await.unwrap();
+            drop(tables);
+
+            // Occupy the sole blocking pool thread before queuing any persistence write.
+            let (occupied_tx, occupied_rx) = tokio::sync::oneshot::channel();
+            let (writer_tx, writer_rx) = mpsc::channel::<BoundedInvocationWriter>();
+            let reopen_path = path.clone();
+            let sole_blocking_thread = tokio::task::spawn_blocking(move || {
+                occupied_tx.send(()).unwrap();
+                let writer = writer_rx.recv().unwrap();
+                // Dropping the writer on the sole blocking thread while its persistence write is
+                // queued behind this thread must cancel the queued write and release every store
+                // handle without deadlocking.
+                drop(writer);
+                let reopened = sharded::ShardedTables::open(&reopen_path);
+                drop(reopened);
+            });
+            occupied_rx.await.unwrap();
+
+            let (began_tx, began_rx) = tokio::sync::oneshot::channel();
+            let wrapped: Arc<dyn InvocationRecordStore> = Arc::new(NotifyOnBeginStore {
+                inner: store,
+                began: Mutex::new(Some(began_tx)),
+            });
+            let writer =
+                BoundedInvocationWriter::new(wrapped, 16, 3600, Arc::new(FunctionMetrics::new()));
+            assert!(writer.try_record(InvocationRecord {
+                namespace: NS.into(),
+                function_name: "queued-fn".into(),
+                function_instance_id: function.instance_id,
+                request_id: "req-queued".into(),
+                started_ms: model::time::now_ms(),
+                status: InvocationStatus::Succeeded,
+                attempts: 1,
+                duration_ms: 1,
+                source: InvocationSource::Sync,
+                error_type: None,
+                payload_digest: payload_digest(b"{}"),
+                ttl: model::time::now_secs() + 3600,
+            }));
+            // Wait until the consumer has enqueued the blocking write (now queued behind the sole
+            // blocking thread).
+            began_rx.await.unwrap();
+
+            writer_tx.send(writer).unwrap();
+            sole_blocking_thread.await.unwrap();
+
+            // Verify the cancelled queued write never ran after the blocking thread became free.
+            let reopened = sharded::ShardedTables::open(&path);
+            let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+                reopened.clone(),
+                reopened,
+            ))
+            .unwrap();
+            let records = store
+                .list_invocation_records(NS, "queued-fn", 10)
+                .await
+                .unwrap();
+            assert!(records.is_empty());
+            done_tx.send(()).unwrap();
+        });
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Drop on saturated single-thread blocking pool must not deadlock");
+    worker.join().unwrap();
+}
+
 #[tokio::test]
 async fn persisted_pre_generation_functions_and_versions_upgrade_durably() {
     use contracts::table::{
