@@ -14,8 +14,8 @@ use contracts::{
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     slab::SlabPort,
     table::{
-        BranchRpcError, BranchTableRpcReq, BranchTableRpcResp, TableBranchContext, TableId,
-        TableSchema,
+        BranchRpcError, BranchTableRpcReq, BranchTableRpcResp, TableBranchContext, TableGeneration,
+        TableId, TableSchema,
     },
 };
 use model::{Error, Result};
@@ -122,18 +122,24 @@ impl AgentBranchRpc {
         self.auto_rag_rpc
             .authority_engine()?
             .auto_rag()
-            .branch_generation(name, id, fork_as_of, |table| {
-                self.fork_table_schema(branch.as_ref()?, table)
+            .branch_generation(name, id, fork_as_of, |table, pending| {
+                self.fork_generation_evidence(branch.as_ref()?, table, pending)
             })
     }
 
-    fn fork_table_schema(&self, branch: &BranchRef, table: &str) -> Option<Box<TableSchema>> {
+    fn fork_generation_evidence(
+        &self,
+        branch: &BranchRef,
+        table: &str,
+        pending: TableId,
+    ) -> Option<(Box<TableSchema>, TableGeneration)> {
+        let binding = self.table_router.inspect_generation_binding(pending)?;
         let ctx = TableBranchContext {
             branch_name: Some(branch.branch_id.as_str().to_owned()),
             as_of_ms: None,
         };
         match self.branch_router.describe_table(&ctx, table) {
-            BranchTableRpcResp::TableSchema(schema) => Some(schema),
+            BranchTableRpcResp::TableSchema(schema) => Some((schema, binding)),
             _ => None,
         }
     }
@@ -151,8 +157,8 @@ impl AgentBranchRpc {
                 .auto_rag_rpc
                 .authority_engine()?
                 .auto_rag()
-                .branch_generation(None, Some(id), *fork_as_of, |table| {
-                    self.fork_table_schema(branch.as_ref()?, table)
+                .branch_generation(None, Some(id), *fork_as_of, |table, pending| {
+                    self.fork_generation_evidence(branch.as_ref()?, table, pending)
                 })?,
             None => None,
         };

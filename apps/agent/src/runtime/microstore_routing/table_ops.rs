@@ -126,6 +126,23 @@ impl MicroStoreTableRouter {
             .get_table_generation(table_id)
     }
 
+    /// Inspect the commit stamp on the pinned owner when health routing rejects it.
+    /// Only an already-open engine can supply evidence. Its snapshot admission still
+    /// rejects a fenced store, and the runtime is never used here to serve table data.
+    pub(crate) fn inspect_generation_binding(&self, table_id: TableId) -> Option<TableGeneration> {
+        let key = table_id.0.to_be_bytes();
+        if !self.router.is_key_pinned(&key) {
+            return None;
+        }
+        let shard = self.router.shard_for_key(&key);
+        let engine = self.engines.lock().get(&shard.shard_id).cloned()?;
+        engine
+            .engine()
+            .get_table_generation(table_id)
+            .ok()
+            .flatten()
+    }
+
     /// Atomically CAS-swaps the active generation `TableId` bound to `name` on `main`
     /// and persists `activated_at_ms` in the same committed binding write.
     pub fn swap_table_name_binding(
