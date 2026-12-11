@@ -6,8 +6,10 @@ use serde_json::{Map, Number, Value};
 
 const MAX_YAML_LINES: usize = 8_192;
 const MAX_YAML_DEPTH: usize = 32;
-/// YAML 1.2.2 §8.2.2 limits implicit mapping keys to 1024 Unicode characters.
-const MAX_IMPLICIT_KEY_CHARS: usize = 1024;
+/// YAML 1.2.2 §8.2.2 caps implicit mapping keys at 1024 characters, while
+/// libyaml-based consumers enforce the 1024-unit limit in UTF-8 bytes.
+/// Enforcing 1024 UTF-8 bytes satisfies both since `str::len() >= chars().count()`.
+const MAX_IMPLICIT_KEY_BYTES: usize = 1024;
 
 /// Parse either JSON or standard declarative YAML into [`serde_json::Value`].
 pub fn parse_json_or_yaml(raw: &str) -> Result<Value> {
@@ -286,9 +288,9 @@ fn split_key_value(line: &str) -> Result<Option<(String, Option<&str>)>> {
             let after = &line[i + 1..];
             if after.is_empty() || after.starts_with(' ') {
                 let raw_key = line[..i].trim();
-                if raw_key.chars().count() > MAX_IMPLICIT_KEY_CHARS {
+                if raw_key.len() > MAX_IMPLICIT_KEY_BYTES {
                     return Err(Error::InvalidArgument(
-                        "YAML implicit mapping key exceeds 1024 characters".into(),
+                        "YAML implicit mapping key exceeds 1024 UTF-8 bytes".into(),
                     ));
                 }
                 let Some(key) = unquote_key(raw_key) else {
@@ -394,7 +396,7 @@ fn emit_node(value: &Value, indent: usize, out: &mut String) {
             for key in keys {
                 encoded_key.clear();
                 emit_quoted(key, &mut encoded_key);
-                if encoded_key.chars().count() > MAX_IMPLICIT_KEY_CHARS {
+                if encoded_key.len() > MAX_IMPLICIT_KEY_BYTES {
                     out.push_str(&padding);
                     out.push_str("? ");
                     out.push_str(&encoded_key);
@@ -488,30 +490,39 @@ mod emitter_tests {
         assert_eq!(emit_yaml(&one), expected);
         assert_eq!(emit_yaml(&Value::Object(other)), expected);
         assert_eq!(parse_json_or_yaml(expected).unwrap(), one);
+        assert_eq!(parse_with_independent_yaml_consumer(expected).unwrap(), one);
         let unicode = json!({"line": "a\u{85}b\u{2028}c\u{2029}d\u{7f}"});
+        let emitted_unicode = emit_yaml(&unicode);
         assert_eq!(
-            emit_yaml(&unicode),
+            emitted_unicode,
             "\"line\": \"a\\u0085b\\u2028c\\u2029d\\u007f\"\n"
         );
-        assert_eq!(parse_json_or_yaml(&emit_yaml(&unicode)).unwrap(), unicode);
+        assert_eq!(parse_json_or_yaml(&emitted_unicode).unwrap(), unicode);
+        assert_eq!(
+            parse_with_independent_yaml_consumer(&emitted_unicode).unwrap(),
+            unicode
+        );
     }
 
     #[test]
     fn emits_explicit_keys_above_yaml_implicit_key_limit() {
-        let exact_implicit = "a".repeat(MAX_IMPLICIT_KEY_CHARS - 2);
-        let over_by_one = "b".repeat(MAX_IMPLICIT_KEY_CHARS - 1);
-        // 171 ASCII control chars encode as `\u0001` (6 chars each) + 2 quotes = 1028 > 1024.
+        let exact_implicit = "a".repeat(MAX_IMPLICIT_KEY_BYTES - 2);
+        let over_by_one = "b".repeat(MAX_IMPLICIT_KEY_BYTES - 1);
+        // 171 ASCII control chars encode as `\u0001` (6 bytes each) + 2 quotes = 1028 > 1024.
         let heavily_escaped = "\u{0001}".repeat(171);
-        // 400 multi-byte chars exceed 1024 UTF-8 bytes (1202) but are 402 Unicode chars <= 1024.
-        let multibyte_implicit = "한".repeat(400);
-        // 1023 multi-byte chars are 1025 Unicode chars > 1024.
-        let multibyte_explicit = "한".repeat(MAX_IMPLICIT_KEY_CHARS - 1);
+        // 340 3-byte UTF-8 chars + 2 quotes = 1022 UTF-8 bytes <= 1024 (stays implicit).
+        let multibyte_implicit = "한".repeat(340);
+        // 341 3-byte UTF-8 chars + 2 quotes = 1025 UTF-8 bytes > 1024 (explicit for libyaml compatibility).
+        let multibyte_over_bytes = "한".repeat(341);
+        // 1023 multi-byte chars exceed both the 1024-char and 1024-byte limits.
+        let multibyte_explicit = "한".repeat(MAX_IMPLICIT_KEY_BYTES - 1);
 
         let mut nested = Map::new();
         nested.insert(over_by_one.clone(), json!({"inner": [1, {"k": "v"}]}));
         nested.insert(exact_implicit.clone(), json!("at-limit"));
         nested.insert(heavily_escaped.clone(), json!([]));
         nested.insert(multibyte_implicit.clone(), json!({}));
+        nested.insert(multibyte_over_bytes.clone(), json!("over-bytes"));
         nested.insert(multibyte_explicit.clone(), json!(null));
         let doc = json!({
             "nested": Value::Object(nested),
@@ -519,26 +530,32 @@ mod emitter_tests {
         });
 
         let yaml = emit_yaml(&doc);
-        // Boundary: 1024 encoded chars stays implicit; 1025 encoded chars becomes explicit.
+        // Boundary: <=1024 encoded UTF-8 bytes stays implicit; >1024 becomes explicit.
         assert!(yaml.contains(&format!("  \"{exact_implicit}\": \"at-limit\"\n")));
         assert!(yaml.contains(&format!("  ? \"{over_by_one}\"\n  :\n    \"inner\":\n")));
         assert!(yaml.contains(&format!("  \"{multibyte_implicit}\": {{}}\n")));
+        assert!(yaml.contains(&format!(
+            "  ? \"{multibyte_over_bytes}\"\n  : \"over-bytes\"\n"
+        )));
         assert!(yaml.contains(&format!("  ? \"{multibyte_explicit}\"\n  : null\n")));
         let escaped_key = format!("\"{}\"", "\\u0001".repeat(171));
         assert!(yaml.contains(&format!("  ? {escaped_key}\n  : []\n")));
         assert!(yaml.contains(&format!("    ? \"{over_by_one}\"\n    : \"in-seq\"\n")));
 
-        // Deterministic ordering and round-trip through conforming YAML parser.
+        // Deterministic ordering and round-trip through our YAML parser.
         assert_eq!(parse_json_or_yaml(&yaml).unwrap(), doc);
 
-        // Conforming parser rejects >1024-char implicit keys.
-        let invalid_implicit = format!("\"{over_by_one}\": \"v\"\n");
-        assert!(parse_json_or_yaml(&invalid_implicit).is_err());
-
-        // Verify emitted YAML with an independent YAML parser when available.
-        if let Some(parsed) = parse_with_independent_yaml_consumer(&yaml) {
-            assert_eq!(parsed, doc);
+        // Both our parser and the independent libyaml consumer reject >1024-byte implicit keys.
+        for over_key in [&over_by_one, &multibyte_over_bytes] {
+            let invalid_implicit = format!("\"{over_key}\": \"v\"\n");
+            assert!(parse_json_or_yaml(&invalid_implicit).is_err());
+            assert!(parse_with_independent_yaml_consumer(&invalid_implicit).is_err());
         }
+
+        // Independent in-repo YAML parser must accept the boundary fixture and match `doc`.
+        let parsed = parse_with_independent_yaml_consumer(&yaml)
+            .expect("independent YAML consumer rejected emitted YAML");
+        assert_eq!(parsed, doc);
     }
 
     #[test]
@@ -561,52 +578,9 @@ mod emitter_tests {
         assert!(parse_json_or_yaml(trailing_indented).is_err());
     }
 
-    fn parse_with_independent_yaml_consumer(yaml: &str) -> Option<Value> {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-
-        let candidates: &[(&str, &[&str])] = &[
-            (
-                "python3",
-                &[
-                    "-c",
-                    "import json, sys, yaml; print(json.dumps(yaml.safe_load(sys.stdin.read())))",
-                ],
-            ),
-            (
-                "ruby",
-                &[
-                    "-ryaml",
-                    "-rjson",
-                    "-e",
-                    "puts JSON.generate(YAML.safe_load(STDIN.read))",
-                ],
-            ),
-        ];
-
-        for &(bin, args) in candidates {
-            let Ok(mut child) = Command::new(bin)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-            else {
-                continue;
-            };
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(yaml.as_bytes());
-            }
-            let Ok(output) = child.wait_with_output() else {
-                continue;
-            };
-            if output.status.success() {
-                return Some(
-                    serde_json::from_slice(&output.stdout)
-                        .expect("independent YAML consumer emitted valid JSON"),
-                );
-            }
-        }
-        None
+    fn parse_with_independent_yaml_consumer(
+        yaml: &str,
+    ) -> std::result::Result<Value, serde_yaml_ng::Error> {
+        serde_yaml_ng::from_str(yaml)
     }
 }
