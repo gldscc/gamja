@@ -497,15 +497,18 @@ assert_gamja_up_lifecycle() {
   if grep -q 'gjt1\.' "${up_out}" "${up_err}"; then
     fail "gamja up leaked a join token in stdout/stderr"
   fi
-  if docker compose -p "${up_proj}" --env-file "${up_dir}/.env" -f "${DOCKER_DIR}/compose.yaml" logs --no-color 2>&1 | grep -q 'gjt1\.'; then
+  if grep -q 'gjt1\.' < <(docker compose -p "${up_proj}" --env-file "${up_dir}/.env" -f "${DOCKER_DIR}/compose.yaml" logs --no-color 2>&1); then
     fail "gamja up stack logs contain a join token"
   fi
 
-  local s3_endpoint admin_console_url pw_file admin_origin pw
+  local s3_endpoint user_console_url admin_console_url pw_file admin_origin pw
   s3_endpoint="$(jq -r '.s3_endpoint' "${up_out}")"
+  user_console_url="$(jq -r '.user_console_url' "${up_out}")"
   admin_console_url="$(jq -r '.admin_console_url' "${up_out}")"
   pw_file="$(jq -r '.admin_password_file' "${up_out}")"
   [[ -n "${s3_endpoint}" && "${s3_endpoint}" != null ]] || fail "gamja up missing s3_endpoint"
+  [[ -n "${user_console_url}" && "${user_console_url}" != null ]] || fail "gamja up missing user_console_url"
+  [[ -n "${admin_console_url}" && "${admin_console_url}" != null ]] || fail "gamja up missing admin_console_url"
   [[ -f "${pw_file}" ]] || fail "gamja up admin_password_file missing: ${pw_file}"
   pw="$(cat "${pw_file}")"
   if grep -Fq "${pw}" "${up_out}" "${up_err}"; then
@@ -513,62 +516,76 @@ assert_gamja_up_lifecycle() {
   fi
   admin_origin="${admin_console_url%/console/}"
 
-  # Export Edge CA bundles and run an authenticated S3 PutObject + GetObject round trip via the printed endpoint.
+  # Export Edge CA bundles into the canonical paths used by `route()`, scoped to the default
+  # `gamja up` listener ports (:443 data, :8445 control).
   docker compose -p "${up_proj}" --env-file "${up_dir}/.env" -f "${DOCKER_DIR}/compose.yaml" \
-    cp gamja-edge-data:/run/gamja/pki/edge-tls/edge.crt "${WORK}/up-data-ca.crt"
+    cp gamja-edge-data:/run/gamja/pki/edge-tls/edge.crt "${WORK}/data-ca.crt"
   docker compose -p "${up_proj}" --env-file "${up_dir}/.env" -f "${DOCKER_DIR}/compose.yaml" \
-    cp gamja-edge-control:/run/gamja/pki/edge-tls/edge.crt "${WORK}/up-control-ca.crt"
+    cp gamja-edge-control:/run/gamja/pki/edge-tls/edge.crt "${WORK}/control-ca.crt"
+  local HTTPS_PORT=443 ADMIN_HTTPS_PORT=8445
+  local RESOLVE=(--resolve "localhost:443:127.0.0.1" --resolve "admin.localhost:8445:127.0.0.1")
 
-  local jar="${WORK}/up-admin.cookies" login csrf key_json ak sk
+  # Verify the printed User Portal and Admin Console routes via the canonical `route()` helper.
+  route up-user-console-entry 303 '' "${user_console_url}"
+  grep -Eiq '^location:[[:space:]]*/console/user/$' < <(tr -d '\r' <"${WORK}/up-user-console-entry.headers") \
+    || fail "up-user-console-entry missing Location: /console/user/: $(tr '\r\n' ' ' <"${WORK}/up-user-console-entry.headers" 2>/dev/null)"
+  route up-user-console-shell 200 '<html' "${s3_endpoint}/console/user/"
+  route up-admin-console-shell 200 '<html' "${admin_console_url}"
+
+  # Admin Console (edge-control) owns `/auth/v1/authz/*` (namespaces, policies, roles).
+  local admin_jar="${WORK}/up-admin.cookies" user_jar="${WORK}/up-user.cookies" login admin_csrf user_csrf ak sk
   login="$(jq -cn --arg pw "${pw}" '{username: "admin", password: $pw}')"
-  curl -fsS --noproxy '*' --cacert "${WORK}/up-control-ca.crt" \
-    --resolve "admin.localhost:8445:127.0.0.1" -c "${jar}" -H "Origin: ${admin_origin}" \
-    -H 'Content-Type: application/json' --data "${login}" \
-    "${admin_origin}/auth/local/login" -o "${WORK}/up-login.json" || fail "gamja up admin login failed"
-  csrf="$(jq -r '.csrf_token' "${WORK}/up-login.json")"
-  curl -fsS --noproxy '*' --cacert "${WORK}/up-control-ca.crt" \
-    --resolve "admin.localhost:8445:127.0.0.1" -b "${jar}" -X PUT \
-    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${csrf}" -H 'Content-Type: application/json' \
-    --data '{"display_name":"Up Smoke"}' "${admin_origin}/auth/v1/authz/namespaces/up-smoke" >/dev/null
-  curl -fsS --noproxy '*' --cacert "${WORK}/up-control-ca.crt" \
-    --resolve "admin.localhost:8445:127.0.0.1" -b "${jar}" -X PUT \
-    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${csrf}" -H 'Content-Type: application/json' \
+  route up-admin-login 200 'csrf_token' -c "${admin_jar}" -H "Origin: ${admin_origin}" \
+    -H 'Content-Type: application/json' --data "${login}" "${admin_origin}/auth/local/login"
+  admin_csrf="$(jq -r '.csrf_token' "${WORK}/up-admin-login.body")"
+  [[ -n "${admin_csrf}" && "${admin_csrf}" != null ]] || fail "gamja up admin login returned no csrf_token"
+  route up-authz-namespace 200 '' -b "${admin_jar}" -X PUT \
+    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
+    --data '{"display_name":"Up Smoke"}' "${admin_origin}/auth/v1/authz/namespaces/up-smoke"
+  route up-authz-policy 200 '' -b "${admin_jar}" -X PUT \
+    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
     --data '{"policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}}' \
-    "${admin_origin}/auth/v1/authz/policies/up-smoke/s3-rw" >/dev/null
-  curl -fsS --noproxy '*' --cacert "${WORK}/up-control-ca.crt" \
-    --resolve "admin.localhost:8445:127.0.0.1" -b "${jar}" -X PUT \
-    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${csrf}" -H 'Content-Type: application/json' \
+    "${admin_origin}/auth/v1/authz/policies/up-smoke/s3-rw"
+  route up-authz-role 200 '' -b "${admin_jar}" -X PUT \
+    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
     --data '{"trust_policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"*"},"Action":"sts:AssumeRoleWithWebIdentity"}]},"attached_policies":["s3-rw"],"max_session_secs":3600}' \
-    "${admin_origin}/auth/v1/authz/roles/up-smoke/s3-user" >/dev/null
-  key_json="$(curl -fsS --noproxy '*' --cacert "${WORK}/up-control-ca.crt" \
-    --resolve "admin.localhost:8445:127.0.0.1" -b "${jar}" -X POST \
-    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${csrf}" -H 'Content-Type: application/json' \
+    "${admin_origin}/auth/v1/authz/roles/up-smoke/s3-user"
+
+  # User Portal / data plane (edge-data) owns `/auth/v1/static-keys`; edge-control denies data
+  # paths with 404. Log in on the data origin and mint the static key there.
+  route up-user-login 200 'csrf_token' -c "${user_jar}" -H "Origin: ${s3_endpoint}" \
+    -H 'Content-Type: application/json' --data "${login}" "${s3_endpoint}/auth/local/login"
+  user_csrf="$(jq -r '.csrf_token' "${WORK}/up-user-login.body")"
+  [[ -n "${user_csrf}" && "${user_csrf}" != null ]] || fail "gamja up user login returned no csrf_token"
+  route up-create-static-key 201 'secret_access_key' -b "${user_jar}" -X POST \
+    -H "Origin: ${s3_endpoint}" -H "X-CSRF-Token: ${user_csrf}" -H 'Content-Type: application/json' \
     --data '{"name":"up-smoke-key","namespace":"up-smoke","role_arn":"arn:gamja:iam::up-smoke:role/s3-user"}' \
-    "${admin_origin}/auth/v1/static-keys")"
-  ak="$(jq -r '.access_key' <<<"${key_json}")"
-  sk="$(jq -r '.secret_access_key' <<<"${key_json}")"
+    "${s3_endpoint}/auth/v1/static-keys"
+  ak="$(jq -r '.access_key' "${WORK}/up-create-static-key.body")"
+  sk="$(jq -r '.secret_access_key' "${WORK}/up-create-static-key.body")"
   [[ -n "${ak}" && "${ak}" != null && -n "${sk}" && "${sk}" != null ]] || fail "failed to create S3 static key"
 
-  local attempt ok=0
+  # Authenticated S3 CreateBucket + PutObject + GetObject round trip via the printed endpoint.
+  local attempt ok=0 last_code=000
   for attempt in 1 2 3 4 5 6; do
-    if curl -fsS --noproxy '*' --cacert "${WORK}/up-data-ca.crt" \
-      --resolve "localhost:443:127.0.0.1" --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
-      -X PUT "${s3_endpoint}/up-smoke-bkt" >/dev/null 2>&1; then
+    last_code="$(curl -sS --noproxy '*' --cacert "${WORK}/data-ca.crt" "${RESOLVE[@]}" \
+      -o "${WORK}/up-s3-create-bucket.body" -w '%{http_code}' --max-time 20 \
+      --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
+      -X PUT "${s3_endpoint}/up-smoke-bkt")" || last_code=000
+    if [[ "${last_code}" =~ ^20[04]$ ]]; then
+      log "up-s3-create-bucket: HTTP ${last_code} (attempt ${attempt})"
       ok=1
       break
     fi
     sleep 2
   done
-  [[ ${ok} -eq 1 ]] || fail "S3 CreateBucket against printed endpoint ${s3_endpoint} failed"
-  curl -fsS --noproxy '*' --cacert "${WORK}/up-data-ca.crt" \
-    --resolve "localhost:443:127.0.0.1" --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
-    -X PUT --data-binary 'gamja-up-e2e-ok' "${s3_endpoint}/up-smoke-bkt/hello.txt" >/dev/null \
-    || fail "S3 PutObject against printed endpoint ${s3_endpoint} failed"
-  local body
-  body="$(curl -fsS --noproxy '*' --cacert "${WORK}/up-data-ca.crt" \
-    --resolve "localhost:443:127.0.0.1" --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
-    "${s3_endpoint}/up-smoke-bkt/hello.txt")" || fail "S3 GetObject against printed endpoint ${s3_endpoint} failed"
-  [[ "${body}" == "gamja-up-e2e-ok" ]] || fail "S3 GetObject payload mismatch: ${body}"
+  [[ ${ok} -eq 1 ]] || fail "up-s3-create-bucket returned ${last_code} against ${s3_endpoint}: $(head -c 300 "${WORK}/up-s3-create-bucket.body" 2>/dev/null)"
+  route up-s3-put-object 200 '' --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
+    -X PUT --data-binary 'gamja-up-e2e-ok' "${s3_endpoint}/up-smoke-bkt/hello.txt"
+  route up-s3-get-object 200 '' --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
+    "${s3_endpoint}/up-smoke-bkt/hello.txt"
+  [[ "$(cat "${WORK}/up-s3-get-object.body")" == "gamja-up-e2e-ok" ]] \
+    || fail "S3 GetObject payload mismatch: $(cat "${WORK}/up-s3-get-object.body")"
 
   # AC #2 part 1: second `gamja up` is a no-op on a healthy stack.
   local started_before started_after other_before other_after
