@@ -93,8 +93,8 @@ impl PayloadIndex {
     }
 
     /// Flatten union-only subtrees into one merge while preserving evaluation
-    /// order and validation errors. Direct leaf postings stay borrowed; only
-    /// predicates that actually compute a set contribute an owned child result.
+    /// order and validation errors. Direct leaf postings stay borrowed; each
+    /// computed child result is consolidated before evaluating the next child.
     fn collect_union<'a>(
         &'a self,
         predicate: &PayloadPredicate,
@@ -133,12 +133,7 @@ impl PayloadIndex {
                     self.collect_union(child, union)?;
                 }
             }
-            _ => {
-                let result = self.evaluate(predicate)?;
-                if !result.is_empty() {
-                    union.push_owned(result);
-                }
-            }
+            _ => union.push_owned(self.evaluate(predicate)?),
         }
         Ok(())
     }

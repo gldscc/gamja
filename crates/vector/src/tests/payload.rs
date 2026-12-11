@@ -416,6 +416,170 @@ fn payload_bulk_union_allocation_and_visit_benchmark() {
 }
 
 #[test]
+fn payload_bulk_union_bounds_live_owned_computed_children() {
+    const MATCHED: u32 = 1024;
+    const CHILDREN: u32 = 64;
+    let mut idx = PayloadIndex::new();
+    for ordinal in 0..=MATCHED + 1 {
+        // Include a borrowed posting at the highest possible ID, with an
+        // unmatched sparse ID to ensure the union is not simply match-all.
+        let id = match ordinal {
+            MATCHED => u32::MAX,
+            n if n == MATCHED + 1 => u32::MAX - 1,
+            n => n,
+        };
+        let tags = if ordinal < MATCHED - 1 {
+            vec!["shared".into(), "overlap".into()]
+        } else {
+            vec![]
+        };
+        idx.upsert_doc(
+            id,
+            &[
+                ("score", PayloadValue::Float(ordinal as f64)),
+                ("tags", PayloadValue::TagSet(tags)),
+                ("tail", PayloadValue::Bool(ordinal == MATCHED)),
+            ],
+        )
+        .unwrap();
+    }
+
+    let children: Vec<_> = (0..CHILDREN)
+        .map(|i| match i % 3 {
+            // All but the last range omit the final computed ID. Tag
+            // intersections contribute ID 0, which the ranges also omit.
+            0 => range(
+                "score",
+                (1 + i % 16) as f64,
+                true,
+                (if i == CHILDREN - 1 {
+                    MATCHED - 1
+                } else {
+                    MATCHED - 2
+                }) as f64,
+                true,
+            ),
+            1 => tags_all("tags", &["shared", "overlap"]),
+            _ => PayloadPredicate::And(vec![
+                tags_all("tags", &["shared"]),
+                range("score", 1.0, true, (MATCHED - 2) as f64, true),
+            ]),
+        })
+        .collect();
+    // Each computed child materializes a sorted result, not a borrowed
+    // posting or bitmap. Verify the workload really has high overlap.
+    let mut total_owned = 0;
+    let mut largest_child_capacity = 0;
+    for child in &children {
+        let DocIdSet::Sorted(ids) = idx.evaluate(child).unwrap() else {
+            panic!("expected a computed sorted child");
+        };
+        assert!(ids.len() >= MATCHED as usize - 17);
+        total_owned += ids.len();
+        largest_child_capacity = largest_child_capacity.max(ids.capacity());
+    }
+
+    let computed_only = PayloadPredicate::Or(children.clone());
+    let computed_expected = DocIdSet::Sorted((0..MATCHED).collect());
+    assert_eq!(idx.evaluate(&computed_only).unwrap(), computed_expected);
+
+    let predicate = PayloadPredicate::Or(vec![
+        PayloadPredicate::Or(children[..32].to_vec()),
+        bool_eq("tail", true),
+        PayloadPredicate::Or(children[32..].to_vec()),
+    ]);
+    let expected: Vec<_> = (0..MATCHED).chain([u32::MAX]).collect();
+    let (measured, stats) = idx.measure_posting_union(&predicate).unwrap();
+    assert_eq!(measured, DocIdSet::Sorted(expected.clone()));
+    assert_eq!(idx.evaluate(&predicate).unwrap(), measured);
+    assert_eq!(stats.owned_postings, total_owned);
+    // Count actual vector capacities, including the incoming child and the
+    // output allocated during consolidation/final merge. A distinct-sized
+    // accumulator and up to two current buffers fit this bound even with
+    // geometric growth. Retaining all children would need >=64k ID slots.
+    assert!(stats.peak_live_owned_ids >= largest_child_capacity);
+    assert!(
+        stats.peak_live_owned_ids <= 4 * expected.len(),
+        "peak live ID capacity must scale with distinct IDs, not all children: {stats:?}"
+    );
+    assert!(stats.peak_live_owned_ids * 8 < total_owned);
+    eprintln!("overlapping computed children: {stats:?}");
+
+    let reference = range("score", 0.0, true, MATCHED as f64, true);
+    for (cfg, execution) in [
+        (
+            OptimizerConfig::default(),
+            FilterExecutionPlan::PostFilterIvfBitmap,
+        ),
+        (
+            OptimizerConfig {
+                prefilter_max_docs: expected.len(),
+                ..OptimizerConfig::default()
+            },
+            FilterExecutionPlan::PreFilterExact,
+        ),
+    ] {
+        let planned = plan_filter(&idx, &predicate, cfg).unwrap();
+        assert_eq!(planned, plan_filter(&idx, &reference, cfg).unwrap());
+        assert_eq!(planned.plan, execution);
+        assert_eq!(planned.matched_count, expected.len());
+        assert_eq!(planned.total_docs, MATCHED as usize + 2);
+        assert_eq!(planned.to_sorted_ids(), expected);
+    }
+
+    // A bitmap arriving before or after computed sorted children must absorb
+    // their IDs without suppressing evaluation of subsequent children.
+    let all = PayloadPredicate::And(vec![]);
+    let all_expected: Vec<_> = (0..MATCHED).chain([u32::MAX - 1, u32::MAX]).collect();
+    for mixed in [
+        PayloadPredicate::Or(vec![all.clone(), predicate.clone()]),
+        PayloadPredicate::Or(vec![predicate.clone(), all.clone(), predicate.clone()]),
+    ] {
+        let result = idx.evaluate(&mixed).unwrap();
+        assert!(matches!(result, DocIdSet::Bitset(_)));
+        assert_eq!(result.to_sorted_vec(), all_expected);
+        assert_eq!(
+            plan_filter(&idx, &mixed, OptimizerConfig::default()).unwrap(),
+            plan_filter(&idx, &all, OptimizerConfig::default()).unwrap()
+        );
+    }
+
+    // Validate even after many computed children have been consolidated, in
+    // traversal order, for both computed and borrowed invalid predicates.
+    let invalid_computed = range("score", f64::NAN, true, 1.0, true);
+    let invalid_borrowed = tags_any("score", &["not-a-tag"]);
+    let computed_error = idx.evaluate(&invalid_computed).unwrap_err().to_string();
+    let borrowed_error = idx.evaluate(&invalid_borrowed).unwrap_err().to_string();
+    assert_ne!(computed_error, borrowed_error);
+    for (first, second, error) in [
+        (
+            invalid_computed.clone(),
+            invalid_borrowed.clone(),
+            computed_error,
+        ),
+        (invalid_borrowed, invalid_computed, borrowed_error),
+    ] {
+        let invalid = PayloadPredicate::Or(vec![
+            predicate.clone(),
+            PayloadPredicate::Or(vec![first, second]),
+        ]);
+        assert_eq!(idx.evaluate(&invalid).unwrap_err().to_string(), error);
+        assert_eq!(
+            idx.measure_posting_union(&invalid).unwrap_err().to_string(),
+            error
+        );
+        assert_eq!(
+            plan_filter(&idx, &invalid, OptimizerConfig::default())
+                .unwrap_err()
+                .to_string(),
+            error
+        );
+        let after_bitmap = PayloadPredicate::Or(vec![all.clone(), invalid]);
+        assert_eq!(idx.evaluate(&after_bitmap).unwrap_err().to_string(), error);
+    }
+}
+
+#[test]
 fn doc_id_set_mixed_and_and_arc_interning() {
     let a = DocIdSet::from_sorted(vec![1, 3, 5, 100, 101]);
     let b = DocIdSet::from_bitset(DocBitset::from_sorted_ids(&[2, 3, 100, 200]));
