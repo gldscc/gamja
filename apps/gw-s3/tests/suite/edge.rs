@@ -97,6 +97,7 @@ async fn edge_request_id_correlates_denied_and_batch_s3_authorization() -> Resul
     use gateway_kit::http::test_support::assert_authorizer_request_id;
     use http_body_util::Full;
 
+    // Both requests are unsigned, so the resource policy names the anonymous principal.
     let h = Harness::start_seeded(&["demo"], Duration::ZERO, |_| {}, |authority| {
         authority.authz_store().put_resource_policy(
             &ActorAuthority::root(),
@@ -104,8 +105,9 @@ async fn edge_request_id_correlates_denied_and_batch_s3_authorization() -> Resul
                 bucket: "demo".into(),
                 authoring_namespace: "root".into(),
                 policy_json: r#"{"Version":"2012-10-17","Statement":[
-                    {"Effect":"Allow","Principal":"*","Action":"s3:DeleteObjects","Resource":"arn:aws:s3:::demo"},
-                    {"Effect":"Deny","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::demo/private/*"}
+                    {"Effect":"Allow","Principal":{"Gamja":"anonymous"},"Action":"s3:DeleteObjects","Resource":"arn:aws:s3:::demo"},
+                    {"Effect":"Allow","Principal":{"Gamja":"anonymous"},"Action":"s3:DeleteObject","Resource":"arn:aws:s3:::demo/*"},
+                    {"Effect":"Deny","Principal":{"Gamja":"anonymous"},"Action":"s3:DeleteObject","Resource":"arn:aws:s3:::demo/private/*"}
                 ]}"#.into(),
             },
         )?;
@@ -162,7 +164,7 @@ async fn edge_request_id_correlates_denied_and_batch_s3_authorization() -> Resul
         )
         .await
         .unwrap();
-    assert_eq!(batch.status(), StatusCode::OK);
+    let status = batch.status();
     let batch_id = batch.headers()[contracts::headers::REQUEST_ID]
         .to_str()
         .unwrap()
@@ -172,6 +174,7 @@ async fn edge_request_id_correlates_denied_and_batch_s3_authorization() -> Resul
     assert_eq!(batch.headers()["x-amz-request-id"], batch_id.as_str());
     let body = batch.into_body().collect().await.unwrap().to_bytes();
     let xml = std::str::from_utf8(&body).unwrap();
+    assert_eq!(status, StatusCode::OK, "{xml}");
     assert!(xml.contains("<Key>private/denied</Key>"), "{xml}");
     assert!(xml.contains("<Code>AccessDenied</Code>"), "{xml}");
     let arn = contracts::authz::Arn::s3_object("demo", "private/denied").to_gamja_arn();
