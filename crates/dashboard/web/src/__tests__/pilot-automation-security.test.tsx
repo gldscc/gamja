@@ -314,7 +314,9 @@ describe('Admin-only pure conversational PilotWidget', () => {
     await user.click(await screen.findByRole('option', { name: 'Advisory' }));
 
     await waitFor(() =>
-      expect(api.setDecisionAiMode).toHaveBeenCalledWith('advisory', 'csrf-admin'),
+      expect(api.setDecisionAiMode).toHaveBeenCalledWith('advisory', 'csrf-admin', {
+        signal: expect.any(AbortSignal),
+      }),
     );
     expect(await within(panel).findByText('3 / 12')).toBeInTheDocument();
     expect(onAfterAction).toHaveBeenCalled();
@@ -369,7 +371,9 @@ describe('Admin-only pure conversational PilotWidget', () => {
 
     await user.click(within(drawer).getByRole('button', { name: 'Approve Card' }));
     await waitFor(() =>
-      expect(api.approveAutopilotCard).toHaveBeenCalledWith('card-001', 'csrf-admin'),
+      expect(api.approveAutopilotCard).toHaveBeenCalledWith('card-001', 'csrf-admin', {
+        signal: expect.any(AbortSignal),
+      }),
     );
     expect(onAfterAction).toHaveBeenCalled();
   });

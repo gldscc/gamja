@@ -480,8 +480,12 @@ export const en = {
   'decision_ai.card_fallback_title': 'Decision AI Tier-2 Card',
   'decision_ai.approve_failed_status': 'Approve failed ({status})',
   'decision_ai.approve_failed': 'Approve failed',
+  'decision_ai.approve_timeout':
+    'Approval request timed out. The server may still have applied this decision. Refreshing status; verify the card state before retrying.',
   'decision_ai.reject_failed_status': 'Reject failed ({status})',
   'decision_ai.reject_failed': 'Reject failed',
+  'decision_ai.reject_timeout':
+    'Rejection request timed out. The server may still have applied this decision. Refreshing status; verify the card state before retrying.',
   'pilot.analyzing_cluster': 'Analyzing cluster state...',
   'pilot.detach_target': 'Detach target',
   'pilot.close': 'Close Pilot',
@@ -625,6 +629,7 @@ export const en = {
   'shield.toast_save_failed': 'Failed to save shield policy',
   'shield.toast_restored': 'Restored WORM snapshot {lock}',
   'shield.toast_released': 'Released principal {principal}',
+  'shield.reconciliation_required': 'Action acknowledged. Refresh Shield status before selecting this target again.',
   'tables.item_json_object': 'Item JSON must be an object.',
   'tables.invalid_json': 'Invalid JSON.',
   'tables.item_saved': 'Item saved.',
@@ -656,6 +661,9 @@ export const en = {
   'branches.clear_as_of_aria': 'Clear As-Of',
   'op.err_permission': 'Permission denied or confirmation token expired.',
   'op.err_rejected': 'Operation rejected. Verify the exact target ID.',
+  'op.err_timeout':
+    'Request timed out. The server may still have executed this operation. Refreshing status; verify the audit log and target state before retrying.',
+  'op.timeout_notify_title': 'Operation outcome uncertain (timed out)',
   'op.target': 'Target',
   'op.digest': 'Digest',
   'projections.bucket': 'Bucket',
@@ -1256,6 +1264,8 @@ export const en = {
   'op.local_timeout_expired': 'Local acknowledgement timed out. Reopen to try again.',
   'op.err_local_permission': 'Permission denied.',
   'op.err_local_failed': 'Action failed. Please try again.',
+  'op.err_local_timeout':
+    'Request timed out. The server may still have applied this action. Refreshing status; verify the actual state before retrying.',
   'tables.title': 'Tables & vector engine',
   'tables.split': 'Split partition',
   'tables.compact': 'Compact vectors',
@@ -1334,6 +1344,8 @@ export const en = {
   'decision_ai.cards_title': 'Tier-2 Cards',
   'decision_ai.mode_updated': 'Decision AI Tier-2 mode updated',
   'decision_ai.mode_update_failed': 'Failed to update Decision AI Tier-2 mode',
+  'decision_ai.mode_update_timeout':
+    'Decision AI Tier-2 mode update timed out. The server may still have applied the change. Refreshing status; verify before retrying.',
   'access.oidc': 'OIDC',
   'access.saml': 'SAML 2.0',
   'access.scim': 'SCIM 2.0',

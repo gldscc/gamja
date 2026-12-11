@@ -185,6 +185,7 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
       expect(api.restoreShieldWorm).toHaveBeenCalledWith(
         expect.objectContaining({ lock_id: 'worm-lock-42', target_generation: 42 }),
         'csrf-admin',
+        { signal: expect.any(AbortSignal) },
       ),
     );
 
@@ -197,7 +198,9 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
     expect(releaseBtn).toBeEnabled();
     await user.click(releaseBtn);
     await waitFor(() =>
-      expect(api.unquarantineShieldPrincipal).toHaveBeenCalledWith('user:mallory', 'csrf-admin'),
+      expect(api.unquarantineShieldPrincipal).toHaveBeenCalledWith('user:mallory', 'csrf-admin', {
+        signal: expect.any(AbortSignal),
+      }),
     );
   });
 });

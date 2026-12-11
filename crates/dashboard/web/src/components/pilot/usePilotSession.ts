@@ -1,7 +1,13 @@
 import * as React from 'react';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
-import { ApiError, askAutopilot, runAutopilotDecide, setDecisionAiMode } from '@/lib/api';
+import {
+  ApiError,
+  askAutopilot,
+  RequestTimeoutError,
+  runAutopilotDecide,
+  setDecisionAiMode,
+} from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type {
   AutopilotApprovalCard,
@@ -72,13 +78,19 @@ export function usePilotSession({
     () => autopilotStatus?.circuit_breaker ?? null,
   );
   const modeAction = useAsyncAction({
-    mapError: (err) =>
-      err instanceof ApiError
+    mapError: (err) => {
+      if (err instanceof RequestTimeoutError) {
+        return t('decision_ai.mode_update_timeout', undefined, locale);
+      }
+      return err instanceof ApiError
         ? `${t('decision_ai.mode_update_failed', undefined, locale)} (${err.status})`
-        : t('decision_ai.mode_update_failed', undefined, locale),
+        : t('decision_ai.mode_update_failed', undefined, locale);
+    },
   });
+  const { reset: resetModeAction } = modeAction;
   const modeBusy = modeAction.loading;
   const modeError = modeAction.error ?? '';
+  const modeTimedOut = modeAction.timedOut;
   const [inspectorTarget, setInspectorTarget] = React.useState<PilotInspectorTarget | null>(null);
   const [transient, setTransient] = React.useState<AnchoredTransientDecisions | null>(null);
   const statusSnapshotRef = React.useRef<{
@@ -96,9 +108,19 @@ export function usePilotSession({
   const promptReq = useLatestRequest();
   const analyzeReq = useLatestRequest();
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
+    // A new authoritative snapshot supersedes local mode state, even if the mode
+    // string is unchanged from the previous poll.
     setTier2Mode(normalizeTier2Mode(autopilotStatus?.tier2_approval_mode));
-  }, [autopilotStatus?.tier2_approval_mode]);
+  }, [autopilotStatus]);
+
+  React.useLayoutEffect(() => {
+    if (open || !modeBusy) return;
+    resetModeAction();
+    setTier2Mode(normalizeTier2Mode(statusSnapshotRef.current.status?.tier2_approval_mode));
+    // Closing aborts observation of the mutation, not necessarily its server commit.
+    void onAfterAction();
+  }, [open, modeBusy, resetModeAction, onAfterAction]);
 
   React.useEffect(() => {
     setBreakerStatus(autopilotStatus?.circuit_breaker ?? null);
@@ -155,18 +177,28 @@ export function usePilotSession({
 
   async function handleTier2ModeChange(nextMode: Tier2ApprovalMode) {
     if (modeBusy || nextMode === tier2Mode) return;
-    const prevMode = tier2Mode;
+    const generation = statusSnapshotRef.current.generation;
     setTier2Mode(nextMode);
-    const res = await modeAction.run(() => setDecisionAiMode(nextMode, csrfToken));
-    if (res.ok) {
-      setTier2Mode(normalizeTier2Mode(res.value.tier2_approval_mode));
-      if (res.value.circuit_breaker) {
-        setBreakerStatus(res.value.circuit_breaker);
-      }
-      void onAfterAction();
-    } else if (!res.aborted) {
-      setTier2Mode(prevMode);
-    }
+    await modeAction.run(
+      (signal) => setDecisionAiMode(nextMode, csrfToken, { signal }),
+      {
+        onSuccess: (value) => {
+          if (statusSnapshotRef.current.generation === generation) {
+            setTier2Mode(normalizeTier2Mode(value.tier2_approval_mode));
+            if (value.circuit_breaker) {
+              setBreakerStatus(value.circuit_breaker);
+            }
+          }
+          void onAfterAction();
+        },
+        onError: (err) => {
+          setTier2Mode(normalizeTier2Mode(statusSnapshotRef.current.status?.tier2_approval_mode));
+          if (err instanceof RequestTimeoutError) {
+            void onAfterAction();
+          }
+        },
+      },
+    );
   }
 
   const openInspector = React.useCallback((target: PilotInspectorTarget) => {
@@ -341,6 +373,7 @@ export function usePilotSession({
     tier2Mode,
     modeBusy,
     modeError,
+    modeTimedOut,
     effectiveBreaker: breakerStatus ?? DEFAULT_CIRCUIT_BREAKER,
     drawerOpen: inspectorTarget !== null,
     setDrawerOpen,

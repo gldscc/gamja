@@ -246,6 +246,15 @@ function AdminConsoleApp({ onPortalRedirect = defaultPortalRedirect }: AdminAppP
           });
           void polling.refreshAdminState();
         }}
+        onOpOutcomeUncertain={() => {
+          notify({
+            tone: 'warning',
+            title: t('op.timeout_notify_title', undefined, sessionState.locale),
+            detail: t('op.err_timeout', undefined, sessionState.locale),
+            persist: true,
+          });
+          void polling.refreshAdminState();
+        }}
         onRefreshAdminState={() => void polling.refreshAdminState()}
       />
     </>

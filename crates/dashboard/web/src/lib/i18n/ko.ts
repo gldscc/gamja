@@ -482,8 +482,12 @@ export const ko = {
   'decision_ai.card_fallback_title': 'Decision AI Tier-2 카드',
   'decision_ai.approve_failed_status': '승인 실패 ({status})',
   'decision_ai.approve_failed': '승인 실패',
+  'decision_ai.approve_timeout':
+    '승인 요청이 시간 초과되었습니다. 서버에 결정이 반영되었을 수 있으므로 상태를 다시 확인합니다. 재시도 전에 카드 상태를 확인하세요.',
   'decision_ai.reject_failed_status': '거부 실패 ({status})',
   'decision_ai.reject_failed': '거부 실패',
+  'decision_ai.reject_timeout':
+    '거부 요청이 시간 초과되었습니다. 서버에 결정이 반영되었을 수 있으므로 상태를 다시 확인합니다. 재시도 전에 카드 상태를 확인하세요.',
   'pilot.analyzing_cluster': '클러스터 상태 분석 중...',
   'pilot.detach_target': '대상 분리',
   'pilot.close': 'Pilot 닫기',
@@ -627,6 +631,7 @@ export const ko = {
   'shield.toast_save_failed': '실드 정책을 저장하지 못했습니다',
   'shield.toast_restored': 'WORM 스냅샷 {lock}을(를) 복원했습니다',
   'shield.toast_released': '주체 {principal}을(를) 해제했습니다',
+  'shield.reconciliation_required': '작업이 확인되었습니다. Shield 상태를 새로 고친 후 이 대상을 다시 선택하세요.',
   'tables.item_json_object': '항목 JSON은 객체여야 합니다.',
   'tables.invalid_json': '잘못된 JSON입니다.',
   'tables.item_saved': '항목을 저장했습니다.',
@@ -658,6 +663,9 @@ export const ko = {
   'branches.clear_as_of_aria': 'As-Of 지우기',
   'op.err_permission': '권한이 없거나 확인 토큰이 만료되었습니다.',
   'op.err_rejected': '작업이 거부되었습니다. 정확한 대상 ID를 확인하세요.',
+  'op.err_timeout':
+    '요청이 시간 초과되었습니다. 서버에서 작업이 실행되었을 수 있으므로 상태를 다시 확인합니다. 재시도 전에 감사 로그와 대상 상태를 확인하세요.',
+  'op.timeout_notify_title': '작업 결과 불확실 (시간 초과)',
   'op.target': '대상',
   'op.digest': '다이제스트',
   'projections.bucket': '버킷',
@@ -1258,6 +1266,8 @@ export const ko = {
   'op.local_timeout_expired': '로컬 확인 시간이 만료되었습니다. 창을 다시 열어 시도하세요.',
   'op.err_local_permission': '권한이 없습니다.',
   'op.err_local_failed': '작업을 완료하지 못했습니다. 다시 시도하세요.',
+  'op.err_local_timeout':
+    '요청이 시간 초과되었습니다. 서버에 작업이 반영되었을 수 있으므로 상태를 다시 확인합니다. 재시도 전에 실제 상태를 확인하세요.',
   'tables.title': '테이블 및 벡터 엔진',
   'tables.split': '파티션 분할',
   'tables.compact': '벡터 컴팩션',
@@ -1336,6 +1346,8 @@ export const ko = {
   'decision_ai.cards_title': 'Tier-2 카드',
   'decision_ai.mode_updated': 'Decision AI Tier-2 모드가 변경되었습니다',
   'decision_ai.mode_update_failed': 'Decision AI Tier-2 모드 변경에 실패했습니다',
+  'decision_ai.mode_update_timeout':
+    'Decision AI Tier-2 모드 변경이 시간 초과되었습니다. 서버에 변경이 반영되었을 수 있으므로 상태를 다시 확인합니다. 재시도 전에 확인하세요.',
   'access.oidc': 'OIDC',
   'access.saml': 'SAML 2.0',
   'access.scim': 'SCIM 2.0',

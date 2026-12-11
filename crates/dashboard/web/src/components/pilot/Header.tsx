@@ -100,6 +100,7 @@ interface PilotDecisionBarProps {
   tier2Mode: Tier2ApprovalMode;
   modeBusy: boolean;
   modeError: string;
+  modeTimedOut?: boolean;
   breaker: CircuitBreakerStatus;
   locale: Locale;
   onTier2ModeChange: (nextMode: Tier2ApprovalMode) => void;
@@ -109,6 +110,7 @@ export function PilotDecisionBar({
   tier2Mode,
   modeBusy,
   modeError,
+  modeTimedOut = false,
   breaker,
   locale,
   onTier2ModeChange,
@@ -164,7 +166,15 @@ export function PilotDecisionBar({
         </span>
       </div>
       {modeError && (
-        <div className="mt-1 text-2xs text-danger-strong">{modeError}</div>
+        <div
+          role="alert"
+          className={cn(
+            'mt-1 text-2xs',
+            modeTimedOut ? 'text-warn-strong' : 'text-danger-strong',
+          )}
+        >
+          {modeError}
+        </div>
       )}
     </div>
   );

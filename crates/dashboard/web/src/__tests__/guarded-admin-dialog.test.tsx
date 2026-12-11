@@ -620,6 +620,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
           target_generation: 42,
         }),
         'csrf-admin',
+        { signal: expect.any(AbortSignal) },
       ),
     );
     expect(api.previewAdminOp).not.toHaveBeenCalled();
@@ -637,6 +638,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
       expect(api.unquarantineShieldPrincipal).toHaveBeenCalledExactlyOnceWith(
         'user:mallory',
         'csrf-admin',
+        { signal: expect.any(AbortSignal) },
       ),
     );
     expect(api.previewAdminOp).not.toHaveBeenCalled();
@@ -676,6 +678,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
         SERVER_PREVIEW.confirmation_token,
         'node-7',
         ADMIN_SESSION.csrf_token,
+        { signal: expect.any(AbortSignal) },
       ),
     );
     expect(onOpExecuted).toHaveBeenCalledExactlyOnceWith(SERVER_EXEC_REPLY);

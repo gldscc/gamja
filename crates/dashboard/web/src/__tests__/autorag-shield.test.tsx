@@ -1308,18 +1308,33 @@ describe('ShieldSection & shieldTypes helpers', () => {
     expect(releaseAck).not.toHaveProperty('ttl_seconds');
   });
 
-  it('edits Shield numeric thresholds, toggles switches, and reports save error toast on failure', async () => {
+  it('requires a successful policy read before editing thresholds, toggling switches, and retrying a failed save', async () => {
     const user = userEvent.setup();
-    vi.mocked(api.getShieldStatus).mockRejectedValueOnce(new api.ApiError(503));
+    vi.mocked(api.getShieldStatus)
+      .mockRejectedValueOnce(new api.ApiError(503))
+      .mockResolvedValueOnce({
+        policy: DEFAULT_SHIELD_POLICY,
+        active_worm_locks: [],
+        quarantined_principals: [],
+        suspected_alerts_total: 0,
+      });
     vi.mocked(api.updateShieldPolicy)
       .mockRejectedValueOnce(new api.ApiError(500))
       .mockImplementationOnce(async (p) => p);
 
     wrap(<ShieldSection csrfToken="csrf-admin" />);
 
-    // Falls back to defaults when getShieldStatus fails
+    // A failed initial read cannot produce an editable or writable policy.
+    const retry = await screen.findByRole('button', { name: t('state.try_again') });
+    expect(screen.queryByLabelText('Min Burst Ops')).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Auto Quarantine Principal' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save Shield Policy' })).not.toBeInTheDocument();
+    expect(api.updateShieldPolicy).not.toHaveBeenCalled();
+
+    await user.click(retry);
     const minOpsInput = await screen.findByLabelText('Min Burst Ops');
     expect(minOpsInput).toHaveValue(32);
+    expect(api.getShieldStatus).toHaveBeenCalledTimes(2);
 
     fireEvent.change(minOpsInput, { target: { value: '64' } });
     await user.click(screen.getByRole('switch', { name: 'Auto Quarantine Principal' }));

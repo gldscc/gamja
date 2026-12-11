@@ -99,6 +99,7 @@ describe('guarded audited admin operations', () => {
       PREVIEW.confirmation_token,
       PREVIEW.expected_confirmation,
       ADMIN_SESSION.csrf_token,
+      { signal: expect.any(AbortSignal) },
     );
   }
 

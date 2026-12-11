@@ -75,27 +75,45 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
       ? t('autopilot.mode_hybrid', undefined, locale)
       : t('autopilot.mode_native', undefined, locale);
 
+  // Keep the inspector session (including unresolved outcomes) alive while the
+  // panel is collapsed to its launcher, but close its action lifetime.
+  const drawer = (
+    <DecisionAiCardDrawer
+      open={open && session.drawerOpen}
+      onOpenChange={session.setDrawerOpen}
+      card={session.inspectedCard}
+      prescription={session.inspectedRx}
+      autopilotSync={autopilotSync}
+      locale={locale}
+      csrfToken={csrfToken}
+      onAfterDecision={() => void onAfterAction()}
+    />
+  );
+
   if (!open) {
     return (
-      <div className={cn('launcher-enter', DOCK_CLASS.launcher)}>
-        <button
-          type="button"
-          onClick={() => onOpenChange(true)}
-          aria-label={t('pilot.open', undefined, locale)}
-          data-sync-status={syncError ? 'error' : autopilotSync?.status}
-          className={cn(
-            DOCK_CLASS.launcherTrigger,
-            'inline-flex items-center gap-2 rounded-full border border-rail-border bg-rail px-4 text-xs font-medium text-rail-ink shadow-lg transition-gamja hover:-translate-y-px hover:bg-rail-surface active:scale-95',
-          )}
-        >
-          <img src="/console/assets/brand/mark-inverse.svg" alt="" className="h-4 w-4 shrink-0" />
-          <span>Pilot</span>
-          {syncError && <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" aria-hidden />}
-          {session.pendingCount > 0 && (
-            <span className="text-rail-muted tabular-nums">{session.pendingCount}</span>
-          )}
-        </button>
-      </div>
+      <>
+        <div className={cn('launcher-enter', DOCK_CLASS.launcher)}>
+          <button
+            type="button"
+            onClick={() => onOpenChange(true)}
+            aria-label={t('pilot.open', undefined, locale)}
+            data-sync-status={syncError ? 'error' : autopilotSync?.status}
+            className={cn(
+              DOCK_CLASS.launcherTrigger,
+              'inline-flex items-center gap-2 rounded-full border border-rail-border bg-rail px-4 text-xs font-medium text-rail-ink shadow-lg transition-gamja hover:-translate-y-px hover:bg-rail-surface active:scale-95',
+            )}
+          >
+            <img src="/console/assets/brand/mark-inverse.svg" alt="" className="h-4 w-4 shrink-0" />
+            <span>Pilot</span>
+            {syncError && <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" aria-hidden />}
+            {session.pendingCount > 0 && (
+              <span className="text-rail-muted tabular-nums">{session.pendingCount}</span>
+            )}
+          </button>
+        </div>
+        {drawer}
+      </>
     );
   }
 
@@ -126,6 +144,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
             tier2Mode={session.tier2Mode}
             modeBusy={session.modeBusy}
             modeError={session.modeError}
+            modeTimedOut={session.modeTimedOut}
             breaker={session.effectiveBreaker}
             locale={locale}
             onTier2ModeChange={(nextMode) => void session.handleTier2ModeChange(nextMode)}
@@ -177,16 +196,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
         )}
       </section>
 
-      <DecisionAiCardDrawer
-        open={session.drawerOpen}
-        onOpenChange={session.setDrawerOpen}
-        card={session.inspectedCard}
-        prescription={session.inspectedRx}
-        autopilotSync={autopilotSync}
-        locale={locale}
-        csrfToken={csrfToken}
-        onAfterDecision={() => void onAfterAction()}
-      />
+      {drawer}
     </>
   );
 }

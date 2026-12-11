@@ -13,7 +13,12 @@ import {
 } from '@/components/ui/sheet';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
 import type { SyncState } from '@/hooks/useConsolePolling';
-import { ApiError, approveAutopilotCard, rejectAutopilotCard } from '@/lib/api';
+import {
+  ApiError,
+  approveAutopilotCard,
+  rejectAutopilotCard,
+  RequestTimeoutError,
+} from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { AutopilotApprovalCard, DecisionPrescription, Locale } from '@/lib/types';
 import { DossierPanel } from './decision-ai/DossierPanel';
@@ -31,6 +36,11 @@ export interface DecisionAiCardDrawerProps {
   onAfterDecision?: () => void;
 }
 
+interface UnresolvedDecision {
+  message: string;
+  afterSequence: number | undefined;
+}
+
 export function DecisionAiCardDrawer({
   open,
   onOpenChange,
@@ -44,52 +54,85 @@ export function DecisionAiCardDrawer({
   const decisionAction = useAsyncAction();
   const { reset: resetDecision } = decisionAction;
   const busy = decisionAction.loading;
-  const errorMsg = decisionAction.error;
+  const [unresolvedByCard, setUnresolvedByCard] = React.useState<ReadonlyMap<string, UnresolvedDecision>>(
+    () => new Map(),
+  );
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     resetDecision();
   }, [open, card?.card_id, prescription?.prescription_id, resetDecision]);
+
+  // Only successful snapshots from a request started after the timeout can
+  // reconcile that particular decision, including when React batches updates.
+  React.useLayoutEffect(() => {
+    const sequence = autopilotSync?.requestOrder?.sequence;
+    if (autopilotSync?.status !== 'live' || sequence === undefined) return;
+    setUnresolvedByCard((prev) => {
+      if (prev.size === 0) return prev;
+      const remaining = new Map(prev);
+      for (const [id, unresolved] of prev) {
+        if (unresolved.afterSequence !== undefined && sequence > unresolved.afterSequence) {
+          remaining.delete(id);
+        }
+      }
+      return remaining.size === prev.size ? prev : remaining;
+    });
+  }, [autopilotSync]);
 
   const { dossier, review, cardId, status, canConfirm } = resolveDecisionPresentation(
     card,
     prescription,
   );
+  const unresolvedMessage = cardId ? unresolvedByCard.get(cardId)?.message : undefined;
+  const errorMsg = unresolvedMessage ?? decisionAction.error;
+  const outcomeUncertain = Boolean(unresolvedMessage) || decisionAction.timedOut;
+  const canSubmit = canConfirm && !busy && !unresolvedMessage;
   const titleText = prescription?.title ?? card?.action_name ?? t('decision_ai.card_fallback_title', undefined, locale);
 
-  async function handleApprove() {
-    if (!cardId || busy) return;
-    const res = await decisionAction.run(() => approveAutopilotCard(cardId, csrfToken), {
-      mapError: (err) =>
-        err instanceof ApiError
-          ? t('decision_ai.approve_failed_status', { status: err.status }, locale)
-          : t('decision_ai.approve_failed', undefined, locale),
-    });
-    if (res.ok) {
-      onAfterDecision?.();
-      onOpenChange(false);
-    }
-  }
-
-  async function handleReject() {
-    if (!cardId || busy) return;
-    const res = await decisionAction.run(
-      () =>
-        rejectAutopilotCard(
-          cardId,
-          'Rejected by administrator via Decision AI inspector',
-          csrfToken,
-        ),
+  async function handleDecision(kind: 'approve' | 'reject') {
+    if (!cardId || !canSubmit) return;
+    await decisionAction.run(
+      (signal) =>
+        kind === 'approve'
+          ? approveAutopilotCard(cardId, csrfToken, { signal })
+          : rejectAutopilotCard(
+              cardId,
+              'Rejected by administrator via Decision AI inspector',
+              csrfToken,
+              { signal },
+            ),
       {
-        mapError: (err) =>
-          err instanceof ApiError
-            ? t('decision_ai.reject_failed_status', { status: err.status }, locale)
-            : t('decision_ai.reject_failed', undefined, locale),
+        mapError: (err) => {
+          if (err instanceof RequestTimeoutError) {
+            return t(
+              kind === 'approve' ? 'decision_ai.approve_timeout' : 'decision_ai.reject_timeout',
+              undefined,
+              locale,
+            );
+          }
+          return err instanceof ApiError
+            ? t(
+                kind === 'approve' ? 'decision_ai.approve_failed_status' : 'decision_ai.reject_failed_status',
+                { status: err.status },
+                locale,
+              )
+            : t(kind === 'approve' ? 'decision_ai.approve_failed' : 'decision_ai.reject_failed', undefined, locale);
+        },
+        onSuccess: () => {
+          onAfterDecision?.();
+          onOpenChange(false);
+        },
+        onError: (err, message) => {
+          if (err instanceof RequestTimeoutError) {
+            // Capture the controller's live start fence, not the last rendered
+            // snapshot, before requesting the reconciliation read.
+            const afterSequence = autopilotSync?.requestOrder?.getCurrentSequence();
+            setUnresolvedByCard((prev) => new Map(prev).set(cardId, { message, afterSequence }));
+            onAfterDecision?.();
+          }
+        },
       },
     );
-    if (res.ok) {
-      onAfterDecision?.();
-      onOpenChange(false);
-    }
   }
 
   return (
@@ -114,13 +157,31 @@ export function DecisionAiCardDrawer({
               error={autopilotSync.error}
               subject={t('autopilot.title', undefined, locale)}
               updatedAt={autopilotSync.updatedAt}
-              onRetry={onAfterDecision}
+              onRetry={unresolvedMessage ? undefined : onAfterDecision}
               className="mb-3"
             />
           )}
           {errorMsg && (
-            <div className="mb-3 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong">
+            <div
+              role="alert"
+              className={
+                outcomeUncertain
+                  ? 'mb-3 rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong'
+                  : 'mb-3 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong'
+              }
+            >
               {errorMsg}
+              {unresolvedMessage && onAfterDecision && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="mt-2"
+                  onClick={onAfterDecision}
+                >
+                  {t('nav.refresh', undefined, locale)}
+                </Button>
+              )}
             </div>
           )}
 
@@ -147,8 +208,8 @@ export function DecisionAiCardDrawer({
               type="button"
               variant="outline"
               size="sm"
-              disabled={busy}
-              onClick={() => void handleReject()}
+              disabled={!canSubmit}
+              onClick={() => void handleDecision('reject')}
             >
               {t('decision_ai.reject_card', undefined, locale)}
             </Button>
@@ -156,8 +217,8 @@ export function DecisionAiCardDrawer({
               type="button"
               variant="primary"
               size="sm"
-              disabled={busy}
-              onClick={() => void handleApprove()}
+              disabled={!canSubmit}
+              onClick={() => void handleDecision('approve')}
             >
               {t('decision_ai.approve_card', undefined, locale)}
             </Button>
