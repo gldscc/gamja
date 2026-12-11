@@ -68,6 +68,14 @@ impl MicroStoreRouter {
         primary_rt.set_shard_supersede_hooks(supersede_hook, stamp_hook);
     }
 
+    /// Refresh the attached S3 object-event subscriber snapshot before exposing a promoted Primary.
+    pub fn refresh_s3_event_subscribers(&self) -> Result<()> {
+        if let Some(lookup) = self.s3_event_subscribers.get() {
+            lookup.refresh()?;
+        }
+        Ok(())
+    }
+
     /// Run stateless v1 -> v2 S3 approval descriptor migration on every writable shard (`0..K-1`).
     pub fn migrate_s3_descriptors_all(&self) -> Result<()> {
         for shard in &self.topology.load().shards {

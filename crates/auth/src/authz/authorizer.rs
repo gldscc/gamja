@@ -165,7 +165,7 @@ impl Authorizer {
         req: &AuthzRequest<'_>,
         freshness: VerificationFreshness,
     ) -> Result<Decision> {
-        self.authorize_with_owner(principal, req, freshness)
+        self.authorize_with_owner(principal, req, freshness, false)
             .map(|(decision, _)| decision)
     }
 
@@ -175,7 +175,7 @@ impl Authorizer {
         principal: &Principal,
         req: &AuthzRequest<'_>,
     ) -> Result<(Decision, S3EventOwner)> {
-        self.authorize_with_owner(principal, req, VerificationFreshness::CachedDataPlane)
+        self.authorize_with_owner(principal, req, VerificationFreshness::CachedDataPlane, true)
     }
 
     fn authorize_with_owner(
@@ -183,9 +183,10 @@ impl Authorizer {
         principal: &Principal,
         req: &AuthzRequest<'_>,
         freshness: VerificationFreshness,
+        capture_owner: bool,
     ) -> Result<(Decision, S3EventOwner)> {
         let snapshot = self.eval_snapshot(freshness)?;
-        match self.prepare_stage4(principal, req, freshness, snapshot)? {
+        match self.prepare_stage4(principal, req, freshness, snapshot, capture_owner)? {
             PreparedEval::PrePolicyDeny(stage, detail, reason) => {
                 let kind = reason.kind;
                 let build_trace = || {
@@ -323,6 +324,7 @@ impl Authorizer {
         req: &AuthzRequest<'_>,
         freshness: VerificationFreshness,
         snapshot: EvalSnapshot,
+        capture_owner: bool,
     ) -> Result<PreparedEval> {
         // Keep the structured AuthzRequest ID separate from the ambient log span: both
         // are useful when diagnosing correlation across asynchronous gateway boundaries.
@@ -377,8 +379,9 @@ impl Authorizer {
                     req,
                     snapshot.policy_epoch,
                     snapshot.resource_epoch,
+                    capture_owner,
                 )?;
-                (entry.set, entry.owner)
+                (entry.set, entry.owner.unwrap_or_default())
             }
             VerificationFreshness::LiveControlPlane => {
                 let input = self.build_live_effective_input(principal, req)?;
@@ -409,7 +412,7 @@ impl Authorizer {
         snapshot: EvalSnapshot,
         tracer: &mut T,
     ) -> Result<Decision> {
-        match self.prepare_stage4(principal, req, freshness, snapshot)? {
+        match self.prepare_stage4(principal, req, freshness, snapshot, false)? {
             PreparedEval::PrePolicyDeny(stage, detail, reason) => {
                 tracer.record_stage(stage, StageOutcome::Denied, detail);
                 Ok(Decision::Deny(reason))

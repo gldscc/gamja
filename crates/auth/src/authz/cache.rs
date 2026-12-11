@@ -30,7 +30,7 @@ pub struct CachedEffectiveSet {
 #[derive(Clone)]
 pub(super) struct CachedAuthorization {
     pub set: Arc<EffectiveSet>,
-    pub owner: contracts::s3_events::S3EventOwner,
+    pub owner: Option<contracts::s3_events::S3EventOwner>,
 }
 
 /// Bounded byte-budgeted cache of compiled IAM policies and role [`EffectiveSet`]s.
@@ -65,13 +65,7 @@ impl EffectiveSetCache {
     }
 
     pub fn insert_effective(&self, key: EffectiveCacheKey, set: Arc<EffectiveSet>) {
-        self.insert_authorization(
-            key,
-            CachedAuthorization {
-                set,
-                owner: Default::default(),
-            },
-        );
+        self.insert_authorization(key, CachedAuthorization { set, owner: None });
     }
 
     pub(super) fn authorization(&self, key: &EffectiveCacheKey) -> Option<CachedAuthorization> {
@@ -85,11 +79,11 @@ impl EffectiveSetCache {
             .saturating_add(key.resource_bucket.as_ref().map_or(0, String::capacity));
         // CLOCK owns a key in both its slot and lookup map.
         let owner_heap_bytes = match &entry.owner {
-            contracts::s3_events::S3EventOwner::Verified {
+            Some(contracts::s3_events::S3EventOwner::Verified {
                 namespace,
                 bucket_generation,
-            } => namespace.capacity() + bucket_generation.capacity(),
-            contracts::s3_events::S3EventOwner::Unverified => 0,
+            }) => namespace.capacity() + bucket_generation.capacity(),
+            Some(contracts::s3_events::S3EventOwner::Unverified) | None => 0,
         };
         let weight = entry
             .set

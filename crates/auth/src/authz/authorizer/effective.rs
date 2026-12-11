@@ -20,6 +20,7 @@ impl Authorizer {
         req: &AuthzRequest<'_>,
         policy_epoch: u64,
         resource_epoch: u64,
+        capture_owner: bool,
     ) -> Result<CachedAuthorization> {
         let bucket = extract_s3_bucket_from_resource(req.resource);
         let principal_or_role_id = cache_identity_key(principal);
@@ -37,12 +38,18 @@ impl Authorizer {
             resource_bucket: bucket.clone(),
         };
 
-        if let Some(hit) = self.cache.authorization(&cache_key) {
+        if let Some(hit) = self.cache.authorization(&cache_key)
+            && (!capture_owner || bucket.is_none() || hit.owner.is_some())
+        {
             return Ok(hit);
         }
-        let (resource_policy, owner) = match bucket.as_deref() {
-            Some(bucket) => self.store.get_s3_bucket_authorization(bucket)?,
-            None => (None, Default::default()),
+        let (resource_policy, owner) = match (bucket.as_deref(), capture_owner) {
+            (Some(bucket), true) => {
+                let (policy, owner) = self.store.get_s3_bucket_authorization(bucket)?;
+                (policy, Some(owner))
+            }
+            (Some(bucket), false) => (self.store.get_resource_policy(bucket)?, None),
+            (None, _) => (None, None),
         };
         let input = self.build_effective_input(principal, req, resource_policy)?;
         let entry = CachedAuthorization {

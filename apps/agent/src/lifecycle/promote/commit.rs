@@ -117,6 +117,9 @@ impl ReplicationCluster {
                 }
             }
             self.engines.microstore_router.reconcile_routes()?;
+            self.engines
+                .microstore_router
+                .refresh_s3_event_subscribers()?;
             self.engines.microstore_router.migrate_s3_descriptors_all()
         })();
         if let Err(err) = install {

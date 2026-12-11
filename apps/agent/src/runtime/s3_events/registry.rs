@@ -51,6 +51,7 @@ struct RegistrySnapshot {
 /// Commit-time lookup over live bucket identity and the hydrated subscriber configuration.
 pub struct S3EventSubscriberLookupView {
     catalog: Weak<Catalog>,
+    registry: Weak<S3EventSubscriberRegistry>,
     controller_enabled: bool,
     snapshot: Arc<ArcSwapOption<RegistrySnapshot>>,
 }
@@ -76,6 +77,11 @@ impl S3EventSubscriberLookup for S3EventSubscriberLookupView {
 
     fn current_principal(&self) -> Option<String> {
         contracts::shield::current_caller_principal()
+    }
+
+    fn refresh(&self) -> Result<()> {
+        let registry = self.registry.upgrade().ok_or_else(registry_unavailable)?;
+        registry.refresh()
     }
 }
 
@@ -112,9 +118,10 @@ impl S3EventSubscriberRegistry {
 
     /// Return an acyclic commit-time lookup handle suitable for attachment to every shard's
     /// `MetadataStore`.
-    pub fn lookup_view(&self) -> Arc<dyn S3EventSubscriberLookup> {
+    pub fn lookup_view(self: &Arc<Self>) -> Arc<dyn S3EventSubscriberLookup> {
         Arc::new(S3EventSubscriberLookupView {
             catalog: Arc::downgrade(&self.catalog),
+            registry: Arc::downgrade(self),
             controller_enabled: self.controller_enabled,
             snapshot: Arc::clone(&self.snapshot),
         })

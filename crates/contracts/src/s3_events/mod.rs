@@ -344,6 +344,11 @@ pub trait S3EventSubscriberLookup: Send + Sync {
     fn current_principal(&self) -> Option<String> {
         None
     }
+
+    /// Refresh the backing subscriber snapshot on role transition (e.g. Follower -> Primary).
+    fn refresh(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug)]

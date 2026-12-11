@@ -137,8 +137,11 @@ impl S3EventDispatcherRuntime {
     /// registry refresh worker.
     pub fn spawn_workers(self: &Arc<Self>, workers: &TaskSupervisor) -> Result<()> {
         let reg_ref = Arc::clone(&self.registry);
+        let router_ref = Arc::clone(&self.router);
         workers.spawn_periodic("gamja-s3-evt-reg", REGISTRY_REFRESH_INTERVAL, move || {
-            let _ = reg_ref.refresh();
+            if !router_ref.primary_shard().owner.runtime().is_follower() {
+                let _ = reg_ref.refresh();
+            }
             Ok(())
         })?;
 
@@ -506,16 +509,16 @@ impl S3EventDispatcherRuntime {
         &self,
         event: &S3ObjectEvent,
     ) -> Result<Option<BucketSubscriberConfig>> {
-        match self.registry.bucket_config(&event.bucket)? {
-            Some(config) if config.dataset == event.dataset => Ok(Some(config)),
-            _ => {
-                self.registry.refresh()?;
-                Ok(self
-                    .registry
-                    .bucket_config(&event.bucket)?
-                    .filter(|cfg| cfg.dataset == event.dataset))
-            }
+        if let Ok(Some(config)) = self.registry.bucket_config(&event.bucket)
+            && config.dataset == event.dataset
+        {
+            return Ok(Some(config));
         }
+        self.registry.refresh()?;
+        Ok(self
+            .registry
+            .bucket_config(&event.bucket)?
+            .filter(|cfg| cfg.dataset == event.dataset))
     }
 }
 

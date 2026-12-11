@@ -614,7 +614,7 @@ mod tests {
 
     #[test]
     fn route_table_invariants_and_qos_opcode_parity() {
-        assert_eq!(ROUTE_TABLE.len(), 25);
+        assert_eq!(ROUTE_TABLE.len(), 27);
 
         let mut paths = HashSet::new();
         let mut opcodes = HashSet::new();
