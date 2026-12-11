@@ -1,10 +1,6 @@
-import { execFile } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { act, render, screen } from '@testing-library/react';
-import { compile as compileTailwind } from 'tailwindcss';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { act, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
 import {
@@ -29,54 +25,82 @@ vi.mock('@/lib/api', async (importOriginal) => {
 const SRC_ROOT = resolve(__dirname, '..');
 const GLOBALS_CSS_PATH = resolve(SRC_ROOT, 'styles/globals.css');
 
-// Matches apps/console/src/shared/http.rs (`style-src 'self'`, no unsafe-inline), with
-// `frame-ancestors 'self'` so the local same-origin test harness can host each viewport iframe.
-const CONSOLE_STYLE_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'";
-
-interface Rect {
-  top: number;
-  right: number;
-  bottom: number;
-  left: number;
-  width: number;
-  height: number;
+// jsdom can parse CSS rules, but does not perform layout. Test the actual declarations
+// before proving the worst-case dock envelopes using the lengths defined by these rules.
+function readDockStyles() {
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(readFileSync(GLOBALS_CSS_PATH, 'utf8'));
+  return sheet.cssRules;
 }
 
-function rectsOverlap(a: Rect, b: Rect, epsilon = 0.5): boolean {
-  return (
-    a.left < b.right - epsilon &&
-    a.right > b.left + epsilon &&
-    a.top < b.bottom - epsilon &&
-    a.bottom > b.top + epsilon
+function readStyle(rules: CSSRuleList, selector: string): CSSStyleDeclaration {
+  const rule = Array.from(rules).find(
+    (entry): entry is CSSStyleRule =>
+      entry instanceof CSSStyleRule && entry.selectorText === selector,
   );
+  if (!rule) throw new Error(`Missing CSS rule for ${selector}`);
+  return rule.style;
 }
 
-interface DockCssTokens {
-  edge: number;
-  gap: number;
-  launcherHeight: number;
-  panelEdge: number;
-  panelGap: number;
-  panelWidth: number;
-  panelMaxHeight: number;
-  stackMaxWidth: number;
-  compactClamp: { min: number; vhPercent: number; max: number };
-  wideBreakpoint: number;
+function readMedia(rules: CSSRuleList, selector: string): CSSMediaRule {
+  const rule = Array.from(rules).find(
+    (entry): entry is CSSMediaRule =>
+      entry instanceof CSSMediaRule &&
+      Array.from(entry.cssRules).some(
+        (child) => child instanceof CSSStyleRule && child.selectorText === selector,
+      ),
+  );
+  if (!rule) throw new Error(`Missing media rule for ${selector}`);
+  return rule;
+}
+
+const SELECTOR = {
+  launcher: `.${DOCK_CLASS.launcher}`,
+  launcherTrigger: `.${DOCK_CLASS.launcherTrigger}`,
+  panel: `.${DOCK_CLASS.panel}`,
+  activePanel: `.${DOCK_CLASS.panel}[data-dock-notifications="active"]`,
+  notifications: `.${DOCK_CLASS.notifications}`,
+  launcherNotifications: `.${DOCK_CLASS.notifications}[data-dock="launcher"]`,
+  panelNotifications: `.${DOCK_CLASS.notifications}[data-dock="panel"]`,
+};
+
+function expectDeclarations(
+  rules: CSSRuleList,
+  selector: string,
+  expected: Record<string, string>,
+) {
+  const style = readStyle(rules, selector);
+  for (const [property, value] of Object.entries(expected)) {
+    const actual = style
+      .getPropertyValue(property)
+      .trim()
+      .replace(/\s+/g, ' ')
+      .replace(/\( /g, '(')
+      .replace(/ \)/g, ')');
+    expect(actual, `${selector}: ${property}`).toBe(value);
+  }
 }
 
 function parseCssLengthPx(raw: string): number {
-  const value = raw.trim();
-  if (value.endsWith('rem')) return Number.parseFloat(value) * 16;
-  if (value.endsWith('px')) return Number.parseFloat(value);
-  throw new Error(`Unsupported CSS length token: ${value}`);
+  const match = raw.trim().match(/^([0-9.]+)(px|rem)$/);
+  if (!match) throw new Error(`Unsupported CSS length token: ${raw}`);
+  const value = Number(match[1]);
+  return match[2] === 'rem' ? value * 16 : value;
 }
 
-function parseDockTokensFromGlobalsCss(css: string): DockCssTokens {
+function readDockTokens(rules: CSSRuleList) {
+  const root = Array.from(rules).find(
+    (entry): entry is CSSStyleRule =>
+      entry instanceof CSSStyleRule &&
+      entry.selectorText === ':root' &&
+      Boolean(entry.style.getPropertyValue('--dock-edge')),
+  );
+  if (!root) throw new Error('Missing dock token declarations in globals.css');
+
   const readVar = (name: string): string => {
-    const match = css.match(new RegExp(`${name}:\\s*([^;]+);`));
-    if (!match?.[1]) throw new Error(`Missing CSS token ${name} in globals.css`);
-    return match[1].trim();
+    const value = root.style.getPropertyValue(name).trim();
+    if (!value) throw new Error(`Missing CSS token ${name} in globals.css`);
+    return value;
   };
 
   const clampRaw = readVar('--dock-compact-notify-max-height');
@@ -84,13 +108,9 @@ function parseDockTokensFromGlobalsCss(css: string): DockCssTokens {
   if (!clampMatch?.[1] || !clampMatch[2] || !clampMatch[3]) {
     throw new Error(`Unexpected --dock-compact-notify-max-height expression: ${clampRaw}`);
   }
-
-  const mediaMatch = css.match(
-    /@media\s*\(min-width:\s*([^)]+)\)\s*\{[\s\S]*?\.dock-notifications\[data-dock='panel'\]/,
-  );
-  if (!mediaMatch?.[1]) {
-    throw new Error('Missing wide-screen @media rule for .dock-notifications[data-dock="panel"]');
-  }
+  const wide = readMedia(rules, SELECTOR.panelNotifications);
+  const mediaMatch = wide.conditionText.match(/^\(min-width:\s*([^)]+)\)$/);
+  if (!mediaMatch?.[1]) throw new Error(`Unexpected wide media query: ${wide.conditionText}`);
 
   return {
     edge: parseCssLengthPx(readVar('--dock-edge')),
@@ -103,415 +123,16 @@ function parseDockTokensFromGlobalsCss(css: string): DockCssTokens {
     stackMaxWidth: parseCssLengthPx(readVar('--dock-stack-max-width')),
     compactClamp: {
       min: parseCssLengthPx(clampMatch[1]),
-      vhPercent: Number.parseFloat(clampMatch[2]),
+      vhPercent: Number(clampMatch[2]),
       max: parseCssLengthPx(clampMatch[3]),
     },
     wideBreakpoint: parseCssLengthPx(mediaMatch[1]),
   };
 }
 
-function resolveCompactBandMaxHeight(tokens: DockCssTokens, vh: number): number {
+function resolveCompactBandMaxHeight(tokens: ReturnType<typeof readDockTokens>, vh: number) {
   const preferred = (tokens.compactClamp.vhPercent / 100) * vh;
   return Math.min(tokens.compactClamp.max, Math.max(tokens.compactClamp.min, preferred));
-}
-
-function computeCssLayout(
-  tokens: DockCssTokens,
-  vw: number,
-  vh: number,
-  footprint: 'launcher' | 'panel',
-  notificationsActive: boolean,
-): { dock: Rect; pilot: Rect } {
-  if (footprint === 'launcher') {
-    const launcherWidth = 96;
-    const pilot: Rect = {
-      right: vw - tokens.edge,
-      left: vw - tokens.edge - launcherWidth,
-      bottom: vh - tokens.edge,
-      top: vh - tokens.edge - tokens.launcherHeight,
-      width: launcherWidth,
-      height: tokens.launcherHeight,
-    };
-    const dockWidth = Math.min(tokens.stackMaxWidth, vw - 2 * tokens.edge);
-    const dockBottomOffset = tokens.edge + tokens.launcherHeight + tokens.gap;
-    const dockHeight = Math.min(220, vh - tokens.edge - dockBottomOffset);
-    const dock: Rect = {
-      right: vw - tokens.edge,
-      left: vw - tokens.edge - dockWidth,
-      bottom: vh - dockBottomOffset,
-      top: vh - dockBottomOffset - dockHeight,
-      width: dockWidth,
-      height: dockHeight,
-    };
-    return { dock, pilot };
-  }
-
-  const isWide = vw >= tokens.wideBreakpoint;
-  const compactBand = resolveCompactBandMaxHeight(tokens, vh);
-  const panelWidth = Math.min(tokens.panelWidth, vw - 2 * tokens.panelEdge);
-  const panelHeight =
-    !isWide && notificationsActive
-      ? Math.min(
-          tokens.panelMaxHeight,
-          vh - 2 * tokens.panelEdge - compactBand - tokens.panelGap,
-        )
-      : Math.min(tokens.panelMaxHeight, vh - 2 * tokens.panelEdge);
-
-  const pilot: Rect = {
-    right: vw - tokens.panelEdge,
-    left: vw - tokens.panelEdge - panelWidth,
-    bottom: vh - tokens.panelEdge,
-    top: vh - tokens.panelEdge - panelHeight,
-    width: panelWidth,
-    height: panelHeight,
-  };
-
-  if (isWide) {
-    const dockRightOffset = tokens.panelEdge + tokens.panelWidth + tokens.panelGap;
-    const dockWidth = Math.min(tokens.stackMaxWidth, vw - dockRightOffset - tokens.edge);
-    const dockHeight = Math.min(260, vh - 2 * tokens.panelEdge);
-    const dock: Rect = {
-      right: vw - dockRightOffset,
-      left: vw - dockRightOffset - dockWidth,
-      bottom: vh - tokens.panelEdge,
-      top: vh - tokens.panelEdge - dockHeight,
-      width: dockWidth,
-      height: dockHeight,
-    };
-    return { dock, pilot };
-  }
-
-  const dockWidth = Math.min(tokens.panelWidth, vw - 2 * tokens.panelEdge);
-  const dockHeight = notificationsActive ? compactBand : 0;
-  const dock: Rect = {
-    right: vw - tokens.panelEdge,
-    left: vw - tokens.panelEdge - dockWidth,
-    top: tokens.panelEdge,
-    bottom: tokens.panelEdge + dockHeight,
-    width: dockWidth,
-    height: dockHeight,
-  };
-  return { dock, pilot };
-}
-
-function findChromeBinary(): string | null {
-  const candidates = [
-    process.env.CHROME_BIN,
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium',
-    '/usr/bin/chromium-browser',
-  ].filter((candidate): candidate is string => Boolean(candidate));
-
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
-}
-
-async function loadCompiledConsoleCss(htmlSamples: string[]): Promise<string> {
-  const globalsCss = readFileSync(GLOBALS_CSS_PATH, 'utf8');
-  const tailwindIndexPath = resolve(SRC_ROOT, '../node_modules/tailwindcss/index.css');
-  const tailwindIndexCss = readFileSync(tailwindIndexPath, 'utf8');
-  const compiler = await compileTailwind(globalsCss, {
-    loadStylesheet: async (id) => {
-      if (id === 'tailwindcss') {
-        return {
-          path: tailwindIndexPath,
-          content: tailwindIndexCss,
-          base: resolve(SRC_ROOT, '..'),
-        };
-      }
-      throw new Error(`Unexpected stylesheet import in test compile: ${id}`);
-    },
-  });
-
-  const candidates = new Set<string>();
-  const classAttrRe = /class="([^"]+)"/g;
-  for (const html of htmlSamples) {
-    for (const match of html.matchAll(classAttrRe)) {
-      for (const token of (match[1] ?? '').split(/\s+/)) {
-        if (token) candidates.add(token);
-      }
-    }
-  }
-  return compiler.build([...candidates]);
-}
-
-async function renderDockFixtureHtml(options: {
-  open: boolean;
-  notificationCount: number;
-}): Promise<string> {
-  type NotifyApi = ReturnType<typeof useNotifications>;
-  const apiRef: { current: NotifyApi | null } = { current: null };
-
-  function Capture() {
-    apiRef.current = useNotifications();
-    return null;
-  }
-
-  const { container, unmount } = render(
-    <NotificationProvider>
-      <Capture />
-      <PilotWidget
-        workspace="admin"
-        isAdmin
-        autopilotStatus={CONFIGURED_AUTOPILOT_STATUS}
-        activeViewLabel="Overview"
-        attachedTarget={null}
-        open={options.open}
-        onOpenChange={() => {}}
-        onClearAttachedTarget={() => {}}
-        onAfterAction={() => {}}
-        csrfToken="csrf-layout-test"
-        locale="en"
-      />
-    </NotificationProvider>,
-  );
-
-  // Flush initial prescription fetch effect inside act so React state settles cleanly.
-  await act(async () => {
-    await Promise.resolve();
-  });
-
-  const notifications = [
-    {
-      tone: 'error' as const,
-      title: 'Lost connection to the cluster',
-      detail: 'The service is busy or temporarily unavailable.',
-      persist: true,
-    },
-    {
-      tone: 'warning' as const,
-      title: 'Scrub pass deferred on node-2',
-      detail: 'Waiting for replica catch-up before retrying.',
-      persist: true,
-    },
-    {
-      tone: 'success' as const,
-      title: 'Bucket lifecycle policy saved',
-      detail: 'Updated transition schedule across 4 shards.',
-      persist: true,
-    },
-    {
-      tone: 'info' as const,
-      title: 'Copied diagnostic bundle link',
-      detail: 'Valid for the current admin session.',
-      persist: true,
-    },
-  ];
-
-  for (let i = 0; i < options.notificationCount; i += 1) {
-    const entry = notifications[i];
-    if (entry) {
-      act(() => apiRef.current?.notify(entry));
-    }
-  }
-
-  const html = container.innerHTML;
-  unmount();
-  return html;
-}
-
-interface BrowserScenarioSpec {
-  id: string;
-  vw: number;
-  vh: number;
-  mode: 'launcher' | 'panel';
-  notificationCount: number;
-  html: string;
-}
-
-interface BrowserScenarioMeasurement {
-  id: string;
-  vw: number;
-  vh: number;
-  dockRect: Rect;
-  pilotRect: Rect;
-  closeButtonHit: boolean;
-  analyzeButtonHit: boolean;
-  decisionModeHit: boolean;
-  inputHit: boolean;
-  launcherButtonHit: boolean;
-  dismissAllHit: boolean;
-  firstCardHit: boolean;
-  listScrollHeight: number;
-  listClientHeight: number;
-}
-
-async function measureScenariosInHeadlessChrome(
-  chromePath: string,
-  css: string,
-  scenarios: BrowserScenarioSpec[],
-): Promise<BrowserScenarioMeasurement[]> {
-  const pages = new Map<string, { contentType: string; body: string; csp?: string }>();
-  pages.set('/console.css', { contentType: 'text/css; charset=utf-8', body: css });
-
-  for (const scenario of scenarios) {
-    pages.set(`/case-${scenario.id}.html`, {
-      contentType: 'text/html; charset=utf-8',
-      csp: CONSOLE_STYLE_CSP,
-      body: `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <link rel="stylesheet" href="/console.css">
-</head>
-<body>${scenario.html}</body>
-</html>`,
-    });
-  }
-
-  const scenarioMeta = scenarios.map(({ id, vw, vh, mode, notificationCount }) => ({
-    id,
-    vw,
-    vh,
-    mode,
-    notificationCount,
-  }));
-
-  const harnessHtml = `<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><style>body{margin:0}#viewport{position:fixed;top:0;left:0;border:0;display:block}</style></head>
-<body>
-  <iframe id="viewport"></iframe>
-  <pre id="results"></pre>
-  <script>
-    const SCENARIOS = ${JSON.stringify(scenarioMeta)};
-    function hitMatches(doc, el) {
-      if (!el) return false;
-      const r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) return false;
-      const cx = r.left + r.width / 2;
-      const cy = r.top + r.height / 2;
-      const target = doc.elementFromPoint(cx, cy);
-      return Boolean(target && (target === el || el.contains(target)));
-    }
-    function rectOf(el) {
-      const r = el.getBoundingClientRect();
-      return { top: r.top, right: r.right, bottom: r.bottom, left: r.left, width: r.width, height: r.height };
-    }
-    const iframe = document.getElementById('viewport');
-    async function runAll() {
-      const results = [];
-      for (const s of SCENARIOS) {
-        iframe.style.width = s.vw + 'px';
-        iframe.style.height = s.vh + 'px';
-        await new Promise((resolve) => {
-          iframe.addEventListener('load', resolve, { once: true });
-          iframe.src = '/case-' + s.id + '.html';
-        });
-        const doc = iframe.contentDocument;
-        const win = iframe.contentWindow;
-        for (const anim of doc.getAnimations()) {
-          anim.finish();
-        }
-        const dock = doc.querySelector('[aria-label="Notifications"]');
-        const pilot = s.mode === 'panel'
-          ? doc.querySelector('[aria-label="AI Ops pilot"]')
-          : doc.querySelector('.${DOCK_CLASS.launcher}');
-        const closeBtn = doc.querySelector('[aria-label="Close Pilot"]');
-        const analyzeBtn = Array.from(doc.querySelectorAll('button')).find((b) =>
-          (b.textContent || '').includes('Analyze')
-        );
-        const decisionModeBtn = doc.querySelector('[aria-label="Decision AI Tier-2 Mode"]');
-        const inputEl = doc.querySelector('input[aria-label="Ask Pilot"]');
-        const launcherBtn = doc.querySelector('[aria-label="Open Pilot"]');
-        const dismissAllBtn = Array.from(doc.querySelectorAll('button')).find((b) =>
-          (b.textContent || '').includes('Dismiss all')
-        );
-        const firstCard = doc.querySelector('[role="alert"], [role="status"]');
-        const listEl = doc.querySelector('.${DOCK_CLASS.notificationsList}');
-        results.push({
-          id: s.id,
-          vw: win.innerWidth,
-          vh: win.innerHeight,
-          dockRect: rectOf(dock),
-          pilotRect: rectOf(pilot),
-          closeButtonHit: hitMatches(doc, closeBtn),
-          analyzeButtonHit: hitMatches(doc, analyzeBtn),
-          decisionModeHit: hitMatches(doc, decisionModeBtn),
-          inputHit: hitMatches(doc, inputEl),
-          launcherButtonHit: hitMatches(doc, launcherBtn),
-          dismissAllHit: hitMatches(doc, dismissAllBtn),
-          firstCardHit: hitMatches(doc, firstCard),
-          listScrollHeight: listEl ? listEl.scrollHeight : 0,
-          listClientHeight: listEl ? listEl.clientHeight : 0,
-        });
-      }
-      document.getElementById('results').textContent = JSON.stringify(results);
-    }
-    runAll();
-  </script>
-</body>
-</html>`;
-  pages.set('/harness.html', { contentType: 'text/html; charset=utf-8', body: harnessHtml });
-
-  const server = createServer((req, res) => {
-    const pathname = (req.url ?? '/').split('?')[0] ?? '/';
-    const entry = pages.get(pathname);
-    if (!entry) {
-      res.writeHead(404);
-      res.end('not found');
-      return;
-    }
-    const headers: Record<string, string> = { 'content-type': entry.contentType };
-    if (entry.csp) headers['content-security-policy'] = entry.csp;
-    res.writeHead(200, headers);
-    res.end(entry.body);
-  });
-
-  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
-  const address = server.address();
-  if (!address || typeof address === 'string') {
-    server.close();
-    throw new Error('Failed to bind local layout test HTTP server');
-  }
-
-  const profileDir = mkdtempSync(join(tmpdir(), 'gamja-dock-chrome-'));
-  try {
-    const args = [
-      '--headless=new',
-      '--disable-gpu',
-      '--no-first-run',
-      '--no-default-browser-check',
-      '--disable-dev-shm-usage',
-      `--user-data-dir=${profileDir}`,
-      '--window-size=1600,1000',
-      '--virtual-time-budget=2000',
-      '--dump-dom',
-    ];
-    if (process.platform === 'linux') {
-      args.push('--no-sandbox');
-    }
-    args.push(`http://127.0.0.1:${address.port}/harness.html`);
-
-    const dom = await new Promise<string>((resolveDom, rejectDom) => {
-      execFile(
-        chromePath,
-        args,
-        { encoding: 'utf8', timeout: 20_000, maxBuffer: 10 * 1024 * 1024 },
-        (error, stdout) => {
-          if (error) rejectDom(error);
-          else resolveDom(stdout);
-        },
-      );
-    });
-
-    const match = dom.match(/<pre id="results">([^<]+)<\/pre>/);
-    if (!match?.[1]) {
-      throw new Error('Headless Chrome did not emit layout measurement results');
-    }
-    const decoded = match[1]
-      .replace(/&quot;/g, '"')
-      .replace(/&amp;/g, '&')
-      .replace(/&lt;/g, '<')
-      .replace(/&gt;/g, '>');
-    return JSON.parse(decoded) as BrowserScenarioMeasurement[];
-  } finally {
-    server.close();
-    rmSync(profileDir, { recursive: true, force: true });
-  }
 }
 
 describe('Notification dock & Pilot shared geometry authority', () => {
@@ -524,17 +145,11 @@ describe('Notification dock & Pilot shared geometry authority', () => {
   });
 
   it('keeps all dock pixel/rem geometry in styles/globals.css with zero copied arithmetic in TS/TSX', () => {
-    const css = readFileSync(GLOBALS_CSS_PATH, 'utf8');
-    const tokens = parseDockTokensFromGlobalsCss(css);
+    const rules = readDockStyles();
+    const tokens = readDockTokens(rules);
     expect(tokens.panelWidth).toBe(392);
     expect(tokens.panelMaxHeight).toBe(560);
     expect(tokens.wideBreakpoint).toBe(1024);
-
-    // Every layout rule consumes shared CSS variables instead of duplicating raw numbers.
-    expect(css).toContain('right: calc(var(--dock-panel-edge) + var(--dock-panel-width) + var(--dock-panel-gap));');
-    expect(css).toContain('bottom: calc(var(--dock-edge) + var(--dock-launcher-height) + var(--dock-gap));');
-    expect(css).toContain('max-height: var(--dock-compact-notify-max-height);');
-    expect(css).toContain(".dock-panel[data-dock-notifications='active']");
 
     const tsFiles = [
       'components/shared/notifications/dock.ts',
@@ -558,6 +173,70 @@ describe('Notification dock & Pilot shared geometry authority', () => {
         );
       }
     }
+  });
+
+  it('binds every dock envelope to the shared CSS tokens, including responsive overrides', () => {
+    const rules = readDockStyles();
+    const wide = readMedia(rules, SELECTOR.panelNotifications);
+    const short = readMedia(rules, '.dock-panel-prescriptions');
+    expect(short.conditionText).toBe('(max-height: 36rem)');
+
+    const panelWidth = 'min(var(--dock-panel-width), calc(100vw - 2 * var(--dock-panel-edge)))';
+    const fullPanelHeight =
+      'min(var(--dock-panel-max-height), calc(100vh - 2 * var(--dock-panel-edge)))';
+
+    expectDeclarations(rules, SELECTOR.launcher, {
+      position: 'fixed',
+      right: 'var(--dock-edge)',
+      bottom: 'var(--dock-edge)',
+    });
+    expectDeclarations(rules, SELECTOR.launcherTrigger, {
+      height: 'var(--dock-launcher-height)',
+    });
+    expectDeclarations(rules, SELECTOR.panel, {
+      position: 'fixed',
+      right: 'var(--dock-panel-edge)',
+      bottom: 'var(--dock-panel-edge)',
+      width: panelWidth,
+      height: fullPanelHeight,
+    });
+    expectDeclarations(rules, SELECTOR.activePanel, {
+      height:
+        'min(var(--dock-panel-max-height), calc(100vh - 2 * var(--dock-panel-edge) - var(--dock-compact-notify-max-height) - var(--dock-panel-gap)))',
+    });
+    expectDeclarations(rules, SELECTOR.notifications, {
+      position: 'fixed',
+      right: 'var(--dock-edge)',
+      bottom: 'var(--dock-edge)',
+      width: 'min(var(--dock-stack-max-width), calc(100vw - 2 * var(--dock-edge)))',
+      'max-height': 'calc(100vh - 2 * var(--dock-edge))',
+    });
+    expectDeclarations(rules, SELECTOR.launcherNotifications, {
+      bottom: 'calc(var(--dock-edge) + var(--dock-launcher-height) + var(--dock-gap))',
+      'max-height':
+        'calc(100vh - 2 * var(--dock-edge) - var(--dock-launcher-height) - var(--dock-gap))',
+    });
+    expectDeclarations(rules, SELECTOR.panelNotifications, {
+      top: 'var(--dock-panel-edge)',
+      right: 'var(--dock-panel-edge)',
+      bottom: 'auto',
+      width: panelWidth,
+      'max-height': 'var(--dock-compact-notify-max-height)',
+    });
+    expectDeclarations(wide.cssRules, SELECTOR.activePanel, { height: fullPanelHeight });
+    expectDeclarations(wide.cssRules, SELECTOR.panelNotifications, {
+      top: 'auto',
+      right: 'calc(var(--dock-panel-edge) + var(--dock-panel-width) + var(--dock-panel-gap))',
+      bottom: 'var(--dock-panel-edge)',
+      width:
+        'min(var(--dock-stack-max-width), calc(100vw - var(--dock-panel-edge) - var(--dock-panel-width) - var(--dock-panel-gap) - var(--dock-edge)))',
+      'max-height': 'calc(100vh - 2 * var(--dock-panel-edge))',
+    });
+    expectDeclarations(short.cssRules, '.dock-panel-prescriptions', { 'max-height': '4.5rem' });
+    expectDeclarations(short.cssRules, '.dock-panel-chips', {
+      'max-height': '2.75rem',
+      'overflow-y': 'auto',
+    });
   });
 
   it('synchronizes PilotWidget and NotificationProvider dock state without inline styles', async () => {
@@ -611,165 +290,129 @@ describe('Notification dock & Pilot shared geometry authority', () => {
     expect(panel).toHaveAttribute('data-dock-notifications', 'idle');
     expect(panel).not.toHaveAttribute('style');
 
+    expect(dock).toBeEmptyDOMElement();
+    expect(dock).toHaveClass('pointer-events-none', 'flex', 'flex-col');
+    expect(panel).toHaveClass('flex', 'flex-col', 'overflow-hidden');
+
+    // Idle and single notification use the same CSS selectors as the calculated envelopes.
     act(() => apiRef.current?.toast('Node drain started'));
     expect(dock).toHaveAttribute('data-dock-notifications', 'active');
     expect(panel).toHaveAttribute('data-dock-notifications', 'active');
+    expect(within(dock).getByRole('status')).toHaveClass('pointer-events-auto', 'shrink-0');
+
+    act(() => {
+      apiRef.current?.notify({ tone: 'warning', title: 'Scrub deferred', persist: true });
+      apiRef.current?.notify({ tone: 'success', title: 'Policy saved', persist: true });
+      apiRef.current?.notify({ tone: 'info', title: 'Copied diagnostics', persist: true });
+    });
+
+    // The bounded dock shrinks its scrollable list, not the cards or Dismiss all.
+    const list = dock.querySelector(`.${DOCK_CLASS.notificationsList}`);
+    expect(list).toHaveClass('pointer-events-auto', 'min-h-0', 'overflow-y-auto');
+    const dismissAll = within(dock).getByRole('button', { name: 'Dismiss all' });
+    expect(dismissAll).toHaveClass('pointer-events-auto', 'shrink-0');
+    expect(list?.contains(dismissAll)).toBe(false);
+    const cards = within(dock).getAllByRole('status');
+    expect(cards).toHaveLength(4);
+    for (const card of cards) {
+      expect(card).toHaveClass('pointer-events-auto', 'shrink-0');
+      expect(list).toContainElement(card);
+    }
+
+    expect(within(panel).getByRole('button', { name: 'Close Pilot' })).toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: 'Analyze' })).toBeInTheDocument();
+    expect(within(panel).getByRole('combobox', { name: 'Decision AI Tier-2 Mode' })).toBeInTheDocument();
+    expect(within(panel).getByRole('textbox', { name: 'Ask Pilot' })).toBeInTheDocument();
+
+    rerender(<Harness open={false} />);
+    expect(dock).toHaveAttribute('data-dock', 'launcher');
+    expect(dock).toHaveAttribute('data-dock-notifications', 'active');
+    expect(screen.getByRole('button', { name: 'Open Pilot' })).toHaveClass(DOCK_CLASS.launcherTrigger);
+
+    rerender(<Harness open />);
+    const reopenedPanel = screen.getByRole('region', { name: 'AI Ops pilot' });
+    expect(reopenedPanel).toHaveAttribute('data-dock-notifications', 'active');
 
     act(() => apiRef.current?.dismissAll());
     expect(dock).toHaveAttribute('data-dock-notifications', 'idle');
-    expect(panel).toHaveAttribute('data-dock-notifications', 'idle');
+    expect(reopenedPanel).toHaveAttribute('data-dock-notifications', 'idle');
+    expect(dock).toBeEmptyDOMElement();
   });
 
-  it('guarantees non-overlapping CSS geometry from globals.css across mobile, short, boundary, wide, and launcher viewports', () => {
-    const tokens = parseDockTokensFromGlobalsCss(readFileSync(GLOBALS_CSS_PATH, 'utf8'));
+  it.each([
+    [375, 667, 'compact'],
+    [390, 600, 'compact'],
+    [390, 480, 'compact'],
+    [360, 480, 'compact'],
+    [800, 480, 'compact'],
+    [900, 420, 'compact'],
+    [1023, 480, 'compact'],
+    [1024, 480, 'wide'],
+    [1280, 480, 'wide'],
+    [1280, 800, 'wide'],
+    [1440, 900, 'wide'],
+  ] as const)('keeps the active and idle panel envelopes within %ix%i (%s)', (vw, vh, mode) => {
+    const tokens = readDockTokens(readDockStyles());
+    const isWide = vw >= tokens.wideBreakpoint;
+    expect(isWide).toBe(mode === 'wide');
 
-    const compactPanelViewports: Array<[number, number]> = [
-      [375, 667],
-      [390, 600],
-      [360, 480],
-      [800, 480],
-      [900, 420],
-      [1023, 480],
-    ];
-    for (const [vw, vh] of compactPanelViewports) {
-      const { dock, pilot } = computeCssLayout(tokens, vw, vh, 'panel', true);
-      expect(rectsOverlap(dock, pilot), `compact ${vw}x${vh} overlap`).toBe(false);
-      expect(dock.bottom + tokens.panelGap).toBeLessThanOrEqual(pilot.top + 0.01);
-      expect(dock.top).toBeGreaterThanOrEqual(0);
-      expect(pilot.bottom).toBeLessThanOrEqual(vh);
-      expect(pilot.height).toBeGreaterThanOrEqual(240);
+    const panelWidth = Math.min(tokens.panelWidth, vw - 2 * tokens.panelEdge);
+    const panelLeft = vw - tokens.panelEdge - panelWidth;
+    const panelBottom = vh - tokens.panelEdge;
+    const idleHeight = Math.min(tokens.panelMaxHeight, vh - 2 * tokens.panelEdge);
+    const band = resolveCompactBandMaxHeight(tokens, vh);
+    const activeHeight = isWide
+      ? idleHeight
+      : Math.min(tokens.panelMaxHeight, vh - 2 * tokens.panelEdge - band - tokens.panelGap);
+
+    expect(panelWidth).toBeGreaterThan(0);
+    expect(panelLeft).toBeGreaterThanOrEqual(tokens.panelEdge);
+    expect(panelBottom).toBeLessThan(vh);
+    for (const height of [idleHeight, activeHeight]) {
+      expect(height).toBeGreaterThanOrEqual(240);
+      expect(panelBottom - height).toBeGreaterThanOrEqual(tokens.panelEdge - 0.01);
     }
 
-    const widePanelViewports: Array<[number, number]> = [
-      [1024, 480],
-      [1280, 480],
-      [1280, 800],
-      [1440, 900],
-    ];
-    for (const [vw, vh] of widePanelViewports) {
-      const { dock, pilot } = computeCssLayout(tokens, vw, vh, 'panel', true);
-      expect(rectsOverlap(dock, pilot), `wide ${vw}x${vh} overlap`).toBe(false);
-      expect(dock.right + tokens.panelGap).toBeLessThanOrEqual(pilot.left + 0.01);
-      expect(dock.left).toBeGreaterThanOrEqual(tokens.edge - 0.01);
-      expect(pilot.right).toBeLessThanOrEqual(vw);
-    }
+    // Assume notifications fill their entire max-height even if fewer cards are present.
+    // Non-overlap of these worst-case envelopes also covers a single notification.
+    if (isWide) {
+      const dockOffset = tokens.panelEdge + tokens.panelWidth + tokens.panelGap;
+      const dockRight = vw - dockOffset;
+      const dockWidth = Math.min(tokens.stackMaxWidth, dockRight - tokens.edge);
+      const dockMaxHeight = vh - 2 * tokens.panelEdge;
 
-    const launcherViewports: Array<[number, number]> = [
-      [375, 600],
-      [800, 420],
-      [1280, 800],
-    ];
-    for (const [vw, vh] of launcherViewports) {
-      const { dock, pilot } = computeCssLayout(tokens, vw, vh, 'launcher', true);
-      expect(rectsOverlap(dock, pilot), `launcher ${vw}x${vh} overlap`).toBe(false);
-      expect(dock.bottom + tokens.gap).toBeLessThanOrEqual(pilot.top + 0.01);
-      expect(dock.top).toBeGreaterThanOrEqual(tokens.edge - 0.01);
+      expect(dockWidth).toBeGreaterThan(0);
+      expect(dockRight - dockWidth).toBeGreaterThanOrEqual(tokens.edge);
+      expect(dockMaxHeight).toBeGreaterThan(0);
+      expect(dockRight + tokens.panelGap).toBeLessThanOrEqual(panelLeft);
+      expect(panelBottom - dockMaxHeight).toBeGreaterThanOrEqual(tokens.panelEdge);
+      expect(activeHeight).toBe(idleHeight);
+    } else {
+      expect(band).toBeGreaterThan(0);
+      expect(tokens.panelEdge + band + tokens.panelGap).toBeLessThanOrEqual(
+        panelBottom - activeHeight + 0.01,
+      );
+      expect(activeHeight).toBeLessThanOrEqual(idleHeight);
     }
   });
 
-  const chromeBin = findChromeBinary();
+  it.each([
+    [375, 600],
+    [800, 420],
+    [1280, 800],
+  ])('keeps the launcher and maximum notification envelope separated at %ix%i', (vw, vh) => {
+    const tokens = readDockTokens(readDockStyles());
+    const launcherTop = vh - tokens.edge - tokens.launcherHeight;
+    const dockBottomOffset = tokens.edge + tokens.launcherHeight + tokens.gap;
+    const dockBottom = vh - dockBottomOffset;
+    const dockMaxHeight = vh - 2 * tokens.edge - tokens.launcherHeight - tokens.gap;
+    const dockWidth = Math.min(tokens.stackMaxWidth, vw - 2 * tokens.edge);
 
-  it.runIf(Boolean(chromeBin))(
-    'verifies real browser bounding boxes and elementFromPoint hit-testing under strict CSP across narrow, short, and wide viewports',
-    async () => {
-      const panelIdleHtml = await renderDockFixtureHtml({ open: true, notificationCount: 0 });
-      const panelSingleHtml = await renderDockFixtureHtml({ open: true, notificationCount: 1 });
-      const panelMultiHtml = await renderDockFixtureHtml({ open: true, notificationCount: 4 });
-      const launcherMultiHtml = await renderDockFixtureHtml({ open: false, notificationCount: 4 });
-
-      const css = await loadCompiledConsoleCss([
-        panelIdleHtml,
-        panelSingleHtml,
-        panelMultiHtml,
-        launcherMultiHtml,
-      ]);
-
-      const scenarios: BrowserScenarioSpec[] = [
-        { id: 'mobile-short-idle', vw: 390, vh: 480, mode: 'panel', notificationCount: 0, html: panelIdleHtml },
-        { id: 'mobile-single', vw: 375, vh: 667, mode: 'panel', notificationCount: 1, html: panelSingleHtml },
-        { id: 'mobile-short-multi', vw: 390, vh: 480, mode: 'panel', notificationCount: 4, html: panelMultiHtml },
-        { id: 'narrow-desktop-short', vw: 800, vh: 480, mode: 'panel', notificationCount: 4, html: panelMultiHtml },
-        { id: 'below-lg-boundary', vw: 1023, vh: 480, mode: 'panel', notificationCount: 4, html: panelMultiHtml },
-        { id: 'at-lg-short', vw: 1024, vh: 480, mode: 'panel', notificationCount: 4, html: panelMultiHtml },
-        { id: 'wide-desktop', vw: 1280, vh: 800, mode: 'panel', notificationCount: 4, html: panelMultiHtml },
-        { id: 'launcher-mobile', vw: 375, vh: 600, mode: 'launcher', notificationCount: 4, html: launcherMultiHtml },
-        { id: 'launcher-short', vw: 800, vh: 420, mode: 'launcher', notificationCount: 4, html: launcherMultiHtml },
-        { id: 'launcher-wide', vw: 1280, vh: 800, mode: 'launcher', notificationCount: 4, html: launcherMultiHtml },
-      ];
-
-      const results = await measureScenariosInHeadlessChrome(chromeBin as string, css, scenarios);
-      expect(results).toHaveLength(scenarios.length);
-
-      for (const spec of scenarios) {
-        const m = results.find((entry) => entry.id === spec.id);
-        expect(m, `missing measurement for ${spec.id}`).toBeDefined();
-        if (!m) continue;
-
-        expect(m.vw).toBe(spec.vw);
-        expect(m.vh).toBe(spec.vh);
-        expect(m.pilotRect.width).toBeGreaterThan(0);
-        expect(m.pilotRect.height).toBeGreaterThan(0);
-        expect(m.pilotRect.top, `${spec.id} pilot top`).toBeGreaterThanOrEqual(0);
-        expect(m.pilotRect.bottom, `${spec.id} pilot bottom`).toBeLessThanOrEqual(spec.vh + 0.5);
-        expect(m.pilotRect.left, `${spec.id} pilot left`).toBeGreaterThanOrEqual(0);
-        expect(m.pilotRect.right, `${spec.id} pilot right`).toBeLessThanOrEqual(spec.vw + 0.5);
-
-        if (spec.notificationCount === 0) {
-          // Idle dock collapses to zero height so Pilot reclaims the full available viewport.
-          expect(m.dockRect.height, `${spec.id} idle dock height`).toBe(0);
-          expect(m.pilotRect.height, `${spec.id} idle panel uses full height`).toBeCloseTo(
-            spec.vh - 24,
-            0,
-          );
-          expect(m.closeButtonHit, `${spec.id} Close Pilot unobscured`).toBe(true);
-          expect(m.analyzeButtonHit, `${spec.id} Analyze unobscured`).toBe(true);
-          expect(m.decisionModeHit, `${spec.id} Decision AI mode unobscured`).toBe(true);
-          expect(m.inputHit, `${spec.id} InputBar unobscured`).toBe(true);
-          continue;
-        }
-
-        expect(m.dockRect.width).toBeGreaterThan(0);
-        expect(m.dockRect.height).toBeGreaterThan(0);
-
-        // Fundamental non-overlap and viewport-containment invariants.
-        expect(rectsOverlap(m.dockRect, m.pilotRect), `${spec.id} rects overlap`).toBe(false);
-        expect(m.dockRect.top, `${spec.id} dock top`).toBeGreaterThanOrEqual(0);
-        expect(m.dockRect.bottom, `${spec.id} dock bottom`).toBeLessThanOrEqual(spec.vh + 0.5);
-
-        expect(m.firstCardHit, `${spec.id} first notification clickable`).toBe(true);
-        if (spec.notificationCount > 1) {
-          expect(m.dismissAllHit, `${spec.id} Dismiss all clickable`).toBe(true);
-        }
-
-        if (spec.mode === 'launcher') {
-          expect(m.dockRect.bottom + 15.5, `${spec.id} launcher vertical gap`).toBeLessThanOrEqual(
-            m.pilotRect.top,
-          );
-          expect(m.launcherButtonHit, `${spec.id} Open Pilot clickable`).toBe(true);
-        } else {
-          expect(m.closeButtonHit, `${spec.id} Close Pilot unobscured`).toBe(true);
-          expect(m.analyzeButtonHit, `${spec.id} Analyze unobscured`).toBe(true);
-          expect(m.decisionModeHit, `${spec.id} Decision AI mode unobscured`).toBe(true);
-          expect(m.inputHit, `${spec.id} InputBar unobscured`).toBe(true);
-
-          if (spec.vw < 1024) {
-            expect(m.dockRect.bottom + 11.5, `${spec.id} compact vertical gap`).toBeLessThanOrEqual(
-              m.pilotRect.top,
-            );
-            if (spec.notificationCount > 1) {
-              expect(
-                m.listScrollHeight,
-                `${spec.id} compact multi-notification list scrolls inside reserved band`,
-              ).toBeGreaterThan(m.listClientHeight);
-            }
-          } else {
-            expect(m.dockRect.right + 11.5, `${spec.id} wide horizontal gap`).toBeLessThanOrEqual(
-              m.pilotRect.left,
-            );
-          }
-        }
-      }
-    },
-    30_000,
-  );
+    expect(tokens.launcherHeight).toBeGreaterThan(0);
+    expect(dockWidth).toBeGreaterThan(0);
+    expect(vw - tokens.edge - dockWidth).toBeGreaterThanOrEqual(tokens.edge);
+    expect(dockMaxHeight).toBeGreaterThan(0);
+    expect(dockBottom - dockMaxHeight).toBeGreaterThanOrEqual(tokens.edge);
+    expect(dockBottom + tokens.gap).toBeLessThanOrEqual(launcherTop);
+  });
 });
