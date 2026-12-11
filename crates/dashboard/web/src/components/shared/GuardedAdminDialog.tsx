@@ -16,65 +16,165 @@ import { ApiError, executeAdminOp } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { AdminOpExecuteReply, AdminOpPreviewReply, ConsoleAdminOp } from '@/lib/types';
 
-export interface GuardedAdminDialogProps {
+type ForbiddenProps<K extends PropertyKey> = { readonly [P in K]?: never };
+
+type RemovedLegacyGuardedProps = ForbiddenProps<'onConfirmOverride'>;
+
+type ServerOnlyGuardedKeys =
+  | 'op'
+  | 'preview'
+  | 'csrfToken'
+  | 'onExecuted'
+  | 'expected_confirmation'
+  | 'confirmation_token'
+  | 'confirmation_digest'
+  | 'expires_at'
+  | 'ttl_seconds';
+
+type LocalOnlyGuardedKeys =
+  | 'action'
+  | 'target'
+  | 'impact'
+  | 'expectedText'
+  | 'localTimeoutMs'
+  | 'onAcknowledge';
+
+export interface GuardedServerConfirmationProps
+  extends ForbiddenProps<LocalOnlyGuardedKeys>,
+    RemovedLegacyGuardedProps {
+  kind: 'server_confirmation';
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  op: ConsoleAdminOp | null;
-  preview: AdminOpPreviewReply | null;
+  op: ConsoleAdminOp;
+  preview: AdminOpPreviewReply;
   csrfToken: string;
   onExecuted?: (reply: AdminOpExecuteReply) => void;
-  onConfirmOverride?: () => Promise<void>;
 }
 
-export function GuardedAdminDialog({
-  open,
-  onOpenChange,
-  op,
-  preview,
-  csrfToken,
-  onExecuted,
-  onConfirmOverride,
-}: GuardedAdminDialogProps) {
+export interface GuardedLocalAcknowledgementProps
+  extends ForbiddenProps<ServerOnlyGuardedKeys>,
+    RemovedLegacyGuardedProps {
+  kind: 'local_acknowledgement';
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  action: string;
+  target: string;
+  impact: string;
+  expectedText: string;
+  localTimeoutMs: number;
+  onAcknowledge: () => Promise<void>;
+}
+
+export type GuardedAdminDialogProps =
+  | GuardedServerConfirmationProps
+  | GuardedLocalAcknowledgementProps;
+
+function computeLocalDeadlineMs(localTimeoutMs: number, nowMs = Date.now()): number | null {
+  if (!Number.isFinite(localTimeoutMs) || localTimeoutMs <= 0) return null;
+  return nowMs + localTimeoutMs;
+}
+
+function computeRemainingSecsFromDeadlineMs(
+  deadlineMs: number | null,
+  nowMs = Date.now(),
+): number {
+  if (deadlineMs === null) return 0;
+  const remainingMs = deadlineMs - nowMs;
+  if (remainingMs <= 0) return 0;
+  return Math.ceil(remainingMs / 1000);
+}
+
+function computeServerRemainingSecs(preview: AdminOpPreviewReply): number {
+  if (preview.expires_at > 0) {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    return Math.max(0, preview.expires_at - nowSecs);
+  }
+  return Math.max(0, preview.ttl_seconds);
+}
+
+export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
+  const { open, onOpenChange, kind } = props;
+  const serverPreview = kind === 'server_confirmation' ? props.preview : null;
+  const localAction = kind === 'local_acknowledgement' ? props.action : null;
+  const localTarget = kind === 'local_acknowledgement' ? props.target : null;
+  const localExpectedText = kind === 'local_acknowledgement' ? props.expectedText : null;
+  const localTimeoutMs = kind === 'local_acknowledgement' ? props.localTimeoutMs : 0;
+
   const [confirmText, setConfirmText] = React.useState('');
   const action = useAsyncAction({
-    mapError: (err) =>
-      err instanceof ApiError && (err.status === 401 || err.status === 403)
-        ? t('op.err_permission')
-        : t('op.err_rejected'),
+    mapError: (err) => {
+      const isPermissionError = err instanceof ApiError && (err.status === 401 || err.status === 403);
+      if (kind === 'server_confirmation') {
+        return isPermissionError ? t('op.err_permission') : t('op.err_rejected');
+      }
+      return isPermissionError ? t('op.err_local_permission') : t('op.err_local_failed');
+    },
   });
   const { reset: resetAction } = action;
-  const [remainingSecs, setRemainingSecs] = React.useState(0);
+  const localDeadlineMsRef = React.useRef<number | null>(
+    props.open && props.kind === 'local_acknowledgement'
+      ? computeLocalDeadlineMs(props.localTimeoutMs)
+      : null,
+  );
+  const [remainingSecs, setRemainingSecs] = React.useState(() => {
+    if (!props.open) return 0;
+    return props.kind === 'server_confirmation'
+      ? computeServerRemainingSecs(props.preview)
+      : computeRemainingSecsFromDeadlineMs(localDeadlineMsRef.current);
+  });
 
   React.useEffect(() => {
-    if (!open || !preview) {
-      setConfirmText('');
-      resetAction();
+    setConfirmText('');
+    resetAction();
+    if (!open) {
+      localDeadlineMsRef.current = null;
       setRemainingSecs(0);
       return;
     }
 
-    const computeRemaining = () => {
-      if (preview.expires_at > 0) {
-        const nowSecs = Math.floor(Date.now() / 1000);
-        return Math.max(0, preview.expires_at - nowSecs);
-      }
-      return Math.max(0, preview.ttl_seconds);
-    };
+    if (serverPreview) {
+      localDeadlineMsRef.current = null;
+      setRemainingSecs(computeServerRemainingSecs(serverPreview));
+      const interval = setInterval(() => {
+        setRemainingSecs((prev) => {
+          if (serverPreview.expires_at > 0) return computeServerRemainingSecs(serverPreview);
+          return Math.max(0, prev - 1);
+        });
+      }, 1000);
+      return () => clearInterval(interval);
+    }
 
-    setRemainingSecs(computeRemaining());
+    const deadlineMs = computeLocalDeadlineMs(localTimeoutMs);
+    localDeadlineMsRef.current = deadlineMs;
+    setRemainingSecs(computeRemainingSecsFromDeadlineMs(deadlineMs));
+    if (deadlineMs === null) {
+      return;
+    }
+
     const interval = setInterval(() => {
-      setRemainingSecs((prev) => {
-        if (preview.expires_at > 0) return computeRemaining();
-        return Math.max(0, prev - 1);
-      });
+      const nextRemaining = computeRemainingSecsFromDeadlineMs(deadlineMs);
+      setRemainingSecs(nextRemaining);
+      if (nextRemaining <= 0) {
+        clearInterval(interval);
+      }
     }, 1000);
-
     return () => clearInterval(interval);
-  }, [open, preview, resetAction]);
+  }, [
+    open,
+    kind,
+    serverPreview,
+    localAction,
+    localTarget,
+    localExpectedText,
+    localTimeoutMs,
+    resetAction,
+  ]);
 
-  if (!preview || (!op && !onConfirmOverride)) return null;
-
-  const expected = preview.expected_confirmation;
+  const actionLabel = kind === 'server_confirmation' ? props.preview.action : props.action;
+  const targetLabel = kind === 'server_confirmation' ? props.preview.target : props.target;
+  const impactText = kind === 'server_confirmation' ? props.preview.impact : props.impact;
+  const expected =
+    kind === 'server_confirmation' ? props.preview.expected_confirmation : props.expectedText;
   const expired = remainingSecs <= 0;
   const matchesTarget = confirmText.trim() === expected && expected.length > 0;
   const busy = action.loading;
@@ -83,22 +183,34 @@ export function GuardedAdminDialog({
 
   async function handleConfirm(event: React.MouseEvent<HTMLButtonElement>) {
     event.preventDefault();
-    if (!preview || !canSubmit) return;
-    const request = await action.run(async () => {
-      if (onConfirmOverride) {
-        await onConfirmOverride();
-        return null;
-      }
-      if (!op) return null;
-      return executeAdminOp(op, preview.confirmation_token, confirmText.trim(), csrfToken);
-    });
-    if (!request.ok) return;
+    if (!canSubmit) return;
+    if (props.kind === 'server_confirmation') {
+      const request = await action.run(() =>
+        executeAdminOp(
+          props.op,
+          props.preview.confirmation_token,
+          confirmText.trim(),
+          props.csrfToken,
+        ),
+      );
+      if (!request.ok) return;
 
-    // A resolved audited reply completes the confirmation even if execution
-    // failed. Close the consumed confirmation and let the caller report the
-    // operation outcome; a rejected request keeps the inline error visible.
+      // A resolved audited reply completes the confirmation even if execution
+      // failed. Close the consumed confirmation and let the caller report the
+      // operation outcome; a rejected request keeps the inline error visible.
+      onOpenChange(false);
+      props.onExecuted?.(request.value);
+      return;
+    }
+
+    if (computeRemainingSecsFromDeadlineMs(localDeadlineMsRef.current) <= 0) {
+      setRemainingSecs(0);
+      return;
+    }
+
+    const request = await action.run(() => props.onAcknowledge());
+    if (!request.ok) return;
     onOpenChange(false);
-    if (request.value) onExecuted?.(request.value);
   }
 
   return (
@@ -108,28 +220,42 @@ export function GuardedAdminDialog({
           <div className="flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 text-danger" />
             <AlertDialogTitle>
-              {t('op.confirm')}: <span className="font-code">{preview.action}</span>
+              {t('op.confirm')}: <span className="font-code">{actionLabel}</span>
             </AlertDialogTitle>
           </div>
-          <AlertDialogDescription>{preview.impact}</AlertDialogDescription>
+          <AlertDialogDescription>{impactText}</AlertDialogDescription>
         </AlertDialogHeader>
 
         <div className="space-y-3">
+          <div
+            className={
+              kind === 'server_confirmation'
+                ? 'rounded-lg border border-line bg-soft px-3 py-2 text-xs text-ink'
+                : 'rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong'
+            }
+          >
+            {kind === 'server_confirmation' ? t('op.assurance_server') : t('op.assurance_local')}
+          </div>
+
           <div className="rounded-lg border border-line bg-canvas px-3.5 py-2.5 text-xs">
             <div className="flex items-center justify-between border-b border-line-soft py-1.5">
               <span className="text-muted">{t('op.target')}</span>
-              <span className="font-code font-semibold text-ink">{preview.target}</span>
+              <span className="font-code font-semibold text-ink">{targetLabel}</span>
             </div>
-            <div className="flex items-center justify-between border-b border-line-soft py-1.5">
-              <span className="text-muted">{t('op.digest')}</span>
-              <span className="font-code text-ink">
-                {preview.confirmation_digest.slice(0, 16)}...
-              </span>
-            </div>
+            {props.kind === 'server_confirmation' && (
+              <div className="flex items-center justify-between border-b border-line-soft py-1.5">
+                <span className="text-muted">{t('op.digest')}</span>
+                <span className="font-code text-ink">
+                  {props.preview.confirmation_digest.slice(0, 16)}...
+                </span>
+              </div>
+            )}
             <div className="flex items-center justify-between py-1.5">
               <span className="flex items-center gap-1 text-muted">
                 <Clock className="h-3.5 w-3.5" />
-                <span>{t('op.token_ttl')}</span>
+                <span>
+                  {kind === 'server_confirmation' ? t('op.token_ttl') : t('op.local_timeout')}
+                </span>
               </span>
               <span
                 className={
@@ -170,7 +296,13 @@ export function GuardedAdminDialog({
               className="flex items-start gap-2 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong"
             >
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              <span>{expired ? t('op.token_expired') : error}</span>
+              <span>
+                {expired
+                  ? kind === 'server_confirmation'
+                    ? t('op.token_expired')
+                    : t('op.local_timeout_expired')
+                  : error}
+              </span>
             </div>
           )}
         </div>

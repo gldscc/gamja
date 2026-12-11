@@ -1242,6 +1242,14 @@ export const en = {
   'op.type_target': 'Type target ID to confirm',
   'op.token_ttl': 'Confirmation token TTL',
   'op.token_expired': 'Confirmation token expired. Reopen to refresh preview.',
+  'op.assurance_server':
+    'Server-backed audited preview. Execution requires this single-use server token.',
+  'op.assurance_local':
+    'Local check only. No server preview or confirmation token is issued; backend authorization applies on submit.',
+  'op.local_timeout': 'Local acknowledgement timeout',
+  'op.local_timeout_expired': 'Local acknowledgement timed out. Reopen to try again.',
+  'op.err_local_permission': 'Permission denied.',
+  'op.err_local_failed': 'Action failed. Please try again.',
   'tables.title': 'Tables & vector engine',
   'tables.split': 'Split partition',
   'tables.compact': 'Compact vectors',
