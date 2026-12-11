@@ -1,6 +1,6 @@
 import type * as React from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
-import { statusLabel } from '@/lib/format';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { t } from '@/lib/i18n';
 import type {
   AutopilotApprovalCard,
@@ -8,7 +8,7 @@ import type {
   Locale,
 } from '@/lib/types';
 import { cn } from '@/lib/utils';
-import { formatTierLabel, prescriptionStatusClass } from './pilotTypes';
+import { formatTierLabel } from './pilotTypes';
 
 interface PrescriptionsSectionProps {
   open: boolean;
@@ -87,9 +87,7 @@ export function PrescriptionsSection({
                     <MetaLine
                       parts={[
                         formatTierLabel(rx.tier),
-                        <span key="status" className={prescriptionStatusClass(rx.status)}>
-                          {statusLabel(rx.status)}
-                        </span>,
+                        <StatusLabel key="status" state={rx.status} textOnly />,
                         review &&
                           `${t('decision_ai.brand', undefined, locale)} ${review.decision} ${review.confidence_pct}%`,
                       ]}
@@ -129,9 +127,7 @@ export function PrescriptionsSection({
                   <span className="block truncate text-xs font-medium text-ink">{card.action_name}</span>
                   <MetaLine
                     parts={[
-                      <span key="status" className={prescriptionStatusClass(card.status)}>
-                        {statusLabel(card.status)}
-                      </span>,
+                      <StatusLabel key="status" state={card.status} textOnly />,
                       card.ai_review &&
                         `${t('decision_ai.brand', undefined, locale)} ${card.ai_review.decision} ${card.ai_review.confidence_pct}%`,
                     ]}
