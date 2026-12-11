@@ -7,9 +7,10 @@
 //! All read/status replies ALWAYS return `.masked()` policies so `api_key` never leaks.
 
 use crate::shared::{controller_unavailable, now_ms};
+#[cfg(any(test, feature = "admin"))]
+use contracts::auto_rag::AutoRagDlqPage;
 use contracts::auto_rag::{
-    AutoRagDlqPage, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply,
-    CreateAutoRagPolicyReq,
+    AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply, CreateAutoRagPolicyReq,
     rpc::{AutoRagRpcReq, AutoRagRpcResp},
     validate_policy_id,
 };
@@ -43,6 +44,7 @@ pub(crate) trait AutoRagBackend: Send + Sync {
     fn list_policies(&self) -> Result<Vec<AutoRagPolicy>>;
     fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply>;
     fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>>;
+    #[cfg(feature = "admin")]
     fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage>;
     fn list_policy_dlq(
         &self,
@@ -107,6 +109,7 @@ impl AutoRagBackend for RpcAutoRagBackend {
         }
     }
 
+    #[cfg(feature = "admin")]
     fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage> {
         match self.client.call(&AutoRagRpcReq::ListAllDlq {
             limit,
@@ -199,6 +202,7 @@ impl AutoRagBackend for UnavailableAutoRagBackend {
         Err(controller_unavailable())
     }
 
+    #[cfg(feature = "admin")]
     fn list_dlq(&self, _limit: Option<usize>, _after: Option<&str>) -> Result<AutoRagDlqPage> {
         Err(controller_unavailable())
     }
@@ -291,6 +295,7 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
             .collect())
     }
 
+    #[cfg(feature = "admin")]
     fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage> {
         let guard = self.records.lock();
         Ok(in_memory_dlq_page(
@@ -450,6 +455,7 @@ impl AutoRagCatalogService {
         self.backend.get_status(policy_id)
     }
 
+    #[cfg(feature = "admin")]
     pub fn list_dlq(
         &self,
         policy_id: Option<&str>,
