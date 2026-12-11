@@ -21,15 +21,16 @@ pub fn encode_canonical_number(raw: &str, out: &mut Vec<u8>) -> Result<()> {
 }
 
 /// Normalized finite base-10 scientific representation `sign * 0.<digits> * 10^exponent`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CanonicalNumber {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CanonicalNumber {
     negative: bool,
     exponent: i32,
     digits: Vec<u8>,
 }
 
 impl CanonicalNumber {
-    pub(crate) fn parse(raw: &str) -> Result<Self> {
+    /// Normalize a decimal literal for comparison and hashing.
+    pub fn parse(raw: &str) -> Result<Self> {
         if raw.is_empty() || raw.len() > MAX_NUMBER_STR_BYTES || !raw.is_ascii() {
             return Err(Error::InvalidArgument(
                 "number must be 1..=128 ASCII characters".into(),
@@ -115,10 +116,6 @@ impl CanonicalNumber {
 
     fn is_zero(&self) -> bool {
         self.digits.is_empty()
-    }
-
-    pub(crate) fn canonical_key(&self) -> (bool, i32, Vec<u8>) {
-        (self.negative, self.exponent, self.digits.clone())
     }
 
     pub(crate) fn encode_order_bytes(&self, out: &mut Vec<u8>) {
