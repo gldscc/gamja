@@ -144,6 +144,44 @@ fn spawn_mock_lease_api(
     (client, task)
 }
 
+fn spawn_mock_lease_api_with_latency<F>(
+    store: Arc<Mutex<MockLeaseStore>>,
+    mut response_latency: F,
+) -> (Client, tokio::task::JoinHandle<()>)
+where
+    F: FnMut(&Method, usize) -> Duration + Send + 'static,
+{
+    let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
+    let client = Client::new(mock_service, "gamja-system");
+    let task = tokio::spawn(async move {
+        let mut request_idx = 0usize;
+        while let Some((req, send)) = handle.next_request().await {
+            request_idx += 1;
+            let method = req.method().clone();
+            let path = req.uri().path().to_owned();
+            let body_bytes = req
+                .into_body()
+                .collect()
+                .await
+                .expect("collect mock request body")
+                .to_bytes();
+
+            let resp = handle_lease_request(&store, &method, &path, &body_bytes);
+            let delay = response_latency(&method, request_idx);
+            if delay.is_zero() {
+                send.send_response(resp);
+            } else {
+                let deliver_at = Instant::now() + delay;
+                tokio::spawn(async move {
+                    sleep_until(deliver_at).await;
+                    send.send_response(resp);
+                });
+            }
+        }
+    });
+    (client, task)
+}
+
 fn handle_lease_request(
     store: &Arc<Mutex<MockLeaseStore>>,
     method: &Method,
@@ -344,6 +382,232 @@ async fn leader_election_single_leader_and_failover_within_one_lease() {
         timeout_at(Instant::now() + Duration::from_secs(1), task)
             .await
             .expect("shutdown while Kubernetes is stalled")
+            .expect("operator task")
+            .expect("operator result");
+    }
+    task_a.abort();
+    task_b.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_election_recovers_after_committed_write_times_out_past_combined_deadline() {
+    let store = MockLeaseStore::new();
+    // 1.3s GET + 1.3s committed write = 2.6s, exceeding the combined 2.5s API deadline.
+    let response_latency = Duration::from_millis(1_300);
+    let (client_a, task_a) = spawn_mock_lease_api(store.clone(), None, response_latency);
+    let (client_b, task_b) = spawn_mock_lease_api(store.clone(), None, response_latency);
+    let config = OperatorConfig::from_toml_str(
+        r#"
+        gamja_endpoint = "https://sts.gamja.example.com"
+        lease_namespace = "gamja-system"
+        holder_identity = "replica-a"
+        bind = "127.0.0.1:0"
+        "#,
+    )
+    .expect("operator config");
+    let (stop_a_tx, stop_a_rx) = watch::channel(false);
+    let (stop_b_tx, stop_b_rx) = watch::channel(false);
+    let (events_a_tx, mut events_a) = mpsc::unbounded_channel();
+    let (events_b_tx, mut events_b) = mpsc::unbounded_channel();
+    let runtime_a = OperatorRuntime::with_clock(
+        client_a,
+        config.clone(),
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_700_000_000_000),
+    );
+    let runtime_b = OperatorRuntime::with_clock(
+        client_b,
+        OperatorConfig {
+            holder_identity: "replica-b".to_owned(),
+            ..config
+        },
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_800_000_000_000),
+    );
+
+    let started = Instant::now();
+    let run_a = tokio::spawn(async move {
+        runtime_a
+            .run_until(vec![Box::new(PendingController(events_a_tx))], stop_a_rx)
+            .await
+    });
+
+    // Replica B starts right after replica A's initial POST commits at 1.3s, before its 2.6s response.
+    sleep_until(started + Duration::from_millis(1_500)).await;
+    assert_eq!(store.lock().version, 1, "initial create already committed");
+    let run_b = tokio::spawn(async move {
+        runtime_b
+            .run_until(vec![Box::new(PendingController(events_b_tx))], stop_b_rx)
+            .await
+    });
+
+    // At 2.5s the combined deadline fires before the POST response arrives; replica A still has no term.
+    sleep_until(started + Duration::from_millis(2_500)).await;
+    assert!(events_a.try_recv().is_err());
+    assert!(events_b.try_recv().is_err());
+
+    // On re-read, replica A adopts its committed Lease without blindly rewriting it.
+    assert_eq!(
+        timeout_at(started + Duration::from_secs(5), events_a.recv())
+            .await
+            .expect("replica A adopts committed create past combined deadline"),
+        Some(true)
+    );
+    assert_eq!(
+        store.lock().version,
+        1,
+        "adopting committed create must not rewrite the Lease"
+    );
+    assert!(events_b.try_recv().is_err(), "replica B stays follower");
+
+    // Replica A keeps renewing cleanly past a full lease duration without flapping.
+    sleep_until(started + Duration::from_secs(16)).await;
+    assert!(
+        events_a.try_recv().is_err(),
+        "active leader keeps reconciling without dropping leadership"
+    );
+    assert!(events_b.try_recv().is_err(), "replica B stays follower");
+    let (last_renewal, pre_failover_version) = {
+        let state = store.lock();
+        assert!(state.version >= 2, "leader renewed its Lease");
+        (
+            state.last_replace.expect("renewal commit time"),
+            state.version,
+        )
+    };
+
+    // Shut down replica A so replica B must fail over with a 1.3s GET + 1.3s PUT (> 2.5s deadline).
+    stop_a_tx.send(true).expect("shutdown replica A");
+    assert_eq!(
+        timeout_at(Instant::now() + Duration::from_secs(1), events_a.recv())
+            .await
+            .expect("replica A stops reconciling"),
+        Some(false)
+    );
+    timeout_at(Instant::now() + Duration::from_secs(1), run_a)
+        .await
+        .expect("replica A shutdown")
+        .expect("replica A task")
+        .expect("replica A result");
+
+    assert_eq!(
+        timeout_at(last_renewal + Duration::from_secs(15), events_b.recv())
+            .await
+            .expect("replica B adopts committed takeover write past combined deadline"),
+        Some(true)
+    );
+    let (version, lease) = {
+        let state = store.lock();
+        (state.version, state.lease.clone().expect("lease exists"))
+    };
+    assert_eq!(
+        version,
+        pre_failover_version + 1,
+        "adopting committed takeover must not rewrite the Lease"
+    );
+    let spec = lease.spec.expect("lease spec");
+    assert_eq!(spec.holder_identity.as_deref(), Some("replica-b"));
+    assert_eq!(spec.lease_transitions, Some(1));
+
+    stop_b_tx.send(true).expect("shutdown replica B");
+    timeout_at(Instant::now() + Duration::from_secs(1), run_b)
+        .await
+        .expect("replica B shutdown")
+        .expect("replica B task")
+        .expect("replica B result");
+    task_a.abort();
+    task_b.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_election_does_not_extend_unadoptable_lease_without_active_leader() {
+    let store = MockLeaseStore::new();
+    // Replica A's GET (1.3s) + POST (1.3s) commits v1 past the 2.5s deadline, then its
+    // subsequent GETs time out past the local fencing deadline (8.8s) before recovering at 10s.
+    let (client_a, task_a) = spawn_mock_lease_api_with_latency(store.clone(), |method, idx| {
+        if idx <= 2 {
+            Duration::from_millis(1_300)
+        } else if *method == Method::GET && idx <= 5 {
+            Duration::from_secs(3)
+        } else {
+            Duration::ZERO
+        }
+    });
+    let (client_b, task_b) =
+        spawn_mock_lease_api_with_latency(store.clone(), |_, _| Duration::ZERO);
+    let config = OperatorConfig::from_toml_str(
+        r#"
+        gamja_endpoint = "https://sts.gamja.example.com"
+        lease_namespace = "gamja-system"
+        holder_identity = "replica-a"
+        bind = "127.0.0.1:0"
+        "#,
+    )
+    .expect("operator config");
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (events_a_tx, mut events_a) = mpsc::unbounded_channel();
+    let (events_b_tx, mut events_b) = mpsc::unbounded_channel();
+    let runtime_a = OperatorRuntime::with_clock(
+        client_a,
+        config.clone(),
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_700_000_000_000),
+    );
+    let runtime_b = OperatorRuntime::with_clock(
+        client_b,
+        OperatorConfig {
+            holder_identity: "replica-b".to_owned(),
+            ..config
+        },
+        HttpClient::new(HttpClientConfig::default()).expect("client"),
+        FakeClock::new_ms(1_800_000_000_000),
+    );
+
+    let stop_a = stop_rx.clone();
+    let started = Instant::now();
+    let run_a = tokio::spawn(async move {
+        runtime_a
+            .run_until(vec![Box::new(PendingController(events_a_tx))], stop_a)
+            .await
+    });
+
+    sleep_until(started + Duration::from_millis(1_500)).await;
+    assert_eq!(store.lock().version, 1, "replica A committed v1");
+    let run_b = tokio::spawn(async move {
+        runtime_b
+            .run_until(vec![Box::new(PendingController(events_b_tx))], stop_rx)
+            .await
+    });
+
+    // At 10.0s replica A reads its own unadoptable v1 (past 8.8s deadline) and must not renew it.
+    sleep_until(started + Duration::from_secs(11)).await;
+    assert_eq!(
+        store.lock().version,
+        1,
+        "replica A must not extend an unadoptable Lease with no active local leader"
+    );
+    assert!(events_a.try_recv().is_err());
+
+    // Replica B observes v1 expire at 11.5s and takes over cleanly.
+    assert_eq!(
+        timeout_at(started + Duration::from_secs(13), events_b.recv())
+            .await
+            .expect("replica B takes over unextended Lease"),
+        Some(true)
+    );
+    assert!(events_a.try_recv().is_err(), "replica A never reconciled");
+
+    let lease = store.lock().lease.clone().expect("lease exists");
+    let spec = lease.spec.expect("lease spec");
+    assert_eq!(spec.holder_identity.as_deref(), Some("replica-b"));
+    assert_eq!(spec.lease_transitions, Some(1));
+    assert_eq!(store.lock().version, 2);
+
+    stop_tx.send(true).expect("shutdown");
+    for task in [run_a, run_b] {
+        timeout_at(Instant::now() + Duration::from_secs(1), task)
+            .await
+            .expect("shutdown")
             .expect("operator task")
             .expect("operator result");
     }
