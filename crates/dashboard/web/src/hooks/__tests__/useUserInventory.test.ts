@@ -1,11 +1,13 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import * as React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
-import type { Session, TableOverviewView } from '@/lib/types';
+import { ApiError } from '@/lib/api';
+import type { Session, TableOverviewView, UserVolume } from '@/lib/types';
 
 const apiMocks = vi.hoisted(() => ({
   getCatalog: vi.fn(),
+  getUserEndpoints: vi.fn(),
   getUserTables: vi.fn(),
   getShares: vi.fn(),
   getRegistry: vi.fn(),
@@ -19,6 +21,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
   return {
     ...actual,
     getCatalog: apiMocks.getCatalog,
+    getUserEndpoints: apiMocks.getUserEndpoints,
     getUserTables: apiMocks.getUserTables,
     getShares: apiMocks.getShares,
     getRegistry: apiMocks.getRegistry,
@@ -30,6 +33,8 @@ vi.mock('@/lib/api', async (importOriginal) => {
 
 import { reportPreloadError, useUserInventory } from '@/hooks/useUserInventory';
 import { useBucketsView } from '@/views/user/useBucketsView';
+import { UserTablesView } from '@/views/user/UserTablesView';
+import { UserVolumesView } from '@/views/user/UserVolumesView';
 
 const TEST_SESSION: Session = {
   principal: 'alice',
@@ -399,6 +404,308 @@ describe('useUserInventory Quick Open preload error observability', () => {
       status: 'idle',
       items: [],
       error: null,
+    });
+  });
+
+  it('treats 404 from optional tables and volumes preloads as authoritative empty without warning', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const bucketsErr = new ApiError(503, 'catalog unavailable');
+
+    apiMocks.getCatalog.mockRejectedValue(bucketsErr);
+    apiMocks.getUserTables.mockRejectedValue(new ApiError(404, 'tables disabled'));
+    apiMocks.getShares.mockResolvedValue({ shares: [] });
+    apiMocks.getRegistry.mockResolvedValue({ items: [] });
+    apiMocks.getUserVolumes.mockRejectedValue(new ApiError(404, 'volumes disabled'));
+
+    const { result } = renderHook(() =>
+      useUserInventory({
+        phase: 'ready',
+        session: TEST_SESSION,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.inventoryState.tables.status).toBe('ready');
+      expect(result.current.inventoryState.volumes.status).toBe('ready');
+      expect(result.current.inventoryState.buckets.status).toBe('error');
+    });
+
+    expect(result.current.inventoryState.tables).toEqual({
+      status: 'ready',
+      items: [],
+      error: null,
+    });
+    expect(result.current.inventoryState.volumes).toEqual({
+      status: 'ready',
+      items: [],
+      error: null,
+    });
+    expect(result.current.inventoryState.buckets.error).toBe(bucketsErr);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[console] Quick Open preload failed for buckets:',
+      bucketsErr,
+    );
+  });
+
+  it('publishes UserTablesView authoritative 404 empty results to invalidate stale startup preloads and clear prior items', async () => {
+    const startupTables = createDeferred<{ tables: TableOverviewView[] }>();
+    const pageInitialTables = createDeferred<{ tables: TableOverviewView[] }>();
+    const pageRefreshNonEmpty = createDeferred<{ tables: TableOverviewView[] }>();
+    const pageRefreshEmpty404 = createDeferred<{ tables: TableOverviewView[] }>();
+    const pageRefreshError503 = createDeferred<{ tables: TableOverviewView[] }>();
+
+    let pageCalls = 0;
+    let startupSignal: AbortSignal | undefined;
+    apiMocks.getUserTables.mockImplementation((opts?: { signal?: AbortSignal }) => {
+      if (opts?.signal) {
+        startupSignal = opts.signal;
+        return startupTables.promise;
+      }
+      pageCalls += 1;
+      if (pageCalls === 1) return pageInitialTables.promise;
+      if (pageCalls === 2) return pageRefreshNonEmpty.promise;
+      if (pageCalls === 3) return pageRefreshError503.promise;
+      return pageRefreshEmpty404.promise;
+    });
+    apiMocks.getUserEndpoints.mockResolvedValue({});
+    apiMocks.getCatalog.mockResolvedValue({ buckets: [] });
+    apiMocks.getShares.mockResolvedValue({ shares: [] });
+    apiMocks.getRegistry.mockResolvedValue({ items: [] });
+    apiMocks.getUserVolumes.mockResolvedValue({ volumes: [] });
+
+    let latestInv!: ReturnType<typeof useUserInventory>;
+    function Harness() {
+      const inv = useUserInventory({ phase: 'ready', session: TEST_SESSION });
+      latestInv = inv;
+      return React.createElement(UserTablesView, {
+        csrfToken: TEST_SESSION.csrf_token,
+        locale: 'en',
+        selectedTableName: null,
+        onSelectTableName: vi.fn(),
+        onTablesLoaded: inv.inventorySetters.onTablesLoaded,
+      });
+    }
+
+    render(React.createElement(NotificationProvider, null, React.createElement(Harness)));
+
+    expect(pageCalls).toBe(1);
+    expect(startupSignal?.aborted).toBe(false);
+
+    // Page receives authoritative 404 empty result before startup preload resolves.
+    await act(async () => {
+      pageInitialTables.reject(new ApiError(404, 'tables not enabled'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(latestInv.inventoryState.tables).toEqual({
+        status: 'ready',
+        items: [],
+        error: null,
+      });
+    });
+    expect(startupSignal?.aborted).toBe(true);
+
+    const makeTable = (name: string, partitionCount: number) =>
+      ({
+        name,
+        partition_key: { name: 'pk', kind: 'S' },
+        secondary_indexes: [],
+        vector_indexes: [],
+        sparse_indexes: [],
+        multi_vector_indexes: [],
+        partition_count: partitionCount,
+        metrics: {
+          item_count: 0,
+          total_bytes: 0,
+          read_ops_total: 0,
+          write_ops_total: 0,
+          vector_queries_total: 0,
+          cdc_events_pending: 0,
+          captured_at_ms: 0,
+        },
+      }) as unknown as TableOverviewView;
+
+    // Older startup preload resolves late with stale items; must be dropped.
+    const staleTable = makeTable('stale-orders', 1);
+    await act(async () => {
+      startupTables.resolve({ tables: [staleTable] });
+      await Promise.resolve();
+    });
+
+    expect(latestInv.inventory.tables).toEqual([]);
+    expect(latestInv.inventoryState.tables).toEqual({
+      status: 'ready',
+      items: [],
+      error: null,
+    });
+
+    // Refresh loads a nonempty list into both page and Quick Open.
+    const liveTable = makeTable('events', 2);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await act(async () => {
+      pageRefreshNonEmpty.resolve({ tables: [liveTable] });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(latestInv.inventory.tables).toEqual([liveTable]);
+    });
+
+    // Genuine 503 failure must NOT clear Quick Open's prior nonempty list.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await act(async () => {
+      pageRefreshError503.reject(new ApiError(503, 'table gateway down'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(pageCalls).toBe(3);
+    });
+    expect(latestInv.inventory.tables).toEqual([liveTable]);
+
+    // Authoritative 404 on refresh MUST clear Quick Open's prior nonempty list.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await act(async () => {
+      pageRefreshEmpty404.reject(new ApiError(404, 'tables not enabled'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(latestInv.inventory.tables).toEqual([]);
+      expect(latestInv.inventoryState.tables).toEqual({
+        status: 'ready',
+        items: [],
+        error: null,
+      });
+    });
+  });
+
+  it('publishes UserVolumesView authoritative 404 empty results to invalidate stale startup preloads and clear prior items', async () => {
+    const startupVolumes = createDeferred<{ volumes: UserVolume[] }>();
+    const pageInitialVolumes = createDeferred<{ volumes: UserVolume[] }>();
+    const pageRefreshNonEmpty = createDeferred<{ volumes: UserVolume[] }>();
+    const pageRefreshError503 = createDeferred<{ volumes: UserVolume[] }>();
+    const pageRefreshEmpty404 = createDeferred<{ volumes: UserVolume[] }>();
+
+    let pageCalls = 0;
+    let startupSignal: AbortSignal | undefined;
+    apiMocks.getUserVolumes.mockImplementation((opts?: { signal?: AbortSignal }) => {
+      if (opts?.signal) {
+        startupSignal = opts.signal;
+        return startupVolumes.promise;
+      }
+      pageCalls += 1;
+      if (pageCalls === 1) return pageInitialVolumes.promise;
+      if (pageCalls === 2) return pageRefreshNonEmpty.promise;
+      if (pageCalls === 3) return pageRefreshError503.promise;
+      return pageRefreshEmpty404.promise;
+    });
+    apiMocks.getCatalog.mockResolvedValue({ buckets: [] });
+    apiMocks.getUserTables.mockResolvedValue({ tables: [] });
+    apiMocks.getShares.mockResolvedValue({ shares: [] });
+    apiMocks.getRegistry.mockResolvedValue({ items: [] });
+
+    let latestInv!: ReturnType<typeof useUserInventory>;
+    function Harness() {
+      const inv = useUserInventory({ phase: 'ready', session: TEST_SESSION });
+      latestInv = inv;
+      return React.createElement(UserVolumesView, {
+        csrfToken: TEST_SESSION.csrf_token,
+        locale: 'en',
+        selectedVolumeId: null,
+        onSelectVolumeId: vi.fn(),
+        onVolumesLoaded: inv.inventorySetters.onVolumesLoaded,
+      });
+    }
+
+    render(React.createElement(NotificationProvider, null, React.createElement(Harness)));
+
+    expect(pageCalls).toBe(1);
+    expect(startupSignal?.aborted).toBe(false);
+
+    // Page receives authoritative 404 empty result before startup preload resolves.
+    await act(async () => {
+      pageInitialVolumes.reject(new ApiError(404, 'volumes not enabled'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(latestInv.inventoryState.volumes).toEqual({
+        status: 'ready',
+        items: [],
+        error: null,
+      });
+    });
+    expect(startupSignal?.aborted).toBe(true);
+
+    // Older startup preload resolves late with stale volumes; must be dropped.
+    const staleVolume: UserVolume = {
+      id: 'vol-stale',
+      pvc_name: 'stale-pvc',
+      namespace: 'default',
+      capacity_bytes: 1024,
+      tier: 'nvme',
+      mount_state: 'detached',
+    };
+    await act(async () => {
+      startupVolumes.resolve({ volumes: [staleVolume] });
+      await Promise.resolve();
+    });
+
+    expect(latestInv.inventory.volumes).toEqual([]);
+    expect(latestInv.inventoryState.volumes).toEqual({
+      status: 'ready',
+      items: [],
+      error: null,
+    });
+
+    // Refresh loads a nonempty volume list into both page and Quick Open.
+    const liveVolume: UserVolume = {
+      id: 'vol-live',
+      pvc_name: 'pg-data',
+      namespace: 'prod',
+      capacity_bytes: 4096,
+      tier: 'nvme',
+      mount_state: 'mounted',
+    };
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await act(async () => {
+      pageRefreshNonEmpty.resolve({ volumes: [liveVolume] });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(latestInv.inventory.volumes).toEqual([liveVolume]);
+    });
+
+    // Genuine 503 failure must NOT clear Quick Open's prior nonempty list.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await act(async () => {
+      pageRefreshError503.reject(new ApiError(503, 'csi unavailable'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(pageCalls).toBe(3);
+    });
+    expect(latestInv.inventory.volumes).toEqual([liveVolume]);
+
+    // Authoritative 404 on refresh MUST clear Quick Open's prior nonempty list.
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    await act(async () => {
+      pageRefreshEmpty404.reject(new ApiError(404, 'volumes not enabled'));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(latestInv.inventory.volumes).toEqual([]);
+      expect(latestInv.inventoryState.volumes).toEqual({
+        status: 'ready',
+        items: [],
+        error: null,
+      });
     });
   });
 });

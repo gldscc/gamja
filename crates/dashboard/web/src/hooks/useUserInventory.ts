@@ -2,11 +2,13 @@ import * as React from 'react';
 import type { ConsolePhase } from '@/hooks/useConsoleSession';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
+  ApiError,
   getCatalog,
   getRegistry,
   getShares,
   getUserTables,
   getUserVolumes,
+  type RequestOptions,
   toError,
 } from '@/lib/api';
 import { isAbortError } from '@/lib/polling';
@@ -50,6 +52,29 @@ export interface UserInventoryCallbacks {
   onSharesLoaded: (shares: ShareInfo[]) => void;
   onReposLoaded: (repos: string[]) => void;
   onVolumesLoaded: (volumes: UserVolume[]) => void;
+}
+
+export function isAuthoritativeEmptyInventoryError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404;
+}
+
+async function loadOptionalInventory<T>(load: () => Promise<T[]>): Promise<T[]> {
+  try {
+    return await load();
+  } catch (err) {
+    if (isAuthoritativeEmptyInventoryError(err)) {
+      return [];
+    }
+    throw err;
+  }
+}
+
+export function loadUserTablesInventory(options?: RequestOptions): Promise<TableOverviewView[]> {
+  return loadOptionalInventory(() => getUserTables(options).then((r) => r.tables ?? []));
+}
+
+export function loadUserVolumesInventory(options?: RequestOptions): Promise<UserVolume[]> {
+  return loadOptionalInventory(() => getUserVolumes(options).then((r) => r.volumes ?? []));
 }
 
 export function reportPreloadError(
@@ -173,14 +198,14 @@ export function useUserInventory({
 
     void Promise.all([
       buckets.preload((signal) => getCatalog({}, { signal }).then((r) => r.buckets ?? [])),
-      tables.preload((signal) => getUserTables({ signal }).then((r) => r.tables ?? [])),
+      tables.preload((signal) => loadUserTablesInventory({ signal })),
       shares.preload((signal) => getShares({ signal }).then((r) => r.shares ?? [])),
       repos.preload((signal) =>
         getRegistry({}, { csrf: session.csrf_token, signal }).then((r) =>
           (r.items ?? []).filter((x): x is string => typeof x === 'string'),
         ),
       ),
-      volumes.preload((signal) => getUserVolumes({ signal }).then((r) => r.volumes ?? [])),
+      volumes.preload((signal) => loadUserVolumesInventory({ signal })),
     ]);
 
     return () => {
