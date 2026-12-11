@@ -197,3 +197,140 @@ fn simd_wave1_fastscan32_and_fastscan64_exhaustive_parity() {
         }
     }
 }
+
+#[test]
+fn simd_fastscan32_batch_parity_across_backends_and_odd_pair_tails() {
+    let mut rng = TestRng::new(0xFA57_BA7C_1424_0001);
+    let backends = simd::FastScan32Backend::available_for_current_cpu();
+    assert!(!backends.is_empty());
+
+    // Empty batch is a no-op.
+    simd::fastscan32_lut_blocks_batch(&[], &[], &mut []);
+
+    // Zero-pair blocks zero all outputs regardless of sentinel values or batch size.
+    for batch_size in [1usize, 2, 4, 5] {
+        let empty_luts: Vec<&[[u8; 16]]> = vec![&[]; batch_size];
+        let mut out = vec![[0xDEAD_BEEFu32; 32]; batch_size];
+        simd::fastscan32_lut_blocks_batch(&[], &empty_luts, &mut out);
+        assert_eq!(out, vec![[0u32; 32]; batch_size]);
+
+        for &backend in &backends {
+            let mut backend_out = vec![[0xCAFE_BABEu32; 32]; batch_size];
+            simd::fastscan32_lut_blocks_batch_with_backend(
+                backend,
+                &[],
+                &empty_luts,
+                &mut backend_out,
+            );
+            assert_eq!(backend_out, vec![[0u32; 32]; batch_size]);
+        }
+    }
+
+    // Dimensions cover odd pair counts (1, 3, 5, 7, 15, 257 pairs) and even pair counts
+    // (2, 4, 16, 128, 256 pairs), exercising inner accumulator flushes and odd pair tails.
+    for dim in [2usize, 4, 6, 8, 10, 14, 30, 32, 256, 512, 514] {
+        let pairs = dim / 2;
+        let mut block = FastScanBlock32::new(dim).unwrap();
+        let mut packed_vec = vec![0u8; pairs];
+        for lane in 0..32 {
+            for byte in &mut packed_vec {
+                *byte = rng.next_u64() as u8;
+            }
+            block.pack_vector(lane, &packed_vec).unwrap();
+        }
+
+        let max_batch = 9usize;
+        let query_luts: Vec<QueryLut4> = (0..max_batch)
+            .map(|_| {
+                let rq: Vec<f32> = (0..dim).map(|_| rng.next_f32_signed() * 3.0).collect();
+                QueryLut4::from_rotated_query(&rq).unwrap()
+            })
+            .collect();
+        let all_lut_slices: Vec<&[[u8; 16]]> = query_luts.iter().map(|q| q.luts()).collect();
+
+        for batch_size in [1usize, 2, 3, 4, 5, 7, 8, 9] {
+            let luts = &all_lut_slices[..batch_size];
+
+            let mut expected_batch = vec![[0xAAu32; 32]; batch_size];
+            simd::fastscan32_lut_blocks_batch_scalar(block.as_blocks(), luts, &mut expected_batch);
+
+            let mut actual_batch = vec![[0xBBu32; 32]; batch_size];
+            simd::fastscan32_lut_blocks_batch(block.as_blocks(), luts, &mut actual_batch);
+            assert_eq!(
+                actual_batch, expected_batch,
+                "public batch mismatch for dim={dim}, batch_size={batch_size}"
+            );
+
+            for (q, lut) in luts.iter().enumerate() {
+                let mut single_out = [0xCCu32; 32];
+                fastscan32_lut_blocks(block.as_blocks(), lut, &mut single_out);
+                assert_eq!(
+                    single_out, expected_batch[q],
+                    "single vs batch mismatch for dim={dim}, batch_size={batch_size}, q={q}"
+                );
+            }
+
+            for &backend in &backends {
+                let mut backend_batch = vec![[0xDDu32; 32]; batch_size];
+                simd::fastscan32_lut_blocks_batch_with_backend(
+                    backend,
+                    block.as_blocks(),
+                    luts,
+                    &mut backend_batch,
+                );
+                assert_eq!(
+                    backend_batch, expected_batch,
+                    "backend={backend:?} batch mismatch for dim={dim}, batch_size={batch_size}"
+                );
+
+                for (q, lut) in luts.iter().enumerate() {
+                    let mut backend_single = [0xEEu32; 32];
+                    simd::fastscan32_lut_blocks_with_backend(
+                        backend,
+                        block.as_blocks(),
+                        lut,
+                        &mut backend_single,
+                    );
+                    assert_eq!(
+                        backend_single, expected_batch[q],
+                        "backend={backend:?} single mismatch for dim={dim}, q={q}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "fastscan32_lut_blocks_batch count mismatch")]
+fn simd_fastscan32_batch_panics_on_output_count_mismatch() {
+    let lut = [[0u8; 16]; 2];
+    let mut out = [[0u32; 32]; 1];
+    simd::fastscan32_lut_blocks_batch(&[], &[&lut, &lut], &mut out);
+}
+
+#[test]
+#[should_panic(expected = "even number of LUT dimensions")]
+fn simd_fastscan32_batch_panics_on_odd_lut_dimensions() {
+    let odd_lut = [[0u8; 16]; 3];
+    let mut out = [[0u32; 32]; 2];
+    simd::fastscan32_lut_blocks_batch(&[], &[&odd_lut, &odd_lut], &mut out);
+}
+
+#[test]
+#[should_panic(expected = "fastscan32_lut_blocks_batch blocks mismatch")]
+fn simd_fastscan32_batch_panics_on_blocks_length_mismatch() {
+    let lut = [[0u8; 16]; 2];
+    let mut out = [[0u32; 32]; 2];
+    simd::fastscan32_lut_blocks_batch(&[], &[&lut, &lut], &mut out);
+}
+
+#[test]
+#[should_panic(expected = "fastscan32_lut_blocks_batch lut mismatch")]
+fn simd_fastscan32_batch_panics_on_query_lut_length_mismatch() {
+    let block = FastScanBlock32::new(2).unwrap();
+    let lut_ok = [[0u8; 16]; 2];
+    let lut_bad = [[0u8; 16]; 4];
+    let mut out = [[0u32; 32]; 2];
+    simd::fastscan32_lut_blocks_batch(block.as_blocks(), &[&lut_ok, &lut_bad], &mut out);
+}
