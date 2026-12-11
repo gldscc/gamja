@@ -521,11 +521,39 @@ class WorkflowTests(unittest.TestCase):
 
     def test_compiling_jobs_install_and_verify_mold(self) -> None:
         for original, replacement in (
-            ("mold --version", "true"),
-            ("--no-install-recommends mold", "--no-install-recommends lld"),
+            ('mold" --version', 'true'),
+            (pipeline.MOLD_SHA256, "0" * 64),
+            ("id: mold-cache", "id: other-cache"),
             ("-fuse-ld=mold", "-fuse-ld=lld"),
         ):
-            self.assertIn("mold", self._errors(CI_YML.replace(original, replacement, 1)))
+            self.assertIn("mold", self._errors(CI_YML.replace(original, replacement, 1)), original)
+        with_apt = CI_YML.replace(
+            '"${mold_dir}/bin/mold" --version',
+            'sudo apt-get install -y mold\n          "${mold_dir}/bin/mold" --version',
+            1,
+        )
+        self.assertIn("apt-get", self._errors(with_apt))
+
+    def test_compiler_cache_summary_and_workspace_hack_guards(self) -> None:
+        exact = pipeline.format_compiler_cache_summary("k-exact", "k-exact", "true")
+        self.assertIn("exact", exact)
+        self.assertIn("k-exact", exact)
+        fallback = pipeline.format_compiler_cache_summary("k-exact", "k-older", "")
+        self.assertIn("fallback", fallback)
+        self.assertIn("k-older", fallback)
+        self.assertIn("k-exact", fallback)
+        miss = pipeline.format_compiler_cache_summary("k-exact", "", "")
+        self.assertIn("miss", miss)
+        self.assertIn("k-exact", miss)
+
+        self.assertIn(
+            "summary",
+            self._errors(CI_YML.replace(pipeline.CACHE_SUMMARY_STEP, "true", 1)),
+        )
+        self.assertIn(
+            "workspace_hack.py --check",
+            self._errors(CI_YML.replace("python3 scripts/ci/workspace_hack.py --check", "true", 1)),
+        )
 
     def test_workflow_restores_metrics_baseline_before_run_job(self) -> None:
         self.assertEqual(pipeline.validate_workflow_ssot(CI_YML), [])

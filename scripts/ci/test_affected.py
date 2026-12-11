@@ -199,6 +199,45 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(direct_only, ["dashboard"])
         self.assertEqual(affected_only, ["dashboard"])
 
+    def test_workspace_hack_unifies_narrowed_scopes_without_adding_test_units(self) -> None:
+        metadata = _metadata()
+        metadata["packages"].append(
+            {
+                "id": "workspace-hack 0.1.0",
+                "name": "workspace-hack",
+                "manifest_path": f"{ROOT}/crates/workspace-hack/Cargo.toml",
+                "dependencies": [],
+            }
+        )
+        metadata["workspace_members"].append("workspace-hack 0.1.0")
+
+        web_only = affected.ci_scope(["crates/dashboard/web/src/App.tsx"], metadata)
+        self.assertFalse(web_only["full"])
+        self.assertEqual(web_only["packages"], ["dashboard"])
+        self.assertEqual(web_only["build_packages"], ["dashboard", "workspace-hack"])
+        self.assertEqual(web_only["clippy_packages"], [])
+
+        leaf = affected.ci_scope(["apps/leaf/src/main.rs"], metadata)
+        self.assertFalse(leaf["full"])
+        self.assertEqual(leaf["packages"], ["leaf"])
+        self.assertEqual(leaf["build_packages"], ["leaf", "workspace-hack"])
+        self.assertEqual(leaf["clippy_packages"], ["leaf", "workspace-hack"])
+        self.assertIn("clippy_scope=-p leaf -p workspace-hack", affected.format_ci_scope(leaf))
+
+        full = affected.ci_scope([], metadata, full=True)
+        self.assertTrue(full["full"])
+        self.assertNotIn("workspace-hack", full["packages"])
+        self.assertIn("workspace-hack", full["build_packages"])
+        self.assertIn("clippy_scope=--workspace", affected.format_ci_scope(full))
+
+        docs = affected.ci_scope(["README.md"], metadata)
+        self.assertEqual(docs["build_packages"], [])
+        self.assertEqual(docs["clippy_packages"], [])
+
+        for trigger in ("crates/workspace-hack/Cargo.toml", "scripts/ci/workspace_hack.py"):
+            triggered = affected.ci_scope([trigger], metadata)
+            self.assertTrue(triggered["full"], trigger)
+
 
 class RealWorkspaceScopeTest(unittest.TestCase):
     @classmethod

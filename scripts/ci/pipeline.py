@@ -187,12 +187,16 @@ CACHE_WRITE_GUARD = "env.CI_CACHE_WRITE == 'true'"
 COMPILER_CACHE_MARKERS = ("target", "sccache")
 BANNED_CACHE_WRITERS = ("SCCACHE_GHA_ENABLED", "Swatinem/rust-cache")
 COMPILE_JOBS = ("lint", "build")
-# Fingerprint once in fmt from the profile, dependency lock, pinned toolchain/linker workflow
-# and Cargo config; the exact revision suffix makes immutable main snapshots refresh on pushes.
-CACHE_FINGERPRINT_EXPR = "${{ hashFiles('Cargo.lock', 'Cargo.toml', '.github/workflows/ci.yml', '.cargo/config*', 'rust-toolchain*') }}"
+# Fingerprint once in fmt from the profile, dependency lock, workspace-hack manifest, pinned
+# toolchain/linker workflow and Cargo config; the exact revision suffix makes immutable main
+# snapshots refresh on pushes.
+CACHE_FINGERPRINT_EXPR = "${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/workspace-hack/Cargo.toml', '.github/workflows/ci.yml', '.cargo/config*', 'rust-toolchain*') }}"
 CACHE_KEY_STEP = "python3 scripts/ci/pipeline.py compiler-cache-key"
+CACHE_SUMMARY_STEP = "python3 scripts/ci/pipeline.py compiler-cache-summary"
 CACHE_KEY_OUTPUT = "${{ steps.compiler-cache-key.outputs.key }}"
 CACHE_PREFIX_OUTPUT = "${{ steps.compiler-cache-key.outputs.restore_prefix }}"
+MOLD_VERSION = "3.0.0"
+MOLD_SHA256 = "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189"
 # Lint scope (#976): `affected.py ci-scope` picks the clippy crate set and the console audit gate.
 SCOPE_PR = "python3 scripts/ci/affected.py ci-scope --base HEAD^1"
 SCOPE_FULL = "python3 scripts/ci/affected.py ci-scope --full"
@@ -339,7 +343,9 @@ def workspace_metadata(repo_root: pathlib.Path = REPO_ROOT) -> dict[str, Any]:
 
 
 def workspace_packages(repo_root: pathlib.Path = REPO_ROOT) -> set[str]:
-    return {pkg["name"] for pkg in workspace_metadata(repo_root)["packages"]}
+    return {
+        pkg["name"] for pkg in workspace_metadata(repo_root)["packages"]
+    } - {affected.WORKSPACE_HACK_PACKAGE}
 
 
 def validate_staged_binary_targets(metadata: dict[str, Any]) -> list[str]:
@@ -958,6 +964,34 @@ def compiler_cache_keys(
     return prefix + revision, prefix
 
 
+def format_compiler_cache_summary(
+    primary_key: str, matched_key: str, cache_hit: str
+) -> str:
+    """Summarize which compiler cache key was restored and whether it was exact, fallback, or miss."""
+    if cache_hit.strip().lower() == "true" and matched_key:
+        return f"Compiler cache restore: **exact** (`{matched_key}`)"
+    if matched_key:
+        return (
+            f"Compiler cache restore: **fallback** (`{matched_key}`; "
+            f"exact key `{primary_key}` not yet cached)"
+        )
+    return f"Compiler cache restore: **miss** (no snapshot for `{primary_key}`)"
+
+
+def cmd_compiler_cache_summary(_args: argparse.Namespace) -> int:
+    line = format_compiler_cache_summary(
+        os.environ.get("CI_CACHE_PRIMARY_KEY", ""),
+        os.environ.get("CI_CACHE_MATCHED_KEY", ""),
+        os.environ.get("CI_CACHE_HIT", ""),
+    )
+    print(line)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with open(summary_path, "a", encoding="utf-8") as out:
+            out.write(line + "\n\n")
+    return 0
+
+
 def cmd_compiler_cache_key(_args: argparse.Namespace) -> int:
     key, prefix = compiler_cache_keys(
         os.environ["GITHUB_JOB"], os.environ["RUNNER_OS"], os.environ["RUNNER_ARCH"],
@@ -1033,9 +1067,32 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
             "key: ${{ steps.sccache-cache.outputs.cache-primary-key }}",
         )):
             errors.append(f"ci.yml compiling job `{job_id}` must save rolling main snapshots only on success")
-        if not any("sudo apt-get install -y --no-install-recommends mold" in step and "mold --version" in step
-                   for _, step in workflow_steps(block)):
-            errors.append(f"ci.yml compiling job `{job_id}` must install and verify mold")
+        if any("apt-get" in step and "mold" in step for step in steps):
+            errors.append(
+                f"ci.yml compiling job `{job_id}` must install mold from a cached, pinned binary, not apt-get"
+            )
+        mold_caches = [step for step in steps if "id: mold-cache" in step and "actions/cache@" in step]
+        if len(mold_caches) != 1 or f"mold-v{MOLD_VERSION}-" not in mold_caches[0]:
+            errors.append(
+                f"ci.yml compiling job `{job_id}` must cache pinned mold v{MOLD_VERSION}"
+            )
+        if not any(
+            MOLD_SHA256 in step and "sha256sum -c -" in step and "mold\" --version" in step
+            for step in steps
+        ):
+            errors.append(
+                f"ci.yml compiling job `{job_id}` must verify mold v{MOLD_VERSION} checksum and version"
+            )
+        if not any(
+            CACHE_SUMMARY_STEP in step
+            and "CI_CACHE_PRIMARY_KEY: ${{ steps.sccache-cache.outputs.cache-primary-key }}" in step
+            and "CI_CACHE_MATCHED_KEY: ${{ steps.sccache-cache.outputs.cache-matched-key }}" in step
+            and "CI_CACHE_HIT: ${{ steps.sccache-cache.outputs.cache-hit }}" in step
+            for step in steps
+        ):
+            errors.append(
+                f"ci.yml compiling job `{job_id}` must report the restored compiler cache key in its summary"
+            )
         if not re.search(r"^      RUSTC_WRAPPER:\s*sccache\s*$", blocks.get(job_id, ""), re.MULTILINE):
             errors.append(f"ci.yml compiling job `{job_id}` must set `RUSTC_WRAPPER: sccache`")
     toolchains = set(re.findall(r"uses:\s*dtolnay/rust-toolchain@(\S+)", ci_yml_text))
@@ -1174,6 +1231,7 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         LINT_CLIPPY_CMD,
         "bash scripts/ci/dag.sh",
         "python3 scripts/ci/pipeline.py check-workflow",
+        "python3 scripts/ci/workspace_hack.py --check",
         "bash scripts/ci/sync_nextest_filters.sh --check",
         "cargo audit",
         "cargo deny check advisories licenses bans sources",
@@ -1396,7 +1454,7 @@ def validate_smoke_isolation(ci_yml_text: str, smoke_edge_text: str) -> list[str
 def cmd_check_workflow(args: argparse.Namespace) -> int:
     repo_root = pathlib.Path(args.repo_root).resolve()
     metadata = workspace_metadata(repo_root)
-    packages = {pkg["name"] for pkg in metadata["packages"]}
+    packages = {pkg["name"] for pkg in metadata["packages"]} - {affected.WORKSPACE_HACK_PACKAGE}
     timings = load_timings(repo_root / "scripts" / "ci" / "timings.json")
     plan = plan_test_jobs(timings)
     errors: list[str] = []
@@ -2263,6 +2321,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("compiler-cache-key", help="Resolve and log rolling compiler cache keys").set_defaults(
         func=cmd_compiler_cache_key,
+    )
+
+    sub.add_parser("compiler-cache-summary", help="Write restored compiler cache key summary").set_defaults(
+        func=cmd_compiler_cache_summary,
     )
 
     p_pl = sub.add_parser("plan", help="Print the LPT plan for the test jobs")

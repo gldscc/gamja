@@ -106,6 +106,8 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("gamja-id", Layer::L6Binaries),
     ("gamja-edge", Layer::L6Binaries),
     ("bench", Layer::L6Binaries),
+    // CI feature-unification crate (zero workspace deps, zero reverse deps; selected only by CI).
+    ("workspace-hack", Layer::L6Binaries),
 ];
 
 const STORAGE_ENGINES: &[&str] = &[
@@ -571,8 +573,13 @@ fn workspace_dependency_ssot_and_banned_crates() {
     let members = load_workspace_members(&root);
     let mut violations = Vec::new();
 
-    // 1. Every external dependency in every member Cargo.toml must use `workspace = true`.
+    // 1. Every external dependency in every member Cargo.toml must use `workspace = true`
+    //    (except `workspace-hack`, which is auto-generated from `Cargo.lock` by
+    //    `scripts/ci/workspace_hack.py` to unify transitive third-party features across CI scopes).
     for pkg in members.values() {
+        if pkg.name == "workspace-hack" {
+            continue;
+        }
         let content = model::fs::read_text(&pkg.manifest_path, MAX_MANIFEST_BYTES)
             .expect("member Cargo.toml must be readable UTF-8");
         let rel = pkg

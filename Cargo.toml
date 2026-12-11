@@ -49,6 +49,7 @@ members = [
     "crates/autopilot",
     "crates/id-vault",
     "crates/kvstore",
+    "crates/workspace-hack",
 ]
 default-members = ["apps/cli"]
 resolver = "3"
