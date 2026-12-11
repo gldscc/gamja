@@ -1,0 +1,302 @@
+use super::{is_history_index_ready, maintenance::history_maintenance_lock};
+use crate::keys::{self, HistoryChangeKind, OverlayEntry};
+use model::Result;
+use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Snapshot, Store, tree::MAX_SCAN};
+
+/// Default batch size for resumable `_hist` -> `hist_gen/` backfill commits.
+pub const DEFAULT_BACKFILL_BATCH: usize = 512;
+
+/// Owned KV mutation emitted by [`plan_backfill_step`] so callers can commit through either
+/// `volume::Store::commit_kv_ops` or their replicated `KvDurabilityPort`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackfillOp {
+    Put(Vec<u8>, Vec<u8>),
+    Delete(Vec<u8>),
+}
+
+/// One bounded atomic commit step computed by [`plan_backfill_step`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackfillPlan {
+    pub ops: Vec<BackfillOp>,
+    pub indexed_entries: usize,
+    pub finished: bool,
+}
+
+/// Outcome of a single resumable backfill step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackfillStepReport {
+    pub indexed_entries: usize,
+    pub finished: bool,
+    pub already_ready: bool,
+}
+
+/// Cumulative outcome of running [`backfill_history_index`] to completion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackfillReport {
+    pub batches: usize,
+    pub indexed_entries: usize,
+    pub already_ready: bool,
+}
+
+/// Returns `true` when a store has retained history or active branch/timestamp metadata without
+/// [`keys::HIST_GEN_MARKER`] and therefore requires resumable backfill on open.
+///
+/// Unbranched stores with no `_hist`, no `PIN`, and no `TS` return `false` so opening them
+/// performs zero extra writes.
+pub fn needs_history_index_backfill(snap: &Snapshot) -> Result<bool> {
+    if is_history_index_ready(snap)? {
+        return Ok(false);
+    }
+    Ok(snap.may_contain_prefix(keys::HIST)
+        || snap.may_contain_prefix(keys::PIN)
+        || snap.may_contain_prefix(keys::TS)
+        || snap.get_with(keys::HIST_GEN_CURSOR, |_| Ok(()))?.is_some())
+}
+
+fn decode_change_from_next_preimage(raw: &[u8]) -> Result<HistoryChangeKind> {
+    match keys::decode_overlay_value(raw)? {
+        OverlayEntry::Live(_) => Ok(HistoryChangeKind::Put),
+        OverlayEntry::Tombstone => Ok(HistoryChangeKind::Delete),
+    }
+}
+
+fn find_next_version_change_kind(
+    snap: &Snapshot,
+    user_key: &[u8],
+    hist_pfx: &[u8],
+    first_interleaved_hk: &[u8],
+) -> Result<Option<HistoryChangeKind>> {
+    let mut current_hk = first_interleaved_hk.to_vec();
+    loop {
+        // `current_hk` starts with `hist_pfx = \x82branch_hist/<user_key>\0` and decodes to a
+        // longer key (`decoded_uk != user_key`), so `rem = &current_hk[hist_pfx.len()..]` has at
+        // least 9 bytes (`<8-byte prefix><extra>\0<8-byte gen>`). Any later exact version
+        // `hist_pfx || next_gen.to_be_bytes()` strictly greater than `current_hk` must satisfy
+        // `next_gen > u64::from_be_bytes(rem[..8])`.
+        let rem = &current_hk[hist_pfx.len()..];
+        let prefix_gen = model::binary::read_u64_be(&rem[..8])?;
+        let Some(min_next_gen) = prefix_gen.checked_add(1) else {
+            return Ok(None);
+        };
+        let candidate = keys::branch_hist_key(user_key, min_next_gen)?;
+        if let Some(kind) = snap.get_with(&candidate, decode_change_from_next_preimage)? {
+            return Ok(Some(kind));
+        }
+        let page = snap.scan_prefix(hist_pfx, Some(&candidate), 1)?;
+        let Some((next_hk, next_hv)) = page.entries.first() else {
+            return Ok(None);
+        };
+        let (next_uk, _) = keys::decode_branch_hist_key(next_hk)?;
+        if next_uk == user_key {
+            return decode_change_from_next_preimage(next_hv).map(Some);
+        }
+        current_hk = next_hk.clone();
+    }
+}
+
+fn infer_change_kind(
+    snap: &Snapshot,
+    user_key: &[u8],
+    next_entry: Option<&(Vec<u8>, Vec<u8>)>,
+) -> Result<HistoryChangeKind> {
+    if let Some((next_hk, next_hv)) = next_entry {
+        let (next_uk, _) = keys::decode_branch_hist_key(next_hk)?;
+        if next_uk == user_key {
+            return decode_change_from_next_preimage(next_hv);
+        }
+        // Longer user keys containing `\0` (starting with `<user_key>\0`) can sort between two
+        // versions of `user_key` under the legacy `\x82branch_hist/<user_key>\0<gen>` encoding.
+        // Only keys inside `branch_hist_prefix(user_key)` can interleave before a later version.
+        let hist_pfx = keys::branch_hist_prefix(user_key)?;
+        if next_hk.starts_with(&hist_pfx)
+            && let Some(kind) = find_next_version_change_kind(snap, user_key, &hist_pfx, next_hk)?
+        {
+            return Ok(kind);
+        }
+    }
+    if snap.get_with(user_key, |_| Ok(()))?.is_some() {
+        Ok(HistoryChangeKind::Put)
+    } else {
+        Ok(HistoryChangeKind::Delete)
+    }
+}
+
+fn finish_empty_backfill(cursor: Option<Vec<u8>>) -> BackfillPlan {
+    let mut ops = Vec::with_capacity(2);
+    if cursor.is_some() {
+        ops.push(BackfillOp::Delete(keys::HIST_GEN_CURSOR.to_vec()));
+    }
+    ops.push(BackfillOp::Put(
+        keys::HIST_GEN_MARKER.to_vec(),
+        keys::HIST_GEN_MARKER_VALUE.to_vec(),
+    ));
+    BackfillPlan {
+        ops,
+        indexed_entries: 0,
+        finished: true,
+    }
+}
+
+/// Plan one bounded, crash-resumable backfill batch from `\x82branch_hist/` to `\x82branch_hgen/`.
+///
+/// - Returns `Ok(None)` when [`keys::HIST_GEN_MARKER`] is already set.
+/// - Reconstructs the exact `Put | Delete` mutation kind for each `(user_key, write_gen)` from the
+///   post-write state (next pre-image for the same key or live snapshot state).
+/// - Persists [`keys::HIST_GEN_CURSOR`] atomically with intermediate batches, and deletes the
+///   cursor while setting [`keys::HIST_GEN_MARKER`] atomically in the final batch.
+pub fn plan_backfill_step(snap: &Snapshot, batch_limit: usize) -> Result<Option<BackfillPlan>> {
+    if is_history_index_ready(snap)? {
+        return Ok(None);
+    }
+    let cursor = snap.get_with(keys::HIST_GEN_CURSOR, |raw| Ok(raw.to_vec()))?;
+    if let Some(ref c) = cursor {
+        keys::decode_branch_hist_key(c)?;
+    }
+
+    let limit = batch_limit.clamp(1, MAX_SCAN.saturating_sub(1));
+    if !snap.may_contain_prefix(keys::HIST) {
+        return Ok(Some(finish_empty_backfill(cursor)));
+    }
+
+    let page = snap.scan_prefix(keys::HIST, cursor.as_deref(), limit.saturating_add(1))?;
+    if page.entries.is_empty() {
+        return Ok(Some(finish_empty_backfill(cursor)));
+    }
+
+    let has_in_page_peek = page.entries.len() > limit;
+    let process_count = page.entries.len().min(limit);
+    let extra_peek = if !has_in_page_peek && page.next_cursor.is_some() {
+        let last_hk = &page.entries[process_count - 1].0;
+        snap.scan_prefix(keys::HIST, Some(last_hk), 1)?
+            .entries
+            .first()
+            .cloned()
+    } else {
+        None
+    };
+    let peek_entry: Option<&(Vec<u8>, Vec<u8>)> = if has_in_page_peek {
+        Some(&page.entries[limit])
+    } else {
+        extra_peek.as_ref()
+    };
+
+    let mut ops = Vec::with_capacity(process_count + 2);
+    for i in 0..process_count {
+        let (hk, _) = &page.entries[i];
+        let (user_key, write_gen) = keys::decode_branch_hist_key(hk)?;
+        let next_entry = if i + 1 < process_count {
+            Some(&page.entries[i + 1])
+        } else {
+            peek_entry
+        };
+        let change = infer_change_kind(snap, user_key, next_entry)?;
+        let hgk = keys::branch_hist_gen_key(write_gen, user_key)?;
+        ops.push(BackfillOp::Put(hgk, change.encode().to_vec()));
+    }
+
+    let finished = peek_entry.is_none();
+    if finished {
+        if cursor.is_some() {
+            ops.push(BackfillOp::Delete(keys::HIST_GEN_CURSOR.to_vec()));
+        }
+        ops.push(BackfillOp::Put(
+            keys::HIST_GEN_MARKER.to_vec(),
+            keys::HIST_GEN_MARKER_VALUE.to_vec(),
+        ));
+    } else {
+        let last_hk = page.entries[process_count - 1].0.clone();
+        ops.push(BackfillOp::Put(keys::HIST_GEN_CURSOR.to_vec(), last_hk));
+    }
+
+    Ok(Some(BackfillPlan {
+        ops,
+        indexed_entries: process_count,
+        finished,
+    }))
+}
+
+fn clamp_backfill_batch_for_store(store: &Store, requested: usize) -> usize {
+    let max_ops = store.limits().max_write_operations.saturating_sub(2).max(1);
+    requested.clamp(1, max_ops.min(MAX_SCAN.saturating_sub(1)))
+}
+
+/// Execute a single resumable backfill batch against `store`, committing via `commit`.
+///
+/// Serialized with all history GC owners on `store` via [`history_maintenance_lock`] so concurrent
+/// GC cannot delete a planned pre-image before backfill commits its index entry or ready marker.
+pub fn backfill_history_index_step_with(
+    store: &Store,
+    batch_limit: usize,
+    mut commit: impl FnMut(&[BackfillOp]) -> Result<()>,
+) -> Result<BackfillStepReport> {
+    let effective = clamp_backfill_batch_for_store(store, batch_limit);
+    let hist_lock = history_maintenance_lock(store);
+    let _hist_guard = hist_lock.lock();
+    let snap = store.snapshot()?;
+    let Some(plan) = plan_backfill_step(&snap, effective)? else {
+        return Ok(BackfillStepReport {
+            indexed_entries: 0,
+            finished: true,
+            already_ready: true,
+        });
+    };
+    drop(snap);
+    commit(&plan.ops)?;
+    Ok(BackfillStepReport {
+        indexed_entries: plan.indexed_entries,
+        finished: plan.finished,
+        already_ready: false,
+    })
+}
+
+/// Run the resumable backfill to completion against `store`, committing each bounded batch via `commit`.
+pub fn backfill_history_index_with(
+    store: &Store,
+    batch_limit: usize,
+    mut commit: impl FnMut(&[BackfillOp]) -> Result<()>,
+) -> Result<BackfillReport> {
+    let mut report = BackfillReport::default();
+    loop {
+        let step = backfill_history_index_step_with(store, batch_limit, &mut commit)?;
+        if step.already_ready {
+            if report.batches == 0 {
+                report.already_ready = true;
+            }
+            break;
+        }
+        report.batches = report.batches.saturating_add(1);
+        report.indexed_entries = report.indexed_entries.saturating_add(step.indexed_entries);
+        if step.finished {
+            break;
+        }
+    }
+    Ok(report)
+}
+
+fn commit_backfill_ops_local(store: &Store, ops: &[BackfillOp]) -> Result<()> {
+    let kv_ops: Vec<KvOp<'_>> = ops
+        .iter()
+        .map(|op| match op {
+            BackfillOp::Put(k, v) => KvOp::Put(k.as_slice(), v.as_slice()),
+            BackfillOp::Delete(k) => KvOp::Delete(k.as_slice()),
+        })
+        .collect();
+    store.commit_kv_ops(&kv_ops, DEFAULT_KV_COMMIT_TIMEOUT)
+}
+
+/// Execute a single resumable backfill batch directly against a local `volume::Store`.
+pub fn backfill_history_index_step(
+    store: &Store,
+    batch_limit: usize,
+) -> Result<BackfillStepReport> {
+    backfill_history_index_step_with(store, batch_limit, |ops| {
+        commit_backfill_ops_local(store, ops)
+    })
+}
+
+/// Run the resumable backfill to completion directly against a local `volume::Store`.
+pub fn backfill_history_index(store: &Store, batch_limit: usize) -> Result<BackfillReport> {
+    backfill_history_index_with(store, batch_limit, |ops| {
+        commit_backfill_ops_local(store, ops)
+    })
+}
