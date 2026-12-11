@@ -434,6 +434,7 @@ createRoot(document.getElementById('root')).render(
 
 class HeadlessChromeSession {
   private readonly chrome: ChildProcess;
+  private readonly closed: Promise<void>;
   private readonly ws: WebSocket;
   private readonly userDataDir: string;
   private sessionId = '';
@@ -445,8 +446,14 @@ class HeadlessChromeSession {
   private readonly eventListeners = new Map<string, Array<(params: unknown) => void>>();
   private readonly pageErrors: string[] = [];
 
-  private constructor(chrome: ChildProcess, ws: WebSocket, userDataDir: string) {
+  private constructor(
+    chrome: ChildProcess,
+    closed: Promise<void>,
+    ws: WebSocket,
+    userDataDir: string,
+  ) {
     this.chrome = chrome;
+    this.closed = closed;
     this.ws = ws;
     this.userDataDir = userDataDir;
 
@@ -498,6 +505,7 @@ class HeadlessChromeSession {
         '--disable-setuid-sandbox',
         '--disable-dev-shm-usage',
         '--disable-gpu',
+        '--disable-breakpad',
         '--disable-background-timer-throttling',
         '--disable-renderer-backgrounding',
         '--disable-extensions',
@@ -507,8 +515,11 @@ class HeadlessChromeSession {
         `--user-data-dir=${userDataDir}`,
         'about:blank',
       ],
-      { stdio: ['ignore', 'ignore', 'pipe'] },
+      // Give this disposable browser and its helpers a test-owned process group.
+      { detached: true, stdio: ['ignore', 'ignore', 'pipe'] },
     );
+    // Observe close from spawn: unlike exit, it also waits for the stdio pipes to close.
+    const closed = new Promise<void>((resolveClose) => chrome.once('close', () => resolveClose()));
 
     const wsUrl = await new Promise<string>((resolveUrl, rejectUrl) => {
       let stderrText = '';
@@ -544,7 +555,7 @@ class HeadlessChromeSession {
       );
     });
 
-    const session = new HeadlessChromeSession(chrome, ws, userDataDir);
+    const session = new HeadlessChromeSession(chrome, closed, ws, userDataDir);
     const { targetId } = (await session.send('Target.createTarget', { url: 'about:blank' })) as {
       targetId: string;
     };
@@ -663,21 +674,23 @@ class HeadlessChromeSession {
     if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
       this.ws.close();
     }
-    if (this.chrome.exitCode === null && !this.chrome.killed) {
-      const exited = new Promise<void>((resolveExit) => {
-        const timer = setTimeout(() => {
-          this.chrome.kill('SIGKILL');
-          resolveExit();
-        }, 3_000);
-        this.chrome.once('exit', () => {
-          clearTimeout(timer);
-          resolveExit();
-        });
-      });
-      this.chrome.kill('SIGTERM');
-      await exited;
+    const pid = this.chrome.pid;
+    if (pid === undefined) {
+      throw new Error('Chrome process group was not started');
     }
-    rmSync(this.userDataDir, { recursive: true, force: true });
+    // No profile state needs to survive this test. Stop the entire group, not just
+    // Chrome's parent process, so helpers cannot keep writing during removal.
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch (err) {
+      // A group that already exited needs no signal; all other failures are fatal.
+      if (!(err instanceof Error && 'code' in err && err.code === 'ESRCH')) {
+        throw err;
+      }
+    }
+    await this.closed;
+    // Allow bounded retries for filesystem activity already in flight at shutdown.
+    rmSync(this.userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 

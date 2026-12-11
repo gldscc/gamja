@@ -2,7 +2,10 @@ declare module 'node:fs' {
   export function existsSync(path: string): boolean;
   export function mkdtempSync(prefix: string): string;
   export function readFileSync(path: string, encoding: 'utf8'): string;
-  export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
+  export function rmSync(
+    path: string,
+    options?: { recursive?: boolean; force?: boolean; maxRetries?: number; retryDelay?: number },
+  ): void;
   export function readdirSync(
     path: string,
     options: { withFileTypes: true },
@@ -22,15 +25,13 @@ declare module 'node:child_process' {
     stderr: {
       on(event: 'data', listener: (chunk: { toString(encoding?: string): string }) => void): void;
     } | null;
-    exitCode: number | null;
-    killed: boolean;
-    kill(signal?: string): boolean;
-    once(event: 'exit' | 'error', listener: (...args: unknown[]) => void): void;
+    pid: number | undefined;
+    once(event: 'exit' | 'error' | 'close', listener: (...args: unknown[]) => void): void;
   }
   export function spawn(
     command: string,
     args: readonly string[],
-    options?: { stdio?: readonly string[] },
+    options?: { detached?: boolean; stdio?: readonly string[] },
   ): ChildProcess;
 }
 
@@ -41,4 +42,7 @@ declare module 'node:path' {
 }
 
 declare const __dirname: string;
-declare const process: { env: Record<string, string | undefined> };
+declare const process: {
+  env: Record<string, string | undefined>;
+  kill(pid: number, signal: string): void;
+};
