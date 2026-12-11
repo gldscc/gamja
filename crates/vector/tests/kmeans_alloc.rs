@@ -1,0 +1,333 @@
+//! Deterministic output and heap-scratch regressions for training and LIRE splits.
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    mem::size_of,
+};
+
+use vector::{
+    DistanceMetric, KmeansConfig, QuantizerKind, RawEncoding, Result,
+    spfresh::{
+        CentroidDirectory, InMemoryPostingStorage, SpfreshConfig, VectorUpsert, apply_mutations,
+    },
+    train_kmeans,
+};
+
+const METRICS: [DistanceMetric; 3] = [
+    DistanceMetric::L2,
+    DistanceMetric::Dot,
+    DistanceMetric::Cosine,
+];
+
+#[derive(Clone, Copy, Default, Debug)]
+struct AllocStats {
+    allocated: usize,
+    live: isize,
+    peak: usize,
+}
+
+thread_local! {
+    static ACTIVE: Cell<Option<AllocStats>> = const { Cell::new(None) };
+}
+
+fn record_change(allocated: usize, released: usize) {
+    let _ = ACTIVE.try_with(|cell| {
+        if let Some(mut stats) = cell.get() {
+            stats.allocated += allocated;
+            stats.live += allocated as isize - released as isize;
+            stats.peak = stats.peak.max(stats.live.max(0) as usize);
+            cell.set(Some(stats));
+        }
+    });
+}
+
+struct CountingAlloc;
+
+// Only this test binary uses the allocator. Thread-local accounting excludes
+// test-harness allocations and measures requested bytes, not allocator/RSS noise.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Forward the caller's valid layout unchanged.
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            record_change(layout.size(), 0);
+        }
+        ptr
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: Forward the caller's valid layout unchanged.
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        if !ptr.is_null() {
+            record_change(layout.size(), 0);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        record_change(0, layout.size());
+        // SAFETY: Forward the original pointer and layout unchanged.
+        unsafe { System.dealloc(ptr, layout) };
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: Forward the original pointer, layout and requested size unchanged.
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() {
+            record_change(
+                new_size.saturating_sub(layout.size()),
+                layout.size().saturating_sub(new_size),
+            );
+        }
+        new_ptr
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAlloc = CountingAlloc;
+
+fn measure<T>(run: impl FnOnce() -> T) -> (T, AllocStats) {
+    assert!(ACTIVE.get().is_none());
+    ACTIVE.set(Some(AllocStats::default()));
+    let result = run();
+    let Some(stats) = ACTIVE.take() else {
+        panic!("allocation measurement must remain active");
+    };
+    (result, stats)
+}
+
+#[test]
+fn deterministic_training_preserves_baseline() -> Result<()> {
+    // Axis-aligned, exactly representable inputs keep golden values portable
+    // across scalar/SIMD kernels, including normalization and duplicate rows.
+    let vectors = [
+        2., 0., 4., 0., 8., 0., 2., 0., -2., 0., -4., 0., -8., 0., -2., 0.,
+    ];
+    // Captured from the original flattening trainer. Cap 0 is unbounded;
+    // cap 5 exercises reservoir order; cap 1 forces empty-cluster recovery.
+    for (metric, full, subset, single) in [
+        (
+            DistanceMetric::L2,
+            ([-4., 0., 2.6666667, 0., 8., 0.], 2, 26.666666626930237),
+            ([-2., 0., 2., 0., -4., 0.], 1, 0.),
+            ([2., 0., 2., 0., 2., 0.], 1, 0.),
+        ),
+        (
+            DistanceMetric::Dot,
+            ([-4., 0., 2., 0., 4., 0.], 2, -128.),
+            ([2., 0., 2., 0., -2.6666667, 0.], 2, -29.33333396911621),
+            ([2., 0., 2., 0., 2., 0.], 1, -4.),
+        ),
+        (
+            DistanceMetric::Cosine,
+            ([-1., 0., 1., 0., 1., 0.], 1, 0.),
+            ([-1., 0., 1., 0., 1., 0.], 2, 0.),
+            ([1., 0., 1., 0., 1., 0.], 1, 0.),
+        ),
+    ] {
+        for (cap, (centroids, iters, inertia)) in [(8, full), (5, subset), (0, full), (1, single)] {
+            let cfg = KmeansConfig {
+                nlist: 3,
+                max_iters: 12,
+                seed: 42,
+                max_train_samples: cap,
+                metric,
+                ..KmeansConfig::new(3)
+            };
+            let model = train_kmeans(&vectors, 2, &cfg)?;
+            assert_eq!(model.centroids, centroids, "{metric:?} cap={cap}");
+            assert_eq!(model.iters, iters, "{metric:?} cap={cap}");
+            assert_eq!(model.inertia, inertia, "{metric:?} cap={cap}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn training_shape_and_iteration_boundaries() -> Result<()> {
+    for metric in METRICS {
+        let mut cfg = KmeansConfig {
+            metric,
+            ..KmeansConfig::new(2)
+        };
+        assert!(train_kmeans(&[1., 2.], 0, &cfg).is_err());
+        assert!(train_kmeans(&[1., 2., 3.], 2, &cfg).is_err());
+        assert!(train_kmeans(&[], 2, &cfg).is_err());
+        assert!(train_kmeans(&[1., 2.], 2, &cfg).is_err());
+        cfg.nlist = 0;
+        assert!(train_kmeans(&[1., 2.], 2, &cfg).is_err());
+
+        cfg.nlist = 1;
+        cfg.max_iters = 0;
+        let model = train_kmeans(&[0., 8.], 2, &cfg)?;
+        assert_eq!(
+            model.centroids,
+            if metric == DistanceMetric::Cosine {
+                vec![0., 1.]
+            } else {
+                vec![0., 8.]
+            }
+        );
+        assert_eq!((model.iters, model.inertia), (0, 0.0));
+
+        cfg.max_iters = 2;
+        let model = train_kmeans(&[0., 0.], 2, &cfg)?;
+        assert_eq!(model.centroids, [0., 0.]);
+        assert_eq!(model.iters, 1);
+        // Degenerate cosine vectors are left unchanged; their distance is 1,
+        // not 0, even when the centroid is zero.
+        assert_eq!(
+            model.inertia,
+            if metric == DistanceMetric::Cosine {
+                1.0
+            } else {
+                0.0
+            }
+        );
+    }
+    Ok(())
+}
+
+const DIM: usize = 64;
+const ROWS: usize = 256;
+
+fn split_vectors() -> Vec<f32> {
+    let mut vectors = vec![0.; ROWS * DIM];
+    for (i, row) in vectors.as_chunks_mut::<DIM>().0.iter_mut().enumerate() {
+        row[0] = if i % 2 == 0 { 2. } else { -2. };
+    }
+    vectors
+}
+
+#[test]
+fn bounded_training_allocations() -> Result<()> {
+    let vectors = split_vectors();
+    for metric in METRICS {
+        for cap in [ROWS, 129] {
+            let cfg = KmeansConfig {
+                nlist: 2,
+                max_train_samples: cap,
+                metric,
+                ..KmeansConfig::new(2)
+            };
+            // Warm up CPU dispatch before accounting for scratch.
+            train_kmeans(&vectors, DIM, &cfg)?;
+            let (model, stats) = measure(|| train_kmeans(&vectors, DIM, &cfg));
+            assert_eq!(model?.centroids.len(), 2 * DIM);
+            let index_bytes = cap * size_of::<usize>();
+            let init_dist_bytes = cap * size_of::<f32>();
+            let centroid_bytes = 2 * DIM * size_of::<f32>();
+            let lloyd_bytes = centroid_bytes + 2 * DIM * size_of::<f64>() + 2 * size_of::<usize>();
+            let normalized_bytes = if metric == DistanceMetric::Cosine {
+                cap * DIM * size_of::<f32>()
+            } else {
+                0
+            };
+            // Only the index, optional normalized rows, codebook, initialization
+            // distances, accumulator, counts and previous centroids may allocate.
+            let allocated_budget =
+                index_bytes + normalized_bytes + centroid_bytes + init_dist_bytes + lloyd_bytes;
+            let trainer_bytes = centroid_bytes + init_dist_bytes.max(lloyd_bytes);
+            let peak_budget = if normalized_bytes == 0 {
+                index_bytes + trainer_bytes
+            } else {
+                // Cosine releases the sample indices after normalization.
+                normalized_bytes + index_bytes.max(trainer_bytes)
+            };
+            assert!(
+                stats.allocated <= allocated_budget,
+                "{metric:?} cap={cap}: {stats:?}, allowed {allocated_budget} B total"
+            );
+            assert!(
+                stats.peak <= peak_budget,
+                "{metric:?} cap={cap}: {stats:?}, allowed {peak_budget} B peak"
+            );
+            assert_eq!(stats.live, centroid_bytes as isize, "{metric:?} cap={cap}");
+            println!("{metric:?} cap={cap}: {stats:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bounded_lire_split_allocations() -> Result<()> {
+    let vectors = split_vectors();
+    let upserts: Vec<_> = vectors
+        .as_chunks::<DIM>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, vector)| VectorUpsert {
+            id: i as u64 + 1,
+            version: 1,
+            pk_hash: 0,
+            old_list_id: None,
+            vector,
+        })
+        .collect();
+    for metric in METRICS {
+        let mut cfg = SpfreshConfig::new(DIM, metric, QuantizerKind::RaBitQ4);
+        cfg.raw_encoding = RawEncoding::Float16;
+        cfg.max_list_size = ROWS - 1;
+        cfg.min_list_size = 1;
+        cfg.k_neighbors = 0;
+        let dir = CentroidDirectory::new(cfg)?;
+        let mut storage = InMemoryPostingStorage::new();
+        let initial = apply_mutations(&dir, &mut storage, &upserts[..ROWS - 1], &[])?;
+        assert_eq!(initial.directory.entries.len(), 1);
+        storage.apply(&initial);
+        let (split, stats) = measure(|| {
+            apply_mutations(&initial.directory, &mut storage, &upserts[ROWS - 1..], &[])
+        });
+        let split = split?;
+        assert_eq!(split.splits, 1);
+        assert_eq!(split.directory.entries.len(), 2);
+        assert_eq!(
+            split
+                .updated_lists
+                .iter()
+                .map(|list| list.len())
+                .sum::<usize>(),
+            ROWS
+        );
+        // Parent removal and exact record preservation (no missing, duplicated
+        // or orphaned postings after applying the split).
+        let parent_id = initial.directory.entries[0].list_id;
+        assert_eq!(split.deleted_list_ids, [parent_id]);
+        storage.apply(&split);
+        assert!(storage.get(parent_id).is_none());
+        assert_eq!(storage.len(), 2);
+        let mut ids: Vec<_> = split
+            .updated_lists
+            .iter()
+            .flat_map(|list| list.record_ids.iter().copied())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=ROWS as u64).collect::<Vec<_>>());
+
+        // 64-bit, pinned-toolchain baseline for this RaBitQ4/Float16 split:
+        // 382,240 B cumulative and 241,344 B peak across all three metrics.
+        // Account for the full training-copy removal (L2/Dot) plus the dead
+        // Lloyd scratch arrays (all metrics). A small headroom of 512 B leaves
+        // the ceiling below baseline even for Cosine's smaller improvement.
+        let saved_sample_bytes = if metric == DistanceMetric::Cosine {
+            0
+        } else {
+            ROWS * DIM * size_of::<f32>()
+        };
+        let dead_lloyd_bytes = ROWS * (size_of::<usize>() + size_of::<f32>());
+        let allocated_budget = 382_240 - saved_sample_bytes - dead_lloyd_bytes + 512;
+        assert!(
+            stats.allocated <= allocated_budget,
+            "{metric:?} split: {stats:?}, allowed {allocated_budget} B total"
+        );
+        assert!(
+            stats.peak <= 240_000,
+            "{metric:?} split: {stats:?}, allowed 240000 B peak"
+        );
+        println!("{metric:?} split: {stats:?}");
+    }
+    Ok(())
+}

@@ -101,28 +101,16 @@ pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Resul
 
     let mut rng = SplitMix64::new(config.seed);
     let sample_indices = select_samples(total_vecs, config.max_train_samples, &mut rng);
-    let n_train = sample_indices.len();
+    let samples = TrainingSamples::new(vectors, sample_indices, dim, config.metric);
+    let n_train = samples.len();
 
-    let mut train_buf = Vec::with_capacity(n_train * dim);
-    for &idx in &sample_indices {
-        let src = &vectors[idx * dim..(idx + 1) * dim];
-        train_buf.extend_from_slice(src);
-    }
-    if config.metric == DistanceMetric::Cosine {
-        for chunk in train_buf.chunks_exact_mut(dim) {
-            crate::normalize_l2_in_place(chunk);
-        }
-    }
-
-    let mut centroids = init_kmeans_pp(&train_buf, dim, config.nlist, &mut rng);
+    let mut centroids = init_kmeans_pp(&samples, config.nlist, &mut rng);
     if config.metric == DistanceMetric::Cosine {
         for chunk in centroids.chunks_exact_mut(dim) {
             crate::normalize_l2_in_place(chunk);
         }
     }
 
-    let mut assignments = vec![0usize; n_train];
-    let mut min_dists = vec![0.0f32; n_train];
     let mut accum = vec![0.0f64; config.nlist * dim];
     let mut counts = vec![0usize; config.nlist];
     let mut prev_centroids = vec![0.0f32; config.nlist * dim];
@@ -140,7 +128,7 @@ pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Resul
         let mut worst_dist = -1.0f32;
 
         for i in 0..n_train {
-            let v = &train_buf[i * dim..(i + 1) * dim];
+            let v = samples.row(i);
             let mut best_c = 0usize;
             let mut best_d = f32::INFINITY;
             for c in 0..config.nlist {
@@ -150,8 +138,6 @@ pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Resul
                     best_c = c;
                 }
             }
-            assignments[i] = best_c;
-            min_dists[i] = best_d;
             inertia += best_d as f64;
             counts[best_c] += 1;
             let acc_c = &mut accum[best_c * dim..(best_c + 1) * dim];
@@ -168,7 +154,7 @@ pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Resul
             let dst = &mut centroids[c * dim..(c + 1) * dim];
             if counts[c] == 0 {
                 // Deterministic empty-cluster recovery using highest-error sample.
-                let src = &train_buf[worst_idx * dim..(worst_idx + 1) * dim];
+                let src = samples.row(worst_idx);
                 dst.copy_from_slice(src);
                 worst_idx = (worst_idx + 1) % n_train;
             } else {
@@ -215,18 +201,67 @@ fn centroid_distance(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-fn init_kmeans_pp(train_buf: &[f32], dim: usize, nlist: usize, rng: &mut SplitMix64) -> Vec<f32> {
-    let n_train = train_buf.len() / dim;
+/// A stable sample order over resident vectors, or owned rows when cosine
+/// normalization requires mutation. The trainer reads both through one view.
+struct TrainingSamples<'a> {
+    rows: SampleRows<'a>,
+    dim: usize,
+}
+
+enum SampleRows<'a> {
+    Indexed {
+        vectors: &'a [f32],
+        indices: Vec<usize>,
+    },
+    Normalized(Vec<f32>),
+}
+
+impl<'a> TrainingSamples<'a> {
+    fn new(vectors: &'a [f32], indices: Vec<usize>, dim: usize, metric: DistanceMetric) -> Self {
+        let rows = if metric == DistanceMetric::Cosine {
+            let mut normalized = Vec::with_capacity(indices.len() * dim);
+            for idx in indices {
+                let start = normalized.len();
+                normalized.extend_from_slice(&vectors[idx * dim..(idx + 1) * dim]);
+                crate::normalize_l2_in_place(&mut normalized[start..]);
+            }
+            SampleRows::Normalized(normalized)
+        } else {
+            SampleRows::Indexed { vectors, indices }
+        };
+        Self { rows, dim }
+    }
+
+    fn len(&self) -> usize {
+        match &self.rows {
+            SampleRows::Indexed { indices, .. } => indices.len(),
+            SampleRows::Normalized(vectors) => vectors.len() / self.dim,
+        }
+    }
+
+    #[inline]
+    fn row(&self, i: usize) -> &[f32] {
+        let (vectors, idx) = match &self.rows {
+            SampleRows::Indexed { vectors, indices } => (*vectors, indices[i]),
+            SampleRows::Normalized(vectors) => (vectors.as_slice(), i),
+        };
+        &vectors[idx * self.dim..(idx + 1) * self.dim]
+    }
+}
+
+fn init_kmeans_pp(samples: &TrainingSamples<'_>, nlist: usize, rng: &mut SplitMix64) -> Vec<f32> {
+    let dim = samples.dim;
+    let n_train = samples.len();
     let mut centroids = Vec::with_capacity(nlist * dim);
     let first = (rng.next_u64() as usize) % n_train;
-    centroids.extend_from_slice(&train_buf[first * dim..(first + 1) * dim]);
+    centroids.extend_from_slice(samples.row(first));
 
     let mut min_dist_sq = vec![f32::INFINITY; n_train];
     for c in 1..nlist {
         let last_centroid = &centroids[(c - 1) * dim..c * dim];
         let mut total_weight = 0.0f64;
         for (i, d_min) in min_dist_sq.iter_mut().enumerate() {
-            let d = simd::l2_squared_f32(&train_buf[i * dim..(i + 1) * dim], last_centroid);
+            let d = simd::l2_squared_f32(samples.row(i), last_centroid);
             if d < *d_min {
                 *d_min = d;
             }
@@ -247,7 +282,7 @@ fn init_kmeans_pp(train_buf: &[f32], dim: usize, nlist: usize, rng: &mut SplitMi
         } else {
             c % n_train
         };
-        centroids.extend_from_slice(&train_buf[chosen * dim..(chosen + 1) * dim]);
+        centroids.extend_from_slice(samples.row(chosen));
     }
     centroids
 }
