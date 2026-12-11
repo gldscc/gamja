@@ -493,6 +493,85 @@ describe('RegistryView image list and manifest detail error, stale, and empty st
     },
   );
 
+  it.each([
+    { navigation: 'reopening the same reference', nextRepo: 'ml/app', nextRef: 'v1.0', retires: true },
+    { navigation: 'opening another reference', nextRepo: 'ml/app', nextRef: 'v2.0', retires: false },
+    { navigation: 'opening the same reference in another repository', nextRepo: 'ml/other', nextRef: 'v1.0', retires: false },
+  ])('retires only the affected manifest after a pending detail delete followed by $navigation', async ({
+    nextRepo, nextRef, retires,
+  }) => {
+    const user = userEvent.setup();
+    let resolveDelete!: () => void;
+    let deleted = false;
+    vi.mocked(api.registryCommand).mockReturnValueOnce(new Promise<void>((resolve) => { resolveDelete = resolve; }));
+    const targetImage = { ...SAMPLE_IMAGE, revision: 'a'.repeat(64) };
+    const otherImage = { ...SAMPLE_IMAGE, reference: 'v2.0', digest: 'sha256:other' };
+    vi.mocked(api.getRegistry).mockImplementation(async (params) => {
+      if (!params?.repository) return { configured: true, items: ['ml/app', 'ml/other'] };
+      const inTargetRepo = params.repository === 'ml/app';
+      if (params.reference) {
+        if (inTargetRepo && params.reference === targetImage.reference) {
+          return deleted
+            ? { configured: true, items: [] }
+            : { configured: true, can_delete: true, items: [], manifest: { ...SAMPLE_MANIFEST, image: targetImage } };
+        }
+        return {
+          configured: true,
+          items: [],
+          manifest: {
+            ...SAMPLE_MANIFEST,
+            image: inTargetRepo ? otherImage : SAMPLE_IMAGE,
+            layers: SAMPLE_MANIFEST.layers.map((layer) => ({ ...layer, digest: 'sha256:other-layer' })),
+          },
+        };
+      }
+      return {
+        configured: true,
+        items: inTargetRepo ? (deleted ? [otherImage] : [targetImage, otherImage]) : [SAMPLE_IMAGE],
+      };
+    });
+    wrap(<NavigableRegistry />);
+
+    await user.click(await screen.findByRole('button', { name: 'v1.0' }));
+    expect(await screen.findByText('sha256:layer1')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Delete' }));
+    expect(api.registryCommand).toHaveBeenCalledWith(
+      { operation: 'delete', repository: 'ml/app', reference: 'v1.0', revision: targetImage.revision },
+      'csrf-user',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'ml/app' }));
+    if (nextRepo !== 'ml/app') {
+      await user.click(screen.getByRole('button', { name: 'Registry' }));
+      await user.click(await screen.findByRole('button', { name: nextRepo }));
+    }
+    await user.click(await screen.findByRole('button', { name: nextRef }));
+    expect(await screen.findByText(retires ? 'sha256:layer1' : 'sha256:other-layer')).toBeInTheDocument();
+    expect(vi.mocked(api.getRegistry).mock.calls.filter(([params]) => params?.reference)).toHaveLength(2);
+    const callsBeforeDelete = vi.mocked(api.getRegistry).mock.calls.length;
+
+    await act(async () => {
+      deleted = true;
+      resolveDelete();
+    });
+
+    if (retires) {
+      expect(await screen.findByRole('button', { name: 'v2.0' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'v1.0' })).not.toBeInTheDocument();
+      expect(screen.queryByText('sha256:layer1')).not.toBeInTheDocument();
+    } else {
+      expect(screen.getByText('sha256:other-layer')).toBeInTheDocument();
+    }
+    expect(api.getRegistry).toHaveBeenCalledTimes(callsBeforeDelete + (nextRepo === 'ml/app' ? 1 : 0));
+    if (nextRepo === 'ml/app') {
+      expect(api.getRegistry).toHaveBeenLastCalledWith(
+        { repository: 'ml/app', manifests: false },
+        { csrf: 'csrf-user' },
+      );
+    }
+  });
+
   it('shows persistent inline error with retry on image load failure and stale notice on refresh failure', async () => {
     const user = userEvent.setup();
     let imageCalls = 0;

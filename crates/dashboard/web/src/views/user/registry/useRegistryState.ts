@@ -165,7 +165,10 @@ export function useRegistryState({
       );
       toast(t('registry.ref_deleted', { ref: deleteTarget.reference }), 'success');
       setDeleteTarget((current) => (current === deleteTarget ? null : current));
-      setSelectedManifestScope((current) => (current === activeSelection ? null : current));
+      // Retire the deleted reference even if it was reopened while the command was pending.
+      setSelectedManifestScope((current) =>
+        current?.repo === selectedRepo && current.ref === deleteTarget.reference ? null : current,
+      );
       // A deletion affects this repository in either list mode, even after navigation.
       await imagesResource.scope.invalidate((key) => key?.startsWith(repositoryScopePrefix) ?? false);
     } catch {
