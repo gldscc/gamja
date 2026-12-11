@@ -3,10 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
-};
+use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
 #[cfg(test)]
 use model::IntHashMap;
@@ -20,6 +17,53 @@ use crate::{Error, Result};
 struct PreflightDelta {
     removed_postings: usize,
     added_postings: usize,
+    removed_fields: Vec<usize>,
+    updates: Vec<FieldUpdate>,
+}
+
+struct FieldUpdate {
+    old_index: Option<usize>,
+    change: FieldChange,
+}
+
+enum FieldChange {
+    Unchanged,
+    Replace,
+    Tags(TagSetDiff),
+}
+
+/// Positions in the validated, sorted unique tag slices. Keeping positions rather
+/// than owned keys lets the plan survive moving the old document out of the index.
+#[derive(Default)]
+struct TagSetDiff {
+    removed: Vec<usize>,
+    added: Vec<usize>,
+}
+
+impl TagSetDiff {
+    fn between(old: &[String], new: &[String]) -> Self {
+        let mut diff = Self::default();
+        let (mut i, mut j) = (0, 0);
+        while i < old.len() && j < new.len() {
+            match old[i].as_str().cmp(new[j].as_str()) {
+                Ordering::Less => {
+                    diff.removed.push(i);
+                    i += 1;
+                }
+                Ordering::Greater => {
+                    diff.added.push(j);
+                    j += 1;
+                }
+                Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        diff.removed.extend(i..old.len());
+        diff.added.extend(j..new.len());
+        diff
+    }
 }
 
 impl PayloadIndex {
@@ -68,8 +112,8 @@ impl PayloadIndex {
         let validated = self.validate_attrs(attrs)?;
         let delta = self.preflight_bounds(doc_id, &validated)?;
 
-        let old_attrs = self.doc_values.remove(&doc_id);
-        let stored_attrs = self.apply_incremental_diff(doc_id, old_attrs.as_deref(), validated)?;
+        let old_attrs = self.doc_values.remove(&doc_id).unwrap_or_default();
+        let stored_attrs = self.apply_incremental_diff(doc_id, &old_attrs, validated, &delta)?;
 
         self.live_docs.insert(doc_id);
         self.doc_id_allocator.mark_used(doc_id);
@@ -221,16 +265,18 @@ impl PayloadIndex {
                             "tag set exceeds max_tags_per_doc bound".into(),
                         ));
                     }
-                    let mut unique = BTreeSet::new();
+                    let mut unique = Vec::with_capacity(tags.len());
                     for tag in tags {
                         if tag.len() > self.limits.max_value_bytes {
                             return Err(Error::InvalidArgument(
                                 "payload tag exceeds byte bound".into(),
                             ));
                         }
-                        unique.insert(tag.clone());
+                        unique.push(tag.as_str());
                     }
-                    PayloadValue::TagSet(unique.into_iter().collect())
+                    unique.sort_unstable();
+                    unique.dedup();
+                    PayloadValue::TagSet(unique.into_iter().map(str::to_owned).collect())
                 }
             };
             validated.push((*field_name, clean_val));
@@ -265,19 +311,23 @@ impl PayloadIndex {
             .unwrap_or(&[]);
         let mut removed_postings = 0usize;
         let mut added_postings = 0usize;
+        let mut removed_fields = Vec::new();
+        let mut updates = Vec::with_capacity(validated.len());
 
-        for (old_field, old_val) in old_attrs {
+        for (i, (old_field, old_val)) in old_attrs.iter().enumerate() {
             if !validated.iter().any(|(f, _)| *f == old_field.as_ref()) {
                 removed_postings += posting_len(old_val);
+                removed_fields.push(i);
             }
         }
         for (field_name, new_val) in validated {
-            let old_val = old_attrs
+            let old_index = old_attrs
                 .iter()
-                .find(|(f, _)| f.as_ref() == *field_name)
-                .map(|(_, v)| v);
+                .position(|(f, _)| f.as_ref() == *field_name);
+            let old_val = old_index.map(|i| &old_attrs[i].1);
             let fidx = self.fields.get(*field_name);
-            let (rem, add, retired_terms, new_terms) = diff_field_counts(fidx, old_val, new_val);
+            let (change, rem, add, retired_terms, new_terms) =
+                plan_field_change(fidx, old_val, new_val);
             removed_postings += rem;
             added_postings += add;
             let current_terms = fidx.map_or(0, FieldIndex::term_count);
@@ -289,6 +339,7 @@ impl PayloadIndex {
                     "payload max_terms_per_field limit reached".into(),
                 ));
             }
+            updates.push(FieldUpdate { old_index, change });
         }
 
         let projected = self
@@ -304,49 +355,43 @@ impl PayloadIndex {
         Ok(PreflightDelta {
             removed_postings,
             added_postings,
+            removed_fields,
+            updates,
         })
     }
 
     fn apply_incremental_diff(
         &mut self,
         doc_id: u32,
-        old_attrs: Option<&[(Arc<str>, PayloadValue)]>,
+        old_attrs: &[(Arc<str>, PayloadValue)],
         validated: Vec<(&str, PayloadValue)>,
+        delta: &PreflightDelta,
     ) -> Result<Vec<(Arc<str>, PayloadValue)>> {
-        let old_map: HashMap<&str, &PayloadValue> = old_attrs
-            .unwrap_or(&[])
-            .iter()
-            .map(|(k, v)| (k.as_ref(), v))
-            .collect();
-        let new_names: HashSet<&str> = validated.iter().map(|(f, _)| *f).collect();
-
-        if let Some(old) = old_attrs {
-            for (old_field, old_val) in old {
-                if !new_names.contains(old_field.as_ref())
-                    && let Some(fidx) = self.fields.get_mut(old_field.as_ref())
-                {
-                    remove_field_posting(fidx, doc_id, old_val);
-                }
+        for &i in &delta.removed_fields {
+            let (old_field, old_val) = &old_attrs[i];
+            if let Some(fidx) = self.fields.get_mut(old_field.as_ref()) {
+                remove_field_posting(fidx, doc_id, old_val);
             }
         }
 
         let mut stored_attrs = Vec::with_capacity(validated.len());
-        for (field_name, new_val) in validated {
+        for ((field_name, new_val), update) in validated.into_iter().zip(&delta.updates) {
             let canonical = self.intern_field(field_name, new_val.field_type());
             if let Some(fidx) = self.fields.get_mut(canonical.as_ref()) {
-                match old_map.get(field_name).copied() {
-                    Some(old_val) if values_equal(old_val, &new_val) => {}
-                    Some(PayloadValue::TagSet(old_tags)) => {
-                        if let PayloadValue::TagSet(new_tags) = &new_val {
-                            apply_tagset_diff(fidx, doc_id, old_tags, new_tags)?;
+                let old_val = update.old_index.map(|i| &old_attrs[i].1);
+                match (&update.change, &new_val) {
+                    (FieldChange::Unchanged, _) => {}
+                    (FieldChange::Tags(diff), PayloadValue::TagSet(new_tags)) => {
+                        apply_tagset_diff(fidx, doc_id, tag_slice(old_val), new_tags, diff)?;
+                    }
+                    (FieldChange::Replace, _) => {
+                        if let Some(old_val) = old_val {
+                            remove_field_posting(fidx, doc_id, old_val);
                         }
-                    }
-                    Some(old_val) => {
-                        remove_field_posting(fidx, doc_id, old_val);
                         insert_field_posting(fidx, doc_id, &new_val)?;
                     }
-                    None => {
-                        insert_field_posting(fidx, doc_id, &new_val)?;
+                    _ => {
+                        return Err(Error::InvalidArgument("payload field type mismatch".into()));
                     }
                 }
             }
@@ -371,66 +416,57 @@ fn values_equal(a: &PayloadValue, b: &PayloadValue) -> bool {
             b @ (PayloadValue::Int(_) | PayloadValue::Float(_)),
         ) => a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits),
         (PayloadValue::Bool(x), PayloadValue::Bool(y)) => x == y,
-        (PayloadValue::TagSet(x), PayloadValue::TagSet(y)) => x == y,
         _ => false,
     }
 }
 
-fn diff_field_counts(
+fn tag_slice(value: Option<&PayloadValue>) -> &[String] {
+    match value {
+        Some(PayloadValue::TagSet(tags)) => tags,
+        _ => &[],
+    }
+}
+
+fn plan_field_change(
     fidx: Option<&FieldIndex>,
     old_val: Option<&PayloadValue>,
     new_val: &PayloadValue,
-) -> (usize, usize, usize, usize) {
+) -> (FieldChange, usize, usize, usize, usize) {
+    if let PayloadValue::TagSet(new_tags) = new_val {
+        let old_tags = tag_slice(old_val);
+        let diff = TagSetDiff::between(old_tags, new_tags);
+        let posting_len = |tag: &str| match fidx {
+            Some(FieldIndex::TagSet(map)) => map.get(tag).map_or(0, Vec::len),
+            _ => 0,
+        };
+        let retired_terms = diff
+            .removed
+            .iter()
+            .filter(|&&i| posting_len(old_tags[i].as_str()) == 1)
+            .count();
+        let new_terms = diff
+            .added
+            .iter()
+            .filter(|&&i| posting_len(new_tags[i].as_str()) == 0)
+            .count();
+        let (removed, added) = (diff.removed.len(), diff.added.len());
+        return (
+            FieldChange::Tags(diff),
+            removed,
+            added,
+            retired_terms,
+            new_terms,
+        );
+    }
     if let Some(old) = old_val
         && values_equal(old, new_val)
     {
-        return (0, 0, 0, 0);
-    }
-    if let (Some(PayloadValue::TagSet(old_tags)), PayloadValue::TagSet(new_tags)) =
-        (old_val, new_val)
-    {
-        let old_set: HashSet<&str> = old_tags.iter().map(String::as_str).collect();
-        let new_set: HashSet<&str> = new_tags.iter().map(String::as_str).collect();
-        let mut removed = 0usize;
-        let mut retired_terms = 0usize;
-        for tag in old_tags {
-            if !new_set.contains(tag.as_str()) {
-                removed += 1;
-                if term_posting_len(fidx, &PayloadValue::Keyword(tag.clone())) == 1 {
-                    retired_terms += 1;
-                }
-            }
-        }
-        let mut added = 0usize;
-        let mut new_terms = 0usize;
-        for tag in new_tags {
-            if !old_set.contains(tag.as_str()) {
-                added += 1;
-                if term_posting_len(fidx, &PayloadValue::Keyword(tag.clone())) == 0 {
-                    new_terms += 1;
-                }
-            }
-        }
-        return (removed, added, retired_terms, new_terms);
+        return (FieldChange::Unchanged, 0, 0, 0, 0);
     }
     let removed = old_val.map_or(0, posting_len);
-    let retired_terms = match old_val {
-        Some(PayloadValue::TagSet(tags)) => tags
-            .iter()
-            .filter(|tag| term_posting_len(fidx, &PayloadValue::Keyword((*tag).clone())) == 1)
-            .count(),
-        Some(v) => usize::from(term_posting_len(fidx, v) == 1),
-        None => 0,
-    };
-    let added = posting_len(new_val);
-    let new_terms = match new_val {
-        PayloadValue::TagSet(tags) => tags
-            .iter()
-            .filter(|tag| term_posting_len(fidx, &PayloadValue::Keyword((*tag).clone())) == 0)
-            .count(),
-        _ => usize::from(term_posting_len(fidx, new_val) == 0),
-    };
-    (removed, added, retired_terms, new_terms)
+    let retired_terms = usize::from(old_val.is_some_and(|v| term_posting_len(fidx, v) == 1));
+    let new_terms = usize::from(term_posting_len(fidx, new_val) == 0);
+    (FieldChange::Replace, removed, 1, retired_terms, new_terms)
 }
 
 fn term_posting_len(fidx: Option<&FieldIndex>, val: &PayloadValue) -> usize {
@@ -438,8 +474,7 @@ fn term_posting_len(fidx: Option<&FieldIndex>, val: &PayloadValue) -> usize {
         return 0;
     };
     match (fidx, val) {
-        (FieldIndex::Keyword(m), PayloadValue::Keyword(s))
-        | (FieldIndex::TagSet(m), PayloadValue::Keyword(s)) => m.get(s).map_or(0, Vec::len),
+        (FieldIndex::Keyword(m), PayloadValue::Keyword(s)) => m.get(s.as_str()).map_or(0, Vec::len),
         (FieldIndex::Numeric(m), v @ (PayloadValue::Int(_) | PayloadValue::Float(_))) => v
             .as_f64()
             .and_then(|n| OrderedNumeric::new(n).ok())
@@ -455,26 +490,16 @@ fn apply_tagset_diff(
     doc_id: u32,
     old_tags: &[String],
     new_tags: &[String],
+    diff: &TagSetDiff,
 ) -> Result<()> {
     let FieldIndex::TagSet(map) = fidx else {
         return Err(Error::InvalidArgument("payload field type mismatch".into()));
     };
-    let old_set: HashSet<&str> = old_tags.iter().map(String::as_str).collect();
-    let new_set: HashSet<&str> = new_tags.iter().map(String::as_str).collect();
-    for tag in old_tags {
-        if !new_set.contains(tag.as_str())
-            && let Some(list) = map.get_mut(tag)
-        {
-            remove_sorted(list, doc_id);
-            if list.is_empty() {
-                map.remove(tag);
-            }
-        }
+    for &i in &diff.removed {
+        remove_text_posting(map, old_tags[i].as_str(), doc_id);
     }
-    for tag in new_tags {
-        if !old_set.contains(tag.as_str()) {
-            insert_sorted_unique(map.entry(tag.clone()).or_default(), doc_id);
-        }
+    for &i in &diff.added {
+        insert_text_posting(map, new_tags[i].as_str(), doc_id);
     }
     Ok(())
 }
@@ -531,7 +556,7 @@ fn remove_sorted(vec: &mut Vec<u32>, doc_id: u32) -> bool {
 fn insert_field_posting(fidx: &mut FieldIndex, doc_id: u32, val: &PayloadValue) -> Result<()> {
     match (fidx, val) {
         (FieldIndex::Keyword(map), PayloadValue::Keyword(s)) => {
-            insert_sorted_unique(map.entry(s.clone()).or_default(), doc_id);
+            insert_text_posting(map, s.as_str(), doc_id);
             Ok(())
         }
         (FieldIndex::Numeric(map), v @ (PayloadValue::Int(_) | PayloadValue::Float(_))) => {
@@ -546,27 +571,33 @@ fn insert_field_posting(fidx: &mut FieldIndex, doc_id: u32, val: &PayloadValue) 
             insert_sorted_unique(&mut buckets[usize::from(*b)], doc_id);
             Ok(())
         }
-        (FieldIndex::TagSet(map), PayloadValue::TagSet(tags)) => {
-            for tag in tags {
-                insert_sorted_unique(map.entry(tag.clone()).or_default(), doc_id);
-            }
-            Ok(())
-        }
         _ => Err(Error::InvalidArgument("payload field type mismatch".into())),
     }
+}
+
+fn insert_text_posting(map: &mut HashMap<String, Vec<u32>>, term: &str, doc_id: u32) {
+    if let Some(list) = map.get_mut(term) {
+        insert_sorted_unique(list, doc_id);
+    } else {
+        map.insert(term.to_owned(), vec![doc_id]);
+    }
+}
+
+fn remove_text_posting(map: &mut HashMap<String, Vec<u32>>, term: &str, doc_id: u32) -> usize {
+    let Some(list) = map.get_mut(term) else {
+        return 0;
+    };
+    let removed = usize::from(remove_sorted(list, doc_id));
+    if list.is_empty() {
+        map.remove(term);
+    }
+    removed
 }
 
 fn remove_field_posting(fidx: &mut FieldIndex, doc_id: u32, val: &PayloadValue) -> usize {
     match (fidx, val) {
         (FieldIndex::Keyword(map), PayloadValue::Keyword(s)) => {
-            let mut removed = 0usize;
-            if let Some(list) = map.get_mut(s) {
-                removed = usize::from(remove_sorted(list, doc_id));
-                if list.is_empty() {
-                    map.remove(s);
-                }
-            }
-            removed
+            remove_text_posting(map, s.as_str(), doc_id)
         }
         (FieldIndex::Numeric(map), v @ (PayloadValue::Int(_) | PayloadValue::Float(_))) => {
             let mut removed = 0usize;
@@ -584,18 +615,10 @@ fn remove_field_posting(fidx: &mut FieldIndex, doc_id: u32, val: &PayloadValue) 
         (FieldIndex::Bool(buckets), PayloadValue::Bool(b)) => {
             usize::from(remove_sorted(&mut buckets[usize::from(*b)], doc_id))
         }
-        (FieldIndex::TagSet(map), PayloadValue::TagSet(tags)) => {
-            let mut removed = 0usize;
-            for tag in tags {
-                if let Some(list) = map.get_mut(tag) {
-                    removed += usize::from(remove_sorted(list, doc_id));
-                    if list.is_empty() {
-                        map.remove(tag);
-                    }
-                }
-            }
-            removed
-        }
+        (FieldIndex::TagSet(map), PayloadValue::TagSet(tags)) => tags
+            .iter()
+            .map(|tag| remove_text_posting(map, tag.as_str(), doc_id))
+            .sum(),
         _ => 0,
     }
 }
