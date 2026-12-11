@@ -11,7 +11,7 @@ use gateway_kit::{
     security::{FrontDoorTransport, SecuritySyncTracker},
     sigv4::{
         GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput,
-        VerifiedSigV4Session,
+        VerificationFreshness, VerifiedSigV4Session,
     },
 };
 use http::HeaderMap;
@@ -102,20 +102,34 @@ impl SigV4Verifier {
 
     /// Verify SigV4 signature, session token, staleness and quarantine. Authorization runs
     /// separately in [`Self::authorize`] so the resource ARN is built from the caller namespace.
+    #[cfg(test)]
     pub async fn authenticate(
         &self,
         request: SigV4Request<'_>,
         is_write: bool,
+    ) -> Result<SqsCaller, SqsError> {
+        self.authenticate_with_freshness(request, is_write, VerificationFreshness::CachedDataPlane)
+            .await
+    }
+
+    /// Verify SigV4 signature, session token, staleness and quarantine honoring `freshness`
+    /// (`CachedDataPlane` vs `LiveControlPlane`).
+    pub async fn authenticate_with_freshness(
+        &self,
+        request: SigV4Request<'_>,
+        is_write: bool,
+        freshness: VerificationFreshness,
     ) -> Result<SqsCaller, SqsError> {
         if !request.headers.contains_key(http::header::AUTHORIZATION) {
             return Ok(SqsCaller::Anonymous);
         }
         let verified = self
             .inner
-            .verify_session_at(
+            .verify_session_at_with_freshness(
                 request,
                 QuarantineMode::WriteOrConfiguredReads { is_write },
                 model::time::now_secs(),
+                freshness,
             )
             .await
             .map_err(map_gateway_error)?;
@@ -123,11 +137,24 @@ impl SigV4Verifier {
     }
 
     /// Authorize `action` on `ctx.resource_arn` for an authenticated `caller`.
+    #[cfg(test)]
     pub async fn authorize(
         &self,
         caller: &SqsCaller,
         action: &str,
         ctx: SqsAuthContext,
+    ) -> Result<(), SqsError> {
+        self.authorize_with_freshness(caller, action, ctx, VerificationFreshness::CachedDataPlane)
+            .await
+    }
+
+    /// Authorize `action` on `ctx.resource_arn` for `caller` honoring `freshness`.
+    pub async fn authorize_with_freshness(
+        &self,
+        caller: &SqsCaller,
+        action: &str,
+        ctx: SqsAuthContext,
+        freshness: VerificationFreshness,
     ) -> Result<(), SqsError> {
         let authz_input = SigV4AuthzInput {
             passed_to_service: None,
@@ -144,7 +171,9 @@ impl SigV4Verifier {
         match caller {
             SqsCaller::Anonymous => self.inner.authorize_anonymous(authz_input).await,
             SqsCaller::Session(verified) => {
-                self.inner.authorize_session(verified, authz_input).await
+                self.inner
+                    .authorize_session_with_freshness(verified, authz_input, freshness)
+                    .await
             }
         }
         .map_err(map_gateway_error)

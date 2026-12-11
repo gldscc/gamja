@@ -1,6 +1,7 @@
 //! HTTP routing, SigV4/IAM authorization, and blocking task dispatch for `gamja-gw-table`.
 
 use super::{
+    plane::{classify_table_plane, freshness_for_table_op, plane_rejection_response},
     schema_pin::PinnedSchemaExecutor,
     validate::{RouteKind, collect_budgeted_body, extract_amz_target, parse_route},
 };
@@ -16,6 +17,7 @@ use bytes::{Buf, Bytes};
 use contracts::{RequestId, controller::PeerRole};
 use gateway_kit::{
     http::{ClusterTlsSlot, HttpServerConfig, request_id, serve_api_http, with_request_id_span},
+    plane::{PlaneIsolation, PreAuthPermit},
     security::FrontDoorTransport,
 };
 use http::{Request, Response, StatusCode, header};
@@ -53,6 +55,7 @@ pub struct GatewayApp {
     vector_backend: Arc<dyn VectorGatewayBackend>,
     coordinator: Arc<TransactCoordinator>,
     admission: Arc<TableAdmissionController>,
+    plane: Arc<PlaneIsolation>,
     verifier: Arc<SigV4Verifier>,
     max_body_bytes: usize,
     body_read_timeout: Duration,
@@ -65,6 +68,7 @@ impl GatewayApp {
         executor: Arc<dyn PartitionExecutor>,
         vector_backend: Arc<dyn VectorGatewayBackend>,
         admission: Arc<TableAdmissionController>,
+        plane: Arc<PlaneIsolation>,
         verifier: Arc<SigV4Verifier>,
         limits: GatewayLimits,
     ) -> Arc<Self> {
@@ -75,11 +79,17 @@ impl GatewayApp {
             vector_backend,
             coordinator,
             admission,
+            plane,
             verifier,
             max_body_bytes: limits.max_body_bytes,
             body_read_timeout: limits.body_read_timeout,
             request_timeout: limits.request_timeout,
         })
+    }
+
+    #[cfg(test)]
+    pub fn plane(&self) -> &Arc<PlaneIsolation> {
+        &self.plane
     }
 
     pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
@@ -100,9 +110,9 @@ impl GatewayApp {
         };
         let req_id_str = req_id.to_string();
         with_request_id_span(req_id, async move {
-            let _slot = match self.admission.try_acquire_request_slot() {
-                Ok(slot) => slot,
-                Err(err) => return DynamoErrorMapper::to_http_response(&err, &req_id_str),
+            let preauth = match self.plane.try_acquire_preauth() {
+                Ok(permit) => permit,
+                Err(rej) => return plane_rejection_response(rej, &req_id_str),
             };
 
             let body_bytes = match collect_budgeted_body(
@@ -147,7 +157,7 @@ impl GatewayApp {
                         headers: &parts.headers,
                         body: body_bytes.as_bytes(),
                     };
-                    self.handle_dynamo_post(request, transport, req_id, &req_id_str)
+                    self.handle_dynamo_post(preauth, request, transport, req_id, &req_id_str)
                         .await
                 }
             };
@@ -159,6 +169,7 @@ impl GatewayApp {
 
     async fn handle_dynamo_post(
         self: &Arc<Self>,
+        preauth: PreAuthPermit,
         request: SigV4Request<'_>,
         transport: FrontDoorTransport,
         request_id: RequestId,
@@ -181,6 +192,8 @@ impl GatewayApp {
             Ok(m) => m,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
         };
+        let plane_class = classify_table_plane(auth_meta.op);
+        let freshness = freshness_for_table_op(auth_meta.op);
         let request_executor: Arc<dyn PartitionExecutor> = Arc::new(PinnedSchemaExecutor::new(
             Arc::clone(&self.executor),
             auth_meta.table_names.len(),
@@ -192,6 +205,7 @@ impl GatewayApp {
             source_ip: transport.source_ip,
             secure_transport: transport.secure_transport,
             request_id: Some(request_id),
+            freshness,
         };
         if let Err(err) = self
             .authorize_tables(
@@ -206,6 +220,11 @@ impl GatewayApp {
         {
             return DynamoErrorMapper::to_http_response(&err, req_id);
         }
+
+        let _plane_permit = match preauth.handoff(plane_class) {
+            Ok(permit) => permit,
+            Err(rej) => return plane_rejection_response(rej, req_id),
+        };
 
         let is_write = auth_meta.access_mode.is_write();
         let app = Arc::clone(self);
@@ -388,12 +407,17 @@ mod tests {
     #[tokio::test]
     async fn serve_http_shutdown_bounds_stalled_keepalive_client() {
         let backend = MapCluster::<StubPort>::empty();
-        let adm = Arc::new(TableAdmissionController::new(16, 4 * 1024 * 1024, 0, 0, 5).unwrap());
+        let adm = Arc::new(TableAdmissionController::new(4 * 1024 * 1024, 0, 0, 5).unwrap());
+        let plane = PlaneIsolation::new(gateway_kit::PlaneIsolationLimits::default_for_max_active(
+            16,
+        ))
+        .unwrap();
         let app = GatewayApp::new(
             backend.clone(),
             backend.clone(),
             backend,
             adm,
+            plane,
             make_verifier(false, None),
             GatewayLimits::new(4096, Duration::from_secs(30)),
         );
@@ -434,12 +458,17 @@ mod tests {
     #[tokio::test]
     async fn serve_http_rejects_oversized_headers_with_431() {
         let backend = MapCluster::<StubPort>::empty();
-        let adm = Arc::new(TableAdmissionController::new(16, 4 * 1024 * 1024, 0, 0, 5).unwrap());
+        let adm = Arc::new(TableAdmissionController::new(4 * 1024 * 1024, 0, 0, 5).unwrap());
+        let plane = PlaneIsolation::new(gateway_kit::PlaneIsolationLimits::default_for_max_active(
+            16,
+        ))
+        .unwrap();
         let app = GatewayApp::new(
             backend.clone(),
             backend.clone(),
             backend,
             adm,
+            plane,
             make_verifier(false, None),
             GatewayLimits::new(4096, Duration::from_secs(30)),
         );

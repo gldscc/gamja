@@ -17,6 +17,7 @@ use gateway_kit::http::test_support::{
     static_key_authority,
 };
 use gateway_kit::http::{HttpServerConfig, PeerRole, serve_api_http, verified_peer};
+use gateway_kit::{PlaneIsolation, PlaneIsolationLimits};
 use http::{Method, Response, StatusCode};
 use http_body_util::Full;
 use parking_lot::Mutex;
@@ -79,7 +80,7 @@ async fn cluster_h2_listener_contract_and_id_vault_peer() {
         DataApiOptions {
             default_cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x44u8; 32]),
-            max_active_requests: 8,
+            plane: PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
             max_body_bytes: 64 * 1024,
             max_inflight_body_bytes: 1024 * 1024,
             body_read_timeout: Duration::from_secs(5),

@@ -4,6 +4,7 @@ mod async_destination;
 mod async_worker;
 mod handler;
 mod id_vault;
+pub(crate) mod plane;
 mod service;
 pub use async_worker::{AsyncWorkerConfig, AsyncWorkerPool};
 pub(crate) use handler::BODY_PERMIT_BYTES;
@@ -151,11 +152,18 @@ impl FunctionGatewayNode {
         let drain = Duration::from_secs(config.drain_timeout_seconds);
         let ready = Arc::new(AtomicBool::new(true));
         let metrics_source = Arc::clone(service.metrics());
+        let plane_metrics = Arc::clone(app.plane());
         let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
             config.metrics_bind,
             Arc::clone(&ready),
             pool,
-            Some(Arc::new(move || metrics_source.render_prometheus())),
+            Some(Arc::new(move || {
+                format!(
+                    "{}{}",
+                    metrics_source.render_prometheus(),
+                    plane_metrics.render_openmetrics()
+                )
+            })),
         )?;
         let async_workers = Some(AsyncWorkerPool::spawn(
             Arc::clone(&service),

@@ -27,6 +27,7 @@ use gamja_gw_rdb::{
         tx_token::encode_tx_token,
     },
 };
+use gateway_kit::{PlaneBudgetLimits, PlaneIsolation, PlaneIsolationLimits};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::{Body, Frame, SizeHint};
@@ -171,6 +172,25 @@ fn test_data_api_app_with_max_active(
     max_inflight_body_bytes: usize,
     body_read_timeout: Duration,
 ) -> Arc<RdsDataApiApp> {
+    let plane = PlaneIsolation::new(PlaneIsolationLimits {
+        preauth: PlaneBudgetLimits {
+            max_concurrent: max_active_requests,
+            rate_limit_rps: 0,
+            burst: 0,
+        },
+        control: PlaneBudgetLimits {
+            max_concurrent: max_active_requests,
+            rate_limit_rps: 0,
+            burst: 0,
+        },
+        data: PlaneBudgetLimits {
+            max_concurrent: max_active_requests,
+            rate_limit_rps: 0,
+            burst: 0,
+        },
+        concurrency_retry_after_secs: 1,
+    })
+    .expect("valid plane limits");
     RdsDataApiApp::new(
         Arc::new(NoopRdbPort),
         Arc::new(RdsDataVerifier::new("us-east-1", 300, None)),
@@ -178,7 +198,7 @@ fn test_data_api_app_with_max_active(
         DataApiOptions {
             default_cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x33u8; 32]),
-            max_active_requests,
+            plane,
             max_body_bytes,
             max_inflight_body_bytes,
             body_read_timeout,
@@ -287,11 +307,13 @@ async fn data_api_releases_budget_immediately_on_request_cancellation() {
     .expect("in-flight body should reserve budget");
     assert!(app.body_budget().in_use() > 0);
 
-    // While the in-flight request holds the sole permit, a concurrent request must be rejected.
+    // While the in-flight request holds the sole pre-auth permit, a concurrent request must be
+    // rejected with 429 Too Many Requests and Retry-After.
     let rejected = Arc::clone(&app)
         .handle_http_body(probe_admit_request())
         .await;
-    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(rejected.headers().contains_key(header::RETRY_AFTER));
 
     task.abort();
     let _ = task.await;
@@ -791,7 +813,7 @@ async fn data_api_checks_tx_token_ownership_before_secret_resolution() {
         DataApiOptions {
             default_cluster: "default".into(),
             tx_token_key: Zeroizing::new(tx_key),
-            max_active_requests: 8,
+            plane: PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
             max_body_bytes: 64 * 1024,
             max_inflight_body_bytes: 128 * 1024,
             body_read_timeout: Duration::from_secs(5),

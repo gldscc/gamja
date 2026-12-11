@@ -1,6 +1,6 @@
 use crate::{
-    EnvReader, check_distinct_port, default_agent_wait_secs, default_drain_secs,
-    default_metrics_bind,
+    EnvReader, PlaneIsolationLimits, PlaneIsolationLimitsWire, check_distinct_port,
+    default_agent_wait_secs, default_drain_secs, default_metrics_bind,
 };
 use model::{Error, Result, env};
 use serde::{Deserialize, Serialize};
@@ -214,6 +214,8 @@ pub struct BaseConfigWire {
     pub agent_wait_seconds: u64,
     #[serde(default)]
     pub bootstrap: Option<BootstrapSettings>,
+    #[serde(default)]
+    pub plane_isolation: Option<PlaneIsolationLimitsWire>,
 }
 
 impl BaseConfigWire {
@@ -225,6 +227,7 @@ impl BaseConfigWire {
             drain_timeout_seconds: self.drain_timeout_seconds,
             agent_wait_seconds: self.agent_wait_seconds,
             bootstrap: self.bootstrap,
+            plane_isolation: self.plane_isolation,
         }
     }
 }
@@ -244,6 +247,8 @@ pub struct BaseConfig {
     pub agent_wait_seconds: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<BootstrapSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_isolation: Option<PlaneIsolationLimitsWire>,
 }
 
 impl BaseConfig {
@@ -255,7 +260,16 @@ impl BaseConfig {
             drain_timeout_seconds: default_drain_secs(),
             agent_wait_seconds: default_agent_wait_secs(),
             bootstrap: None,
+            plane_isolation: None,
         }
+    }
+
+    /// Resolve effective two-phase CP/DP [`PlaneIsolationLimits`] for `max_active_requests`.
+    #[must_use]
+    pub fn effective_plane_isolation(&self, max_active_requests: usize) -> PlaneIsolationLimits {
+        self.plane_isolation
+            .unwrap_or_default()
+            .into_limits(max_active_requests)
     }
 
     /// Borrow these base fields as a read-only [`BaseView`].
@@ -285,17 +299,24 @@ impl BaseConfig {
         self.as_view().build_bootstrap_config(service_name)
     }
 
-    /// Apply shared gateway environment overrides (`bind`, metrics, drain/agent wait, bootstrap).
+    /// Apply shared gateway environment overrides (`bind`, metrics, drain/agent wait, bootstrap,
+    /// and `GAMJA_{PREAUTH,CP,DP}_*` plane isolation limits).
     pub fn apply_env<F>(&mut self, env: &EnvReader<F>, spec: &BaseSpec) -> Result<()>
     where
         F: Fn(&str) -> Option<String>,
     {
-        self.as_view_mut().apply_env(env, spec)
+        self.as_view_mut().apply_env(env, spec)?;
+        env.apply_plane_isolation(&mut self.plane_isolation)
     }
 
-    /// Validate shared drain timeout, distinct metrics port, and optional bootstrap config.
+    /// Validate shared drain timeout, distinct metrics port, optional bootstrap config, and
+    /// plane isolation limits.
     pub fn validate(&self, spec: &BaseSpec) -> Result<()> {
-        self.as_view().validate(spec)
+        self.as_view().validate(spec)?;
+        if let Some(wire) = self.plane_isolation {
+            wire.into_limits(8).validate(spec.invalid_limits_err)?;
+        }
+        Ok(())
     }
 }
 
@@ -318,6 +339,7 @@ impl BaseView<'_> {
             drain_timeout_seconds: self.drain_timeout_seconds,
             agent_wait_seconds: self.agent_wait_seconds,
             bootstrap: self.bootstrap.cloned(),
+            plane_isolation: None,
         }
     }
 

@@ -383,7 +383,7 @@ fn dispatch_http_applies_refreshed_schema_to_multi_partition_hits_and_encoding()
         seen_calls: Arc::clone(&seen_calls),
         refresh_calls: AtomicUsize::new(0),
     };
-    let admission = TableAdmissionController::new(1024, 16 * 1024 * 1024, 1000, 1000, 10).unwrap();
+    let admission = TableAdmissionController::new(16 * 1024 * 1024, 1000, 1000, 10).unwrap();
     let body = json!({
         "TableName": "vecs",
         "IndexName": "emb",

@@ -6,8 +6,8 @@ use function::{
     runtime::{SANDBOX_RSS_OVERHEAD_MIB, parse_internal_endpoint},
 };
 use gateway_kit::{
-    BaseSpec, BaseView, BaseViewMut, EnvReader, default_agent_wait_secs, default_connections,
-    load_env, read_config,
+    BaseSpec, BaseView, BaseViewMut, EnvReader, PlaneIsolationLimits, PlaneIsolationLimitsWire,
+    default_agent_wait_secs, default_connections, load_env, read_config,
 };
 use model::{Error, Result, env};
 use serde::Deserialize;
@@ -40,6 +40,7 @@ pub struct FunctionGatewayConfig {
     pub auth: auth::OriginAuthFileSettings,
     pub authz: gateway_kit::AuthzSettings,
     pub bootstrap: Option<BootstrapSettings>,
+    pub plane_isolation: Option<PlaneIsolationLimitsWire>,
     #[serde(skip)]
     agent_wait_seconds: u64,
     #[serde(skip)]
@@ -132,6 +133,7 @@ impl Default for FunctionGatewayConfig {
             auth: Default::default(),
             authz: Default::default(),
             bootstrap: None,
+            plane_isolation: None,
             agent_wait_seconds: default_agent_wait_secs(),
             config_dir: None,
         }
@@ -139,6 +141,14 @@ impl Default for FunctionGatewayConfig {
 }
 
 impl FunctionGatewayConfig {
+    /// Resolve effective two-phase CP/DP [`PlaneIsolationLimits`].
+    #[must_use]
+    pub fn effective_plane_isolation(&self) -> PlaneIsolationLimits {
+        self.plane_isolation
+            .unwrap_or_default()
+            .into_limits(self.max_active_requests)
+    }
+
     pub fn effective_async_workers(&self) -> usize {
         self.runtime
             .max_async_workers
@@ -232,6 +242,7 @@ impl FunctionGatewayConfig {
         );
         env.set_opt_str(env::ID_VAULT_URL, &mut self.id_vault_url);
         self.authz.apply_env(&env)?;
+        env.apply_plane_isolation(&mut self.plane_isolation)?;
         env.apply_edge_origin_env(
             &[env::PUBLIC_ORIGIN],
             &mut self.auth.public_origin,
@@ -314,6 +325,8 @@ impl FunctionGatewayConfig {
         if let Some(url) = &self.id_vault_url {
             gateway_kit::http::IdVaultStsClient::validate_endpoint(url)?;
         }
+        self.effective_plane_isolation()
+            .validate(BaseSpec::FUNCTION.invalid_limits_err)?;
         Ok(())
     }
 }

@@ -3,9 +3,10 @@
 use crate::error::SqsWireFormat;
 use contracts::sqs::{MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES};
 use gateway_kit::{
-    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, default_agent_wait_secs,
-    default_connections, default_drain_secs, default_metrics_bind, default_timeout_secs, load_env,
-    loopback_addr, read_config,
+    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, PlaneIsolationLimits,
+    PlaneIsolationLimitsWire, RuntimeLimits, default_agent_wait_secs, default_connections,
+    default_drain_secs, default_metrics_bind, default_timeout_secs, load_env, loopback_addr,
+    read_config,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,8 @@ pub struct SqsGatewayConfig {
     pub agent_wait_seconds: u64,
     #[serde(default = "default_clock_skew_secs")]
     pub max_clock_skew_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_isolation: Option<PlaneIsolationLimitsWire>,
 }
 
 impl Default for SqsGatewayConfig {
@@ -164,11 +167,19 @@ impl Default for SqsGatewayConfig {
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
             max_clock_skew_seconds: default_clock_skew_secs(),
+            plane_isolation: base.plane_isolation,
         }
     }
 }
 
 impl SqsGatewayConfig {
+    /// Resolve effective two-phase CP/DP [`PlaneIsolationLimits`].
+    #[must_use]
+    pub fn effective_plane_isolation(&self) -> PlaneIsolationLimits {
+        self.plane_isolation
+            .unwrap_or_default()
+            .into_limits(self.max_active_requests)
+    }
     pub fn base(&self) -> BaseView<'_> {
         BaseView {
             bind: self.bind,
@@ -259,6 +270,7 @@ impl SqsGatewayConfig {
             &mut self.body_read_timeout_seconds,
             "invalid GAMJA_SQS_BODY_READ_TIMEOUT_SECONDS",
         )?;
+        env.apply_plane_isolation(&mut self.plane_isolation)?;
         Ok(())
     }
 
@@ -290,6 +302,8 @@ impl SqsGatewayConfig {
                 BaseSpec::SQS.invalid_limits_err.into(),
             ));
         }
+        self.effective_plane_isolation()
+            .validate(BaseSpec::SQS.invalid_limits_err)?;
         self.runtime_limits()
             .validate(128, BaseSpec::SQS.invalid_limits_err)?;
         self.base().validate(&BaseSpec::SQS)

@@ -126,6 +126,7 @@ pub struct Fixture {
     origin: String,
     pub async_queue: Arc<dyn AsyncInvocationQueue>,
     pub service: Arc<GatewayService>,
+    pub app: Arc<FunctionGatewayApp>,
     s3_state: Arc<MockS3State>,
     authority: Arc<Authority>,
     client: HttpClient,
@@ -157,6 +158,10 @@ impl Fixture {
             None,
         )
         .await
+    }
+
+    pub async fn start_with_config(config: FunctionGatewayConfig) -> Self {
+        Self::start_with_caller(PassRole::Lambda, "root", None, &[], config, None).await
     }
 
     pub async fn start_with_custom_s3_endpoint(s3_resources: &[&str], s3_endpoint: String) -> Self {
@@ -301,7 +306,7 @@ impl Fixture {
         let task = tokio::spawn(serve_http(
             listener,
             fn_slot,
-            app,
+            Arc::clone(&app),
             8,
             Duration::from_secs(5),
             Duration::from_secs(5),
@@ -330,6 +335,7 @@ impl Fixture {
             cluster,
             async_queue,
             service,
+            app,
             s3_state,
             authority,
             client: HttpClient::new(Default::default()).unwrap(),
@@ -341,6 +347,14 @@ impl Fixture {
 
     pub fn authority(&self) -> &Arc<Authority> {
         &self.authority
+    }
+
+    pub fn table(&self) -> &Arc<MemTable> {
+        &self.table
+    }
+
+    pub fn access_key(&self) -> &str {
+        &self.key.access_key
     }
 
     pub fn take_workers(&mut self) -> Option<AsyncWorkerPool> {

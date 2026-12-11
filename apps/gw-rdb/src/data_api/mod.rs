@@ -7,6 +7,7 @@
 pub mod error;
 mod http_server;
 pub mod params;
+pub(crate) mod plane;
 mod result_cap;
 pub mod secret;
 pub mod tx_token;
@@ -23,17 +24,22 @@ use contracts::{
     iam_actions::rds_data as iam,
     rdb::{RdbPort, RdbSessionContext},
 };
-use error::{DataApiError, body_collect_error_response, to_http_error};
-use gateway_kit::http::{BodyByteBudget, request_id, with_request_id_span};
+use error::{DataApiError, body_collect_error_response, parse_json, to_http_error, to_json_vec};
+use gateway_kit::{
+    http::{BodyByteBudget, request_id, with_request_id_span},
+    plane::{PlaneIsolation, PreAuthPermit},
+};
 use http::{Method, Request, Response};
 use http_body_util::Full;
 use http_server::{collect_budgeted_body, ok_json_response};
 use hyper::body::{Body, Incoming};
 use params::{bind_parameters, rewrite_named_sql};
+use plane::{
+    classify_data_api_plane, data_api_plane_error, freshness_for_data_api_path,
+    plane_rejection_response,
+};
 use secret::{SecretResolver, resolve_and_verify_db_user, validate_secret_arn};
-use serde::Serialize;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::sync::Semaphore;
 use tx_token::{decode_tx_token, encode_tx_token};
 use types::{
     AwsField, BatchExecuteStatementRequest, BatchExecuteStatementResponse, BeginTransactionRequest,
@@ -46,7 +52,7 @@ use zeroize::Zeroizing;
 pub struct DataApiOptions {
     pub default_cluster: String,
     pub tx_token_key: Zeroizing<[u8; 32]>,
-    pub max_active_requests: usize,
+    pub plane: Arc<PlaneIsolation>,
     pub max_body_bytes: usize,
     pub max_inflight_body_bytes: usize,
     pub body_read_timeout: Duration,
@@ -60,7 +66,7 @@ pub struct RdsDataApiApp {
     secret_resolver: Option<Arc<dyn SecretResolver>>,
     default_cluster: String,
     tx_token_key: Zeroizing<[u8; 32]>,
-    active_limit: Arc<Semaphore>,
+    plane: Arc<PlaneIsolation>,
     body_budget: Arc<BodyByteBudget>,
     max_body_bytes: usize,
     body_read_timeout: Duration,
@@ -83,12 +89,16 @@ impl RdsDataApiApp {
             secret_resolver,
             default_cluster: options.default_cluster,
             tx_token_key: options.tx_token_key,
-            active_limit: Arc::new(Semaphore::new(options.max_active_requests.max(1))),
+            plane: options.plane,
             body_budget: Arc::new(BodyByteBudget::new(budget_limit)),
             max_body_bytes: options.max_body_bytes,
             body_read_timeout: options.body_read_timeout,
             request_timeout: options.request_timeout,
         })
+    }
+
+    pub fn plane(&self) -> &Arc<PlaneIsolation> {
+        &self.plane
     }
 
     pub fn body_budget(&self) -> &Arc<BodyByteBudget> {
@@ -123,11 +133,9 @@ impl RdsDataApiApp {
                 );
             }
 
-            let Ok(_permit) = self.active_limit.try_acquire() else {
-                return to_http_error(
-                    &DataApiError::bad_request("gateway active request limit reached"),
-                    &req_id,
-                );
+            let preauth = match self.plane.try_acquire_preauth() {
+                Ok(permit) => permit,
+                Err(rej) => return plane_rejection_response(rej, &req_id),
             };
 
             let body_bytes = match collect_budgeted_body(
@@ -156,26 +164,26 @@ impl RdsDataApiApp {
             let mut truncated = false;
             let result = match path {
                 "/Execute" => self
-                    .handle_execute(sig_req, body_bytes.as_bytes(), transport)
+                    .handle_execute(preauth, sig_req, body_bytes.as_bytes(), transport)
                     .await
                     .map(|out| {
                         truncated = out.truncated;
                         out.body
                     }),
                 "/BatchExecute" => {
-                    self.handle_batch_execute(sig_req, body_bytes.as_bytes(), transport)
+                    self.handle_batch_execute(preauth, sig_req, body_bytes.as_bytes(), transport)
                         .await
                 }
                 "/BeginTransaction" => {
-                    self.handle_begin_tx(sig_req, body_bytes.as_bytes(), transport)
+                    self.handle_begin_tx(preauth, sig_req, body_bytes.as_bytes(), transport)
                         .await
                 }
                 "/CommitTransaction" => {
-                    self.handle_commit_tx(sig_req, body_bytes.as_bytes(), transport)
+                    self.handle_commit_tx(preauth, sig_req, body_bytes.as_bytes(), transport)
                         .await
                 }
                 "/RollbackTransaction" => {
-                    self.handle_rollback_tx(sig_req, body_bytes.as_bytes(), transport)
+                    self.handle_rollback_tx(preauth, sig_req, body_bytes.as_bytes(), transport)
                         .await
                 }
                 _ => Err(DataApiError::not_found(format!(
@@ -200,6 +208,7 @@ impl RdsDataApiApp {
 
     async fn handle_execute(
         &self,
+        preauth: PreAuthPermit,
         sig_req: SigV4Request<'_>,
         body: &[u8],
         transport: gateway_kit::security::FrontDoorTransport,
@@ -210,14 +219,18 @@ impl RdsDataApiApp {
         let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
         let id = self
             .verifier
-            .verify_and_authorize(
+            .verify_and_authorize_with_freshness(
                 sig_req,
                 iam::EXECUTE_STATEMENT,
                 &resource_arn,
                 Some(secret_arn),
                 transport,
+                freshness_for_data_api_path("/Execute"),
             )
             .await?;
+        let _plane = preauth
+            .handoff(classify_data_api_plane("/Execute"))
+            .map_err(data_api_plane_error)?;
         let cap = result_cap::parse_result_cap_headers(sig_req.headers)?;
         let caller = TxCallerIdentity {
             principal: &id.principal,
@@ -261,6 +274,7 @@ impl RdsDataApiApp {
 
     async fn handle_batch_execute(
         &self,
+        preauth: PreAuthPermit,
         sig_req: SigV4Request<'_>,
         body: &[u8],
         transport: gateway_kit::security::FrontDoorTransport,
@@ -271,14 +285,18 @@ impl RdsDataApiApp {
         let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
         let id = self
             .verifier
-            .verify_and_authorize(
+            .verify_and_authorize_with_freshness(
                 sig_req,
                 iam::BATCH_EXECUTE_STATEMENT,
                 &resource_arn,
                 Some(secret_arn),
                 transport,
+                freshness_for_data_api_path("/BatchExecute"),
             )
             .await?;
+        let _plane = preauth
+            .handoff(classify_data_api_plane("/BatchExecute"))
+            .map_err(data_api_plane_error)?;
         let caller = TxCallerIdentity {
             principal: &id.principal,
             namespace: &id.namespace,
@@ -336,6 +354,7 @@ impl RdsDataApiApp {
 
     async fn handle_begin_tx(
         &self,
+        preauth: PreAuthPermit,
         sig_req: SigV4Request<'_>,
         body: &[u8],
         transport: gateway_kit::security::FrontDoorTransport,
@@ -346,14 +365,18 @@ impl RdsDataApiApp {
         let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
         let id = self
             .verifier
-            .verify_and_authorize(
+            .verify_and_authorize_with_freshness(
                 sig_req,
                 iam::BEGIN_TRANSACTION,
                 &resource_arn,
                 Some(secret_arn),
                 transport,
+                freshness_for_data_api_path("/BeginTransaction"),
             )
             .await?;
+        let _plane = preauth
+            .handoff(classify_data_api_plane("/BeginTransaction"))
+            .map_err(data_api_plane_error)?;
         let db_user = resolve_and_verify_db_user(
             self.secret_resolver.as_deref(),
             self.backend.as_ref(),
@@ -391,6 +414,7 @@ impl RdsDataApiApp {
 
     async fn handle_commit_tx(
         &self,
+        preauth: PreAuthPermit,
         sig_req: SigV4Request<'_>,
         body: &[u8],
         transport: gateway_kit::security::FrontDoorTransport,
@@ -406,14 +430,18 @@ impl RdsDataApiApp {
             .transpose()?;
         let id = self
             .verifier
-            .verify_and_authorize(
+            .verify_and_authorize_with_freshness(
                 sig_req,
                 iam::COMMIT_TRANSACTION,
                 &resource_arn,
                 secret_arn,
                 transport,
+                freshness_for_data_api_path("/CommitTransaction"),
             )
             .await?;
+        let _plane = preauth
+            .handoff(classify_data_api_plane("/CommitTransaction"))
+            .map_err(data_api_plane_error)?;
 
         let caller = TxCallerIdentity {
             principal: &id.principal,
@@ -436,6 +464,7 @@ impl RdsDataApiApp {
 
     async fn handle_rollback_tx(
         &self,
+        preauth: PreAuthPermit,
         sig_req: SigV4Request<'_>,
         body: &[u8],
         transport: gateway_kit::security::FrontDoorTransport,
@@ -451,14 +480,18 @@ impl RdsDataApiApp {
             .transpose()?;
         let id = self
             .verifier
-            .verify_and_authorize(
+            .verify_and_authorize_with_freshness(
                 sig_req,
                 iam::ROLLBACK_TRANSACTION,
                 &resource_arn,
                 secret_arn,
                 transport,
+                freshness_for_data_api_path("/RollbackTransaction"),
             )
             .await?;
+        let _plane = preauth
+            .handoff(classify_data_api_plane("/RollbackTransaction"))
+            .map_err(data_api_plane_error)?;
 
         let caller = TxCallerIdentity {
             principal: &id.principal,
@@ -526,18 +559,6 @@ fn build_session(
         search_path: vec![sch],
         ..Default::default()
     }
-}
-
-fn parse_json<T: for<'de> serde::Deserialize<'de>>(
-    bytes: &[u8],
-) -> std::result::Result<T, DataApiError> {
-    serde_json::from_slice(bytes)
-        .map_err(|e| DataApiError::bad_request(format!("invalid JSON request body: {e}")))
-}
-
-fn to_json_vec<T: Serialize>(value: &T) -> std::result::Result<Vec<u8>, DataApiError> {
-    serde_json::to_vec(value)
-        .map_err(|e| DataApiError::bad_request(format!("response serialization error: {e}")))
 }
 
 #[cfg(test)]

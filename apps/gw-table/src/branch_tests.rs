@@ -418,11 +418,16 @@ fn branch_context_validation_and_mapper_vector_isolation() {
         ),
         (1, 1)
     );
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(16),
+    )
+    .unwrap();
     let _app = GatewayApp::new(
         Arc::clone(&b) as _,
         Arc::clone(&b) as _,
         b,
         adm,
+        plane,
         make_verifier(false, None),
         GatewayLimits::new(1 << 20, Duration::from_secs(5)),
     );

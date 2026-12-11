@@ -651,11 +651,15 @@ async fn receive_budget_admits_before_backend_and_tracks_emitted_bytes() {
     backend.queues.lock().get_mut(&queue_key).unwrap().msgs = messages;
 
     let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, None).unwrap());
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(4),
+    )
+    .unwrap();
     let app = SqsGatewayApp::new(
         backend.clone(),
         verifier,
+        plane,
         SqsGatewayLimits {
-            max_active_requests: 4,
             max_body_bytes: 4096,
             max_inflight_body_bytes: 4096,
             max_inflight_response_bytes: MIN_INFLIGHT_RESPONSE_BYTES,
@@ -735,11 +739,15 @@ async fn dual_wire_json_and_query_xml_conformance_over_http() {
     let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
     let (authority, ak, sk) = make_sqs_test_authority().await;
     let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(32),
+    )
+    .unwrap();
     let app = SqsGatewayApp::new(
         backend,
         verifier,
+        plane,
         SqsGatewayLimits {
-            max_active_requests: 32,
             max_body_bytes: 4 * 1024 * 1024,
             max_inflight_body_bytes: 16 * 1024 * 1024,
             max_inflight_response_bytes: default_max_inflight_response_bytes(),
@@ -1089,9 +1097,12 @@ async fn wait_for_app_state(
     expected_permits: usize,
 ) {
     tokio::time::timeout(Duration::from_secs(2), async {
-        while app.inflight_body_bytes() != expected_inflight
-            || app.available_active_permits() != expected_permits
-        {
+        loop {
+            let preauth = app.plane().snapshot().preauth;
+            let avail = preauth.capacity.saturating_sub(preauth.inflight);
+            if app.inflight_body_bytes() == expected_inflight && avail == expected_permits as u64 {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -1104,11 +1115,15 @@ async fn pre_auth_slow_and_chunked_incomplete_bodies_timeout_and_release_resourc
     let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
     let (authority, ak, sk) = make_sqs_test_authority().await;
     let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(4),
+    )
+    .unwrap();
     let app = SqsGatewayApp::new(
         backend,
         verifier,
+        plane,
         SqsGatewayLimits {
-            max_active_requests: 4,
             max_body_bytes: 4096,
             max_inflight_body_bytes: 8192,
             max_inflight_response_bytes: default_max_inflight_response_bytes(),
@@ -1177,11 +1192,15 @@ async fn pre_auth_max_size_body_succeeds_and_oversized_rejected_without_leaking_
     let (authority, ak, sk) = make_sqs_test_authority().await;
     let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
     let max_body = 4096;
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(4),
+    )
+    .unwrap();
     let app = SqsGatewayApp::new(
         backend,
         verifier,
+        plane,
         SqsGatewayLimits {
-            max_active_requests: 4,
             max_body_bytes: max_body,
             max_inflight_body_bytes: 8192,
             max_inflight_response_bytes: default_max_inflight_response_bytes(),
@@ -1263,11 +1282,15 @@ async fn concurrent_aggregate_body_budget_enforces_ceiling_across_cancel_and_tim
     let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
     let (authority, ak, sk) = make_sqs_test_authority().await;
     let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(8),
+    )
+    .unwrap();
     let app = SqsGatewayApp::new(
         backend,
         verifier,
+        plane,
         SqsGatewayLimits {
-            max_active_requests: 8,
             max_body_bytes: 4096,
             max_inflight_body_bytes: 8192,
             max_inflight_response_bytes: default_max_inflight_response_bytes(),
@@ -1394,11 +1417,15 @@ async fn delete_message_batch_authorized_with_sqs_delete_message_only() {
         .unwrap();
 
     let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, Some(authority)).unwrap());
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(8),
+    )
+    .unwrap();
     let app = SqsGatewayApp::new(
         backend,
         verifier,
+        plane,
         SqsGatewayLimits {
-            max_active_requests: 8,
             max_body_bytes: 4096,
             max_inflight_body_bytes: 8192,
             max_inflight_response_bytes: default_max_inflight_response_bytes(),
