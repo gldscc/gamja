@@ -6024,6 +6024,7 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_core",
+ "serde_json",
  "sha2",
  "shlex 2.0.1",
  "signature",
