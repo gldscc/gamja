@@ -382,8 +382,7 @@ async fn page_enforces_limit_200_boundary_and_composite_pk_row_value_predicate()
         name: "composite_items".into(),
         kind: "BASE TABLE".into(),
     };
-    let cursor =
-        super::sql::encode_cursor(&[Value::String("t1".into()), Value::Int(5)]).unwrap();
+    let cursor = super::sql::encode_cursor(&[Value::String("t1".into()), Value::Int(5)]).unwrap();
     let _ = browser
         .page(&PageRequest {
             collection: comp,
