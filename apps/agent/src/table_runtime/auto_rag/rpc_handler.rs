@@ -160,6 +160,12 @@ impl AgentAutoRagRpc {
         Ok(rt)
     }
 
+    fn validate_policy_target(&self, policy: &AutoRagPolicy) -> Result<()> {
+        let name = TableName::parse(&policy.target_table)?;
+        self.table_target.get_table_schema_by_name(&name)?;
+        Ok(())
+    }
+
     fn refresh_matcher(&self, authority: &Arc<TableRuntime>) -> Result<Arc<PolicyMatcherSnapshot>> {
         let epoch = authority.auto_rag().policy_epoch();
         let policies = authority.auto_rag().list_policies_masked()?;
@@ -326,14 +332,24 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
             }
             AutoRagRpcReq::UpsertPolicy(policy) => {
                 let authority = self.authority_engine()?;
-                authority.auto_rag().upsert_policy(&policy)?;
+                if !self.table_router.owns_local_ddl() {
+                    self.validate_policy_target(&policy)?;
+                }
+                authority.upsert_auto_rag_policy(&policy)?;
                 self.refresh_matcher(&authority)?;
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::EnsureTableAndUpsertPolicy { table_id, policy } => {
+                if !self.table_router.owns_local_ddl() {
+                    return Err(Error::Conflict(
+                        "Auto-RAG target must be created with CreateTable on enrolled agents"
+                            .into(),
+                    ));
+                }
                 let authority = self.authority_engine()?;
                 let target_rt = self.table_router.engine_for_table(table_id)?;
                 target_rt.ensure_auto_rag_table(table_id, &policy)?;
+                self.validate_policy_target(&policy)?;
                 authority.upsert_auto_rag_policy(&policy)?;
                 self.refresh_matcher(&authority)?;
                 Ok(AutoRagRpcResp::Unit)

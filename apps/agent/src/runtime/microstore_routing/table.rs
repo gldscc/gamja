@@ -172,6 +172,10 @@ impl MicroStoreTableRouter {
         self
     }
 
+    pub(crate) fn owns_local_ddl(&self) -> bool {
+        self.table_ids.owns_local_ddl()
+    }
+
     /// Creates a user table from an id-less `spec`; the id comes from the router's
     /// [`TableIdAuthorityPort`] (#889). Enrolled agents fail closed: user DDL goes to the controller.
     pub fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
