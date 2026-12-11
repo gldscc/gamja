@@ -10,7 +10,7 @@ arc-swap.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control", "sqs", "rdb"] }
 erasure = { path = "../../crates/erasure" }
 filesystem = { path = "../../crates/filesystem" }
-gateway-kit = { path = "../../crates/gateway-kit" }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["http-mtls"] }
 metadata = { path = "../../crates/metadata" }
 model = { path = "../../crates/model" }
 objects = { path = "../../crates/objects" }

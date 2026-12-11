@@ -131,8 +131,7 @@ fn gw_function() -> PeerPrincipal {
 }
 
 async fn mint(svc: &IdVaultService) -> Result<ServiceStsCredentials> {
-    svc.sts
-        .assume_role_as_service(&gw_function(), LAMBDA_SERVICE_PRINCIPAL, assume_request())
+    svc.assume_role_as_service(&gw_function(), LAMBDA_SERVICE_PRINCIPAL, assume_request())
         .await
 }
 

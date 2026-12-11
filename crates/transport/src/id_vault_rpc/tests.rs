@@ -48,7 +48,10 @@ fn route_role_table_matches_peer_policies_for_every_role() {
             );
         }
     }
-    assert_eq!(admitted_peer_roles(), vec![PeerRole::GatewayFunction]);
+    assert_eq!(
+        admitted_peer_roles(),
+        vec![PeerRole::GatewayFunction, PeerRole::Agent]
+    );
 }
 
 #[test]
@@ -70,9 +73,10 @@ fn non_allowed_roles_and_anonymous_peers_are_denied_on_every_route() {
                 "{rpc:?} must deny {role}"
             );
         }
-        let ok = authorize(rpc.path(), Some(&peer(PeerRole::GatewayFunction))).unwrap();
+        let role = rpc.peer_roles()[0];
+        let ok = authorize(rpc.path(), Some(&peer(role))).unwrap();
         assert_eq!(ok.rpc(), rpc);
-        assert_eq!(ok.caller().role, PeerRole::GatewayFunction);
+        assert_eq!(ok.caller().role, role);
     }
     let unknown = format!("{PATH_PREFIX}sts/unknown");
     assert!(is_rpc_path(&unknown));
@@ -84,9 +88,13 @@ fn non_allowed_roles_and_anonymous_peers_are_denied_on_every_route() {
 }
 
 #[test]
-fn only_gateway_function_has_a_service_principal() {
+fn only_service_peer_roles_have_a_service_principal() {
     for role in ALL_ROLES {
-        let expected = (role == PeerRole::GatewayFunction).then_some(LAMBDA_SERVICE_PRINCIPAL);
+        let expected = match role {
+            PeerRole::GatewayFunction => Some(LAMBDA_SERVICE_PRINCIPAL),
+            PeerRole::Agent => Some(BEDROCK_SERVICE_PRINCIPAL),
+            _ => None,
+        };
         assert_eq!(service_principal(role), expected);
     }
 }
@@ -121,6 +129,63 @@ impl IdVaultRpcHandler for Recorder {
         self.revoked.lock().push(request.access_key_id);
         Ok(())
     }
+
+    async fn resolve_service_secret(
+        &self,
+        _caller: &PeerPrincipal,
+        _request: ResolveServiceSecretRequest,
+    ) -> Result<ResolvedServiceSecret> {
+        Ok(ResolvedServiceSecret {
+            value: zeroize::Zeroizing::new(b"test-key".to_vec()),
+        })
+    }
+
+    async fn import_auto_rag_secret(
+        &self,
+        _caller: &PeerPrincipal,
+        _request: ImportAutoRagSecretRequest,
+    ) -> Result<ImportedAutoRagSecret> {
+        Ok(ImportedAutoRagSecret {
+            secret_arn: "secret-arn".into(),
+            role_arn: "role-arn".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn agent_rpc_dtos_round_trip_with_redacted_debug() {
+    let handler = Recorder::default();
+    let request = ImportAutoRagSecretRequest {
+        account_id: "root".into(),
+        policy_id: "docs".into(),
+        api_key: "test-key".into(),
+    };
+    assert!(!format!("{request:?}").contains("test-key"));
+    let rpc = authorize(
+        IdVaultRpc::ImportAutoRagSecret.path(),
+        Some(&peer(PeerRole::Agent)),
+    )
+    .unwrap();
+    let (status, body) = dispatch(&handler, &rpc, &serde_json::to_vec(&request).unwrap()).await;
+    assert_eq!(status, 200);
+    let imported: ImportedAutoRagSecret = serde_json::from_slice(&body).unwrap();
+    assert_eq!(imported.secret_arn, "secret-arn");
+    let request = ResolveServiceSecretRequest {
+        account_id: "root".into(),
+        role_arn: imported.role_arn,
+        secret_arn: imported.secret_arn,
+        service: Service::AutoRag,
+    };
+    let rpc = authorize(
+        IdVaultRpc::ResolveServiceSecret.path(),
+        Some(&peer(PeerRole::Agent)),
+    )
+    .unwrap();
+    let (status, body) = dispatch(&handler, &rpc, &serde_json::to_vec(&request).unwrap()).await;
+    assert_eq!(status, 200);
+    let resolved: ResolvedServiceSecret = serde_json::from_slice(&body).unwrap();
+    assert_eq!(resolved.value.as_slice(), b"test-key");
+    assert!(!format!("{resolved:?}").contains("test-key"));
 }
 
 fn sample_credentials() -> ServiceStsCredentials {

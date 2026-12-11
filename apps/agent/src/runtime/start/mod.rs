@@ -35,6 +35,12 @@ impl AgentNode {
         prebound_listener: Option<PreboundListener>,
     ) -> Result<Self> {
         let mut storage = storage::open_storage_plane(&config)?;
+        let id_vault_client = config
+            .network
+            .id_vault_url
+            .as_deref()
+            .map(|url| gateway_kit::http::IdVaultStsClient::new(url, storage.cluster_tls.clone()))
+            .transpose()?;
         let (data, mux_services) = services::init_data_services(&config, &storage)?;
         let (repl_shield, mux_services) =
             services::init_replication_and_shield(&config, &storage, &data, mux_services)?;
@@ -60,6 +66,7 @@ impl AgentNode {
                 microstore: storage.microstore_router,
                 catalog: Some(data.catalog),
                 root_files: storage.root_files,
+                id_vault_client,
                 block_admin: data.block_admin,
                 block_router: data.block_router,
                 table_router: Some(data.table_router),

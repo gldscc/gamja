@@ -68,6 +68,7 @@ impl AgentConfig {
             "invalid GAMJA_AGENT_BIND",
         )?;
         env.set_opt_str("GAMJA_AGENT_ADVERTISE", &mut self.network.advertise_addr);
+        env.set_opt_str(env::ID_VAULT_URL, &mut self.network.id_vault_url);
         env.set_metrics_bind(&mut self.network.metrics_bind)?;
         env.set_parsed(
             "GAMJA_HEARTBEAT_INTERVAL_MS",

@@ -77,8 +77,7 @@ where
             ));
         }
     };
-    let (status, body) =
-        id_vault_rpc::dispatch(svc.sts.as_ref(), &authorized, &collected.clone_bytes()).await;
+    let (status, body) = id_vault_rpc::dispatch(svc, &authorized, &collected.clone_bytes()).await;
     drop(collected);
     reply(status, body)
 }

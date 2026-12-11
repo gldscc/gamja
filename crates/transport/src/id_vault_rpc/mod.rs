@@ -15,7 +15,11 @@ mod server;
 mod wire;
 
 pub use server::{IdVaultRpcHandler, dispatch};
-pub use wire::{AssumeRoleAsServiceRequest, RevokeStsCredentialRequest, ServiceStsCredentials};
+pub use wire::{
+    AssumeRoleAsServiceRequest, ImportAutoRagSecretRequest, ImportedAutoRagSecret,
+    ResolveServiceSecretRequest, ResolvedServiceSecret, RevokeStsCredentialRequest, Service,
+    ServiceStsCredentials,
+};
 
 use model::{Error, Result};
 use pki::{PeerPrincipal, PeerRole};
@@ -25,6 +29,9 @@ pub const PATH_PREFIX: &str = "/v1/internal/id-vault/";
 pub const PATH_STS_ASSUME_ROLE_AS_SERVICE: &str =
     "/v1/internal/id-vault/sts/assume-role-as-service";
 pub const PATH_STS_REVOKE_CREDENTIAL: &str = "/v1/internal/id-vault/sts/revoke-credential";
+pub const PATH_RESOLVE_SERVICE_SECRET: &str =
+    "/v1/internal/id-vault/auto-rag/resolve-service-secret";
+pub const PATH_IMPORT_AUTO_RAG_SECRET: &str = "/v1/internal/id-vault/auto-rag/import-secret";
 
 /// Upper bound for one peer RPC request body.
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -33,8 +40,11 @@ pub const MAX_RESPONSE_BYTES: usize = 16 * 1024;
 
 /// AWS service principal that execution roles trust for `gw-function` sessions.
 pub const LAMBDA_SERVICE_PRINCIPAL: &str = "lambda.amazonaws.com";
+/// AWS service principal trusted by Auto-RAG execution roles.
+pub const BEDROCK_SERVICE_PRINCIPAL: &str = "bedrock.amazonaws.com";
 
 const ROLES_GATEWAY_FUNCTION: &[PeerRole] = &[PeerRole::GatewayFunction];
+const ROLES_AGENT: &[PeerRole] = &[PeerRole::Agent];
 
 /// Exhaustive id-vault peer RPC route-role table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,15 +53,26 @@ pub enum IdVaultRpc {
     AssumeRoleAsService,
     /// Revoke an STS session minted by [`Self::AssumeRoleAsService`].
     RevokeStsCredential,
+    /// Resolve one secret under the Auto-RAG execution role, without minting credentials.
+    ResolveServiceSecret,
+    /// One-way migration of a legacy Auto-RAG embedding key.
+    ImportAutoRagSecret,
 }
 
 impl IdVaultRpc {
-    pub const ALL: [Self; 2] = [Self::AssumeRoleAsService, Self::RevokeStsCredential];
+    pub const ALL: [Self; 4] = [
+        Self::AssumeRoleAsService,
+        Self::RevokeStsCredential,
+        Self::ResolveServiceSecret,
+        Self::ImportAutoRagSecret,
+    ];
 
     pub const fn path(self) -> &'static str {
         match self {
             Self::AssumeRoleAsService => PATH_STS_ASSUME_ROLE_AS_SERVICE,
             Self::RevokeStsCredential => PATH_STS_REVOKE_CREDENTIAL,
+            Self::ResolveServiceSecret => PATH_RESOLVE_SERVICE_SECRET,
+            Self::ImportAutoRagSecret => PATH_IMPORT_AUTO_RAG_SECRET,
         }
     }
 
@@ -60,6 +81,7 @@ impl IdVaultRpc {
     pub const fn peer_roles(self) -> &'static [PeerRole] {
         match self {
             Self::AssumeRoleAsService | Self::RevokeStsCredential => ROLES_GATEWAY_FUNCTION,
+            Self::ResolveServiceSecret | Self::ImportAutoRagSecret => ROLES_AGENT,
         }
     }
 
@@ -84,11 +106,12 @@ pub fn admitted_peer_roles() -> Vec<PeerRole> {
     roles
 }
 
-/// Service principal a calling peer role assumes roles as. Only roles listed here may mint
-/// service sessions; the caller never chooses its own service principal.
+/// Service principal of a calling peer. RPC admission, not this mapping, determines which
+/// operations the peer may invoke; Agent is never admitted to the STS routes.
 pub const fn service_principal(role: PeerRole) -> Option<&'static str> {
     match role {
         PeerRole::GatewayFunction => Some(LAMBDA_SERVICE_PRINCIPAL),
+        PeerRole::Agent => Some(BEDROCK_SERVICE_PRINCIPAL),
         _ => None,
     }
 }
