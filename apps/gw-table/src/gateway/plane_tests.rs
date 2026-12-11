@@ -239,6 +239,18 @@ struct GatedControlPlane {
 }
 
 impl TableControlPlane for GatedControlPlane {
+    fn region(&self) -> &str {
+        self.cluster.region()
+    }
+
+    fn update_table_schema(
+        &self,
+        name: &str,
+        update: &contracts::table::TableSchemaUpdate,
+    ) -> Result<DescribeTableReply, DynamoError> {
+        self.cluster.update_table_schema(name, update)
+    }
+
     fn create_table(&self, req: &CreateTableRequest) -> Result<CreateTableReply, DynamoError> {
         self.cluster.create_table(req)
     }

@@ -22,6 +22,7 @@ pub(crate) const fn classify_table_plane(op: TargetOp) -> PlaneClass {
         | TargetOp::DescribeTable
         | TargetOp::ListTables
         | TargetOp::DeleteTable
+        | TargetOp::UpdateTable
         | TargetOp::CompactVectors => PlaneClass::Control,
         TargetOp::PutItem
         | TargetOp::GetItem
@@ -45,9 +46,10 @@ pub(crate) const fn classify_table_plane(op: TargetOp) -> PlaneClass {
 #[must_use]
 pub(crate) const fn freshness_for_table_op(op: TargetOp) -> VerificationFreshness {
     match op {
-        TargetOp::CreateTable | TargetOp::DeleteTable | TargetOp::CompactVectors => {
-            VerificationFreshness::LiveControlPlane
-        }
+        TargetOp::CreateTable
+        | TargetOp::DeleteTable
+        | TargetOp::UpdateTable
+        | TargetOp::CompactVectors => VerificationFreshness::LiveControlPlane,
         _ => VerificationFreshness::CachedDataPlane,
     }
 }
@@ -77,6 +79,7 @@ mod tests {
         for op in [
             TargetOp::CreateTable,
             TargetOp::DeleteTable,
+            TargetOp::UpdateTable,
             TargetOp::CompactVectors,
         ] {
             assert_eq!(classify_table_plane(op), PlaneClass::Control);
