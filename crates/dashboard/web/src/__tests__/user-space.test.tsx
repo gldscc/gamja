@@ -5,7 +5,13 @@ import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { parseSharePosix, ShareActionDialogs } from '@/components/user/files/ShareActionDialogs';
 import * as api from '@/lib/api';
-import type { FileListResponse, Locale, RegistryManifestDetail } from '@/lib/types';
+import type {
+  BranchRef,
+  FileListResponse,
+  Locale,
+  RegistryManifestDetail,
+  TableOverviewView,
+} from '@/lib/types';
 import { computeSourceFingerprint, hashRange, resumableUpload } from '@/lib/upload';
 import { BucketsView } from '@/views/user/BucketsView';
 import { CredentialsView } from '@/views/user/CredentialsView';
@@ -33,6 +39,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     presignUserObject: vi.fn(),
     getUserTables: vi.fn(),
     getUserEndpoints: vi.fn(),
+    listUserBranches: vi.fn().mockResolvedValue([]),
     queryUserTableItems: vi.fn(),
     putUserTableItem: vi.fn(),
     updateUserTableItem: vi.fn(),
@@ -1492,5 +1499,303 @@ spec:
       'storageClassName: gamja-block # placeholder: storage_class not reported',
     );
     expect(copiedPvc).toContain('storage: 10Gi # placeholder: capacity_bytes not reported');
+  });
+});
+
+describe('UserTablesView query mode synchronization', () => {
+  const SECOND_TABLE: TableOverviewView = {
+    ...SAMPLE_TABLE,
+    table_id: 2,
+    name: 'accounts_kv',
+    partition_key: { name: 'account_id', kind: 'String' },
+    sort_key: null,
+  };
+
+  const FEATURE_BRANCH: BranchRef = {
+    branch_id: 'exp/rag-v2',
+    parent_branch: 'main',
+    scope: { kind: 'table', target: SAMPLE_TABLE.name },
+    base_generation: 2,
+    base_timestamp_ms: 1_700_000_000_000,
+    created_at_ms: 1_700_000_000_000,
+    overlay_key_count: 1,
+    status: 'active',
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.getUserTables).mockResolvedValue({
+      tables: [SAMPLE_TABLE, SECOND_TABLE],
+      can_create: true,
+    });
+    vi.mocked(api.getUserEndpoints).mockResolvedValue({ table: 'https://table.gamja.local' });
+    vi.mocked(api.listUserBranches).mockResolvedValue([FEATURE_BRANCH]);
+    vi.mocked(api.queryUserTableItems).mockImplementation(async (table, query, _csrf, options) => ({
+      items: [
+        table === SECOND_TABLE.name
+          ? {
+              account_id: `${query.mode}:${query.pk ?? 'all'}`,
+              branch: options?.branchName ?? 'main',
+            }
+          : {
+              pk: `${query.mode}:${query.pk ?? 'all'}`,
+              sk: query.sk ?? 'none',
+              branch: options?.branchName ?? 'main',
+              as_of: options?.asOfMs ?? null,
+            },
+      ],
+      count: 1,
+      next_cursor: null,
+    }));
+  });
+
+  async function selectItemMode(user: ReturnType<typeof userEvent.setup>, label: 'Scan' | 'Query' | 'GetItem') {
+    await user.click(screen.getByRole('combobox', { name: 'Item query mode' }));
+    await user.click(await screen.findByRole('option', { name: label }));
+  }
+
+  it('resets displayed mode and key inputs to Scan on automatic reload when switching tables or reopening a table', async () => {
+    const user = userEvent.setup();
+    const { rerender } = wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName={SAMPLE_TABLE.name}
+        onSelectTableName={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('scan:all / none')).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Item query mode' })).toHaveTextContent('Scan');
+
+    // Execute a Query with pk and sk on the first table.
+    await selectItemMode(user, 'Query');
+    fireEvent.change(screen.getByPlaceholderText('pk value'), { target: { value: 'doc#1' } });
+    fireEvent.change(screen.getByPlaceholderText('sk (optional)'), { target: { value: 'v1' } });
+    await user.click(screen.getByRole('button', { name: 'Run' }));
+    expect(await screen.findByText('query:doc#1 / v1')).toBeInTheDocument();
+    expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+      SAMPLE_TABLE.name,
+      { mode: 'query', limit: 100, pk: 'doc#1', sk: 'v1' },
+      'csrf-user',
+      undefined,
+    );
+
+    // Switch to a second table: automatic reload dispatches Scan and the form resets to Scan with empty keys.
+    rerender(
+      <TooltipProvider>
+        <NotificationProvider>
+          <UserTablesView
+            csrfToken="csrf-user"
+            locale="en"
+            selectedTableName={SECOND_TABLE.name}
+            onSelectTableName={vi.fn()}
+          />
+        </NotificationProvider>
+      </TooltipProvider>,
+    );
+
+    expect(await screen.findByText('scan:all')).toBeInTheDocument();
+    expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+      SECOND_TABLE.name,
+      { mode: 'scan', limit: 100 },
+      'csrf-user',
+      undefined,
+    );
+    expect(screen.getByRole('combobox', { name: 'Item query mode' })).toHaveTextContent('Scan');
+    expect(screen.queryByPlaceholderText('account_id value')).not.toBeInTheDocument();
+
+    // Selecting GetItem on the second table starts with an empty key input (no leaked pk from the first table).
+    await selectItemMode(user, 'GetItem');
+    const accountPkInput = screen.getByPlaceholderText('account_id value');
+    expect(accountPkInput).toHaveValue('');
+    fireEvent.change(accountPkInput, { target: { value: 'acct#9' } });
+
+    // Even an unsubmitted GetItem draft resets cleanly on table list navigation + reopen.
+    rerender(
+      <TooltipProvider>
+        <NotificationProvider>
+          <UserTablesView
+            csrfToken="csrf-user"
+            locale="en"
+            selectedTableName={null}
+            onSelectTableName={vi.fn()}
+          />
+        </NotificationProvider>
+      </TooltipProvider>,
+    );
+    expect(await screen.findByText(SECOND_TABLE.name)).toBeInTheDocument();
+
+    rerender(
+      <TooltipProvider>
+        <NotificationProvider>
+          <UserTablesView
+            csrfToken="csrf-user"
+            locale="en"
+            selectedTableName={SECOND_TABLE.name}
+            onSelectTableName={vi.fn()}
+          />
+        </NotificationProvider>
+      </TooltipProvider>,
+    );
+    expect(await screen.findByText('scan:all')).toBeInTheDocument();
+    expect(screen.getByRole('combobox', { name: 'Item query mode' })).toHaveTextContent('Scan');
+    await selectItemMode(user, 'Query');
+    expect(screen.getByPlaceholderText('account_id value')).toHaveValue('');
+  });
+
+  it('resets displayed mode and key inputs to Scan on automatic reload when switching branch or As-Of timestamp', async () => {
+    const user = userEvent.setup();
+    wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName={SAMPLE_TABLE.name}
+        onSelectTableName={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('scan:all / none')).toBeInTheDocument();
+
+    // Execute GetItem on main branch.
+    await selectItemMode(user, 'GetItem');
+    fireEvent.change(screen.getByPlaceholderText('pk value'), { target: { value: 'doc#7' } });
+    fireEvent.change(screen.getByPlaceholderText('sk (optional)'), { target: { value: 'v2' } });
+    await user.click(screen.getByRole('button', { name: 'Run' }));
+    expect(await screen.findByText('get:doc#7 / v2')).toBeInTheDocument();
+    expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+      SAMPLE_TABLE.name,
+      { mode: 'get', limit: 100, pk: 'doc#7', sk: 'v2' },
+      'csrf-user',
+      undefined,
+    );
+
+    // Switch branch: automatic reload dispatches Scan on exp/rag-v2 and resets the form to Scan.
+    await user.click(screen.getByRole('combobox', { name: 'Select branch' }));
+    await user.click(await screen.findByRole('option', { name: FEATURE_BRANCH.branch_id }));
+
+    expect(await screen.findByText('scan:all / none')).toBeInTheDocument();
+    expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+      SAMPLE_TABLE.name,
+      { mode: 'scan', limit: 100 },
+      'csrf-user',
+      { branchName: FEATURE_BRANCH.branch_id },
+    );
+    expect(screen.getByRole('combobox', { name: 'Item query mode' })).toHaveTextContent('Scan');
+    expect(screen.queryByPlaceholderText('pk value')).not.toBeInTheDocument();
+
+    // Re-opening Query starts with cleared inputs, and changing As-Of also keeps form synchronized with Scan.
+    await selectItemMode(user, 'Query');
+    expect(screen.getByPlaceholderText('pk value')).toHaveValue('');
+    expect(screen.getByPlaceholderText('sk (optional)')).toHaveValue('');
+    fireEvent.change(screen.getByPlaceholderText('pk value'), { target: { value: 'doc#8' } });
+
+    fireEvent.change(screen.getByLabelText('As-Of timestamp ms'), {
+      target: { value: '1700000000500' },
+    });
+    await waitFor(() =>
+      expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+        SAMPLE_TABLE.name,
+        { mode: 'scan', limit: 100 },
+        'csrf-user',
+        { branchName: FEATURE_BRANCH.branch_id, asOfMs: 1700000000500 },
+      ),
+    );
+    expect(screen.getByRole('combobox', { name: 'Item query mode' })).toHaveTextContent('Scan');
+    expect(screen.queryByPlaceholderText('pk value')).not.toBeInTheDocument();
+    await selectItemMode(user, 'GetItem');
+    expect(screen.getByPlaceholderText('pk value')).toHaveValue('');
+  });
+
+  it('preserves manual Scan, Query, and GetItem execution including sort-key-less tables and tab switches', async () => {
+    const user = userEvent.setup();
+    const { rerender } = wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName={SAMPLE_TABLE.name}
+        onSelectTableName={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('scan:all / none')).toBeInTheDocument();
+
+    // Manual Query trims whitespace and normalizes displayed inputs to the executed query.
+    await selectItemMode(user, 'Query');
+    fireEvent.change(screen.getByPlaceholderText('pk value'), { target: { value: '  doc#1  ' } });
+    fireEvent.change(screen.getByPlaceholderText('sk (optional)'), { target: { value: '  v1  ' } });
+    await user.click(screen.getByRole('button', { name: 'Run' }));
+    expect(await screen.findByText('query:doc#1 / v1')).toBeInTheDocument();
+    expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+      SAMPLE_TABLE.name,
+      { mode: 'query', limit: 100, pk: 'doc#1', sk: 'v1' },
+      'csrf-user',
+      undefined,
+    );
+    expect(screen.getByPlaceholderText('pk value')).toHaveValue('doc#1');
+    expect(screen.getByPlaceholderText('sk (optional)')).toHaveValue('v1');
+
+    // Switching tabs and returning to Items retains the active submitted Query mode and inputs.
+    await user.click(screen.getByRole('tab', { name: 'Vector & Hybrid' }));
+    await user.click(screen.getByRole('tab', { name: 'Items' }));
+    expect(screen.getByRole('combobox', { name: 'Item query mode' })).toHaveTextContent('Query');
+    expect(screen.getByPlaceholderText('pk value')).toHaveValue('doc#1');
+    expect(screen.getByPlaceholderText('sk (optional)')).toHaveValue('v1');
+    expect(screen.getByText('query:doc#1 / v1')).toBeInTheDocument();
+
+    // Manual GetItem executes with pk and sk.
+    await selectItemMode(user, 'GetItem');
+    fireEvent.change(screen.getByPlaceholderText('pk value'), { target: { value: 'doc#2' } });
+    fireEvent.change(screen.getByPlaceholderText('sk (optional)'), { target: { value: 'v9' } });
+    await user.click(screen.getByRole('button', { name: 'Run' }));
+    expect(await screen.findByText('get:doc#2 / v9')).toBeInTheDocument();
+    expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+      SAMPLE_TABLE.name,
+      { mode: 'get', limit: 100, pk: 'doc#2', sk: 'v9' },
+      'csrf-user',
+      undefined,
+    );
+
+    // Manual Scan omits pk/sk and clears prior key inputs.
+    await selectItemMode(user, 'Scan');
+    await user.click(screen.getByRole('button', { name: 'Run' }));
+    expect(await screen.findByText('scan:all / none')).toBeInTheDocument();
+    expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+      SAMPLE_TABLE.name,
+      { mode: 'scan', limit: 100 },
+      'csrf-user',
+      undefined,
+    );
+    await selectItemMode(user, 'Query');
+    expect(screen.getByPlaceholderText('pk value')).toHaveValue('');
+    expect(screen.getByPlaceholderText('sk (optional)')).toHaveValue('');
+
+    // Table without sort_key renders only pk input and omits sk from GetItem payload.
+    rerender(
+      <TooltipProvider>
+        <NotificationProvider>
+          <UserTablesView
+            csrfToken="csrf-user"
+            locale="en"
+            selectedTableName={SECOND_TABLE.name}
+            onSelectTableName={vi.fn()}
+          />
+        </NotificationProvider>
+      </TooltipProvider>,
+    );
+    expect(await screen.findByText('scan:all')).toBeInTheDocument();
+    await selectItemMode(user, 'GetItem');
+    expect(screen.queryByPlaceholderText(/optional/i)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText('account_id value'), {
+      target: { value: 'acct#42' },
+    });
+    await user.click(screen.getByRole('button', { name: 'Run' }));
+    expect(await screen.findByText('get:acct#42')).toBeInTheDocument();
+    expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+      SECOND_TABLE.name,
+      { mode: 'get', limit: 100, pk: 'acct#42' },
+      'csrf-user',
+      undefined,
+    );
   });
 });

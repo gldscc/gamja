@@ -5,7 +5,10 @@ import type { PropsWithChildren } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import { TableItemsPanel } from '@/components/user/tables/TableItemsPanel';
+import {
+  INITIAL_TABLE_ITEMS_QUERY,
+  TableItemsPanel,
+} from '@/components/user/tables/TableItemsPanel';
 import { VectorHybridWorkbench } from '@/components/user/tables/VectorHybridWorkbench';
 import { VectorSdkSnippets } from '@/components/user/tables/VectorResultsPanel';
 import * as api from '@/lib/api';
@@ -43,12 +46,7 @@ function ItemsPanel({ table }: { table: TableOverviewView }) {
       itemsLoading={false}
       itemsError={null}
       itemsUpdatedAt={null}
-      itemMode="scan"
-      onItemModeChange={vi.fn()}
-      queryPk=""
-      onQueryPkChange={vi.fn()}
-      querySk=""
-      onQuerySkChange={vi.fn()}
+      submittedQuery={INITIAL_TABLE_ITEMS_QUERY}
       itemNavigation={{
         page: 1,
         hasNext: false,
