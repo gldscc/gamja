@@ -47,6 +47,9 @@ use std::{
 };
 use tokio::sync::Notify;
 
+#[path = "support/esm_tables.rs"]
+mod esm_tables;
+
 #[path = "esm_integration/schedule.rs"]
 mod schedule;
 

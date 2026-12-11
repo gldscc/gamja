@@ -372,13 +372,17 @@ async fn acquire(
 #[derive(Clone, Copy)]
 enum Interruption {
     AfterClaim,
+    LostClaimAck,
     AfterSend,
     FailedSend,
     Expired,
 }
 
 async fn recover_pending(interruption: Interruption) {
-    let (tables, store, _, _, _) = setup();
+    let dir = tempfile::tempdir().unwrap();
+    let lose_next_put_ack = Arc::new(AtomicBool::new(false));
+    let tables = esm_tables::ShardedEsmTables::open(dir.path(), lose_next_put_ack.clone());
+    let store = PlatformFunctionMetadataStore::new(tables.client()).unwrap();
     seed_function(&store, "scheduled").await;
     let (tx, mut invocations) = mpsc::unbounded_channel();
     let queue = Arc::new(ScheduleTestQueue::new(tx));
@@ -400,6 +404,20 @@ async fn recover_pending(interruption: Interruption) {
     let cancel = tokio_util::sync::CancellationToken::new();
 
     match interruption {
+        Interruption::LostClaimAck => {
+            lose_next_put_ack.store(true, Ordering::SeqCst);
+            let poller = ScheduleEventSourcePoller::with_clock(
+                service.clone(),
+                "first".into(),
+                clock.clone(),
+            );
+            let outcome = poller.poll_once(&mapping, &cancel).await;
+            assert!(matches!(
+                outcome,
+                PollOutcome::Error { processing_result }
+                    if processing_result.contains("schedule claim acknowledgement lost")
+            ));
+        }
         Interruption::AfterClaim | Interruption::Expired => {
             assert!(
                 store
@@ -437,8 +455,7 @@ async fn recover_pending(interruption: Interruption) {
     } else {
         assert!(invocations.try_recv().is_err());
     }
-    drop(service);
-    drop(store);
+    drop((service, store));
 
     let expired = matches!(interruption, Interruption::Expired);
     let resumed = slot
@@ -448,8 +465,8 @@ async fn recover_pending(interruption: Interruption) {
             LEASE_MS
         };
     clock.set(resumed);
-    let reopened =
-        PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(tables)).unwrap();
+    let tables = esm_tables::ShardedEsmTables::open(dir.path(), Arc::default());
+    let reopened = PlatformFunctionMetadataStore::new(tables.client()).unwrap();
     let successor = acquire(&reopened, uuid, "successor", resumed).await;
     let EventSource::Schedule(config) = &successor.source else {
         panic!("expected schedule");
@@ -457,7 +474,7 @@ async fn recover_pending(interruption: Interruption) {
     assert_eq!(config.last_fired_ms, slot);
     let restarted = schedule_service(reopened, RuntimePolicyConfig::default(), queue.clone());
     let poller =
-        ScheduleEventSourcePoller::with_clock(restarted.clone(), "successor".into(), clock);
+        ScheduleEventSourcePoller::with_clock(restarted.clone(), "successor".into(), clock.clone());
     let outcome = poller.poll_once(&successor, &cancel).await;
     if expired {
         assert!(matches!(outcome, PollOutcome::Idle));
@@ -480,19 +497,37 @@ async fn recover_pending(interruption: Interruption) {
     assert_eq!(queue.accepted.lock().len(), usize::from(!expired));
     assert!(invocations.try_recv().is_err());
 
-    if expired {
-        assert!(matches!(
-            poller.poll_once(&successor, &cancel).await,
-            PollOutcome::Processed { .. }
-        ));
-        let latest = slot + (resumed - slot) / MINUTE_MS * MINUTE_MS;
-        received(&mut invocations, uuid, latest).await;
-    }
+    let next = if expired {
+        slot + (resumed - slot) / MINUTE_MS * MINUTE_MS
+    } else {
+        slot + MINUTE_MS
+    };
+    clock.set(resumed.max(next));
+    let successor = acquire(restarted.metadata(), uuid, "successor", clock.now_ms()).await;
+    assert!(matches!(
+        poller.poll_once(&successor, &cancel).await,
+        PollOutcome::Processed { .. }
+    ));
+    received(&mut invocations, uuid, next).await;
+    let updated = restarted
+        .metadata()
+        .get_event_source_mapping(NS, uuid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(updated.source, EventSource::Schedule(config) if config.last_fired_ms == next)
+    );
 }
 
 #[tokio::test]
 async fn successor_delivers_a_claim_that_never_reached_the_queue() {
     recover_pending(Interruption::AfterClaim).await;
+}
+
+#[tokio::test]
+async fn successor_delivers_once_after_the_atomic_claim_acknowledgement_is_lost() {
+    recover_pending(Interruption::LostClaimAck).await;
 }
 
 #[tokio::test]

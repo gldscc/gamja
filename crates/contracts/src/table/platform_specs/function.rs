@@ -135,17 +135,6 @@ pub fn function_event_source_mapping_claims_spec() -> EnsurePlatformTableSpec {
     )
 }
 
-pub fn function_schedule_dispatches_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Function,
-        "_gamja.function.schedule_dispatches",
-        ("namespace", AttributeType::String),
-        Some(("uuid", AttributeType::String)),
-        Vec::new(),
-        None,
-    )
-}
-
 pub fn function_policies_spec() -> EnsurePlatformTableSpec {
     spec(
         PlatformService::Function,
@@ -179,6 +168,5 @@ pub fn function_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
         function_event_source_mapping_claims_spec(),
         function_policies_spec(),
         function_invocations_spec(),
-        function_schedule_dispatches_spec(),
     ]
 }

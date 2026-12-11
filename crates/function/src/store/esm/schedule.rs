@@ -1,6 +1,6 @@
 //! Atomic schedule checkpoint and pending dispatch persistence.
 
-use super::{EsmRow, PlatformFunctionMetadataStore, retry_item_lock};
+use super::{EsmRow, PlatformFunctionMetadataStore};
 use crate::{
     FunctionResult,
     esm::{
@@ -9,7 +9,6 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use contracts::table::{DeleteItemReq, ReturnValues, TransactWriteAction, TransactWriteReq};
 
 fn holds_schedule_lease(row: &EsmRow, owner: &str, now_ms: u64) -> bool {
     row.row.record.state == EventSourceMappingState::Enabled
@@ -42,6 +41,7 @@ impl ScheduleSlotStore for PlatformFunctionMetadataStore {
             };
             if !holds_schedule_lease(&old, &owner, pending.claimed_at_ms)
                 || old.row.record.revision_id != revision
+                || old.pending_schedule.is_some()
             {
                 return Ok(false);
             }
@@ -55,27 +55,9 @@ impl ScheduleSlotStore for PlatformFunctionMetadataStore {
                 return Ok(false);
             }
             current.last_fired_ms = pending.slot_ms;
-            let dispatches = &store.schedule_dispatches;
-            let req = TransactWriteReq {
-                client_request_token: None,
-                items: vec![
-                    TransactWriteAction::Put {
-                        table_id: store.event_source_mappings.id,
-                        item: store.esm_item(&old.row.record, &old.lease)?,
-                        condition: Some(old.row.cas(&revision)),
-                    },
-                    TransactWriteAction::Put {
-                        table_id: dispatches.id,
-                        item: dispatches.item(
-                            dispatches.key(&namespace, &uuid),
-                            &pending,
-                            &pending.slot_ms.to_string(),
-                        )?,
-                        condition: Some(dispatches.existence(false)),
-                    },
-                ],
-            };
-            retry_item_lock(|| store.client.tables().transact_write(&req))
+            old.pending_schedule = Some(pending);
+            // One conditional PutItem commits both the checkpoint and dispatch.
+            store.put_esm_row(&old)
         })
         .await
     }
@@ -92,20 +74,14 @@ impl ScheduleSlotStore for PlatformFunctionMetadataStore {
             owner.to_owned(),
         );
         self.blocking(move |store| {
-            let dispatches = &store.schedule_dispatches;
-            let Some(pending) = dispatches.read::<PendingScheduleDispatch>(
-                &store.client,
-                dispatches.key(&namespace, &uuid),
-            )?
-            else {
+            let Some(row) = store.read_esm_row(&namespace, &uuid)? else {
                 return Ok(None);
             };
-            let leased = store.read_esm_row(&namespace, &uuid)?.is_some_and(|row| {
-                holds_schedule_lease(&row, &owner, now_ms)
-                    && matches!(row.row.record.source, EventSource::Schedule(schedule)
-                        if schedule.last_fired_ms == pending.record.slot_ms)
-            });
-            Ok(leased.then_some(pending.record))
+            Ok(if holds_schedule_lease(&row, &owner, now_ms) {
+                row.pending_schedule
+            } else {
+                None
+            })
         })
         .await
     }
@@ -117,23 +93,16 @@ impl ScheduleSlotStore for PlatformFunctionMetadataStore {
     ) -> FunctionResult<bool> {
         let (namespace, uuid) = (mapping.namespace.clone(), mapping.uuid.clone());
         self.blocking(move |store| {
-            let dispatches = &store.schedule_dispatches;
-            let key = dispatches.key(&namespace, &uuid);
-            let Some(pending) =
-                dispatches.read::<PendingScheduleDispatch>(&store.client, key.clone())?
-            else {
-                return Ok(false);
-            };
-            if pending.record.slot_ms != slot_ms {
-                return Ok(false);
-            }
-            let req = DeleteItemReq {
-                table_id: dispatches.id,
-                key,
-                condition: Some(pending.cas(&slot_ms.to_string())),
-                return_values: ReturnValues::None,
-            };
-            retry_item_lock(|| store.client.tables().delete_item(&req))
+            store.retry(|| {
+                let Some(mut row) = store.read_esm_row(&namespace, &uuid)? else {
+                    return Ok(Some(false));
+                };
+                if row.pending_schedule.as_ref().map(|pending| pending.slot_ms) != Some(slot_ms) {
+                    return Ok(Some(false));
+                }
+                row.pending_schedule = None;
+                Ok(store.put_esm_row(&row)?.then_some(true))
+            })
         })
         .await
     }

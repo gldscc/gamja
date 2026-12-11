@@ -30,8 +30,7 @@ pub use function::{
     function_alias_target_key_from_payload, function_alias_target_range, function_aliases_spec,
     function_event_invoke_configs_spec, function_event_source_mapping_claims_spec,
     function_event_source_mappings_spec, function_functions_spec, function_invocations_spec,
-    function_platform_table_specs, function_policies_spec, function_schedule_dispatches_spec,
-    function_versions_spec,
+    function_platform_table_specs, function_policies_spec, function_versions_spec,
 };
 pub use kvstore::{
     KVSTORE_CLUSTERS_TABLE, KVSTORE_DATA_TABLE, KVSTORE_PUBSUB_TABLE, kvstore_clusters_spec,

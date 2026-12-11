@@ -10,7 +10,7 @@ use contracts::table::{
         function_aliases_spec, function_event_invoke_configs_spec,
         function_event_source_mapping_claims_spec, function_event_source_mappings_spec,
         function_functions_spec, function_invocations_spec, function_policies_spec,
-        function_schedule_dispatches_spec, function_versions_spec,
+        function_versions_spec,
     },
 };
 
@@ -42,7 +42,6 @@ pub struct PlatformFunctionMetadataStore {
     pub(super) event_source_mapping_claims: RowTable,
     pub(super) policies: RowTable,
     pub(super) invocations_table_id: TableId,
-    pub(super) schedule_dispatches: RowTable,
     pub(super) invocation_write_gate: Arc<InFlightBlockingGate>,
 }
 
@@ -64,7 +63,6 @@ impl PlatformFunctionMetadataStore {
             invocations_table_id: client
                 .ensure_table(&function_invocations_spec())
                 .map_err(service_error)?,
-            schedule_dispatches: open(function_schedule_dispatches_spec())?,
             invocation_write_gate: Arc::new(InFlightBlockingGate::default()),
             client,
         })

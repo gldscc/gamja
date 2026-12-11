@@ -120,7 +120,7 @@ pub struct PendingScheduleDispatch {
 /// Schedule dispatch persistence under the current ESM lease.
 #[async_trait]
 pub trait ScheduleSlotStore: Send + Sync {
-    /// Advance the checkpoint and create the pending row in one conditional transaction.
+    /// Advance the checkpoint and persist the pending dispatch in one conditional row write.
     async fn claim_schedule_slot(
         &self,
         mapping: &EventSourceMappingRecord,
@@ -135,7 +135,7 @@ pub trait ScheduleSlotStore: Send + Sync {
         now_ms: u64,
     ) -> FunctionResult<Option<PendingScheduleDispatch>>;
 
-    /// Delete this exact dispatch. Another owner may already have completed it.
+    /// Clear this exact dispatch. Another owner may already have completed it.
     async fn complete_schedule_dispatch(
         &self,
         mapping: &EventSourceMappingRecord,
