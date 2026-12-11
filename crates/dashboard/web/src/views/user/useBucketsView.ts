@@ -84,7 +84,7 @@ export function useBucketsView({
       setBuckets(list);
       setBucketsError(null);
       setBucketsUpdatedAt(Date.now());
-      setS3Endpoint(cat.s3_endpoint ?? null);
+      setS3Endpoint(cat.endpoint ?? null);
       if (usageRes.ok) setUsage(usageRes.value);
       setUsageError(usageRes.ok ? null : usageRes.error);
       onBucketsLoaded?.(list);

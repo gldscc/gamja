@@ -203,12 +203,21 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
 
   it('1. BucketsView: Quota/ILM summary, Copy modal, Presigned URL modal, S3 CLI snippet copy', async () => {
     const user = userEvent.setup();
-    vi.mocked(api.getCatalog).mockResolvedValue({
-      buckets: ['ml-data'],
-      prefixes: [],
-      objects: [{ key: 'weights.bin', size: 1024, modified_unix_seconds: 1_700_000_000, version: 'v1' }],
-      s3_endpoint: 'https://s3.gamja.local',
-    });
+    vi.mocked(api.getCatalog).mockImplementation(async (params) =>
+      params?.bucket
+        ? {
+            prefixes: [],
+            objects: [
+              {
+                key: 'weights.bin',
+                size: 1024,
+                modified_unix_seconds: 1_700_000_000,
+                version: 'v1',
+              },
+            ],
+          }
+        : { buckets: ['ml-data'], endpoint: 'https://s3.gamja.local' },
+    );
     vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
     vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
     vi.mocked(api.getBucketQuotaIlmSummary).mockResolvedValue({

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
+import { getCatalog } from '@/lib/api';
 import type {
   AdminOpExecuteReply,
   AdminOpPreviewReply,
@@ -43,6 +44,7 @@ import type {
   TableClusterTelemetry,
   TableOverviewView,
   UnquarantineReply,
+  UserCatalogResponse,
 } from '@/lib/types';
 import wireContracts from './rust_wire_contracts.json';
 
@@ -127,6 +129,14 @@ const outboxEventRecord =
   wireContracts.outbox_event_record satisfies JsonWireShape<OutboxEventRecord>;
 const snapshot = wireContracts.snapshot satisfies JsonWireShape<Snapshot>;
 
+// The catalog handler (apps/console/src/console_http/catalog.rs) emits inline JSON rather than
+// a serde DTO. Mirror its inventory responses here, including the no-catalog envelope.
+const bucketInventoryFixtures = [
+  { buckets: ['ml-data'], endpoint: 'https://s3.gamja.local' },
+  { buckets: ['ml-data'], endpoint: null },
+  { buckets: [], objects: [], next_cursor: null },
+] satisfies JsonWireShape<UserCatalogResponse>[];
+
 const NODE_STATES: readonly NodeState[] = [
   'active',
   'degraded',
@@ -186,6 +196,26 @@ const CANDIDATE_STATES: readonly CandidateState[] = [
 const STORAGE_SPACE_KINDS: readonly StorageSpaceKind[] = ['bucket', 'share', 'registry'];
 
 describe('Rust <-> TypeScript Serde Wire-Contract Parity', () => {
+  it('preserves the catalog inventory endpoint wire field, including null and absent values', async () => {
+    expectTypeOf<UserCatalogResponse>().not.toHaveProperty('s3_endpoint');
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    try {
+      for (const fixture of bucketInventoryFixtures) {
+        fetchMock.mockResolvedValueOnce(Response.json(fixture));
+        const inventory = await getCatalog();
+        expect(inventory).toStrictEqual(fixture);
+        expect(inventory.endpoint).toBe(fixture.endpoint);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(bucketInventoryFixtures.length);
+      expect(fetchMock).toHaveBeenLastCalledWith(
+        '/console/api/user/catalog',
+        expect.not.objectContaining({ method: 'POST' }),
+      );
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
   it('verifies ClusterView / ClusterSnapshot and AgentCardView nested wire invariants', () => {
     expect(clusterView.mode).toBe('cluster');
     expect(clusterView.cluster_id).toBe('prod-seoul-01');

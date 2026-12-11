@@ -77,9 +77,7 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
 
     vi.mocked(api.getCatalog).mockResolvedValue({
       buckets: bucketNames,
-      prefixes: [],
-      objects: [],
-      s3_endpoint: 'https://s3.gamja.local',
+      endpoint: 'https://s3.gamja.local',
     });
     vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
 
@@ -108,6 +106,74 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
 
     await user.click(screen.getByRole('button', { name: 'bucket-05' }));
     expect(onSelectBucket).toHaveBeenCalledWith('bucket-05');
+  });
+
+  it('displays the inventory endpoint and CLI snippet, then clears them on an unconfigured endpoint', async () => {
+    const user = userEvent.setup();
+    const configuredEndpoint = 'https://s3.gamja.local';
+    let endpoint: string | null = configuredEndpoint;
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
+    vi.mocked(api.getCatalog).mockImplementation(async (params) =>
+      params?.bucket
+        ? {
+            prefixes: [],
+            objects: [{ key: 'README.md', size: 128, modified_unix_seconds: 1_700_000_000 }],
+            next_cursor: null,
+          }
+        : { buckets: ['ml-data'], endpoint },
+    );
+
+    function Harness() {
+      const [bucket, setBucket] = React.useState<string | null>(null);
+      return (
+        <BucketsView
+          csrfToken="csrf-user"
+          locale="en"
+          selectedBucket={bucket}
+          onSelectBucket={setBucket}
+        />
+      );
+    }
+
+    wrap(<Harness />);
+
+    expect(await screen.findByText(configuredEndpoint)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'ml-data' }));
+    expect(await screen.findByText('README.md')).toBeInTheDocument();
+    const command = `aws --endpoint-url '${configuredEndpoint}' s3 ls 's3://ml-data/'`;
+    expect(await screen.findByText(command)).toBeInTheDocument();
+    expect(screen.getByText('S3 CLI Connection')).toBeInTheDocument();
+
+    // A successful inventory refresh with null must clear the previous endpoint.
+    endpoint = null;
+    await user.click(screen.getByRole('button', { name: 'All buckets' }));
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    const endpointCard = screen.getByText('S3 Endpoint').parentElement!;
+    expect(await within(endpointCard).findByText('-')).toBeInTheDocument();
+    expect(screen.queryByText(configuredEndpoint)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'ml-data' }));
+    expect(await screen.findByText('README.md')).toBeInTheDocument();
+    expect(screen.queryByText('S3 CLI Connection')).not.toBeInTheDocument();
+    expect(screen.queryByText(command)).not.toBeInTheDocument();
+  });
+
+  it('shows no endpoint when the catalog service is absent', async () => {
+    vi.mocked(api.getCatalog).mockResolvedValue({ buckets: [], objects: [], next_cursor: null });
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
+
+    wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket={null}
+        onSelectBucket={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('No accessible buckets found.')).toBeInTheDocument();
+    const endpointCard = screen.getByText('S3 Endpoint').parentElement!;
+    expect(within(endpointCard).getByText('-')).toBeInTheDocument();
   });
 
   it('keeps the list page to buckets and opens Mount on the bucket Projections tab', async () => {
