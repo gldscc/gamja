@@ -22,6 +22,7 @@ use std::{
     sync::{Arc, atomic::AtomicU64},
 };
 use types::MAX_PENDING_BUCKETS;
+use volume::budget::WriteCost;
 
 /// `P2` 60-second `_gamja_ops` rollup aggregator & downsampler backed by a shard's `volume::Store`
 /// (`b"\x82ops/{1m,5m,1h}/..."`) with non-blocking fallback to `TelemetryRingBuffer`.
@@ -53,10 +54,17 @@ impl TelemetryRollupStore {
         }
     }
 
-    pub(super) fn checkpoint_batch_limit(&self) -> usize {
+    pub(super) fn rollup_batch_limit(&self, item: WriteCost, overhead: WriteCost) -> usize {
+        let limit = self.store.limits().write_limit();
         16usize
-            .min(self.store.limits().max_write_operations.saturating_sub(3))
+            .min(limit.operations.saturating_sub(overhead.operations) / item.operations)
+            .min(limit.bytes.saturating_sub(overhead.bytes) / item.bytes)
             .max(1)
+    }
+
+    pub(super) fn merge_batch_limit(&self) -> usize {
+        // Both paths use the same bound; replay also charges checkpoint get/put.
+        self.rollup_batch_limit(downsample::merge_cost(), downsample::rollup_cost(2, 1))
     }
 
     /// Cumulative number of spilled ring records rejected due to corrupt or unknown envelopes.

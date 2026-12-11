@@ -2,11 +2,13 @@
 
 use super::{
     DownsampleReport, RollupBucket, RollupResolution, TelemetryRollupStore, encode_rollup_key,
-    types::{decode_bucket, encode_bucket, is_expired},
+    types::{
+        MAX_ENCODED_BUCKET_BYTES, MAX_METRIC_NAME_BYTES, decode_bucket, encode_bucket, is_expired,
+    },
 };
 use model::{Error, Result};
 use std::collections::BTreeSet;
-use volume::fault::is_transient;
+use volume::{Transaction, budget::WriteCost, fault::is_transient};
 
 /// Durable per-parent accumulators of pruned source children, stored outside
 /// `{1m,5m,1h}/` and updated atomically in the same Store transaction that
@@ -56,57 +58,214 @@ fn decode_checked_bucket(
     Ok(bucket)
 }
 
-/// Recompute a parent bucket `(target, target_ts, metric)` inside an atomic
-/// Store transaction as `pruned_base ⊕ merge(all live source children)`.
-/// Every committed source child is either still live in `source` or already
-/// folded into `pruned_base` at the same committed version, so parent
-/// aggregates never lose pruned children and never double-count.
-fn recompute_parent_tx(
-    tx: &mut volume::Transaction<'_>,
+/// A fixed-size fan-in window. A materialized parent always has a durable
+/// pruned base (possibly empty), established before any child mutation.
+#[derive(Clone, Copy)]
+struct Window<'a> {
     source: RollupResolution,
     target: RollupResolution,
-    target_ts: u64,
-    metric: &str,
-) -> Result<bool> {
-    let mut parent = match encode_pruned_key(target, target_ts, metric)
-        .map(|key| tx.get(&key))
-        .transpose()?
-        .flatten()
-    {
-        Some(bytes) => Some(decode_checked_bucket(
-            bytes.as_slice(),
-            target,
-            target_ts,
-            metric,
-        )?),
-        None => None,
-    };
+    start: u64,
+    metric: &'a str,
+}
 
-    let slots = target.bucket_ms() / source.bucket_ms();
-    for slot in 0..slots {
-        let child_ts = target_ts + slot * source.bucket_ms();
-        let child_key = encode_rollup_key(source, child_ts, metric);
-        if let Some(child_bytes) = tx.get(&child_key)? {
-            let child = decode_checked_bucket(child_bytes.as_slice(), source, child_ts, metric)?;
-            match &mut parent {
-                Some(acc) => acc.merge(&child),
-                None => {
-                    parent = Some(RollupBucket {
-                        resolution: target,
-                        bucket_start_ms: target_ts,
-                        ..child
-                    });
-                }
-            }
+impl<'a> Window<'a> {
+    fn for_child(source: RollupResolution, ts: u64, metric: &'a str) -> Option<Self> {
+        let target = parent_resolution(source)?;
+        Some(Self {
+            source,
+            target,
+            start: target.align_ts(ts),
+            metric,
+        })
+    }
+
+    fn parent_key(self) -> Vec<u8> {
+        encode_rollup_key(self.target, self.start, self.metric)
+    }
+
+    fn base_key(self) -> Result<Vec<u8>> {
+        encode_pruned_key(self.target, self.start, self.metric)
+            .ok_or_else(|| Error::corruption("invalid telemetry parent resolution"))
+    }
+
+    fn normalize(self, child: RollupBucket) -> RollupBucket {
+        RollupBucket {
+            resolution: self.target,
+            bucket_start_ms: self.start,
+            ..child
         }
     }
 
-    let Some(parent) = parent else {
-        return Ok(false);
-    };
-    let target_key = encode_rollup_key(target, target_ts, metric);
-    tx.put_if_changed(&target_key, &encode_bucket(&parent)?)?;
-    Ok(true)
+    fn empty_base(self) -> RollupBucket {
+        RollupBucket {
+            metric: self.metric.to_owned(),
+            resolution: self.target,
+            bucket_start_ms: self.start,
+            count: 0,
+            sum: 0,
+            min: u64::MAX,
+            max: 0,
+            last: 0,
+            last_observed_at_ms: self.start,
+        }
+    }
+
+    fn read_children(self, tx: &mut Transaction<'_>) -> Result<Option<RollupBucket>> {
+        let mut live: Option<RollupBucket> = None;
+        for slot in 0..slots(self.source, self.target) {
+            let Some(ts) = self
+                .start
+                .checked_add(slot as u64 * self.source.bucket_ms())
+            else {
+                // The final partial window cannot contain an unrepresentable slot.
+                break;
+            };
+            let key = encode_rollup_key(self.source, ts, self.metric);
+            if let Some(bytes) = tx.get(&key)? {
+                let child = decode_checked_bucket(bytes.as_slice(), self.source, ts, self.metric)?;
+                match &mut live {
+                    Some(acc) => acc.merge(&child),
+                    None => live = Some(self.normalize(child)),
+                }
+            }
+        }
+        Ok(live)
+    }
+
+    /// Establish the accounting baseline for pre-accounting parents before
+    /// changing their live children. Subtract only the surviving contribution
+    /// from additive fields. Extrema and last are idempotent under merge:
+    /// retaining the historical envelope preserves known observations even
+    /// when their individual source rows are no longer present.
+    ///
+    /// Counts/sums are already saturating; a stale parent may be smaller than
+    /// its live children, and no deleted information can be reconstructed
+    /// beyond what its persisted summary still contains.
+    fn load_base(
+        self,
+        tx: &mut Transaction<'_>,
+        live: impl FnOnce(&mut Transaction<'_>) -> Result<Option<RollupBucket>>,
+    ) -> Result<Option<RollupBucket>> {
+        let key = self.base_key()?;
+        if let Some(bytes) = tx.get(&key)? {
+            return decode_checked_bucket(bytes.as_slice(), self.target, self.start, self.metric)
+                .map(Some);
+        }
+        let Some(bytes) = tx.get(&self.parent_key())? else {
+            return Ok(None);
+        };
+        let mut base =
+            decode_checked_bucket(bytes.as_slice(), self.target, self.start, self.metric)?;
+        if let Some(children) = live(tx)? {
+            base.count = base.count.saturating_sub(children.count);
+            base.sum = base.sum.saturating_sub(children.sum);
+        }
+        tx.put(&key, &encode_bucket(&base)?)?;
+        Ok(Some(base))
+    }
+
+    fn prepare_child_change(self, tx: &mut Transaction<'_>) -> Result<()> {
+        self.load_base(tx, |tx| self.read_children(tx))?;
+        Ok(())
+    }
+
+    fn write_parent(
+        self,
+        tx: &mut Transaction<'_>,
+        mut base: RollupBucket,
+        live: Option<RollupBucket>,
+    ) -> Result<()> {
+        // A 5m write is itself a child mutation at the hourly tier.
+        if let Some(upper) = Self::for_child(self.target, self.start, self.metric) {
+            upper.prepare_child_change(tx)?;
+        }
+        if let Some(children) = live {
+            base.merge(&children);
+        }
+        tx.put_if_changed(&self.parent_key(), &encode_bucket(&base)?)
+    }
+
+    fn recompute(self, tx: &mut Transaction<'_>) -> Result<bool> {
+        let live = self.read_children(tx)?;
+        let base = match self.load_base(tx, |_| Ok(live.clone()))? {
+            Some(base) => base,
+            None if live.is_some() => {
+                // Persist even an empty base with the new parent. Its
+                // presence distinguishes initialized parents from historical
+                // summaries, including across restarts and concurrent handles.
+                let base = self.empty_base();
+                tx.put(&self.base_key()?, &encode_bucket(&base)?)?;
+                base
+            }
+            None => return Ok(false),
+        };
+        self.write_parent(tx, base, live)?;
+        Ok(true)
+    }
+}
+
+/// Called by both direct flush and ring replay before merging a child.
+pub(super) fn prepare_parent_for_child_write(
+    tx: &mut Transaction<'_>,
+    bucket: &RollupBucket,
+) -> Result<()> {
+    if let Some(window) =
+        Window::for_child(bucket.resolution, bucket.bucket_start_ms, &bucket.metric)
+    {
+        window.prepare_child_change(tx)?;
+    }
+    Ok(())
+}
+
+// Transaction::get and delete charge key bytes, put charges key + value.
+// Use a worst-case valid metric and encoded value to bound logical bytes.
+pub(super) fn rollup_cost(operations: usize, puts: usize) -> WriteCost {
+    let key_bytes = PRUNED_5M_PREFIX.len() + 9 + MAX_METRIC_NAME_BYTES;
+    WriteCost {
+        operations,
+        bytes: operations * key_bytes + puts * MAX_ENCODED_BUCKET_BYTES,
+    }
+}
+
+fn slots(source: RollupResolution, target: RollupResolution) -> usize {
+    (target.bucket_ms() / source.bucket_ms()) as usize
+}
+
+fn base_init_cost(source: RollupResolution) -> WriteCost {
+    parent_resolution(source).map_or(WriteCost::default(), |target| {
+        // Base get, historical parent get, child gets, base put.
+        rollup_cost(3 + slots(source, target), 1)
+    })
+}
+
+pub(super) fn merge_cost() -> WriteCost {
+    // Before the direct/replayed minute get + put, initialize its parent.
+    base_init_cost(RollupResolution::OneMinute) + rollup_cost(2, 1)
+}
+
+fn recompute_cost(source: RollupResolution, target: RollupResolution) -> WriteCost {
+    // Child gets, base get, historical parent get, base put, parent put,
+    // plus initialization of the next tier before changing its child.
+    rollup_cost(slots(source, target) + 4, 2) + base_init_cost(target)
+}
+
+fn prune_cost(source: RollupResolution) -> WriteCost {
+    // Source get/delete, own base get/delete (for materialized parents).
+    let own = rollup_cost(
+        if source == RollupResolution::OneMinute {
+            2
+        } else {
+            4
+        },
+        0,
+    );
+    parent_resolution(source).map_or(own, |target| {
+        // Initialize base before deletion, fold it with one put, read the
+        // remaining children, put the parent and initialize its upper tier.
+        own + base_init_cost(source)
+            + rollup_cost(slots(source, target) + 2, 2)
+            + base_init_cost(target)
+    })
 }
 
 impl TelemetryRollupStore {
@@ -122,12 +281,10 @@ impl TelemetryRollupStore {
             return Ok(report);
         }
 
-        let batch_limit = self.checkpoint_batch_limit();
         let Some(w5) = self.aggregate_resolution(
             RollupResolution::OneMinute,
             RollupResolution::FiveMinutes,
             now_ms,
-            batch_limit,
         )?
         else {
             return Ok(report);
@@ -138,7 +295,6 @@ impl TelemetryRollupStore {
             RollupResolution::FiveMinutes,
             RollupResolution::OneHour,
             now_ms,
-            batch_limit,
         )?
         else {
             return Ok(report);
@@ -150,11 +306,9 @@ impl TelemetryRollupStore {
             hook();
         }
 
-        report.pruned_1m =
-            self.prune_resolution(RollupResolution::OneMinute, now_ms, batch_limit)?;
-        report.pruned_5m =
-            self.prune_resolution(RollupResolution::FiveMinutes, now_ms, batch_limit)?;
-        report.pruned_1h = self.prune_resolution(RollupResolution::OneHour, now_ms, batch_limit)?;
+        report.pruned_1m = self.prune_resolution(RollupResolution::OneMinute, now_ms)?;
+        report.pruned_5m = self.prune_resolution(RollupResolution::FiveMinutes, now_ms)?;
+        report.pruned_1h = self.prune_resolution(RollupResolution::OneHour, now_ms)?;
         Ok(report)
     }
 
@@ -164,8 +318,9 @@ impl TelemetryRollupStore {
         source: RollupResolution,
         target: RollupResolution,
         now_ms: u64,
-        batch_limit: usize,
     ) -> Result<Option<usize>> {
+        let batch_limit =
+            self.rollup_batch_limit(recompute_cost(source, target), WriteCost::default());
         let mut written = 0usize;
         let mut batch: Vec<(u64, String)> = Vec::with_capacity(batch_limit);
         let mut emit_window = |target_ts: u64, metrics: BTreeSet<String>| -> Result<()> {
@@ -225,7 +380,13 @@ impl TelemetryRollupStore {
         self.write_rollup_tx(|tx| {
             count = 0;
             for (target_ts, metric) in targets {
-                if recompute_parent_tx(tx, source, target, *target_ts, metric)? {
+                let window = Window {
+                    source,
+                    target,
+                    start: *target_ts,
+                    metric,
+                };
+                if window.recompute(tx)? {
                     count += 1;
                 }
             }
@@ -234,19 +395,12 @@ impl TelemetryRollupStore {
         Ok(count)
     }
 
-    fn prune_resolution(
-        &self,
-        resolution: RollupResolution,
-        now_ms: u64,
-        batch_limit: usize,
-    ) -> Result<usize> {
+    fn prune_resolution(&self, resolution: RollupResolution, now_ms: u64) -> Result<usize> {
         let Some(cutoff_ms) = now_ms.checked_sub(resolution.ttl_ms()) else {
             return Ok(0);
         };
-        // Each pruned row performs up to 4 KV writes (delete source, delete own
-        // pruned base, update parent pruned base, update parent bucket).
-        let prune_batch_limit = (batch_limit / 4).max(1);
-        let parent = parent_resolution(resolution);
+        let prune_batch_limit =
+            self.rollup_batch_limit(prune_cost(resolution), WriteCost::default());
         let mut deleted = 0usize;
         let mut cursor: Option<Vec<u8>> = None;
         loop {
@@ -276,35 +430,25 @@ impl TelemetryRollupStore {
                         continue;
                     };
                     let bucket = decode_checked_bucket(raw.as_slice(), resolution, *ts, metric)?;
+                    // Initialize the parent against the pre-delete children.
+                    let parent = Window::for_child(resolution, *ts, metric)
+                        .filter(|window| !is_expired(window.target, window.start, now_ms));
+                    let base = parent
+                        .map(|window| window.load_base(tx, |tx| window.read_children(tx)))
+                        .transpose()?
+                        .flatten();
                     tx.delete(source_key)?;
                     if let Some(own_pruned_key) = encode_pruned_key(resolution, *ts, metric)
                         && tx.get(&own_pruned_key)?.is_some()
                     {
                         tx.delete(&own_pruned_key)?;
                     }
-                    if let Some(target) = parent {
-                        let target_ts = target.align_ts(*ts);
-                        if !is_expired(target, target_ts, now_ms)
-                            && let Some(pruned_key) = encode_pruned_key(target, target_ts, metric)
-                        {
-                            let mut folded = RollupBucket {
-                                resolution: target,
-                                bucket_start_ms: target_ts,
-                                ..bucket
-                            };
-                            if let Some(existing_bytes) = tx.get(&pruned_key)? {
-                                let mut existing = decode_checked_bucket(
-                                    existing_bytes.as_slice(),
-                                    target,
-                                    target_ts,
-                                    metric,
-                                )?;
-                                existing.merge(&folded);
-                                folded = existing;
-                            }
-                            tx.put(&pruned_key, &encode_bucket(&folded)?)?;
-                            recompute_parent_tx(tx, resolution, target, target_ts, metric)?;
-                        }
+                    if let Some(window) = parent {
+                        let mut folded = base.unwrap_or_else(|| window.empty_base());
+                        folded.merge(&bucket);
+                        tx.put(&window.base_key()?, &encode_bucket(&folded)?)?;
+                        let live = window.read_children(tx)?;
+                        window.write_parent(tx, folded, live)?;
                     }
                     chunk_deleted += 1;
                 }
