@@ -1076,7 +1076,9 @@ fn autorag_pending_outbox_completes_durably_after_restart() -> Result<()> {
 #[test]
 fn object_rpc_delivers_all_publication_kinds_on_optimized_and_streamed_paths() -> Result<()> {
     use contracts::{
-        s3_events::{ObjectCreatedKind, with_publication_kind},
+        s3_events::{
+            ObjectCreatedKind, S3ObjectEventKind, decode_s3_object_event, with_publication_kind,
+        },
         shield::with_caller_principal,
     };
     use model::PublicationRequest;
@@ -1086,6 +1088,10 @@ fn object_rpc_delivers_all_publication_kinds_on_optimized_and_streamed_paths() -
     let catalog = Arc::new(test_pki().catalog(node.rpc_addr())?);
     let bucket = catalog.create(create_bucket_req("event-publications"))?;
     let dataset = DatasetId(bucket.dataset);
+    let shard = node
+        .microstore_router()
+        .shard_for_dataset_healthy(dataset)?;
+    let runtime = shard.owner.runtime();
     let generation = format!("{}:{}:1", dataset.0, bucket.revision);
     let rules = [
         ("s3:ObjectCreated:Put", "put"),
@@ -1113,10 +1119,6 @@ fn object_rpc_delivers_all_publication_kinds_on_optimized_and_streamed_paths() -
         .unwrap(),
     )?;
     node.s3_event_dispatcher().unwrap().registry().refresh()?;
-    let invoker = Arc::new(RecordingFunctionInvoker::default());
-    node.s3_event_dispatcher()
-        .unwrap()
-        .set_function_invoker(Some(invoker.clone()));
     let objects = test_pki().s3_objects(node.rpc_addr(), "user")?;
     let parts = test_pki().s3_objects(node.rpc_addr(), "tenant:s3-parts")?;
     let cloning = objects.cloning().expect("native clone support");
@@ -1137,6 +1139,7 @@ fn object_rpc_delivers_all_publication_kinds_on_optimized_and_streamed_paths() -
                 if index == 0 {
                     cloning.clone_object(domain, &source, &target_key, condition, &[])?;
                 } else {
+                    let before = runtime.barrier_counts();
                     with_publication_kind(Some(ObjectCreatedKind::Copy), || {
                         objects.put_object(
                             dataset,
@@ -1146,6 +1149,27 @@ fn object_rpc_delivers_all_publication_kinds_on_optimized_and_streamed_paths() -
                             &[],
                         )
                     })?;
+                    assert_eq!(
+                        runtime.barrier_counts(),
+                        before,
+                        "streamed Copy must commit directly even when its body fits the PUT journal"
+                    );
+                    let snapshot = shard.read_snapshot().snapshot()?;
+                    let mut copies = 0;
+                    for entry in
+                        snapshot.scan_prefix_iter(S3_EVENT_KEY_PREFIX, volume::tree::MAX_SCAN)
+                    {
+                        let (_, value) = entry?;
+                        let event = decode_s3_object_event(value.as_slice())?;
+                        if event.dataset == dataset && event.key == target_key {
+                            assert_eq!(
+                                event.event,
+                                S3ObjectEventKind::ObjectCreated(ObjectCreatedKind::Copy)
+                            );
+                            copies += 1;
+                        }
+                    }
+                    assert_eq!(copies, 1, "Copy event must be durable when the RPC returns");
                 }
 
                 let part = parts
@@ -1174,6 +1198,10 @@ fn object_rpc_delivers_all_publication_kinds_on_optimized_and_streamed_paths() -
             Ok(())
         })
     })?;
+    let invoker = Arc::new(RecordingFunctionInvoker::default());
+    node.s3_event_dispatcher()
+        .unwrap()
+        .set_function_invoker(Some(invoker.clone()));
     assert!(wait_until(Duration::from_secs(10), || {
         invoker.snapshot().len() == 10 && count_s3_event_keys_all_shards(node).ok() == Some(0)
     }));
