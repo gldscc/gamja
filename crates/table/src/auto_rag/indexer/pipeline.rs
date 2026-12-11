@@ -215,7 +215,26 @@ fn reuse_cached_chunks(
     skipped_unchanged_chunks
 }
 
-fn expected_item_attr_count(attrs: &ResolvedRagTableAttrs, writes_body: bool) -> usize {
+impl ResolvedRagTableAttrs {
+    fn writes_body(&self) -> bool {
+        !self
+            .vec_attr_dim
+            .as_ref()
+            .is_some_and(|(attr, _)| attr == &self.body_attr)
+    }
+
+    fn payload_overrides(&self, attr: &str) -> bool {
+        (self.writes_body() && attr == self.body_attr)
+            || self.vec_attr_dim.as_ref().is_some_and(|(v, _)| v == attr)
+    }
+
+    fn has_independent_chunk_hash(&self) -> bool {
+        !self.payload_overrides("chunk_hash")
+    }
+}
+
+fn expected_item_attr_count(attrs: &ResolvedRagTableAttrs) -> usize {
+    let writes_body = attrs.writes_body();
     let mut keys = [""; 10];
     let mut count = 0usize;
     let mut insert = |key: &'static str| {
@@ -293,15 +312,8 @@ fn fast_path_matches_target(
         return false;
     }
 
-    let writes_body = !attrs
-        .vec_attr_dim
-        .as_ref()
-        .is_some_and(|(attr, _)| attr == &attrs.body_attr);
-    let expected_attr_count = expected_item_attr_count(attrs, writes_body);
-    let payload_overrides = |attr: &str| {
-        (writes_body && attr == attrs.body_attr)
-            || attrs.vec_attr_dim.as_ref().is_some_and(|(v, _)| v == attr)
-    };
+    let writes_body = attrs.writes_body();
+    let expected_attr_count = expected_item_attr_count(attrs);
 
     let mut seen_slots = vec![false; expected_len];
     for item in existing_items {
@@ -319,22 +331,22 @@ fn fast_path_matches_target(
         }
         seen_slots[idx] = true;
         let expected = &planned[idx];
-        if !payload_overrides(&attrs.pk_attr)
+        if !attrs.payload_overrides(&attrs.pk_attr)
             && !matches!(item.get(&attrs.pk_attr), Some(AttributeValue::S(v)) if v == pk)
         {
             return false;
         }
-        if !payload_overrides("bucket")
+        if !attrs.payload_overrides("bucket")
             && !matches!(item.get("bucket"), Some(AttributeValue::S(v)) if v == req.bucket)
         {
             return false;
         }
-        if !payload_overrides("object_key")
+        if !attrs.payload_overrides("object_key")
             && !matches!(item.get("object_key"), Some(AttributeValue::S(v)) if v == req.object_key)
         {
             return false;
         }
-        if !payload_overrides("policy_id")
+        if !attrs.payload_overrides("policy_id")
             && !matches!(
                 item.get("policy_id"),
                 Some(AttributeValue::S(v)) if v == &req.policy.policy_id
@@ -342,7 +354,7 @@ fn fast_path_matches_target(
         {
             return false;
         }
-        if !payload_overrides("chunk_index")
+        if !attrs.payload_overrides("chunk_index")
             && !matches!(
                 item.get("chunk_index"),
                 Some(AttributeValue::N(n)) if is_canonical_usize(n, idx)
@@ -355,10 +367,10 @@ fn fast_path_matches_target(
         {
             return false;
         }
-        if !payload_overrides("chunk_hash") && !has_chunk_hash(item, &expected.chunk_hash) {
+        if attrs.has_independent_chunk_hash() && !has_chunk_hash(item, &expected.chunk_hash) {
             return false;
         }
-        if !payload_overrides("source_chunk_hash")
+        if !attrs.payload_overrides("source_chunk_hash")
             && !matches!(item.get("source_chunk_hash"), Some(AttributeValue::S(h)) if h == expected.source_chunk_hash)
         {
             return false;
@@ -388,7 +400,9 @@ fn index_existing_items(
     planned: &[PlannedChunk<'_>],
 ) -> (BTreeMap<String, ExistingItem>, CachedBodies) {
     // A row may move to another slot after editing. Reuse payloads by exact planned
-    // text only when the stored chunk hash also identifies that text.
+    // text, requiring the stored chunk hash to match whenever the resolved schema keeps
+    // an independent `chunk_hash` attribute.
+    let has_independent_hash = attrs.has_independent_chunk_hash();
     let expected_hashes_by_body: HashMap<_, _> = planned
         .iter()
         .map(|chunk| (chunk.text.as_str(), chunk.chunk_hash.as_str()))
@@ -405,7 +419,7 @@ fn index_existing_items(
             item.get(&attrs.body_attr),
             Some(AttributeValue::S(body)) if expected_hashes_by_body
                 .get(body.as_str())
-                .is_some_and(|hash| has_chunk_hash(&item, hash))
+                .is_some_and(|hash| !has_independent_hash || has_chunk_hash(&item, hash))
         );
         let vec_attr_dim = attrs.vec_attr_dim.as_ref();
         let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);

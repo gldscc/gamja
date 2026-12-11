@@ -1151,3 +1151,46 @@ fn exact_match_repairs_corrupted_attributes_and_empty_doc_stale_rows() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn deletion_reuses_cached_vector_when_vector_attr_is_chunk_hash() -> Result<()> {
+    let policy = recovery_policy(Some(4))?;
+    let mut schema = default_rag_table_schema(TableId(911), &policy)?;
+    schema.vector_indexes[0].vector_attr = "chunk_hash".into();
+    let target = PartialAckTarget::with_schema(&schema, None)?;
+    let chunks = exact_chunks(2);
+    let req = exact_chunk_request(&policy, &chunks);
+    let pk = object_partition_key(req.bucket, req.object_key);
+    let cdc = FastCdcParams::default();
+    let embedder = CountingDenseEmbedder::new(4);
+
+    let fresh = AutoRagIndexer::new(&target, &embedder, cdc).index_object(req)?;
+    assert_eq!(fresh.indexed_chunks, 2);
+    assert_eq!(embedder.take_embedded_texts().len(), 2);
+    let initial_rows = batch::query_object_items(&target, &schema, &pk)?;
+    assert_eq!(initial_rows.len(), 2);
+    assert!(initial_rows.iter().all(|row| {
+        matches!(row.get("body"), Some(AttributeValue::S(_)))
+            && matches!(row.get("chunk_hash"), Some(AttributeValue::V(_)))
+    }));
+
+    // Deleting the last source chunk must reuse chunk 0's cached vector without calling
+    // the embedding provider and delete the obsolete chunk#1 row.
+    let deleted =
+        AutoRagIndexer::new(&target, &NoopEmbedder, cdc).index_object(IndexObjectRequest {
+            exact_source_chunks: Some(&chunks[..1]),
+            prev_record: Some(&fresh.record),
+            ..req
+        })?;
+    assert_eq!(deleted.indexed_chunks, 0);
+    assert_eq!(deleted.skipped_unchanged_chunks, 1);
+    assert_eq!(
+        deleted.record.chunk_item_keys,
+        vec![fresh.record.chunk_item_keys[0].clone()]
+    );
+    assert_eq!(
+        batch::query_object_items(&target, &schema, &pk)?,
+        vec![initial_rows[0].clone()]
+    );
+    Ok(())
+}
