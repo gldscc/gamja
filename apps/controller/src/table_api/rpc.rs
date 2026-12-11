@@ -1,15 +1,44 @@
 //! Partition primary client resolution, schema propagation, and table lookup helpers.
 
 use crate::{
-    admin_proxy::parse_agent_addr, consensus::ConsensusEngine, table_split::build_table_client,
+    admin_proxy::parse_agent_addr,
+    consensus::{ConsensusEngine, ProposeError},
+    store::ControllerCommand,
+    table_split::build_table_client,
 };
 use contracts::{
     replication::{ReplicaGroupId, ReplicaId},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
 };
 use model::{Error, Result};
-use std::collections::BTreeSet;
+use parking_lot::Mutex;
+use std::{collections::BTreeSet, sync::OnceLock};
 use transport::TableSplitPort;
+
+struct InFlightSchemaPublicationGuard(TableId);
+
+impl InFlightSchemaPublicationGuard {
+    fn registry() -> &'static Mutex<BTreeSet<TableId>> {
+        static REGISTRY: OnceLock<Mutex<BTreeSet<TableId>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(BTreeSet::new()))
+    }
+
+    fn try_acquire(table_id: TableId) -> Result<Self> {
+        let mut active = Self::registry().lock();
+        if !active.insert(table_id) {
+            return Err(Error::Conflict(
+                format!("schema publication already in progress for table {table_id}").into(),
+            ));
+        }
+        Ok(Self(table_id))
+    }
+}
+
+impl Drop for InFlightSchemaPublicationGuard {
+    fn drop(&mut self) {
+        Self::registry().lock().remove(&self.0);
+    }
+}
 
 fn resolve_primary_client_for_leader(
     consensus: &ConsensusEngine,
@@ -53,6 +82,68 @@ pub(super) fn sync_schema_to_partition_primaries(
         client.sync_table_schema(schema)?;
     }
     Ok(())
+}
+
+/// Fan out a durable pending [`crate::store::TableSchemaPublication`] to every partition primary
+/// in the current directory epoch and commit `CompleteTableSchemaPublication` once all succeed.
+pub(crate) fn reconcile_table_schema_publication(
+    consensus: &ConsensusEngine,
+    table_id: TableId,
+) -> std::result::Result<(), ProposeError> {
+    let _ = consensus.require_leader()?;
+    let _guard = InFlightSchemaPublicationGuard::try_acquire(table_id)?;
+    let store = consensus.store();
+    let Some(pub_rec) = store.get_table_schema_publication(table_id) else {
+        return Ok(());
+    };
+    if let Some(op) = store.get_table_split_op(table_id) {
+        return Err(Error::Conflict(
+            format!(
+                "table {table_id} has active split op {} in phase {:?}",
+                op.op_id, op.phase
+            )
+            .into(),
+        )
+        .into());
+    }
+    let directory = store
+        .get_partition_directory(table_id)?
+        .ok_or(Error::NotFound)?;
+    // A primary that missed initial creation may install this target only
+    // after confirming the catalog incarnation under its local DDL lock.
+    sync_schema_to_partition_primaries(consensus, &directory, &pub_rec.target_schema)?;
+    let committed = consensus.propose(ControllerCommand::CompleteTableSchemaPublication {
+        table_id,
+        schema_version: pub_rec.target_schema.schema_version,
+        expected_directory_epoch: directory.epoch,
+    })?;
+    committed.into_result()?;
+    Ok(())
+}
+
+/// Reconcile every durable pending table schema publication independently after leader election,
+/// controller restart, or partial primary fan-out failure.
+pub(crate) fn reconcile_all_table_schema_publications(
+    consensus: &ConsensusEngine,
+) -> std::result::Result<(), ProposeError> {
+    let mut first_err: Option<ProposeError> = None;
+    for pub_rec in consensus.store().list_table_schema_publications() {
+        match reconcile_table_schema_publication(consensus, pub_rec.table_id) {
+            Ok(()) => {}
+            Err(err @ (ProposeError::NotLeader { .. } | ProposeError::NoQuorum(_))) => {
+                return Err(err);
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 pub(super) fn drop_schema_on_partition_primaries(

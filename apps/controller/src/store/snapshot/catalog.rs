@@ -1,7 +1,7 @@
 use super::PersistentMap;
-use crate::store::TableSplitOp;
+use crate::store::{TableSchemaPublication, TableSplitOp};
 use contracts::table::{PartitionDirectorySnapshot, PlatformTableIdRecord, TableId, TableSchema};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Wait-free read projection of all quorum-committed table schemas.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -31,16 +31,18 @@ impl PlatformTableIds {
     }
 }
 
-/// Table schemas, ID mappings, partition directories, and in-flight split operations.
+/// Table schemas, ID mappings, partition directories, in-flight split operations, and staged
+/// schema publications awaiting primary fan-out.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct CatalogSnapshot {
     pub(in crate::store) table_catalog: Arc<TableCatalog>,
     pub(in crate::store) partition_directory: Arc<PartitionDirectory>,
     pub(in crate::store) split_ops: PersistentMap<TableId, Arc<TableSplitOp>>,
+    pub(in crate::store) schema_publications: PersistentMap<TableId, Arc<TableSchemaPublication>>,
     pub(in crate::store) platform_table_ids: Arc<PlatformTableIds>,
 }
 
-/// Incremental table catalog, partition directory, and split-op mutations from a transaction.
+/// Incremental table catalog, partition directory, split-op, and schema-publication mutations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct CatalogSnapshotDelta {
     pub(in crate::store) upsert_tables: Vec<TableSchema>,
@@ -49,17 +51,22 @@ pub(in crate::store) struct CatalogSnapshotDelta {
     pub(in crate::store) delete_directories: Vec<TableId>,
     pub(in crate::store) upsert_split_ops: Vec<TableSplitOp>,
     pub(in crate::store) delete_split_ops: Vec<TableId>,
+    pub(in crate::store) schema_publications: BTreeMap<TableId, Option<TableSchemaPublication>>,
     pub(in crate::store) upsert_platform_table_ids: Vec<PlatformTableIdRecord>,
 }
 
 impl CatalogSnapshotDelta {
     pub(in crate::store) fn merge(&mut self, other: Self) {
+        // Later lifecycle deletes supersede earlier schema publications in a Raft batch.
+        self.upsert_tables
+            .retain(|schema| !other.delete_tables.iter().any(|(id, _)| *id == schema.id));
         self.upsert_tables.extend(other.upsert_tables);
         self.delete_tables.extend(other.delete_tables);
         self.upsert_directories.extend(other.upsert_directories);
         self.delete_directories.extend(other.delete_directories);
         self.upsert_split_ops.extend(other.upsert_split_ops);
         self.delete_split_ops.extend(other.delete_split_ops);
+        self.schema_publications.extend(other.schema_publications);
         self.upsert_platform_table_ids
             .extend(other.upsert_platform_table_ids);
     }
@@ -93,6 +100,16 @@ impl CatalogSnapshot {
         }
         for op in delta.upsert_split_ops {
             self.split_ops.insert(op.table_id, Arc::new(op));
+        }
+        for (table_id, publication) in delta.schema_publications {
+            match publication {
+                Some(pub_rec) => {
+                    self.schema_publications.insert(table_id, Arc::new(pub_rec));
+                }
+                None => {
+                    self.schema_publications.remove(&table_id);
+                }
+            }
         }
         if !delta.upsert_platform_table_ids.is_empty() {
             let ids = Arc::make_mut(&mut self.platform_table_ids);

@@ -20,7 +20,7 @@ pub(crate) struct AtomicTableOps {
 }
 
 impl TableEngine {
-    /// Returns lock-free atomic vector performance counters for this engine.
+    /// Returns the vector performance metrics for this engine.
     pub fn atomic_vector_perf_metrics(&self) -> &Arc<AtomicVectorPerfMetrics> {
         self.cold_runtime.perf()
     }
@@ -28,6 +28,7 @@ impl TableEngine {
     /// Captures a point-in-time snapshot of all vector performance counters, including
     /// active per-index `MicroBatchFusion` counters.
     pub fn vector_perf_metrics(&self) -> VectorPerfMetricsSnapshot {
+        self.cold_runtime.reconcile_if_pending(&self.store);
         let mut snap = self.cold_runtime.perf().snapshot();
         self.vector_registry.accumulate_microbatch_stats(&mut snap);
         snap

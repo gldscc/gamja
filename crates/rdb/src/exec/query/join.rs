@@ -81,7 +81,7 @@ impl RdbEngine {
             sctx.session.check_timeout()?;
             let mut any_match = false;
             if let Some(plan) = build_join_row_plan(&lookup, lrow) {
-                let matches = self.execute_access_plan(
+                let (matches, _) = self.execute_access_plan(
                     &plan,
                     &PlanExecSpec {
                         tx_id: sctx.session.tx_id,
@@ -93,6 +93,7 @@ impl RdbEngine {
                         filter: None,
                         skip_offset: 0,
                         take_limit: None,
+                        stream_cap: None,
                         session: sctx.session,
                         params: sctx.params,
                     },

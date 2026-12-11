@@ -91,6 +91,8 @@ pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Re
         throughput: ProvisionedThroughput::default(),
         created_at_ms: policy.created_at_ms,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     })
 }
 
@@ -112,11 +114,23 @@ pub fn ensure_rag_table(
     }
 }
 
+/// Whether the target schema keeps `"chunk_hash"` as an independent proof attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChunkHashProof {
+    /// No resolved key, body, or vector attribute is named `"chunk_hash"`, so `"chunk_hash"`
+    /// independently proves the indexed chunk text.
+    Available,
+    /// A resolved key, body, or vector attribute is named `"chunk_hash"`, so the exact-match
+    /// fast path and cached-vector reuse must be skipped in favor of the full write path.
+    Unavailable,
+}
+
 pub(crate) struct ResolvedRagTableAttrs {
     pub(crate) pk_attr: String,
     pub(crate) sk_attr: String,
     pub(crate) body_attr: String,
     pub(crate) vec_attr_dim: Option<(String, usize)>,
+    pub(crate) chunk_hash_proof: ChunkHashProof,
 }
 
 pub(crate) fn resolve_table_attrs(
@@ -169,10 +183,24 @@ pub(crate) fn resolve_table_attrs(
     } else {
         None
     };
+    let pk_attr = schema.key_schema.partition_key.name.clone();
+    let sk_attr = sk.name.clone();
+    let chunk_hash_proof = if pk_attr == "chunk_hash"
+        || sk_attr == "chunk_hash"
+        || body_attr == "chunk_hash"
+        || vec_attr_dim
+            .as_ref()
+            .is_some_and(|(attr, _)| attr == "chunk_hash")
+    {
+        ChunkHashProof::Unavailable
+    } else {
+        ChunkHashProof::Available
+    };
     Ok(ResolvedRagTableAttrs {
-        pk_attr: schema.key_schema.partition_key.name.clone(),
-        sk_attr: sk.name.clone(),
+        pk_attr,
+        sk_attr,
         body_attr,
         vec_attr_dim,
+        chunk_hash_proof,
     })
 }

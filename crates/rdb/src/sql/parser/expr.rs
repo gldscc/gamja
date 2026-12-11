@@ -291,9 +291,20 @@ impl Parser {
 
     fn parse_primary(&mut self) -> RdbResult<Expr> {
         if self.consume_if(&Token::LParen) {
-            let inner = self.parse_expr()?;
+            let first = self.parse_expr()?;
+            if self.consume_if(&Token::Comma) {
+                let mut elems = vec![first];
+                loop {
+                    elems.push(self.parse_expr()?);
+                    if !self.consume_if(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+                return Ok(Expr::Row(elems));
+            }
             self.expect(&Token::RParen)?;
-            return Ok(inner);
+            return Ok(first);
         }
         if self.consume_kw("NULL") {
             return Ok(Expr::Literal(RdbValue::Null));
@@ -417,6 +428,9 @@ impl Parser {
             }
         }
         self.expect(&Token::RParen)?;
+        if schema.is_none() && !distinct && name.eq_ignore_ascii_case("row") {
+            return Ok(Expr::Row(args));
+        }
         Ok(Expr::Function {
             schema,
             name,

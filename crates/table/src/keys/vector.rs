@@ -2,7 +2,7 @@
 
 use super::{
     META_TAG, check_key_len, decode_composite_table_key, decode_pk_slash_sk, indexed_header,
-    indexed_pk_prefix, indexed_u32_key, meta_key, table_header,
+    indexed_pk_prefix, indexed_u32_key, table_header,
 };
 use contracts::table::{KeyScalar, TableId, TableKey};
 use model::{Error, Result};
@@ -75,7 +75,7 @@ pub fn vec_raw_extent_key(table_id: TableId, vidx_id: u32, list_id: u32) -> Resu
 
 /// Returns `\x82tbl/<table_id_be>/meta/spfresh_cold/<vidx_id_hex>`.
 pub fn spfresh_cold_meta_key(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
-    meta_key(table_id, format!("spfresh_cold/{vidx_id:08x}").as_bytes())
+    super::ColdManifestKind::Dense.key(table_id, vidx_id)
 }
 
 /// Returns `\x82tbl/<table_id_be>/meta/spfresh_dir/<vidx_id_be>`.
@@ -124,4 +124,22 @@ pub fn spfresh_id_key(table_id: TableId, vidx_id: u32, id: u64) -> Result<Vec<u8
     let mut out = indexed_header(table_id, &[META_TAG, SPFRESH_ID_TAG], vidx_id, id.len())?;
     out.extend_from_slice(&id);
     Ok(out)
+}
+
+/// Returns the prefix for this index's pending SPFresh directory release intent.
+pub(crate) fn spfresh_dir_release_prefix(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
+    table_header(
+        table_id,
+        &[META_TAG, b"spfresh_dir_release/", &vidx_id.to_be_bytes()],
+        0,
+    )
+}
+
+/// Returns the per-index SPFresh directory format stamp key.
+pub fn spfresh_dir_format_key(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
+    table_header(
+        table_id,
+        &[META_TAG, b"spfresh_dir_format/", &vidx_id.to_be_bytes()],
+        0,
+    )
 }

@@ -36,8 +36,10 @@ pub struct MicroStoreTableRouter {
     pub(super) auto_rag_tokio: Arc<ArcSwapOption<tokio::runtime::Handle>>,
     pub(super) auto_rag_wake: ShutdownSignal,
     pub(super) schema_fences: Arc<[(TableId, u64)]>,
+    checking_startup_guards: bool,
     /// The only source of table ids this router installs (#889).
     pub(super) table_ids: Arc<dyn TableIdAuthorityPort>,
+    schema_authority: Arc<dyn TableSchemaAuthority>,
 }
 
 impl MicroStoreTableRouter {
@@ -60,49 +62,22 @@ impl MicroStoreTableRouter {
             auto_rag_tokio: Arc::new(ArcSwapOption::empty()),
             auto_rag_wake: ShutdownSignal::new(),
             schema_fences: Arc::from([]),
+            checking_startup_guards: false,
             table_ids: Arc::new(EmbeddedTableIdCatalog),
+            schema_authority: Arc::new(EmbeddedTableIdCatalog),
         }
     }
 
-    fn with_fences(&self, fences: &[(TableId, u64)]) -> Self {
-        let mut cloned = self.clone();
-        cloned.schema_fences = Arc::from(fences);
-        cloned
-    }
-
-    pub(super) fn table_port_for_runtime(&self, rt: Arc<TableRuntime>) -> Arc<dyn TablePort> {
-        if self.schema_fences.is_empty() {
-            rt
-        } else {
-            Arc::new(rt.engine().with_schema_fences(&self.schema_fences))
-        }
-    }
-
-    pub(super) fn table_port_for_table(&self, table_id: TableId) -> Result<Arc<dyn TablePort>> {
-        let rt = self.engine_for_table(table_id)?;
-        Ok(self.table_port_for_runtime(rt))
-    }
-
-    fn scan_port_for_table(&self, table_id: TableId) -> Result<Arc<dyn TableScanPort>> {
-        let rt = self.engine_for_table(table_id)?;
-        if self.schema_fences.is_empty() {
-            Ok(rt)
-        } else {
-            Ok(Arc::new(
-                rt.engine().with_schema_fences(&self.schema_fences),
-            ))
-        }
-    }
-
-    fn vector_port_for_table(&self, table_id: TableId) -> Result<Arc<dyn VectorSearchPort>> {
-        let rt = self.engine_for_table(table_id)?;
-        if self.schema_fences.is_empty() {
-            Ok(rt)
-        } else {
-            Ok(Arc::new(
-                rt.engine().with_schema_fences(&self.schema_fences),
-            ))
-        }
+    /// Check startup guards through the same shard engines before owner activation.
+    pub(crate) fn open_after_startup_guards(
+        self,
+        check: impl FnOnce(Arc<Self>) -> Result<()>,
+    ) -> Result<Arc<Self>> {
+        let mut preflight = self.clone();
+        preflight.checking_startup_guards = true;
+        check(Arc::new(preflight))?;
+        self.all_shard_engines()?;
+        Ok(Arc::new(self))
     }
 
     /// Attaches a partition-aware [`GsiPartitionRouter`] to all current and future shard
@@ -115,6 +90,14 @@ impl MicroStoreTableRouter {
         &self,
         shard: &MicroStoreShard,
     ) -> Result<Arc<TableRuntime>> {
+        let runtime = self.prepare_shard_engine(shard)?;
+        if !self.checking_startup_guards {
+            runtime.activate_owner_vector_format()?;
+        }
+        Ok(runtime)
+    }
+
+    fn prepare_shard_engine(&self, shard: &MicroStoreShard) -> Result<Arc<TableRuntime>> {
         let mut guard = self.engines.lock();
         if let Some(existing) = guard.get(&shard.shard_id) {
             return Ok(Arc::clone(existing));
@@ -124,7 +107,7 @@ impl MicroStoreTableRouter {
             self.config.partition_id,
             self.config.group_id,
         ));
-        let runtime = TableRuntime::open_with_slab_and_maintenance(
+        let runtime = TableRuntime::prepare(
             shard.engine_composition_store().0,
             Arc::clone(shard.runtime()),
             self.config.clone(),
@@ -156,8 +139,22 @@ impl MicroStoreTableRouter {
     /// Replaces the embedded (direct-mode) id catalog with the cluster's controller catalog.
     #[must_use]
     pub fn with_table_id_authority(mut self, table_ids: Arc<dyn TableIdAuthorityPort>) -> Self {
+        // Enrolled agents require a controller for user schema lifecycle decisions.
+        if !table_ids.owns_local_ddl() {
+            self.schema_authority = Arc::new(UnreachableTableIdAuthority);
+        }
         self.table_ids = table_ids;
         self
+    }
+
+    #[must_use]
+    pub fn with_schema_authority(mut self, authority: Arc<dyn TableSchemaAuthority>) -> Self {
+        self.schema_authority = authority;
+        self
+    }
+
+    pub(crate) fn owns_local_ddl(&self) -> bool {
+        self.table_ids.owns_local_ddl()
     }
 
     /// Creates a user table from an id-less `spec`; the id comes from the router's
@@ -185,7 +182,7 @@ impl MicroStoreTableRouter {
     fn install_table(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
         let name = TableName::parse(&schema.name)?;
-        match self.lookup_schema_by_name_inner(&name) {
+        match self.lookup_local_schema_by_name(&name) {
             Ok(existing) => {
                 if existing.id == schema.id {
                     return Err(Error::Conflict(
@@ -199,10 +196,13 @@ impl MicroStoreTableRouter {
             Err(Error::NotFound) => {}
             Err(err) => return Err(err),
         }
+        self.install_table_on_shard(schema)
+    }
+
+    fn install_table_on_shard(&self, schema: &TableSchema) -> Result<()> {
         let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
-        let eng = self.resolve_shard_engine(&shard)?;
-        eng.create_table(schema)?;
-        self.name_index.insert(schema.name.clone(), schema.id);
+        self.resolve_shard_engine(&shard)?.create_table(schema)?;
+        self.cache_local_name(schema);
         Ok(())
     }
 
@@ -211,21 +211,22 @@ impl MicroStoreTableRouter {
         table_id.validate()?;
         let _ddl = self.ddl_lock.lock();
         let eng = self.engine_for_table(table_id)?;
-        let existing_name = eng.get_table_schema(table_id).ok().map(|s| s.name);
-        match eng.delete_table(table_id) {
-            Ok(()) => {
-                if let Some(name) = existing_name {
-                    self.name_index.remove(&name);
-                }
-                self.router.unpin_key(&table_id.0.to_be_bytes())?;
-                Ok(())
-            }
+        match eng.get_table_schema(table_id) {
+            Ok(schema) => self.delete_table_on_shard(&eng, &schema),
             Err(Error::NotFound) => {
                 self.router.unpin_key(&table_id.0.to_be_bytes())?;
                 Err(Error::NotFound)
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn delete_table_on_shard(&self, eng: &TableRuntime, schema: &TableSchema) -> Result<()> {
+        eng.delete_table(schema.id)?;
+        if self.name_index.get(&schema.name) == Some(schema.id) {
+            self.name_index.remove(&schema.name);
+        }
+        self.router.unpin_key(&schema.id.0.to_be_bytes())
     }
 
     /// Fan out `list_tables` across all healthy [`MicroStoreShard`]s in deterministic `TableId` order.
@@ -239,15 +240,56 @@ impl MicroStoreTableRouter {
         Ok(all)
     }
 
+    pub(in crate::runtime) fn writable_pinned_table_ids(&self) -> Vec<TableId> {
+        // A delete revision must see any install already authorized before the delete.
+        // The installer holds this lock from authorization through pin and descriptor writes.
+        let _ddl = self.ddl_lock.lock();
+        self.router.writable_pinned_table_ids()
+    }
+
+    pub(in crate::runtime) fn drop_deleted_user_table(&self, id: TableId) -> Result<()> {
+        // IDs are never reused. Check under the DDL lock in case a platform table
+        // finished installing after reconciliation observed a pin without a descriptor.
+        let _ddl = self.ddl_lock.lock();
+        if !self.router.is_key_pinned(&id.0.to_be_bytes()) {
+            return Ok(());
+        }
+        let eng = self.engine_for_table(id)?;
+        match eng.get_table_schema(id) {
+            Ok(schema) if schema.is_platform_managed() => Ok(()),
+            Ok(schema) => self.delete_table_on_shard(&eng, &schema),
+            Err(Error::NotFound) => self.router.unpin_key(&id.0.to_be_bytes()),
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
         self.engine_for_table(table_id)?.get_table_schema(table_id)
     }
 
     pub fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.lookup_schema_by_name_inner(name)
+        if self.uses_local_name_catalog(name.as_str()) {
+            return self.lookup_local_schema_by_name(name);
+        }
+        let live = self.schema_authority.resolve_user_schema_by_name(name)?;
+        let local = self.get_table_schema(live.id)?;
+        if local.name != name.as_str() || local.incarnation != live.incarnation {
+            return Err(Error::NotFound);
+        }
+        Ok(local)
     }
 
-    pub(super) fn lookup_schema_by_name_inner(&self, name: &TableName) -> Result<TableSchema> {
+    fn uses_local_name_catalog(&self, name: &str) -> bool {
+        self.table_ids.owns_local_ddl() || is_platform_table_name(name)
+    }
+
+    fn cache_local_name(&self, schema: &TableSchema) {
+        if self.uses_local_name_catalog(&schema.name) {
+            self.name_index.insert(schema.name.clone(), schema.id);
+        }
+    }
+
+    fn lookup_local_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         if let Some(cached_id) = self.name_index.get(name.as_str()) {
             match self
                 .engine_for_table(cached_id)
@@ -337,44 +379,10 @@ impl TablePort for MicroStoreTableRouter {
     }
 }
 
-impl TableScanPort for MicroStoreTableRouter {
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        self.scan_port_for_table(req.table_id)?.scan(req)
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
-        Some(Arc::new(self.with_fences(fences)))
-    }
-}
-
-impl VectorSearchPort for MicroStoreTableRouter {
-    fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
-        self.vector_port_for_table(req.table_id)?.vector_query(req)
-    }
-
-    fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        self.vector_port_for_table(req.table_id)?
-            .compact_vectors(req)
-    }
-
-    fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
-        self.vector_port_for_table(req.table_id)?.hybrid_query(req)
-    }
-
-    fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        self.vector_port_for_table(req.table_id)?
-            .multi_vector_query(req)
-    }
-
-    fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
-        Some(Arc::new(self.with_fences(fences)))
-    }
-}
-
 impl StreamConsumerPort for MicroStoreTableRouter {
     delegate_table_tid!(
         poll_cdc(PollCdcReq) -> PollCdcResp;
-        ack_cdc(AckCdcReq) -> ();
+
         apply_gsi_batch(ApplyGsiBatchReq) -> ();
     );
 }
@@ -385,7 +393,7 @@ impl PartitionDirectoryPort for MicroStoreTableRouter {
     }
 
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.lookup_schema_by_name_inner(name)
+        MicroStoreTableRouter::get_table_schema_by_name(self, name)
     }
 
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
@@ -444,11 +452,22 @@ impl TableSplitPort for MicroStoreTableRouter {
 
     fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
         let schema = peek_split_snapshot_schema(bytes)?;
-        let res = self
-            .engine_for_table(schema.id)?
-            .import_range_snapshot(bytes, op_id)?;
-        self.name_index.insert(schema.name, schema.id);
-        Ok(res)
+        // A split snapshot carries the fenced source schema and owns target
+        // installation, including when that schema is no longer revision zero.
+        let _ddl = self.ddl_lock.lock();
+        let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
+        let eng = self.resolve_shard_engine(&shard)?;
+        let res = eng.import_range_snapshot(bytes, op_id);
+        match eng.get_table_schema(schema.id) {
+            Ok(installed) => {
+                self.cache_local_name(&installed);
+            }
+            Err(Error::NotFound) => {
+                self.router.unpin_key(&schema.id.0.to_be_bytes())?;
+            }
+            Err(_) => {} // Preserve a possibly committed pin when health is uncertain.
+        }
+        res
     }
 
     fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
@@ -466,36 +485,53 @@ impl TableSplitPort for MicroStoreTableRouter {
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
         let _ddl = self.ddl_lock.lock();
-        let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
-        self.resolve_shard_engine(&shard)?
-            .sync_table_schema(schema)?;
-        self.name_index.insert(schema.name.clone(), schema.id);
-        Ok(())
-    }
-
-    fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
-        table_id.validate()?;
-        let _ddl = self.ddl_lock.lock();
-        let eng = self.engine_for_table(table_id)?;
-        let existing_name = eng.get_table_schema(table_id).ok().map(|s| s.name);
-        match eng.drop_table_schema(table_id) {
-            Ok(()) => {
-                if let Some(name) = existing_name {
-                    self.name_index.remove(&name);
-                }
-                self.router.unpin_key(&table_id.0.to_be_bytes())?;
+        let eng = self.engine_for_table(schema.id)?;
+        match eng.get_table_schema(schema.id) {
+            Ok(_) => {
+                eng.sync_table_schema(schema)?;
+                self.cache_local_name(schema);
                 Ok(())
             }
             Err(Error::NotFound) => {
-                self.router.unpin_key(&table_id.0.to_be_bytes())?;
-                Err(Error::NotFound)
+                // A primary may have missed CreateTable, regardless of the
+                // current revision. Only a still-live catalog incarnation may
+                // install a missing schema. Check before allocating a pin,
+                // under the same DDL lock as drop_table_schema.
+                self.schema_authority.authorize_schema_install(schema)?;
+                if self.table_ids.owns_local_ddl() {
+                    return self.install_table(schema);
+                }
+                // The controller owns name uniqueness across shards. A missed drop on
+                // another shard must not block installation of a new catalog id.
+                self.install_table_on_shard(schema)
             }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
+        match self.delete_table(table_id) {
+            Ok(()) | Err(Error::NotFound) => Ok(()),
             Err(err) => Err(err),
         }
     }
 }
 
 impl TableDdlPort for MicroStoreTableRouter {
+    fn update_table_schema(
+        &self,
+        table_id: TableId,
+        expected: u64,
+        update: &TableSchemaUpdate,
+    ) -> Result<TableSchema> {
+        if !self.table_ids.owns_local_ddl() {
+            return Err(Error::Unauthorized);
+        }
+        let _ddl = self.ddl_lock.lock();
+        self.engine_for_table(table_id)?
+            .update_table_schema(table_id, expected, update)
+    }
+
     fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
         MicroStoreTableRouter::create_table(self, spec)
     }

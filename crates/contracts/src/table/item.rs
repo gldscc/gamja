@@ -1,10 +1,10 @@
 //! Attribute values, items, key scalars, and composite primary/sort key encoding.
 
 pub use super::number::{
-    MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, cmp_number_str, encode_canonical_number,
+    CanonicalNumber, MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, cmp_number_str,
+    encode_canonical_number,
 };
 use super::{
-    number::CanonicalNumber,
     order_key::encode_escaped_bytes,
     schema::{AttributeType, KeySchema, MAX_VECTOR_DIMENSION},
 };
@@ -121,7 +121,7 @@ impl AttributeValue {
                 for raw in set {
                     let parsed = CanonicalNumber::parse(raw)?;
                     add_bytes(total_bytes, raw.len(), max_bytes)?;
-                    if !seen.insert(parsed.canonical_key()) {
+                    if !seen.insert(parsed) {
                         return Err(Error::InvalidArgument(
                             "duplicate value in number set".into(),
                         ));

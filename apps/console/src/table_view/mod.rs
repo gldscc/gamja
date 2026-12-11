@@ -310,7 +310,7 @@ mod fanout_tests {
         controller::{AgentRecord, ReplicaGroupRecord},
         replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
         table::{
-            AbortTransactReq, AckCdcReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq,
+            AbortTransactReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq,
             BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
             DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq,
             HybridQueryResp, KeyAttribute, KeySchema, MultiVectorQueryReq, MultiVectorQueryResp,
@@ -455,9 +455,6 @@ mod fanout_tests {
         fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
             Err(Error::NotFound)
         }
-        fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
-            Ok(())
-        }
     }
 
     impl PartitionDirectoryPort for StubTableNode {
@@ -512,6 +509,8 @@ mod fanout_tests {
             },
             created_at_ms: 1_700_000_000_000,
             incarnation: 0,
+            stream_specification: None,
+            schema_version: 0,
         }
     }
 

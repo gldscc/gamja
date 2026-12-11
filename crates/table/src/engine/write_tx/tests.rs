@@ -361,8 +361,13 @@ fn combiner_32_threads_hot_table_exact_counters_and_gapless_cdc() -> Result<()> 
     let bridge = Arc::new(CommitCountingBridge::new());
     let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
     let tid = TableId(701);
-    engine.create_table(&simple_schema(tid, "hot-table", "pk", false))?;
-    engine.set_cdc_stream_enabled(tid, true)?;
+    let mut schema = simple_schema(tid, "hot-table", "pk", false);
+    schema.stream_specification = Some(contracts::table::StreamSpecification {
+        enabled: true,
+        view_type: Some(contracts::table::StreamViewType::NewAndOldImages),
+        label_ms: 1,
+    });
+    engine.create_table(&schema)?;
 
     const THREADS: usize = 32;
     const OPS_PER_THREAD: usize = 8;
@@ -879,8 +884,13 @@ fn table_engine_rpo0_overlay_wal_crash_recovery() -> Result<()> {
     {
         let store = crate::test_support::open_store(&img);
         let engine = TableEngine::new_for_test(Arc::clone(&store));
-        engine.create_table(&simple_schema(tid, "rpo0-tbl", "pk", false))?;
-        engine.set_cdc_stream_enabled(tid, true)?;
+        let mut schema = simple_schema(tid, "rpo0-tbl", "pk", false);
+        schema.stream_specification = Some(contracts::table::StreamSpecification {
+            enabled: true,
+            view_type: Some(contracts::table::StreamViewType::NewAndOldImages),
+            label_ms: 1,
+        });
+        engine.create_table(&schema)?;
 
         put(&engine, tid, item1_v1)?;
         put(&engine, tid, item2)?;

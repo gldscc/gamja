@@ -116,6 +116,7 @@ check_forbidden_crate_feature gamja-console user auth scim-admin
 check_forbidden gamja-autopilot   all    pool replication volume kv filesystem erasure table rdb vector s3 nfs registry webdav auth dashboard tonic hooks id-vault
 check_forbidden gamja-id          normal pool replication filesystem objects erasure s3 nfs registry webdav sqs rdb dashboard tonic gamja-controller
 check_forbidden gamja-csi         normal pool replication table rdb vector s3 nfs registry webdav auth dashboard hooks autopilot gateway-kit id-vault
+check_forbidden gamja-operator    normal pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs function dashboard tonic hooks autopilot id-vault
 check_forbidden gamja             all    table rdb vector s3 nfs registry webdav dashboard tonic gamja-controller hooks autopilot gateway-kit id-vault
 check_forbidden gamja             direct table rdb vector s3 nfs registry webdav dashboard filesystem objects metadata kv erasure hooks autopilot gateway-kit replication id-vault
 check_forbidden function          normal pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs dashboard tonic hooks autopilot gateway-kit id-vault

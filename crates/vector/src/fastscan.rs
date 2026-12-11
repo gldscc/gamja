@@ -51,6 +51,14 @@ impl FastScanBlock32 {
         self.padded_dim
     }
 
+    /// Returns the heap allocation size in bytes owned by this block's backing buffer.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        self.blocks
+            .capacity()
+            .saturating_mul(std::mem::size_of::<AlignedBlock32>())
+    }
+
     /// Zeros all packed code bytes in this block.
     pub fn clear(&mut self) {
         self.blocks.fill(AlignedBlock32::default());

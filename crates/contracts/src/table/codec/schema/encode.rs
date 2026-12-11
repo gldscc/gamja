@@ -8,8 +8,8 @@ use crate::table::{
     partition::{PartitionDirectorySnapshot, PartitionRange},
     schema::{
         AttributeType, DistanceMetric, KeyAttribute, KeySchema, PayloadFieldType, Projection,
-        QuantizationKind, SparseMetric, SparseTokenizerMode, TableOwnership, TableSchema,
-        TableSpec,
+        QuantizationKind, SparseMetric, SparseTokenizerMode, StreamSpecification, StreamViewType,
+        TableOwnership, TableSchema, TableSchemaUpdate, TableSpec,
     },
 };
 use model::{Error, Result};
@@ -272,6 +272,45 @@ impl Writer<'_> {
     pub(crate) fn write_schema_v2(&mut self, s: &TableSchema) -> Result<()> {
         self.write_schema_body(s)?;
         self.u64(s.incarnation);
+        Ok(())
+    }
+
+    pub(crate) fn write_table_spec_v3(&mut self, spec: &TableSpec) -> Result<()> {
+        self.write_table_spec(spec)?;
+        self.write_stream_specification(spec.stream_specification.as_ref())
+    }
+
+    pub(crate) fn write_table_schema_update(&mut self, update: &TableSchemaUpdate) -> Result<()> {
+        match update {
+            TableSchemaUpdate::SetStreamSpecification(spec) => {
+                spec.validate()?;
+                self.u8(0);
+                self.write_stream_specification(Some(spec))
+            }
+        }
+    }
+
+    fn write_stream_specification(&mut self, stream: Option<&StreamSpecification>) -> Result<()> {
+        self.opt(stream, |w, stream| {
+            w.bool(stream.enabled);
+            w.opt(stream.view_type.as_ref(), |w, kind| {
+                w.u8(match kind {
+                    StreamViewType::KeysOnly => 0,
+                    StreamViewType::NewImage => 1,
+                    StreamViewType::OldImage => 2,
+                    StreamViewType::NewAndOldImages => 3,
+                });
+                Ok(())
+            })?;
+            w.u64(stream.label_ms);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn write_schema_v3(&mut self, schema: &TableSchema) -> Result<()> {
+        self.write_schema_v2(schema)?;
+        self.u64(schema.schema_version);
+        self.write_stream_specification(schema.stream_specification.as_ref())?;
         Ok(())
     }
 

@@ -7,10 +7,10 @@
 //! All read/status replies ALWAYS return `.masked()` policies so `api_key` never leaks.
 
 use crate::shared::{controller_unavailable, now_ms};
-#[cfg(feature = "admin")]
-use contracts::auto_rag::AutoRagDlqEntry;
+#[cfg(any(test, feature = "admin"))]
+use contracts::auto_rag::AutoRagDlqPage;
 use contracts::auto_rag::{
-    AutoRagPolicy, AutoRagStatusReply, CreateAutoRagPolicyReq,
+    AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply, CreateAutoRagPolicyReq,
     rpc::{AutoRagRpcReq, AutoRagRpcResp},
     validate_policy_id,
 };
@@ -45,7 +45,13 @@ pub(crate) trait AutoRagBackend: Send + Sync {
     fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply>;
     fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>>;
     #[cfg(feature = "admin")]
-    fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>>;
+    fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage>;
+    fn list_policy_dlq(
+        &self,
+        policy_id: &str,
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> Result<AutoRagPolicyDlqPage>;
     fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagStatusReply>;
     fn delete_policy(&self, policy_id: &str) -> Result<()>;
     fn replay_dlq(&self, policy_id: &str, entry_id: Option<&str>) -> Result<AutoRagReplayReply>;
@@ -104,15 +110,32 @@ impl AutoRagBackend for RpcAutoRagBackend {
     }
 
     #[cfg(feature = "admin")]
-    fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
-        if let Some(pid) = policy_id {
-            validate_policy_id(pid)?;
-        }
-        match self.client.call(&AutoRagRpcReq::ListDlq {
-            policy_id: policy_id.map(str::to_owned),
+    fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage> {
+        match self.client.call(&AutoRagRpcReq::ListAllDlq {
+            limit,
+            after: after.map(str::to_owned),
         })? {
-            AutoRagRpcResp::Dlq(entries) => Ok(entries),
+            AutoRagRpcResp::Dlq(page) => Ok(page),
             _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Dlq")),
+        }
+    }
+
+    fn list_policy_dlq(
+        &self,
+        policy_id: &str,
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> Result<AutoRagPolicyDlqPage> {
+        validate_policy_id(policy_id)?;
+        match self.client.call(&AutoRagRpcReq::ListPolicyDlq {
+            policy_id: policy_id.to_owned(),
+            limit,
+            after: after.map(str::to_owned),
+        })? {
+            AutoRagRpcResp::PolicyDlq(reply) if reply.policy.policy_id == policy_id => Ok(reply),
+            _ => Err(unexpected_rpc_reply(
+                "AutoRagRpcResp::PolicyDlq for the requested policy",
+            )),
         }
     }
 
@@ -141,12 +164,6 @@ impl AutoRagBackend for RpcAutoRagBackend {
         validate_policy_id(policy_id)?;
         if let Some(eid) = entry_id {
             validate_policy_id(eid)?;
-        }
-        let before = self.get_status(policy_id)?;
-        if let Some(eid) = entry_id
-            && !before.dlq_entries.iter().any(|e| e.entry_id == eid)
-        {
-            return Err(Error::NotFound);
         }
         let report = match self.client.call(&AutoRagRpcReq::ReplayDlq {
             policy_id: Some(policy_id.to_owned()),
@@ -186,7 +203,16 @@ impl AutoRagBackend for UnavailableAutoRagBackend {
     }
 
     #[cfg(feature = "admin")]
-    fn list_dlq(&self, _policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
+    fn list_dlq(&self, _limit: Option<usize>, _after: Option<&str>) -> Result<AutoRagDlqPage> {
+        Err(controller_unavailable())
+    }
+
+    fn list_policy_dlq(
+        &self,
+        _policy_id: &str,
+        _limit: Option<usize>,
+        _after: Option<&str>,
+    ) -> Result<AutoRagPolicyDlqPage> {
         Err(controller_unavailable())
     }
 
@@ -211,6 +237,29 @@ pub(crate) struct InMemoryAutoRagBackend {
 }
 
 #[cfg(test)]
+fn in_memory_dlq_page<'a>(
+    entries: impl Iterator<Item = &'a contracts::auto_rag::AutoRagDlqEntry>,
+    limit: Option<usize>,
+    after: Option<&str>,
+) -> AutoRagDlqPage {
+    let mut entries: Vec<_> = entries
+        .filter(|entry| after.is_none_or(|cursor| entry.cursor().as_str() > cursor))
+        .collect();
+    entries.sort_by_cached_key(|entry| entry.cursor());
+    let limit = limit.unwrap_or(contracts::auto_rag::DLQ_PAGE_SIZE);
+    let has_more = entries.len() > limit;
+    entries.truncate(limit);
+    let next_cursor = entries
+        .last()
+        .filter(|_| has_more)
+        .map(|entry| entry.cursor());
+    AutoRagDlqPage {
+        entries: entries.into_iter().cloned().collect(),
+        next_cursor,
+    }
+}
+
+#[cfg(test)]
 impl AutoRagBackend for InMemoryAutoRagBackend {
     fn list_policies(&self) -> Result<Vec<AutoRagPolicy>> {
         Ok(self
@@ -229,6 +278,7 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
             policy: rec.policy.masked(),
             stats: rec.stats.clone(),
             dlq_entries: rec.dlq_entries.clone(),
+            dlq_next_cursor: None,
         })
     }
 
@@ -246,18 +296,28 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
     }
 
     #[cfg(feature = "admin")]
-    fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
-        if let Some(pid) = policy_id {
-            validate_policy_id(pid)?;
-        }
+    fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage> {
         let guard = self.records.lock();
-        let mut out = Vec::new();
-        for rec in guard.values() {
-            if policy_id.is_none_or(|pid| rec.policy.policy_id == pid) {
-                out.extend(rec.dlq_entries.clone());
-            }
-        }
-        Ok(out)
+        Ok(in_memory_dlq_page(
+            guard.values().flat_map(|rec| &rec.dlq_entries),
+            limit,
+            after,
+        ))
+    }
+
+    fn list_policy_dlq(
+        &self,
+        policy_id: &str,
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> Result<AutoRagPolicyDlqPage> {
+        validate_policy_id(policy_id)?;
+        let guard = self.records.lock();
+        let rec = guard.get(policy_id).ok_or(Error::NotFound)?;
+        Ok(AutoRagPolicyDlqPage {
+            policy: (&rec.policy).into(),
+            page: in_memory_dlq_page(rec.dlq_entries.iter(), limit, after),
+        })
     }
 
     fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagStatusReply> {
@@ -281,11 +341,13 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
             policy: next,
             stats,
             dlq_entries,
+            dlq_next_cursor: None,
         };
         let masked = AutoRagStatusReply {
             policy: stored.policy.masked(),
             stats: stored.stats.clone(),
             dlq_entries: stored.dlq_entries.clone(),
+            dlq_next_cursor: None,
         };
         guard.insert(stored.policy.policy_id.clone(), stored);
         Ok(masked)
@@ -330,6 +392,7 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
             policy: rec.policy.masked(),
             stats: rec.stats.clone(),
             dlq_entries: rec.dlq_entries.clone(),
+            dlq_next_cursor: None,
         };
         Ok(AutoRagReplayReply {
             policy_id: policy_id.to_owned(),
@@ -393,8 +456,25 @@ impl AutoRagCatalogService {
     }
 
     #[cfg(feature = "admin")]
-    pub fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
-        self.backend.list_dlq(policy_id)
+    pub fn list_dlq(
+        &self,
+        policy_id: Option<&str>,
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> Result<AutoRagDlqPage> {
+        match policy_id {
+            Some(id) => Ok(self.list_policy_dlq(id, limit, after)?.page),
+            None => self.backend.list_dlq(limit, after),
+        }
+    }
+
+    pub(crate) fn list_policy_dlq(
+        &self,
+        policy_id: &str,
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> Result<AutoRagPolicyDlqPage> {
+        self.backend.list_policy_dlq(policy_id, limit, after)
     }
 
     pub fn upsert_policy(&self, req: &CreateAutoRagPolicyReq) -> Result<AutoRagStatusReply> {
@@ -478,6 +558,7 @@ mod tests {
                             policy: self.policies[index].clone(),
                             stats: Default::default(),
                             dlq_entries: Vec::new(),
+                            dlq_next_cursor: None,
                         })));
                     }
                     Ok(AutoRagRpcResp::Statuses(statuses))

@@ -18,11 +18,17 @@ from deploy import REQUIRED_BINARIES, parse_binaries  # noqa: E402
 HELM_CHART = DEPLOY / "helm"
 CTRL_CHART = DEPLOY / "controller"
 CSI_CHART = HELM_CHART / "charts" / "csi"
+OPERATOR_CHART = HELM_CHART / "charts" / "operator"
 SECCOMP_PROFILE = DEPLOY / "seccomp" / "gamja-io_uring.json"
 SECCOMP_INSTALLER = DEPLOY / "seccomp" / "install-io_uring-profile.sh"
 IO_URING_SECCOMP = {"type": "Localhost", "localhostProfile": "gamja/gamja-io_uring.json"}
 # Pods whose binary opens a `volume` device (io_uring), by chart and component label.
-IO_URING_COMPONENTS = {HELM_CHART: {"agent", "format", "inspection"}, CTRL_CHART: {"controller"}, CSI_CHART: set()}
+IO_URING_COMPONENTS = {
+    HELM_CHART: {"agent", "format", "inspection"},
+    CTRL_CHART: {"controller"},
+    CSI_CHART: set(),
+    OPERATOR_CHART: set(),
+}
 POD_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "Job"}
 RUBY_YAML_JSON = 'require "yaml"; require "json"; puts JSON.generate(YAML.load_stream(STDIN.read).compact)'
 
@@ -448,6 +454,159 @@ def check_csi_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         assert by_identity[(doc["kind"], doc["metadata"]["name"])] == doc
     assert "controller needs a non-zero 32-hex clusterId" in render({"csi": {"enabled": True}}, ok=False)
     return 2
+
+
+def assert_no_clusterwide_secret_or_token_rbac(docs):
+    """Least-privilege invariant: no ClusterRole may grant secrets or serviceaccounts/token."""
+    for doc in all_of(docs, "ClusterRole"):
+        for rule in doc.get("rules") or []:
+            resources = set(rule.get("resources") or [])
+            forbidden = resources & {"secrets", "serviceaccounts/token", "*"}
+            assert not forbidden, (
+                f"ClusterRole {doc['metadata']['name']!r} grants forbidden cluster-wide resources: {sorted(forbidden)}"
+            )
+
+
+def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
+    # 1. Parent chart at Kubernetes 1.29 succeeds with operator disabled (default) and fails with operator enabled.
+    run(["helm", "lint", "--strict", str(HELM_CHART), "--kube-version", "1.29.0"])
+    default_129 = render({}, extra=("--kube-version", "1.29.0"))
+    assert not [d for d in default_129 if "operator" in d["metadata"]["name"]], "operator must be disabled by default"
+    assert_no_clusterwide_secret_or_token_rbac(default_129)
+
+    err_129 = render({"operator": {"enabled": True}}, ok=False, extra=("--kube-version", "1.29.0"))
+    assert "gamja-operator requires Kubernetes >= 1.33" in err_129, err_129
+
+    # 2. Parent chart and standalone operator accept a public STS origin on Kubernetes 1.33.
+    kube_133 = ("--kube-version", "1.33.0")
+    sts_host = "sts.gamja.example.com"
+    endpoint = f"https://{sts_host}"
+    run(["helm", "lint", "--strict", str(OPERATOR_CHART), *kube_133,
+         "--set", f"config.gamjaEndpoint={endpoint}"])
+    run(["helm", "lint", "--strict", str(HELM_CHART), *kube_133,
+         "--set", "operator.enabled=true", "--set", f"operator.config.gamjaEndpoint={endpoint}"])
+    op_values = {
+        "idVault": {"enabled": True},
+        "ingress": {
+            "enabled": True,
+            "className": "nginx",
+            "adminConsoleHost": "admin.gamja.example.com",
+            "idVaultHost": sts_host,
+            "tlsSecretName": "gamja-tls",
+            "trustedOuterCIDRs": ["10.240.10.0/24"],
+        },
+        "operator": {
+            "enabled": True,
+            "config": {"gamjaEndpoint": endpoint},
+            "tenantNamespaces": ["team-a", "team-b"],
+            "serviceMonitor": {"enabled": True},
+        }
+    }
+    combined = render(op_values, extra=kube_133)
+    assert_no_clusterwide_secret_or_token_rbac(combined)
+
+    dep = one(combined, "Deployment", suffix="-operator")
+    assert dep["spec"]["replicas"] == 2
+    pod_spec = dep["spec"]["template"]["spec"]
+    assert pod_spec["securityContext"]["runAsUser"] == 10001
+    assert pod_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    container = pod_spec["containers"][0]
+    assert container["image"] == "ghcr.io/gldscc/gamja-operator:0.2.0"
+    assert container["livenessProbe"]["httpGet"]["path"] == "/healthz"
+    assert container["readinessProbe"]["httpGet"]["path"] == "/readyz"
+    assert container["ports"][0]["containerPort"] == 8080
+
+    one(combined, "ServiceAccount", suffix="-operator")
+    one(combined, "Service", suffix="-operator")
+    one(combined, "PodDisruptionBudget", suffix="-operator")
+    one(combined, "ServiceMonitor", suffix="-operator")
+
+    # Least-privilege ClusterRole + release-namespace Lease Role + per-tenant Roles.
+    cr = one(combined, "ClusterRole", suffix="-operator")
+    cr_resources = {r for rule in cr["rules"] for r in rule["resources"]}
+    assert cr_resources == {"events", "gamjastacks", "gamjapreviews", "gamjastacks/status", "gamjapreviews/status"}
+    lease_role = one(combined, "Role", suffix="-operator-leader-election")
+    assert lease_role["metadata"]["namespace"] == "storage"
+    assert lease_role["rules"][0]["apiGroups"] == ["coordination.k8s.io"]
+    assert lease_role["rules"][0]["resources"] == ["leases"]
+
+    tenant_roles = [d for d in all_of(combined, "Role") if d["metadata"]["name"] == "gamja-operator-tenant"]
+    tenant_bindings = [d for d in all_of(combined, "RoleBinding") if d["metadata"]["name"] == "gamja-operator-tenant"]
+    assert sorted(r["metadata"]["namespace"] for r in tenant_roles) == ["team-a", "team-b"]
+    assert sorted(b["metadata"]["namespace"] for b in tenant_bindings) == ["team-a", "team-b"]
+    for role in tenant_roles:
+        token_rule = [r for r in role["rules"] if "serviceaccounts/token" in r["resources"]]
+        assert len(token_rule) == 1
+        assert token_rule[0]["resourceNames"] == ["gamja-stack"]
+        assert token_rule[0]["verbs"] == ["create"]
+
+    # Validate rendered operator.toml with the real `gamja-operator check-config` binary when built.
+    op_cm = one(combined, "ConfigMap", suffix="-operator-config")["data"]
+    op_cfg = tomllib.loads(op_cm["operator.toml"])
+    assert op_cfg["gamja_endpoint"] == endpoint
+    ingress = one(combined, "Ingress")["spec"]
+    sts_rule, = [rule for rule in ingress["rules"] if rule["host"] == sts_host]
+    sts_path, = [path for path in sts_rule["http"]["paths"] if path["path"] == "/sts"]
+    assert sts_path["backend"]["service"] == {"name": "test-gamja-edge-data", "port": {"name": "http"}}
+    assert any(sts_host in tls["hosts"] and tls["secretName"] == "gamja-tls" for tls in ingress["tls"])
+    assert op_cfg["resync_interval_s"] == 300
+    assert op_cfg["max_concurrent_reconciles"] == 8
+    assert op_cfg["lease_name"] == "gamja-operator-leader"
+    assert op_cfg["lease_duration_s"] == 15
+    assert op_cfg["renew_period_s"] == 5
+    if "gamja-operator" in binaries:
+        with tempfile.TemporaryDirectory(prefix="gamja-operator-cfg-") as d:
+            p = Path(d) / "operator.toml"
+            p.write_text(op_cm["operator.toml"])
+            run([str(bin_dir / "gamja-operator"), "check-config", str(p)])
+
+    checksum = dep["spec"]["template"]["metadata"]["annotations"]["checksum/config"]
+    for key, value in [
+        ("gamjaEndpoint", "https://other-sts.gamja.example.com"),
+        ("stsAudience", "other-audience"),
+    ]:
+        changed = render(op_values, extra=(*kube_133, "--set", f"operator.config.{key}={value}"))
+        changed_template = one(changed, "Deployment", suffix="-operator")["spec"]["template"]
+        assert changed_template["metadata"]["annotations"]["checksum/config"] != checksum
+
+    for valid_origin in [
+        "https://sts.gamja.example.com:8443/",
+        "https://sts.gamja.example.com:65535",
+        "http://127.1.2.3:8443",
+        "http://[::1]:8443/",
+        "http://[0:0:0:0:0:0:0:1]",
+    ]:
+        render({"config": {"gamjaEndpoint": valid_origin}}, extra=kube_133, chart=OPERATOR_CHART)
+
+    bad_origins = [
+        "",
+        "http://gamja.example.com",
+        "http://localhost",
+        "http://127.0.0.1.example.com",
+        "https://",
+        "https://sts.gamja.example.com/sts",
+        "https://sts.gamja.example.com/?q=1",
+        "https://sts.gamja.example.com/#fragment",
+        "https://user@sts.gamja.example.com",
+        "https://sts.gamja.example.com:0",
+        "https://sts.gamja.example.com:65536",
+    ]
+    for origin in bad_origins:
+        bad_endpoint = render(
+            {"operator": {"enabled": True, "config": {"gamjaEndpoint": origin}}},
+            ok=False,
+            extra=kube_133,
+        )
+        assert "gamjaEndpoint" in bad_endpoint, bad_endpoint
+
+    bad_ns = render(
+        {"operator": {"enabled": True, "config": {"gamjaEndpoint": endpoint},
+                      "tenantNamespaces": ["team-a", "team-a"]}},
+        ok=False,
+        extra=("--kube-version", "1.33.0"),
+    )
+    assert "duplicates" in bad_ns
+    return 2 + len(bad_origins)
 
 
 def assert_installer_script(script: str):
@@ -987,23 +1146,33 @@ def check_app_version_image_tags():
     csi_override_img = csi_override_by_id[("Deployment", "test-block-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
     assert csi_override_img == "ghcr.io/gldscc/gamja-csi:v9.9.9-csi", csi_override_img
 
-    # 4. Packaged release chart propagates non-0.2.0 --app-version to vendored csi subchart pods,
-    #    while an explicit csi.image.tag override still wins.
-    release_ver = "9.8.7"
+    # 4. The packaged subcharts use the release tag and preserve explicit CSI overrides.
+    # The operator repository follows the same owner and image name as the manifest job.
+    owner, release_ver = "release-test-owner", "9.8.7-rc.1"
     assert release_ver != helm_app_ver and release_ver != csi_app_ver
+    manifest = json.loads((DEPLOY / "components.json").read_text())
+    operator_image, = [c["image"] for c in manifest["components"] if c["id"] == "operator"]
     package_script = DEPLOY.parent / "scripts" / "ci" / "package-helm.sh"
     with tempfile.TemporaryDirectory(prefix="gamja-pkg-") as pkg_dir:
-        run(["bash", str(package_script), release_ver, pkg_dir])
+        run(["bash", str(package_script), release_ver, pkg_dir], env={**os.environ, "OWNER": owner})
         helm_tgz = Path(pkg_dir) / f"gamja-{release_ver}.tgz"
         ctrl_tgz = Path(pkg_dir) / f"gamja-controller-{release_ver}.tgz"
         assert helm_tgz.is_file() and ctrl_tgz.is_file(), list(Path(pkg_dir).iterdir())
 
-        pkg_values = {"csi": {"enabled": True, **csi_base}}
-        pkg_docs = render(pkg_values, chart=helm_tgz, seccomp_chart=HELM_CHART)
+        pkg_values = {
+            "csi": {"enabled": True, **csi_base},
+            "operator": {"enabled": True, "config": {"gamjaEndpoint": "https://sts.gamja.example.com"}},
+        }
+        pkg_docs = render(
+            pkg_values, extra=("--kube-version", "1.33.0"),
+            chart=helm_tgz, seccomp_chart=HELM_CHART,
+        )
         pkg_by_id = {(d["kind"], d["metadata"]["name"]): d for d in pkg_docs}
         pkg_agent_img = pkg_by_id[("StatefulSet", "test-gamja-agent")]["spec"]["template"]["spec"]["containers"][0]["image"]
         pkg_csi_ctrl_img = pkg_by_id[("Deployment", "test-block-controller")]["spec"]["template"]["spec"]["containers"][0]["image"]
         pkg_csi_node_img = pkg_by_id[("DaemonSet", "test-block-node")]["spec"]["template"]["spec"]["containers"][0]["image"]
+        operator_pod = one(pkg_docs, "Deployment", suffix="-operator")["spec"]["template"]["spec"]
+        assert operator_pod["containers"][0]["image"] == f"ghcr.io/{owner}/{operator_image}:{release_ver}"
         assert pkg_agent_img == f"ghcr.io/gldscc/gamja-agent:{release_ver}", pkg_agent_img
         assert pkg_csi_ctrl_img == f"ghcr.io/gldscc/gamja-csi:{release_ver}", pkg_csi_ctrl_img
         assert pkg_csi_node_img == f"ghcr.io/gldscc/gamja-csi:{release_ver}", pkg_csi_node_img
@@ -1480,9 +1649,10 @@ def main():
     check_app_version_image_tags()
     check_agent_gateway_sqs_rdb_parity()
     csi_rejections = check_csi_chart(bin_dir, binaries)
-    total_rejections = ctrl_rejections + len(invalid) + 10 + csi_rejections
+    operator_rejections = check_operator_chart(bin_dir, binaries)
+    total_rejections = ctrl_rejections + len(invalid) + 10 + csi_rejections + operator_rejections
     print(
-        f"Helm deploy/controller, deploy/helm (MSA) & charts/csi passed lint, render, selected real binary "
+        f"Helm deploy/controller, deploy/helm (MSA), charts/csi & charts/operator passed lint, render, selected real binary "
         f"check-config, and {total_rejections} rejection cases; no cluster mutation."
     )
 

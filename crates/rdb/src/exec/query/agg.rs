@@ -1,11 +1,12 @@
 //! Projection, `GROUP BY`, `HAVING`, and aggregate evaluation (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`).
 
-use super::{MaterializedRelation, default_expr_name};
+use super::{MaterializedRelation, SelectExecCtx, default_expr_name};
 use crate::{
+    exec::projection::PlainProjection,
     expr::{
         EvalContext, EvalRow,
         cast::{compare_values, to_f64, to_i64},
-        eval_expr, is_truthy,
+        eval_expr, eval_row_comparison, is_truthy,
     },
     sql::ast::{Expr, SelectItem, SelectStmt},
 };
@@ -22,30 +23,14 @@ pub(super) fn eval_plain_select(
     region: &str,
     outbox: &mut Vec<RdbOutboxMessage>,
 ) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, SortCarrier)> {
-    let mut out_cols: Vec<RdbColumnMeta> = Vec::new();
-    let mut out_rows: Vec<Vec<RdbValue>> = Vec::with_capacity(rel.rows.len());
-
-    // Build header metadata even when 0 rows match.
-    for item in &stmt.projection {
-        match item {
-            SelectItem::Wildcard => {
-                for ((_, name), ty) in rel.columns.iter().zip(rel.col_types.iter()) {
-                    out_cols.push(RdbColumnMeta::simple(name, ty.clone(), true));
-                }
-            }
-            SelectItem::QualifiedWildcard(qual) => {
-                for ((tbl, name), ty) in rel.columns.iter().zip(rel.col_types.iter()) {
-                    if tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(qual)) {
-                        out_cols.push(RdbColumnMeta::simple(name, ty.clone(), true));
-                    }
-                }
-            }
-            SelectItem::Expr { expr, alias } => {
-                let name = alias.clone().unwrap_or_else(|| default_expr_name(expr));
-                out_cols.push(RdbColumnMeta::simple(name, RdbColumnType::Text, true));
-            }
-        }
-    }
+    let mut projection = PlainProjection::new(&stmt.projection, &rel.columns, &rel.col_types);
+    let mut out_rows = Vec::with_capacity(rel.rows.len());
+    let mut ctx = EvalContext {
+        session,
+        params,
+        region,
+        outbox,
+    };
 
     for row in &rel.rows {
         session.check_timeout()?;
@@ -53,47 +38,15 @@ pub(super) fn eval_plain_select(
             columns: &rel.columns,
             values: row,
         };
-        let mut projected = Vec::with_capacity(out_cols.len());
-        let mut col_idx = 0usize;
-        for item in &stmt.projection {
-            match item {
-                SelectItem::Wildcard => {
-                    for v in row {
-                        projected.push(v.clone());
-                        col_idx += 1;
-                    }
-                }
-                SelectItem::QualifiedWildcard(qual) => {
-                    for ((tbl, _), v) in rel.columns.iter().zip(row.iter()) {
-                        if tbl.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(qual)) {
-                            projected.push(v.clone());
-                            col_idx += 1;
-                        }
-                    }
-                }
-                SelectItem::Expr { expr, .. } => {
-                    let mut ctx = EvalContext {
-                        session,
-                        params,
-                        region,
-                        outbox,
-                    };
-                    let val = eval_expr(expr, &erow, &mut ctx)?;
-                    if !val.is_null() && col_idx < out_cols.len() {
-                        let ty = val.inferred_type();
-                        out_cols[col_idx].type_oid = ty.pg_type_oid();
-                        out_cols[col_idx].col_type = ty;
-                    }
-                    projected.push(val);
-                    col_idx += 1;
-                }
-            }
+        let projected = projection.eval_row(&erow, &mut ctx)?;
+        if let Some(columns) = projection.inferred_columns(&projected) {
+            projection.columns = columns;
         }
         out_rows.push(projected);
     }
 
     Ok((
-        out_cols,
+        projection.columns,
         out_rows,
         Some((rel.columns.clone(), rel.rows.clone())),
     ))
@@ -327,8 +280,13 @@ fn eval_agg_expr(
         }
     }
     if let Expr::Binary { left, op, right } = expr {
-        let lv = eval_agg_expr(left, columns, group_rows, session, params, region, outbox)?;
-        let rv = eval_agg_expr(right, columns, group_rows, session, params, region, outbox)?;
+        let mut eval =
+            |expr: &Expr| eval_agg_expr(expr, columns, group_rows, session, params, region, outbox);
+        if let (Expr::Row(lhs), Expr::Row(rhs)) = (left.as_ref(), right.as_ref()) {
+            return eval_row_comparison(*op, lhs, rhs, |l, r| Ok((eval(l)?, eval(r)?)));
+        }
+        let lv = eval(left)?;
+        let rv = eval(right)?;
         let synth = Expr::Binary {
             left: Box::new(Expr::Literal(lv)),
             op: *op,
@@ -394,6 +352,78 @@ pub(super) fn expr_has_agg(expr: &Expr) -> bool {
                     .any(|(c, r)| expr_has_agg(c) || expr_has_agg(r))
                 || else_expr.as_deref().is_some_and(expr_has_agg)
         }
+        Expr::Array(elems) | Expr::Row(elems) => elems.iter().any(expr_has_agg),
         _ => false,
     }
+}
+
+pub(super) type SortSourceRows = (Vec<(Option<String>, String)>, Vec<Vec<RdbValue>>);
+
+pub(super) fn sort_projected_rows(
+    sctx: &SelectExecCtx<'_>,
+    proj_cols: &[RdbColumnMeta],
+    proj_rows: Vec<Vec<RdbValue>>,
+    sort_rows: Option<&SortSourceRows>,
+    region: &str,
+) -> RdbResult<Vec<Vec<RdbValue>>> {
+    let mut order_keys: Vec<Vec<RdbValue>> = Vec::with_capacity(proj_rows.len());
+    let out_col_names: Vec<(Option<String>, String)> =
+        proj_cols.iter().map(|c| (None, c.name.clone())).collect();
+    for (idx, row) in proj_rows.iter().enumerate() {
+        sctx.session.check_timeout()?;
+        let mut combined_cols =
+            sort_rows.map_or_else(|| out_col_names.clone(), |(sc, _)| sc.clone());
+        let mut combined_vals = sort_rows.map_or_else(|| row.clone(), |(_, sr)| sr[idx].clone());
+        combined_cols.extend(out_col_names.iter().cloned());
+        combined_vals.extend(row.iter().cloned());
+        let erow = EvalRow {
+            columns: &combined_cols,
+            values: &combined_vals,
+        };
+        let mut keys = Vec::with_capacity(sctx.stmt.order_by.len());
+        let mut dummy_outbox = Vec::new();
+        for item in &sctx.stmt.order_by {
+            let mut ctx = EvalContext {
+                session: sctx.session,
+                params: sctx.params,
+                region,
+                outbox: &mut dummy_outbox,
+            };
+            keys.push(eval_expr(&item.expr, &erow, &mut ctx)?);
+        }
+        order_keys.push(keys);
+    }
+    let mut perm: Vec<usize> = (0..proj_rows.len()).collect();
+    perm.sort_by(|&a, &b| {
+        for (i, item) in sctx.stmt.order_by.iter().enumerate() {
+            let va = &order_keys[a][i];
+            let vb = &order_keys[b][i];
+            let ord = match (va.is_null(), vb.is_null()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => {
+                    if item.nulls_first.unwrap_or(item.desc) {
+                        Ordering::Less
+                    } else {
+                        Ordering::Greater
+                    }
+                }
+                (false, true) => {
+                    if item.nulls_first.unwrap_or(item.desc) {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }
+                }
+                (false, false) => {
+                    let raw = compare_values(va, vb);
+                    if item.desc { raw.reverse() } else { raw }
+                }
+            };
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        Ordering::Equal
+    });
+    Ok(perm.iter().map(|&i| proj_rows[i].clone()).collect())
 }

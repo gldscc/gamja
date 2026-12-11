@@ -28,6 +28,17 @@ use transport::{
 struct UnusedBackend;
 
 impl TableControlPlane for UnusedBackend {
+    fn region(&self) -> &str {
+        "us-east-1"
+    }
+    fn update_table_schema(
+        &self,
+        _: &str,
+        _: &contracts::table::TableSchemaUpdate,
+    ) -> Result<DescribeTableReply, DynamoError> {
+        Err(DynamoError::validation("unexpected test schema update"))
+    }
+
     fn create_table(&self, _: &CreateTableRequest) -> Result<CreateTableReply, DynamoError> {
         unreachable!()
     }

@@ -47,6 +47,8 @@ pub(crate) trait OwnerStateBackend: Send + Sync {
     fn remove_branch_owner(&self, branch_id: &str) -> Result<()>;
     #[cfg(any(test, feature = "user"))]
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>>;
+    #[cfg(feature = "user")]
+    fn find_autorag_owner(&self, policy_id: &str) -> Result<Option<String>>;
     fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()>;
     fn remove_autorag_owner(&self, policy_id: &str) -> Result<()>;
     #[cfg(feature = "user")]
@@ -107,7 +109,7 @@ impl TableOwnerStateBackend {
     }
 
     #[cfg(feature = "user")]
-    fn get_record(&self, kind: &str, resource_id: &str) -> Result<Option<Vec<u8>>> {
+    fn get_record(&self, kind: &str, resource_id: &str) -> Result<Option<Item>> {
         let table_id = self.tables.ensure_table(&console_owners_spec())?;
         let resp = self.tables.tables().get_item(&GetItemReq {
             table_id,
@@ -116,10 +118,7 @@ impl TableOwnerStateBackend {
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
         })?;
-        Ok(resp.item.and_then(|it| match it.get("val") {
-            Some(AttributeValue::B(b)) => Some(b.clone()),
-            _ => None,
-        }))
+        Ok(resp.item)
     }
 
     #[cfg(any(test, feature = "user"))]
@@ -213,6 +212,19 @@ impl OwnerStateBackend for TableOwnerStateBackend {
         self.load_str_owners(KIND_AUTORAG_OWNER)
     }
 
+    #[cfg(feature = "user")]
+    fn find_autorag_owner(&self, policy_id: &str) -> Result<Option<String>> {
+        let Some(mut item) = self.get_record(KIND_AUTORAG_OWNER, policy_id)? else {
+            return Ok(None);
+        };
+        let Some(AttributeValue::B(raw)) = item.remove("val") else {
+            return Err(Error::corruption("missing Auto-RAG owner value"));
+        };
+        String::from_utf8(raw)
+            .map(Some)
+            .map_err(|_| Error::corruption("invalid Auto-RAG owner value"))
+    }
+
     fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()> {
         self.put_record(KIND_AUTORAG_OWNER, policy_id, owner.as_bytes())
     }
@@ -234,10 +246,13 @@ impl OwnerStateBackend for TableOwnerStateBackend {
 
     #[cfg(feature = "user")]
     fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
-        let Some(raw) = self.get_record(KIND_VOLUME_OWNER, volume_id)? else {
+        let Some(item) = self.get_record(KIND_VOLUME_OWNER, volume_id)? else {
             return Ok(None);
         };
-        Ok(serde_json::from_slice::<VolumeOwnerMeta>(&raw).ok())
+        let Some(AttributeValue::B(raw)) = item.get("val") else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_slice::<VolumeOwnerMeta>(raw).ok())
     }
 
     #[cfg(all(test, feature = "user"))]
@@ -284,6 +299,11 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
 
     #[cfg(any(test, feature = "user"))]
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
+        Err(controller_unavailable())
+    }
+
+    #[cfg(feature = "user")]
+    fn find_autorag_owner(&self, _policy_id: &str) -> Result<Option<String>> {
         Err(controller_unavailable())
     }
 
@@ -372,6 +392,11 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
     #[cfg(any(test, feature = "user"))]
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
         Ok(self.state.lock().autorag_owners.clone())
+    }
+
+    #[cfg(feature = "user")]
+    fn find_autorag_owner(&self, policy_id: &str) -> Result<Option<String>> {
+        Ok(self.state.lock().autorag_owners.get(policy_id).cloned())
     }
 
     fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()> {

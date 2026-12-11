@@ -1,14 +1,23 @@
-use super::{AutoRagObjectReader, AutoRagRuntime};
-use crate::table_runtime::{TableRuntime, TableRuntimeConfig};
+use super::{AgentAutoRagRpc, AutoRagObjectReader, AutoRagRuntime, UpsertPrecondition};
+use crate::{
+    runtime::microstore_routing::{CatalogAuthority, TestFixture},
+    table_runtime::{TableRuntime, TableRuntimeConfig},
+};
 use contracts::{
     SecretString,
-    auto_rag::{AutoRagPolicy, CreateAutoRagPolicyReq, EmbedEndpointConfig},
+    auto_rag::{
+        AutoRagPolicy, CreateAutoRagPolicyReq, DLQ_PAGE_SIZE, EmbedEndpointConfig,
+        rpc::{AutoRagRpcReq, AutoRagRpcResp},
+    },
     events::{CloudEvent, EventSeverity},
     replication::ReplicaGroupId,
     storage::KvDurabilityPort,
-    table::{AttributeValue, KeyCondition, PartitionId, QueryReq, TableId, TablePort},
+    table::{
+        AttributeValue, KeyCondition, PartitionId, QueryReq, TableId, TablePort,
+        UnreachableTableIdAuthority,
+    },
 };
-use model::{DatasetId, Result};
+use model::{DatasetId, Error, Result};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
@@ -22,7 +31,11 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
-use table::{auto_rag::object_partition_key, engine::TableEngine};
+use table::{
+    auto_rag::{default_rag_table_schema, object_partition_key},
+    engine::TableEngine,
+};
+use transport::AutoRagRpcHandler;
 use volume::Limits;
 
 #[derive(Clone, Debug)]
@@ -298,6 +311,53 @@ fn mk_policy(
     .expect("valid policy")
 }
 
+#[test]
+fn disabled_policy_upsert_conflicts_after_concurrent_delete() -> Result<()> {
+    let fixture = TestFixture::open(4)?;
+    let local = fixture.table_router();
+    let mut policy = mk_policy("pol-delete-race", "docs/", "rag_delete_race", None);
+    policy.enabled = false;
+    let target = local.create_table(&default_rag_table_schema(TableId(1), &policy)?.into())?;
+    let catalog = Arc::new(CatalogAuthority(Mutex::new(Some(target.clone()))));
+    let enrolled = local
+        .as_ref()
+        .clone()
+        .with_table_id_authority(Arc::new(UnreachableTableIdAuthority))
+        .with_schema_authority(catalog.clone());
+    let authority = enrolled.metadata_authority_engine()?;
+    let rpc = AgentAutoRagRpc::new(Arc::new(enrolled));
+    let upsert = || rpc.handle(AutoRagRpcReq::UpsertPolicy(policy.clone()));
+
+    assert!(matches!(upsert()?, AutoRagRpcResp::Unit));
+    catalog.0.lock().take();
+    let policy_id = policy.policy_id.clone();
+    rpc.set_after_policy_read_hook(Box::new(move |rpc| {
+        assert!(matches!(
+            rpc.handle(AutoRagRpcReq::DeletePolicy { policy_id })?,
+            AutoRagRpcResp::Unit
+        ));
+        Ok(())
+    }));
+
+    let rag = authority.auto_rag();
+    let err = upsert().unwrap_err();
+    assert!(
+        matches!(&err, Error::Conflict(message) if message == "policy was deleted concurrently; retry"),
+        "{err:?}"
+    );
+    assert!(rag.get_policy(&policy.policy_id)?.is_none());
+
+    assert!(matches!(upsert(), Err(Error::NotFound)));
+    assert!(rag.get_policy(&policy.policy_id)?.is_none());
+
+    *catalog.0.lock() = Some(target);
+    assert!(matches!(upsert()?, AutoRagRpcResp::Unit));
+    let recreated = rag.get_policy(&policy.policy_id)?.ok_or(Error::NotFound)?;
+    assert!(!recreated.enabled);
+    assert_eq!(recreated.target_table, policy.target_table);
+    Ok(())
+}
+
 fn mk_event(id: &str, event_type: &str, ts: u64, key: &str) -> CloudEvent {
     CloudEvent::new(
         id,
@@ -348,7 +408,7 @@ fn batch_retries_accepted_events_after_policy_read_backpressure() -> Result<()> 
     let policy = mk_policy("pol-retry", "docs/", "rag_retry", None);
     let table_id = TableId(9113);
     rag.ensure_table(table_id, &policy)?;
-    rag.upsert_policy(&policy)?;
+    rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
 
     let keys = ["docs/one.md", "docs/two.md", "docs/three.md"];
     let payload = b"# Retry\nEvery accepted event is indexed.";
@@ -407,7 +467,7 @@ fn batch_retries_accepted_events_after_policy_read_backpressure() -> Result<()> 
     for key in keys {
         assert!(!query_chunks(&tr, table_id, "kb", key)?.is_empty());
     }
-    assert!(rag.list_dlq(None)?.is_empty());
+    assert!(rag.list_dlq(None, DLQ_PAGE_SIZE, None)?.entries.is_empty());
     let finished = rag.queue_stats();
     assert_eq!(finished.queue_len, 0);
     assert_eq!(finished.enqueued_total, 3);
@@ -446,12 +506,12 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
     );
     let dense_table_id = TableId(9114);
     rag.ensure_table(dense_table_id, &dense_policy)?;
-    rag.upsert_policy(&dense_policy)?;
+    rag.upsert_policy(&dense_policy, UpsertPrecondition::Any)?;
 
     let bm25_policy = mk_policy("pol-dlq-bm25", "docs/good", "rag_dlq_bm25", None);
     let bm25_table_id = TableId(9116);
     rag.ensure_table(bm25_table_id, &bm25_policy)?;
-    rag.upsert_policy(&bm25_policy)?;
+    rag.upsert_policy(&bm25_policy, UpsertPrecondition::Any)?;
 
     // S3 accepts 1,024-byte Content-Type values, exceeding the 512-byte DLQ codec cap.
     let mime = "text/markdown; note=";
@@ -483,7 +543,7 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
     assert_eq!(rag.queue_stats().queue_len, 0);
     assert_eq!(rag.queue_stats().failed_events_total, 1);
 
-    let dlq = rag.list_dlq(None)?;
+    let dlq = rag.list_dlq(None, DLQ_PAGE_SIZE, None)?.entries;
     assert_eq!(dlq.len(), 1);
     assert_eq!(dlq[0].policy_id, dense_policy.policy_id);
     assert_eq!(dlq[0].bucket, "kb");
@@ -499,7 +559,7 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
     let rag_reopened = tr_reopened.auto_rag();
     rag_reopened.attach_tokio_handle(rt.handle().clone());
 
-    let dlq_after_reopen = rag_reopened.list_dlq(None)?;
+    let dlq_after_reopen = rag_reopened.list_dlq(None, DLQ_PAGE_SIZE, None)?.entries;
     assert_eq!(dlq_after_reopen.len(), 1);
     assert_eq!(dlq_after_reopen[0].entry_id, dlq[0].entry_id);
     assert_eq!(dlq_after_reopen[0].bucket, "kb");
@@ -513,7 +573,12 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
     assert_eq!(report.attempted, 1);
     assert_eq!(report.recovered, 1);
     assert_eq!(report.still_failing, 0);
-    assert!(rag_reopened.list_dlq(None)?.is_empty());
+    assert!(
+        rag_reopened
+            .list_dlq(None, DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
     assert_eq!(rag_reopened.stats(&dense_policy.policy_id)?.dlq_count, 0);
     assert_eq!(
         rag_reopened.stats(&dense_policy.policy_id)?.indexed_objects,
@@ -548,7 +613,7 @@ fn batch_retains_head_until_dlq_commit_succeeds() -> Result<()> {
     let policy = mk_policy("pol-dlq-retry", "docs/", "rag_dlq_retry", None);
     let table_id = TableId(9115);
     rag.ensure_table(table_id, &policy)?;
-    rag.upsert_policy(&policy)?;
+    rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
 
     for (id, key, payload) in [
         ("missing", "docs/missing.md", None),
@@ -566,10 +631,10 @@ fn batch_retains_head_until_dlq_commit_succeeds() -> Result<()> {
     assert!(matches!(rag.step_once(2), Err(model::Error::Io(_))));
     assert_eq!(rag.queue_stats().queue_len, 2);
     assert_eq!(rag.queue_stats().processed_events_total, 0);
-    assert!(rag.list_dlq(None)?.is_empty());
+    assert!(rag.list_dlq(None, DLQ_PAGE_SIZE, None)?.entries.is_empty());
 
     assert_eq!(rag.step_once(1)?, 1);
-    let entries = rag.list_dlq(None)?;
+    let entries = rag.list_dlq(None, DLQ_PAGE_SIZE, None)?.entries;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].object_key, "docs/missing.md");
     assert_eq!(rag.queue_stats().queue_len, 1);
@@ -647,10 +712,10 @@ fn multi_policy_event_honors_per_policy_embedder_and_zero_egress_isolation() -> 
     rag.ensure_table(tid_b, &pol_b)?;
     rag.ensure_table(tid_zero, &pol_zero)?;
     rag.ensure_table(tid_other, &pol_other)?;
-    rag.upsert_policy(&pol_a)?;
-    rag.upsert_policy(&pol_b)?;
-    rag.upsert_policy(&pol_zero)?;
-    rag.upsert_policy(&pol_other)?;
+    rag.upsert_policy(&pol_a, UpsertPrecondition::Any)?;
+    rag.upsert_policy(&pol_b, UpsertPrecondition::Any)?;
+    rag.upsert_policy(&pol_zero, UpsertPrecondition::Any)?;
+    rag.upsert_policy(&pol_other, UpsertPrecondition::Any)?;
 
     assert!(rag.enqueue_cloud_event(
         mk_event(
@@ -777,8 +842,8 @@ fn multi_policy_partial_embedder_failure_isolates_dlq_and_preserves_other_polici
     let tid_zero = TableId(9112);
     rag.ensure_table(tid_dense, &pol_dense)?;
     rag.ensure_table(tid_zero, &pol_zero)?;
-    rag.upsert_policy(&pol_dense)?;
-    rag.upsert_policy(&pol_zero)?;
+    rag.upsert_policy(&pol_dense, UpsertPrecondition::Any)?;
+    rag.upsert_policy(&pol_zero, UpsertPrecondition::Any)?;
 
     // 1. Even with Tokio handle detached (worker_for_policy fails for dense policy),
     //    the matching zero-egress policy still succeeds while dense policy lands in DLQ.
@@ -813,7 +878,7 @@ fn multi_policy_partial_embedder_failure_isolates_dlq_and_preserves_other_polici
 
     // 3. Heal embedder -> DLQ replay recovers pol-flaky-dense and writes its vectors.
     srv_flaky.set_fail_503(false);
-    let rep_ok = rag.replay_dlq(Some("pol-flaky-dense"), 10)?;
+    let rep_ok = rag.replay_dlq(None, 1)?;
     assert_eq!(rep_ok.attempted, 1);
     assert_eq!(rep_ok.recovered, 1);
     assert_eq!(rep_ok.still_failing, 0);
@@ -903,9 +968,9 @@ fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egr
     rag.ensure_table(tid_stay, &pol_stay)?;
     rag.ensure_table(tid_zero, &pol_to_zero)?;
     rag.ensure_table(tid_del, &pol_to_del)?;
-    rag.upsert_policy(&pol_stay)?;
-    rag.upsert_policy(&pol_to_zero)?;
-    rag.upsert_policy(&pol_to_del)?;
+    rag.upsert_policy(&pol_stay, UpsertPrecondition::Any)?;
+    rag.upsert_policy(&pol_to_zero, UpsertPrecondition::Any)?;
+    rag.upsert_policy(&pol_to_del, UpsertPrecondition::Any)?;
 
     let rag_hook = Arc::clone(rag);
     let updated_zero = mk_policy("pol-2-to-zero", "docs/", "rag_fetch_zero", None);
@@ -913,7 +978,7 @@ fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egr
         payload: b"# Fetch Race\nPolicy switched to zero-egress or deleted during fetch.".to_vec(),
         on_read: Box::new(move || {
             rag_hook
-                .upsert_policy(&updated_zero)
+                .upsert_policy(&updated_zero, UpsertPrecondition::Any)
                 .expect("update pol-2-to-zero to zero-egress during fetch");
             rag_hook
                 .delete_policy("pol-3-to-del")
@@ -956,7 +1021,11 @@ fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egr
 
     assert!(query_chunks(&tr, tid_del, "kb", "docs/fetch-race.md")?.is_empty());
     assert!(rag.get_policy("pol-3-to-del")?.is_none());
-    assert!(rag.list_dlq(Some("pol-3-to-del"))?.is_empty());
+    assert!(
+        rag.list_dlq(Some("pol-3-to-del"), DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -1025,8 +1094,8 @@ fn policy_updated_to_zero_egress_at_dispatch_boundary_blocks_stale_egress() -> R
     let tid_b = TableId(9132);
     rag.ensure_table(tid_a, &pol_a)?;
     rag.ensure_table(tid_b, &pol_b)?;
-    rag.upsert_policy(&pol_a)?;
-    rag.upsert_policy(&pol_b)?;
+    rag.upsert_policy(&pol_a, UpsertPrecondition::Any)?;
+    rag.upsert_policy(&pol_b, UpsertPrecondition::Any)?;
 
     assert!(
         rag.enqueue_cloud_event(
@@ -1060,7 +1129,7 @@ fn policy_updated_to_zero_egress_at_dispatch_boundary_blocks_stale_egress() -> R
     let updated_b_zero = mk_policy("pol-b-to-zero", "docs/", "rag_mid_b", None);
     let mut_thread = std::thread::spawn(move || {
         rag_mut
-            .upsert_policy(&updated_b_zero)
+            .upsert_policy(&updated_b_zero, UpsertPrecondition::Any)
             .expect("update pol-b-to-zero to zero-egress");
         let _ = mut_done_tx.send(());
     });
@@ -1153,8 +1222,8 @@ fn policy_deleted_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
     let tid_c = TableId(9136);
     rag.ensure_table(tid_a, &pol_a)?;
     rag.ensure_table(tid_c, &pol_c)?;
-    rag.upsert_policy(&pol_a)?;
-    rag.upsert_policy(&pol_c)?;
+    rag.upsert_policy(&pol_a, UpsertPrecondition::Any)?;
+    rag.upsert_policy(&pol_c, UpsertPrecondition::Any)?;
 
     assert!(
         rag.enqueue_cloud_event(
@@ -1217,7 +1286,11 @@ fn policy_deleted_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
     assert_eq!(items_a[0].get("emb"), Some(&AttributeValue::V(vec_first)));
     assert!(query_chunks(&tr, tid_c, "kb", "docs/mid-loop-del.md")?.is_empty());
     assert!(rag.get_policy("pol-c-to-del")?.is_none());
-    assert!(rag.list_dlq(Some("pol-c-to-del"))?.is_empty());
+    assert!(
+        rag.list_dlq(Some("pol-c-to-del"), DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -1247,12 +1320,15 @@ fn revision_fence_blocks_superseded_embedder_before_egress() -> Result<()> {
     );
     let tid = TableId(9141);
     rag.ensure_table(tid, &pol)?;
-    rag.upsert_policy(&pol)?;
+    rag.upsert_policy(&pol, UpsertPrecondition::Any)?;
 
     // Build a worker pinned to the pre-mutation epoch, then mutate the policy to zero-egress.
     let stale_epoch = rag.policy_epoch();
     let stale_worker = rag.worker_for_policy(&pol, stale_epoch)?;
-    rag.upsert_policy(&mk_policy("pol-fenced", "docs/", "rag_fenced", None))?;
+    rag.upsert_policy(
+        &mk_policy("pol-fenced", "docs/", "rag_fenced", None),
+        UpsertPrecondition::Any,
+    )?;
 
     let evt = contracts::auto_rag::AutoRagObjectEvent::from_cloud_event(
         &mk_event(
@@ -1272,6 +1348,10 @@ fn revision_fence_blocks_superseded_embedder_before_egress() -> Result<()> {
         srv.recorded().is_empty(),
         "fenced embedder must abort before any outbound HTTP call"
     );
-    assert!(rag.list_dlq(Some("pol-fenced"))?.is_empty());
+    assert!(
+        rag.list_dlq(Some("pol-fenced"), DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
     Ok(())
 }

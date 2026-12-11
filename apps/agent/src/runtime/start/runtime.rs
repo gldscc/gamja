@@ -282,6 +282,7 @@ pub(super) fn spawn_background_workers(
             admin: &repl_shield.admin,
             tree_state: &storage.tree_state,
             slab_plane: &storage.slab_plane,
+            table_router: &data.table_router,
             replication: &repl_shield.replication,
             quota: &data.quota,
             shield: &repl_shield.shield,

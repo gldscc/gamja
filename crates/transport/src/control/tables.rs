@@ -3,8 +3,8 @@
 use crate::control::ControllerClient;
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableId, TableName, TableSchema, TableSpec,
-    validate_table_selector,
+    PartitionId, PartitionRange, TableId, TableName, TableSchema, TableSchemaAuthority,
+    TableSchemaUpdate, TableSpec, validate_table_selector,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -245,7 +245,32 @@ pub struct SplitPartitionReply {
     pub directory: PartitionDirectorySnapshot,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateTableSchemaRequest {
+    pub table_id: TableId,
+    pub expected_schema_version: u64,
+    pub update: TableSchemaUpdate,
+}
+
+impl UpdateTableSchemaRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.table_id.validate()?;
+        match &self.update {
+            TableSchemaUpdate::SetStreamSpecification(spec) => spec.validate(),
+        }
+    }
+}
+
 impl ControllerClient {
+    pub fn update_table_schema(
+        &self,
+        req: &UpdateTableSchemaRequest,
+    ) -> Result<DescribeTableReply> {
+        req.validate()?;
+        self.post_json("/v1/ctrl/tables/update", req, None)
+    }
+
     pub fn create_table(&self, request: &CreateTableRequest) -> Result<CreateTableReply> {
         request.validate()?;
         self.post_json("/v1/ctrl/tables/create", request, None)
@@ -293,6 +318,27 @@ impl ControllerClient {
     }
 }
 
+impl TableSchemaAuthority for ControllerClient {
+    fn resolve_user_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.describe_table(&DescribeTableRequest::by_name(name.as_str()))
+            .map(|reply| reply.schema)
+    }
+
+    fn authorize_schema_install(&self, target: &TableSchema) -> Result<()> {
+        // DescribeTable is linearizable: reject installs authorized after deletion.
+        // Agents reconcile durable local routes if deletion commits after this read.
+        let committed = self
+            .describe_table(&DescribeTableRequest::by_id(target.id))?
+            .schema;
+        // An enable/view change can be one pending revision ahead of the
+        // advertised catalog. A disable is committed to the catalog first.
+        if target.schema_version > committed.schema_version.saturating_add(1) {
+            return Err(Error::Conflict("uncommitted table schema revision".into()));
+        }
+        committed.validate_schema_revision(target)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +367,7 @@ mod tests {
                 throughput: Default::default(),
                 created_at_ms: 1,
                 incarnation: 1,
+                stream_specification: None,
             },
             initial_partitions: 1,
         };

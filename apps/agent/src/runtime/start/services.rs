@@ -122,11 +122,6 @@ pub(super) fn init_data_services(
         Arc::clone(router),
         "function",
     )?);
-    super::legacy_guard::verify_no_legacy_lambda_state(
-        router,
-        &opened_tables.directory_port,
-        &opened_tables.table_port,
-    )?;
 
     let files_services = build_files_services(storage, &catalog, &quota);
     let catalog_services =
@@ -246,6 +241,7 @@ fn open_table_services(
     storage: &StoragePlane,
 ) -> Result<OpenedTableServices> {
     let table_cfg = TableRuntimeConfig {
+        cdc_retention_ms: config.cdc_retention_ms,
         group_id: config
             .replication
             .as_ref()
@@ -254,25 +250,46 @@ fn open_table_services(
     };
     // #889: an enrolled agent takes every table id from the controller catalog and fails closed
     // without one; only a controller-less (direct mode) agent embeds the catalog.
-    let table_ids: Arc<dyn contracts::table::TableIdAuthorityPort> =
-        match storage.bootstrap_handle.as_ref() {
-            None => Arc::new(contracts::table::EmbeddedTableIdCatalog),
-            Some(handle) => match handle.controller() {
-                Some(controller) => Arc::new(controller.clone()),
-                None => Arc::new(contracts::table::UnreachableTableIdAuthority),
-            },
-        };
-    let routed = Arc::new(
-        MicroStoreTableRouter::new(
-            Arc::clone(&storage.microstore_router),
-            table_cfg,
-            Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
-            Some(storage.maintenance.clone()),
+    use contracts::table::{
+        EmbeddedTableIdCatalog, TableIdAuthorityPort, TableSchemaAuthority,
+        UnreachableTableIdAuthority,
+    };
+    let (table_ids, schema_authority): (
+        Arc<dyn TableIdAuthorityPort>,
+        Arc<dyn TableSchemaAuthority>,
+    ) = match storage.bootstrap_handle.as_ref() {
+        None => (
+            Arc::new(EmbeddedTableIdCatalog),
+            Arc::new(EmbeddedTableIdCatalog),
+        ),
+        Some(handle) => match handle.controller() {
+            Some(controller) => {
+                let authority = Arc::new(controller.clone());
+                (authority.clone(), authority)
+            }
+            None => (
+                Arc::new(UnreachableTableIdAuthority),
+                Arc::new(UnreachableTableIdAuthority),
+            ),
+        },
+    };
+    let routed = MicroStoreTableRouter::new(
+        Arc::clone(&storage.microstore_router),
+        table_cfg,
+        Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
+        Some(storage.maintenance.clone()),
+    )
+    .with_table_id_authority(table_ids)
+    .with_schema_authority(schema_authority)
+    .open_after_startup_guards(|preflight| {
+        let directory: Arc<dyn contracts::table::PartitionDirectoryPort> = preflight.clone();
+        let tables: Arc<dyn TablePort> = preflight;
+        super::legacy_guard::verify_no_legacy_lambda_state(
+            &storage.microstore_router,
+            &directory,
+            &tables,
         )
-        .with_table_id_authority(table_ids),
-    );
-    // Eagerly initialize shard engines so startup validates table config & inventory.
-    let _ = routed.all_shard_engines()?;
+    })?;
     let table_port: Arc<dyn TablePort> = routed.clone();
     let directory_port: Arc<dyn contracts::table::PartitionDirectoryPort> = routed.clone();
     let ensure_port: Arc<dyn contracts::table::PlatformTableEnsurePort> = routed.clone();

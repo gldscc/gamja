@@ -4,6 +4,7 @@ mod branch;
 mod gsi_batch;
 mod hybrid;
 mod split_durability;
+mod vector_migration;
 mod wave16b_cdc_and_split;
 mod wave18b_sentinel_rejector;
 mod wave18c_k4_harness;
@@ -120,20 +121,187 @@ fn collect_list_ids(
 }
 
 #[test]
+fn vector_nlist_drives_initial_maintenance_across_shards() -> Result<()> {
+    use crate::test_support::{DEFAULT_TEST_SHARD_COUNT, K4TableCluster};
+
+    let mut cluster = K4TableCluster::new("vector-nlist")?;
+    assert_eq!(cluster.shard_count(), DEFAULT_TEST_SHARD_COUNT);
+    let vid = keys::deterministic_index_id("vec-idx");
+    let cases = [(TableId(301), "seed-one", 1), (TableId(302), "seed-two", 2)];
+
+    for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+        let pk = (0..)
+            .map(|i| format!("seed-{i}"))
+            .find(|pk| cluster.shard_for_pk(pk) == shard)
+            .unwrap();
+        for (tid, name, nlist) in cases {
+            let mut schema = full_schema(tid, name, QuantizationKind::Float32, 2, nlist);
+            schema.vector_indexes[0].metric = DistanceMetric::L2;
+            engine.create_table(&schema)?;
+            for (group, vector) in [(0, vec![1.0, 0.0]), (1, vec![0.0, 1.0])] {
+                engine.batch_write(&BatchWriteReq {
+                    tables: vec![BatchWriteTableOps {
+                        table_id: tid,
+                        ops: (0..16)
+                            .map(|i| {
+                                let sk = group * 16 + i;
+                                BatchWriteOp::Put(make_item(
+                                    &pk,
+                                    sk,
+                                    sk,
+                                    "tag",
+                                    "seed",
+                                    None,
+                                    Some(vector.clone()),
+                                ))
+                            })
+                            .collect(),
+                    }],
+                })?;
+            }
+            let maintained = SpfreshMaintainer::new(engine).maintain_once(tid, "vec-idx")?;
+            assert_eq!(maintained.compacted_vectors, 32);
+        }
+    }
+
+    cluster.restart();
+    for store in &cluster.follower_stores {
+        let snap = store.snapshot()?;
+        for (tid, _, nlist) in cases {
+            let dir = crate::engine::store_io::load_centroid_directory(
+                &snap,
+                cluster.slab.as_ref(),
+                tid,
+                vid,
+            )?
+            .expect("replicated centroid directory after restart");
+            assert_eq!(
+                dir.config.nlist_target,
+                vector::spfresh::NlistTarget::Configured(nlist)
+            );
+            assert_eq!(dir.next_list_id, u32::from(nlist));
+            assert_eq!(dir.entries.len(), usize::from(nlist));
+            assert_eq!(dir.entries.iter().map(|entry| entry.count).sum::<u32>(), 32);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn vector_nlist_schema_codecs_preserve_valid_counts() -> Result<()> {
+    use contracts::table::{
+        MAX_VECTOR_NLIST,
+        codec::{decode_table_schema, encode_table_schema},
+        json_codec::{decode_create_table, encode_table_description},
+    };
+
+    let mut create = serde_json::json!({
+        "TableName": "seed-count",
+        "KeySchema": [{"AttributeName": "pk", "KeyType": "HASH"}],
+        "AttributeDefinitions": [{"AttributeName": "pk", "AttributeType": "S"}],
+        "VectorIndexes": [{"IndexName": "vec-idx", "VectorAttribute": "emb", "Dimension": 2}],
+    });
+
+    for nlist in [1, 2, MAX_VECTOR_NLIST] {
+        create["VectorIndexes"][0]["Nlist"] = nlist.into();
+        let (spec, _) = decode_create_table(&create, 0)?;
+        let schema = spec.into_schema(TableId(303));
+        let decoded = decode_table_schema(&encode_table_schema(&schema)?)?;
+        assert_eq!(decoded.vector_indexes[0].nlist, nlist);
+        let description = encode_table_description(&decoded, 1, "ACTIVE", "us-east-1");
+        assert_eq!(
+            description["VectorIndexes"][0]["Nlist"].as_u64(),
+            Some(u64::from(nlist))
+        );
+    }
+
+    for nlist in [0, MAX_VECTOR_NLIST + 1] {
+        create["VectorIndexes"][0]["Nlist"] = nlist.into();
+        assert!(matches!(
+            decode_create_table(&create, 0),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn vector_nlist_directory_codec_and_lire_small_batch() -> Result<()> {
+    use contracts::table::MAX_VECTOR_NLIST;
+    use model::binary::{
+        contract::{assert_codec_contract, assert_rejects_legacy_json},
+        seal_blake3_frame, verify_blake3_frame,
+    };
+    use vector::spfresh::{
+        CentroidDirectory, DIRECTORY_MAGIC, InMemoryPostingStorage, SpfreshConfig, VectorUpsert,
+        apply_mutations,
+    };
+
+    let mut config = SpfreshConfig::new(2, DistanceMetric::L2, QuantizationKind::Float32);
+    config.nlist_target = vector::spfresh::NlistTarget::Configured(MAX_VECTOR_NLIST);
+    config.min_list_size = 1;
+    let dir = CentroidDirectory::new(config)?;
+    let mut storage = InMemoryPostingStorage::new();
+    assert_eq!(
+        apply_mutations(&dir, &mut storage, &[], &[])?.directory,
+        dir
+    );
+
+    let upserts = [
+        VectorUpsert {
+            id: 1,
+            version: 1,
+            pk_hash: 0,
+            old_list_id: None,
+            vector: &[1.0, 0.0],
+        },
+        VectorUpsert {
+            id: 2,
+            version: 1,
+            pk_hash: 0,
+            old_list_id: None,
+            vector: &[0.0, 1.0],
+        },
+    ];
+    let outcome = apply_mutations(&dir, &mut storage, &upserts, &[])?;
+    assert_eq!(outcome.directory.entries.len(), upserts.len());
+    assert_codec_contract(
+        &outcome.directory,
+        CentroidDirectory::encode,
+        CentroidDirectory::decode,
+    );
+    assert_rejects_legacy_json(CentroidDirectory::decode);
+
+    let encoded = outcome.directory.encode()?;
+    let body = verify_blake3_frame(&encoded, &DIRECTORY_MAGIC, 0)?;
+    // The count follows five u32 fields and four single-byte fields in the directory body.
+    const NLIST_OFFSET: usize = 5 * size_of::<u32>() + 4;
+    for invalid in [0, MAX_VECTOR_NLIST + 1] {
+        let mut invalid_body = body.to_vec();
+        invalid_body[NLIST_OFFSET..NLIST_OFFSET + 2].copy_from_slice(&invalid.to_le_bytes());
+        let encoded = seal_blake3_frame(&DIRECTORY_MAGIC, &invalid_body);
+        assert!(matches!(
+            CentroidDirectory::decode(&encoded),
+            Err(Error::Corruption(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn atomic_primary_lsi_ttl_vector_crash_reopen_and_ttl_reaper() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("durable.img");
     let tid = TableId(101);
     {
         let e = TableEngine::new_for_test(open_store(&img));
-        e.create_table(&full_schema(
-            tid,
-            "durable",
-            QuantizationKind::Int8Scalar,
-            4,
-            4,
-        ))?;
-        e.set_cdc_stream_enabled(tid, true)?;
+        let mut schema = full_schema(tid, "durable", QuantizationKind::Int8Scalar, 4, 4);
+        schema.stream_specification = Some(contracts::table::StreamSpecification {
+            enabled: true,
+            view_type: Some(contracts::table::StreamViewType::NewAndOldImages),
+            label_ms: 1,
+        });
+        e.create_table(&schema)?;
         let mut i1 = make_item(
             "t1",
             1,
@@ -723,7 +891,7 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
             src.table_metrics(tid3)?.item_count,
             src.table_metrics(tid3)?.cdc_events_pending
         ),
-        (12, 0)
+        (12, 12)
     );
     assert!(
         bridge.0.load(Ordering::Relaxed) >= 2

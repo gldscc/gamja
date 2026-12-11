@@ -7,6 +7,7 @@
 pub mod error;
 mod http_server;
 pub mod params;
+mod result_cap;
 pub mod secret;
 pub mod tx_token;
 pub mod types;
@@ -20,7 +21,7 @@ use bytes::{Buf, Bytes};
 use contracts::{
     authz::parse_arn,
     iam_actions::rds_data as iam,
-    rdb::{RdbCommandTag, RdbPort, RdbSessionContext},
+    rdb::{RdbPort, RdbSessionContext},
 };
 use error::{DataApiError, body_collect_error_response, to_http_error};
 use gateway_kit::http::{BodyByteBudget, request_id, with_request_id_span};
@@ -37,8 +38,7 @@ use tx_token::{decode_tx_token, encode_tx_token};
 use types::{
     AwsField, BatchExecuteStatementRequest, BatchExecuteStatementResponse, BeginTransactionRequest,
     BeginTransactionResponse, CommitTransactionRequest, CommitTransactionResponse,
-    ExecuteStatementRequest, ExecuteStatementResponse, RollbackTransactionRequest,
-    RollbackTransactionResponse, UpdateResult, column_metadata_from_rdb, format_records_as_json,
+    ExecuteStatementRequest, RollbackTransactionRequest, RollbackTransactionResponse, UpdateResult,
 };
 use zeroize::Zeroizing;
 
@@ -153,11 +153,15 @@ impl RdsDataApiApp {
                 body: body_bytes.as_bytes(),
             };
 
+            let mut truncated = false;
             let result = match path {
-                "/Execute" => {
-                    self.handle_execute(sig_req, body_bytes.as_bytes(), transport)
-                        .await
-                }
+                "/Execute" => self
+                    .handle_execute(sig_req, body_bytes.as_bytes(), transport)
+                    .await
+                    .map(|out| {
+                        truncated = out.truncated;
+                        out.body
+                    }),
                 "/BatchExecute" => {
                     self.handle_batch_execute(sig_req, body_bytes.as_bytes(), transport)
                         .await
@@ -181,7 +185,13 @@ impl RdsDataApiApp {
             drop(body_bytes);
 
             match result {
-                Ok(json_bytes) => ok_json_response(json_bytes, &req_id),
+                Ok(json_bytes) => {
+                    let mut resp = ok_json_response(json_bytes, &req_id);
+                    if truncated {
+                        result_cap::attach_truncated_header(&mut resp);
+                    }
+                    resp
+                }
                 Err(err) => to_http_error(&err, &req_id),
             }
         })
@@ -193,7 +203,7 @@ impl RdsDataApiApp {
         sig_req: SigV4Request<'_>,
         body: &[u8],
         transport: gateway_kit::security::FrontDoorTransport,
-    ) -> std::result::Result<Vec<u8>, DataApiError> {
+    ) -> std::result::Result<result_cap::ExecuteHttpPayload, DataApiError> {
         let req: ExecuteStatementRequest = parse_json(body)?;
         let (cluster, resource_arn) =
             parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
@@ -208,6 +218,7 @@ impl RdsDataApiApp {
                 transport,
             )
             .await?;
+        let cap = result_cap::parse_result_cap_headers(sig_req.headers)?;
         let caller = TxCallerIdentity {
             principal: &id.principal,
             namespace: &id.namespace,
@@ -227,8 +238,8 @@ impl RdsDataApiApp {
         .await?;
         let session = build_session(
             cluster,
-            req.database,
-            req.schema,
+            req.database.clone(),
+            req.schema.clone(),
             db_user,
             tx_token.as_ref(),
         );
@@ -239,71 +250,13 @@ impl RdsDataApiApp {
         let res = tokio::time::timeout(
             self.request_timeout,
             self.backend
-                .execute_statement(&session, &rewritten_sql, &values),
+                .execute_statement_capped(&session, &rewritten_sql, &values, cap),
         )
         .await
         .map_err(|_| DataApiError::timeout("SQL statement execution timed out"))?
         .map_err(DataApiError::from_rdb_error)?;
 
-        let format_json = req
-            .format_records_as
-            .as_deref()
-            .is_some_and(|f| f.eq_ignore_ascii_case("JSON"));
-        if let Some(ref fmt) = req.format_records_as
-            && !fmt.eq_ignore_ascii_case("NONE")
-            && !fmt.eq_ignore_ascii_case("JSON")
-        {
-            return Err(DataApiError::bad_request(format!(
-                "unsupported formatRecordsAs value '{fmt}'"
-            )));
-        }
-
-        let num_updated = match res.command_tag {
-            RdbCommandTag::Select(_) | RdbCommandTag::Show | RdbCommandTag::Explain => 0,
-            _ => res.rows_affected as i64,
-        };
-        let (column_metadata, records, formatted_records) = if format_json {
-            let formatted = format_records_as_json(&res.columns, &res.rows)?;
-            (None, None, Some(formatted))
-        } else {
-            let meta = if req.include_result_metadata && !res.columns.is_empty() {
-                Some(
-                    res.columns
-                        .iter()
-                        .map(|c| column_metadata_from_rdb(c, &session.schema))
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            let recs = if !res.columns.is_empty() || !res.rows.is_empty() {
-                Some(
-                    res.rows
-                        .iter()
-                        .map(|row| row.values.iter().map(AwsField::from_rdb).collect())
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            (meta, recs, None)
-        };
-
-        let generated_fields = if matches!(res.command_tag, RdbCommandTag::Insert(_)) {
-            res.rows
-                .first()
-                .map(|r| r.values.iter().map(AwsField::from_rdb).collect())
-        } else {
-            None
-        };
-
-        to_json_vec(&ExecuteStatementResponse {
-            column_metadata,
-            records,
-            formatted_records,
-            number_of_records_updated: num_updated,
-            generated_fields,
-        })
+        result_cap::encode_execute_response(&req, &session.schema, &res, cap)
     }
 
     async fn handle_batch_execute(

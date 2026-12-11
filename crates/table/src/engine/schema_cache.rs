@@ -70,7 +70,7 @@ impl SchemaCatalog {
             .is_some_and(|entry| entry.schema.is_platform_managed())
     }
 
-    pub(super) fn record_created(&self, schema: &TableSchema, commit_gen: u64) {
+    pub(super) fn record_upserted(&self, schema: &TableSchema, commit_gen: u64) {
         let arc = Arc::new(schema.clone());
         self.ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
         let ddl_epoch = self
@@ -128,7 +128,7 @@ impl SchemaCatalog {
         table_id: TableId,
     ) -> (u64, Option<CachedTableSchema>, Option<Arc<TableSchema>>) {
         // Acquire-load `known_gen` before `ddl_epoch` and `schemas` to pair with the
-        // Release order in `record_created` / `finish_delete`.
+        // Release order in `record_upserted` / `finish_delete`.
         let known_gen = self.known_gen.load(Ordering::Acquire);
         let ddl_epoch = self.ddl_epoch.load(Ordering::Acquire);
         let schemas = self.schemas.load();
@@ -281,9 +281,15 @@ impl SchemaCatalog {
     }
 }
 
+const TABLE_DIRECTORY_TAG: &[u8] = b"tables/";
+
+pub(super) fn table_directory_prefix() -> Result<Vec<u8>> {
+    keys::global_meta_key(TABLE_DIRECTORY_TAG)
+}
+
 pub(super) fn global_table_id_key(table_id: TableId) -> Result<Vec<u8>> {
     let mut suffix = Vec::with_capacity(15);
-    suffix.extend_from_slice(b"tables/");
+    suffix.extend_from_slice(TABLE_DIRECTORY_TAG);
     suffix.extend_from_slice(&table_id.get().to_be_bytes());
     keys::global_meta_key(&suffix)
 }
@@ -306,7 +312,10 @@ impl TableEngine {
     pub(crate) fn note_local_write_commit(&self, ctx: &WriteContext, pre_gen: Option<u64>) {
         if matches!(
             ctx.kind,
-            WriteOpKind::CreateTable | WriteOpKind::DeleteTable | WriteOpKind::MigrateTable
+            WriteOpKind::CreateTable
+                | WriteOpKind::UpdateTableSchema
+                | WriteOpKind::DeleteTable
+                | WriteOpKind::MigrateTable
         ) {
             return;
         }
@@ -392,7 +401,7 @@ impl TableEngine {
     /// Lists all persisted table schemas in ascending `TableId` order.
     pub fn list_tables(&self) -> Result<Vec<TableSchema>> {
         let snap = self.store.snapshot()?;
-        let prefix = keys::global_meta_key(b"tables/")?;
+        let prefix = table_directory_prefix()?;
         let mut out = Vec::new();
         store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
             out.push(decode_table_schema(v)?);

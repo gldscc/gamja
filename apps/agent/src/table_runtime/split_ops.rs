@@ -1,7 +1,7 @@
 //! `TableSplitPort` implementation for [`TableRuntime`].
 
 use super::TableRuntime;
-use contracts::table::{TableConflict, TableId, TableSchema};
+use contracts::table::{TableId, TableSchema};
 use model::{Error, Result};
 use transport::TableSplitPort;
 
@@ -82,24 +82,10 @@ impl TableSplitPort for TableRuntime {
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
         self.runtime.require_healthy()?;
-        match self.engine.get_table_schema(schema.id) {
-            Ok(existing) => {
-                if *existing == *schema {
-                    return Ok(());
-                }
-                return Err(TableConflict::TableSchemaMismatch.into());
-            }
-            Err(Error::NotFound) => {}
-            Err(err) => return Err(err),
-        }
-        match self.create_table(schema) {
-            Ok(()) => Ok(()),
-            Err(Error::Conflict(msg)) => match self.engine.get_table_schema(schema.id) {
-                Ok(existing) if *existing == *schema => Ok(()),
-                _ => Err(Error::Conflict(msg)),
-            },
-            Err(err) => Err(err),
-        }
+        // Descriptor installation belongs to the router, which holds the
+        // lifecycle lock and checks the authoritative catalog before pinning.
+        self.timed_write(|| self.engine.sync_table_schema_revision(schema))
+            .map(|_| ())
     }
 
     fn drop_table_schema(&self, table_id: TableId) -> Result<()> {

@@ -349,6 +349,7 @@ mod tests {
             rows_affected: 1,
             command_tag: RdbCommandTag::Select(1),
             tx_id: None,
+            truncated: false,
         };
         let err = ext.set_portal_buffered("p1", large_res).unwrap_err();
         assert_eq!(err.code, RdbErrorCode::OutOfMemory);

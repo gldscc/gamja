@@ -221,6 +221,7 @@ pub fn encode_table_description(
     schema: &TableSchema,
     partition_count: usize,
     status: &str,
+    region: &str,
 ) -> Value {
     let mut defs: BTreeMap<&str, &'static str> = BTreeMap::new();
     defs.insert(
@@ -314,6 +315,21 @@ pub fn encode_table_description(
             })
             .collect();
         desc["VectorIndexes"] = Value::Array(vec_json);
+    }
+    if let Some(stream) = &schema.stream_specification {
+        let mut specification = serde_json::json!({"StreamEnabled": stream.enabled});
+        if let Some(view_type) = stream.view_type {
+            specification["StreamViewType"] = serde_json::json!(view_type);
+        }
+        desc["StreamSpecification"] = specification;
+        if stream.enabled {
+            let label = stream.label();
+            let arn = crate::authz::Arn::table(region, "root", &schema.name).to_aws_arn();
+            desc["LatestStreamArn"] = serde_json::json!(format!("{arn}/stream/{label}"));
+            desc["LatestStreamLabel"] = serde_json::json!(label);
+        }
+    } else {
+        desc["StreamSpecification"] = serde_json::json!({"StreamEnabled": false});
     }
     append_extended_indexes(&mut desc, schema);
     if let Some(ttl) = &schema.ttl {

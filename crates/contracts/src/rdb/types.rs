@@ -1,6 +1,6 @@
 //! Typed SQL/wire DTOs for `gamja-rdb` execution, transactions, branching, and outbox.
 
-use super::error::RdbError;
+use super::error::{RdbError, RdbResult};
 use crate::branch::AsOfPoint;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -313,6 +313,12 @@ pub enum RdbCommandTag {
 }
 
 impl RdbCommandTag {
+    /// Returns `true` for read-only result-set statements whose rows may be bounded by
+    /// [`RdbResultCap`] (`SELECT`, `SHOW`, `EXPLAIN`). Write/DDL/control statements are never capped.
+    pub const fn is_cappable_read(&self) -> bool {
+        matches!(self, Self::Select(_) | Self::Show | Self::Explain)
+    }
+
     pub fn to_pg_tag(&self) -> String {
         match self {
             Self::Select(n) => format!("SELECT {n}"),
@@ -350,6 +356,45 @@ impl RdbCommandTag {
     }
 }
 
+/// Server ceiling for `x-gamja-result-max-rows`.
+pub const MAX_RDB_RESULT_CAP_ROWS: usize = 10_000;
+
+/// Server ceiling for `x-gamja-result-max-bytes` (`8 MiB`).
+pub const MAX_RDB_RESULT_CAP_BYTES: usize = 8 * 1024 * 1024;
+
+/// Optional per-statement result cap carried on internal `ExecuteStatement` requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdbResultCap {
+    pub max_rows: Option<usize>,
+    pub max_bytes: Option<usize>,
+}
+
+impl RdbResultCap {
+    /// Returns `true` when neither row nor byte ceiling is specified.
+    pub const fn is_empty(&self) -> bool {
+        self.max_rows.is_none() && self.max_bytes.is_none()
+    }
+
+    /// Validate that every specified ceiling is positive and within server bounds.
+    pub fn validate(&self) -> RdbResult<()> {
+        if let Some(rows) = self.max_rows
+            && (rows == 0 || rows > MAX_RDB_RESULT_CAP_ROWS)
+        {
+            return Err(RdbError::invalid_text_rep(format!(
+                "result max_rows must be between 1 and {MAX_RDB_RESULT_CAP_ROWS}"
+            )));
+        }
+        if let Some(bytes) = self.max_bytes
+            && (bytes == 0 || bytes > MAX_RDB_RESULT_CAP_BYTES)
+        {
+            return Err(RdbError::invalid_text_rep(format!(
+                "result max_bytes must be between 1 and {MAX_RDB_RESULT_CAP_BYTES}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Complete SQL statement execution result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RdbQueryResult {
@@ -358,6 +403,22 @@ pub struct RdbQueryResult {
     pub command_tag: RdbCommandTag,
     pub rows_affected: u64,
     pub tx_id: Option<RdbTxId>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+impl RdbQueryResult {
+    /// Construct an empty, non-truncated statement result with the given tag and transaction ID.
+    pub fn empty(command_tag: RdbCommandTag, tx_id: Option<RdbTxId>) -> Self {
+        Self {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            command_tag,
+            rows_affected: 0,
+            tx_id,
+            truncated: false,
+        }
+    }
 }
 
 /// Per-request SQL session context propagated from gateways to `crates/rdb`.
@@ -449,6 +510,8 @@ pub enum RdbRequest {
         session: RdbSessionContext,
         sql: String,
         params: Vec<RdbValue>,
+        #[serde(default)]
+        result_cap: Option<RdbResultCap>,
     },
     BatchExecute {
         session: RdbSessionContext,

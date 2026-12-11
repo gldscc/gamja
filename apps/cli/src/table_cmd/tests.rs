@@ -42,6 +42,8 @@ fn schema(kind: AttributeType) -> TableSchema {
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 

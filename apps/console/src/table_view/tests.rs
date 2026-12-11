@@ -443,9 +443,6 @@ fn console_hybrid_and_multivec_search_fan_out_across_partitions_via_pooled_table
         fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
             Err(model::Error::NotFound)
         }
-        fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
-            Ok(())
-        }
     }
 
     impl PartitionDirectoryPort for SearchPart {
@@ -471,6 +468,8 @@ fn console_hybrid_and_multivec_search_fan_out_across_partitions_via_pooled_table
                 throughput: ProvisionedThroughput::default(),
                 created_at_ms: 1_700_000_000_000,
                 incarnation: 0,
+                stream_specification: None,
+                schema_version: 0,
             })
         }
         fn get_table_schema_by_name(&self, name: &TableName) -> model::Result<TableSchema> {

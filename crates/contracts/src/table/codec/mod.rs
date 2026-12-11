@@ -19,7 +19,7 @@ pub use resp::encode_rpc_response_versioned;
 
 use super::{
     dto::{
-        AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, CompactVectorsReq, CompactVectorsResp, PollCdcReq, PollCdcResp,
         PrepareTransactReq, PrepareTransactResp, TableMetricsSnapshot, TransactWriteAction,
         TransactWriteReq, TransactWriteResp, VectorQueryReq, VectorQueryResp,
@@ -32,7 +32,7 @@ use super::{
     },
     item::{AttributeValue, Item, MAX_ITEM_BYTES},
     partition::{PartitionDirectorySnapshot, PartitionRange},
-    schema::{TableId, TableName, TableSchema, TableSpec},
+    schema::{TableId, TableName, TableSchema, TableSchemaUpdate, TableSpec},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,7 @@ enum FrameKind {
     EnsurePlatformReq = 8,
     EnsurePlatformReply = 9,
     TableSchemaV2 = 10,
+    TableSchemaV3 = 11,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -85,12 +86,17 @@ pub enum TableRpcRequest {
         pk_bytes: Vec<u8>,
     },
     PollCdc(PollCdcReq),
-    AckCdc(AckCdcReq),
+
     GetMetrics(TableId),
     HybridQuery(HybridQueryReq),
     MultiVectorQuery(MultiVectorQueryReq),
     /// Id-less `CreateTable`; the table catalog owner assigns the id (#889).
     CreateTable(Box<TableSpec>),
+    UpdateTableSchema {
+        table_id: TableId,
+        expected_schema_version: u64,
+        update: TableSchemaUpdate,
+    },
     ListTables,
     DeleteTable(TableId),
     ApplyGsiBatch(ApplyGsiBatchReq),
@@ -235,7 +241,7 @@ pub fn hash_transact_write_req(req: &TransactWriteReq) -> Result<[u8; 32]> {
 
 pub fn encode_table_schema(schema: &TableSchema) -> Result<Vec<u8>> {
     schema.validate()?;
-    encode_framed(FrameKind::TableSchemaV2, |w| w.write_schema_v2(schema))
+    encode_framed(FrameKind::TableSchemaV3, |w| w.write_schema_v3(schema))
 }
 
 pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
@@ -245,19 +251,16 @@ pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
     if &bytes[..6] != TABLE_WIRE_MAGIC {
         return Err(Error::corruption("invalid table wire magic"));
     }
-    let with_incarnation = match bytes[6] {
-        k if k == FrameKind::TableSchema as u8 => false,
-        k if k == FrameKind::TableSchemaV2 as u8 => true,
-        _ => return Err(Error::corruption("unexpected table wire frame kind")),
-    };
+
     let mut r = Reader {
         buf: &bytes[7..],
         max_item_bytes: MAX_ITEM_BYTES,
     };
-    let schema = if with_incarnation {
-        r.read_schema_v2()?
-    } else {
-        r.read_schema_v1()?
+    let schema = match bytes[6] {
+        k if k == FrameKind::TableSchema as u8 => r.read_schema_v1()?,
+        k if k == FrameKind::TableSchemaV2 as u8 => r.read_schema_v2()?,
+        k if k == FrameKind::TableSchemaV3 as u8 => r.read_schema_v3()?,
+        _ => return Err(Error::corruption("unexpected table wire frame kind")),
     };
     if !r.buf.is_empty() {
         return Err(Error::corruption("trailing bytes in table wire frame"));

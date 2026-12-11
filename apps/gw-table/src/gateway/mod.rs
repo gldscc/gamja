@@ -77,6 +77,7 @@ impl TableGatewayNode {
             pool.clone(),
             controller,
             config.directory_cache_capacity,
+            config.region.clone(),
         ));
         let admission = Arc::new(TableAdmissionController::new(
             config.max_active_requests,

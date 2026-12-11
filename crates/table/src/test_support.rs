@@ -64,6 +64,8 @@ pub fn simple_schema(id: TableId, name: &str, pk_name: &str, with_sk: bool) -> T
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 
@@ -75,6 +77,8 @@ pub fn full_schema(
     nlist: u16,
 ) -> TableSchema {
     let mut s = simple_schema(id, name, "pk", true);
+    // A full schema fixture can be installed on multiple replicas of the same table.
+    s.incarnation = contracts::table::allocate_table_incarnation();
     s.lsis = vec![
         LocalSecondaryIndex {
             name: "by-ts".into(),

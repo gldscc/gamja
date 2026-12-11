@@ -101,8 +101,11 @@ async fn dispatch_rdb_request(engine: &dyn RdbPort, req: RdbRequest) -> RdbRespo
             session,
             sql,
             params,
+            result_cap,
         } => map_res(
-            engine.execute_statement(&session, &sql, &params).await,
+            engine
+                .execute_statement_capped(&session, &sql, &params, result_cap)
+                .await,
             RdbResponse::Query,
         ),
         RdbRequest::BatchExecute {

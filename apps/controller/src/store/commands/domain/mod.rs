@@ -19,7 +19,9 @@ use contracts::{
     events::{CloudEvent, HookDlqEntry, HookUpsertRequest},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
-    table::{PartitionDirectorySnapshot, PlatformTableIdRecord, TableId, TableSchema},
+    table::{
+        PartitionDirectorySnapshot, PlatformTableIdRecord, TableId, TableSchema, TableSchemaUpdate,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -36,6 +38,21 @@ pub enum TableSplitPhase {
     Aborting,
 }
 
+/// Durable pending schema revision committed in Raft before primary fan-out activation.
+///
+/// When enabling a stream, `UpdateTableSchema` stages `target_schema` here without mutating
+/// `table_catalog` so `DescribeTable` never reports a stream active while any partition primary
+/// still runs a disabled descriptor. Disablement instead publishes the disabled descriptor
+/// before fan-out, preventing any primary from dropping events while the stream is
+/// advertised as enabled. Once every primary applies `target_schema`,
+/// `CompleteTableSchemaPublication` activates the target (if not already active)
+/// and removes this record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableSchemaPublication {
+    pub table_id: TableId,
+    pub target_schema: TableSchema,
+}
+
 /// Durable controller Raft record for an in-flight online table partition split (B5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSplitOp {
@@ -43,6 +60,8 @@ pub struct TableSplitOp {
     pub owner_token: u64,
     pub table_id: TableId,
     pub expected_epoch: u64,
+    #[serde(default)]
+    pub expected_schema_version: u64,
     pub source_partition: contracts::table::PartitionRange,
     pub source_group_id: contracts::table::ReplicaGroupId,
     pub source_leader_replica: contracts::replication::ReplicaId,
@@ -222,6 +241,19 @@ pub enum ControllerCommand {
         replica_groups: Vec<ReplicaGroupRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
+    },
+    /// Stage a revision-checked mutation of a committed table descriptor for primary fan-out.
+    UpdateTableSchema {
+        table_id: TableId,
+        expected_schema_version: u64,
+        update: TableSchemaUpdate,
+    },
+    /// Atomically activate a staged [`TableSchemaPublication`] in `table_catalog` once every
+    /// partition primary at `expected_directory_epoch` has applied `schema_version`.
+    CompleteTableSchemaPublication {
+        table_id: TableId,
+        schema_version: u64,
+        expected_directory_epoch: u64,
     },
     /// Atomically delete a table schema and its partition directory snapshot.
     DeleteTable {

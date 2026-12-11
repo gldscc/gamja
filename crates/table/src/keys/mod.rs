@@ -22,6 +22,44 @@ use contracts::table::{
 use model::{Error, Result};
 
 const META_TAG: &[u8] = b"/meta/";
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ColdManifestKind {
+    Dense,
+    Sparse,
+}
+
+impl ColdManifestKind {
+    fn tag(self) -> &'static [u8] {
+        match self {
+            Self::Dense => b"spfresh_cold/",
+            Self::Sparse => b"sparse_cold/",
+        }
+    }
+
+    pub(crate) fn prefix(self, table_id: TableId) -> Result<Vec<u8>> {
+        meta_key(table_id, self.tag())
+    }
+
+    fn key(self, table_id: TableId, index_id: u32) -> Result<Vec<u8>> {
+        let index = format!("{index_id:08x}");
+        let mut key = table_header(table_id, &[META_TAG, self.tag()], index.len())?;
+        key.extend_from_slice(index.as_bytes());
+        Ok(key)
+    }
+
+    pub(crate) fn from_key(key: &[u8]) -> Option<Self> {
+        if !key.starts_with(TABLE_KEY_PREFIX) {
+            return None;
+        }
+        let suffix = key.get(TABLE_HEADER_LEN..)?.strip_prefix(META_TAG)?;
+        [Self::Dense, Self::Sparse].into_iter().find(|kind| {
+            suffix
+                .strip_prefix(kind.tag())
+                .is_some_and(|index| index.len() == 8 && index.iter().all(u8::is_ascii_hexdigit))
+        })
+    }
+}
 const TABLE_HEADER_LEN: usize = TABLE_KEY_PREFIX.len() + size_of::<u64>();
 
 /// Derives a deterministic 32-bit index identifier from an index name.

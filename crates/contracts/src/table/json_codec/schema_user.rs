@@ -115,6 +115,7 @@ pub fn build_user_table_spec(req: CreateUserTableRequest, now_ms: u64) -> Result
         },
         created_at_ms: now_ms,
         incarnation: super::super::allocate_table_incarnation(),
+        stream_specification: None,
     };
     spec.validate()?;
     Ok(spec)

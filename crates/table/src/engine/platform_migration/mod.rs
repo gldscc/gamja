@@ -524,7 +524,7 @@ impl TableEngine {
             pending.flush();
             if !has_more {
                 let commit_gen = self.store.generation()?;
-                self.schema_catalog.record_created(target, commit_gen);
+                self.schema_catalog.record_upserted(target, commit_gen);
             }
 
             if persisted_intents

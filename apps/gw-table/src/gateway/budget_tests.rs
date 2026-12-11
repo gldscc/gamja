@@ -112,6 +112,17 @@ impl BlockingControlPlane {
 }
 
 impl TableControlPlane for BlockingControlPlane {
+    fn region(&self) -> &str {
+        "us-east-1"
+    }
+    fn update_table_schema(
+        &self,
+        _: &str,
+        _: &contracts::table::TableSchemaUpdate,
+    ) -> Result<DescribeTableReply, DynamoError> {
+        Err(DynamoError::validation("unexpected test schema update"))
+    }
+
     fn create_table(&self, req: &CreateTableRequest) -> Result<CreateTableReply, DynamoError> {
         self.inner.create_table(req)
     }

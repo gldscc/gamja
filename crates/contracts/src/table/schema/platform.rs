@@ -291,6 +291,8 @@ impl EnsurePlatformTableSpec {
             throughput: ProvisionedThroughput::default(),
             created_at_ms,
             incarnation: 0,
+            stream_specification: None,
+            schema_version: 0,
         };
         schema.validate()?;
         Ok(schema)

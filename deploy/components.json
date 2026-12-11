@@ -348,6 +348,20 @@
       "exposePorts": [9090]
     },
     {
+      "id": "operator",
+      "package": "gamja-operator",
+      "binary": "gamja-operator",
+      "image": "gamja-operator",
+      "envVar": "GAMJA_OPERATOR_IMAGE",
+      "dockerfile": "deploy/docker/operator/Dockerfile",
+      "helmChart": "deploy/helm/charts/operator",
+      "helmValuesKey": "image",
+      "ports": {
+        "metrics": 8080
+      },
+      "exposePorts": [8080]
+    },
+    {
       "id": "cli",
       "package": "gamja",
       "binary": "gamja",

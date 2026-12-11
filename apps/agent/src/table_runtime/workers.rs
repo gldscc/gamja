@@ -15,6 +15,17 @@ use table::workers::{GsiApplier, SpfreshMaintainer, TtlReaper};
 use volume::fault::{RetryClass, retry_class};
 
 const TABLE_WORKER_STATE_BYTES: usize = 4096;
+/// Maximum consecutive catch-up passes before yielding briefly to avoid CPU starvation.
+const MAX_CONSECUTIVE_CATCHUP_PASSES: usize = 16;
+/// Brief pause between consecutive catch-up bursts while eligible backlog remains.
+const CATCHUP_BURST_PAUSE: Duration = Duration::from_millis(5);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GsiMaintenanceOutcome {
+    applied: usize,
+    reclaimed: usize,
+    has_more: bool,
+}
 
 /// Sink invoked by the background `GsiApplier` worker for tables defining GSIs.
 pub trait GsiRecordSink: Send + Sync {
@@ -78,7 +89,7 @@ impl TableRuntime {
                 .reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let rt = self.clone();
             let worker = SupervisedWorker::spawn("gamja-tbl-gsi", move |signal| {
-                worker_loop(signal, gsi_interval, lease, || rt.gsi_apply_step())
+                gsi_worker_loop(signal, gsi_interval, lease, || rt.gsi_apply_step_inner())
             })?;
             supervisor.register(worker);
         }
@@ -193,15 +204,22 @@ impl TableRuntime {
     }
 
     /// Executes one bounded `GsiApplier` CDC consumption pass for user tables declaring async GSIs
-    /// and reclaims 24-hour expired CDC stream records on stream-enabled tables.
+    /// and reclaims expired CDC stream records, including disabled streams.
     pub fn gsi_apply_step(&self) -> Result<usize> {
+        Ok(self.gsi_apply_step_inner()?.applied)
+    }
+
+    /// Executes one round-robin bounded pass across all tables (at most one GSI batch and one
+    /// retention reclaim batch per table) and reports whether eligible backlog remains.
+    fn gsi_apply_step_inner(&self) -> Result<GsiMaintenanceOutcome> {
         if self.can_mutate().is_err() {
-            return Ok(0);
+            return Ok(GsiMaintenanceOutcome::default());
         }
         let tables = self.engine.list_tables()?;
         let applier = GsiApplier::new(&self.engine);
         let mut applied_total = 0usize;
-        let mut reclaimed_any = false;
+        let mut reclaimed_total = 0usize;
+        let mut has_more = false;
         for schema in tables {
             if !schema.is_platform_managed() && !schema.gsis.is_empty() {
                 let res = match self
@@ -216,29 +234,36 @@ impl TableRuntime {
                     }
                 };
                 match res {
-                    Ok(n) => applied_total = applied_total.saturating_add(n),
+                    Ok(n) => {
+                        applied_total = applied_total.saturating_add(n);
+                        if n >= self.config.gsi_batch_limit {
+                            has_more = true;
+                        }
+                    }
                     Err(err) if is_skippable_worker_err(&err) => continue,
                     Err(err) => return Err(err),
                 }
             }
-            if self
-                .engine
-                .is_cdc_stream_enabled(schema.id)
-                .unwrap_or(false)
-            {
-                match applier.reclaim_expired_cdc(schema.id, self.config.gsi_batch_limit) {
-                    Ok(n) if n > 0 => reclaimed_any = true,
-                    Ok(_) => {}
-                    Err(err) if is_skippable_worker_err(&err) => continue,
-                    Err(err) => return Err(err),
+            match applier.reclaim_expired_cdc_step(schema.id, self.config.gsi_batch_limit) {
+                Ok(step) => {
+                    reclaimed_total = reclaimed_total.saturating_add(step.deleted);
+                    if step.has_more {
+                        has_more = true;
+                    }
                 }
+                Err(err) if is_skippable_worker_err(&err) => continue,
+                Err(err) => return Err(err),
             }
         }
         self.metrics.record_gsi_applied(applied_total);
-        if applied_total > 0 || reclaimed_any {
+        if applied_total > 0 || reclaimed_total > 0 {
             self.metrics.refresh_inventory(&self.engine);
         }
-        Ok(applied_total)
+        Ok(GsiMaintenanceOutcome {
+            applied: applied_total,
+            reclaimed: reclaimed_total,
+            has_more,
+        })
     }
 
     fn can_mutate(&self) -> Result<()> {
@@ -251,6 +276,53 @@ impl TableRuntime {
         }
         Ok(())
     }
+}
+
+fn gsi_worker_loop<F>(
+    signal: ShutdownSignal,
+    interval: Duration,
+    _lease: volume::budget::MemoryLease,
+    mut step: F,
+) -> Result<()>
+where
+    F: FnMut() -> Result<GsiMaintenanceOutcome>,
+{
+    let catchup_pause = interval.min(CATCHUP_BURST_PAUSE);
+    while signal.wait_interval(interval) {
+        let mut burst_passes = 0usize;
+        loop {
+            match step() {
+                Ok(outcome)
+                    if outcome.has_more && (outcome.applied > 0 || outcome.reclaimed > 0) =>
+                {
+                    if signal.is_stopped() {
+                        return Ok(());
+                    }
+                    burst_passes += 1;
+                    if burst_passes >= MAX_CONSECUTIVE_CATCHUP_PASSES {
+                        burst_passes = 0;
+                        if !signal.wait_interval(catchup_pause) {
+                            return Ok(());
+                        }
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                Ok(_) => break,
+                Err(err) => {
+                    if !is_skippable_worker_err(&err) {
+                        model::log::warn(
+                            "gamja-agent",
+                            "table background worker tick skipped",
+                            &[model::log::Field::display("error", &err)],
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn worker_loop<T, F>(
@@ -343,6 +415,8 @@ mod tests {
             throughput: ProvisionedThroughput::default(),
             created_at_ms: 1_700_000_000_000,
             incarnation: 0,
+            stream_specification: None,
+            schema_version: 0,
         }
     }
 
@@ -409,7 +483,7 @@ mod tests {
         assert_eq!(tr.gsi_apply_step()?, 6);
         assert_eq!(tr.bridge.writes_admitted_total() - admitted_before, 1);
         assert_eq!(tr.bridge.writes_committed_total() - committed_before, 1);
-        assert_eq!(tr.table_metrics(tid)?.cdc_events_pending, 0);
+        assert_eq!(tr.table_metrics(tid)?.cdc_events_pending, 6);
 
         let q = tr.query(&QueryReq {
             table_id: tid,
@@ -475,7 +549,133 @@ mod tests {
         }
         assert_eq!(tr.gsi_apply_step()?, 5);
         assert_eq!(&*sink.0.lock(), &[vec![1, 2, 3, 4, 5]]);
-        assert_eq!(tr.table_metrics(tid)?.cdc_events_pending, 0);
+        assert_eq!(tr.table_metrics(tid)?.cdc_events_pending, 5);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn gsi_worker_catches_up_sustained_stream_writes_above_one_batch_per_tick() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("gsi-worker-catchup.img");
+        drop(pool::Pool::create_image(&img, 64 << 20, Limits::default())?);
+        let owner = Arc::new(Owner::open_for_serving(&[img], Limits::default())?);
+        let cfg = TableRuntimeConfig {
+            partition_id: PartitionId(1),
+            group_id: ReplicaGroupId([9; 16]),
+            ttl_reap_interval: Duration::ZERO,
+            vector_compact_interval: Duration::ZERO,
+            auto_rag_poll_interval: Duration::ZERO,
+            // Deliberately slow tick (350ms) and small batch (8): a naive 1-batch-per-tick
+            // worker can reap at most ~23 records/sec, whereas we write ~180 records/sec.
+            gsi_apply_interval: Duration::from_millis(350),
+            gsi_batch_limit: 8,
+            cdc_retention_ms: 150,
+            ..TableRuntimeConfig::default()
+        };
+        let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
+
+        let make_stream_schema = |tid: TableId, name: &str| TableSchema {
+            id: tid,
+            name: name.into(),
+            ownership: contracts::table::TableOwnership::default(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: Some(KeyAttribute {
+                    name: "sk".into(),
+                    kind: AttributeType::Number,
+                }),
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: Vec::new(),
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1_700_000_000_000,
+            incarnation: 0,
+            stream_specification: Some(contracts::table::StreamSpecification {
+                enabled: true,
+                view_type: Some(contracts::table::StreamViewType::NewImage),
+                label_ms: 1,
+            }),
+            schema_version: 0,
+        };
+        let hot_tid = TableId(953);
+        let peer_tid = TableId(954);
+        tr.create_table(&make_stream_schema(hot_tid, "stream-hot"))?;
+        tr.create_table(&make_stream_schema(peer_tid, "stream-peer"))?;
+
+        let supervisor = TaskSupervisor::new();
+        tr.spawn_workers(&supervisor)?;
+
+        // Seed expired peer records to verify round-robin fairness (no starvation by hot_tid).
+        for i in 1..=20i64 {
+            tr.put_item(&PutItemReq {
+                table_id: peer_tid,
+                item: BTreeMap::from([
+                    ("pk".into(), AttributeValue::S(format!("peer-{i}"))),
+                    ("sk".into(), AttributeValue::N(i.to_string())),
+                    ("blob".into(), AttributeValue::B(vec![0x55; 8 * 1024])),
+                ]),
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })?;
+        }
+
+        // Sustained writes: 10 rounds * 18 writes every 100ms = 180 writes (~180/sec vs 23/sec cap).
+        let mut total_written = 0usize;
+        let mut max_pending_after_warmup = 0u64;
+        for round in 0..10usize {
+            for j in 0..18usize {
+                let seq = (round * 18 + j + 1) as i64;
+                tr.put_item(&PutItemReq {
+                    table_id: hot_tid,
+                    item: BTreeMap::from([
+                        ("pk".into(), AttributeValue::S(format!("hot-{seq}"))),
+                        ("sk".into(), AttributeValue::N(seq.to_string())),
+                        ("blob".into(), AttributeValue::B(vec![0x77; 8 * 1024])),
+                    ]),
+                    condition: None,
+                    return_values: contracts::table::ReturnValues::None,
+                })?;
+                total_written += 1;
+            }
+            if round >= 6 {
+                max_pending_after_warmup =
+                    max_pending_after_warmup.max(tr.table_metrics(hot_tid)?.cdc_events_pending);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // During sustained load, retained backlog must stay well below total_written (a naive
+        // 1-batch-per-tick worker could reap at most ~16 records in 1s, leaving > 160 pending).
+        assert!(
+            max_pending_after_warmup < (total_written as u64) - 40,
+            "retention reaper failed to keep up with sustained writes: max_pending={max_pending_after_warmup}, total_written={total_written}"
+        );
+
+        // Once writes stop, both tables converge to 0 pending CDC events within a few ticks.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let hot_pending = tr.table_metrics(hot_tid)?.cdc_events_pending;
+            let peer_pending = tr.table_metrics(peer_tid)?.cdc_events_pending;
+            if hot_pending == 0 && peer_pending == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "retention reaper did not converge to 0: hot_pending={hot_pending}, peer_pending={peer_pending}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        supervisor.shutdown()?;
         Ok(())
     }
 }

@@ -2,7 +2,9 @@ mod domain;
 mod types;
 mod validate;
 
-pub use domain::{CommandDomain, ControllerCommand, TableSplitOp, TableSplitPhase};
+pub use domain::{
+    CommandDomain, ControllerCommand, TableSchemaPublication, TableSplitOp, TableSplitPhase,
+};
 pub use types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, DeduplicatedCommand,
     RaftMeta, RecordPromotionAuditCmd, RejectedKind, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd,
@@ -101,7 +103,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_registry_exhaustively_covers_all_40_variants_and_wire_tags() {
+    fn metadata_registry_exhaustively_covers_all_variants_and_wire_tags() {
         let audit = r#"{"timestamp_ms":1700000000000,"actor":"admin","actor_role":"cli_admin","action":"a","target":"t","confirmation_digest":null,"outcome":"ok","detail":"d"}"#;
         let id16 = "01010101010101010101010101010101";
         let arr16 = "[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]";
@@ -157,8 +159,10 @@ mod tests {
                 r#"{{"cmd":"upsert_placement_policy","policy":{{"policy_id":"default","erasure_policy":"auto","tier1_replicas":null,"failure_domain":null,"required_zone":null,"preferred_media_class":null,"single_node_disk_ec":false,"updated_at_ms":0}},"audit":{audit}}}"#
             ),
             r#"{"cmd":"set_agents_state","updates":[]}"#.into(),
-            // Tables (3)
+            // Tables (9)
             format!(r#"{{"cmd":"create_table","schema":{schema},"directory":{dir}}}"#),
+            r#"{"cmd":"update_table_schema","table_id":42,"expected_schema_version":0,"update":{"SetStreamSpecification":{"enabled":true,"view_type":"NEW_IMAGE","label_ms":1700000000000}}}"#.into(),
+            r#"{"cmd":"complete_table_schema_publication","table_id":42,"schema_version":1,"expected_directory_epoch":1}"#.into(),
             r#"{"cmd":"delete_table","table_name":"docs"}"#.into(),
             format!(
                 r#"{{"cmd":"flip_partition_directory","table_id":42,"expected_epoch":1,"directory":{dir}}}"#
@@ -221,7 +225,7 @@ mod tests {
             r#"{"cmd":"reserve_platform_table_ids","records":[{"version":"1","name":"_gamja.sqs.queues","table_id":4,"service":"sqs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}}]}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 45);
+        assert_eq!(ControllerCommand::METADATA.len(), 47);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();
@@ -265,12 +269,12 @@ mod tests {
             }
         }
 
-        // Verify exact 1-to-1 match between METADATA table and our 45 parsed variants.
+        // Verify exact 1-to-1 match between METADATA table and every parsed variant.
         let metadata_names: HashSet<&str> = ControllerCommand::METADATA
             .iter()
             .map(|m| m.cmd_name)
             .collect();
-        assert_eq!(metadata_names.len(), 45);
+        assert_eq!(metadata_names.len(), ControllerCommand::METADATA.len());
         assert_eq!(seen_names, metadata_names);
         assert!(CommandDomain::ALL.iter().all(|d| seen_domains.contains(d)));
         assert_eq!(ControllerCommand::metadata_by_name("unknown_cmd"), None);

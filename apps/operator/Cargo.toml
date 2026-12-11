@@ -1,0 +1,48 @@
+[package]
+name = "gamja-operator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "gamja_operator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gamja-operator"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+contracts = { path = "../../crates/contracts" }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["http-mtls"] }
+getrandom = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+k8s-openapi = { workspace = true }
+kube = { workspace = true }
+kube-runtime = { workspace = true }
+model = { path = "../../crates/model" }
+parking_lot = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+toml = { workspace = true }
+transport = { path = "../../crates/transport" }
+
+[dev-dependencies]
+auth = { path = "../../crates/auth" }
+base64 = { workspace = true }
+contracts = { path = "../../crates/contracts", features = ["table", "test-support"] }
+ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
+futures-util = { workspace = true }
+id-vault = { path = "../../crates/id-vault" }
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
+tokio = { workspace = true, features = ["test-util"] }
+tower = { workspace = true }
+tower-test = { workspace = true }
+
+[lints]
+workspace = true

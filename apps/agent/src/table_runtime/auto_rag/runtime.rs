@@ -3,8 +3,8 @@ use crate::table_runtime::embedder::HttpChunkEmbedder;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     auto_rag::{
-        AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagStats,
-        AutoRagStatusReply,
+        AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagPolicyDlqPage,
+        AutoRagStats, AutoRagStatusReply,
     },
     events::CloudEvent,
     table::{TableId, TableSchema},
@@ -14,7 +14,7 @@ use model::{DatasetId, Error, Result, cdc::FastCdcParams, io};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -74,6 +74,11 @@ struct QueuedAutoRagItem {
 struct PendingPolicies {
     ids: VecDeque<String>,
     max_object_bytes: u64,
+}
+
+pub(crate) enum UpsertPrecondition {
+    Any,
+    MustExist,
 }
 
 /// Agent-hosted P2 Auto-RAG coordinator wrapping `table::auto_rag::AutoRagWorker`.
@@ -217,10 +222,20 @@ impl AutoRagRuntime {
 
     /// Persist or update a validated [`AutoRagPolicy`], preserving `created_at_ms`
     /// and any previously stored dense embedding secret when omitted or masked.
-    pub fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
+    pub(crate) fn upsert_policy(
+        &self,
+        policy: &AutoRagPolicy,
+        precondition: UpsertPrecondition,
+    ) -> Result<()> {
         let mut epoch_guard = self.policy_gate.write();
+        let prev = self.get_policy(&policy.policy_id)?;
+        if matches!(precondition, UpsertPrecondition::MustExist) && prev.is_none() {
+            return Err(Error::Conflict(
+                "policy was deleted concurrently; retry".into(),
+            ));
+        }
         let mut next = policy.clone();
-        if let Some(prev) = self.get_policy(&next.policy_id)? {
+        if let Some(prev) = prev {
             next.created_at_ms = prev.created_at_ms;
             next.preserve_secrets_from(&prev);
         }
@@ -261,12 +276,27 @@ impl AutoRagRuntime {
         self.zero_egress_worker().stats(policy_id)
     }
 
-    pub fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
-        self.zero_egress_worker().list_dlq(policy_id)
+    pub fn list_dlq(
+        &self,
+        policy_id: Option<&str>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<AutoRagDlqPage> {
+        self.zero_egress_worker().list_dlq(policy_id, limit, after)
     }
 
     pub fn status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
         self.zero_egress_worker().status(policy_id)
+    }
+
+    pub(super) fn list_policy_dlq(
+        &self,
+        policy_id: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<AutoRagPolicyDlqPage> {
+        self.zero_egress_worker()
+            .list_policy_dlq(policy_id, limit, after)
     }
 
     /// Replay pending DLQ entries (using each policy's configured Mode 1 or Mode 2 embedder).
@@ -309,29 +339,23 @@ impl AutoRagRuntime {
     }
 
     fn replay_all_dlq_policies(&self, limit: usize) -> Result<ReplayDlqReport> {
-        let entries = self.list_dlq(None)?;
-        let mut seen = BTreeSet::new();
+        let selector = self.zero_egress_worker();
+        let mut after_policy = None;
         let mut total = ReplayDlqReport::default();
-        for entry in entries {
-            if total.attempted >= limit {
+        while total.attempted < limit {
+            let Some(policy_id) = selector.next_dlq_policy(after_policy.as_deref())? else {
                 break;
-            }
-            if !seen.insert(entry.policy_id.clone()) {
-                continue;
-            }
-            let remaining = limit.saturating_sub(total.attempted);
-            if remaining == 0 {
-                break;
-            }
+            };
             let expected_epoch = *self.policy_gate.read();
-            let worker = match self.get_policy(&entry.policy_id)? {
+            let worker = match self.get_policy(&policy_id)? {
                 Some(policy) => self.worker_for_policy(&policy, expected_epoch)?,
                 None => self.zero_egress_worker(),
             };
-            let part = worker.replay_dlq(Some(&entry.policy_id), remaining)?;
-            total.attempted = total.attempted.saturating_add(part.attempted);
-            total.recovered = total.recovered.saturating_add(part.recovered);
-            total.still_failing = total.still_failing.saturating_add(part.still_failing);
+            let part = worker.replay_dlq(Some(&policy_id), limit - total.attempted)?;
+            total.attempted += part.attempted;
+            total.recovered += part.recovered;
+            total.still_failing += part.still_failing;
+            after_policy = Some(policy_id);
         }
         Ok(total)
     }

@@ -242,6 +242,7 @@ impl RdbEngine {
             command_tag: RdbCommandTag::Insert(affected),
             rows_affected: affected,
             tx_id: session.tx_id,
+            truncated: false,
         })
     }
 
@@ -283,7 +284,7 @@ impl RdbEngine {
                 region: &self.config.region,
             })?;
             let mut filter_outbox = Vec::new();
-            let rows = self.execute_access_plan(
+            let (rows, _) = self.execute_access_plan(
                 &plan,
                 &PlanExecSpec {
                     tx_id: Some(tx_id),
@@ -295,6 +296,7 @@ impl RdbEngine {
                     filter: stmt.selection.as_ref(),
                     skip_offset: 0,
                     take_limit: None,
+                    stream_cap: None,
                     session,
                     params,
                 },
@@ -362,6 +364,7 @@ impl RdbEngine {
                 command_tag: RdbCommandTag::Update(affected),
                 rows_affected: affected,
                 tx_id: session.tx_id,
+                truncated: false,
             })
         })();
         self.finalize_write_tx(session, tx_id, autocommit, cp, res)
@@ -406,7 +409,7 @@ impl RdbEngine {
                 region: &self.config.region,
             })?;
             let mut filter_outbox = Vec::new();
-            let rows = self.execute_access_plan(
+            let (rows, _) = self.execute_access_plan(
                 &plan,
                 &PlanExecSpec {
                     tx_id: Some(tx_id),
@@ -418,6 +421,7 @@ impl RdbEngine {
                     filter: stmt.selection.as_ref(),
                     skip_offset: 0,
                     take_limit: None,
+                    stream_cap: None,
                     session,
                     params,
                 },
@@ -453,6 +457,7 @@ impl RdbEngine {
                 command_tag: RdbCommandTag::Delete(affected),
                 rows_affected: affected,
                 tx_id: session.tx_id,
+                truncated: false,
             })
         })();
         self.finalize_write_tx(session, tx_id, autocommit, cp, res)

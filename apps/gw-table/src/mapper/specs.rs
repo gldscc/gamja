@@ -2,7 +2,8 @@
 
 use super::{
     AccessMode, TableOpSpec, TableScope, TargetOp, batch, handle_create_table, handle_delete_table,
-    handle_describe_table, handle_list_tables, item, scan, transact, transact_get,
+    handle_describe_table, handle_list_tables, handle_update_table, item, scan, transact,
+    transact_get,
 };
 use crate::{
     error::DynamoError,
@@ -233,6 +234,17 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         dispatch: |ctx, body| {
             handle_target_multivec_search(body, ctx.executor, ctx.vector_backend, ctx.admission)
         },
+    },
+    TableOpSpec {
+        op: TargetOp::UpdateTable,
+        targets: &["DynamoDB_20120810.UpdateTable"],
+        iam_action: ddb_act::UPDATE_TABLE,
+        access_mode: AccessMode::Write,
+        table_scope: TableScope::SingleTableName,
+        max_item_bytes: None,
+        validate_items: no_item_size_check,
+        leading_keys: leading_keys::no_leading_keys,
+        dispatch: |ctx, body| handle_update_table(body, ctx.control),
     },
 ];
 

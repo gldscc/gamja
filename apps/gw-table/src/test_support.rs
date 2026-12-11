@@ -233,6 +233,8 @@ pub fn make_schema(id: u64, name: &str, with_sk: bool, rcu: u64, wcu: u64) -> Ta
         },
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 
@@ -372,6 +374,26 @@ impl<P> MapCluster<P> {
 }
 
 impl<P: Send + Sync + 'static> TableControlPlane for MapCluster<P> {
+    fn region(&self) -> &str {
+        "us-east-1"
+    }
+    fn update_table_schema(
+        &self,
+        name: &str,
+        update: &contracts::table::TableSchemaUpdate,
+    ) -> Result<DescribeTableReply, DynamoError> {
+        {
+            let mut schemas = self.schemas.lock().unwrap();
+            let schema = schemas
+                .get_mut(name)
+                .ok_or_else(|| DynamoError::not_found("missing"))?;
+            schema
+                .apply_schema_update(schema.schema_version, update)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+        }
+        self.describe_table(name)
+    }
+
     fn create_table(&self, req: &CreateTableRequest) -> Result<CreateTableReply, DynamoError> {
         let mut s = self.schemas.lock().unwrap();
         if s.contains_key(&req.spec.name) {

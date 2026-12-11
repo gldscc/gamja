@@ -240,7 +240,8 @@ impl RpcServiceExtension for AutoRagRpcExtension {
                 AutoRagRpcReq::ListPolicies
                 | AutoRagRpcReq::GetStatus { .. }
                 | AutoRagRpcReq::GetStatuses { .. }
-                | AutoRagRpcReq::ListDlq { .. }
+                | AutoRagRpcReq::ListAllDlq { .. }
+                | AutoRagRpcReq::ListPolicyDlq { .. }
                 | AutoRagRpcReq::QueueStats => hr.handle(req),
                 _ => Err(Error::Unauthorized),
             },

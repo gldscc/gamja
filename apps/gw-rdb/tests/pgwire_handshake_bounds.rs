@@ -69,21 +69,14 @@ impl MockRdbBackend {
 }
 
 impl RdbPort for MockRdbBackend {
-    fn execute_statement<'a>(
+    fn execute_statement_capped<'a>(
         &'a self,
         _session: &'a RdbSessionContext,
         _sql: &'a str,
         _params: &'a [RdbValue],
+        _result_cap: Option<contracts::rdb::RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
-        Box::pin(async {
-            Ok(RdbQueryResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                rows_affected: 0,
-                command_tag: RdbCommandTag::Select(1),
-                tx_id: None,
-            })
-        })
+        Box::pin(async { Ok(RdbQueryResult::empty(RdbCommandTag::Select(1), None)) })
     }
 
     fn batch_execute<'a>(
@@ -1101,22 +1094,15 @@ impl ControlledAuthBackend {
 }
 
 impl RdbPort for ControlledAuthBackend {
-    fn execute_statement<'a>(
+    fn execute_statement_capped<'a>(
         &'a self,
         _session: &'a RdbSessionContext,
         _sql: &'a str,
         _params: &'a [RdbValue],
+        _result_cap: Option<contracts::rdb::RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
         self.query_executions.fetch_add(1, Ordering::SeqCst);
-        Box::pin(async {
-            Ok(RdbQueryResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                rows_affected: 0,
-                command_tag: RdbCommandTag::Select(1),
-                tx_id: None,
-            })
-        })
+        Box::pin(async { Ok(RdbQueryResult::empty(RdbCommandTag::Select(1), None)) })
     }
 
     fn batch_execute<'a>(

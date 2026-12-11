@@ -2,15 +2,15 @@ use super::{MAX_ENCODED_CURSOR_LEN, client_for_key, decode_cursor, encode_cursor
 use contracts::controller::ReplicaGroupRecord;
 use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
 use contracts::table::{
-    AbortTransactReq, AckCdcReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
-    BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
-    DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, KeyScalar,
-    MAX_PARTITION_KEY_BYTES, MAX_PARTITIONS_PER_TABLE, MAX_SORT_KEY_BYTES, MultiVectorQueryReq,
-    MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
-    PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp, PutItemReq,
-    PutItemResp, QueryReq, QueryResp, StreamConsumerPort, TableId, TableKey, TableMetricsSnapshot,
-    TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-    UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
+    GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, KeyScalar, MAX_PARTITION_KEY_BYTES,
+    MAX_PARTITIONS_PER_TABLE, MAX_SORT_KEY_BYTES, MultiVectorQueryReq, MultiVectorQueryResp,
+    PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq,
+    PollCdcResp, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq,
+    QueryResp, StreamConsumerPort, TableId, TableKey, TableMetricsSnapshot, TableName, TablePort,
+    TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    VectorQueryReq, VectorQueryResp, VectorSearchPort,
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
@@ -103,9 +103,6 @@ impl VectorSearchPort for RoutingStubPort {
 impl StreamConsumerPort for RoutingStubPort {
     fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
         Err(Error::NotFound)
-    }
-    fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
-        Ok(())
     }
 }
 

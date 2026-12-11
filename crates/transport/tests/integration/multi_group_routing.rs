@@ -396,11 +396,12 @@ impl RecordingRdb {
 }
 
 impl RdbPort for RecordingRdb {
-    fn execute_statement<'a>(
+    fn execute_statement_capped<'a>(
         &'a self,
         session: &'a RdbSessionContext,
         _sql: &'a str,
         _params: &'a [RdbValue],
+        _result_cap: Option<contracts::rdb::RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
         Box::pin(async move {
             if let Some(tx) = session.tx_id
@@ -424,6 +425,7 @@ impl RdbPort for RecordingRdb {
                 command_tag: RdbCommandTag::Select(1),
                 rows_affected: 1,
                 tx_id: session.tx_id,
+                truncated: false,
             })
         })
     }
@@ -492,15 +494,7 @@ impl RdbPort for RecordingRdb {
         _sql: &'a str,
         _payload: &'a [u8],
     ) -> RdbFuture<'a, RdbQueryResult> {
-        Box::pin(async move {
-            Ok(RdbQueryResult {
-                columns: Vec::new(),
-                rows: Vec::new(),
-                command_tag: RdbCommandTag::Copy(0),
-                rows_affected: 0,
-                tx_id: None,
-            })
-        })
+        Box::pin(async move { Ok(RdbQueryResult::empty(RdbCommandTag::Copy(0), None)) })
     }
 
     fn copy_out<'a>(
@@ -738,6 +732,7 @@ impl RpcServiceExtension for GroupMockExtension {
                                 policy,
                                 stats: Default::default(),
                                 dlq_entries: Vec::new(),
+                                dlq_next_cursor: None,
                             })
                         })
                 };

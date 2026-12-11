@@ -1,8 +1,9 @@
+use super::UpsertPrecondition;
 use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::TableRuntime};
 use arc_swap::ArcSwapOption;
 use contracts::{
     auto_rag::{
-        AutoRagPolicy, AutoRagStatusReply,
+        AutoRagPolicy, AutoRagStatusReply, DLQ_PAGE_SIZE,
         rpc::{
             AutoRagDlqReplayReport, AutoRagQueueStats as WireQueueStats, AutoRagRpcReq,
             AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH,
@@ -111,6 +112,9 @@ impl AutoRagTableTarget for WeakRouterTableTarget {
     }
 }
 
+#[cfg(test)]
+type AfterPolicyRead = Box<dyn FnOnce(&AgentAutoRagRpc) -> Result<()> + Send>;
+
 /// Typed `:7000` `AutoRagRpcHandler` anchoring all `AutoRagPolicy` metadata in one canonical
 /// replicated authority shard (`MicroStoreTableRouter::metadata_authority_engine`) while routing
 /// chunk indexing through `MicroStoreTableRouter` to `policy.target_table`'s owning shard.
@@ -124,6 +128,8 @@ pub struct AgentAutoRagRpc {
     matcher: ArcSwapOption<PolicyMatcherSnapshot>,
     matcher_refreshes: AtomicU64,
     short_circuits: AtomicU64,
+    #[cfg(test)]
+    after_policy_read: parking_lot::Mutex<Option<AfterPolicyRead>>,
 }
 
 impl AgentAutoRagRpc {
@@ -136,7 +142,14 @@ impl AgentAutoRagRpc {
             matcher: ArcSwapOption::empty(),
             matcher_refreshes: AtomicU64::new(0),
             short_circuits: AtomicU64::new(0),
+            #[cfg(test)]
+            after_policy_read: parking_lot::Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_after_policy_read_hook(&self, hook: AfterPolicyRead) {
+        *self.after_policy_read.lock() = Some(hook);
     }
 
     /// Number of times the in-memory bucket-prefix matcher was refreshed from the authority shard.
@@ -158,6 +171,12 @@ impl AgentAutoRagRpc {
                 .attach_table_target(Arc::clone(&self.table_target));
         }
         Ok(rt)
+    }
+
+    fn validate_policy_target(&self, policy: &AutoRagPolicy) -> Result<()> {
+        let name = TableName::parse(&policy.target_table)?;
+        self.table_target.get_table_schema_by_name(&name)?;
+        Ok(())
     }
 
     fn refresh_matcher(&self, authority: &Arc<TableRuntime>) -> Result<Arc<PolicyMatcherSnapshot>> {
@@ -290,18 +309,28 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                     authority.auto_rag().status(id)
                 })
             }
-            AutoRagRpcReq::ListDlq { policy_id } => {
-                if let Some(pid) = policy_id.as_deref() {
-                    validate_policy_id(pid)?;
-                }
+            AutoRagRpcReq::ListAllDlq { limit, after } => {
                 let authority = self.authority_engine()?;
-                let mut entries = authority.auto_rag().list_dlq(policy_id.as_deref())?;
-                entries.sort_unstable_by(|a, b| {
-                    a.policy_id
-                        .cmp(&b.policy_id)
-                        .then_with(|| a.entry_id.cmp(&b.entry_id))
-                });
-                Ok(AutoRagRpcResp::Dlq(entries))
+                let page = authority.auto_rag().list_dlq(
+                    None,
+                    limit.unwrap_or(DLQ_PAGE_SIZE),
+                    after.as_deref(),
+                )?;
+                Ok(AutoRagRpcResp::Dlq(page))
+            }
+            AutoRagRpcReq::ListPolicyDlq {
+                policy_id,
+                limit,
+                after,
+            } => {
+                validate_policy_id(&policy_id)?;
+                let authority = self.authority_engine()?;
+                let reply = authority.auto_rag().list_policy_dlq(
+                    &policy_id,
+                    limit.unwrap_or(DLQ_PAGE_SIZE),
+                    after.as_deref(),
+                )?;
+                Ok(AutoRagRpcResp::PolicyDlq(reply))
             }
             AutoRagRpcReq::QueueStats => {
                 let authority = self.authority_engine()?;
@@ -315,16 +344,47 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }))
             }
             AutoRagRpcReq::UpsertPolicy(policy) => {
+                validate_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
-                authority.auto_rag().upsert_policy(&policy)?;
+                let precondition = if self.table_router.owns_local_ddl() {
+                    UpsertPrecondition::Any
+                } else {
+                    let is_existing = authority
+                        .auto_rag()
+                        .get_policy(&policy.policy_id)?
+                        .is_some();
+                    if !policy.enabled && is_existing {
+                        UpsertPrecondition::MustExist
+                    } else {
+                        self.validate_policy_target(&policy)?;
+                        UpsertPrecondition::Any
+                    }
+                };
+                #[cfg(test)]
+                {
+                    let hook = self.after_policy_read.lock().take();
+                    if let Some(hook) = hook {
+                        hook(self)?;
+                    }
+                }
+                authority.auto_rag().upsert_policy(&policy, precondition)?;
                 self.refresh_matcher(&authority)?;
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::EnsureTableAndUpsertPolicy { table_id, policy } => {
+                if !self.table_router.owns_local_ddl() {
+                    return Err(Error::Conflict(
+                        "Auto-RAG target must be created with CreateTable on enrolled agents"
+                            .into(),
+                    ));
+                }
                 let authority = self.authority_engine()?;
                 let target_rt = self.table_router.engine_for_table(table_id)?;
                 target_rt.ensure_auto_rag_table(table_id, &policy)?;
-                authority.upsert_auto_rag_policy(&policy)?;
+                self.validate_policy_target(&policy)?;
+                authority
+                    .auto_rag()
+                    .upsert_policy(&policy, UpsertPrecondition::Any)?;
                 self.refresh_matcher(&authority)?;
                 Ok(AutoRagRpcResp::Unit)
             }
@@ -404,6 +464,7 @@ mod tests {
             policy: req.into_policy(1)?,
             stats: Default::default(),
             dlq_entries: Vec::new(),
+            dlq_next_cursor: None,
         };
         let ids = ["gone".to_owned(), status.policy.policy_id.clone()];
         let read = |id: &str| {
