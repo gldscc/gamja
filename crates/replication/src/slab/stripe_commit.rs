@@ -5,13 +5,14 @@
 
 use super::{
     cas_pins::SlabWritePinGuard,
+    degrade::query_volume_capacity,
     packer::PackedStripe,
     store::SlabFabric,
     topology::PlacementPlan,
     writer::{StripeRecord, write_packed_stripes_batch},
 };
 use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId, SlabLoc};
-use model::Result;
+use model::{Error, Result};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
@@ -145,10 +146,8 @@ impl SlabFabric {
                     Ok(())
                 },
             ) {
-                if !wal.is_fenced() {
-                    for (slab_id, loc) in ready_slabs {
-                        self.record_abandoned_slab(slab_id, loc);
-                    }
+                for (slab_id, loc) in ready_slabs {
+                    self.record_abandoned_slab(slab_id, loc);
                 }
                 return Err(err);
             }
@@ -201,6 +200,53 @@ impl SlabFabric {
             acc.committed_ptrs.push((saved, refs_u64));
         }
         Ok(())
+    }
+
+    /// Refresh cached backing-store capacity (must run outside active `volume::Transaction` locks).
+    pub fn refresh_volume_capacity(&self) {
+        let store = self.config.read().volume_store.clone();
+        let cap = query_volume_capacity(store.as_ref());
+        self.cached_volume_capacity.store(cap, Ordering::Release);
+    }
+
+    pub(super) fn effective_max_slab_bytes(&self) -> Option<u64> {
+        let explicit = self.config.read().max_slab_bytes;
+        match explicit {
+            Some(0) => None,
+            Some(limit) => Some(limit),
+            None => match self.cached_volume_capacity.load(Ordering::Acquire) {
+                0 => None,
+                cap => Some(cap),
+            },
+        }
+    }
+
+    pub(super) fn enforce_slab_capacity(
+        &self,
+        max_slab_bytes: Option<u64>,
+        pending_bytes: u64,
+    ) -> Result<()> {
+        let Some(mut limit) = max_slab_bytes else {
+            return Ok(());
+        };
+        let needed = self.cas.total_bytes().saturating_add(pending_bytes);
+        if needed <= limit {
+            return Ok(());
+        }
+        if self.config.read().max_slab_bytes.is_none() {
+            self.refresh_volume_capacity();
+            if let Some(refreshed) = self.effective_max_slab_bytes() {
+                limit = refreshed;
+                if needed <= limit {
+                    return Ok(());
+                }
+            } else {
+                return Ok(());
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "slab fabric capacity limit exceeded".into(),
+        ))
     }
 }
 

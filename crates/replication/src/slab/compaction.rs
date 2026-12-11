@@ -8,6 +8,7 @@ use super::{
     packer::{PackedStripe, StagedChunk, StripePacker},
     reader_repair::verify_plaintext,
     store::SlabFabric,
+    topology::PlacementPlan,
     writer::{StripeRecord, write_packed_stripes_batch},
 };
 use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId};
@@ -16,6 +17,14 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
 };
+
+struct ClearCompactionPacker<'a>(&'a SlabFabric);
+
+impl Drop for ClearCompactionPacker<'_> {
+    fn drop(&mut self) {
+        *self.0.compaction_packer.lock() = None;
+    }
+}
 
 impl SlabFabric {
     pub(super) fn compact_slabs_inner(&self) -> Result<CompactReport> {
@@ -57,27 +66,33 @@ impl SlabFabric {
             return Ok(report);
         }
 
-        // Dedicated compaction packer completely isolated from foreground `self.packer`.
-        let mut comp_packer = self.new_compaction_packer();
+        // Dedicated compaction packer isolated from foreground `self.packer` yet tracked by
+        // `self.compaction_packer` so degradation, topology changes, and abandoned-slab
+        // reclamation can seal it before relinquishing slab ownership.
+        let _clear_comp_packer = ClearCompactionPacker(self);
         for idx in 0..report.eligible_slabs.len() {
             let old_slab_id = report.eligible_slabs[idx];
-            self.compact_single_slab(old_slab_id, &mut comp_packer, &mut report)?;
+            self.compact_single_slab(old_slab_id, &mut report)?;
         }
         Ok(report)
     }
 
-    fn compact_single_slab(
-        &self,
-        old_slab_id: SlabId,
-        comp_packer: &mut StripePacker,
-        report: &mut CompactReport,
-    ) -> Result<()> {
-        // Never drain the packer's active slab: its stripes are write-pinned only as they are
-        // packed. Once rotated away a slab is never reactivated, and every stripe packed for it
-        // was pinned under `packer` before this check, so `begin_drain_slab` waits for all of
-        // them. `packer` is released before waiting (lock order `packer -> base_pins.state`).
-        if self.packer.lock().active_slab_id() == old_slab_id {
-            return Ok(());
+    fn compact_single_slab(&self, old_slab_id: SlabId, report: &mut CompactReport) -> Result<()> {
+        // Never drain an active packer slab: its stripes are write-pinned only as they are
+        // packed. Once rotated/sealed away a slab is never reactivated, and every stripe packed
+        // for it was pinned under its packer before this check, so `begin_drain_slab` waits for
+        // all of them. Both packers are released before waiting (lock order:
+        // `packer -> compaction_packer -> base_pins.state`).
+        {
+            let packer = self.packer.lock();
+            let comp_packer = self.compaction_packer.lock();
+            if packer.active_slab_id() == old_slab_id
+                || comp_packer
+                    .as_ref()
+                    .is_some_and(|cp| cp.active_slab_id() == old_slab_id)
+            {
+                return Ok(());
+            }
         }
         self.delta_index.invalidate_slab(old_slab_id);
         let live_extents = self.cas.begin_drain_slab(old_slab_id);
@@ -108,7 +123,7 @@ impl SlabFabric {
                 .push((cid, old_ptr));
         }
 
-        let mut packed_stripes: Vec<PackedStripe> = Vec::new();
+        let mut staged_chunks: Vec<StagedChunk> = Vec::new();
         for (_stripe_off, (record, stripe_extents)) in by_stripe {
             let stripe_bytes = self.read_verified_stripe_payload(&record)?;
             for (cid, old_ptr) in stripe_extents {
@@ -199,22 +214,14 @@ impl SlabFabric {
                 };
 
                 old_by_cid.insert(cid, old_ptr);
-                let plan = self.ensure_plan_for_slab(comp_packer.active_slab_id())?;
-                if let Some(packed) = comp_packer.push_chunk(staged, plan.profile)? {
-                    packed_stripes.push(packed);
-                }
+                staged_chunks.push(staged);
             }
         }
 
-        if comp_packer.has_pending() {
-            let plan = self.ensure_plan_for_slab(comp_packer.active_slab_id())?;
-            if let Some(packed) = comp_packer.flush_with_profile(plan.profile)? {
-                packed_stripes.push(packed);
-            }
-        }
-
-        // Pins compaction relocation slabs (both direct and degraded) through `MetaWal` commit.
+        // Pin compaction destination slabs while `compaction_packer` is held (before unlocking),
+        // keeping those write pins through `MetaWal` commit so reclamation cannot claim them.
         let mut slab_pins = self.cas.slab_write_pins();
+        let packed_stripes = self.pack_compaction_chunks(staged_chunks, &mut slab_pins)?;
         let new_stripes = match self.flush_compaction_stripes(
             packed_stripes,
             &old_by_cid,
@@ -260,21 +267,22 @@ impl SlabFabric {
             Ok(())
         })();
         if let Err(err) = commit_res {
-            if !self
-                .wal
-                .as_ref()
-                .is_some_and(super::wal::MetaWal::is_fenced)
-            {
-                self.record_abandoned_records(new_stripes.iter().map(Arc::as_ref));
-            }
+            self.record_abandoned_records(new_stripes.iter().map(Arc::as_ref));
             drop(slab_pins);
             self.reclaim_abandoned_slabs();
             return Err(err);
         }
-        drop(slab_pins);
-        self.reclaim_abandoned_slabs();
+        if self.pending_deletes.lock().contains_key(&old_slab_id) {
+            self.retired_slabs.write().insert(old_slab_id);
+            self.cas.seal_slab_for_delete(old_slab_id);
+        } else {
+            self.prune_retired_slab(old_slab_id);
+        }
         self.slab_plans.lock().remove(&old_slab_id);
-        self.prune_retired_slab(old_slab_id);
+        drop(slab_pins);
+        #[cfg(test)]
+        fire_after_compaction_unpin_hook();
+        self.reclaim_abandoned_slabs();
         report.relocated_extents += relocations.len();
 
         // Physical shard unlinks execute strictly AFTER durable MetaWal commit and are replayed
@@ -288,10 +296,49 @@ impl SlabFabric {
         Ok(())
     }
 
+    fn pack_compaction_chunks(
+        &self,
+        staged_chunks: Vec<StagedChunk>,
+        slab_pins: &mut SlabWritePinGuard<'_>,
+    ) -> Result<Vec<PackedStripe>> {
+        if staged_chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut guard = self.compaction_packer.lock();
+        let comp_packer = guard.get_or_insert_with(|| {
+            StripePacker::with_shared_seq(self.replica_prefix, Arc::clone(&self.next_local_seq))
+        });
+        self.ensure_open_packer_slab(comp_packer);
+        let mut packed_stripes = Vec::new();
+        let result = (|| -> Result<()> {
+            for staged in staged_chunks {
+                let plan = self.ensure_plan_for_slab(comp_packer.active_slab_id())?;
+                if let Some(packed) = comp_packer.push_chunk(staged, plan.profile)? {
+                    slab_pins.pin(packed.header.slab_id)?;
+                    packed_stripes.push(packed);
+                }
+            }
+            if let Some(packed) = self.take_packer_flush(comp_packer, slab_pins)? {
+                packed_stripes.push(packed);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            comp_packer.discard_pending();
+        }
+        result?;
+        Ok(packed_stripes)
+    }
+
     /// Idempotently unlink all physical slab shards recorded in the durable pending-delete queue
     /// and any newly exclusively owned abandoned slabs, persisting `CompleteDeleteSlab` to
     /// `MetaWal` after every shard of a queued slab is deleted.
     pub fn drain_pending_shard_deletes(&self) -> Result<usize> {
+        if self.wal.is_some()
+            && (!self.pending_deletes.lock().is_empty() || !self.abandoned_slabs.lock().is_empty())
+        {
+            let _ = self.checkpoint_wal_if_needed();
+        }
         let pending: Vec<(SlabId, Arc<contracts::slab::SlabLoc>)> = self
             .pending_deletes
             .lock()
@@ -301,21 +348,23 @@ impl SlabFabric {
         let mut completed = 0usize;
         let mut first_err: Option<Error> = None;
         for (slab_id, loc) in pending {
-            if let Err(err) = self.delete_slab_shards(slab_id, &loc) {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+            let Some(guard) = self.cas.try_claim_pending_delete(slab_id) else {
+                continue;
+            };
+            if !self.pending_deletes.lock().contains_key(&slab_id) {
+                guard.finish_completed();
                 continue;
             }
-            if let Some(wal) = &self.wal {
-                wal.apply_complete_delete_slab(&self.pending_deletes, slab_id)?;
-                self.checkpoint_wal_if_needed()?;
-            } else {
-                self.pending_deletes.lock().remove(&slab_id);
+            match self.execute_pending_slab_delete(slab_id, &loc, guard, true) {
+                Ok(()) => completed += 1,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
             }
-            completed += 1;
         }
-        match self.reclaim_abandoned_slabs_inner() {
+        match self.reclaim_abandoned_slabs_inner(true) {
             Ok(reclaimed) => completed += reclaimed,
             Err(err) => {
                 if first_err.is_none() {
@@ -345,14 +394,32 @@ impl SlabFabric {
             return Ok(Vec::new());
         }
         let epoch = self.cas.epoch();
-        let mut batch = Vec::with_capacity(packed_stripes.len());
-        for packed in packed_stripes {
-            slab_pins.pin(packed.header.slab_id);
-            let plan = self.ensure_plan_for_slab(packed.header.slab_id)?;
-            batch.push((packed, plan));
+        let mut direct_batch: Vec<(PackedStripe, Arc<PlacementPlan>)> =
+            Vec::with_capacity(packed_stripes.len());
+        let mut remap_stripes: Vec<PackedStripe> = Vec::new();
+        {
+            let retired = self.retired_slabs.read();
+            for packed in packed_stripes {
+                let slab_id = packed.header.slab_id;
+                debug_assert!(
+                    slab_pins.holds(slab_id),
+                    "compaction slab must be write-pinned"
+                );
+                let plan = self.ensure_plan_for_slab(slab_id)?;
+                if retired.contains(&slab_id)
+                    || plan.profile != packed.header.profile
+                    || self.cas.slab_is_closed(slab_id)
+                {
+                    remap_stripes.push(packed);
+                } else {
+                    direct_batch.push((packed, plan));
+                }
+            }
         }
-        let outcome = write_packed_stripes_batch(batch, epoch, &self.transport);
-        let mut new_stripes = Vec::with_capacity(outcome.committed.len() + outcome.failures.len());
+        let outcome = write_packed_stripes_batch(direct_batch, epoch, &self.transport);
+        let mut new_stripes = Vec::with_capacity(
+            outcome.committed.len() + outcome.failures.len() + remap_stripes.len(),
+        );
         for (record, extents, _) in outcome.committed {
             self.collect_compaction_record(
                 record,
@@ -371,6 +438,23 @@ impl SlabFabric {
                     for rest in remaining_failures {
                         self.record_abandoned_failure(&rest);
                     }
+                    self.record_abandoned_records(new_stripes.iter().map(Arc::as_ref));
+                    return Err(err);
+                }
+            };
+            self.collect_compaction_record(
+                record,
+                extents,
+                old_by_cid,
+                relocations,
+                relocated_bytes,
+                &mut new_stripes,
+            )?;
+        }
+        for packed in remap_stripes {
+            let (record, extents, _) = match self.remap_to_fresh_slab(packed, epoch, slab_pins) {
+                Ok(staged) => staged,
+                Err(err) => {
                     self.record_abandoned_records(new_stripes.iter().map(Arc::as_ref));
                     return Err(err);
                 }
@@ -409,4 +493,35 @@ impl SlabFabric {
         new_stripes.push(record);
         Ok(())
     }
+}
+
+#[cfg(test)]
+type AfterCompactionUnpinHook = Box<dyn FnMut() + Send>;
+
+#[cfg(test)]
+static AFTER_COMPACTION_UNPIN_HOOK: parking_lot::Mutex<Option<AfterCompactionUnpinHook>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+fn fire_after_compaction_unpin_hook() {
+    let mut guard = AFTER_COMPACTION_UNPIN_HOOK.lock();
+    if let Some(hook) = guard.as_mut() {
+        hook();
+    }
+}
+
+#[cfg(test)]
+pub(super) fn with_after_compaction_unpin_hook<R>(
+    hook: impl FnMut() + Send + 'static,
+    body: impl FnOnce() -> R,
+) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            *AFTER_COMPACTION_UNPIN_HOOK.lock() = None;
+        }
+    }
+    *AFTER_COMPACTION_UNPIN_HOOK.lock() = Some(Box::new(hook));
+    let _reset = Reset;
+    body()
 }

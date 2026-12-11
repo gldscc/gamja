@@ -132,10 +132,10 @@ impl PlacementAdmission {
 /// Clean-slate universal KV-separated `CAS-EC` `SlabFabric` engine.
 pub struct SlabFabric {
     pub(super) config: Arc<RwLock<SlabConfig>>,
-    // Lock order: packer -> retired_slabs -> admission -> config/plan cache;
-    //             packer -> base_pins.state -> abandoned_slabs / cas.slabs.
+    // Lock order: packer -> compaction_packer -> retired_slabs -> admission -> config/plan cache;
+    //             packer -> compaction_packer -> retired_slabs -> base_pins.state -> abandoned_slabs / cas.slabs.
     admission: RwLock<PlacementAdmission>,
-    cached_volume_capacity: AtomicU64,
+    pub(super) cached_volume_capacity: AtomicU64,
     pub(super) replica_prefix: u32,
     pub(super) next_local_seq: Arc<AtomicU32>,
     pub(super) unhealthy_replicas: Arc<RwLock<HashSet<ReplicaId>>>,
@@ -143,6 +143,7 @@ pub struct SlabFabric {
     pub(super) cas: Arc<CasIndex>,
     pub(super) delta_index: Arc<DeltaIndex>,
     pub(super) packer: Mutex<StripePacker>,
+    pub(super) compaction_packer: Mutex<Option<StripePacker>>,
     pub(super) slab_plans: Mutex<ClockCache<SlabId, Arc<PlacementPlan>>>,
     pub(super) retired_slabs: RwLock<HashSet<SlabId>>,
     pub(super) abandoned_slabs: Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
@@ -179,12 +180,19 @@ impl SlabFabric {
         };
         let local_replica = config.primary_hint.unwrap_or(config.targets[0].replica);
         let replica_prefix = replica_slab_prefix(local_replica);
-        let max_seq = if (max_slab_id >> 32) as u32 == replica_prefix {
-            max_slab_id as u32
-        } else {
-            0
-        };
-        let next_local_seq = Arc::new(AtomicU32::new(max_seq.saturating_add(1).max(1)));
+        let reconciled = super::degrade::reconcile_on_open(
+            replica_prefix,
+            local_replica,
+            wal.is_some(),
+            max_slab_id,
+            &directory,
+            &cas,
+            &pending_deletes,
+            transport.as_ref(),
+        );
+        let next_local_seq = Arc::new(AtomicU32::new(
+            reconciled.max_local_seq.saturating_add(1).max(1),
+        ));
         let unhealthy_set: HashSet<ReplicaId> = config
             .targets
             .iter()
@@ -228,9 +236,10 @@ impl SlabFabric {
             cas,
             delta_index,
             packer: Mutex::new(packer),
+            compaction_packer: Mutex::new(None),
             slab_plans: Mutex::new(ClockCache::new(SLAB_PLAN_CACHE_CAPACITY)),
-            retired_slabs: RwLock::new(HashSet::new()),
-            abandoned_slabs: Mutex::new(HashMap::new()),
+            retired_slabs: RwLock::new(reconciled.retired_slabs),
+            abandoned_slabs: Mutex::new(reconciled.abandoned_slabs),
             pending_deletes,
             directory,
             cache,
@@ -287,10 +296,6 @@ impl SlabFabric {
         self.wal.as_ref().map_or(0, MetaWal::logged_slab_count)
     }
 
-    pub(super) fn new_compaction_packer(&self) -> StripePacker {
-        StripePacker::with_shared_seq(self.replica_prefix, Arc::clone(&self.next_local_seq))
-    }
-
     /// Update cluster target health/topology (e.g. during rolling restarts or node recovery).
     pub fn update_targets(
         &self,
@@ -308,7 +313,13 @@ impl SlabFabric {
             let mut packer = self.packer.lock();
             let active = packer.active_slab_id();
             let packed = self.take_packer_flush(&mut packer, &mut slab_pins)?;
-            self.retired_slabs.write().insert(active);
+            let mut comp_packer = self.compaction_packer.lock();
+            let mut retired = self.retired_slabs.write();
+            retired.insert(active);
+            if let Some(cp) = comp_packer.take() {
+                retired.insert(cp.active_slab_id());
+            }
+            drop(retired);
             packer.rotate_slab();
             let mut admission = self.admission.write();
             let fault_tolerance = usize::from(targets.len() >= 2);
@@ -365,6 +376,7 @@ impl SlabFabric {
         new_slab: SlabId,
     ) -> Result<(PlacementGeneration, Arc<PlacementPlan>)> {
         let mut packer = self.packer.lock();
+        let mut comp_packer = self.compaction_packer.lock();
         let mut retired = self.retired_slabs.write();
         let mut admission = self.admission.write();
         admission.check(Some(&candidate.generation))?;
@@ -379,6 +391,12 @@ impl SlabFabric {
         retired.insert(old_slab);
         if packer.active_slab_id() == old_slab {
             packer.rotate_slab();
+        }
+        if comp_packer
+            .as_ref()
+            .is_some_and(|cp| cp.active_slab_id() == old_slab)
+        {
+            *comp_packer = None;
         }
         self.slab_plans
             .lock()
@@ -460,6 +478,7 @@ impl SlabFabric {
     pub fn update_placement_policy(&self, policy: PlacementPolicy) -> Result<()> {
         policy.validate()?;
         let _ = self.seal_active_slab()?;
+        *self.compaction_packer.lock() = None;
         let mut admission = self.admission.write();
         self.config.read().placement_policy.store(Arc::new(policy));
         self.slab_plans.lock().clear();
@@ -506,55 +525,8 @@ impl SlabFabric {
         self.reader.read_verified_stripe_payload(record)
     }
 
-    /// Refresh cached backing-store capacity (must run outside active `volume::Transaction` locks).
-    pub fn refresh_volume_capacity(&self) {
-        let store = self.config.read().volume_store.clone();
-        let cap = query_volume_capacity(store.as_ref());
-        self.cached_volume_capacity.store(cap, Ordering::Release);
-    }
-
     pub(super) fn record_zero_extent(&self) {
         self.metrics.zero_extents.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(super) fn effective_max_slab_bytes(&self) -> Option<u64> {
-        let explicit = self.config.read().max_slab_bytes;
-        match explicit {
-            Some(0) => None,
-            Some(limit) => Some(limit),
-            None => match self.cached_volume_capacity.load(Ordering::Acquire) {
-                0 => None,
-                cap => Some(cap),
-            },
-        }
-    }
-
-    pub(super) fn enforce_slab_capacity(
-        &self,
-        max_slab_bytes: Option<u64>,
-        pending_bytes: u64,
-    ) -> Result<()> {
-        let Some(mut limit) = max_slab_bytes else {
-            return Ok(());
-        };
-        let needed = self.cas.total_bytes().saturating_add(pending_bytes);
-        if needed <= limit {
-            return Ok(());
-        }
-        if self.config.read().max_slab_bytes.is_none() {
-            self.refresh_volume_capacity();
-            if let Some(refreshed) = self.effective_max_slab_bytes() {
-                limit = refreshed;
-                if needed <= limit {
-                    return Ok(());
-                }
-            } else {
-                return Ok(());
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "slab fabric capacity limit exceeded".into(),
-        ))
     }
 
     pub(super) fn ensure_plan_for_slab(&self, slab_id: SlabId) -> Result<Arc<PlacementPlan>> {
@@ -611,7 +583,7 @@ impl SlabFabric {
         let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
         let packed = packer.flush_with_profile(plan.profile)?;
         if let Some(packed) = &packed {
-            slab_pins.pin(packed.header.slab_id);
+            slab_pins.pin(packed.header.slab_id)?;
         }
         Ok(packed)
     }

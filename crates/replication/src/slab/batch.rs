@@ -299,6 +299,7 @@ impl SlabFabric {
         staged: &mut StagedBatch,
     ) -> Result<()> {
         let mut packer = self.packer.lock();
+        self.ensure_open_packer_slab(&mut packer);
         let result = (|| -> Result<()> {
             for item in encoded {
                 let unique = &unique_items[item.unique_idx];
@@ -334,7 +335,7 @@ impl SlabFabric {
                         };
                         let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
                         if let Some(packed) = packer.push_chunk(chunk, plan.profile)? {
-                            slab_pins.pin(packed.header.slab_id);
+                            slab_pins.pin(packed.header.slab_id)?;
                             staged.stripes.push(packed);
                         }
                     }

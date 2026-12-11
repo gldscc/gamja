@@ -405,19 +405,6 @@ impl MetaWal {
         Ok(removed_loc)
     }
 
-    /// Returns `true` iff `MetaWal` is unfenced and `slab_id` has never been published to either
-    /// `StripeDir` or `MetaWal` (checked atomically under `wal.state`).
-    pub(super) fn can_delete_uncommitted_slab(
-        &self,
-        directory: &StripeDir,
-        slab_id: SlabId,
-    ) -> bool {
-        let st = self.state.lock();
-        !self.is_fenced()
-            && directory.locate_arc(slab_id).is_none()
-            && !st.logged_slabs.contains(&slab_id)
-    }
-
     /// Durably record an exclusively owned, zero-live abandoned slab in `pending_deletes`
     /// under `wal.state` so physical shard deletion survives crashes and transient delete faults.
     /// Returns `Ok(false)` without queueing if `MetaWal` or `StripeDir` already published the slab.

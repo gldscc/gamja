@@ -149,7 +149,12 @@ impl SlabFabric {
     /// stripe pins it. Never waits while holding `packer`.
     fn close_slab_for_retire(&self, slab_id: SlabId) -> bool {
         let packer = self.packer.lock();
-        slab_id != packer.active_slab_id() && self.cas.try_close_unpinned_slab(slab_id)
+        let comp_packer = self.compaction_packer.lock();
+        slab_id != packer.active_slab_id()
+            && comp_packer
+                .as_ref()
+                .is_none_or(|cp| cp.active_slab_id() != slab_id)
+            && self.cas.try_close_unpinned_slab(slab_id)
     }
 
     /// Atomically persist repaired shard locations, offsets, and digests into `StripeDir` and `MetaWal`.

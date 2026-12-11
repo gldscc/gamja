@@ -276,6 +276,7 @@ fn apply_incremental_wal_op(
             cas.release(&ptr)?;
         }
         WalOp::RetireSlab(slab_id) => {
+            *max_slab_id = (*max_slab_id).max(slab_id.0);
             logged_slabs.remove(&slab_id);
             let _ = directory.remove_slab(slab_id);
             cas.mark_slab_retired(slab_id);
@@ -297,6 +298,7 @@ fn apply_incremental_wal_op(
             pending_deletes.lock().insert(loc.slab_id, Arc::new(loc));
         }
         WalOp::CompleteDeleteSlab(slab_id) => {
+            *max_slab_id = (*max_slab_id).max(slab_id.0);
             pending_deletes.lock().remove(&slab_id);
         }
         WalOp::RestoreLive(_, _) | WalOp::RegisterSlabTotal(_, _) | WalOp::CheckpointBegin => {

@@ -179,8 +179,8 @@ fn real_write_path_wal_append_failure_hides_normal_and_remapped_stripes_across_c
 
     let baseline = vec![0x42u8; 4096];
     let baseline_cid = ContentId::from_bytes(&baseline);
-    let normal_chunks = make_distinct_chunks(0xA1, 96, 1024);
-    let remapped_chunks = make_distinct_chunks(0xB2, 96, 1024);
+    let normal_chunks = make_distinct_chunks(0xA1, 512, 256);
+    let remapped_chunks = make_distinct_chunks(0xB2, 512, 256);
     let normal_cids: Vec<ContentId> = normal_chunks
         .iter()
         .map(|c| ContentId::from_bytes(c))
@@ -204,7 +204,7 @@ fn real_write_path_wal_append_failure_hides_normal_and_remapped_stripes_across_c
         assert_eq!(fabric.directory.snapshot_all_stripes().len(), 1);
 
         let wal = fabric.wal.as_ref().expect("MetaWal attached");
-        fill_wal_leaving_slack(wal, 4096)?;
+        fill_wal_leaving_slack(wal, 24 * 1024)?;
 
         // 1. Real normal write path fails WAL append: stripe must NOT enter live directory or CAS.
         let normal_refs: Vec<(&[u8], _)> = normal_chunks
@@ -288,7 +288,7 @@ fn real_write_path_wal_append_failure_hides_degraded_stripe_across_checkpoint_an
 
     let baseline = vec![0x55u8; 4096];
     let baseline_cid = ContentId::from_bytes(&baseline);
-    let degraded_chunks = make_distinct_chunks(0xC3, 96, 1024);
+    let degraded_chunks = make_distinct_chunks(0xC3, 512, 256);
     let degraded_cids: Vec<ContentId> = degraded_chunks
         .iter()
         .map(|c| ContentId::from_bytes(c))
@@ -318,7 +318,7 @@ fn real_write_path_wal_append_failure_hides_degraded_stripe_across_checkpoint_an
         assert_eq!(fabric.directory.snapshot_all_stripes().len(), 1);
 
         let wal = fabric.wal.as_ref().expect("MetaWal attached");
-        fill_wal_leaving_slack(wal, 4096)?;
+        fill_wal_leaving_slack(wal, 24 * 1024)?;
 
         // Ensure the active slab places its shard on `t1` (or fail whichever replica it selects)
         // so `commit_packed_stripes_batch` deterministically takes `degrade_write_failure` and
