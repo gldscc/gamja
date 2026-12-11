@@ -152,6 +152,8 @@ class CollectMetricsTests(unittest.TestCase):
             written = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(written, result)
             self.assertEqual(written["schema_version"], 1)
+            self.assertNotIn("hotpath_carried", written)
+            self.assertTrue(all("carried" not in item for item in written["binaries"]["items"].values()))
             self.assertEqual(written["commit"], "abcdef1234567890")
             self.assertEqual(written["os"], "linux")
             self.assertEqual(written["arch"], "x86_64")
@@ -173,6 +175,104 @@ class CollectMetricsTests(unittest.TestCase):
                     written["binaries"]["items"][name]["mib"],
                     round(size / metrics.MIB, 2),
                 )
+
+    def test_collect_subset_carries_baseline_entries_and_hotpath_exactly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline_path = root / "baseline.json"
+            hotpath = root / "hotpath.json"
+            hotpath.write_text(json.dumps(make_hotpath_doc()))
+            lock = root / "Cargo.lock"
+            write_mock_cargo_lock(lock)
+            baseline_bin = root / "baseline-bin"
+            sizes = populate_mock_binaries(baseline_bin)
+            baseline = metrics.collect_metrics(
+                hotpath_path=hotpath, bin_dir=baseline_bin, cargo_lock_path=lock,
+                commit="main", out_path=baseline_path,
+            )
+            selected = "gamja-gw-sqs"
+            leaf_dir = root / "leaf"
+            leaf_dir.mkdir()
+            (leaf_dir / selected).write_bytes(b"x" * (sizes[selected] + 1))
+            # Deliberately leave a stale unrelated executable behind: it must never be measured.
+            (leaf_dir / "gamja-agent").write_bytes(b"stale")
+            current_path = root / "current.json"
+            current = metrics.collect_metrics(
+                hotpath_path=None, bin_dir=leaf_dir, cargo_lock_path=lock,
+                commit="pr", out_path=current_path,
+                binaries=(selected,), baseline_path=baseline_path,
+            )
+            self.assertEqual(current["process"], baseline["process"])
+            self.assertEqual(current["scenarios"], baseline["scenarios"])
+            self.assertTrue(current["hotpath_carried"])
+            self.assertEqual(current["binaries"]["total_binary_bytes"], baseline["binaries"]["total_binary_bytes"] + 1)
+            for name, item in current["binaries"]["items"].items():
+                if name == selected:
+                    self.assertEqual(item["bytes"], sizes[name] + 1)
+                    self.assertNotIn("carried", item)
+                else:
+                    self.assertEqual(item, {**baseline["binaries"]["items"][name], "carried": True})
+            report, regressions = metrics.compare_metrics(
+                current_path=current_path, baseline_path=baseline_path,
+                thresholds=metrics.Thresholds(), markdown_out=None,
+            )
+            self.assertEqual(regressions, [])
+            self.assertRegex(report, r"\| `gamja-agent` \| .* \| unchanged \| carried \|")
+            self.assertIn("Hot-path benchmark not run (unchanged)", report)
+
+    def test_no_baseline_never_invents_zero_for_unmeasured_binaries_or_hotpath(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / "Cargo.lock"
+            write_mock_cargo_lock(lock)
+            selected = "gamja-gw-sqs"
+            (root / selected).write_bytes(b"x" * 123)
+            current_path = root / "current.json"
+            current = metrics.collect_metrics(
+                hotpath_path=None, bin_dir=root, cargo_lock_path=lock,
+                commit="pr", out_path=current_path, binaries=(selected,),
+                baseline_path=root / "missing-baseline.json",
+            )
+            self.assertEqual(current["binaries"]["items"][selected]["bytes"], 123)
+            for name, item in current["binaries"]["items"].items():
+                if name != selected:
+                    self.assertEqual(item, {"bytes": None, "mib": None, "carried": True}, name)
+            self.assertIsNone(current["binaries"]["total_binary_bytes"])
+            self.assertIsNone(current["binaries"]["total_binary_mib"])
+            self.assertIsNone(current["process"]["os_peak_rss_bytes"])
+            self.assertEqual(current["scenarios"], [])
+            report, _ = metrics.compare_metrics(
+                current_path=current_path, baseline_path=None,
+                thresholds=metrics.Thresholds(), markdown_out=None,
+            )
+            self.assertIn("| `gamja-agent` | not measured (unchanged) |", report)
+            self.assertIn("| Total Hot-Path Alloc Count | not measured (unchanged) |", report)
+            self.assertNotIn("0.00 MiB (0 B)", report)
+            invalid = copy.deepcopy(current)
+            del invalid["binaries"]["items"]["gamja-agent"]["carried"]
+            with self.assertRaisesRegex(metrics.MetricsError, "gamja-agent.bytes"):
+                metrics.validate_metrics_snapshot(invalid, "invalid")
+            invalid = copy.deepcopy(current)
+            invalid["binaries"]["total_binary_bytes"] = 123
+            with self.assertRaisesRegex(metrics.MetricsError, "binary total"):
+                metrics.validate_metrics_snapshot(invalid, "invalid")
+            # A selected binary may never be carried or silently omitted if it is missing.
+            with self.assertRaisesRegex(metrics.MetricsError, "gamja-gw-s3"):
+                metrics.collect_binary_sizes(root, ("gamja-gw-s3",))
+
+    def test_metrics_own_input_can_collect_without_any_binary_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / "Cargo.lock"
+            write_mock_cargo_lock(lock)
+            current = root / "current.json"
+            rc = metrics.main([
+                "collect", "--bin-dir", str(root / "not-built"), "--binaries", "",
+                "--cargo-lock", str(lock), "--commit", "pr", "--out", str(current),
+            ])
+            self.assertEqual(rc, 0)
+            snapshot = metrics.validate_metrics_snapshot(json.loads(current.read_text()), "fixed-only")
+            self.assertTrue(all(item["bytes"] is None for item in snapshot["binaries"]["items"].values()))
 
     def test_collect_fails_closed_on_schema_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

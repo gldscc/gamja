@@ -2,15 +2,19 @@
 """Read-only Helm lint/render checks and real MSA binary config validation."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import tomllib
 
 DEPLOY = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(DEPLOY.parent / "scripts" / "ci"))
+from deploy import REQUIRED_BINARIES, parse_binaries  # noqa: E402
 HELM_CHART = DEPLOY / "helm"
 CTRL_CHART = DEPLOY / "controller"
 CSI_CHART = HELM_CHART / "charts" / "csi"
@@ -121,8 +125,8 @@ def config_map(docs):
     return one(docs, "ConfigMap", suffix="-config")["data"]
 
 
-def validate_all_msa_configs(bin_dir: Path, docs):
-    """Run EVERY standalone MSA binary's real `check-config` against rendered ConfigMap files."""
+def validate_msa_configs(bin_dir: Path, selected: tuple[str, ...], docs):
+    """Run selected standalone MSA binaries' real `check-config` against rendered ConfigMap files."""
     data = config_map(docs)
     binary_for_file = {
         "agent.toml": "gamja-agent",
@@ -143,13 +147,16 @@ def validate_all_msa_configs(bin_dir: Path, docs):
             binaries = binary_for_file.get(filename)
             if not binaries:
                 continue
+            chosen = [b for b in ((binaries,) if isinstance(binaries, str) else binaries) if b in selected]
+            if not chosen:
+                continue
             path = Path(directory) / filename
             path.write_text(content)
-            for binary_name in (binaries,) if isinstance(binaries, str) else binaries:
+            for binary_name in chosen:
                 result = run([str(bin_dir / binary_name), "check-config", str(path)], env=env)
                 assert "valid" in result.stdout.lower(), (binary_name, result.stdout)
-            if filename == "agent.toml":
-                assert "no device was opened or formatted" in result.stdout.lower()
+                if filename == "agent.toml":
+                    assert "no device was opened or formatted" in result.stdout.lower()
 
 
 def check_console_split(docs):
@@ -209,7 +216,7 @@ def check_id_vault_service_readiness(docs, replicas, unseal_secret=None):
     assert service["selector"].items() <= deployment["template"]["metadata"]["labels"].items()
 
 
-def check_webdav_auth_front_door(bin_dir: Path, ingress_base):
+def check_webdav_auth_front_door(bin_dir: Path, binaries: tuple[str, ...], ingress_base):
     # #962: the dedicated host keeps the public URLs but splits auth and DAV upstreams.
     dav_host = {
         **ingress_base,
@@ -260,10 +267,10 @@ def check_webdav_auth_front_door(bin_dir: Path, ingress_base):
     assert other_policies(docs) == other_policies(external)
     assert tomllib.loads(config_map(external)["id-vault.toml"])["auth"]["oidc"]["issuer"] == "https://idp.example.invalid"
     render({**oidc, "idVault": {"enabled": True, "oidcEgressCIDRs": ["0.0.0.0/0"]}}, ok=False)
-    validate_all_msa_configs(bin_dir, external)
+    validate_msa_configs(bin_dir, binaries, external)
 
 
-def check_controller_chart(bin_dir: Path) -> int:
+def check_controller_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
     client = {"namespace": "storage", "podLabels": {"app.kubernetes.io/part-of": "gamja"}}
     base_values = {"networkPolicy": {"ingressClients": [client]}}
     run([
@@ -296,7 +303,8 @@ def check_controller_chart(bin_dir: Path) -> int:
     with tempfile.TemporaryDirectory(prefix="gamja-ctrl-cfg-") as d:
         p = Path(d) / "controller-0.json"
         p.write_text(cm1["controller-0.json"])
-        run([str(bin_dir / "gamja-controller"), "check-config", str(p)])
+        if "gamja-controller" in binaries:
+            run([str(bin_dir / "gamja-controller"), "check-config", str(p)])
 
     # 2. 3-Node Quorum HA controller (replicas: 3)
     ha = render({**base_values, "replicas": 3}, chart=CTRL_CHART, namespace="gamja-control")
@@ -312,7 +320,8 @@ def check_controller_chart(bin_dir: Path) -> int:
             assert len(parsed["peers"]) == 2
             p = Path(d) / name
             p.write_text(content)
-            run([str(bin_dir / "gamja-controller"), "check-config", str(p)])
+            if "gamja-controller" in binaries:
+                run([str(bin_dir / "gamja-controller"), "check-config", str(p)])
 
     # 2b. K8s Projected SA JWT auto-enrollment (`k8sEnroll.enabled=true`)
     k8s_cm_docs = render(
@@ -372,7 +381,7 @@ def check_controller_chart(bin_dir: Path) -> int:
     return len(ctrl_invalid)
 
 
-def check_csi_chart(bin_dir: Path) -> int:
+def check_csi_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
     values = Path(__file__).with_name("block-values.yaml")
     run(["helm", "lint", "--strict", str(CSI_CHART), "-f", str(values)])
     rendered = run([
@@ -415,7 +424,8 @@ def check_csi_chart(bin_dir: Path) -> int:
     with tempfile.TemporaryDirectory(prefix="gamja-csi-cfg-") as d:
         p = Path(d) / "controller.toml"
         p.write_text(cm["controller.toml"])
-        run([str(bin_dir / "gamja-csi"), "check-config", "controller", str(p)])
+        if "gamja-csi" in binaries:
+            run([str(bin_dir / "gamja-csi"), "check-config", "controller", str(p)])
 
     rejected_no_seeds = run(
         ["helm", "template", "csi", str(CSI_CHART), "--set", "controller.clusterId=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"],
@@ -830,13 +840,16 @@ def check_agent_gateway_sqs_rdb_parity():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binaries", type=parse_binaries, default=REQUIRED_BINARIES)
+    binaries = parser.parse_args().binaries
     bin_dir_raw = os.environ.get("GAMJA_BIN_DIR")
     if not bin_dir_raw:
         raise SystemExit("Set GAMJA_BIN_DIR or use `mise run check deploy helm`")
     bin_dir = Path(bin_dir_raw).resolve()
 
     run(["helm", "lint", "--strict", str(HELM_CHART)])
-    ctrl_rejections = check_controller_chart(bin_dir)
+    ctrl_rejections = check_controller_chart(bin_dir, binaries)
 
     # 1. Default MSA release: self-contained raw Block (single PVC) + Pod cgroup auto-sizing + agent/console/gw-s3
     #    with zero-touch projected K8s SA enrollment (`audience: gamja-enroll`, `expirationSeconds: 600`).
@@ -863,7 +876,7 @@ def main():
         assert dep["securityContext"]["runAsNonRoot"] is True
         assert dep["securityContext"]["runAsUser"] == 10001
         assert_projected_k8s_sa_token(dep, f"test-gamja-{comp}")
-    validate_all_msa_configs(bin_dir, default)
+    validate_msa_configs(bin_dir, binaries, default)
 
     # 2. Explicit elastic memory override + controllerCaPin propagation
     test_pin = "cd" * 32
@@ -879,7 +892,7 @@ def main():
         "test-gamja-agent",
         expected_pin=test_pin,
     )
-    validate_all_msa_configs(bin_dir, explicit_limits)
+    validate_msa_configs(bin_dir, binaries, explicit_limits)
 
     # 3. Direct single-node bypass mode (zero controller, zero ServiceAccount / projected SA token!)
     direct = render({"connection": {"mode": "direct", "directTlsSecret": "gamja-direct-tls"}})
@@ -891,14 +904,14 @@ def main():
     assert "cluster" not in direct_agent
     direct_s3 = tomllib.loads(config_map(direct)["gw-s3.toml"])
     assert direct_s3["bootstrap"]["agent_addr"] == "test-gamja-agent:7000"
-    validate_all_msa_configs(bin_dir, direct)
+    validate_msa_configs(bin_dir, binaries, direct)
 
     # 4. 3-node HA agents with template VCTs (self-contained single data VCT)
     ha_agents = render({"agent": {"replicaCount": 3}, "storage": {"claimMode": "template", "storageClass": "fast-block"}})
     sts_ha = one(ha_agents, "StatefulSet", suffix="-agent")["spec"]
     assert sts_ha["replicas"] == 3
     assert len(sts_ha["volumeClaimTemplates"]) == 1  # single self-contained data VCT
-    validate_all_msa_configs(bin_dir, ha_agents)
+    validate_msa_configs(bin_dir, binaries, ha_agents)
 
     # 5. Additional + candidate raw devices + expectedPoolId (zero legacy approval PVC!)
     members = render({
@@ -915,7 +928,7 @@ def main():
     assert mem_cfg["expected_pool_id"] == "ab" * 16
     assert "approval_directory" not in mem_cfg
     assert not all_of(members, "PersistentVolumeClaim")
-    validate_all_msa_configs(bin_dir, members)
+    validate_msa_configs(bin_dir, binaries, members)
 
     # 6. Full Production 2-Zone MSA stack: S3 + NFS + Registry + WebDAV + Console + Ingress + 2-Zone NetworkPolicy
     production = render({
@@ -1089,7 +1102,7 @@ def main():
     assert {53, 443, 587, 465}.issubset(id_egress_ports)
     nfs_np = one(production, "NetworkPolicy", suffix="-gw-nfs")["spec"]
     assert nfs_np["ingress"][0]["ports"] == [{"port": 2049, "protocol": "TCP"}]
-    validate_all_msa_configs(bin_dir, production)
+    validate_msa_configs(bin_dir, binaries, production)
     for gw_toml in ("gw-s3.toml", "gw-nfs.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml"):
         gw_cfg = tomllib.loads(config_map(production)[gw_toml])
         assert gw_cfg["authz"] == {
@@ -1103,7 +1116,7 @@ def main():
     fs_agent = check_agent_pod_security(fs_docs)
     assert fs_agent["devices"] == ["/var/lib/gamja/data/pool.img"]
     assert "approval_directory" not in fs_agent
-    validate_all_msa_configs(bin_dir, fs_docs)
+    validate_msa_configs(bin_dir, binaries, fs_docs)
 
     fmt_block = render({
         "daemon": {"enabled": False},
@@ -1136,7 +1149,7 @@ def main():
     local_profile = HELM_CHART / "profiles" / "local-console.yaml"
     local_docs = render({"s3": {"enabled": False}}, extra=("-f", str(local_profile)))
     assert not [s for s in all_of(local_docs, "Service") if "-console" in s["metadata"]["name"]]
-    validate_all_msa_configs(bin_dir, local_docs)
+    validate_msa_configs(bin_dir, binaries, local_docs)
 
     # 9. Main chart rejection matrix
     ingress_base = {
@@ -1211,7 +1224,7 @@ def main():
     for proto in ("s3", "registry"):
         for field, val in [("streamBufferBytes", 4095), ("streamBufferBytes", 262145), ("streamBufferCount", 0), ("streamBufferCount", 9)]:
             invalid.append({proto: {field: val}})
-    check_webdav_auth_front_door(bin_dir, ingress_base)
+    check_webdav_auth_front_door(bin_dir, binaries, ingress_base)
     for bad in invalid:
         render(bad, ok=False)
     check_pgwire_tls_credentials()
@@ -1245,10 +1258,10 @@ def main():
     check_installer_script_rejects_fixed_tmp()
     check_app_version_image_tags()
     check_agent_gateway_sqs_rdb_parity()
-    csi_rejections = check_csi_chart(bin_dir)
+    csi_rejections = check_csi_chart(bin_dir, binaries)
     total_rejections = ctrl_rejections + len(invalid) + 10 + csi_rejections
     print(
-        f"Helm deploy/controller, deploy/helm (MSA) & charts/csi passed lint, render, real binary "
+        f"Helm deploy/controller, deploy/helm (MSA) & charts/csi passed lint, render, selected real binary "
         f"check-config, and {total_rejections} rejection cases; no cluster mutation."
     )
 

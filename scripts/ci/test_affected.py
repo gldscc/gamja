@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -59,20 +61,25 @@ class CiScopeTest(unittest.TestCase):
 
     def test_msa_binary_spawn_edges_select_consumers_and_compile_inputs(self) -> None:
         scope = self.scope("apps/agent/src/main.rs")
-        self.assertEqual(scope["packages"], ["gamja", "gamja-agent"])
+        self.assertEqual(scope["packages"], ["gamja-agent"])
+        self.assertEqual(scope["test_packages"], ["gamja", "gamja-agent"])
+        self.assertIn("clippy_scope=-p gamja-agent", affected.format_ci_scope(scope))
         self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
-        self.assertEqual(scope["build_packages"], ["bench", "gamja", "gamja-agent", "gamja-console"])
+        self.assertEqual(scope["build_packages"], ["gamja", "gamja-agent", "gamja-console"])
         self.assertIn("metrics=true", affected.format_ci_scope(scope))
         # A bench change runs the metrics unit, but does not invent a Rust/E2E edge.
         metrics = self.scope("apps/bench/src/main.rs")
         self.assertEqual(metrics["packages"], ["bench"])
         self.assertEqual(metrics["fixed_units"], ["metrics"])
+        self.assertTrue(metrics["metrics_hotpath"])
+        self.assertEqual(metrics["metrics_binaries"], [])
 
     def test_msa_spawn_edges_follow_transitive_cargo_reverse_closure(self) -> None:
         metadata = _metadata()
         next(p for p in metadata["packages"] if p["name"] == "gamja-agent")["dependencies"] = [{"name": "mid"}]
         scope = affected.ci_scope(["crates/core/src/lib.rs"], metadata)
-        self.assertEqual(scope["packages"], ["core", "gamja", "gamja-agent", "leaf", "mid"])
+        self.assertEqual(scope["packages"], ["core", "gamja-agent", "leaf", "mid"])
+        self.assertEqual(scope["test_packages"], ["core", "gamja", "gamja-agent", "leaf", "mid"])
         self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
 
     def test_workspace_wide_inputs_select_the_full_workspace(self) -> None:
@@ -84,6 +91,22 @@ class CiScopeTest(unittest.TestCase):
             self.assertIn("clippy_scope=--workspace", affected.format_ci_scope(scope))
         self.assertTrue(affected.ci_scope([], _metadata(), full=True)["full"])
         self.assertEqual(self.scope("crates/tool/Cargo.toml")["packages"], ["tool"])
+
+    def test_fixed_unit_own_inputs_select_only_their_consumers(self) -> None:
+        for paths in affected.FIXED_UNIT_INPUTS.values():
+            for path in paths:
+                scope = self.scope(path)
+                self.assertFalse(scope["full"], path)
+                self.assertEqual(scope["packages"], [])
+                self.assertEqual(scope["test_packages"], [])
+                self.assertEqual(scope["build_packages"], [])
+                self.assertEqual(scope["fixed_units"], sorted(
+                    owner for owner, inputs in affected.FIXED_UNIT_INPUTS.items() if path in inputs
+                ))
+                self.assertEqual(scope["deploy_binaries"], [])
+                self.assertEqual(scope["metrics_binaries"], [])
+                self.assertFalse(scope["metrics_hotpath"])
+                self.assertIn("build=true", affected.format_ci_scope(scope))
 
     def test_unknown_path_selects_full_scope(self) -> None:
         self.assertTrue(self.scope("mystery/new_input.json")["full"])
@@ -143,11 +166,12 @@ class CiScopeTest(unittest.TestCase):
         ):
             scope = self.scope("crates/dashboard/web/src/App.tsx", rust_path)
             self.assertFalse(scope["full"], rust_path)
-            self.assertEqual(scope["packages"], ["dashboard", "gamja", "gamja-console"], rust_path)
-            self.assertEqual(scope["clippy_packages"], ["dashboard", "gamja", "gamja-console"], rust_path)
+            self.assertEqual(scope["packages"], ["dashboard", "gamja-console"], rust_path)
+            self.assertEqual(scope["test_packages"], ["dashboard", "gamja", "gamja-console"], rust_path)
+            self.assertEqual(scope["clippy_packages"], ["dashboard", "gamja-console"], rust_path)
             self.assertEqual(
                 scope["build_packages"],
-                ["bench", "dashboard", "gamja", "gamja-agent", "gamja-console"],
+                ["dashboard", "gamja", "gamja-agent", "gamja-console"],
                 rust_path,
             )
             self.assertEqual(scope["fixed_units"], ["deploy", "metrics"], rust_path)
@@ -155,7 +179,7 @@ class CiScopeTest(unittest.TestCase):
             self.assertTrue(scope["console"], rust_path)
             self.assertTrue(scope["web"], rust_path)
             outputs = affected.format_ci_scope(scope)
-            self.assertIn("clippy_scope=-p dashboard -p gamja -p gamja-console", outputs, rust_path)
+            self.assertIn("clippy_scope=-p dashboard -p gamja-console", outputs, rust_path)
             self.assertIn("lint=true", outputs, rust_path)
             self.assertIn("metrics=true", outputs, rust_path)
 
@@ -166,7 +190,7 @@ class CiScopeTest(unittest.TestCase):
         )
         self.assertFalse(fallback)
         self.assertEqual(direct, ["dashboard"])
-        self.assertEqual(affected_pkgs, ["dashboard", "gamja", "gamja-console"])
+        self.assertEqual(affected_pkgs, ["dashboard", "gamja-console"])
 
         fallback_only, direct_only, affected_only, _all_names = affected.compute_affected(
             changed, _metadata(), changed_only=True, ci=False,
@@ -174,6 +198,515 @@ class CiScopeTest(unittest.TestCase):
         self.assertFalse(fallback_only)
         self.assertEqual(direct_only, ["dashboard"])
         self.assertEqual(affected_only, ["dashboard"])
+
+
+class RealWorkspaceScopeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.metadata = affected.load_workspace_metadata()
+
+    def cargo_closure(self, package: str) -> set[str]:
+        # Independent fixed-point proof using the actual Cargo dependency declarations.
+        result = {package}
+        while True:
+            expanded = result | {
+                pkg["name"] for pkg in self.metadata["packages"]
+                if any(dep["name"] in result for dep in pkg["dependencies"])
+            }
+            if expanded == result:
+                return result
+            result = expanded
+
+    def assert_exact_closure_and_build(self, path: str, package: str) -> dict:
+        scope = affected.ci_scope([path], self.metadata)
+        closure = self.cargo_closure(package)
+        self.assertFalse(scope["full"])
+        self.assertEqual(set(scope["packages"]), closure)
+        self.assertEqual(set(scope["clippy_packages"]), closure)
+        binaries = sorted(b for b, owner in affected.BINARY_PACKAGES.items() if owner in closure)
+        self.assertEqual(scope["deploy_binaries"], binaries)
+        self.assertEqual(scope["metrics_binaries"], binaries)
+        self.assertEqual(scope["metrics_hotpath"], "bench" in closure)
+        selected = set(scope["test_packages"])
+        extra = {
+            affected.BINARY_PACKAGES[binary]
+            for consumer in selected for binary in affected.SPAWN_BINARIES.get(consumer, ())
+        }
+        self.assertEqual(set(scope["build_packages"]), selected | extra)
+        self.assertIn(
+            "clippy_scope=" + " ".join(f"-p {name}" for name in sorted(closure)),
+            affected.format_ci_scope(scope),
+        )
+        return scope
+
+    def test_leaf_sqs_gateway_neither_spawns_cli_nor_builds_bench(self) -> None:
+        scope = self.assert_exact_closure_and_build("apps/gw-sqs/src/main.rs", "gamja-gw-sqs")
+        for key in ("packages", "test_packages", "build_packages", "deploy_binaries", "metrics_binaries"):
+            self.assertEqual(scope[key], ["gamja-gw-sqs"], key)
+        self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
+        self.assertFalse(scope["metrics_hotpath"])
+
+    def test_sqs_engine_reaches_agent_and_bench_then_spawns_cli_tests_only(self) -> None:
+        scope = self.assert_exact_closure_and_build("crates/sqs/src/lib.rs", "sqs")
+        self.assertTrue({"sqs", "gamja-agent", "bench"} <= set(scope["packages"]))
+        self.assertNotIn("gamja", scope["packages"])
+        self.assertNotIn("gamja-gw-sqs", scope["build_packages"])
+        self.assertEqual(set(scope["test_packages"]), set(scope["packages"]) | {"gamja"})
+        self.assertTrue(scope["metrics_hotpath"])
+
+    def test_s3_reaches_cli_tests_and_exact_spawn_inputs(self) -> None:
+        scope = self.assert_exact_closure_and_build("crates/s3/src/lib.rs", "s3")
+        self.assertIn("gamja", scope["test_packages"])
+        self.assertTrue(set(affected.spawn_build_packages({"gamja"})) <= set(scope["build_packages"]))
+        self.assertNotIn("gamja", scope["clippy_packages"])
+
+    def test_contracts_reaches_every_real_reverse_dependent(self) -> None:
+        self.assert_exact_closure_and_build("crates/contracts/src/lib.rs", "contracts")
+
+    def test_main_keeps_full_scope(self) -> None:
+        scope = affected.ci_scope([], self.metadata, full=True)
+        packages = sorted(p["name"] for p in self.metadata["packages"])
+        for key in ("packages", "clippy_packages", "test_packages", "build_packages"):
+            self.assertEqual(scope[key], packages, key)
+        self.assertEqual(scope["deploy_binaries"], sorted(affected.REQUIRED_BINARIES))
+        self.assertEqual(scope["metrics_binaries"], sorted(affected.REQUIRED_BINARIES))
+        self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
+        self.assertTrue(scope["metrics_hotpath"])
+        self.assertIn("clippy_scope=--workspace", affected.format_ci_scope(scope))
+
+
+# These are the only dynamic forwarding helpers. Each accepts the binary name in its
+# first parameter and forwards that very parameter unchanged; its callers are scanned too.
+FORWARDS = {"run_bin_ok": "sibling_bin", "spawn_svc": "sibling_bin", "spawn_console": "spawn_svc"}
+SPAWN_CALLEES = frozenset(("sibling_bin", *FORWARDS))
+LITERAL_BINARY = re.compile(r'"([a-z0-9-]+)"')
+
+
+class _Token(NamedTuple):
+    kind: str
+    text: str
+    line: int
+
+
+class _FunctionDef(NamedTuple):
+    name: str
+    params: tuple[_Token, ...]
+    body_start: int
+    body_end: int
+
+
+def _tokenize_rust(source: str, path: pathlib.Path) -> list[_Token]:
+    tokens: list[_Token] = []
+    i = 0
+    n = len(source)
+    line = 1
+    while i < n:
+        ch = source[i]
+        if ch.isspace():
+            if ch == "\n":
+                line += 1
+            i += 1
+            continue
+        if source.startswith("//", i):
+            nl = source.find("\n", i + 2)
+            i = n if nl == -1 else nl
+            continue
+        if source.startswith("/*", i):
+            start_line = line
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if source.startswith("/*", i):
+                    depth += 1
+                    i += 2
+                elif source.startswith("*/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    if source[i] == "\n":
+                        line += 1
+                    i += 1
+            if depth != 0:
+                raise AssertionError(f"{path}:{start_line}: unclosed block comment")
+            continue
+        # Raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix = 2 if source[i:i + 2] in ("br", "cr") else (1 if ch == "r" else 0)
+        if raw_prefix:
+            j = i + raw_prefix
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                start_line = line
+                hashes = j - (i + raw_prefix)
+                closing = '"' + "#" * hashes
+                end = source.find(closing, j + 1)
+                if end == -1:
+                    raise AssertionError(f"{path}:{start_line}: unclosed raw string literal")
+                end += len(closing)
+                line += source.count("\n", i, end)
+                tokens.append(_Token("string", source[i:end], start_line))
+                i = end
+                continue
+        # Quoted string literals: "...", b"...", c"..."
+        if ch == '"' or source[i:i + 2] in ('b"', 'c"'):
+            start = i
+            start_line = line
+            i += 1 if ch == '"' else 2
+            while i < n:
+                if source[i] == "\\":
+                    if i + 1 < n and source[i + 1] == "\n":
+                        line += 1
+                    i += 2
+                elif source[i] == '"':
+                    i += 1
+                    break
+                else:
+                    if source[i] == "\n":
+                        line += 1
+                    i += 1
+            else:
+                raise AssertionError(f"{path}:{start_line}: unclosed string literal")
+            tokens.append(_Token("string", source[start:i], start_line))
+            continue
+        # Byte char literal: b'...'
+        if source[i:i + 2] == "b'":
+            start = i
+            start_line = line
+            i += 2
+            if i < n and source[i] == "\\":
+                i += 2
+            while i < n and source[i] != "'":
+                if source[i] == "\n":
+                    raise AssertionError(f"{path}:{start_line}: unclosed byte literal")
+                i += 1
+            if i >= n:
+                raise AssertionError(f"{path}:{start_line}: unclosed byte literal")
+            i += 1
+            tokens.append(_Token("char", source[start:i], start_line))
+            continue
+        # Char literal vs lifetime: 'a', '\n', '\u{...}', 'static
+        if ch == "'":
+            start = i
+            start_line = line
+            if i + 1 < n and source[i + 1] == "\\":
+                i += 3
+                while i < n and source[i] != "'":
+                    if source[i] == "\n":
+                        raise AssertionError(f"{path}:{start_line}: unclosed char literal")
+                    i += 1
+                if i >= n:
+                    raise AssertionError(f"{path}:{start_line}: unclosed char literal")
+                i += 1
+                tokens.append(_Token("char", source[start:i], start_line))
+                continue
+            if i + 2 < n and source[i + 2] == "'":
+                tokens.append(_Token("char", source[i:i + 3], start_line))
+                i += 3
+                continue
+            i += 1
+            if source.startswith("r#", i):
+                i += 2
+            while i < n and (source[i].isalnum() or source[i] == "_"):
+                i += 1
+            tokens.append(_Token("lifetime", source[start:i], start_line))
+            continue
+        # Raw identifier: r#ident (matches ident names like r#bin / r#sibling_bin, never keywords like fn)
+        if source.startswith("r#", i) and i + 2 < n and (source[i + 2].isalpha() or source[i + 2] == "_"):
+            start = i + 2
+            j = start + 1
+            while j < n and (source[j].isalnum() or source[j] == "_"):
+                j += 1
+            tokens.append(_Token("raw_ident", source[start:j], line))
+            i = j
+            continue
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (source[j].isalnum() or source[j] == "_"):
+                j += 1
+            tokens.append(_Token("ident", source[i:j], line))
+            i = j
+            continue
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (source[j].isalnum() or source[j] == "_"):
+                j += 1
+            tokens.append(_Token("number", source[i:j], line))
+            i = j
+            continue
+        if source[i:i + 2] in ("::", "->"):
+            tokens.append(_Token("punct", source[i:i + 2], line))
+            i += 2
+            continue
+        tokens.append(_Token("punct", ch, line))
+        i += 1
+    return tokens
+
+
+def _find_matching(tokens: list[_Token], open_idx: int, open_ch: str, close_ch: str) -> int | None:
+    depth = 0
+    for j in range(open_idx, len(tokens)):
+        if tokens[j].kind == "punct":
+            if tokens[j].text == open_ch:
+                depth += 1
+            elif tokens[j].text == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return j
+    return None
+
+
+def _parse_functions(tokens: list[_Token]) -> list[_FunctionDef]:
+    functions: list[_FunctionDef] = []
+    n = len(tokens)
+    for i, tok in enumerate(tokens):
+        if tok.kind != "ident" or tok.text != "fn":
+            continue
+        if i + 1 >= n or tokens[i + 1].kind not in ("ident", "raw_ident"):
+            continue
+        name = tokens[i + 1].text
+        j = i + 2
+        if j < n and tokens[j].kind == "punct" and tokens[j].text == "<":
+            close_gen = _find_matching(tokens, j, "<", ">")
+            if close_gen is None:
+                continue
+            j = close_gen + 1
+        if j >= n or tokens[j].kind != "punct" or tokens[j].text != "(":
+            continue
+        params_end = _find_matching(tokens, j, "(", ")")
+        if params_end is None:
+            continue
+        params = tuple(tokens[j + 1:params_end])
+        k = params_end + 1
+        paren_depth = 0
+        bracket_depth = 0
+        body_start: int | None = None
+        while k < n:
+            t = tokens[k]
+            if t.kind == "punct":
+                if t.text == "(":
+                    paren_depth += 1
+                elif t.text == ")":
+                    paren_depth -= 1
+                elif t.text == "[":
+                    bracket_depth += 1
+                elif t.text == "]":
+                    bracket_depth -= 1
+                elif paren_depth == 0 and bracket_depth == 0:
+                    if t.text == "{":
+                        body_start = k
+                        break
+                    if t.text == ";":
+                        break
+            k += 1
+        if body_start is None:
+            continue
+        body_end = _find_matching(tokens, body_start, "{", "}")
+        if body_end is None:
+            continue
+        functions.append(_FunctionDef(name=name, params=params, body_start=body_start, body_end=body_end))
+    return functions
+
+
+def _first_param_is_immutable_bin_str(params: tuple[_Token, ...]) -> bool:
+    first: list[_Token] = []
+    depth = 0
+    for tok in params:
+        if tok.kind == "punct":
+            if tok.text in ("(", "[", "{", "<"):
+                depth += 1
+            elif tok.text in (")", "]", "}", ">"):
+                depth -= 1
+            elif tok.text == "," and depth == 0:
+                break
+        first.append(tok)
+    if len(first) == 4:
+        return (
+            first[0].kind in ("ident", "raw_ident") and first[0].text == "bin"
+            and first[1].kind == "punct" and first[1].text == ":"
+            and first[2].kind == "punct" and first[2].text == "&"
+            and first[3].kind == "ident" and first[3].text == "str"
+        )
+    if len(first) == 5:
+        return (
+            first[0].kind in ("ident", "raw_ident") and first[0].text == "bin"
+            and first[1].kind == "punct" and first[1].text == ":"
+            and first[2].kind == "punct" and first[2].text == "&"
+            and first[3].kind == "lifetime"
+            and first[4].kind == "ident" and first[4].text == "str"
+        )
+    return False
+
+
+def _extract_first_arg(tokens: list[_Token], open_paren: int) -> list[_Token]:
+    arg: list[_Token] = []
+    depth = 0
+    for j in range(open_paren + 1, len(tokens)):
+        tok = tokens[j]
+        if tok.kind == "punct":
+            if tok.text in ("(", "[", "{"):
+                depth += 1
+            elif tok.text in (")", "]", "}"):
+                if depth == 0:
+                    break
+                depth -= 1
+            elif tok.text == "," and depth == 0:
+                break
+        arg.append(tok)
+    return arg
+
+
+def _forwards_unchanged_bin(
+    functions: list[_FunctionDef],
+    tokens: list[_Token],
+    call_idx: int,
+    callee: str,
+) -> str | None:
+    enclosing = [fn for fn in functions if fn.body_start < call_idx < fn.body_end]
+    if not enclosing:
+        return None
+    caller = max(enclosing, key=lambda fn: fn.body_start)
+    if FORWARDS.get(caller.name) != callee:
+        return None
+    if not _first_param_is_immutable_bin_str(caller.params):
+        return None
+    # Fail closed unless `bin` is provably still the unchanged immutable parameter at the call site:
+    # disallow any prior mention of `bin` (shadowing, destructuring, closure capture/param, const/static),
+    # any nested item/import (`fn`, `mod`, `use`), or any macro/attribute (`!`, `#`) before the call.
+    for tok in tokens[caller.body_start + 1:call_idx]:
+        if tok.kind in ("ident", "raw_ident") and tok.text == "bin":
+            return None
+        if tok.kind == "ident" and tok.text in ("use", "fn", "mod"):
+            return None
+        if tok.kind == "punct" and tok.text in ("!", "#"):
+            return None
+    return caller.name
+
+
+def assert_spawn_declarations(package: str, sources: dict[pathlib.Path, str]) -> None:
+    found: set[str] = set()
+    forwarded: set[str] = set()
+    declared = set(affected.SPAWN_BINARIES[package])
+    for path, source in sources.items():
+        tokens = _tokenize_rust(source, path)
+        functions = _parse_functions(tokens)
+        for i, tok in enumerate(tokens):
+            if tok.kind not in ("ident", "raw_ident") or tok.text not in SPAWN_CALLEES:
+                continue
+            if i > 0 and tokens[i - 1].kind == "ident" and tokens[i - 1].text == "fn":
+                continue
+            if i + 1 >= len(tokens) or tokens[i + 1].kind != "punct" or tokens[i + 1].text != "(":
+                continue
+            callee = tok.text
+            arg_tokens = _extract_first_arg(tokens, i + 1)
+            location = f"{path}:{tok.line}"
+            if len(arg_tokens) == 1 and arg_tokens[0].kind == "string":
+                literal = LITERAL_BINARY.fullmatch(arg_tokens[0].text)
+                if literal:
+                    binary = literal[1]
+                    if binary not in declared:
+                        raise AssertionError(
+                            f"{location}: undeclared spawn {binary}; declare it in affected.SPAWN_BINARIES[{package!r}]"
+                        )
+                    found.add(binary)
+                    continue
+            if len(arg_tokens) == 1 and arg_tokens[0].kind in ("ident", "raw_ident") and arg_tokens[0].text == "bin":
+                caller_name = _forwards_unchanged_bin(functions, tokens, i, callee)
+                if caller_name and caller_name not in forwarded:
+                    forwarded.add(caller_name)
+                    continue
+            rendered = " ".join(t.text for t in arg_tokens)
+            raise AssertionError(
+                f"{location}: unresolved spawn {callee}({rendered}); declare its binary and use a literal or resolve its forwarding helper"
+            )
+    if declared != found:
+        raise AssertionError(f"{package}: stale spawn declarations: {sorted(declared - found)}")
+    if forwarded != set(FORWARDS):
+        raise AssertionError(f"{package}: stale forwarding helpers: {sorted(set(FORWARDS) - forwarded)}")
+
+
+class SpawnDeclarationTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        metadata = affected.load_workspace_metadata()
+        cls.sources = {}
+        for pkg in metadata["packages"]:
+            if pkg["name"] in affected.SPAWN_BINARIES:
+                tests = pathlib.Path(pkg["manifest_path"]).parent / "tests"
+                cls.sources[pkg["name"]] = {p: p.read_text() for p in tests.rglob("*.rs")}
+
+    def test_spawn_table_matches_test_sources_exactly(self) -> None:
+        self.assertEqual(set(self.sources), set(affected.SPAWN_BINARIES))
+        for package, sources in self.sources.items():
+            assert_spawn_declarations(package, sources)
+
+    def test_guard_rejects_undeclared_literal_and_unresolved_argument(self) -> None:
+        for expression, reason in (
+            ('sibling_bin("gamja-gw-sqs")', "undeclared spawn gamja-gw-sqs"),
+            ('Command::new(sibling_bin(name))', "unresolved spawn"),
+            ('spawn_svc(dynamic_name, "svc", &[], "", addr, logs)', "unresolved spawn"),
+            ('sibling_bin /* comment */ ("gamja-gw-sqs")', "undeclared spawn gamja-gw-sqs"),
+            ('sibling_bin /* outer /* inner */ */ (name)', "unresolved spawn"),
+            ('sibling_bin // comment\n (name)', "unresolved spawn"),
+            ('spawn_svc /* comment */ (/* arg */ dynamic_name, "svc")', "unresolved spawn"),
+            ('r#sibling_bin("gamja-gw-sqs")', "undeclared spawn gamja-gw-sqs"),
+        ):
+            with self.subTest(expression=expression):
+                sources = self.sources["gamja"] | {pathlib.Path("mutation.rs"): f"fn added_test() {{ {expression}; }}"}
+                with self.assertRaisesRegex(AssertionError, reason):
+                    assert_spawn_declarations("gamja", sources)
+
+    def test_guard_rejects_shadowed_or_mutated_forwarding_binding(self) -> None:
+        msa_path = next(p for p in self.sources["gamja"] if p.name == "msa_e2e.rs")
+        msa_src = self.sources["gamja"][msa_path]
+        target = "pub(crate) fn run_bin_ok(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {\n    let mut cmd = Command::new(sibling_bin(bin));"
+        self.assertIn(target, msa_src)
+        mutations = (
+            (
+                "let_shadow",
+                'pub(crate) fn run_bin_ok(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {\n    let bin = "gamja-gw-sqs";\n    let mut cmd = Command::new(sibling_bin(bin));',
+            ),
+            (
+                "raw_ident_shadow",
+                'pub(crate) fn run_bin_ok(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {\n    let r#bin = "gamja-gw-sqs";\n    let mut cmd = Command::new(sibling_bin(bin));',
+            ),
+            (
+                "mut_param_reassign",
+                'pub(crate) fn run_bin_ok(mut bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {\n    bin = "gamja-gw-sqs";\n    let mut cmd = Command::new(sibling_bin(bin));',
+            ),
+            (
+                "closure_shadow",
+                'pub(crate) fn run_bin_ok(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {\n    let _f = |bin: &str| sibling_bin(bin);\n    let mut cmd = Command::new(sibling_bin(bin));',
+            ),
+            (
+                "macro_before_forward",
+                'pub(crate) fn run_bin_ok(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {\n    maybe_rebind!();\n    let mut cmd = Command::new(sibling_bin(bin));',
+            ),
+        )
+        for label, replacement in mutations:
+            with self.subTest(mutation=label):
+                mutated = dict(self.sources["gamja"])
+                mutated[msa_path] = msa_src.replace(target, replacement, 1)
+                with self.assertRaisesRegex(AssertionError, "unresolved spawn"):
+                    assert_spawn_declarations("gamja", mutated)
+
+    def test_guard_ignores_commented_out_spawns_and_rejects_call_after_helper_body(self) -> None:
+        # Calls outside a forwarding helper's brace-balanced body must not inherit the helper's exception.
+        for label, snippet in (
+            ("sibling_fn", "fn spawn_svc(bin: &str) {}\nfn other(bin: &str) { sibling_bin(bin); }\n"),
+            ("trailing_item", "fn spawn_svc(bin: &str) {}\nconst _: () = { let _ = sibling_bin(bin); };\n"),
+        ):
+            with self.subTest(case=label):
+                sources = self.sources["gamja"] | {pathlib.Path("after_helper.rs"): snippet}
+                with self.assertRaisesRegex(AssertionError, "unresolved spawn"):
+                    assert_spawn_declarations("gamja", sources)
+
+        # A commented-out literal cannot satisfy a declared binary.
+        commented = {
+            path: src.replace('"gamja-id"', '/* "gamja-id" */ "gamja"')
+            for path, src in self.sources["gamja"].items()
+        }
+        with self.assertRaisesRegex(AssertionError, "stale spawn declarations.*gamja-id"):
+            assert_spawn_declarations("gamja", commented)
 
 
 class ConsoleDistAuditTest(unittest.TestCase):

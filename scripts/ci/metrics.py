@@ -23,10 +23,11 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 
-from deploy import REQUIRED_BINARIES  # noqa: E402
+from deploy import REQUIRED_BINARIES, parse_binaries  # noqa: E402
 
 SCHEMA_VERSION = 1
 STICKY_MARKER = "<!-- gamja-ci-metrics -->"
+NOT_MEASURED = "not measured (unchanged)"
 NO_BASELINE_NOTE = "No main baseline cached yet — this PR establishes/awaits the initial baseline."
 MIB = 1024 * 1024
 KIB = 1024
@@ -254,35 +255,40 @@ def parse_hotpath_report(path: Path) -> dict[str, Any]:
 
 
 def collect_binary_sizes(
-    bin_dir: Path, required_binaries: tuple[str, ...] = REQUIRED_BINARIES
+    bin_dir: Path, binaries: tuple[str, ...] = REQUIRED_BINARIES,
+    baseline_items: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Measure exact byte and MiB sizes for every required MSA binary."""
-    if not bin_dir.is_dir():
+    """Stat only selected binaries; carry all other manifest entries without inventing sizes."""
+    if set(binaries) - set(REQUIRED_BINARIES) or len(binaries) != len(set(binaries)):
+        raise MetricsError("invalid or duplicate selected binary names")
+    if binaries and not bin_dir.is_dir():
         raise MetricsError(f"binary directory not found: {bin_dir}")
 
     missing: list[str] = []
     items: dict[str, dict[str, Any]] = {}
-    total_bytes = 0
-    for name in required_binaries:
+    for name in REQUIRED_BINARIES:
+        if name not in binaries:
+            prior = (baseline_items or {}).get(name, {"bytes": None, "mib": None})
+            items[name] = {**prior, "carried": True}
+            continue
         bin_path = bin_dir / name
         if not bin_path.is_file():
             missing.append(name)
             continue
         size_bytes = bin_path.stat().st_size
-        total_bytes += size_bytes
-        items[name] = {
-            "bytes": size_bytes,
-            "mib": round(size_bytes / MIB, 2),
-        }
+        items[name] = {"bytes": size_bytes, "mib": round(size_bytes / MIB, 2)}
 
     if missing:
         raise MetricsError(
             f"missing {len(missing)} required binary(ies) in {bin_dir}: {', '.join(missing)}"
         )
 
+    sizes = [item["bytes"] for item in items.values()]
+    measured_total = sum(size for size in sizes if size is not None)
+    total_bytes = None if None in sizes else measured_total
     return {
         "total_binary_bytes": total_bytes,
-        "total_binary_mib": round(total_bytes / MIB, 2),
+        "total_binary_mib": None if total_bytes is None else round(total_bytes / MIB, 2),
         "items": items,
     }
 
@@ -303,16 +309,23 @@ def count_cargo_lock_packages(cargo_lock_path: Path) -> int:
 
 def collect_metrics(
     *,
-    hotpath_path: Path,
+    hotpath_path: Path | None,
     bin_dir: Path,
     cargo_lock_path: Path,
     commit: str,
     out_path: Path,
+    binaries: tuple[str, ...] = REQUIRED_BINARIES,
+    baseline_path: Path | None = None,
 ) -> dict[str, Any]:
     """Merge hot-path telemetry, binary sizes, and Cargo.lock package count into schema v1 JSON."""
     clean_commit = _require_non_empty_str(commit, "commit")
-    hotpath = parse_hotpath_report(hotpath_path)
-    binaries = collect_binary_sizes(bin_dir)
+    baseline = load_optional_baseline(baseline_path)
+    hotpath = parse_hotpath_report(hotpath_path) if hotpath_path is not None else (
+        baseline or {"process": {"os_peak_rss_bytes": None}, "scenarios": []}
+    )
+    binary_sizes = collect_binary_sizes(
+        bin_dir, binaries, baseline["binaries"]["items"] if baseline else None,
+    )
     dep_count = count_cargo_lock_packages(cargo_lock_path)
 
     payload: dict[str, Any] = {
@@ -324,7 +337,9 @@ def collect_metrics(
             payload[meta_key] = hotpath[meta_key]
     payload["process"] = hotpath["process"]
     payload["scenarios"] = hotpath["scenarios"]
-    payload["binaries"] = binaries
+    if hotpath_path is None:
+        payload["hotpath_carried"] = True
+    payload["binaries"] = binary_sizes
     payload["workspace_dep_count"] = dep_count
 
     atomic_write_text(out_path, json.dumps(payload, indent=2) + "\n")
@@ -341,8 +356,10 @@ def validate_metrics_snapshot(doc: dict[str, Any], source: str) -> dict[str, Any
         raise MetricsError(f"{source}: missing required field 'process.os_peak_rss_bytes'")
     _require_optional_non_neg_int(process["os_peak_rss_bytes"], "process.os_peak_rss_bytes")
 
+    if "hotpath_carried" in doc and not isinstance(doc["hotpath_carried"], bool):
+        raise MetricsError(f"{source}: hotpath_carried must be a boolean")
     scenarios = doc.get("scenarios")
-    if not isinstance(scenarios, list) or not scenarios:
+    if not isinstance(scenarios, list) or (not scenarios and doc.get("hotpath_carried") is not True):
         raise MetricsError(f"{source}: field 'scenarios' must be a non-empty array")
     seen_names: set[str] = set()
     for idx, item in enumerate(scenarios):
@@ -362,7 +379,7 @@ def validate_metrics_snapshot(doc: dict[str, Any], source: str) -> dict[str, Any
     binaries = _require_dict(doc.get("binaries"), "binaries")
     if "total_binary_bytes" not in binaries:
         raise MetricsError(f"{source}: missing required field 'binaries.total_binary_bytes'")
-    _require_non_neg_int(binaries["total_binary_bytes"], "binaries.total_binary_bytes")
+    _require_optional_non_neg_int(binaries["total_binary_bytes"], "binaries.total_binary_bytes")
     items = _require_dict(binaries.get("items"), "binaries.items")
     if not items:
         raise MetricsError(f"{source}: field 'binaries.items' must be a non-empty object")
@@ -370,7 +387,14 @@ def validate_metrics_snapshot(doc: dict[str, Any], source: str) -> dict[str, Any
         bin_entry = _require_dict(bin_val, f"binaries.items.{bin_name}")
         if "bytes" not in bin_entry:
             raise MetricsError(f"{source}: missing required field 'binaries.items.{bin_name}.bytes'")
-        _require_non_neg_int(bin_entry["bytes"], f"binaries.items.{bin_name}.bytes")
+        if "carried" in bin_entry and not isinstance(bin_entry["carried"], bool):
+            raise MetricsError(f"{source}: binaries.items.{bin_name}.carried must be a boolean")
+        if bin_entry.get("carried") is True:
+            _require_optional_non_neg_int(bin_entry["bytes"], f"binaries.items.{bin_name}.bytes")
+        else:
+            _require_non_neg_int(bin_entry["bytes"], f"binaries.items.{bin_name}.bytes")
+    if (binaries["total_binary_bytes"] is None) != any(v["bytes"] is None for v in items.values()):
+        raise MetricsError(f"{source}: binary total must be unknown exactly when an entry is unknown")
 
     if "workspace_dep_count" not in doc:
         raise MetricsError(f"{source}: missing required field 'workspace_dep_count'")
@@ -514,6 +538,11 @@ def _short_sha(commit: str) -> str:
 
 def _render_no_baseline_report(current: dict[str, Any]) -> str:
     cur_alloc_bytes, cur_alloc_count = _sum_scenarios(current)
+    hotpath_known = bool(current["scenarios"])
+    hotpath_note = " (carried, unchanged)" if current.get("hotpath_carried") and hotpath_known else ""
+    rss_value = format_mib(current["process"]["os_peak_rss_bytes"]) + hotpath_note if hotpath_known else NOT_MEASURED
+    alloc_bytes = format_bytes(cur_alloc_bytes) + hotpath_note if hotpath_known else NOT_MEASURED
+    alloc_count = f"{cur_alloc_count:,}{hotpath_note}" if hotpath_known else NOT_MEASURED
     cur_bins: dict[str, dict[str, Any]] = current["binaries"]["items"]
     bin_count = len(cur_bins)
 
@@ -529,9 +558,9 @@ def _render_no_baseline_report(current: dict[str, Any]) -> str:
         "",
         "| Metric | Current |",
         "| --- | ---: |",
-        f"| Process Peak RSS (`VmHWM`) | {format_mib(current['process']['os_peak_rss_bytes'])} |",
-        f"| Total Hot-Path Alloc Bytes | {format_bytes(cur_alloc_bytes)} |",
-        f"| Total Hot-Path Alloc Count | {cur_alloc_count:,} |",
+        f"| Process Peak RSS (`VmHWM`) | {rss_value} |",
+        f"| Total Hot-Path Alloc Bytes | {alloc_bytes} |",
+        f"| Total Hot-Path Alloc Count | {alloc_count} |",
         f"| Total MSA Binary Size ({bin_count} bins) | {format_mib(current['binaries']['total_binary_bytes'])} |",
         f"| Locked Crate Count | {current['workspace_dep_count']:,} |",
         "",
@@ -558,7 +587,11 @@ def _render_no_baseline_report(current: dict[str, Any]) -> str:
         ]
     )
     for name, info in cur_bins.items():
-        lines.append(f"| `{name}` | {format_mib(info['bytes'])} ({info['bytes']:,} B) |")
+        size = info["bytes"]
+        value = NOT_MEASURED if size is None else f"{format_mib(size)} ({size:,} B)"
+        if size is not None and info.get("carried"):
+            value += " (carried, unchanged)"
+        lines.append(f"| `{name}` | {value} |")
     lines.extend(["", "</details>", ""])
     return "\n".join(lines)
 
@@ -594,7 +627,8 @@ def _render_comparison_report(
         if name not in cur_scenarios:
             removed_names.append(name)
 
-    has_workload_changes = bool(added_names or removed_names or ops_changed)
+    hotpath_carried = current.get("hotpath_carried") is True
+    has_workload_changes = bool(added_names or removed_names or ops_changed) and not hotpath_carried
     if comparable_names:
         cur_alloc_bytes: int | None
         cur_alloc_count: int | None
@@ -614,13 +648,14 @@ def _render_comparison_report(
     base_bins: dict[str, dict[str, Any]] = baseline["binaries"]["items"]
     bin_count = len(cur_bins)
 
-    kpi_specs: list[tuple[str, int | None, int | None, Decimal | None, str]] = [
+    kpi_specs: list[tuple[str, int | None, int | None, Decimal | None, str, bool]] = [
         (
             "Process Peak RSS (`VmHWM`)",
             current["process"]["os_peak_rss_bytes"],
             baseline["process"]["os_peak_rss_bytes"],
             rss_warn,
             "mib",
+            hotpath_carried,
         ),
         (
             f"Total Hot-Path Alloc Bytes{comparable_suffix}",
@@ -628,6 +663,7 @@ def _render_comparison_report(
             base_alloc_bytes,
             alloc_warn,
             "bytes",
+            hotpath_carried,
         ),
         (
             f"Total Hot-Path Alloc Count{comparable_suffix}",
@@ -635,6 +671,7 @@ def _render_comparison_report(
             base_alloc_count,
             alloc_warn,
             "int",
+            hotpath_carried,
         ),
         (
             f"Total MSA Binary Size ({bin_count} bins)",
@@ -642,6 +679,7 @@ def _render_comparison_report(
             baseline["binaries"]["total_binary_bytes"],
             binary_warn,
             "mib",
+            False,
         ),
         (
             "Locked Crate Count",
@@ -649,12 +687,13 @@ def _render_comparison_report(
             baseline["workspace_dep_count"],
             None,
             "int",
+            False,
         ),
     ]
 
     kpi_rows: list[str] = []
-    for label, cur_val, base_val, warn_pct, unit in kpi_specs:
-        delta = compute_delta(cur_val, base_val, warn_pct)
+    for label, cur_val, base_val, warn_pct, unit, carried in kpi_specs:
+        delta = compute_delta(cur_val, base_val, None if carried else warn_pct)
         if delta.regressed and warn_pct is not None:
             regressions.append(f"{label}: {format_pct(delta.pct)} (> +{warn_pct:.1f}%)")
         if unit == "mib":
@@ -681,12 +720,21 @@ def _render_comparison_report(
                 if delta.diff is not None
                 else "N/A"
             )
-        kpi_rows.append(f"| {label} | {cur_s} | {base_s} | {diff_s} | {format_status(delta)} |")
+        if carried:
+            kpi_rows.append(f"| {label} | {cur_s if cur_val is not None else NOT_MEASURED} | {base_s} | unchanged | carried |")
+        else:
+            kpi_rows.append(f"| {label} | {cur_s} | {base_s} | {diff_s} | {format_status(delta)} |")
 
     scenario_rows: list[str] = []
     for scenario in current["scenarios"]:
         name = scenario["name"]
         base_s = base_scenarios.get(name)
+        if hotpath_carried:
+            scenario_rows.append(
+                f"| `{name}` | {format_bytes(scenario['alloc_bytes'])} (unchanged) "
+                f"| {scenario['alloc_count']:,} (unchanged) | {format_bytes(scenario['peak_live_bytes'])} (unchanged) |"
+            )
+            continue
         if base_s is not None and scenario["ops"] != base_s["ops"]:
             ab_cell = (
                 f"{format_bytes(scenario['alloc_bytes'])} "
@@ -731,7 +779,7 @@ def _render_comparison_report(
             regressions.append(f"scenario.{name}.peak_live_bytes")
         scenario_rows.append(f"| `{name}` | {ab_cell} | {ac_cell} | {pl_cell} |")
 
-    for name in removed_names:
+    for name in ([] if hotpath_carried else removed_names):
         base_s = base_scenarios[name]
         scenario_rows.append(
             f"| `{name}` (removed) "
@@ -745,6 +793,11 @@ def _render_comparison_report(
     for name, info in cur_bins.items():
         cur_b = info["bytes"]
         base_info = base_bins.get(name)
+        if info.get("carried"):
+            cur_s = NOT_MEASURED if cur_b is None else format_mib(cur_b)
+            base_s = format_mib(base_info["bytes"] if base_info else None)
+            binary_rows.append(f"| `{name}` | {cur_s} | {base_s} | unchanged | carried |")
+            continue
         if base_info is None:
             binary_rows.append(f"| `{name}` | {format_mib(cur_b)} | N/A | new | — |")
             continue
@@ -802,7 +855,9 @@ def _render_comparison_report(
         "",
         banner,
     ]
-    if workload_notes:
+    if hotpath_carried:
+        lines.extend(["", "> Hot-path benchmark not run (unchanged); baseline telemetry carried when available."])
+    if workload_notes and not hotpath_carried:
         lines.extend(
             [
                 "",
@@ -875,7 +930,10 @@ def build_parser() -> argparse.ArgumentParser:
         "collect",
         help="Merge gamja-ci-metrics hotpath JSON, MSA binary sizes, and Cargo.lock crate count.",
     )
-    collect_p.add_argument("--hotpath", type=Path, required=True, help="Path to gamja-ci-metrics JSON")
+    collect_p.add_argument("--hotpath", type=Path, help="Path to gamja-ci-metrics JSON; omit when unchanged")
+    collect_p.add_argument("--binaries", type=parse_binaries, default=REQUIRED_BINARIES,
+                           help="Comma-separated measured binaries (default: all; empty: none)")
+    collect_p.add_argument("--baseline", type=Path, help="Main snapshot for unchanged measurements")
     collect_p.add_argument("--bin-dir", type=Path, required=True, help="Directory with compiled MSA binaries")
     collect_p.add_argument("--cargo-lock", type=Path, required=True, help="Path to workspace Cargo.lock")
     collect_p.add_argument("--commit", type=str, required=True, help="Git commit SHA for this snapshot")
@@ -936,6 +994,8 @@ def main(argv: list[str] | None = None) -> int:
                 cargo_lock_path=args.cargo_lock,
                 commit=args.commit,
                 out_path=args.out,
+                binaries=args.binaries,
+                baseline_path=args.baseline,
             )
             return 0
         if args.command == "compare":

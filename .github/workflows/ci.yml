@@ -594,6 +594,16 @@ jobs:
           rm -f "${helm_tar}"
           chmod 0755 "$HOME/.local/bin/helm"
 
+      - id: restore-metrics-baseline
+        name: Restore main CI metrics baseline from cache
+        if: ${{ env.RUN_SHARD == 'true' && (steps.plan.outputs.has_metrics == 'true' && github.event_name == 'pull_request') }}
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/metrics-baseline
+          key: ci-metrics-baseline-${{ runner.os }}-${{ github.event.pull_request.base.sha }}
+          restore-keys: |
+            ci-metrics-baseline-${{ runner.os }}-
+
       - name: Run test (${{ matrix.job }}) units from the archive (fast + durability, deploy, metrics)
         if: env.RUN_SHARD == 'true'
         run: |
@@ -603,6 +613,7 @@ jobs:
             --job "${{ matrix.job }}" \
             --workspace "$GITHUB_WORKSPACE" \
             --temp-dir "$RUNNER_TEMP/gamja-ci" \
+            --metrics-baseline "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json" \
             --report-out "$RUNNER_TEMP/gamja-ci/job-report.json"
 
       - id: metrics-ready
@@ -653,16 +664,6 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 7
-
-      - id: restore-metrics-baseline
-        name: Restore main CI metrics baseline from cache
-        if: ${{ env.RUN_SHARD == 'true' && (!cancelled() && steps.metrics-ready.outputs.ready == 'true' && github.event_name == 'pull_request') }}
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/metrics-baseline
-          key: ci-metrics-baseline-${{ runner.os }}-${{ github.event.pull_request.base.sha }}
-          restore-keys: |
-            ci-metrics-baseline-${{ runner.os }}-
 
       - id: compare-ci-metrics
         name: Compare CI metrics against main baseline
