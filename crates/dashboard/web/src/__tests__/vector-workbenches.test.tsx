@@ -47,6 +47,32 @@ function makeHits(count: number): HybridScoredItem[] {
   }));
 }
 
+// A preview may read an array's length, never its elements or toJSON.
+function lengthOnly<T>(values: T[]): T[] {
+  return new Proxy(values, {
+    get(target, key, receiver) {
+      if (key !== 'length') throw new Error(`Unexpected collection access: ${String(key)}`);
+      return Reflect.get(target, key, receiver);
+    },
+  });
+}
+
+function trackRecord(record: Record<string, unknown>) {
+  const enumerated = new Set<PropertyKey>();
+  const read = new Set<PropertyKey>();
+  const value = new Proxy(record, {
+    getOwnPropertyDescriptor(target, key) {
+      enumerated.add(key);
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+    get(target, key, receiver) {
+      read.add(key);
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  return { value, enumerated, read };
+}
+
 function deferredSearch() {
   let resolve!: (response: HybridSearchResponse) => void;
   let reject!: (reason: unknown) => void;
@@ -200,15 +226,24 @@ describe('components/shared/vectorQuery helpers', () => {
 
   it('formats attribute summaries and item previews', () => {
     expect(formatAttrSummary(null)).toBe('-');
+    expect(formatAttrSummary('plain')).toBe('plain');
+    expect(formatAttrSummary(0)).toBe('0');
+    expect(formatAttrSummary(false)).toBe('false');
+    expect(formatAttrSummary('Null')).toBe('Null');
     expect(formatAttrSummary({ S: 'hello' })).toBe('hello');
-    expect(formatAttrSummary({ N: '7' })).toBe('7');
+    expect(formatAttrSummary({ S: '' })).toBe('');
+    expect(formatAttrSummary({ N: '7.0e-2' })).toBe('7.0e-2');
     expect(formatAttrSummary({ Bool: true })).toBe('true');
-    expect(formatAttrSummary({ Ss: ['a', 'b', 'c', 'd', 'e'] })).toBe('[a, b, c, d]');
+    expect(formatAttrSummary({ Bool: false })).toBe('false');
+    expect(formatAttrSummary({ Ss: ['a', 'b', 'c', 'd', 'e'] })).toBe('[string set(5)]');
     expect(formatAttrSummary({ V: [1, 2, 3] })).toBe('[vec(3)]');
-    expect(formatAttrSummary({ SV: [1, 2] })).toBe('[sparse(2)]');
+    expect(formatAttrSummary({ SV: [[1, 0.5], [2, 0.25]] })).toBe('[sparse(2)]');
     expect(formatAttrSummary({ MV: [[1]] })).toBe('[mv(1)]');
 
+    expect(formatItemPreview(undefined)).toBe('-');
     expect(formatItemPreview(null)).toBe('-');
+    expect(formatItemPreview({})).toBe('-');
+    expect(formatItemPreview(Object.create({ inherited: { S: 'hidden' } }))).toBe('-');
     expect(
       formatItemPreview({
         embedding: { V: [0.1] },
@@ -216,9 +251,146 @@ describe('components/shared/vectorQuery helpers', () => {
         title: { S: 'Doc' },
         score: { N: '10' },
       }),
-    ).toBe('title=Doc · score=10');
+    ).toBe('embedding=[vec(1)] · tokens=[mv(1)] · title=Doc · score=10');
+  });
+
+  it('summarizes large collections and embeddings without accessing elements', () => {
+    expect(formatAttrSummary({ B: lengthOnly(Array(65536).fill(255)) })).toBe('[bytes(65536)]');
+    expect(formatAttrSummary({ L: lengthOnly(Array(4096).fill({ S: 'document' })) })).toBe(
+      '[list(4096)]',
+    );
+    expect(
+      formatAttrSummary({ Ss: lengthOnly(Array.from({ length: 1024 }, (_, i) => `tag${i}`)) }),
+    ).toBe('[string set(1024)]');
+    expect(formatAttrSummary({ Ns: lengthOnly(['1', '2']) })).toBe('[number set(2)]');
+    expect(formatAttrSummary({ Bs: lengthOnly([[1], [2]]) })).toBe('[binary set(2)]');
+    expect(formatAttrSummary({ V: lengthOnly(Array(4096).fill(0.25)) })).toBe('[vec(4096)]');
+    expect(
+      formatAttrSummary({ SV: lengthOnly(Array.from({ length: 1024 }, (_, i) => [i, 0.5])) }),
+    ).toBe('[sparse(1024)]');
+    expect(formatAttrSummary({ MV: lengthOnly(Array(256).fill(Array(128).fill(0.25))) })).toBe(
+      '[mv(256)]',
+    );
+    expect(formatAttrSummary({ L: [] })).toBe('[list(0)]');
+    expect(formatAttrSummary({ B: [] })).toBe('[bytes(0)]');
+    const unknown = {
+      toJSON: () => {
+        throw new Error('Must not serialize unknown objects');
+      },
+    };
+    expect(formatAttrSummary(unknown)).toBe('[object]');
+    expect(formatAttrSummary({ S: unknown })).toBe('-');
+  });
+
+  it('counts only a bounded prefix of map keys, without reading child values', () => {
+    const map = trackRecord(
+      Object.fromEntries(
+        Array.from({ length: 4096 }, (_, i) => [`field${i}`, { L: [{ S: 'nested' }] }]),
+      ),
+    );
+    expect(formatAttrSummary({ M: map.value })).toBe('[map(32+)]');
+    expect(map.enumerated.size).toBe(33);
+    expect(map.read.size).toBe(0);
+    expect(formatAttrSummary({ M: {} })).toBe('[map(0)]');
+    expect(
+      formatAttrSummary({
+        M: Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`field${i}`, { S: 'value' }])),
+      }),
+    ).toBe('[map(32)]');
+  });
+
+  it('stops enumeration and value reads after the first four attributes', () => {
+    const item = trackRecord(
+      Object.fromEntries(Array.from({ length: 4096 }, (_, i) => [`field${i}`, { N: String(i) }])),
+    );
+    expect(formatItemPreview(item.value)).toBe('field0=0 · field1=1 · field2=2 · field3=3');
+    expect([...item.enumerated]).toEqual(['field0', 'field1', 'field2', 'field3']);
+    expect([...item.read]).toEqual(['field0', 'field1', 'field2', 'field3']);
+  });
+
+  it('caps scalar and name lengths, preserves Unicode pairs, and stops on the overall budget', () => {
+    expect(formatAttrSummary({ S: 'a'.repeat(80) })).toBe('a'.repeat(80));
+    expect(formatAttrSummary({ S: 'a'.repeat(400000) })).toBe(`${'a'.repeat(79)}…`);
+    expect(formatAttrSummary('😀'.repeat(80))).toBe(`${'😀'.repeat(39)}…`);
+    expect(formatItemPreview({ ['k'.repeat(32)]: { Bool: false } })).toBe(
+      `${'k'.repeat(32)}=false`,
+    );
+    expect(formatItemPreview({ ['k'.repeat(4096)]: { S: 'x' } })).toBe(`${'k'.repeat(31)}…=x`);
+
+    const names = ['a', 'b', 'c', 'd'].map((char) => char.repeat(4096));
+    const item = trackRecord(Object.fromEntries(names.map((name) => [name, { S: 'x'.repeat(4096) }])));
+    const preview = formatItemPreview(item.value);
+    expect(preview.length).toBe(256);
+    expect(preview.endsWith('…')).toBe(true);
+    expect([...item.enumerated]).toEqual(names.slice(0, 3));
+    expect([...item.read]).toEqual(names.slice(0, 3));
   });
 });
+
+it.each(['admin', 'user'] as const)(
+  '%s workbench renders bounded previews of large results only on the current page',
+  async (kind) => {
+    vi.clearAllMocks();
+    const user = userEvent.setup();
+    const map = trackRecord(
+      Object.fromEntries(Array.from({ length: 4096 }, (_, i) => [`field${i}`, { S: 'document' }])),
+    );
+    const attributes = [
+      { binary: { B: lengthOnly(Array(65536).fill(255)) } },
+      { list: { L: lengthOnly(Array(4096).fill({ S: 'document' })) } },
+      { document: { M: map.value } },
+      { embedding: { V: lengthOnly(Array(4096).fill(0.25)) } },
+      { tokens: { MV: lengthOnly(Array(256).fill(Array(128).fill(0.25))) } },
+      { active: { Bool: false } },
+    ];
+    const tracked = attributes.map((attr, i) =>
+      trackRecord({ title: { S: `Result ${i + 1}` }, ...attr }),
+    );
+    const items = makeHits(6).map((hit, i) => ({ ...hit, item: tracked[i].value }));
+    const search = kind === 'admin' ? api.hybridSearchTable : api.userHybridSearchTable;
+    vi.mocked(search).mockResolvedValueOnce({
+      table: SAMPLE_TABLE.name,
+      table_id: SAMPLE_TABLE.table_id,
+      items,
+      plan: null,
+    });
+    wrap(
+      kind === 'admin' ? (
+        <VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />
+      ) : (
+        <VectorHybridWorkbench
+          activeTable={SAMPLE_TABLE}
+          tableEndpoint="https://table.gamja.local"
+          csrfToken="csrf-user"
+          branchRequestOptions={undefined}
+        />
+      ),
+    );
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    expect(await screen.findByText('title=Result 1 · binary=[bytes(65536)]')).toBeInTheDocument();
+    expect(screen.getByText('title=Result 2 · list=[list(4096)]')).toBeInTheDocument();
+    expect(screen.getByText('title=Result 3 · document=[map(32+)]')).toBeInTheDocument();
+    expect(screen.getByText('title=Result 4 · embedding=[vec(4096)]')).toBeInTheDocument();
+    expect(screen.getByText('title=Result 5 · tokens=[mv(256)]')).toBeInTheDocument();
+    expect(screen.getByText('1-5 / 6')).toBeInTheDocument();
+    expect(map.enumerated.size).toBe(33);
+    expect(map.read.size).toBe(0);
+    expect(tracked[5].read.size).toBe(0);
+    expect(tracked[5].enumerated.size).toBe(0);
+    for (const row of tracked.slice(0, 5)) {
+      expect(row.enumerated.size).toBe(2);
+      expect(row.read.size).toBe(2);
+    }
+
+    await user.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(screen.getByText('title=Result 6 · active=false')).toBeInTheDocument();
+    expect(screen.queryByText('title=Result 1 · binary=[bytes(65536)]')).not.toBeInTheDocument();
+    expect(screen.getByText('6-6 / 6')).toBeInTheDocument();
+    expect([...tracked[5].read]).toEqual(['title', 'active']);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(search).mock.calls[0][1]).toMatchObject({ include_item: true });
+  },
+);
 
 describe('Admin VectorWorkbench interactive modes, validation, pagination, and errors', () => {
   const tableWithPayloads: TableOverviewView = {

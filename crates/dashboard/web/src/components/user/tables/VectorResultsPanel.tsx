@@ -3,6 +3,7 @@ import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar'
 import { QueryPlanBanner } from '@/components/shared/QueryPlanBanner';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { useToast } from '@/components/shared/notifications';
+import { formatItemPreview } from '@/components/shared/vectorQuery';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -89,7 +90,7 @@ export function VectorResultsPanel({
                     {hit.sparse_rank != null ? `#${hit.sparse_rank}` : '-'}
                   </TableCell>
                   <TableCell className="max-w-xs truncate font-code text-xs text-muted">
-                    {hit.item ? JSON.stringify(hit.item) : '-'}
+                    {formatItemPreview(hit.item)}
                   </TableCell>
                 </TableRow>
               ))
