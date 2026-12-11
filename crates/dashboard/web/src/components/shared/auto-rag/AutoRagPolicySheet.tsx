@@ -42,6 +42,9 @@ export function AutoRagPolicySheet({
   busy,
   onSubmit,
 }: AutoRagPolicySheetProps) {
+  const prefixId = React.useId();
+  // Rust's char::is_control uses the Unicode Control (Cc) category.
+  const prefixHasControlChars = /\p{Cc}/u.test(form.prefixFilter);
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" size="master-detail">
@@ -49,7 +52,16 @@ export function AutoRagPolicySheet({
           <SheetTitle>{t('autorag.sheet_title', undefined, locale)}</SheetTitle>
           <SheetDescription>{t('autorag.sheet_desc', undefined, locale)}</SheetDescription>
         </SheetHeader>
-        <form onSubmit={onSubmit} className="flex flex-1 flex-col overflow-hidden">
+        <form
+          onSubmit={(event) => {
+            if (prefixHasControlChars) {
+              event.preventDefault();
+              return;
+            }
+            onSubmit(event);
+          }}
+          className="flex flex-1 flex-col overflow-hidden"
+        >
           <SheetBody className="space-y-3.5">
             <div className="space-y-1">
               <label className="block text-xs font-medium text-ink">
@@ -78,15 +90,40 @@ export function AutoRagPolicySheet({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-ink">
+                <label htmlFor={prefixId} className="block text-xs font-medium text-ink">
                   {t('autorag.prefix', undefined, locale)}
                 </label>
-                <Input
+                {/* A text input silently removes pasted line breaks before validation. */}
+                <textarea
+                  id={prefixId}
+                  rows={1}
                   value={form.prefixFilter}
                   onChange={(e) => onPatch({ prefixFilter: e.target.value })}
                   placeholder="docs/"
-                  className="font-code text-xs"
+                  aria-invalid={prefixHasControlChars}
+                  aria-describedby={
+                    prefixHasControlChars
+                      ? `${prefixId}-hint ${prefixId}-error`
+                      : `${prefixId}-hint`
+                  }
+                  className="flex h-8 w-full resize-none rounded-lg border border-line bg-surface px-3 py-1.5 font-code text-xs text-ink placeholder:text-subtle focus:border-ink focus:outline-none"
                 />
+                <p id={`${prefixId}-hint`} className="text-xs text-muted">
+                  {t(
+                    'autorag.prefix_hint',
+                    'Spaces are literal. Leave empty for the whole bucket.',
+                    locale,
+                  )}
+                </p>
+                {prefixHasControlChars && (
+                  <p id={`${prefixId}-error`} role="alert" className="text-xs text-danger-strong">
+                    {t(
+                      'autorag.prefix_control_chars',
+                      'Prefix must not contain control characters (including tabs or line breaks).',
+                      locale,
+                    )}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -171,7 +208,7 @@ export function AutoRagPolicySheet({
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
               {t('op.cancel', undefined, locale)}
             </Button>
-            <Button type="submit" variant="primary" disabled={busy}>
+            <Button type="submit" variant="primary" disabled={busy || prefixHasControlChars}>
               {t('autorag.save', undefined, locale)}
             </Button>
           </SheetFooter>
