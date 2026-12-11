@@ -83,6 +83,19 @@ pub struct RestoreWormSnapshotCmd {
     pub audit: AuditInput,
 }
 
+/// Boxed payload for [`super::ControllerCommand::CreateGenerationTable`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateGenerationTableCmd {
+    pub schema: contracts::table::TableSchema,
+    pub generation: contracts::table::TableGeneration,
+    pub directory: contracts::table::PartitionDirectorySnapshot,
+    #[serde(default)]
+    pub replica_groups: Vec<contracts::controller::ReplicaGroupRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditInput>,
+}
+
 /// Persisted hidden generation table record stored in `TABLE_GENERATIONS_TABLE` keyed by `TableId`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

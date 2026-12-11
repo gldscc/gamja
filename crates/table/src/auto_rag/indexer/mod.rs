@@ -7,6 +7,8 @@ mod pipeline;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use batch::apply_batch_ops;
+
 use super::object_digest_hex;
 use crate::engine::TableEngine;
 use contracts::{

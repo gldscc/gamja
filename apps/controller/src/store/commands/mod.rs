@@ -6,9 +6,10 @@ pub use domain::{
     CommandDomain, ControllerCommand, TableSchemaPublication, TableSplitOp, TableSplitPhase,
 };
 pub use types::{
-    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, DeduplicatedCommand,
-    RaftMeta, RecordPromotionAuditCmd, RejectedKind, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd,
-    RotateScimTokenCmd, StoredExternalAuthConfig, StoredGenerationTable,
+    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord,
+    CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
+    RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+    StoredGenerationTable,
 };
 
 #[cfg(test)]
@@ -343,6 +344,9 @@ mod tests {
             ),
             format!(
                 r#"{{"cmd":"restore_worm_snapshot","lock_id":"w1","target_scope":"bucket:b","target_generation":9,"reason":"approved","now_ms":50,"audit":{audit_json}}}"#
+            ),
+            format!(
+                r#"{{"cmd":"create_generation_table","schema":{{"id":42,"name":"docs","ownership":"User","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":null}},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1000,"incarnation":0}},"generation":{{"n":1,"provider_fingerprint":"fp-1"}},"directory":{{"table_id":42,"epoch":1,"partitions":[{{"id":1,"table_id":42,"start_key":[],"end_key":null,"group_id":"{id16}","epoch":1}}]}},"replica_groups":[],"audit":{audit_json}}}"#
             ),
         ];
 

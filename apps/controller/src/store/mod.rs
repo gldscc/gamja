@@ -23,9 +23,10 @@ mod tests;
 pub(crate) use apply::ops::preserve_hook_secret;
 pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
-    ControllerCommand, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
-    RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
-    StoredGenerationTable, TableSchemaPublication, TableSplitOp, TableSplitPhase,
+    ControllerCommand, CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta,
+    RecordPromotionAuditCmd, RejectedKind, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd,
+    RotateScimTokenCmd, StoredExternalAuthConfig, StoredGenerationTable, TableSchemaPublication,
+    TableSplitOp, TableSplitPhase,
 };
 pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
 pub use snapshot::{

@@ -288,7 +288,7 @@ pub(super) fn query_object_items(
     Ok(items)
 }
 
-pub(super) fn apply_batch_ops(
+pub(crate) fn apply_batch_ops(
     target: &dyn AutoRagTableTarget,
     table_id: TableId,
     ops: Vec<BatchWriteOp>,

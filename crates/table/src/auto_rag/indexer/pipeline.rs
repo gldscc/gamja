@@ -13,7 +13,7 @@ use crate::auto_rag::{
 };
 use contracts::{
     auto_rag::DocChunkIndexRecord,
-    table::{AttributeValue, Item, TableId, TableName, TableSchema},
+    table::{AttributeValue, BatchWriteOp, Item, TableId, TableName, TableSchema},
 };
 use model::{Error, Result};
 use std::{
@@ -45,6 +45,18 @@ impl AutoRagIndexer<'_> {
         req: IndexObjectRequest<'_>,
         schema: &TableSchema,
     ) -> Result<IndexedObjectOutcome> {
+        let (ops, outcome) = self.plan_object_write_ops(req, schema)?;
+        apply_batch_ops(self.target, schema.id, ops)?;
+        Ok(outcome)
+    }
+
+    /// Plan incremental chunk write operations and resulting [`IndexedObjectOutcome`]
+    /// for an explicit `schema` without yet committing the [`BatchWriteOp`]s.
+    pub(crate) fn plan_object_write_ops(
+        &self,
+        req: IndexObjectRequest<'_>,
+        schema: &TableSchema,
+    ) -> Result<(Vec<BatchWriteOp>, IndexedObjectOutcome)> {
         validate_object_request(&req)?;
         let attrs = resolve_table_attrs(schema, req.policy)?;
 
@@ -69,11 +81,14 @@ impl AutoRagIndexer<'_> {
                 .prev_record
                 .map(|r| r.chunk_item_keys.clone())
                 .unwrap_or_default();
-            return Ok(IndexedObjectOutcome {
-                record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
-                indexed_chunks: 0,
-                skipped_unchanged_chunks: existing_items.len() as u64,
-            });
+            return Ok((
+                Vec::new(),
+                IndexedObjectOutcome {
+                    record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
+                    indexed_chunks: 0,
+                    skipped_unchanged_chunks: existing_items.len() as u64,
+                },
+            ));
         }
 
         let (by_sk, by_body) = index_existing_items(existing_items, &attrs, &planned);
@@ -91,13 +106,14 @@ impl AutoRagIndexer<'_> {
 
         let (ops, chunk_item_keys, indexed_chunks) =
             build_chunk_write_ops(&req, &attrs, &pk, planned, by_sk);
-        apply_batch_ops(self.target, schema.id, ops)?;
-
-        Ok(IndexedObjectOutcome {
-            record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
-            indexed_chunks,
-            skipped_unchanged_chunks,
-        })
+        Ok((
+            ops,
+            IndexedObjectOutcome {
+                record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
+                indexed_chunks,
+                skipped_unchanged_chunks,
+            },
+        ))
     }
 }
 

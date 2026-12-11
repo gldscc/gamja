@@ -102,32 +102,25 @@ impl AutoRagObjectReader for InMemBucketReader {
         limit: usize,
     ) -> Result<(Vec<AutoRagListedObject>, Option<String>)> {
         let guard = self.objects.read();
-        let mut out = Vec::new();
-        for ((b, k), (etag, body)) in guard.iter() {
-            if b != bucket || !k.starts_with(prefix) {
-                continue;
+        let start = match start_after {
+            Some(after) if after >= prefix => {
+                std::ops::Bound::Excluded((bucket.to_owned(), after.to_owned()))
             }
-            if let Some(after) = start_after
-                && k.as_str() <= after
-            {
-                continue;
-            }
+            _ => std::ops::Bound::Included((bucket.to_owned(), prefix.to_owned())),
+        };
+        let mut iter = guard
+            .range((start, std::ops::Bound::Unbounded))
+            .take_while(|((b, k), _)| b == bucket && k.starts_with(prefix));
+        let mut out = Vec::with_capacity(limit.min(256));
+        for ((_, k), (etag, body)) in iter.by_ref().take(limit) {
             out.push(AutoRagListedObject {
                 key: k.clone(),
                 etag: etag.clone(),
                 size: body.len() as u64,
                 content_type: Some("text/plain".into()),
             });
-            if out.len() >= limit {
-                break;
-            }
         }
-        let has_more = out.last().is_some_and(|last| {
-            guard
-                .iter()
-                .any(|((b, k), _)| b == bucket && k.starts_with(prefix) && k > &last.key)
-        });
-        let next = if has_more {
+        let next = if iter.next().is_some() {
             out.last().map(|o| o.key.clone())
         } else {
             None
@@ -343,10 +336,12 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
         assert_eq!(st.state, BucketAutoIndexPhase::Backfilling);
         target_table_name = st.target_table.clone();
 
-        // Advance 4,000 objects (16 pages x 250 = 4,000), running checkpoint + GC per step.
-        for _ in 0..16 {
-            rt.step_bucket_jobs(250)?;
-            fx.run_gc()?;
+        // Advance 4,000 objects (8 pages x 500 = 4,000), running checkpoint + GC periodically.
+        for step in 0..8 {
+            rt.step_bucket_jobs(500)?;
+            if step % 2 == 1 {
+                fx.run_gc()?;
+            }
         }
         let mid = rt.get_bucket_auto_index("docs")?;
         assert_eq!(
@@ -370,8 +365,12 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
     rt.set_backfill_concurrency(4);
     rt.set_reconcile_interval_ms(0);
 
-    while rt.step_bucket_jobs(250)? > 0 {
-        fx.run_gc()?;
+    let mut post_steps = 0usize;
+    while rt.step_bucket_jobs(500)? > 0 {
+        post_steps += 1;
+        if post_steps.is_multiple_of(2) {
+            fx.run_gc()?;
+        }
     }
     let done = rt.get_bucket_auto_index("docs")?;
     assert_eq!(done.state, BucketAutoIndexPhase::Ready);

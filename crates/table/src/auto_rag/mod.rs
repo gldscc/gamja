@@ -8,6 +8,7 @@ pub mod indexer;
 mod schema;
 mod store;
 pub mod worker;
+mod worker_backfill;
 mod worker_gen;
 
 pub use chunker::{
@@ -24,6 +25,7 @@ pub use indexer::{
     chunk_sort_key, default_rag_table_schema, ensure_rag_table, object_partition_key,
 };
 pub use worker::{AutoRagProcessOutcome, AutoRagWorker, ReplayDlqReport};
+pub use worker_backfill::StagedBackfillChunk;
 
 /// Stable lowercase BLAKE3 digest of the UTF-8 source identity (bucket, NUL, object key).
 /// Shared by metadata index keys and hashed chunk partition keys; preserve the input bytes.

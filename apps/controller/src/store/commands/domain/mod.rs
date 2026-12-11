@@ -6,8 +6,9 @@ mod metadata;
 pub use metadata::{CommandAuditMode, CommandMetadata};
 
 use super::types::{
-    AdvanceClusterEpochCmd, AgentRoleUpdate, DeduplicatedCommand, RecordPromotionAuditCmd,
-    RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+    AdvanceClusterEpochCmd, AgentRoleUpdate, CreateGenerationTableCmd, DeduplicatedCommand,
+    RecordPromotionAuditCmd, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd,
+    StoredExternalAuthConfig,
 };
 use crate::{
     audit::AuditInput,
@@ -269,15 +270,7 @@ pub enum ControllerCommand {
         audit: Option<Box<AuditInput>>,
     },
     /// Create a hidden generation table outside `TABLE_CATALOG_TABLE` (invisible to `ListTables`).
-    CreateGenerationTable {
-        schema: Box<TableSchema>,
-        generation: contracts::table::TableGeneration,
-        directory: Box<PartitionDirectorySnapshot>,
-        #[serde(default)]
-        replica_groups: Vec<ReplicaGroupRecord>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        audit: Option<Box<AuditInput>>,
-    },
+    CreateGenerationTable(Box<CreateGenerationTableCmd>),
     /// Atomically CAS-swap `table_name: expected_old_table_id -> new_table_id` in `TABLE_CATALOG_TABLE`.
     SwapTableGeneration {
         table_name: String,

@@ -186,22 +186,16 @@ impl ControllerCommand {
             Self::ReservePlatformTableIds { records, .. } => {
                 validate_platform_table_id_batch(records).map_err(map_invalid_arg)
             }
-            Self::CreateGenerationTable {
-                schema,
-                generation,
-                directory,
-                replica_groups,
-                ..
-            } => {
-                schema.validate().map_err(map_invalid_arg)?;
-                generation.validate().map_err(map_invalid_arg)?;
-                directory.validate().map_err(map_invalid_arg)?;
-                if directory.table_id != schema.id {
+            Self::CreateGenerationTable(cmd) => {
+                cmd.schema.validate().map_err(map_invalid_arg)?;
+                cmd.generation.validate().map_err(map_invalid_arg)?;
+                cmd.directory.validate().map_err(map_invalid_arg)?;
+                if cmd.directory.table_id != cmd.schema.id {
                     return Err(invalid_domain_arg(
                         "partition directory table_id mismatches generation table schema id",
                     ));
                 }
-                for group in replica_groups {
+                for group in &cmd.replica_groups {
                     group.validate().map_err(map_invalid_arg)?;
                 }
                 Ok(())

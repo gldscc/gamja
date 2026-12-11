@@ -591,21 +591,17 @@ pub(super) fn apply_tables_command(
                 audit: audit.map(|a| *a),
             },
         ),
-        ControllerCommand::CreateGenerationTable {
-            schema,
-            generation,
-            directory,
-            replica_groups,
-            audit,
-        } => super::table_generations::apply_create_generation_table(
-            tx,
-            meta,
-            *schema,
-            generation,
-            *directory,
-            replica_groups,
-            audit.map(|a| *a),
-        ),
+        ControllerCommand::CreateGenerationTable(cmd) => {
+            super::table_generations::apply_create_generation_table(
+                tx,
+                meta,
+                cmd.schema,
+                cmd.generation,
+                cmd.directory,
+                cmd.replica_groups,
+                cmd.audit,
+            )
+        }
         ControllerCommand::SwapTableGeneration {
             table_name,
             expected_old_table_id,

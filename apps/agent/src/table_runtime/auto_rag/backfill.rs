@@ -9,13 +9,13 @@ use super::{
 use contracts::{
     auto_rag::{
         AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, BucketAutoIndexJobRecord,
-        RetiringGeneration,
+        DocChunkIndexRecord, RetiringGeneration,
     },
-    table::{TableId, TableName},
+    table::{MAX_BATCH_WRITE_ITEMS, TableId, TableName},
 };
 use model::{Error, Result, exec::global_fanout_pool, io, time::now_ms};
 use std::sync::Arc;
-use table::auto_rag::{AutoRagWorker, PolicyRevisionSuperseded};
+use table::auto_rag::{AutoRagWorker, PolicyRevisionSuperseded, StagedBackfillChunk};
 
 /// Default listing page size per backfill checkpoint step.
 pub const DEFAULT_BACKFILL_PAGE_LIMIT: usize = 64;
@@ -236,111 +236,165 @@ impl AutoRagRuntime {
             return Ok((0, 0));
         }
 
-        let concurrency = self.backfill_concurrency().max(1);
+        // Single-snapshot restart idempotency filter: skip already-indexed matching ETags.
+        let key_refs: Vec<&str> = matched.iter().map(|o| o.key.as_str()).collect();
+        let existing = worker.get_index_records_for_generation(
+            &policy.policy_id,
+            generation,
+            &policy.source_bucket,
+            &key_refs,
+        )?;
         let mut ok_total = 0u64;
         let mut fail_total = 0u64;
+        let mut pending: Vec<(AutoRagListedObject, Option<DocChunkIndexRecord>)> =
+            Vec::with_capacity(matched.len());
+        for (obj, prev) in matched.into_iter().zip(existing) {
+            if prev
+                .as_ref()
+                .is_some_and(|p| p.source_etag.as_deref() == Some(obj.etag.as_str()))
+            {
+                ok_total = ok_total.saturating_add(1);
+            } else {
+                pending.push((obj, prev));
+            }
+        }
+        if pending.is_empty() {
+            return Ok((ok_total, fail_total));
+        }
 
-        for chunk in matched.chunks(concurrency) {
-            if chunk.len() == 1 || concurrency == 1 {
-                for obj in chunk {
-                    match index_one_backfill_object(
+        let concurrency = self.backfill_concurrency().max(1);
+        let mut chunks: Vec<Vec<(AutoRagListedObject, Option<DocChunkIndexRecord>)>> =
+            Vec::with_capacity(pending.len().div_ceil(MAX_BATCH_WRITE_ITEMS));
+        let mut iter = pending.into_iter();
+        loop {
+            let chunk: Vec<_> = iter.by_ref().take(MAX_BATCH_WRITE_ITEMS).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+
+        let mut staged_all: Vec<StagedBackfillChunk> = Vec::with_capacity(chunks.len());
+        let mut chunk_iter = chunks.into_iter();
+        loop {
+            let wave: Vec<_> = chunk_iter.by_ref().take(concurrency).collect();
+            if wave.is_empty() {
+                break;
+            }
+            if wave.len() == 1 || concurrency == 1 {
+                for sub_batch in wave {
+                    let (staged, skipped_ok, read_fail) = stage_backfill_sub_batch(
                         policy,
                         worker.as_ref(),
                         reader.as_ref(),
-                        obj,
+                        sub_batch,
                         target_table_id,
                         generation,
-                    )? {
-                        true => ok_total = ok_total.saturating_add(1),
-                        false => fail_total = fail_total.saturating_add(1),
-                    }
+                    )?;
+                    ok_total = ok_total
+                        .saturating_add(skipped_ok)
+                        .saturating_add(staged.ok_fallback);
+                    fail_total = fail_total
+                        .saturating_add(read_fail)
+                        .saturating_add(staged.failed);
+                    staged_all.push(staged);
                 }
             } else {
                 let policy_arc = Arc::new(policy.clone());
                 let worker_arc = Arc::clone(worker);
                 let reader_arc = Arc::clone(reader);
-                let items: Vec<AutoRagListedObject> = chunk.to_vec();
-                let results = global_fanout_pool().map(items, move |obj| {
-                    index_one_backfill_object(
+                let results = global_fanout_pool().map(wave, move |sub_batch| {
+                    stage_backfill_sub_batch(
                         &policy_arc,
                         worker_arc.as_ref(),
                         reader_arc.as_ref(),
-                        &obj,
+                        sub_batch,
                         target_table_id,
                         generation,
                     )
                 })?;
                 for res in results {
-                    match res? {
-                        true => ok_total = ok_total.saturating_add(1),
-                        false => fail_total = fail_total.saturating_add(1),
-                    }
+                    let (staged, skipped_ok, read_fail) = res?;
+                    ok_total = ok_total
+                        .saturating_add(skipped_ok)
+                        .saturating_add(staged.ok_fallback);
+                    fail_total = fail_total
+                        .saturating_add(read_fail)
+                        .saturating_add(staged.failed);
+                    staged_all.push(staged);
                 }
             }
         }
+
+        let meta_committed =
+            worker.commit_backfill_meta_for_generation(policy, staged_all, generation)?;
+        ok_total = ok_total.saturating_add(meta_committed);
         Ok((ok_total, fail_total))
     }
 }
 
-fn index_one_backfill_object(
+fn stage_backfill_sub_batch(
     policy: &AutoRagPolicy,
     worker: &AutoRagWorker,
     reader: &dyn AutoRagObjectReader,
-    obj: &AutoRagListedObject,
+    sub_batch: Vec<(AutoRagListedObject, Option<DocChunkIndexRecord>)>,
     target_table_id: TableId,
     generation: u64,
-) -> Result<bool> {
-    // Restart idempotency: skip already-indexed objects with matching ETag (zero re-embed!).
-    if let Some(prev) = worker.get_index_record_for_generation(
-        &policy.policy_id,
-        generation,
-        &policy.source_bucket,
-        &obj.key,
-    )? && prev.source_etag.as_deref() == Some(obj.etag.as_str())
-    {
-        return Ok(true);
+) -> Result<(StagedBackfillChunk, u64, u64)> {
+    let mut events = Vec::with_capacity(sub_batch.len());
+    let mut skipped_ok = 0u64;
+    let mut read_fail = 0u64;
+    for (obj, prev) in sub_batch {
+        let ts = now_ms();
+        let payload = match reader.read_object(
+            &policy.source_bucket,
+            &obj.key,
+            None,
+            policy.max_object_bytes,
+        ) {
+            Ok(bytes) => bytes,
+            Err(Error::NotFound) => {
+                skipped_ok = skipped_ok.saturating_add(1);
+                continue;
+            }
+            Err(err) => {
+                let evt = AutoRagObjectEvent {
+                    event_id: format!("backfill-err-{ts}"),
+                    kind: AutoRagEventKind::Put,
+                    bucket: policy.source_bucket.clone(),
+                    object_key: obj.key,
+                    etag: Some(obj.etag),
+                    content_type: obj.content_type,
+                    timestamp_ms: ts,
+                    payload: None,
+                    source_chunks: None,
+                };
+                let _ = worker.record_policy_failure(policy, &evt, &err);
+                read_fail = read_fail.saturating_add(1);
+                continue;
+            }
+        };
+        let evt = AutoRagObjectEvent {
+            event_id: format!("backfill-{generation}-{ts}"),
+            kind: AutoRagEventKind::Put,
+            bucket: policy.source_bucket.clone(),
+            object_key: obj.key,
+            etag: Some(obj.etag),
+            content_type: obj.content_type,
+            timestamp_ms: ts,
+            payload: Some(payload),
+            source_chunks: None,
+        };
+        events.push((evt, prev));
     }
-
-    let ts = now_ms();
-    let payload = match reader.read_object(
-        &policy.source_bucket,
-        &obj.key,
-        None,
-        policy.max_object_bytes,
+    match worker.stage_backfill_chunk_for_generation(
+        policy,
+        events,
+        target_table_id,
+        generation,
+        true,
     ) {
-        Ok(bytes) => bytes,
-        Err(Error::NotFound) => return Ok(true),
-        Err(err) => {
-            let evt = AutoRagObjectEvent {
-                event_id: format!("backfill-err-{ts}"),
-                kind: AutoRagEventKind::Put,
-                bucket: policy.source_bucket.clone(),
-                object_key: obj.key.clone(),
-                etag: Some(obj.etag.clone()),
-                content_type: obj.content_type.clone(),
-                timestamp_ms: ts,
-                payload: None,
-                source_chunks: None,
-            };
-            let _ = worker.record_policy_failure(policy, &evt, &err);
-            return Ok(false);
-        }
-    };
-
-    let evt = AutoRagObjectEvent {
-        event_id: format!("backfill-{generation}-{ts}"),
-        kind: AutoRagEventKind::Put,
-        bucket: policy.source_bucket.clone(),
-        object_key: obj.key.clone(),
-        etag: Some(obj.etag.clone()),
-        content_type: obj.content_type.clone(),
-        timestamp_ms: ts,
-        payload: Some(payload),
-        source_chunks: None,
-    };
-    match worker.process_event_for_generation(policy, &evt, Some(target_table_id), generation, true)
-    {
-        Ok(outcome) => Ok(outcome.succeeded),
+        Ok(staged) => Ok((staged, skipped_ok, read_fail)),
         Err(err) if PolicyRevisionSuperseded::is_err(&err) => Err(err),
         Err(err) => Err(err),
     }

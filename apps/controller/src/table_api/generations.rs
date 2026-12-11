@@ -13,7 +13,7 @@ use crate::{
     api::{error_response, ok_json, propose_error_response},
     audit::AuditInput,
     consensus::ConsensusEngine,
-    store::ControllerCommand,
+    store::{ControllerCommand, CreateGenerationTableCmd},
     table_split::assign_initial_partition_group,
 };
 use contracts::{
@@ -94,13 +94,15 @@ pub(super) fn handle_create_generation_table(
             outcome: "ok".into(),
             detail: format!("table_id={} gen={}", schema.id, req.generation.n),
         };
-        let committed = match consensus.propose(ControllerCommand::CreateGenerationTable {
-            schema: Box::new(schema.clone()),
-            generation: req.generation.clone(),
-            directory: Box::new(directory.clone()),
-            replica_groups,
-            audit: Some(Box::new(audit)),
-        }) {
+        let committed = match consensus.propose(ControllerCommand::CreateGenerationTable(Box::new(
+            CreateGenerationTableCmd {
+                schema: schema.clone(),
+                generation: req.generation.clone(),
+                directory: directory.clone(),
+                replica_groups,
+                audit: Some(audit),
+            },
+        ))) {
             Ok(outcome) => outcome,
             Err(err) => return propose_error_response(err),
         };
@@ -322,16 +324,16 @@ mod tests {
         )?;
         apply_cmd(
             &store,
-            &ControllerCommand::CreateGenerationTable {
-                schema: Box::new(s1),
+            &ControllerCommand::CreateGenerationTable(Box::new(CreateGenerationTableCmd {
+                schema: s1,
                 generation: TableGeneration {
                     n: 1,
                     provider_fingerprint: "fp-gen-1".into(),
                 },
-                directory: Box::new(single_partition_dir(gen1_id, 2)),
+                directory: single_partition_dir(gen1_id, 2),
                 replica_groups: Vec::new(),
                 audit: None,
-            },
+            })),
         )?;
 
         // Extra AC4: `list_tables()` MUST NOT include hidden generation table `gen1_id`.
