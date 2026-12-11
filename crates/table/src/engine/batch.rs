@@ -22,7 +22,11 @@ use contracts::table::{
     TableKey, TableSchema, validate_item_with_limit,
 };
 use model::{Error, Result};
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    sync::Arc,
+};
 use volume::Snapshot;
 
 struct BatchDecodeCtx<'a> {
@@ -247,14 +251,16 @@ impl TableEngine {
                 }
                 self.execute_write_tx_multi(&table_ids, primary_tid, &ctx, |tx| {
                     let first_chunk = remaining.len() == items.len();
+                    // Share schema resolutions across passes on this snapshot only.
+                    let mut schemas = BTreeMap::new();
                     if first_chunk {
-                        self.validate_batch_write_keys(tx, items)?;
+                        self.validate_batch_write_keys(tx, items, &mut schemas)?;
                     }
-                    let staged = self.stage_batch_write_chunk(tx, remaining)?;
+                    let staged = self.stage_batch_write_chunk(tx, remaining, &mut schemas)?;
                     if first_chunk {
                         // Beyond the first cut, check for items that could never fit on their
                         // own before committing any prefix of an invalid request.
-                        self.validate_single_item_sizes(tx, &remaining[staged..])?;
+                        self.validate_single_item_sizes(tx, &remaining[staged..], &mut schemas)?;
                     }
                     Ok(staged)
                 })
@@ -287,17 +293,31 @@ impl TableEngine {
         })
     }
 
+    fn batch_write_schema<'a>(
+        &self,
+        tx: &TableWriteTx,
+        schemas: &'a mut BTreeMap<TableId, Arc<TableSchema>>,
+        table_id: TableId,
+    ) -> Result<&'a TableSchema> {
+        let schema: &Arc<TableSchema> = match schemas.entry(table_id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(self.get_table_schema_for_write(tx, table_id)?),
+        };
+        Ok(schema)
+    }
+
     fn validate_batch_write_keys(
         &self,
         tx: &TableWriteTx,
         items: &[(TableId, &BatchWriteOp)],
+        schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
     ) -> Result<()> {
         let mut seen_keys = BTreeSet::new();
         for &(table_id, op) in items {
-            let schema = self.get_table_schema_for_write(tx, table_id)?;
+            let schema = self.batch_write_schema(tx, schemas, table_id)?;
             let (key, new_item) = resolve_batch_op(op, &schema.key_schema)?;
             if new_item.is_some() {
-                validate_platform_key_not_reserved(&schema, &key)?;
+                validate_platform_key_not_reserved(schema, &key)?;
             }
             if !seen_keys.insert(keys::row_key(table_id, &key)?) {
                 return Err(Error::InvalidArgument(
@@ -312,11 +332,12 @@ impl TableEngine {
         &self,
         tx: &mut TableWriteTx,
         items: &[(TableId, &BatchWriteOp)],
+        schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
     ) -> Result<()> {
         let now_ms = (self.now_ms)();
         for &(table_id, op) in items {
-            let schema = self.get_table_schema_for_write(tx, table_id)?;
-            tx.probe_empty_overlay(|probe| self.apply_batch_write_op(probe, &schema, op, now_ms))?;
+            let schema = self.batch_write_schema(tx, schemas, table_id)?;
+            tx.probe_empty_overlay(|probe| self.apply_batch_write_op(probe, schema, op, now_ms))?;
         }
         Ok(())
     }
@@ -325,12 +346,13 @@ impl TableEngine {
         &self,
         tx: &mut TableWriteTx,
         items: &[(TableId, &BatchWriteOp)],
+        schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
     ) -> Result<usize> {
         self.limit_table_write_ops(tx)?;
         let now_ms = (self.now_ms)();
         for (idx, &(table_id, op)) in items.iter().enumerate() {
-            let schema = self.get_table_schema_for_write(tx, table_id)?;
-            match tx.with_savepoint(|tx| self.apply_batch_write_op(tx, &schema, op, now_ms)) {
+            let schema = self.batch_write_schema(tx, schemas, table_id)?;
+            match tx.with_savepoint(|tx| self.apply_batch_write_op(tx, schema, op, now_ms)) {
                 // Roll back the entire item, then retry it against the next chunk's snapshot.
                 Err(error) if idx > 0 && is_write_op_limit_error(&error) => return Ok(idx),
                 result => result?,
