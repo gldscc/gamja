@@ -894,6 +894,34 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
   });
 
+  it('invalidates a pending no-filter query on an explicit payload attribute edit', async () => {
+    const user = userEvent.setup();
+    const pending = deferredSearch();
+    const search = vi.mocked(api.hybridSearchTable);
+    search.mockReturnValueOnce(pending.promise);
+    wrap(<VectorWorkbench tables={[tableWithPayloads]} csrfToken="csrf-admin" />);
+    const run = screen.getByRole('button', { name: 'Run Search' });
+    await user.click(run);
+    expect(search.mock.calls[0][1].payload_filter).toBeNull();
+    const signal = search.mock.calls[0][3]?.signal;
+    expect(signal?.aborted).toBe(false);
+
+    await user.click(screen.getByRole('combobox', { name: 'Payload attribute' }));
+    await user.click(await screen.findByRole('option', { name: 'category (Keyword)' }));
+    expect(signal?.aborted).toBe(true);
+    await act(async () =>
+      pending.resolve({
+        table: tableWithPayloads.name,
+        table_id: tableWithPayloads.table_id,
+        items: makeHits(1),
+        plan: { execution_path: 'IvfRaBitQ4', estimated_candidates: 128, selectivity_bps: 8500 },
+      }),
+    );
+    expect(run).toBeEnabled();
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
+  });
+
   it('displays API error banner on 500 failure and disables Run Search when tables list is empty', async () => {
     const user = userEvent.setup();
     vi.mocked(api.hybridSearchTable).mockRejectedValueOnce(new api.ApiError(500));
@@ -1521,6 +1549,117 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
       'csrf-user',
       { signal: expect.any(AbortSignal) },
     );
+  });
+});
+
+describe.each(['admin', 'user'] as const)('%s workbench metadata defaults', (kind) => {
+  const search = vi.mocked(kind === 'admin' ? api.hybridSearchTable : api.userHybridSearchTable);
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function workbench(table: TableOverviewView) {
+    return (
+      <TooltipProvider>
+        <NotificationProvider>
+          {kind === 'admin' ? (
+            <VectorWorkbench tables={[table]} csrfToken="csrf-admin" />
+          ) : (
+            <VectorHybridWorkbench
+              activeTable={table}
+              tableEndpoint="https://table.gamja.local"
+              csrfToken="csrf-user"
+              branchRequestOptions={undefined}
+            />
+          )}
+        </NotificationProvider>
+      </TooltipProvider>
+    );
+  }
+
+  it.each([
+    ['sparse_indexes', 'pending'],
+    ['sparse_indexes', 'completed'],
+    ['multi_vector_indexes', 'pending'],
+    ['multi_vector_indexes', 'completed'],
+    ['payload_indexes', 'pending'],
+    ['payload_indexes', 'completed'],
+  ] as const)('preserves a %s initialization during a %s dense query', async (indexes, stage) => {
+    const user = userEvent.setup();
+    const pending = deferredSearch();
+    search.mockReturnValueOnce(pending.promise);
+
+    const table = { ...SAMPLE_TABLE, [indexes]: [] };
+    const { rerender } = render(workbench(table));
+    const run = screen.getByRole('button', { name: 'Run Search' });
+    await user.click(run);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(search.mock.calls[0][1]).toMatchObject({
+      dense_index: 'vec_idx',
+      sparse_index: null,
+      payload_filter: null,
+    });
+    const signal = search.mock.calls[0][3]?.signal;
+    expect(signal?.aborted).toBe(false);
+    expect(run).toBeDisabled();
+
+    async function completeAndPaginate() {
+      await act(async () =>
+        pending.resolve({
+          table: table.name,
+          table_id: table.table_id,
+          items: makeHits(6),
+          plan: { execution_path: 'IvfRaBitQ4', estimated_candidates: 128, selectivity_bps: 8500 },
+        }),
+      );
+      expect(screen.getByText('doc#1')).toBeInTheDocument();
+      await user.click(screen.getByRole('button', { name: 'Next page' }));
+      expect(screen.getByText('doc#6')).toBeInTheDocument();
+    }
+
+    if (stage === 'completed') await completeAndPaginate();
+
+    rerender(workbench({ ...table, [indexes]: SAMPLE_TABLE[indexes] }));
+    expect(signal?.aborted).toBe(false);
+    if (stage === 'pending') {
+      expect(run).toBeDisabled();
+      await completeAndPaginate();
+    }
+    expect(screen.getByText('doc#6')).toBeInTheDocument();
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    expect(screen.getByText('IvfRaBitQ4')).toBeInTheDocument();
+    expect(run).toBeEnabled();
+    expect(search).toHaveBeenCalledTimes(1);
+
+    // The metadata still initializes the control for its next use.
+    if (indexes === 'payload_indexes') {
+      await user.click(screen.getByRole('combobox', { name: 'Payload filter operator' }));
+      await user.click(await screen.findByRole('option', { name: 'Eq' }));
+      if (kind === 'admin') {
+        expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toHaveTextContent('tenant');
+      } else {
+        expect(screen.getByPlaceholderText('Payload attribute')).toHaveValue('tenant');
+      }
+    } else {
+      const mode =
+        indexes === 'multi_vector_indexes'
+          ? 'ColBERT MaxSim'
+          : kind === 'admin'
+            ? 'BM25 RRF'
+            : 'Hybrid BM25 + RRF';
+      await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+      await user.click(await screen.findByRole('option', { name: mode }));
+      if (indexes === 'sparse_indexes') {
+        expect(screen.getByText(/bm25_idx/)).toBeInTheDocument();
+      } else {
+        expect(screen.getByRole('combobox', { name: 'Multi-vector index' })).toHaveTextContent(
+          'colbert_idx',
+        );
+      }
+    }
+    expect(screen.queryByText('doc#6')).not.toBeInTheDocument();
+    expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
   });
 });
 

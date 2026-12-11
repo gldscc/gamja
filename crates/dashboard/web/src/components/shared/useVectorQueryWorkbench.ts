@@ -54,9 +54,11 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
   const [denseVecRaw, setDenseVecRaw] = React.useState('0.1, 0.2, 0.3, 0.4');
   const [textQuery, setTextQuery] = React.useState('nvme latency');
   const [multiVecRaw, setMultiVecRaw] = React.useState('[[0.1, 0.2], [0.3, 0.4]]');
-  const [payloadAttr, setPayloadAttr] = React.useState(
-    activeTable?.payload_indexes[0]?.attribute ?? '',
-  );
+  const [payloadSelection, setPayloadSelection] = React.useState({
+    attribute: activeTable?.payload_indexes[0]?.attribute ?? '',
+    editRevision: 0,
+  });
+  const { attribute: payloadAttr, editRevision: payloadAttrEditRevision } = payloadSelection;
   const [payloadOp, setPayloadOp] = React.useState<PayloadOpKind>('none');
   const [payloadVal, setPayloadVal] = React.useState('');
   const [payloadMax, setPayloadMax] = React.useState('');
@@ -87,8 +89,9 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
         ? prev
         : activeTable.multi_vector_indexes[0]?.name ?? '',
     );
-    setPayloadAttr((prev) => {
-      if (activeTable.payload_indexes.some((index) => index.attribute === prev)) return prev;
+    setPayloadSelection((selection) => {
+      const prev = selection.attribute;
+      if (activeTable.payload_indexes.some((index) => index.attribute === prev)) return selection;
 
       // The user form allows free-text attribute edits, including invalid input.
       // Preserve those edits across a same-table refresh; only replace a
@@ -100,9 +103,10 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
         !previousTable.payload_indexes.some((index) => index.attribute === prev) &&
         !(prev === '' && previousTable.payload_indexes.length === 0)
       ) {
-        return prev;
+        return selection;
       }
-      return activeTable.payload_indexes[0]?.attribute ?? '';
+      const attribute = activeTable.payload_indexes[0]?.attribute ?? '';
+      return attribute === prev ? selection : { ...selection, attribute };
     });
     if (activeTable.payload_indexes.length === 0) setPayloadOp('none');
   }, [activeTable]);
@@ -116,26 +120,41 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
     setModeValue(nextMode);
   }
 
-  // Raw form values (including invalid edits), table identity and validated
-  // branch/time-travel values define a submission, not metadata object identity.
-  // Include the selected schema's validation fields so a changed dimension or
-  // filter type also supersedes a query.
+  function setPayloadAttr(attribute: string) {
+    // Unlike the mode-specific index selectors, the admin payload selector
+    // remains editable with no filter. Track explicit edits independently of
+    // metadata reconciliation so even those edits supersede a submission.
+    setPayloadSelection((selection) =>
+      selection.attribute === attribute
+        ? selection
+        : { attribute, editRevision: selection.editRevision + 1 },
+    );
+  }
+
+  // Raw form edits (including invalid input), table identity and validated
+  // branch/time-travel values define a submission. Metadata may initialize
+  // inactive index selections without changing that submission. Include only
+  // the active selections and their validation schema in the identity.
   const table = activeTable?.name ?? null;
   const tableId = activeTable?.table_id ?? null;
   const branchValid = branchRequestOptions !== null;
   const branchName = branchRequestOptions?.branchName ?? null;
   const asOfMs = branchRequestOptions?.asOfMs ?? null;
+  const queryDenseIndex = mode !== 'colbert_maxsim' ? denseIndex : '';
+  const querySparseIndex = mode === 'bm25_rrf' ? sparseIndex : '';
+  const queryMultiVecIndex = mode === 'colbert_maxsim' ? multiVecIndex : '';
+  const queryPayloadAttr = payloadOp !== 'none' ? payloadAttr : '';
   const denseDimension =
     mode !== 'colbert_maxsim'
-      ? activeTable?.vector_indexes.find((index) => index.name === denseIndex)?.dimension
+      ? activeTable?.vector_indexes.find((index) => index.name === queryDenseIndex)?.dimension
       : undefined;
   const multiVecDimension =
     mode === 'colbert_maxsim'
-      ? activeTable?.multi_vector_indexes.find((index) => index.name === multiVecIndex)?.dimensions
+      ? activeTable?.multi_vector_indexes.find((index) => index.name === queryMultiVecIndex)?.dimensions
       : undefined;
   const payloadType =
     payloadOp !== 'none'
-      ? activeTable?.payload_indexes.find((index) => index.attribute === payloadAttr)?.field_type
+      ? activeTable?.payload_indexes.find((index) => index.attribute === queryPayloadAttr)?.field_type
       : undefined;
 
   const query = React.useMemo(
@@ -146,15 +165,16 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
       branchName,
       asOfMs,
       mode,
-      denseIndex,
+      denseIndex: queryDenseIndex,
       denseDimension,
-      sparseIndex,
-      multiVecIndex,
+      sparseIndex: querySparseIndex,
+      multiVecIndex: queryMultiVecIndex,
       multiVecDimension,
       denseVecRaw,
       textQuery,
       multiVecRaw,
-      payloadAttr,
+      payloadAttr: queryPayloadAttr,
+      payloadAttrEditRevision,
       payloadType,
       payloadOp,
       payloadVal,
@@ -169,15 +189,16 @@ export function useVectorQueryWorkbench<Mode extends WorkbenchQueryMode>({
       branchName,
       asOfMs,
       mode,
-      denseIndex,
+      queryDenseIndex,
       denseDimension,
-      sparseIndex,
-      multiVecIndex,
+      querySparseIndex,
+      queryMultiVecIndex,
       multiVecDimension,
       denseVecRaw,
       textQuery,
       multiVecRaw,
-      payloadAttr,
+      queryPayloadAttr,
+      payloadAttrEditRevision,
       payloadType,
       payloadOp,
       payloadVal,
