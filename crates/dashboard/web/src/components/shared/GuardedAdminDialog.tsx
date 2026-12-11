@@ -12,7 +12,7 @@ import {
 } from '@/components/ui/alert-dialog';
 import { Input } from '@/components/ui/input';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
-import { ApiError, executeAdminOp } from '@/lib/api';
+import { ApiError, executeAdminOp, RequestTimeoutError } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { AdminOpExecuteReply, AdminOpPreviewReply, ConsoleAdminOp } from '@/lib/types';
 
@@ -49,6 +49,7 @@ export interface GuardedServerConfirmationProps
   preview: AdminOpPreviewReply;
   csrfToken: string;
   onExecuted?: (reply: AdminOpExecuteReply) => void;
+  onOutcomeUncertain?: () => void;
 }
 
 export interface GuardedLocalAcknowledgementProps
@@ -62,7 +63,8 @@ export interface GuardedLocalAcknowledgementProps
   impact: string;
   expectedText: string;
   localTimeoutMs: number;
-  onAcknowledge: () => Promise<void>;
+  onAcknowledge: (signal: AbortSignal) => Promise<void>;
+  onOutcomeUncertain?: () => void;
 }
 
 export type GuardedAdminDialogProps =
@@ -103,6 +105,11 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
   const [confirmText, setConfirmText] = React.useState('');
   const action = useAsyncAction({
     mapError: (err) => {
+      if (err instanceof RequestTimeoutError) {
+        return kind === 'server_confirmation'
+          ? t('op.err_timeout')
+          : t('op.err_local_timeout');
+      }
       const isPermissionError = err instanceof ApiError && (err.status === 401 || err.status === 403);
       if (kind === 'server_confirmation') {
         return isPermissionError ? t('op.err_permission') : t('op.err_rejected');
@@ -179,21 +186,37 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
   const matchesTarget = confirmText.trim() === expected && expected.length > 0;
   const busy = action.loading;
   const error = action.error;
-  const canSubmit = !busy && !expired && matchesTarget;
+  const outcomeUncertain = action.timedOut;
+  const canSubmit = !busy && !expired && !outcomeUncertain && matchesTarget;
 
   async function handleConfirm(event: React.MouseEvent<HTMLButtonElement>) {
     event.preventDefault();
     if (!canSubmit) return;
     if (props.kind === 'server_confirmation') {
-      const request = await action.run(() =>
-        executeAdminOp(
-          props.op,
-          props.preview.confirmation_token,
-          confirmText.trim(),
-          props.csrfToken,
-        ),
+      let timedOut = false;
+      const request = await action.run(
+        (signal) =>
+          executeAdminOp(
+            props.op,
+            props.preview.confirmation_token,
+            confirmText.trim(),
+            props.csrfToken,
+            { signal },
+          ),
+        {
+          onError: (err) => {
+            if (err instanceof RequestTimeoutError) {
+              timedOut = true;
+            }
+          },
+        },
       );
-      if (!request.ok) return;
+      if (!request.ok) {
+        if (!request.aborted && timedOut) {
+          props.onOutcomeUncertain?.();
+        }
+        return;
+      }
 
       // A resolved audited reply completes the confirmation even if execution
       // failed. Close the consumed confirmation and let the caller report the
@@ -208,8 +231,20 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
       return;
     }
 
-    const request = await action.run(() => props.onAcknowledge());
-    if (!request.ok) return;
+    let timedOut = false;
+    const request = await action.run((signal) => props.onAcknowledge(signal), {
+      onError: (err) => {
+        if (err instanceof RequestTimeoutError) {
+          timedOut = true;
+        }
+      },
+    });
+    if (!request.ok) {
+      if (!request.aborted && timedOut) {
+        props.onOutcomeUncertain?.();
+      }
+      return;
+    }
     onOpenChange(false);
   }
 
@@ -293,15 +328,21 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
           {(expired || error) && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong"
+              className={
+                outcomeUncertain
+                  ? 'flex items-start gap-2 rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong'
+                  : 'flex items-start gap-2 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong'
+              }
             >
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               <span>
-                {expired
-                  ? kind === 'server_confirmation'
-                    ? t('op.token_expired')
-                    : t('op.local_timeout_expired')
-                  : error}
+                {outcomeUncertain
+                  ? error
+                  : expired
+                    ? kind === 'server_confirmation'
+                      ? t('op.token_expired')
+                      : t('op.local_timeout_expired')
+                    : error}
               </span>
             </div>
           )}

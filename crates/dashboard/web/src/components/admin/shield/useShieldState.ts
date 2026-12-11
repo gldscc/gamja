@@ -95,7 +95,7 @@ export function useShieldState(csrfToken: string) {
   }, [policyDraft, exemptPrincipalsText, exemptBucketsText, csrfToken, syncPolicyDraft, toast]);
 
   const executeGuardedAction = React.useCallback(
-    async (action: GuardedShieldAction) => {
+    async (action: GuardedShieldAction, signal?: AbortSignal) => {
       if (action.kind === 'restore_worm') {
         const { lock } = action;
         await restoreShieldWorm(
@@ -106,11 +106,12 @@ export function useShieldState(csrfToken: string) {
             reason: 'operator-approved WORM rollback from SecurityView',
           },
           csrfToken,
+          { signal },
         );
         toast(t('shield.toast_restored', { lock: lock.lock_id }), 'success');
       } else {
         const { principal } = action;
-        await unquarantineShieldPrincipal(principal.principal_id, csrfToken);
+        await unquarantineShieldPrincipal(principal.principal_id, csrfToken, { signal });
         toast(t('shield.toast_released', { principal: principal.principal_id }), 'success');
       }
       await refreshStatus();
@@ -128,6 +129,7 @@ export function useShieldState(csrfToken: string) {
     updateExemptPrincipalsText,
     updateExemptBucketsText,
     savePolicy,
+    refreshStatus,
     executeGuardedAction,
   };
 }

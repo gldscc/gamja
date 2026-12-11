@@ -27,6 +27,7 @@ export interface DiagnosticsModalsProps {
   overlays: AdminOverlayController;
   onNavigate: (page: AdminPage) => void;
   onOpExecuted: (reply: AdminOpExecuteReply) => void;
+  onOpOutcomeUncertain?: () => void;
   onRefreshAdminState: () => void | Promise<void>;
 }
 
@@ -40,6 +41,7 @@ export function DiagnosticsModals({
   overlays,
   onNavigate,
   onOpExecuted,
+  onOpOutcomeUncertain,
   onRefreshAdminState,
 }: DiagnosticsModalsProps) {
   return (
@@ -86,6 +88,7 @@ export function DiagnosticsModals({
               preview={overlays.pendingPreview}
               csrfToken={session.csrf_token}
               onExecuted={onOpExecuted}
+              onOutcomeUncertain={onOpOutcomeUncertain ?? (() => void onRefreshAdminState())}
             />
           )}
 

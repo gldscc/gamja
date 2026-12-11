@@ -126,6 +126,7 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
             tier2Mode={session.tier2Mode}
             modeBusy={session.modeBusy}
             modeError={session.modeError}
+            modeTimedOut={session.modeTimedOut}
             breaker={session.effectiveBreaker}
             locale={locale}
             onTier2ModeChange={(nextMode) => void session.handleTier2ModeChange(nextMode)}

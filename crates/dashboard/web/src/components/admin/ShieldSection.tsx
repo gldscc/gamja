@@ -25,6 +25,7 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
     updateExemptPrincipalsText,
     updateExemptBucketsText,
     savePolicy,
+    refreshStatus,
     executeGuardedAction,
   } = useShieldState(csrfToken);
 
@@ -35,9 +36,9 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
     [pendingAction],
   );
 
-  async function handleAcknowledge() {
+  async function handleAcknowledge(signal: AbortSignal) {
     if (!pendingAction) return;
-    await executeGuardedAction(pendingAction);
+    await executeGuardedAction(pendingAction, signal);
   }
 
   return (
@@ -84,6 +85,7 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
           expectedText={localAcknowledgement.expectedText}
           localTimeoutMs={localAcknowledgement.localTimeoutMs}
           onAcknowledge={handleAcknowledge}
+          onOutcomeUncertain={() => void refreshStatus()}
         />
       )}
     </div>

@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { RequestTimeoutError } from '@/lib/api/client';
 import { isAbortError } from '@/lib/polling';
 
 export type AsyncActionStatus = 'idle' | 'running' | 'error';
@@ -22,6 +23,7 @@ export interface AsyncActionState {
   status: AsyncActionStatus;
   loading: boolean;
   error: string | null;
+  timedOut: boolean;
   run: <T>(
     task: (signal: AbortSignal) => Promise<T>,
     options?: RunAsyncActionOptions<T>,
@@ -33,6 +35,7 @@ export interface AsyncActionState {
 interface InternalAsyncState {
   status: AsyncActionStatus;
   error: string | null;
+  timedOut: boolean;
 }
 
 function defaultErrorMessage(error: unknown): string {
@@ -56,7 +59,9 @@ function defaultErrorMessage(error: unknown): string {
 export function useAsyncAction(options?: UseAsyncActionOptions): AsyncActionState {
   const initialError = options?.initialError ? options.initialError : null;
   const [state, setState] = React.useState<InternalAsyncState>(() =>
-    initialError ? { status: 'error', error: initialError } : { status: 'idle', error: null },
+    initialError
+      ? { status: 'error', error: initialError, timedOut: false }
+      : { status: 'idle', error: null, timedOut: false },
   );
 
   const defaultMapErrorRef = React.useRef(options?.mapError);
@@ -81,7 +86,7 @@ export function useAsyncAction(options?: UseAsyncActionOptions): AsyncActionStat
     abortRef.current?.abort();
     abortRef.current = null;
     if (mountedRef.current) {
-      setState({ status: 'idle', error: null });
+      setState({ status: 'idle', error: null, timedOut: false });
     }
   }, []);
 
@@ -91,9 +96,9 @@ export function useAsyncAction(options?: UseAsyncActionOptions): AsyncActionStat
     abortRef.current = null;
     if (!mountedRef.current) return;
     if (message && message.length > 0) {
-      setState({ status: 'error', error: message });
+      setState({ status: 'error', error: message, timedOut: false });
     } else {
-      setState({ status: 'idle', error: null });
+      setState({ status: 'idle', error: null, timedOut: false });
     }
   }, []);
 
@@ -111,7 +116,7 @@ export function useAsyncAction(options?: UseAsyncActionOptions): AsyncActionStat
         mountedRef.current && seq === seqRef.current && !controller.signal.aborted;
 
       if (mountedRef.current) {
-        setState({ status: 'running', error: null });
+        setState({ status: 'running', error: null, timedOut: false });
       }
 
       try {
@@ -120,21 +125,22 @@ export function useAsyncAction(options?: UseAsyncActionOptions): AsyncActionStat
           return { ok: false, error: null, aborted: true };
         }
         abortRef.current = null;
-        setState({ status: 'idle', error: null });
+        setState({ status: 'idle', error: null, timedOut: false });
         runOptions?.onSuccess?.(value);
         return { ok: true, value };
       } catch (err) {
         if (!isCurrent() || isAbortError(err)) {
           if (mountedRef.current && seq === seqRef.current) {
             abortRef.current = null;
-            setState({ status: 'idle', error: null });
+            setState({ status: 'idle', error: null, timedOut: false });
           }
           return { ok: false, error: null, aborted: true };
         }
         abortRef.current = null;
+        const timedOut = err instanceof RequestTimeoutError;
         const mapper = runOptions?.mapError ?? defaultMapErrorRef.current;
         const message = mapper ? mapper(err) : defaultErrorMessage(err);
-        setState({ status: 'error', error: message });
+        setState({ status: 'error', error: message, timedOut });
         runOptions?.onError?.(err, message);
         return { ok: false, error: message, aborted: false };
       }
@@ -147,10 +153,11 @@ export function useAsyncAction(options?: UseAsyncActionOptions): AsyncActionStat
       status: state.status,
       loading: state.status === 'running',
       error: state.error,
+      timedOut: state.timedOut,
       run,
       reset,
       setError,
     }),
-    [state.status, state.error, run, reset, setError],
+    [state.status, state.error, state.timedOut, run, reset, setError],
   );
 }
