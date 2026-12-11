@@ -52,6 +52,7 @@ pub(super) struct OverlayWal {
 }
 
 impl OverlayWal {
+    #[cfg(any(test, feature = "test-fast-sync"))]
     pub(super) fn ring_capacity(&self) -> u64 {
         self.ring.data_capacity()
     }
