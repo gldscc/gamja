@@ -119,6 +119,7 @@ async fn table_gateway_syncs_quarantine_for_sts_role_session_and_rejects_request
             identity: Identity {
                 provider: IdentityProvider::Oidc,
                 issuer: "https://idp.gamja.test".into(),
+                tenant: None,
                 subject: "workload-tbl-1".into(),
                 display_name: Some("workload-tbl-1".into()),
                 email: None,
