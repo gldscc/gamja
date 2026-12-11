@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use crate::payload::{
     DocBitset, DocIdAllocator, DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadFieldType,
@@ -151,6 +151,268 @@ fn payload_index_crud_predicates_and_optimizer_plans() {
         (small_r.plan, small_r.matched_count),
         (FilterExecutionPlan::PreFilterExact, 200)
     );
+}
+
+fn in_keywords(field: &str, terms: &[&str]) -> PayloadPredicate {
+    PayloadPredicate::In {
+        attribute: field.into(),
+        values: terms
+            .iter()
+            .map(|term| PayloadValue::Keyword((*term).into()))
+            .collect(),
+    }
+}
+
+#[test]
+fn payload_bulk_union_matches_oracle_at_boundaries() {
+    let docs: &[(u32, &str, &[&str])] = &[
+        (0, "a", &["a", "b"]),
+        (63, "b", &["b", "c"]),
+        (64, "c", &["a", "c"]),
+        (99, "other", &[]),
+        (u32::MAX - 1, "a", &["a"]),
+        (u32::MAX, "c", &["c"]),
+    ];
+    let mut idx = PayloadIndex::new();
+    for &(id, category, tags) in docs {
+        idx.upsert_doc(
+            id,
+            &[
+                ("category", PayloadValue::Keyword(category.into())),
+                (
+                    "tags",
+                    PayloadValue::TagSet(tags.iter().map(|tag| (*tag).into()).collect()),
+                ),
+                ("active", PayloadValue::Bool(id == 99)),
+            ],
+        )
+        .unwrap();
+    }
+
+    for terms in [
+        &[][..],
+        &["missing"][..],
+        &["a"][..],
+        &["a", "a", "missing"][..],
+        &["c", "b", "a", "missing", "c"][..],
+    ] {
+        let expected_keywords: Vec<_> = docs
+            .iter()
+            .filter(|(_, category, _)| terms.contains(category))
+            .map(|(id, _, _)| *id)
+            .collect();
+        let expected_tags: Vec<_> = docs
+            .iter()
+            .filter(|(_, _, tags)| tags.iter().any(|tag| terms.contains(tag)))
+            .map(|(id, _, _)| *id)
+            .collect();
+        for (predicate, expected) in [
+            (in_keywords("category", terms), &expected_keywords),
+            (in_keywords("tags", terms), &expected_tags),
+            (tags_any("tags", terms), &expected_tags),
+            (
+                PayloadPredicate::Or(terms.iter().map(|tag| kw_eq("tags", tag)).collect()),
+                &expected_tags,
+            ),
+            (
+                PayloadPredicate::Or(vec![
+                    in_keywords("tags", terms),
+                    PayloadPredicate::Or(vec![
+                        tags_any("tags", terms),
+                        in_keywords("unknown", terms),
+                        PayloadPredicate::Or(vec![]),
+                    ]),
+                ]),
+                &expected_tags,
+            ),
+        ] {
+            let actual = idx.evaluate(&predicate).unwrap();
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(&actual.to_sorted_vec(), expected);
+            let planned = plan_filter(&idx, &predicate, OptimizerConfig::default()).unwrap();
+            assert_eq!(planned.plan, FilterExecutionPlan::PreFilterExact);
+            assert_eq!(planned.matched_count, expected.len());
+            assert_eq!(&planned.to_sorted_ids(), expected);
+        }
+    }
+
+    // Or also accepts computed child sets (including the live-doc bitmap).
+    let computed = PayloadPredicate::Or(vec![
+        PayloadPredicate::And(vec![tags_all("tags", &["a"]), kw_eq("category", "a")]),
+        bool_eq("active", true),
+        tags_any("tags", &["missing"]),
+    ]);
+    assert_eq!(
+        idx.evaluate(&computed).unwrap().to_sorted_vec(),
+        vec![0, 99, u32::MAX - 1]
+    );
+    let all = PayloadPredicate::Or(vec![
+        computed,
+        PayloadPredicate::And(vec![]),
+        tags_all("tags", &[]),
+        kw_eq("category", "c"),
+    ]);
+    let actual = idx.evaluate(&all).unwrap();
+    assert_eq!(actual.len(), docs.len());
+    assert_eq!(
+        actual.to_sorted_vec(),
+        docs.iter().map(|(id, _, _)| *id).collect::<Vec<_>>()
+    );
+
+    // The bitmap union must maintain its count for both dense and overflow
+    // words, including a repeated ID in the final u32 word.
+    let a = DocBitset::from_sorted_ids(&[0, 63, u32::MAX - 1]);
+    let b = DocBitset::from_sorted_ids(&[64, u32::MAX - 1, u32::MAX]);
+    for merged in [a.union(&b), b.union(&a)] {
+        assert_eq!(merged.len(), 5);
+        assert_eq!(
+            merged.to_sorted_vec(),
+            vec![0, 63, 64, u32::MAX - 1, u32::MAX]
+        );
+    }
+}
+
+#[test]
+fn payload_bulk_union_preserves_late_validation_errors() {
+    let mut idx = PayloadIndex::new();
+    idx.upsert_doc(
+        7,
+        &[
+            ("category", PayloadValue::Keyword("a".into())),
+            ("price", PayloadValue::Float(1.0)),
+        ],
+    )
+    .unwrap();
+
+    let invalid_in = PayloadPredicate::In {
+        attribute: "category".into(),
+        values: vec![PayloadValue::Keyword("a".into()), PayloadValue::Bool(true)],
+    };
+    let invalid_numeric = PayloadPredicate::In {
+        attribute: "price".into(),
+        values: vec![PayloadValue::Float(1.0), PayloadValue::Float(f64::NAN)],
+    };
+    for invalid in [invalid_in, invalid_numeric, tags_any("category", &[])] {
+        assert!(matches!(
+            idx.evaluate(&invalid),
+            Err(crate::Error::InvalidArgument(_))
+        ));
+        // A match-all branch must not hide a later invalid union child.
+        let nested = PayloadPredicate::Or(vec![
+            PayloadPredicate::And(vec![]),
+            PayloadPredicate::Or(vec![kw_eq("category", "a"), invalid]),
+        ]);
+        assert!(matches!(
+            idx.evaluate(&nested),
+            Err(crate::Error::InvalidArgument(_))
+        ));
+    }
+    assert_eq!(
+        idx.evaluate(&kw_eq("category", "a"))
+            .unwrap()
+            .to_sorted_vec(),
+        vec![7]
+    );
+}
+
+#[test]
+fn payload_bulk_union_allocation_and_visit_benchmark() {
+    // Deterministic work/space counters instead of wall-clock budgets.
+    // At most 8,192 documents per fixture; data construction is excluded.
+    const PER_TERM: u32 = 128;
+    for term_count in [16u32, 64] {
+        for stride in [PER_TERM, PER_TERM / 2, 0] {
+            let terms: Vec<_> = (0..term_count).map(|i| format!("term-{i}")).collect();
+            let posting_ranges: Vec<_> = (0..term_count)
+                .map(|i| i * stride..i * stride + PER_TERM)
+                .collect();
+            let doc_count = (term_count - 1) * stride + PER_TERM;
+            let mut idx = PayloadIndex::new();
+            for id in 0..doc_count {
+                let tags = posting_ranges
+                    .iter()
+                    .zip(&terms)
+                    .filter(|(range, _)| range.contains(&id))
+                    .map(|(_, tag)| tag.clone())
+                    .collect();
+                idx.upsert_doc(id, &[("tags", PayloadValue::TagSet(tags))])
+                    .unwrap();
+            }
+
+            // Repeat a nonempty posting and include a missing term in each
+            // predicate. The independent ordered-set oracle also provides a
+            // conservative baseline for the old left-deep merges (excluding
+            // the per-term input copies and the first accumulator allocation).
+            let mut requested: Vec<_> = terms.iter().map(String::as_str).collect();
+            requested.extend([terms[0].as_str(), "missing"]);
+            let mut oracle = BTreeSet::new();
+            let mut legacy_visits = 0;
+            let mut total_postings = 0;
+            for posting in posting_ranges
+                .iter()
+                .chain(std::iter::once(&posting_ranges[0]))
+            {
+                let len = posting.len();
+                total_postings += len;
+                if !oracle.is_empty() {
+                    legacy_visits += oracle.len() + len;
+                }
+                oracle.extend(posting.clone());
+            }
+            let expected: Vec<_> = oracle.into_iter().collect();
+            let legacy_requested_bytes = legacy_visits * std::mem::size_of::<u32>();
+
+            for predicate in [
+                in_keywords("tags", &requested),
+                tags_any("tags", &requested),
+                PayloadPredicate::Or(requested.iter().map(|tag| kw_eq("tags", tag)).collect()),
+            ] {
+                let (measured, stats) = idx.measure_posting_union(&predicate).unwrap();
+                assert_eq!(measured.to_sorted_vec(), expected);
+                assert_eq!(idx.evaluate(&predicate).unwrap().to_sorted_vec(), expected);
+                let planned = plan_filter(&idx, &predicate, OptimizerConfig::default()).unwrap();
+                let expected_plan = if expected.len() <= 256 {
+                    FilterExecutionPlan::PreFilterExact
+                } else {
+                    FilterExecutionPlan::PostFilterIvfBitmap
+                };
+                assert_eq!(planned.plan, expected_plan);
+                assert_eq!(planned.matched_count, expected.len());
+                assert_eq!(planned.selectivity_bps, 10_000);
+                assert_eq!(planned.to_sorted_ids(), expected);
+                assert_eq!(stats.owned_postings, 0);
+                assert_eq!(stats.element_visits, total_postings);
+                assert!(stats.element_visits < legacy_visits);
+                assert!(
+                    stats.requested_bytes * 2 < legacy_requested_bytes,
+                    "terms={term_count} stride={stride}: {stats:?} vs {legacy_requested_bytes} legacy bytes"
+                );
+                eprintln!(
+                    "terms={term_count} stride={stride} visits={}/{} requested_bytes={}/{}",
+                    stats.element_visits,
+                    legacy_visits,
+                    stats.requested_bytes,
+                    legacy_requested_bytes
+                );
+            }
+
+            // Nested union-only branches are flattened into the same cursor
+            // merge; none materializes an intermediate sorted child result.
+            let split = requested.len() / 2;
+            let nested = PayloadPredicate::Or(vec![
+                in_keywords("tags", &requested[..split]),
+                PayloadPredicate::Or(vec![
+                    tags_any("tags", &requested[split..]),
+                    PayloadPredicate::Or(vec![]),
+                ]),
+            ]);
+            let (measured, stats) = idx.measure_posting_union(&nested).unwrap();
+            assert_eq!(measured.to_sorted_vec(), expected);
+            assert_eq!(idx.evaluate(&nested).unwrap().to_sorted_vec(), expected);
+            assert_eq!(stats.owned_postings, 0);
+            assert_eq!(stats.element_visits, total_postings);
+        }
+    }
 }
 
 #[test]

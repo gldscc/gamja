@@ -5,7 +5,7 @@
 
 use std::ops::Bound;
 
-use super::super::{DocIdSet, PayloadPredicate, PayloadValue, intersect_sorted};
+use super::super::{DocIdSet, PayloadPredicate, PayloadValue, PostingUnion, intersect_sorted};
 use super::{FieldIndex, OrderedNumeric, PayloadIndex};
 use crate::{Error, Result};
 
@@ -14,7 +14,6 @@ impl PayloadIndex {
     pub fn evaluate(&self, predicate: &PayloadPredicate) -> Result<DocIdSet> {
         match predicate {
             PayloadPredicate::Eq { attribute, value } => self.eval_eq(attribute, value),
-            PayloadPredicate::In { attribute, values } => self.eval_in(attribute, values),
             PayloadPredicate::Range {
                 attribute,
                 min,
@@ -30,14 +29,13 @@ impl PayloadIndex {
             PayloadPredicate::BoolEq { attribute, value } => {
                 self.eval_eq(attribute, &PayloadValue::Bool(*value))
             }
-            PayloadPredicate::TagContainsAny { attribute, tags } => {
-                self.eval_tags_any(attribute, tags)
-            }
             PayloadPredicate::TagContainsAll { attribute, tags } => {
                 self.eval_tags_all(attribute, tags)
             }
             PayloadPredicate::And(children) => self.eval_and(children),
-            PayloadPredicate::Or(children) => self.eval_or(children),
+            PayloadPredicate::In { .. }
+            | PayloadPredicate::TagContainsAny { .. }
+            | PayloadPredicate::Or(_) => Ok(self.posting_union(predicate)?.finish()),
         }
     }
 
@@ -65,36 +63,84 @@ impl PayloadIndex {
         }
     }
 
-    fn eval_eq(&self, field: &str, value: &PayloadValue) -> Result<DocIdSet> {
+    fn eq_slice(&self, field: &str, value: &PayloadValue) -> Result<&[u32]> {
         let Some(fidx) = self.fields.get(field) else {
-            return Ok(DocIdSet::empty());
+            return Ok(&[]);
         };
-        let slice = lookup_eq_slice(fidx, value)?;
-        Ok(DocIdSet::from_sorted(slice.to_vec()))
+        lookup_eq_slice(fidx, value)
+    }
+
+    fn eval_eq(&self, field: &str, value: &PayloadValue) -> Result<DocIdSet> {
+        Ok(DocIdSet::from_sorted(self.eq_slice(field, value)?.to_vec()))
     }
 
     fn count_eq(&self, field: &str, value: &PayloadValue) -> Result<usize> {
-        let Some(fidx) = self.fields.get(field) else {
-            return Ok(0);
-        };
-        Ok(lookup_eq_slice(fidx, value)?.len())
+        Ok(self.eq_slice(field, value)?.len())
     }
 
-    fn eval_in(&self, field: &str, values: &[PayloadValue]) -> Result<DocIdSet> {
-        let Some(fidx) = self.fields.get(field) else {
-            return Ok(DocIdSet::empty());
-        };
-        if values.is_empty() {
-            return Ok(DocIdSet::empty());
-        }
-        let mut acc = DocIdSet::empty();
-        for val in values {
-            let slice = lookup_eq_slice(fidx, val)?;
-            if !slice.is_empty() {
-                acc = acc.union(&DocIdSet::from_sorted(slice.to_vec()));
+    fn posting_union(&self, predicate: &PayloadPredicate) -> Result<PostingUnion<'_>> {
+        let mut union = PostingUnion::default();
+        self.collect_union(predicate, &mut union)?;
+        Ok(union)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measure_posting_union(
+        &self,
+        predicate: &PayloadPredicate,
+    ) -> Result<(DocIdSet, super::super::PostingUnionStats)> {
+        Ok(self.posting_union(predicate)?.finish_measured())
+    }
+
+    /// Flatten union-only subtrees into one merge while preserving evaluation
+    /// order and validation errors. Direct leaf postings stay borrowed; only
+    /// predicates that actually compute a set contribute an owned child result.
+    fn collect_union<'a>(
+        &'a self,
+        predicate: &PayloadPredicate,
+        union: &mut PostingUnion<'a>,
+    ) -> Result<()> {
+        match predicate {
+            PayloadPredicate::Eq { attribute, value } => {
+                union.push_borrowed(self.eq_slice(attribute, value)?);
+            }
+            PayloadPredicate::BoolEq { attribute, value } => {
+                union.push_borrowed(self.eq_slice(attribute, &PayloadValue::Bool(*value))?);
+            }
+            PayloadPredicate::In { attribute, values } => {
+                if let Some(fidx) = self.fields.get(attribute.as_str()) {
+                    for value in values {
+                        union.push_borrowed(lookup_eq_slice(fidx, value)?);
+                    }
+                }
+            }
+            PayloadPredicate::TagContainsAny { attribute, tags } => {
+                if let Some(fidx) = self.fields.get(attribute.as_str()) {
+                    let FieldIndex::TagSet(map) = fidx else {
+                        return Err(Error::InvalidArgument(
+                            "TagContainsAny predicate requires TagSet payload field".into(),
+                        ));
+                    };
+                    for tag in tags {
+                        if let Some(list) = map.get(tag) {
+                            union.push_borrowed(list);
+                        }
+                    }
+                }
+            }
+            PayloadPredicate::Or(children) => {
+                for child in children {
+                    self.collect_union(child, union)?;
+                }
+            }
+            _ => {
+                let result = self.evaluate(predicate)?;
+                if !result.is_empty() {
+                    union.push_owned(result);
+                }
             }
         }
-        Ok(acc)
+        Ok(())
     }
 
     fn eval_range(
@@ -147,24 +193,6 @@ impl PayloadIndex {
             return Ok(0);
         }
         Ok(map.range((lo, hi)).map(|(_, list)| list.len()).sum())
-    }
-
-    fn eval_tags_any(&self, field: &str, tags: &[String]) -> Result<DocIdSet> {
-        let Some(fidx) = self.fields.get(field) else {
-            return Ok(DocIdSet::empty());
-        };
-        let FieldIndex::TagSet(map) = fidx else {
-            return Err(Error::InvalidArgument(
-                "TagContainsAny predicate requires TagSet payload field".into(),
-            ));
-        };
-        let mut acc = DocIdSet::empty();
-        for tag in tags {
-            if let Some(list) = map.get(tag) {
-                acc = acc.union(&DocIdSet::from_sorted(list.clone()));
-            }
-        }
-        Ok(acc)
     }
 
     fn eval_tags_all(&self, field: &str, tags: &[String]) -> Result<DocIdSet> {
@@ -336,17 +364,6 @@ impl PayloadIndex {
                 Ok(acc.intersect(&rhs))
             }
         }
-    }
-
-    fn eval_or(&self, children: &[PayloadPredicate]) -> Result<DocIdSet> {
-        let mut acc = DocIdSet::empty();
-        for child in children {
-            let rhs = self.evaluate(child)?;
-            if !rhs.is_empty() {
-                acc = if acc.is_empty() { rhs } else { acc.union(&rhs) };
-            }
-        }
-        Ok(acc)
     }
 }
 
