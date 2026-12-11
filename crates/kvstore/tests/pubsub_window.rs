@@ -1,7 +1,8 @@
-//! Cross-pod delivery-window contract (#699 round 3): history is never delivered, rows
-//! within `PUBSUB_MAX_CLOCK_SKEW_MS` are delivered exactly once, rows beyond it are
-//! counted and dropped, and window overflow/gaps fail closed (baseline: explicit error;
-//! steady state: only that stripe's subscribers are disconnected).
+//! Cross-pod delivery-window contract (#699 round 4): pre-SUBSCRIBE history is never
+//! delivered, rows racing activation are delivered at most once, and post-confirmation
+//! rows within `PUBSUB_MAX_CLOCK_SKEW_MS` are delivered exactly once. Skew-dropped
+//! rows are counted; overflow/gaps fail closed (baseline: explicit error; steady state:
+//! only that stripe's subscribers are disconnected).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -16,7 +17,7 @@ use contracts::table::{AttributeValue, TableId};
 use kvstore::pubsub::{
     Admission, DdbPubSubEvent, DisconnectReason, LookbackCursor, MAX_POLL_INTERVAL,
     PUBSUB_MAX_CLOCK_SKEW_MS, PUBSUB_MAX_WINDOW_ROWS, PUBSUB_QUERY_LIMIT, PubSubBroker,
-    PubSubConfig, PubSubRow, PubSubScope, SubscriberHandle, WindowFault, channel_stripe,
+    PubSubConfig, PubSubRow, PubSubScope, SubscriberHandle, WindowFault, channel_stripe, pubsub_sk,
     window_floor_sk,
 };
 use kvstore::resp::RespValue;
@@ -117,7 +118,7 @@ fn stripe_mates(base: &str) -> (String, String) {
 }
 
 #[tokio::test]
-async fn history_visible_at_activation_is_never_delivered() {
+async fn history_visible_before_activation_is_never_delivered() {
     let table = Arc::new(InMemoryTablePort::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("pod-b", &table, &clock);
@@ -425,106 +426,81 @@ fn cursor_detects_gaps_and_keeps_a_monotonic_floor() {
     assert_eq!(edge.seen_len(), 0);
 }
 
-#[tokio::test]
-async fn paginated_activation_suppresses_row_becoming_visible_behind_page_boundary() {
+#[tokio::test(start_paused = true)]
+async fn paginated_activation_suppresses_history_and_delivers_racing_rows_at_most_once() {
     let table = Arc::new(InMemoryTablePort::new());
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("pod-b", &table, &clock);
 
-    // Seed enough rows that baseline paginates (Page 1 = 256 rows, Page 2 = 10 rows).
-    put_rows(
-        &table,
-        "orders",
-        T0 - 500,
-        PUBSUB_QUERY_LIMIT as u32 + 10,
-        "pod-x",
-    );
+    // Before SUBSCRIBE: two full pages of history plus a partial third page with
+    // future-stamped history. Every page boundary has history behind it.
+    let limit = PUBSUB_QUERY_LIMIT as u32;
+    put_rows(&table, "orders", T0 - 1_000, limit, "pod-history");
+    put_rows(&table, "orders", T0 - 500, limit, "pod-history");
+    put_rows(&table, "orders", T0 + 500, 10, "pod-history");
 
-    // Right before Page 2 of baseline executes, make a remote row visible with a sort key
-    // strictly below Page 1's pagination boundary (out-of-order visibility during baseline).
-    let hook_table = Arc::clone(&table);
-    table.set_query_observer(Box::new(move |call, _req| {
-        if call == 2 {
-            put_rows(&hook_table, "orders", T0 - 600, 1, "pod-late");
-        }
+    // Race SUBSCRIBE at *every* page boundary. Inject one row strictly behind the
+    // scanned page and one ahead (in the tail page). The latter must be suppressed
+    // by the baseline; the former is not seen until a normal lookback scan.
+    let hook_table = Arc::downgrade(&table);
+    table.set_query_observer(Box::new(move |call, req| {
+        let expected_after = match call {
+            1 => window_floor_sk(T0 - 2 * SKEW),
+            2 => pubsub_sk(T0 - 1_000, limit, "pod-history"),
+            3 => pubsub_sk(T0 - 500, limit, "pod-history"),
+            _ => return,
+        };
+        assert_eq!(
+            req.key_condition.expr_attr_values.get(":after"),
+            Some(&AttributeValue::S(expected_after)),
+        );
+        let (behind, ahead) = match call {
+            2 => (T0 - 1_500, T0 + 600),
+            3 => (T0 - 750, T0 + 700),
+            _ => return,
+        };
+        let table = hook_table.upgrade().unwrap();
+        put_rows(&table, "orders", behind, 1, "pod-racing-behind");
+        put_rows(&table, "orders", ahead, 1, "pod-racing-ahead");
     }));
 
     let mut sub = subscribe(&reader, "orders").await.unwrap();
-    assert_quiet(&reader, &mut sub).await;
-    assert_eq!(reader.counters().skew_dropped, 0);
-
-    // A post-reply publish (even from a clock-behind pod within the bound) is still delivered once.
-    put_rows(&table, "orders", T0 - 1_500, 1, "pod-after");
+    // No convergence/verification pass is needed. Paused time prevents a steady-state
+    // poll from racing the assertion, so this counts precisely the activation queries.
     assert_eq!(
-        collect(&mut sub, 1).await,
-        vec![Bytes::from(format!("pod-after-{}-1", T0 - 1_500))]
+        reader.ddb_poll_count(),
+        3,
+        "exactly one three-page baseline"
     );
-    assert_quiet(&reader, &mut sub).await;
-    reader.shutdown().await;
-}
+    assert!(!sub.is_disconnected());
 
-#[tokio::test]
-async fn paginated_activation_fails_closed_when_behind_boundary_rows_never_stabilize() {
-    let table = Arc::new(InMemoryTablePort::new());
-    let clock = Arc::new(MockClock::new(T0));
-    let reader = broker("pod-b", &table, &clock);
-    let (_, other) = stripe_mates("orders");
-
-    put_rows(
-        &table,
-        "orders",
-        T0 - 500,
-        PUBSUB_QUERY_LIMIT as u32 + 10,
-        "pod-x",
+    // After confirmation: a clock-behind row within the skew bound must arrive once.
+    put_rows(&table, "orders", T0 - 1_600, 1, "pod-after");
+    let expected = BTreeSet::from([
+        Bytes::from(format!("pod-racing-behind-{}-1", T0 - 1_500)),
+        Bytes::from(format!("pod-racing-behind-{}-1", T0 - 750)),
+        Bytes::from(format!("pod-after-{}-1", T0 - 1_600)),
+    ]);
+    let delivered = collect(&mut sub, expected.len()).await;
+    assert_eq!(
+        delivered.into_iter().collect::<BTreeSet<_>>(),
+        expected,
+        "only the two missed racing rows and the post-confirmation row may arrive",
     );
 
-    // On every paginated continuation query (sk > :after at T0 - 500), inject another row
-    // behind Page 1's boundary so the baseline never converges within MAX_BASELINE_PASSES.
-    let hook_table = Arc::clone(&table);
-    let page1_boundary_floor = window_floor_sk(T0 - 550);
-    let mut seq = 1u32;
-    table.set_query_observer(Box::new(move |_call, req| {
-        if let Some(AttributeValue::S(after)) = req.key_condition.expr_attr_values.get(":after")
-            && after.as_str() > page1_boundary_floor.as_str()
-        {
-            let payload = format!("late-{seq}");
-            PubSubRow::build(
-                &scope(),
-                "orders",
-                payload.as_bytes(),
-                T0 - 600,
-                seq,
-                "pod-y",
-            )
-            .unwrap()
-            .put(hook_table.as_ref(), TABLE_ID)
-            .unwrap();
-            seq += 1;
-        }
-    }));
-
-    let sub = reader.register_subscriber(scope()).await.unwrap();
-    let err = reader
-        .subscribe(sub.id(), &[Bytes::from_static(b"orders")])
-        .await
-        .unwrap_err();
+    // Cover multiple complete three-page lookback cycles, not just a partial page.
+    // No history, ahead-of-cursor racing rows, or duplicate deliveries are allowed.
+    let start = reader.ddb_poll_count();
+    wait_until("repeated full lookback cycles", async || {
+        reader.ddb_poll_count() >= start + 10
+    })
+    .await;
     assert!(
-        format!("{err:?}").contains("baseline did not stabilize"),
-        "{err:?}"
+        sub.try_recv().is_err(),
+        "unexpected history or duplicate delivery"
     );
-    assert_eq!(reader.subscription_count(sub.id()).await, Some(0));
-    assert_eq!(reader.active_poller_count().await, 0);
-    assert!(
-        !sub.is_disconnected(),
-        "connection stays usable after rollback"
-    );
-
-    // Other stripes still activate normally on the same connection.
-    reader
-        .subscribe(sub.id(), &[Bytes::from(other)])
-        .await
-        .unwrap();
-    assert_eq!(reader.subscription_count(sub.id()).await, Some(1));
+    assert_eq!(reader.counters().skew_dropped, 0);
+    assert!(!sub.is_disconnected());
     reader.shutdown().await;
 }
 

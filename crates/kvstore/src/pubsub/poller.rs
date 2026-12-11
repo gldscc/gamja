@@ -36,14 +36,9 @@ pub(crate) enum Activation {
     Failed(ActivationError),
 }
 
-/// Maximum baseline scan passes (1 initial pass + up to 3 behind-boundary verification
-/// passes) before a paginated activation fails closed.
-const MAX_BASELINE_PASSES: usize = 4;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActivationError {
     WindowOverflow,
-    BaselineUnstable,
     QueryFailed,
 }
 
@@ -52,9 +47,6 @@ impl ActivationError {
         RespValue::error(match self {
             Self::WindowOverflow => {
                 "ERR pubsub stripe window overflow during subscription activation; retry"
-            }
-            Self::BaselineUnstable => {
-                "ERR pubsub stripe baseline did not stabilize during subscription activation; retry"
             }
             Self::QueryFailed => "ERR pubsub subscription activation failed; retry",
         })
@@ -109,18 +101,6 @@ pub(crate) struct StripePollerSpec {
 enum PageOutcome {
     Page(Vec<DdbPubSubEvent>),
     Failed,
-    Stopped,
-}
-
-enum PassOutcome {
-    Complete {
-        /// Last sort key of the last full page in this pass, if the pass paginated.
-        last_boundary: Option<String>,
-        /// `true` if any row newly inserted into `seen` had `sk <= check_boundary`.
-        new_behind_boundary: bool,
-    },
-    Failed,
-    Fault(WindowFault),
     Stopped,
 }
 
@@ -204,64 +184,23 @@ async fn run_poller(mut run: PollerRun, activation_tx: watch::Sender<Activation>
 }
 
 impl PollerRun {
-    /// Establish a bounded activation boundary across pages: a single-page baseline
-    /// observes the whole window in one query; a paginated baseline re-verifies from the
-    /// observation floor until no newly visible row appears behind the previous pass's
-    /// pagination boundary (up to `MAX_BASELINE_PASSES`, failing closed otherwise).
+    /// Prime the cursor with one paginated pass, suppressing every observed row.
+    /// Publications racing activation may be seen here or delivered in a later cycle.
     async fn baseline(&mut self) -> BaselineOutcome {
-        let mut prev_boundary: Option<String> = None;
-        for pass in 0..MAX_BASELINE_PASSES {
-            match self.scan_pass(prev_boundary.as_deref()).await {
-                PassOutcome::Complete {
-                    last_boundary,
-                    new_behind_boundary,
-                } => {
-                    let converged = match (&prev_boundary, &last_boundary) {
-                        (_, None) => true,
-                        (None, Some(_)) => false,
-                        (Some(_), Some(_)) => !new_behind_boundary,
-                    };
-                    if converged {
-                        self.cursor.end_cycle();
-                        return BaselineOutcome::Ready;
-                    }
-                    if pass + 1 == MAX_BASELINE_PASSES {
-                        return BaselineOutcome::Failed(ActivationError::BaselineUnstable);
-                    }
-                    prev_boundary = last_boundary;
-                }
-                PassOutcome::Failed => {
-                    return BaselineOutcome::Failed(ActivationError::QueryFailed);
-                }
-                PassOutcome::Fault(_) => {
-                    return BaselineOutcome::Failed(ActivationError::WindowOverflow);
-                }
-                PassOutcome::Stopped => return BaselineOutcome::Stopped,
-            }
+        match self.cycle().await {
+            CycleOutcome::Complete => BaselineOutcome::Ready,
+            CycleOutcome::Failed => BaselineOutcome::Failed(ActivationError::QueryFailed),
+            CycleOutcome::Fault(_) => BaselineOutcome::Failed(ActivationError::WindowOverflow),
+            CycleOutcome::Stopped => BaselineOutcome::Stopped,
         }
-        BaselineOutcome::Failed(ActivationError::BaselineUnstable)
     }
 
     /// Read the whole window once (page by page) and act on every row.
     async fn cycle(&mut self) -> CycleOutcome {
-        match self.scan_pass(None).await {
-            PassOutcome::Complete { .. } => {
-                self.cursor.end_cycle();
-                CycleOutcome::Complete
-            }
-            PassOutcome::Failed => CycleOutcome::Failed,
-            PassOutcome::Fault(fault) => CycleOutcome::Fault(fault),
-            PassOutcome::Stopped => CycleOutcome::Stopped,
-        }
-    }
-
-    async fn scan_pass(&mut self, check_boundary: Option<&str>) -> PassOutcome {
         let mut after_sk = match self.cursor.begin_cycle(self.spec.clock.now_ms()) {
             Ok(sk) => sk,
-            Err(fault) => return PassOutcome::Fault(fault),
+            Err(fault) => return CycleOutcome::Fault(fault),
         };
-        let mut last_boundary = None;
-        let mut new_behind_boundary = false;
         loop {
             let events = match query_page(
                 &self.spec,
@@ -273,24 +212,20 @@ impl PollerRun {
             .await
             {
                 PageOutcome::Page(events) => events,
-                PageOutcome::Failed => return PassOutcome::Failed,
-                PageOutcome::Stopped => return PassOutcome::Stopped,
+                PageOutcome::Failed => return CycleOutcome::Failed,
+                PageOutcome::Stopped => return CycleOutcome::Stopped,
             };
             let full_page = events.len() >= PUBSUB_QUERY_LIMIT;
             if let Some(last) = events.last() {
                 after_sk.clone_from(&last.sk);
-                if full_page {
-                    last_boundary = Some(last.sk.clone());
-                }
             }
             let Some(broker) = self.spec.broker.upgrade() else {
-                return PassOutcome::Stopped;
+                return CycleOutcome::Stopped;
             };
             for ev in events {
                 let remote = ev.origin_pod != self.spec.pod_id;
-                let seen_before = self.cursor.seen_len();
                 match self.cursor.admit(&ev) {
-                    Err(fault) => return PassOutcome::Fault(fault),
+                    Err(fault) => return CycleOutcome::Fault(fault),
                     Ok(Admission::Deliver) if remote => {
                         broker
                             .deliver_remote(&self.spec.scope, &ev.channel, ev.payload)
@@ -299,19 +234,11 @@ impl PollerRun {
                     Ok(Admission::SkewDropped) if remote => broker.record_skew_drop(),
                     Ok(_) => {}
                 }
-                if let Some(boundary) = check_boundary
-                    && self.cursor.seen_len() > seen_before
-                    && ev.sk.as_str() <= boundary
-                {
-                    new_behind_boundary = true;
-                }
             }
             drop(broker);
             if !full_page {
-                return PassOutcome::Complete {
-                    last_boundary,
-                    new_behind_boundary,
-                };
+                self.cursor.end_cycle();
+                return CycleOutcome::Complete;
             }
             tokio::task::yield_now().await;
         }
