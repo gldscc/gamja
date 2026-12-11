@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::{future::poll_fn, task::Poll};
 
 use bytes::Bytes;
 use contracts::table::TablePort;
@@ -17,7 +18,9 @@ use super::config::{
 };
 use super::cursor::WindowFault;
 use super::ddb_fanout::PubSubRow;
-use super::poller::{Activation, ActivationError, StripePollerSpec, spawn_stripe_poller};
+use super::poller::{
+    ACTIVATION_TIMED_OUT_ERR, Activation, ActivationError, StripePollerSpec, spawn_stripe_poller,
+};
 use super::state::{
     BrokerState, DisconnectReason, PubSubScope, SubKind, SubscriberHandle, SubscriberSlot,
 };
@@ -85,6 +88,9 @@ impl PubSubBroker {
             window_overflows: c.window_overflows.load(Ordering::Relaxed),
             window_gaps: c.window_gaps.load(Ordering::Relaxed),
             slow_consumer_evictions: c.slow_consumer_evictions.load(Ordering::Relaxed),
+            activation_backpressure_retries: c
+                .activation_backpressure_retries
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -306,26 +312,43 @@ impl PubSubBroker {
         &self,
         activations: impl Iterator<Item = watch::Receiver<Activation>>,
     ) -> Result<(), RespValue> {
-        let wait = async {
-            for mut rx in activations {
-                let state = rx
-                    .wait_for(|a| *a != Activation::Priming)
-                    .await
-                    .map(|a| *a)
-                    .map_err(|_| RespValue::error("ERR pubsub stripe stopped during activation"))?;
-                if let Activation::Failed(err) = state {
-                    return Err(err.into_resp());
+        let mut pending: Vec<_> = activations
+            .map(|mut rx| {
+                Box::pin(async move {
+                    let state = rx
+                        .wait_for(|a| *a != Activation::Priming)
+                        .await
+                        .map(|a| *a)
+                        .map_err(|_| {
+                            RespValue::error("ERR pubsub stripe stopped during activation")
+                        })?;
+                    match state {
+                        Activation::Failed(err) => Err(err.into_resp()),
+                        _ => Ok(()),
+                    }
+                })
+            })
+            .collect();
+        // Poll all remaining receivers together (at most PUBSUB_STRIPES). A stripe
+        // retrying back-pressure must not hide another stripe's definitive failure.
+        let wait = poll_fn(|cx| {
+            let mut i = 0;
+            while i < pending.len() {
+                match pending[i].as_mut().poll(cx) {
+                    Poll::Ready(Ok(())) => drop(pending.swap_remove(i)),
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => i += 1,
                 }
             }
-            Ok(())
-        };
+            if pending.is_empty() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        });
         tokio::time::timeout(self.config.activation_timeout, wait)
             .await
-            .unwrap_or_else(|_| {
-                Err(RespValue::error(
-                    "ERR pubsub subscription activation timed out; retry",
-                ))
-            })
+            .unwrap_or_else(|_| Err(RespValue::error(ACTIVATION_TIMED_OUT_ERR)))
     }
 
     /// Publish a message: validate the complete fan-out row first, then deliver locally
@@ -375,6 +398,12 @@ impl PubSubBroker {
 
     pub(crate) fn record_skew_drop(&self) {
         self.counters.skew_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_activation_backpressure_retry(&self) {
+        self.counters
+            .activation_backpressure_retries
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_activation_failure(&self, err: ActivationError) {
@@ -530,6 +559,7 @@ impl PubSubBroker {
             pod_id: self.config.pod_id.clone(),
             poll_interval: self.config.poll_interval,
             jitter_bps: self.config.poll_jitter_bps,
+            activation_timeout: self.config.activation_timeout,
             poll_counter: Arc::clone(&self.ddb_polls),
             query_permits: Arc::clone(&self.query_permits),
         });
