@@ -123,6 +123,19 @@ fn parse_http_url_handles_ipv4_ipv6_ports_and_rejects_invalid() {
     assert!(parse_http_url("ftp://example.com").is_err());
     assert!(parse_http_url("http://user:pass@example.com/").is_err());
     assert!(parse_http_url("http://example.com/#frag").is_err());
+    assert_eq!(
+        parse_http_url("https://example.com:65535").unwrap().port,
+        65535
+    );
+    for url in [
+        "https://example.com:",
+        "https://example.com:0",
+        "https://example.com:+443",
+        "https://example.com:65536",
+        "https://[::1]:65536",
+    ] {
+        assert!(parse_http_url(url).is_err(), "{url}");
+    }
 }
 
 #[tokio::test]

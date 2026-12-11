@@ -10,3 +10,7 @@ dependencies:
     version: 0.2.0
     alias: csi
     condition: csi.enabled
+  - name: operator
+    version: 0.2.0
+    alias: operator
+    condition: operator.enabled
