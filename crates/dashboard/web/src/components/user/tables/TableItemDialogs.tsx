@@ -22,10 +22,10 @@ import {
 import { Input } from '@/components/ui/input';
 import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
 import { ApiError, deleteUserTableItem, putUserTableItem, updateUserTableItem } from '@/lib/api';
-import type { TableKeySchema } from '@/lib/format';
+import { formatKeyPart, type TableKeySchema } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
-import { extractItemKey, formatTableItemKey } from './tableUtils';
+import { extractItemKey, formatTableItemKey, USER_TABLE_KEY_FORMAT } from './tableUtils';
 
 export type UpdatePatchResult =
   | {
@@ -68,10 +68,6 @@ function jsonValuesEqual(a: unknown, b: unknown): boolean {
   const keysB = Object.keys(objB);
   if (keysA.length !== keysB.length) return false;
   return keysA.every((key) => Object.hasOwn(objB, key) && jsonValuesEqual(objA[key], objB[key]));
-}
-
-export function formatReadOnlyKeyValue(value: unknown): string {
-  return JSON.stringify(value) ?? '';
 }
 
 export function extractNonKeyAttributes(
@@ -202,9 +198,13 @@ export function TableItemDialogs({
 
   const readOnlyKeyFields = React.useMemo(() => {
     if (editorMode !== 'update' || !editingItem) return [];
+    const separator = activeTable.sort_key ? USER_TABLE_KEY_FORMAT.separator : '';
     return tableKeyNames(activeTable).map((name) => ({
       name,
-      value: Object.hasOwn(editingItem, name) ? formatReadOnlyKeyValue(editingItem[name]) : '',
+      value: formatKeyPart(
+        Object.hasOwn(editingItem, name) ? editingItem[name] : undefined,
+        separator,
+      ),
     }));
   }, [editorMode, editingItem, activeTable]);
 

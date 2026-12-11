@@ -121,15 +121,16 @@ function formatKeyFallback(
   return MISSING_VALUE;
 }
 
-function formatKeyPart(value: unknown, separator: string): string {
+export function formatKeyPart(value: unknown, separator = ''): string {
   if (value == null) return MISSING_VALUE;
   const text = formatKeyScalar(value);
   // Reserve the missing marker and quote any text that could be mistaken for
   // a delimiter or a quoted component (including overlapping delimiters).
+  // Escape control characters so the component is also safe in single-line inputs.
   if (
     text === '' ||
     text === MISSING_VALUE ||
-    /["\\\s]/u.test(text) ||
+    /["\\\s\u0000-\u001f]/u.test(text) ||
     [...separator].some((char) => text.includes(char))
   ) {
     return JSON.stringify(text);

@@ -391,9 +391,9 @@ describe('UpdateItem SET patch editor', () => {
     const pkInput = dialog.getByLabelText('pk');
     const skInput = dialog.getByLabelText('sk');
     expect(pkInput).toHaveAttribute('readonly');
-    expect(pkInput).toHaveValue('"doc#1"');
+    expect(pkInput).toHaveValue('doc#1');
     expect(skInput).toHaveAttribute('readonly');
-    expect(skInput).toHaveValue('"v1"');
+    expect(skInput).toHaveValue('v1');
 
     const editor = dialog.getByRole('textbox', { name: 'Attribute Patch JSON (SET only)' });
     expect(JSON.parse((editor as HTMLTextAreaElement).value)).toEqual({
@@ -501,6 +501,8 @@ describe('UpdateItem SET patch editor', () => {
 
     const editButtons = await screen.findAllByRole('button', { name: 'Edit item' });
     expect(editButtons).toHaveLength(2);
+    expect(screen.getByText('"doc\\n1" / "v\\\\n1"')).toBeInTheDocument();
+    expect(screen.getByText('doc1 / "v\\n1"')).toBeInTheDocument();
 
     // First item: pk has an actual LF, sk has a literal backslash + 'n'.
     await user.click(editButtons[0]);
@@ -520,11 +522,11 @@ describe('UpdateItem SET patch editor', () => {
       undefined,
     );
 
-    // Second item: pk has no LF, sk has an actual LF — rendered distinctly from the first item.
+    // Second item: pk has no LF, sk has an actual LF. Both differ from the first item.
     const refreshedEditButtons = await screen.findAllByRole('button', { name: 'Edit item' });
     await user.click(refreshedEditButtons[1]);
     dialog = within(await screen.findByRole('dialog'));
-    expect(dialog.getByLabelText('pk')).toHaveValue('"doc1"');
+    expect(dialog.getByLabelText('pk')).toHaveValue('doc1');
     expect(dialog.getByLabelText('sk')).toHaveValue('"v\\n1"');
   });
 });
