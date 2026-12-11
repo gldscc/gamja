@@ -306,6 +306,10 @@ pub enum RdbCommandTag {
     Copy(u64),
     Explain,
     Empty,
+    /// Engine-validated session setting. Only Some updates the connection default.
+    SetStatementTimeout(Option<u64>),
+    CommitWithStatementTimeout(u64),
+    SetTransaction,
 }
 
 impl RdbCommandTag {
@@ -333,11 +337,11 @@ impl RdbCommandTag {
             Self::GrantRole => "GRANT ROLE".into(),
             Self::RevokeRole => "REVOKE ROLE".into(),
             Self::Begin => "BEGIN".into(),
-            Self::Commit => "COMMIT".into(),
+            Self::Commit | Self::CommitWithStatementTimeout(_) => "COMMIT".into(),
             Self::Rollback => "ROLLBACK".into(),
             Self::Savepoint => "SAVEPOINT".into(),
             Self::Release => "RELEASE".into(),
-            Self::Set => "SET".into(),
+            Self::Set | Self::SetStatementTimeout(_) | Self::SetTransaction => "SET".into(),
             Self::Show => "SHOW".into(),
             Self::Copy(n) => format!("COPY {n}"),
             Self::Explain => "EXPLAIN".into(),

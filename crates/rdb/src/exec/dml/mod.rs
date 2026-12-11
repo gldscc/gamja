@@ -8,6 +8,7 @@ use super::{
     RdbEngine, eval_projection_row,
     plan::{PlanExecSpec, PlanRequest, plan_table_access},
     table_eval_columns,
+    transaction::StatementSession,
 };
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, TableMeta},
@@ -23,7 +24,7 @@ use crate::{
 };
 use contracts::rdb::{
     RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult,
-    RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+    RdbRow, RdbTxId, RdbValue,
 };
 
 pub(super) struct DmlTableCtx<'a> {
@@ -46,7 +47,7 @@ pub(super) struct ReplaceRowInput<'a> {
 impl RdbEngine {
     pub(super) async fn exec_insert(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         stmt: InsertStmt,
         params: &[RdbValue],
     ) -> RdbResult<RdbQueryResult> {
@@ -66,12 +67,13 @@ impl RdbEngine {
             indexes: &indexes,
         };
         let res = self.exec_insert_in_tx(session, &dctx, &stmt, params);
-        self.finalize_write_tx(tx_id, autocommit, cp, res).await
+        self.finalize_write_tx(session, tx_id, autocommit, cp, res)
+            .await
     }
 
     fn exec_insert_in_tx(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         dctx: &DmlTableCtx<'_>,
         stmt: &InsertStmt,
         params: &[RdbValue],
@@ -94,6 +96,7 @@ impl RdbEngine {
         let eval_cols = table_eval_columns(dctx.tbl, None);
 
         for raw_row in &stmt.rows {
+            session.check_timeout()?;
             if raw_row.len() != target_cols.len() {
                 return Err(RdbError::syntax(
                     "INSERT has more or fewer expressions than target columns",
@@ -244,7 +247,7 @@ impl RdbEngine {
 
     pub(super) async fn exec_update(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         stmt: UpdateStmt,
         params: &[RdbValue],
     ) -> RdbResult<RdbQueryResult> {
@@ -304,6 +307,7 @@ impl RdbEngine {
             let mut ret_rows = Vec::new();
 
             for (row_key, raw_bytes, old_vals) in rows {
+                session.check_timeout()?;
                 let erow = EvalRow {
                     columns: &eval_cols,
                     values: &old_vals,
@@ -360,12 +364,13 @@ impl RdbEngine {
                 tx_id: session.tx_id,
             })
         })();
-        self.finalize_write_tx(tx_id, autocommit, cp, res).await
+        self.finalize_write_tx(session, tx_id, autocommit, cp, res)
+            .await
     }
 
     pub(super) async fn exec_delete(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         stmt: DeleteStmt,
         params: &[RdbValue],
     ) -> RdbResult<RdbQueryResult> {
@@ -425,6 +430,7 @@ impl RdbEngine {
             let mut ret_rows = Vec::new();
 
             for (row_key, raw_bytes, old_vals) in rows {
+                session.check_timeout()?;
                 let pk_bytes = row_key[prefix.len()..].to_vec();
                 self.delete_row_in_tx(&dctx, &row_key, &pk_bytes, &raw_bytes, &old_vals)?;
                 affected += 1;
@@ -449,30 +455,16 @@ impl RdbEngine {
                 tx_id: session.tx_id,
             })
         })();
-        self.finalize_write_tx(tx_id, autocommit, cp, res).await
+        self.finalize_write_tx(session, tx_id, autocommit, cp, res)
+            .await
     }
 
     fn ensure_write_tx(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         db: &DatabaseMeta,
     ) -> RdbResult<(RdbTxId, bool)> {
-        if session.read_only {
-            return Err(RdbError::new(
-                RdbErrorCode::ReadOnlySqlTransaction,
-                "cannot execute write statement in a read-only transaction",
-            ));
-        }
         if let Some(tx_id) = session.tx_id {
-            self.tx_manager.with_tx_mut(tx_id, |tx| {
-                if tx.read_only {
-                    return Err(RdbError::new(
-                        RdbErrorCode::ReadOnlySqlTransaction,
-                        "cannot execute write statement in a read-only transaction",
-                    ));
-                }
-                Ok(())
-            })?;
             Ok((tx_id, false))
         } else {
             let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
@@ -510,11 +502,17 @@ impl RdbEngine {
 
     async fn finalize_write_tx(
         &self,
+        session: &StatementSession<'_>,
         tx_id: RdbTxId,
         autocommit: bool,
         cp: Option<crate::mvcc::StatementCheckpoint>,
         result: RdbResult<RdbQueryResult>,
     ) -> RdbResult<RdbQueryResult> {
+        // Check before publication, never report a timeout after a durable commit.
+        let result = result.and_then(|res| {
+            session.check_timeout()?;
+            Ok(res)
+        });
         match result {
             Ok(res) => {
                 if autocommit {
@@ -532,7 +530,10 @@ impl RdbEngine {
             Err(err) => {
                 if autocommit {
                     let _ = self.tx_manager.rollback(tx_id);
-                } else if let Some(checkpoint) = cp {
+                } else if err.code != RdbErrorCode::QueryCanceled
+                    && let Some(checkpoint) = cp
+                {
+                    // Cancellation aborts the entire transaction at the statement boundary.
                     let _ = self.tx_manager.restore_statement(tx_id, checkpoint);
                 }
                 Err(err)

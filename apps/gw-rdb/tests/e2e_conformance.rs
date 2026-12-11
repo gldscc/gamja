@@ -995,7 +995,7 @@ fn config_env_overrides_and_validation_rules() {
 
 #[tokio::test]
 async fn data_api_stateless_cross_pod_transaction_conformance() {
-    let stack = LiveRdbStack::start().await;
+    let stack = LiveRdbStack::start_with_shards(None, 4).await;
     let gw_b = stack.start_replica_gw().await;
     let pod_a_addr = stack.gw.data_api_addr();
     let pod_b_addr = gw_b.data_api_addr();
@@ -1170,6 +1170,76 @@ async fn data_api_stateless_cross_pod_transaction_conformance() {
     )
     .await;
     assert_eq!(st, 200);
+
+    // Engine-owned settings must follow the transactionId across stateless gateways.
+    let (st, _, readonly_begin) = send_rds_data_request(
+        &stack,
+        pod_a_addr,
+        "/BeginTransaction",
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "database": "crosspod"}),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{readonly_begin}");
+    let readonly = readonly_begin["transactionId"].as_str().unwrap();
+    for (addr, sql) in [
+        (pod_a_addr, "SET TRANSACTION READ ONLY"),
+        (pod_b_addr, "SET LOCAL statement_timeout = '1s'"),
+    ] {
+        let (st, _, response) = send_rds_data_request(
+            &stack, addr, "/Execute",
+            &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly, "sql": sql}),
+            &ak, &sk, None,
+        ).await;
+        assert_eq!(st, 200, "{sql}: {response}");
+    }
+    let (st, _, response) = send_rds_data_request(
+        &stack, pod_a_addr, "/Execute",
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly, "sql": "SHOW statement_timeout"}),
+        &ak, &sk, None,
+    ).await;
+    assert_eq!(st, 200, "{response}");
+    assert_eq!(response["records"][0][0]["stringValue"], "1000");
+    let (st, kind, response) = send_rds_data_request(
+        &stack, pod_b_addr, "/Execute",
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly, "sql": "DELETE FROM ledger"}),
+        &ak, &sk, None,
+    ).await;
+    assert_eq!(st, 400, "{response}");
+    assert_eq!(kind.as_deref(), Some("DatabaseErrorException"));
+    assert!(response.to_string().contains("25006"), "{response}");
+    let (st, _, response) = send_rds_data_request(
+        &stack,
+        pod_b_addr,
+        "/RollbackTransaction",
+        &json!({"resourceArn": resource_arn, "secretArn": secret_arn, "transactionId": readonly}),
+        &ak,
+        &sk,
+        None,
+    )
+    .await;
+    assert_eq!(st, 200, "{response}");
+    let read = cp_conn.simple_query("SELECT count(*) FROM ledger").await;
+    assert_eq!(read.rows, vec![vec![Some("3".into())]]);
+
+    // PG wire applies only the engine's validated connection setting; LOCAL is not
+    // leaked into the connection and a plain SET in a rolled-back transaction is discarded.
+    let res = cp_conn.simple_query("SET statement_timeout = '2s'; BEGIN; SET LOCAL statement_timeout = 0; SHOW statement_timeout").await;
+    assert_eq!(res.rows, vec![vec![Some("0".into())]], "{res:?}");
+    let res = cp_conn
+        .simple_query("ROLLBACK; SHOW statement_timeout")
+        .await;
+    assert_eq!(res.rows, vec![vec![Some("2000".into())]], "{res:?}");
+    let res = cp_conn
+        .simple_query("BEGIN; SET statement_timeout = '3s'; COMMIT; SHOW statement_timeout")
+        .await;
+    assert_eq!(res.rows, vec![vec![Some("3000".into())]], "{res:?}");
+    let res = cp_conn
+        .simple_query("BEGIN; SET statement_timeout = '4s'; ROLLBACK; SHOW statement_timeout")
+        .await;
+    assert_eq!(res.rows, vec![vec![Some("3000".into())]], "{res:?}");
 
     // Tampered transactionId MUST fail closed with 400 BadRequestException.
     let mut tampered = tx_token.clone();

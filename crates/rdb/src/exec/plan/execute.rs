@@ -5,7 +5,7 @@
 use super::{RdbAccessPlan, scan::TxScanTarget};
 use crate::{
     catalog::{DatabaseMeta, TableMeta},
-    exec::{RdbEngine, ScannedRow, table_eval_columns},
+    exec::{RdbEngine, ScannedRow, table_eval_columns, transaction::StatementSession},
     expr::{EvalContext, EvalRow, eval_expr, is_truthy},
     sql::ast::Expr,
     storage::{
@@ -16,9 +16,7 @@ use crate::{
 };
 use contracts::{
     branch::AsOfPoint,
-    rdb::{
-        RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbSessionContext, RdbTxId, RdbValue,
-    },
+    rdb::{RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbTxId, RdbValue},
 };
 use std::{collections::BTreeSet, ops::ControlFlow};
 
@@ -33,7 +31,7 @@ pub(crate) struct PlanExecSpec<'a> {
     pub(crate) filter: Option<&'a Expr>,
     pub(crate) skip_offset: usize,
     pub(crate) take_limit: Option<usize>,
-    pub(crate) session: &'a RdbSessionContext,
+    pub(crate) session: &'a StatementSession<'a>,
     pub(crate) params: &'a [RdbValue],
 }
 
@@ -118,6 +116,7 @@ impl<'a> RowAccumulator<'a> {
         raw: &[u8],
         slab: &dyn contracts::slab::SlabPort,
     ) -> RdbResult<ControlFlow<()>> {
+        self.spec.session.check_timeout()?;
         if self.reached_limit() {
             return Ok(ControlFlow::Break(()));
         }
@@ -174,6 +173,7 @@ impl RdbEngine {
         spec: &PlanExecSpec<'_>,
         outbox: &mut Vec<RdbOutboxMessage>,
     ) -> RdbResult<Vec<ScannedRow>> {
+        spec.session.check_timeout()?;
         if spec.take_limit == Some(0) {
             return Ok(Vec::new());
         }
@@ -262,6 +262,7 @@ impl RdbEngine {
                     pfx.push(0x00);
                     let mut seen_pks: BTreeSet<Vec<u8>> = BTreeSet::new();
                     self.visit_prefix_in_tx(&target, &pfx, page_size, |_ik, pk_bytes| {
+                        spec.session.check_timeout()?;
                         if !seen_pks.insert(pk_bytes.to_vec()) {
                             return Ok(ControlFlow::Continue(()));
                         }
@@ -302,6 +303,7 @@ impl RdbEngine {
                         page_size,
                     },
                     |_ik, pk_bytes| {
+                        spec.session.check_timeout()?;
                         if !seen_pks.insert(pk_bytes.to_vec()) {
                             return Ok(ControlFlow::Continue(()));
                         }
@@ -337,6 +339,7 @@ impl RdbEngine {
                     },
                 )? {
                     for (pk_bytes, _dist) in hits {
+                        spec.session.check_timeout()?;
                         let rk = table_row_key(spec.root_db_id, spec.tbl.table_oid, &pk_bytes);
                         if let Some(raw) = self.read_kv_in_tx(
                             spec.tx_id,

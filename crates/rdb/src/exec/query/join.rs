@@ -16,13 +16,11 @@ use crate::{
     sql::ast::{Expr, JoinClause, JoinKind},
     storage::keys::encode_order_key,
 };
-use contracts::rdb::{
-    RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbSessionContext, RdbValue,
-};
+use contracts::rdb::{RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbValue};
 use std::cmp::Ordering;
 
 pub(super) struct JoinEvalCtx<'a> {
-    pub(super) session: &'a RdbSessionContext,
+    pub(super) session: &'a crate::exec::transaction::StatementSession<'a>,
     pub(super) params: &'a [RdbValue],
     pub(super) region: &'a str,
     pub(super) max_query_bytes: usize,
@@ -80,6 +78,7 @@ impl RdbEngine {
         let mut out_rows = Vec::new();
         let mut used_bytes = 0usize;
         for lrow in &lhs.rows {
+            sctx.session.check_timeout()?;
             let mut any_match = false;
             if let Some(plan) = build_join_row_plan(&lookup, lrow) {
                 let matches = self.execute_access_plan(
@@ -100,6 +99,7 @@ impl RdbEngine {
                     outbox,
                 )?;
                 for (_, _, rrow) in matches {
+                    sctx.session.check_timeout()?;
                     let mut combined = lrow.clone();
                     combined.extend(rrow);
                     let matched = match join.on.as_ref() {
@@ -167,8 +167,10 @@ pub(super) fn apply_join(
     let mut rhs_matched = vec![false; rhs.rows.len()];
 
     for lrow in &lhs.rows {
+        jctx.session.check_timeout()?;
         let mut any_match = false;
         for (ri, rrow) in rhs.rows.iter().enumerate() {
+            jctx.session.check_timeout()?;
             let mut combined = lrow.clone();
             combined.extend(rrow.iter().cloned());
             let matched = match on {
@@ -212,6 +214,7 @@ pub(super) fn apply_join(
 
     if kind == JoinKind::Right {
         for (ri, rrow) in rhs.rows.iter().enumerate() {
+            jctx.session.check_timeout()?;
             if !rhs_matched[ri] {
                 let mut combined = vec![RdbValue::Null; lhs.columns.len()];
                 combined.extend(rrow.iter().cloned());

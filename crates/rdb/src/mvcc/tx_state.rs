@@ -82,6 +82,9 @@ pub struct BeginTxParams {
 #[derive(Clone, Debug)]
 struct SavepointFrame {
     name: String,
+    read_only: bool,
+    statement_timeout_ms: Option<u64>,
+    pending_session_timeout_ms: Option<u64>,
     writes: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     allocated_toast_len: usize,
     outbox: Vec<RdbOutboxMessage>,
@@ -111,6 +114,11 @@ pub struct TxState {
     pub branch: Option<String>,
     pub isolation: RdbIsolationLevel,
     pub read_only: bool,
+    pub(crate) statement_started: bool,
+    /// Effective transaction timeout override (LOCAL or SET), in milliseconds.
+    pub(crate) statement_timeout_ms: Option<u64>,
+    /// Non-LOCAL setting to publish to a stateful connection on successful COMMIT.
+    pub(crate) pending_session_timeout_ms: Option<u64>,
     pub start_seq: u64,
     pub last_activity_ms: u64,
     pub store: Arc<Store>,
@@ -141,6 +149,9 @@ impl TxState {
             branch: params.branch,
             isolation: params.isolation,
             read_only: params.read_only,
+            statement_started: false,
+            statement_timeout_ms: None,
+            pending_session_timeout_ms: None,
             start_seq,
             last_activity_ms: now_ms,
             store: params.store,
@@ -217,6 +228,9 @@ impl TxState {
     pub fn create_savepoint(&mut self, name: &str) {
         self.savepoints.push(SavepointFrame {
             name: name.to_ascii_lowercase(),
+            read_only: self.read_only,
+            statement_timeout_ms: self.statement_timeout_ms,
+            pending_session_timeout_ms: self.pending_session_timeout_ms,
             writes: self.writes.clone(),
             allocated_toast_len: self.allocated_toast.len(),
             outbox: self.outbox.clone(),
@@ -256,6 +270,9 @@ impl TxState {
         let frame = self.savepoints[pos].clone();
         self.allocated_toast
             .truncate_and_release(frame.allocated_toast_len);
+        self.read_only = frame.read_only;
+        self.statement_timeout_ms = frame.statement_timeout_ms;
+        self.pending_session_timeout_ms = frame.pending_session_timeout_ms;
         self.writes = frame.writes;
         self.outbox = frame.outbox;
         self.staged_vector_ops.truncate(frame.staged_vector_ops_len);

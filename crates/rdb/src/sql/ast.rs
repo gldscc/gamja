@@ -122,7 +122,9 @@ pub enum Statement {
     Set {
         name: String,
         value: String,
+        local: bool,
     },
+    SetTransactionReadOnly(bool),
     Show(String),
 }
 

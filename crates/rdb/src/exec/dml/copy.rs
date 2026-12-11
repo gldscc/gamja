@@ -1,18 +1,18 @@
 //! `COPY ... FROM STDIN` and bounded streaming `COPY ... TO STDOUT` execution.
 
 use crate::{
-    exec::RdbEngine,
+    exec::{RdbEngine, transaction::StatementSession},
     sql::ast::{Expr, InsertStmt},
 };
 use contracts::rdb::{
-    RdbCommandTag, RdbCopyOutResp, RdbError, RdbQueryResult, RdbResult, RdbSessionContext, RdbValue,
+    RdbCommandTag, RdbCopyOutResp, RdbError, RdbQueryResult, RdbResult, RdbValue,
 };
 use std::ops::ControlFlow;
 
 impl RdbEngine {
     pub(in crate::exec) async fn exec_copy_in(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         schema: Option<String>,
         table: String,
         columns: Option<Vec<String>>,
@@ -23,6 +23,7 @@ impl RdbEngine {
             .map_err(|_| RdbError::invalid_text_rep("COPY payload must be valid UTF-8"))?;
         let mut rows = Vec::new();
         for line in text.lines() {
+            session.check_timeout()?;
             if line.is_empty() || line == "\\." {
                 continue;
             }
@@ -53,7 +54,7 @@ impl RdbEngine {
 
     pub(in crate::exec) fn exec_copy_out(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         schema: Option<String>,
         table: String,
         columns: Option<Vec<String>>,
@@ -83,6 +84,7 @@ impl RdbEngine {
             &tbl,
             session.as_of,
             |_, vals| {
+                session.check_timeout()?;
                 let line: Vec<String> = col_indices
                     .iter()
                     .map(|&i| vals[i].to_pg_text().unwrap_or_else(|| "\\N".into()))
@@ -100,6 +102,7 @@ impl RdbEngine {
                 Ok(ControlFlow::Continue(()))
             },
         )?;
+        session.check_timeout()?;
         Ok(RdbCopyOutResp {
             payload: out,
             rows_exported,

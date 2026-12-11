@@ -23,7 +23,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use table::engine::TableEngine;
@@ -83,6 +86,8 @@ pub struct RefCountTrackingSlab {
     live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
     dead: Mutex<BTreeMap<u32, Bytes>>,
     next_off: Mutex<u32>,
+    delay_get_batch_ms: AtomicUsize,
+    delayed_batches: AtomicUsize,
 }
 
 impl RefCountTrackingSlab {
@@ -143,6 +148,14 @@ impl SlabPort for RefCountTrackingSlab {
     }
 
     fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+        let delay = self.delay_get_batch_ms.load(Ordering::Relaxed);
+        if delay > 0 {
+            self.delayed_batches.fetch_add(1, Ordering::Relaxed);
+            // Test-only synchronous SlabPort I/O stall: an async timer could not
+            // model a batch that is already blocked in the executor.
+            #[allow(clippy::disallowed_methods)]
+            std::thread::sleep(Duration::from_millis(delay as u64));
+        }
         ptrs.iter().map(|p| self.get(p)).collect()
     }
 
@@ -594,4 +607,479 @@ async fn wave18c_k4_rdb_drop_index_table_database_restart_failover_and_zero_resi
 
     // 6. Prove EXACT ZERO RESIDUAL across all K = 4 shards (`0` KV keys + `0` Slab refcounts/extents).
     assert_zero_residual_storage(&cluster.stores, &cluster.slab);
+}
+
+#[tokio::test]
+async fn d5a_read_only_and_primary_key_catalog() {
+    let cfg = RdbConfig::default();
+    let cluster = K4RdbCluster::new(cfg.clone());
+    let session = K4RdbCluster::session("postgres");
+    let engine = &cluster.engine;
+    for sql in [
+        "CREATE TABLE docs (id BIGSERIAL PRIMARY KEY, tag TEXT, body TEXT)",
+        "INSERT INTO docs (tag, body) VALUES ('keep', 'body')",
+        "CREATE TABLE composite (first INT, second INT, CONSTRAINT ordered_pk PRIMARY KEY (second, first))",
+        "CREATE TABLE without_pk (id INT)",
+    ] {
+        engine.execute_statement(&session, sql, &[]).await.unwrap();
+    }
+    let before = engine
+        .execute_statement(&session, "SELECT id, tag FROM docs", &[])
+        .await
+        .unwrap()
+        .rows;
+    for sql in [
+        "DELETE FROM docs",
+        "INSERT INTO docs (tag, body) VALUES ('forbidden', 'new')",
+        "UPDATE docs SET tag = 'forbidden'",
+        "CREATE TABLE forbidden (id INT PRIMARY KEY)",
+        "SELECT nextval('docs_id_seq')",
+        "SELECT pg_catalog.nextval('docs_id_seq')",
+        "SELECT * FROM docs FOR UPDATE",
+        "SELECT aws_sqs.send_message('queue', 'forbidden')",
+    ] {
+        let mut tx = session.clone();
+        tx.tx_id = engine
+            .execute_statement(&session, "BEGIN", &[])
+            .await
+            .unwrap()
+            .tx_id;
+        engine
+            .execute_statement(&tx, "SET TRANSACTION READ ONLY", &[])
+            .await
+            .unwrap();
+        let error = engine.execute_statement(&tx, sql, &[]).await.unwrap_err();
+        assert_eq!(error.code.sqlstate(), "25006", "{sql}");
+        engine
+            .execute_statement(&tx, "ROLLBACK", &[])
+            .await
+            .unwrap();
+        let fresh = engine
+            .begin_tx(&session, session.isolation, false)
+            .await
+            .unwrap();
+        let mut read = session.clone();
+        read.tx_id = Some(fresh.tx_id);
+        assert_eq!(
+            engine
+                .execute_statement(&read, "SELECT id, tag FROM docs", &[])
+                .await
+                .unwrap()
+                .rows,
+            before
+        );
+        engine.rollback_tx(&read, fresh.tx_id).await.unwrap();
+    }
+    assert!(
+        engine
+            .catalog()
+            .get_table(
+                engine
+                    .catalog()
+                    .require_database("default", "postgres")
+                    .unwrap()
+                    .db_id,
+                "public",
+                "forbidden"
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    for begin in ["BEGIN READ ONLY", "START TRANSACTION READ ONLY"] {
+        let mut tx = session.clone();
+        tx.tx_id = engine
+            .execute_statement(&session, begin, &[])
+            .await
+            .unwrap()
+            .tx_id;
+        // Nested BEGIN cannot silently replace a read-only transaction.
+        assert_eq!(
+            engine
+                .execute_statement(&tx, "BEGIN", &[])
+                .await
+                .unwrap()
+                .tx_id,
+            tx.tx_id
+        );
+        engine
+            .execute_statement(&tx, "SELECT * FROM docs", &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            engine
+                .execute_statement(&tx, "SET TRANSACTION READ WRITE", &[])
+                .await
+                .unwrap_err()
+                .code
+                .sqlstate(),
+            "25001"
+        );
+        assert_eq!(
+            engine
+                .execute_statement(&tx, "DELETE FROM docs", &[])
+                .await
+                .unwrap_err()
+                .code
+                .sqlstate(),
+            "25006"
+        );
+        engine
+            .execute_statement(&tx, "ROLLBACK", &[])
+            .await
+            .unwrap();
+    }
+    let mut tx = session.clone();
+    tx.tx_id = engine
+        .execute_statement(&session, "BEGIN READ ONLY", &[])
+        .await
+        .unwrap()
+        .tx_id;
+    engine
+        .execute_statement(&tx, "SET TRANSACTION READ WRITE", &[])
+        .await
+        .unwrap();
+    engine
+        .execute_statement(
+            &tx,
+            "INSERT INTO docs (tag, body) VALUES ('allowed', 'next')",
+            &[],
+        )
+        .await
+        .unwrap();
+    engine.execute_statement(&tx, "COMMIT", &[]).await.unwrap();
+    tx.tx_id = engine
+        .execute_statement(&session, "BEGIN", &[])
+        .await
+        .unwrap()
+        .tx_id;
+    engine
+        .execute_statement(&tx, "UPDATE docs SET tag = 'abort' WHERE id = 1", &[])
+        .await
+        .unwrap();
+    engine
+        .execute_statement(&tx, "SET TRANSACTION READ ONLY", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .execute_statement(&tx, "SET TRANSACTION READ WRITE", &[])
+            .await
+            .unwrap_err()
+            .code
+            .sqlstate(),
+        "25001"
+    );
+    engine
+        .execute_statement(&tx, "ROLLBACK", &[])
+        .await
+        .unwrap();
+    let rows = engine
+        .execute_statement(&session, "SELECT id FROM docs ORDER BY id", &[])
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        rows.into_iter().map(|row| row.values).collect::<Vec<_>>(),
+        vec![vec![RdbValue::Int8(1)], vec![RdbValue::Int8(2)],]
+    );
+
+    let cluster = cluster.restart(cfg.clone());
+    let follower = cluster.replicate_to_follower(cfg.clone()).restart(cfg);
+    for engine in [&cluster.engine, &follower.engine] {
+        let constraints = engine.execute_statement(&session,
+            "SELECT table_name, constraint_name FROM information_schema.table_constraints WHERE constraint_type = 'PRIMARY KEY' ORDER BY table_name",
+            &[]).await.unwrap().rows;
+        assert_eq!(
+            constraints
+                .into_iter()
+                .map(|row| row.values)
+                .collect::<Vec<_>>(),
+            vec![
+                vec![
+                    RdbValue::Text("composite".into()),
+                    RdbValue::Text("ordered_pk".into())
+                ],
+                vec![
+                    RdbValue::Text("docs".into()),
+                    RdbValue::Text("docs_pkey".into())
+                ],
+            ]
+        );
+        let keys = engine.execute_statement(&session,
+            "SELECT table_name, column_name, ordinal_position FROM information_schema.key_column_usage ORDER BY table_name, ordinal_position",
+            &[]).await.unwrap().rows;
+        assert_eq!(
+            keys.into_iter().map(|row| row.values).collect::<Vec<_>>(),
+            vec![
+                vec![
+                    RdbValue::Text("composite".into()),
+                    RdbValue::Text("second".into()),
+                    RdbValue::Int4(1)
+                ],
+                vec![
+                    RdbValue::Text("composite".into()),
+                    RdbValue::Text("first".into()),
+                    RdbValue::Int4(2)
+                ],
+                vec![
+                    RdbValue::Text("docs".into()),
+                    RdbValue::Text("id".into()),
+                    RdbValue::Int4(1)
+                ],
+            ]
+        );
+        for sql in [
+            "SELECT c.relname, p.conkey FROM pg_catalog.pg_constraint p JOIN pg_catalog.pg_class c ON p.conrelid = c.oid WHERE p.contype = 'p' ORDER BY c.relname",
+            "SELECT c.relname, p.indkey FROM pg_catalog.pg_index p JOIN pg_catalog.pg_class c ON p.indrelid = c.oid WHERE p.indisprimary ORDER BY c.relname",
+        ] {
+            let keys = engine
+                .execute_statement(&session, sql, &[])
+                .await
+                .unwrap()
+                .rows;
+            assert_eq!(
+                keys.into_iter().map(|row| row.values).collect::<Vec<_>>(),
+                vec![
+                    vec![
+                        RdbValue::Text("composite".into()),
+                        RdbValue::Array(vec![RdbValue::Int2(2), RdbValue::Int2(1)])
+                    ],
+                    vec![
+                        RdbValue::Text("docs".into()),
+                        RdbValue::Array(vec![RdbValue::Int2(1)])
+                    ],
+                ],
+                "{sql}"
+            );
+        }
+    }
+    drop(follower);
+    for table in ["docs", "composite", "without_pk"] {
+        cluster
+            .engine
+            .execute_statement(&session, &format!("DROP TABLE {table}"), &[])
+            .await
+            .unwrap();
+    }
+    assert_zero_residual_storage(&cluster.stores, &cluster.slab);
+}
+
+#[tokio::test]
+async fn d5a_timeout_aborts_transaction_at_row_boundary() {
+    let cfg = RdbConfig::default();
+    let cluster = K4RdbCluster::new(cfg.clone());
+    let session = K4RdbCluster::session("postgres");
+    let engine = &cluster.engine;
+    engine
+        .execute_statement(
+            &session,
+            "CREATE TABLE docs (id INT PRIMARY KEY, tag TEXT, body TEXT)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let body = RdbValue::Text(toast_payload("body", 6000));
+    for id in 1..=5 {
+        engine
+            .execute_statement(
+                &session,
+                "INSERT INTO docs VALUES ($1, 'keep', $2)",
+                &[RdbValue::Int4(id), body.clone()],
+            )
+            .await
+            .unwrap();
+    }
+    let counts = || {
+        cluster
+            .stores
+            .iter()
+            .map(|store| {
+                store
+                    .snapshot()
+                    .unwrap()
+                    .scan_prefix_iter(rdb::storage::keys::RDB_NS_PREFIX, volume::tree::MAX_SCAN)
+                    .count()
+            })
+            .collect::<Vec<_>>()
+    };
+    let kv_before = counts();
+    let refs_before = cluster.slab.live_refcounts();
+    let extents_before = cluster.slab.live_extents();
+    let mut tx = session.clone();
+    tx.tx_id = engine
+        .execute_statement(&session, "BEGIN", &[])
+        .await
+        .unwrap()
+        .tx_id;
+    // The full transaction (including work staged before the timed statement) must be aborted.
+    engine
+        .execute_statement(
+            &tx,
+            "INSERT INTO docs VALUES (99, 'abort', $1)",
+            std::slice::from_ref(&body),
+        )
+        .await
+        .unwrap();
+    assert!(cluster.slab.live_refcounts() > refs_before);
+    engine
+        .execute_statement(&tx, "SET statement_timeout = '2s'", &[])
+        .await
+        .unwrap();
+    engine
+        .execute_statement(&tx, "SAVEPOINT timeout_setting", &[])
+        .await
+        .unwrap();
+    engine
+        .execute_statement(&tx, "SET LOCAL statement_timeout = 0", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .execute_statement(&tx, "SHOW statement_timeout", &[])
+            .await
+            .unwrap()
+            .rows[0]
+            .values,
+        vec![RdbValue::Text("0".into())]
+    );
+    engine
+        .execute_statement(&tx, "ROLLBACK TO SAVEPOINT timeout_setting", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .execute_statement(&tx, "SHOW statement_timeout", &[])
+            .await
+            .unwrap()
+            .rows[0]
+            .values,
+        vec![RdbValue::Text("2000".into())]
+    );
+    engine
+        .execute_statement(&tx, "SET LOCAL statement_timeout = 100", &[])
+        .await
+        .unwrap();
+    for invalid in [
+        "SET LOCAL statement_timeout = -1",
+        "SET LOCAL statement_timeout = 'bogus'",
+        "SET LOCAL statement_timeout = 2147483648",
+    ] {
+        assert!(
+            engine.execute_statement(&tx, invalid, &[]).await.is_err(),
+            "{invalid}"
+        );
+    }
+    let shown = engine
+        .execute_statement(&tx, "SHOW statement_timeout", &[])
+        .await
+        .unwrap();
+    assert_eq!(shown.rows[0].values, vec![RdbValue::Text("100".into())]);
+    // A storage batch that takes longer than the SQL deadline may complete, but the next
+    // row must not be hydrated. This tests the cancellation boundary, not scheduler latency.
+    cluster
+        .slab
+        .delay_get_batch_ms
+        .store(110, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    let error = engine
+        .execute_statement(&tx, "SELECT * FROM docs", &[])
+        .await
+        .unwrap_err();
+    cluster.slab.delay_get_batch_ms.store(0, Ordering::Relaxed);
+    let batches = cluster.slab.delayed_batches.load(Ordering::Relaxed);
+    println!(
+        "100 ms timeout canceled at {:#?} after {batches} delayed row batch(es)",
+        started.elapsed()
+    );
+    assert_eq!(error.code.sqlstate(), "57014");
+    assert!(batches <= 1);
+    assert_eq!(counts(), kv_before);
+    assert_eq!(engine.tx_manager().active_tx_count(), 0);
+    assert_eq!(engine.tx_manager().active_lock_count(), 0);
+    assert_eq!(engine.tx_manager().active_unique_reservation_count(), 0);
+    assert_eq!(cluster.slab.live_refcounts(), refs_before);
+    assert_eq!(cluster.slab.live_extents(), extents_before);
+    engine
+        .execute_statement(&tx, "ROLLBACK", &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .execute_statement(&session, "SHOW statement_timeout", &[])
+            .await
+            .unwrap()
+            .rows[0]
+            .values,
+        vec![RdbValue::Text("0".into())]
+    );
+    let cluster = cluster.restart(cfg.clone());
+    assert_primary_to_follower_failover_parity(&cluster, &["postgres".into()], cfg).await;
+    let rows = cluster
+        .engine
+        .execute_statement(&session, "SELECT id FROM docs ORDER BY id", &[])
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 5);
+    cluster
+        .engine
+        .execute_statement(&session, "DROP TABLE docs", &[])
+        .await
+        .unwrap();
+    assert_zero_residual_storage(&cluster.stores, &cluster.slab);
+}
+
+// Manual benchmark, not a timing assertion in the fast test profile. For the paired
+// baseline, compile this same benchmark with only check_timeout temporarily elided.
+// Use CARGO_PROFILE_DEV_OPT_LEVEL=3 (the test-fast-sync dev dependency forbids release builds).
+#[tokio::test]
+#[ignore = "manual paired optimized full-scan benchmark"]
+async fn d5a_full_scan_timeout_unset_benchmark() {
+    let cluster = K4RdbCluster::new(RdbConfig::default());
+    let session = K4RdbCluster::session("postgres");
+    let engine = &cluster.engine;
+    engine
+        .execute_statement(
+            &session,
+            "CREATE TABLE scan_rows (id INT PRIMARY KEY, value INT)",
+            &[],
+        )
+        .await
+        .unwrap();
+    for start in (0..20_000).step_by(500) {
+        let values = (start..start + 500)
+            .map(|i| format!("({i},{i})"))
+            .collect::<Vec<_>>()
+            .join(",");
+        engine
+            .execute_statement(
+                &session,
+                &format!("INSERT INTO scan_rows VALUES {values}"),
+                &[],
+            )
+            .await
+            .unwrap();
+    }
+    let query = "SELECT id, value FROM scan_rows";
+    let mut samples = Vec::new();
+    for i in 0..55 {
+        let t0 = std::time::Instant::now();
+        let result = engine
+            .execute_statement(&session, query, &[])
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(result.rows.len(), 20_000);
+        std::hint::black_box(result);
+        if i >= 5 {
+            samples.push(elapsed.as_nanos());
+        }
+    }
+    samples.sort_unstable();
+    println!(
+        "full scan median: {} ns; {} samples, 20000 rows each",
+        samples[samples.len() / 2],
+        samples.len()
+    );
 }

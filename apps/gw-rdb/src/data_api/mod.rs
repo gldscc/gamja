@@ -20,7 +20,7 @@ use bytes::{Buf, Bytes};
 use contracts::{
     authz::parse_arn,
     iam_actions::rds_data as iam,
-    rdb::{RdbCommandTag, RdbIsolationLevel, RdbPort, RdbSessionContext},
+    rdb::{RdbCommandTag, RdbPort, RdbSessionContext},
 };
 use error::{DataApiError, body_collect_error_response, to_http_error};
 use gateway_kit::http::BodyByteBudget;
@@ -417,7 +417,7 @@ impl RdsDataApiApp {
         let resp = tokio::time::timeout(
             self.request_timeout,
             self.backend
-                .begin_tx(&session, RdbIsolationLevel::ReadCommitted, false),
+                .begin_tx(&session, session.isolation, session.read_only),
         )
         .await
         .map_err(|_| DataApiError::timeout("BeginTransaction timed out"))?

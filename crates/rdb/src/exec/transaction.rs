@@ -1,0 +1,303 @@
+//! Transaction-scoped SQL mode and per-statement cooperative cancellation.
+
+use super::{RdbEngine, empty_result};
+use crate::sql::Statement;
+use contracts::rdb::{
+    RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult,
+    RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+};
+use std::{
+    borrow::Cow,
+    ops::Deref,
+    time::{Duration, Instant},
+};
+
+const STATEMENT_TIMEOUT: &str = "statement_timeout";
+
+/// One deadline shared by all executor loops, including CTEs and nested joins.
+/// An unset timeout never reads the clock or allocates a timer.
+pub(crate) struct StatementSession<'a> {
+    context: Cow<'a, RdbSessionContext>,
+    timeout_ms: u64,
+    deadline: Option<Instant>,
+}
+
+impl Deref for StatementSession<'_> {
+    type Target = RdbSessionContext;
+
+    fn deref(&self) -> &Self::Target {
+        &self.context
+    }
+}
+
+impl StatementSession<'_> {
+    #[inline]
+    pub(crate) fn check_timeout(&self) -> RdbResult<()> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(RdbError::new(
+                RdbErrorCode::QueryCanceled,
+                "canceling statement due to statement timeout",
+            ));
+        }
+        Ok(())
+    }
+
+    fn timeout_ms(&self) -> u64 {
+        self.timeout_ms
+    }
+}
+
+/// PostgreSQL accepts milliseconds by default or a time-unit string.
+fn parse_timeout_ms(value: &str) -> RdbResult<u64> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("default") {
+        return Ok(0);
+    }
+    let split = value
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(value.len());
+    let (number, unit) = value.split_at(split);
+    let factor = match unit.trim() {
+        "" | "ms" => 1.0,
+        "us" => 0.001,
+        "s" => 1000.0,
+        "min" => 60_000.0,
+        "h" => 3_600_000.0,
+        "d" => 86_400_000.0,
+        _ => return Err(RdbError::invalid_text_rep("invalid statement_timeout unit")),
+    };
+    let ms = number
+        .parse::<f64>()
+        .map_err(|_| RdbError::invalid_text_rep("invalid statement_timeout value"))?
+        * factor;
+    let ms = ms.round();
+    if !(0.0..=f64::from(i32::MAX)).contains(&ms) {
+        return Err(RdbError::invalid_text_rep(
+            "statement_timeout is outside the supported range",
+        ));
+    }
+    Ok(ms as u64)
+}
+
+impl RdbEngine {
+    pub(super) fn statement_session<'a>(
+        &self,
+        session: &'a RdbSessionContext,
+        write: bool,
+        starts_query: bool,
+    ) -> RdbResult<StatementSession<'a>> {
+        let (read_only, timeout) = if let Some(tx_id) = session.tx_id {
+            self.tx_manager.with_tx_mut(tx_id, |tx| {
+                let read_only = session.read_only || tx.read_only;
+                if write && read_only {
+                    return Err(RdbError::read_only_transaction());
+                }
+                tx.statement_started |= starts_query;
+                Ok((read_only, tx.statement_timeout_ms))
+            })?
+        } else {
+            (session.read_only, None)
+        };
+        if write && read_only {
+            return Err(RdbError::read_only_transaction());
+        }
+        let timeout_ms = match timeout {
+            Some(ms) => ms,
+            None => session
+                .params
+                .get(STATEMENT_TIMEOUT)
+                .map(|v| parse_timeout_ms(v))
+                .transpose()?
+                .unwrap_or(0),
+        };
+        let context = if read_only == session.read_only {
+            Cow::Borrowed(session)
+        } else {
+            let mut context = session.clone();
+            context.read_only = read_only;
+            Cow::Owned(context)
+        };
+        let deadline =
+            (timeout_ms != 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
+        Ok(StatementSession {
+            context,
+            timeout_ms,
+            deadline,
+        })
+    }
+
+    pub(super) fn set_transaction_mode(
+        &self,
+        session: &RdbSessionContext,
+        read_only: bool,
+    ) -> RdbResult<RdbQueryResult> {
+        let Some(tx_id) = session.tx_id else {
+            return Ok(empty_result(RdbCommandTag::SetTransaction, None));
+        };
+        if !read_only && session.read_only {
+            return Err(RdbError::read_only_transaction());
+        }
+        let requires_pin = self.tx_manager.with_tx_mut(tx_id, |tx| {
+            if read_only || !tx.read_only {
+                tx.read_only = read_only;
+                return Ok(false);
+            }
+            if tx.statement_started {
+                return Err(RdbError::new(
+                    RdbErrorCode::ActiveSqlTransaction,
+                    "transaction read-write mode must be set before any query",
+                ));
+            }
+            Ok(true)
+        })?;
+        if requires_pin {
+            // An initially read-only transaction did not pin its database route.
+            // Resolve the canonical write route outside the transaction-manager lock.
+            let db = self
+                .catalog
+                .require_database(&session.cluster, &session.database)?;
+            let store = self.pin_store_for_database(db.parent_db_id.unwrap_or(db.db_id))?;
+            self.tx_manager.with_tx_mut(tx_id, |tx| {
+                if tx.store.id() != store.id() {
+                    return Err(RdbError::serialization_failure(
+                        "database shard route changed while enabling read-write transaction",
+                    ));
+                }
+                if tx.statement_started {
+                    return Err(RdbError::new(
+                        RdbErrorCode::ActiveSqlTransaction,
+                        "transaction read-write mode must be set before any query",
+                    ));
+                }
+                tx.read_only = false;
+                Ok(())
+            })?;
+        }
+        Ok(empty_result(RdbCommandTag::SetTransaction, Some(tx_id)))
+    }
+
+    pub(super) fn set_statement_timeout(
+        &self,
+        session: &RdbSessionContext,
+        value: &str,
+        local: bool,
+    ) -> RdbResult<RdbQueryResult> {
+        let ms = parse_timeout_ms(value)?;
+        let mut session_update = None;
+        if let Some(tx_id) = session.tx_id {
+            self.tx_manager.with_tx_mut(tx_id, |tx| {
+                tx.statement_timeout_ms = Some(ms);
+                if !local {
+                    tx.pending_session_timeout_ms = Some(ms);
+                }
+                Ok(())
+            })?;
+        } else if !local {
+            session_update = Some(ms);
+        }
+        Ok(empty_result(
+            RdbCommandTag::SetStatementTimeout(session_update),
+            session.tx_id,
+        ))
+    }
+
+    pub(super) fn abort_on_timeout<T>(
+        &self,
+        tx_id: Option<RdbTxId>,
+        result: RdbResult<T>,
+    ) -> RdbResult<T> {
+        if result
+            .as_ref()
+            .is_err_and(|e| e.code == RdbErrorCode::QueryCanceled)
+            && let Some(tx_id) = tx_id
+        {
+            self.tx_manager.rollback(tx_id)?;
+        }
+        result
+    }
+
+    pub(super) async fn execute_data_statement(
+        &self,
+        session: &RdbSessionContext,
+        stmt: Statement,
+        params: &[RdbValue],
+    ) -> RdbResult<RdbQueryResult> {
+        let write = !matches!(
+            stmt,
+            Statement::Select(_)
+                | Statement::Show(_)
+                | Statement::Explain(_)
+                | Statement::Copy {
+                    from_stdin: false,
+                    ..
+                }
+        );
+        let ctx = self.statement_session(session, write, !matches!(stmt, Statement::Show(_)))?;
+        let result = self.execute_with_deadline(&ctx, stmt, params).await;
+        self.abort_on_timeout(session.tx_id, result)
+    }
+
+    async fn execute_with_deadline(
+        &self,
+        session: &StatementSession<'_>,
+        stmt: Statement,
+        params: &[RdbValue],
+    ) -> RdbResult<RdbQueryResult> {
+        session.check_timeout()?;
+        match stmt {
+            Statement::Insert(ins) => self.exec_insert(session, ins, params).await,
+            Statement::Update(upd) => self.exec_update(session, upd, params).await,
+            Statement::Delete(del) => self.exec_delete(session, del, params).await,
+            Statement::Select(sel) => self.exec_select(session, *sel, params).await,
+            Statement::Explain(inner) => {
+                let plan_line = self.explain_statement(session, &inner, params)?;
+                Ok(RdbQueryResult {
+                    columns: vec![RdbColumnMeta::simple(
+                        "QUERY PLAN",
+                        RdbColumnType::Text,
+                        false,
+                    )],
+                    rows: vec![RdbRow {
+                        values: vec![RdbValue::Text(plan_line)],
+                    }],
+                    command_tag: RdbCommandTag::Explain,
+                    rows_affected: 1,
+                    tx_id: session.tx_id,
+                })
+            }
+            Statement::Show(name) => {
+                let val = match name.to_ascii_lowercase().as_str() {
+                    "server_version" => "16.4".into(),
+                    "server_encoding" | "client_encoding" => "UTF8".into(),
+                    "standard_conforming_strings" => "on".into(),
+                    "timezone" => "UTC".into(),
+                    "transaction_isolation" => session.isolation.as_str().to_owned(),
+                    "search_path" => session.search_path.join(", "),
+                    "statement_timeout" => session.timeout_ms().to_string(),
+                    "transaction_read_only" => if session.read_only { "on" } else { "off" }.into(),
+                    other => session
+                        .params
+                        .get(other)
+                        .cloned()
+                        .unwrap_or_else(|| "default".into()),
+                };
+                Ok(RdbQueryResult {
+                    columns: vec![RdbColumnMeta::simple(&name, RdbColumnType::Text, false)],
+                    rows: vec![RdbRow {
+                        values: vec![RdbValue::Text(val)],
+                    }],
+                    command_tag: RdbCommandTag::Show,
+                    rows_affected: 1,
+                    tx_id: session.tx_id,
+                })
+            }
+            Statement::Copy { .. } => Err(RdbError::feature_not_supported(
+                "use RdbPort::copy_in or copy_out for COPY statements",
+            )),
+            ddl_stmt => self.exec_ddl(session, ddl_stmt),
+        }
+    }
+}

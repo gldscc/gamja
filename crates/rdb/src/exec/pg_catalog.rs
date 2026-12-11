@@ -1,7 +1,7 @@
 //! PostgreSQL `pg_catalog.*` and `information_schema.*` virtual introspection tables
 //! supporting `psql`, `sqlx`, `Prisma`, `Drizzle`, `JDBC`, `psycopg3`, and `DBeaver`.
 
-use crate::catalog::{DatabaseMeta, RdbCatalog};
+use crate::catalog::{DatabaseMeta, RdbCatalog, TableConstraint, TableMeta};
 use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbResult, RdbRow, RdbValue};
 
 /// Virtual table scan result `(column_metas, rows)`.
@@ -30,6 +30,7 @@ pub fn scan_virtual_table(
             "pg_attribute" => return Ok(Some(build_pg_attribute(catalog, db)?)),
             "pg_type" => return Ok(Some(build_pg_type())),
             "pg_index" => return Ok(Some(build_pg_index(catalog, db)?)),
+            "pg_constraint" => return Ok(Some(build_pg_constraint(catalog, db)?)),
             "pg_database" => return Ok(Some(build_pg_database(catalog, cluster_id)?)),
             "pg_roles" => return Ok(Some(build_pg_roles(catalog, cluster_id)?)),
             "pg_extension" => return Ok(Some(build_pg_extension(db))),
@@ -42,6 +43,8 @@ pub fn scan_virtual_table(
             "tables" => return Ok(Some(build_info_tables(catalog, db)?)),
             "columns" => return Ok(Some(build_info_columns(catalog, db)?)),
             "schemata" => return Ok(Some(build_info_schemata(catalog, db)?)),
+            "table_constraints" => return Ok(Some(build_info_primary_keys(catalog, db, false)?)),
+            "key_column_usage" => return Ok(Some(build_info_primary_keys(catalog, db, true)?)),
             _ => {}
         }
     }
@@ -193,6 +196,59 @@ fn build_pg_type() -> VirtualTableData {
     }
 }
 
+/// The clustered primary index is the table keyspace itself, not a separately
+/// stored secondary index. Its identity and ordered columns come from TableMeta.
+struct PrimaryKey<'a> {
+    table: &'a TableMeta,
+    name: String,
+}
+
+impl<'a> PrimaryKey<'a> {
+    fn of(table: &'a TableMeta) -> Option<Self> {
+        if table.primary_key_cols.is_empty() {
+            return None;
+        }
+        let name = table
+            .constraints
+            .iter()
+            .find_map(|c| match c {
+                TableConstraint::PrimaryKey { name, .. } if !name.is_empty() => Some(name.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| format!("{}_pkey", table.name));
+        Some(Self { table, name })
+    }
+
+    fn oid(&self) -> RdbValue {
+        RdbValue::Int4(self.table.table_oid as i32)
+    }
+
+    fn key_numbers(&self) -> RdbValue {
+        RdbValue::Array(
+            self.table
+                .primary_key_cols
+                .iter()
+                .map(|&i| RdbValue::Int2((i + 1) as i16))
+                .collect(),
+        )
+    }
+
+    fn info_identity(&self, db: &DatabaseMeta) -> Vec<RdbValue> {
+        vec![
+            RdbValue::Text(db.name.clone()),
+            RdbValue::Text(self.table.schema_name.clone()),
+            RdbValue::Text(self.name.clone()),
+            RdbValue::Text(db.name.clone()),
+            RdbValue::Text(self.table.schema_name.clone()),
+            RdbValue::Text(self.table.name.clone()),
+        ]
+    }
+}
+
+fn key_type() -> RdbColumnType {
+    RdbColumnType::Array(Box::new(RdbColumnType::Int2))
+}
+
 fn build_pg_index(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualTableData> {
     let cols = vec![
         col("indexrelid", RdbColumnType::Int4),
@@ -200,8 +256,12 @@ fn build_pg_index(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualT
         col("indisunique", RdbColumnType::Bool),
         col("indisprimary", RdbColumnType::Bool),
         col("indisvalid", RdbColumnType::Bool),
+        col("indkey", key_type()),
     ];
-    let rows = catalog
+    let tables = catalog.list_tables(db.db_id)?;
+    let by_oid: std::collections::BTreeMap<_, _> =
+        tables.iter().map(|t| (t.table_oid, t)).collect();
+    let mut rows = catalog
         .list_indexes(db.db_id)?
         .into_iter()
         .map(|ix| RdbRow {
@@ -211,9 +271,113 @@ fn build_pg_index(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualT
                 RdbValue::Bool(ix.unique),
                 RdbValue::Bool(false),
                 RdbValue::Bool(true),
+                RdbValue::Array(
+                    ix.columns
+                        .iter()
+                        .map(|name| {
+                            let n = by_oid
+                                .get(&ix.table_oid)
+                                .and_then(|t| t.column_index(name))
+                                .map_or(0, |i| i + 1);
+                            RdbValue::Int2(n as i16)
+                        })
+                        .collect(),
+                ),
+            ],
+        })
+        .collect::<Vec<_>>();
+    rows.extend(tables.iter().filter_map(PrimaryKey::of).map(|pk| RdbRow {
+        values: vec![
+            pk.oid(),
+            pk.oid(),
+            RdbValue::Bool(true),
+            RdbValue::Bool(true),
+            RdbValue::Bool(true),
+            pk.key_numbers(),
+        ],
+    }));
+    Ok(VirtualTableData {
+        columns: cols,
+        rows,
+    })
+}
+
+fn build_pg_constraint(catalog: &RdbCatalog, db: &DatabaseMeta) -> RdbResult<VirtualTableData> {
+    let cols = vec![
+        col("oid", RdbColumnType::Int4),
+        col("conname", RdbColumnType::Text),
+        col("contype", RdbColumnType::Text),
+        col("conrelid", RdbColumnType::Int4),
+        col("conindid", RdbColumnType::Int4),
+        col("conkey", key_type()),
+    ];
+    let tables = catalog.list_tables(db.db_id)?;
+    let rows = tables
+        .iter()
+        .filter_map(PrimaryKey::of)
+        .map(|pk| RdbRow {
+            values: vec![
+                pk.oid(),
+                RdbValue::Text(pk.name.clone()),
+                RdbValue::Text("p".into()),
+                pk.oid(),
+                pk.oid(),
+                pk.key_numbers(),
             ],
         })
         .collect();
+    Ok(VirtualTableData {
+        columns: cols,
+        rows,
+    })
+}
+
+/// Both information_schema projections share the same constraint identity.
+fn build_info_primary_keys(
+    catalog: &RdbCatalog,
+    db: &DatabaseMeta,
+    key_columns: bool,
+) -> RdbResult<VirtualTableData> {
+    let mut cols = vec![
+        col("constraint_catalog", RdbColumnType::Text),
+        col("constraint_schema", RdbColumnType::Text),
+        col("constraint_name", RdbColumnType::Text),
+        col("table_catalog", RdbColumnType::Text),
+        col("table_schema", RdbColumnType::Text),
+        col("table_name", RdbColumnType::Text),
+    ];
+    if key_columns {
+        cols.push(col("column_name", RdbColumnType::Text));
+        cols.push(col("ordinal_position", RdbColumnType::Int4));
+        cols.push(col("position_in_unique_constraint", RdbColumnType::Int4));
+    } else {
+        cols.push(col("constraint_type", RdbColumnType::Text));
+    }
+    let tables = catalog.list_tables(db.db_id)?;
+    let mut rows = Vec::new();
+    for pk in tables.iter().filter_map(PrimaryKey::of) {
+        let identity = pk.info_identity(db);
+        if key_columns {
+            for (pos, &index) in pk.table.primary_key_cols.iter().enumerate() {
+                let column = pk.table.columns.get(index).ok_or_else(|| {
+                    contracts::rdb::RdbError::internal(
+                        "primary key column missing from table metadata",
+                    )
+                })?;
+                let mut values = identity.clone();
+                values.extend([
+                    RdbValue::Text(column.name.clone()),
+                    RdbValue::Int4((pos + 1) as i32),
+                    RdbValue::Null,
+                ]);
+                rows.push(RdbRow { values });
+            }
+        } else {
+            let mut values = identity;
+            values.push(RdbValue::Text("PRIMARY KEY".into()));
+            rows.push(RdbRow { values });
+        }
+    }
     Ok(VirtualTableData {
         columns: cols,
         rows,

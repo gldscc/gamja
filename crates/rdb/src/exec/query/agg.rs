@@ -9,9 +9,7 @@ use crate::{
     },
     sql::ast::{Expr, SelectItem, SelectStmt},
 };
-use contracts::rdb::{
-    RdbColumnMeta, RdbColumnType, RdbOutboxMessage, RdbResult, RdbSessionContext, RdbValue,
-};
+use contracts::rdb::{RdbColumnMeta, RdbColumnType, RdbOutboxMessage, RdbResult, RdbValue};
 use std::cmp::Ordering;
 
 pub(super) type SortCarrier = Option<(Vec<(Option<String>, String)>, Vec<Vec<RdbValue>>)>;
@@ -19,7 +17,7 @@ pub(super) type SortCarrier = Option<(Vec<(Option<String>, String)>, Vec<Vec<Rdb
 pub(super) fn eval_plain_select(
     stmt: &SelectStmt,
     rel: &MaterializedRelation,
-    session: &RdbSessionContext,
+    session: &crate::exec::transaction::StatementSession<'_>,
     params: &[RdbValue],
     region: &str,
     outbox: &mut Vec<RdbOutboxMessage>,
@@ -50,6 +48,7 @@ pub(super) fn eval_plain_select(
     }
 
     for row in &rel.rows {
+        session.check_timeout()?;
         let erow = EvalRow {
             columns: &rel.columns,
             values: row,
@@ -103,13 +102,14 @@ pub(super) fn eval_plain_select(
 pub(super) fn eval_grouped_select(
     stmt: &SelectStmt,
     rel: &MaterializedRelation,
-    session: &RdbSessionContext,
+    session: &crate::exec::transaction::StatementSession<'_>,
     params: &[RdbValue],
     region: &str,
     outbox: &mut Vec<RdbOutboxMessage>,
 ) -> RdbResult<(Vec<RdbColumnMeta>, Vec<Vec<RdbValue>>, SortCarrier)> {
     let mut groups: Vec<(Vec<RdbValue>, Vec<&Vec<RdbValue>>)> = Vec::new();
     for row in &rel.rows {
+        session.check_timeout()?;
         let erow = EvalRow {
             columns: &rel.columns,
             values: row,
@@ -150,6 +150,7 @@ pub(super) fn eval_grouped_select(
 
     let mut out_rows = Vec::new();
     for (_, group_rows) in &groups {
+        session.check_timeout()?;
         if let Some(having) = &stmt.having {
             let hv = eval_agg_expr(
                 having,
@@ -194,7 +195,7 @@ fn eval_agg_expr(
     expr: &Expr,
     columns: &[(Option<String>, String)],
     group_rows: &[&Vec<RdbValue>],
-    session: &RdbSessionContext,
+    session: &crate::exec::transaction::StatementSession<'_>,
     params: &[RdbValue],
     region: &str,
     outbox: &mut Vec<RdbOutboxMessage>,
@@ -215,6 +216,7 @@ fn eval_agg_expr(
                 let mut seen: Vec<RdbValue> = Vec::new();
                 let mut cnt = 0i64;
                 for row in group_rows {
+                    session.check_timeout()?;
                     let erow = EvalRow {
                         columns,
                         values: row,
@@ -245,6 +247,7 @@ fn eval_agg_expr(
                 let mut all_int = true;
                 let mut cnt = 0u64;
                 for row in group_rows {
+                    session.check_timeout()?;
                     let erow = EvalRow {
                         columns,
                         values: row,
@@ -289,6 +292,7 @@ fn eval_agg_expr(
                 let is_max = name.eq_ignore_ascii_case("max");
                 let mut best: Option<RdbValue> = None;
                 for row in group_rows {
+                    session.check_timeout()?;
                     let erow = EvalRow {
                         columns,
                         values: row,

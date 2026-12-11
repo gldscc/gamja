@@ -12,6 +12,7 @@ use super::{
     pg_catalog::scan_virtual_table,
     plan::{PlanExecSpec, PlanRequest, plan_table_access},
     table_eval_columns,
+    transaction::StatementSession,
 };
 use crate::{
     catalog::DatabaseMeta,
@@ -42,7 +43,7 @@ pub(super) struct MaterializedRelation {
 }
 
 pub(super) struct SelectExecCtx<'a> {
-    pub(super) session: &'a RdbSessionContext,
+    pub(super) session: &'a StatementSession<'a>,
     pub(super) db: &'a DatabaseMeta,
     pub(super) stmt: &'a SelectStmt,
     pub(super) params: &'a [RdbValue],
@@ -66,14 +67,22 @@ struct TableScanOutcome {
 impl RdbEngine {
     pub(super) async fn exec_select(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         stmt: SelectStmt,
         params: &[RdbValue],
     ) -> RdbResult<RdbQueryResult> {
+        let mut outbox_collected = Vec::new();
         let mut ctes: BTreeMap<String, MaterializedRelation> = BTreeMap::new();
         for cte in &stmt.ctes {
-            let res =
-                Box::pin(self.exec_select_with_ctes(session, &cte.query, params, &ctes)).await?;
+            session.check_timeout()?;
+            let res = Box::pin(self.exec_select_with_ctes(
+                session,
+                &cte.query,
+                params,
+                &ctes,
+                &mut outbox_collected,
+            ))
+            .await?;
             let cols: Vec<(Option<String>, String)> = res
                 .columns
                 .iter()
@@ -93,23 +102,42 @@ impl RdbEngine {
                 },
             );
         }
-        self.exec_select_with_ctes(session, &stmt, params, &ctes)
-            .await
+        let result = self
+            .exec_select_with_ctes(session, &stmt, params, &ctes, &mut outbox_collected)
+            .await?;
+        session.check_timeout()?;
+        if !outbox_collected.is_empty() {
+            if let Some(tx_id) = session.tx_id {
+                self.stage_outbox_in_tx(tx_id, outbox_collected)?;
+            } else {
+                let delivery = self.outbox.as_ref().ok_or_else(|| {
+                    RdbError::feature_not_supported("aws_sqs extension requires SqsPort wiring")
+                })?;
+                for msg in &outbox_collected {
+                    delivery.send_autocommit(msg).await?;
+                }
+            }
+        }
+        Ok(result)
     }
 
     async fn exec_select_with_ctes(
         &self,
-        session: &RdbSessionContext,
+        session: &StatementSession<'_>,
         stmt: &SelectStmt,
         params: &[RdbValue],
         ctes: &BTreeMap<String, MaterializedRelation>,
+        outbox_collected: &mut Vec<RdbOutboxMessage>,
     ) -> RdbResult<RdbQueryResult> {
+        session.check_timeout()?;
+        if session.read_only && stmt.lock_mode.is_some() {
+            return Err(RdbError::read_only_transaction());
+        }
         self.catalog.ensure_bootstrap(&session.cluster)?;
         let db = self
             .catalog
             .require_database(&session.cluster, &session.database)?;
 
-        let mut outbox_collected: Vec<RdbOutboxMessage> = Vec::new();
         let has_aggs = !stmt.group_by.is_empty()
             || stmt.projection.iter().any(select_item_has_agg)
             || stmt.having.as_ref().is_some_and(expr_has_agg);
@@ -163,16 +191,14 @@ impl RdbEngine {
                     && stmt.selection.is_none()
                     && session.tx_id.is_none(),
             };
-            let outcome =
-                self.scan_table_ref(&sctx, base_ref, &base_opts, &mut outbox_collected)?;
+            let outcome = self.scan_table_ref(&sctx, base_ref, &base_opts, outbox_collected)?;
             filter_applied = outcome.filter_applied;
             offset_limit_applied = outcome.offset_limit_applied;
             let mut cur = outcome.rel;
 
             for join in &stmt.joins {
-                if let Some(joined) =
-                    self.try_indexed_join(&cur, join, &sctx, &mut outbox_collected)?
-                {
+                session.check_timeout()?;
+                if let Some(joined) = self.try_indexed_join(&cur, join, &sctx, outbox_collected)? {
                     cur = joined;
                     continue;
                 }
@@ -184,14 +210,14 @@ impl RdbEngine {
                     allow_vector_topk: false,
                 };
                 let rhs = self
-                    .scan_table_ref(&sctx, &join.table, &rhs_opts, &mut outbox_collected)?
+                    .scan_table_ref(&sctx, &join.table, &rhs_opts, outbox_collected)?
                     .rel;
                 let mut jctx = JoinEvalCtx {
                     session,
                     params,
                     region: &self.config.region,
                     max_query_bytes: self.config.max_query_bytes,
-                    outbox: &mut outbox_collected,
+                    outbox: outbox_collected,
                 };
                 cur = apply_join(cur, rhs, join.kind, join.on.as_ref(), &mut jctx)?;
             }
@@ -203,6 +229,7 @@ impl RdbEngine {
             let mut filtered_rows = Vec::with_capacity(rel.rows.len());
             let mut filtered_keys = Vec::with_capacity(rel.row_keys.len());
             for (row, rk) in rel.rows.into_iter().zip(rel.row_keys) {
+                session.check_timeout()?;
                 let erow = EvalRow {
                     columns: &rel.columns,
                     values: &row,
@@ -211,7 +238,7 @@ impl RdbEngine {
                     session,
                     params,
                     region: &self.config.region,
-                    outbox: &mut outbox_collected,
+                    outbox: outbox_collected,
                 };
                 if is_truthy(&eval_expr(pred, &erow, &mut ctx)?) {
                     filtered_rows.push(row);
@@ -227,6 +254,7 @@ impl RdbEngine {
             && let Some(tx_id) = session.tx_id
         {
             for rk in rel.row_keys.iter().flatten() {
+                session.check_timeout()?;
                 self.tx_manager.acquire_row_lock(tx_id, rk, mode)?;
             }
         }
@@ -239,7 +267,7 @@ impl RdbEngine {
                 session,
                 params,
                 &self.config.region,
-                &mut outbox_collected,
+                outbox_collected,
             )?
         } else {
             eval_plain_select(
@@ -248,23 +276,9 @@ impl RdbEngine {
                 session,
                 params,
                 &self.config.region,
-                &mut outbox_collected,
+                outbox_collected,
             )?
         };
-
-        // 5. Stage or immediately dispatch any `aws_sqs.send_message(...)` outbox entries.
-        if !outbox_collected.is_empty() {
-            if let Some(tx_id) = session.tx_id {
-                self.stage_outbox_in_tx(tx_id, outbox_collected)?;
-            } else {
-                let delivery = self.outbox.as_ref().ok_or_else(|| {
-                    RdbError::feature_not_supported("aws_sqs extension requires SqsPort wiring")
-                })?;
-                for msg in &outbox_collected {
-                    delivery.send_autocommit(msg).await?;
-                }
-            }
-        }
 
         // 6. ORDER BY
         if !stmt.order_by.is_empty() {
@@ -272,6 +286,7 @@ impl RdbEngine {
             let out_col_names: Vec<(Option<String>, String)> =
                 proj_cols.iter().map(|c| (None, c.name.clone())).collect();
             for (idx, row) in proj_rows.iter().enumerate() {
+                session.check_timeout()?;
                 let mut combined_cols = sort_rows
                     .as_ref()
                     .map_or_else(|| out_col_names.clone(), |(sc, _)| sc.clone());
@@ -339,6 +354,7 @@ impl RdbEngine {
         if stmt.distinct {
             let mut deduped: Vec<Vec<RdbValue>> = Vec::with_capacity(proj_rows.len());
             for row in proj_rows {
+                session.check_timeout()?;
                 if !deduped.contains(&row) {
                     deduped.push(row);
                 }
@@ -364,6 +380,7 @@ impl RdbEngine {
             }
         }
 
+        session.check_timeout()?;
         let count = proj_rows.len() as u64;
         let rows = proj_rows
             .into_iter()
@@ -479,6 +496,7 @@ impl RdbEngine {
         let mut row_keys = Vec::with_capacity(scanned.len());
         let mut rows = Vec::with_capacity(scanned.len());
         for (rk, _, vals) in scanned {
+            sctx.session.check_timeout()?;
             row_keys.push(Some(rk));
             rows.push(vals);
         }

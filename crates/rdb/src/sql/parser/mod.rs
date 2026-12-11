@@ -335,7 +335,21 @@ impl Parser {
     }
 
     fn parse_set(&mut self) -> RdbResult<Statement> {
-        let _ = self.consume_kw("LOCAL") || self.consume_kw("SESSION");
+        let start = self.pos;
+        if self.consume_kw("TRANSACTION") && self.consume_kw("READ") {
+            if self.consume_kw("ONLY") {
+                return Ok(Statement::SetTransactionReadOnly(true));
+            }
+            if self.consume_kw("WRITE") {
+                return Ok(Statement::SetTransactionReadOnly(false));
+            }
+            return Err(RdbError::syntax("expected ONLY or WRITE after READ"));
+        }
+        self.pos = start;
+        let local = self.consume_kw("LOCAL");
+        if !local {
+            let _ = self.consume_kw("SESSION");
+        }
         let name = self.expect_ident()?;
         let _ = self.consume_if(&Token::Eq) || self.consume_kw("TO");
         let mut parts = Vec::new();
@@ -345,12 +359,18 @@ impl Parser {
                 Token::IntLit(n) => parts.push(n.to_string()),
                 Token::FloatLit(f) => parts.push(f.to_string()),
                 Token::Comma => parts.push(",".into()),
+                token if name.eq_ignore_ascii_case("statement_timeout") => {
+                    return Err(RdbError::syntax(format!(
+                        "invalid statement_timeout token {token:?}"
+                    )));
+                }
                 _ => {}
             }
         }
         Ok(Statement::Set {
             name,
             value: parts.join(" "),
+            local,
         })
     }
 }

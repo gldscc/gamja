@@ -63,9 +63,18 @@ impl LiveRdbStack {
     }
 
     pub async fn start_with_id_vault(id_vault_url: Option<String>) -> Self {
+        Self::start_with_shards(id_vault_url, 1).await
+    }
+
+    pub async fn start_with_shards(id_vault_url: Option<String>, shard_count: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let img = dir.path().join("agent-rdb-e2e.img");
-        drop(pool::Pool::create_image(&img, 64 << 20, Limits::default()).unwrap());
+        let img = if shard_count == 1 {
+            let img = dir.path().join("agent-rdb-e2e.img");
+            drop(pool::Pool::create_image(&img, 64 << 20, Limits::default()).unwrap());
+            img
+        } else {
+            dir.path().join("agent-rdb-shards")
+        };
 
         let now = now_secs();
         let (_, ca) = CaAuthority::generate("rdb-e2e-ca", now).unwrap();
@@ -81,10 +90,14 @@ impl LiveRdbStack {
             "GAMJA_AGENT_BIND" => Some("127.0.0.1:0".into()),
             "GAMJA_METRICS_BIND" => Some("off".into()),
             "GAMJA_TLS_DIR" => Some(agent_tls_dir.to_str().unwrap().into()),
+            "GAMJA_MEDIA_CLASS" if shard_count > 1 => Some("nvme".into()),
+            "GAMJA_NVME_SHARDS_PER_DISK" if shard_count > 1 => Some(shard_count.to_string()),
+            "GAMJA_MEMORY_BYTES" if shard_count > 1 => Some((64 * 1024 * 1024).to_string()),
             _ => None,
         })
         .unwrap();
         let agent = AgentNode::start(agent_cfg).unwrap();
+        assert_eq!(agent.microstore_router().shards().len(), shard_count);
         let rpc_addr = agent.rpc_addr();
 
         let (gc, gk) = sign_leaf(

@@ -61,6 +61,10 @@ pub enum RdbErrorCode {
     OutOfMemory,
     /// `XX000` — internal_error
     InternalError,
+    /// `57014` — query_canceled
+    QueryCanceled,
+    /// `25001` — active_sql_transaction
+    ActiveSqlTransaction,
 }
 
 impl RdbErrorCode {
@@ -94,6 +98,8 @@ impl RdbErrorCode {
             Self::FeatureNotSupported => "0A000",
             Self::OutOfMemory => "53200",
             Self::InternalError => "XX000",
+            Self::QueryCanceled => "57014",
+            Self::ActiveSqlTransaction => "25001",
         }
     }
 
@@ -127,6 +133,8 @@ impl RdbErrorCode {
             "0A000" => Some(Self::FeatureNotSupported),
             "53200" => Some(Self::OutOfMemory),
             "XX000" => Some(Self::InternalError),
+            "57014" => Some(Self::QueryCanceled),
+            "25001" => Some(Self::ActiveSqlTransaction),
             _ => None,
         }
     }
@@ -142,6 +150,13 @@ pub struct RdbError {
 }
 
 impl RdbError {
+    pub fn read_only_transaction() -> Self {
+        Self::new(
+            RdbErrorCode::ReadOnlySqlTransaction,
+            "cannot execute write statement in a read-only transaction",
+        )
+    }
+
     pub fn new(code: RdbErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
