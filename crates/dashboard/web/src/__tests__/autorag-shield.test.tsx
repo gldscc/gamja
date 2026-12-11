@@ -103,6 +103,8 @@ function makeAutoRagItem(
 }
 
 describe('AutoRagPanel & autoRagForm helpers', () => {
+  const bucketLoadCall = (bucket: string) => [bucket, { signal: expect.any(AbortSignal) }];
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.listAdminAutoRag).mockResolvedValue([]);
@@ -473,7 +475,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     await screen.findByText('old-policy');
     expect(screen.getByRole('button', { name: 'Delete old-policy' })).toBeDisabled();
     await act(async () => resolveDelete({ deleted: true, policy_id: 'old-policy' }));
-    expect(list.mock.calls).toEqual([['b1'], ['b2'], ['b1'], ['b1']]);
+    expect(list.mock.calls).toEqual(['b1', 'b2', 'b1', 'b1'].map(bucketLoadCall));
     expect(screen.getByText(t('autorag.empty', undefined, 'en'))).toBeInTheDocument();
     expect(screen.queryByText('old-policy')).not.toBeInTheDocument();
   });
@@ -534,11 +536,13 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       }
       await act(async () => resolveInitialList(activeBucket === 'b1' ? [oldPolicy] : []));
       expect(await screen.findByText('rag-b1')).toBeInTheDocument();
-      expect(list.mock.calls).toEqual(activeBucket === 'b1' ? [['b1']] : [['b1'], [activeBucket]]);
+      expect(list.mock.calls).toEqual(
+        (activeBucket === 'b1' ? ['b1'] : ['b1', activeBucket]).map(bucketLoadCall),
+      );
 
       await act(async () => resolveSave(makeAutoRagItem('rag-b1', 'b2', false)));
       expect(list.mock.calls).toEqual(
-        activeBucket === 'b1' ? [['b1'], ['b1']] : [['b1'], [activeBucket], [activeBucket]],
+        (activeBucket === 'b1' ? ['b1', 'b1'] : ['b1', activeBucket, activeBucket]).map(bucketLoadCall),
       );
       expect(screen.getByText(t('autorag.empty', undefined, 'en'))).toBeInTheDocument();
       expect(screen.queryByText('rag-b1')).not.toBeInTheDocument();
@@ -589,7 +593,9 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       await act(async () => resolveSave(makeAutoRagItem('rag-b1', 'b1', false)));
       expect(newSheet).toBeInTheDocument();
       expect(within(newSheet).getByPlaceholderText('knowledge-base')).toHaveValue('b2');
-      expect(list.mock.calls).toEqual(knownPrevious ? [['b1'], ['b2']] : [['b1'], ['b2'], ['b2']]);
+      expect(list.mock.calls).toEqual(
+        (knownPrevious ? ['b1', 'b2'] : ['b1', 'b2', 'b2']).map(bucketLoadCall),
+      );
     },
   );
 

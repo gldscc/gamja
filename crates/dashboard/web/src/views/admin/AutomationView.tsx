@@ -58,14 +58,18 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
   const [streamDown, setStreamDown] = React.useState(false);
   const refreshKey = snapshot.captured_at_ms;
 
-  const hooks = useResource(async () => (await getHooks()).hooks ?? [], [refreshKey]);
-  const dlq = useResource(async () => (await getHookDlq()).entries ?? [], [refreshKey]);
+  const hooks = useResource(async (options) => (await getHooks(options)).hooks ?? [], [], {
+    pollKey: refreshKey,
+  });
+  const dlq = useResource(async (options) => (await getHookDlq(options)).entries ?? [], [], {
+    pollKey: refreshKey,
+  });
   const events = useResource(
-    async () => (await getOutboxEvents({ since_seq: 0, limit: 100 })).events ?? [],
-    [refreshKey],
-    { reconcile: mergeOutboxEvents },
+    async (options) => (await getOutboxEvents({ since_seq: 0, limit: 100 }, options)).events ?? [],
+    [],
+    { pollKey: refreshKey, reconcile: mergeOutboxEvents },
   );
-  const schedules = useResource(loadBackupSchedules, [refreshKey]);
+  const schedules = useResource(loadBackupSchedules, [], { pollKey: refreshKey });
 
   const reloadAll = React.useCallback(async () => {
     await Promise.all([hooks.reload(), dlq.reload(), events.reload(), schedules.reload()]);

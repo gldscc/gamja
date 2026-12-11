@@ -50,9 +50,10 @@ export function useAutoRagPolicies({
   // Serialize server mutations across the mounted panel's scope transitions.
   const [busy, setBusy] = React.useState(false);
   const policies = useResource(
-    () => (scope === 'admin' ? listAdminAutoRag : listUserAutoRag)(defaultBucket ?? undefined),
-    [refreshSignal],
-    { key: policyKey(scope, defaultBucket) },
+    (options) =>
+      (scope === 'admin' ? listAdminAutoRag : listUserAutoRag)(defaultBucket ?? undefined, options),
+    [],
+    { key: policyKey(scope, defaultBucket), pollKey: refreshSignal },
   );
   const resourceScope = policies.scope;
   const rows = policies.data;

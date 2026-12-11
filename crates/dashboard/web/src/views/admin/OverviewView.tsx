@@ -18,7 +18,7 @@ export function OverviewView({
   onNavigate,
   onRefresh,
 }: AdminViewsSharedProps) {
-  const nodeSnap = useResource(() => getSnapshot(), [snapshot.captured_at_ms]);
+  const nodeSnap = useResource(getSnapshot, [], { pollKey: snapshot.captured_at_ms });
 
   const metrics = React.useMemo(
     () => computeOverviewMetrics(snapshot, telemetry, nodeSnap.data ?? null),

@@ -1,6 +1,7 @@
+import * as React from 'react';
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
-import { ApiError } from '@/lib/api';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, RequestTimeoutError } from '@/lib/api';
 import { useResource } from '../useResource';
 
 function deferred<T>() {
@@ -36,6 +37,28 @@ describe('useResource', () => {
     expect(result.current.error).toBeInstanceOf(ApiError);
     expect(result.current.data).toBeUndefined();
     expect(result.current.updatedAt).toBeNull();
+  });
+
+  it('surfaces an unsolicited AbortError on first load without leaving the resource refreshing', async () => {
+    const pending = deferred<string>();
+    const error = Object.assign(new Error('Response body aborted'), { name: 'AbortError' });
+    const load = vi.fn((_options: { signal: AbortSignal }) => pending.promise);
+    const { result } = renderHook(() => useResource(load, []));
+
+    expect(result.current).toMatchObject({ status: 'loading', refreshing: true });
+    expect(load.mock.calls[0][0].signal.aborted).toBe(false);
+    await act(async () => {
+      pending.reject(error);
+      await expect(pending.promise).rejects.toBe(error);
+    });
+
+    expect(result.current).toMatchObject({
+      status: 'error',
+      data: undefined,
+      updatedAt: null,
+      refreshing: false,
+    });
+    expect(result.current.error).toBe(error);
   });
 
   it('keeps the previous data and timestamp when a refresh fails, then recovers on retry', async () => {
@@ -233,5 +256,223 @@ describe('useResource', () => {
     expect(result.current).toBe(before);
     expect(errorSpy).not.toHaveBeenCalled();
     errorSpy.mockRestore();
+  });
+});
+
+// Model base snapshot captures rather than scheduling a second timer in the resource.
+function useCaptureTick() {
+  const [capturedAt, setCapturedAt] = React.useState(Date.now);
+  React.useEffect(() => {
+    const timer = setInterval(() => setCapturedAt(Date.now()), 5000);
+    return () => clearInterval(timer);
+  }, []);
+  return capturedAt;
+}
+
+function resolveAfter<T>(ms: number, value: T): Promise<T> {
+  return new Promise((resolve) => setTimeout(() => resolve(value), ms));
+}
+
+describe('useResource periodic refresh', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1000);
+  });
+
+  afterEach(() => vi.useRealTimers());
+
+  const advance = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+  it('commits six-second responses across five-second captures without overlapping loads', async () => {
+    let active = 0;
+    let peak = 0;
+    const load = vi.fn(async () => {
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        return await resolveAfter(6000, Date.now());
+      } finally {
+        active -= 1;
+      }
+    });
+    const fast = vi.fn(() => Promise.resolve(Date.now()));
+    const { result } = renderHook(() => {
+      const pollKey = useCaptureTick();
+      return {
+        slow: useResource(load, [], { pollKey }),
+        fast: useResource(fast, [], { pollKey }),
+      };
+    });
+    expect(load).toHaveBeenCalledTimes(1);
+    await advance(5000);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(fast).toHaveBeenCalledTimes(2);
+    expect(result.current.slow.refreshing).toBe(true);
+    await advance(1000);
+    expect(result.current.slow).toMatchObject({ status: 'ready', data: 1000, refreshing: false });
+
+    await advance(4000);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(result.current.slow).toMatchObject({ status: 'ready', data: 1000, refreshing: true });
+    await advance(5000);
+    expect(load).toHaveBeenCalledTimes(2);
+    await advance(1000);
+    expect(result.current.slow).toMatchObject({ status: 'ready', data: 11000, refreshing: false });
+    expect(peak).toBe(1);
+  });
+
+  it('lets explicit reload supersede a slow poll and ignores its late settlement', async () => {
+    const load = vi
+      .fn<(options: { signal: AbortSignal }) => Promise<string>>()
+      .mockImplementationOnce(() => resolveAfter(6000, 'retired'))
+      .mockImplementationOnce(() => resolveAfter(2000, 'manual'));
+    const { result } = renderHook(() => useResource(load, [], { pollKey: useCaptureTick() }));
+    await advance(5000);
+    expect(load).toHaveBeenCalledTimes(1);
+    const firstSignal = load.mock.calls[0][0].signal;
+    expect(firstSignal.aborted).toBe(false);
+
+    let manual!: Promise<void>;
+    act(() => {
+      manual = result.current.reload();
+    });
+    expect(firstSignal.aborted).toBe(true);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(load.mock.calls[1][0].signal.aborted).toBe(false);
+    await advance(1000); // The retired mock ignores cancellation and settles anyway.
+    expect(result.current).toMatchObject({ status: 'loading', refreshing: true });
+    await advance(1000);
+    await manual;
+    expect(result.current).toMatchObject({ status: 'ready', data: 'manual', refreshing: false });
+  });
+
+  it('preserves stale data on a poll timeout and resumes polling after failure', async () => {
+    const timeout = new RequestTimeoutError(12000);
+    const load = vi
+      .fn<() => Promise<number>>()
+      .mockResolvedValueOnce(1)
+      .mockImplementationOnce(
+        () => new Promise((_, reject) => setTimeout(() => reject(timeout), 12000)),
+      )
+      .mockImplementationOnce(() => resolveAfter(1000, 2));
+    const { result } = renderHook(() => useResource(load, [], { pollKey: useCaptureTick() }));
+    await advance(0);
+    const firstUpdatedAt = result.current.updatedAt;
+    expect(result.current.data).toBe(1);
+    await advance(5000);
+    await advance(5000);
+    await advance(5000);
+    expect(load).toHaveBeenCalledTimes(2);
+    await advance(2000);
+    expect(result.current).toMatchObject({
+      status: 'error',
+      data: 1,
+      error: timeout,
+      updatedAt: firstUpdatedAt,
+      refreshing: false,
+    });
+    await advance(3000);
+    expect(load).toHaveBeenCalledTimes(3);
+    expect(result.current).toMatchObject({
+      status: 'error',
+      data: 1,
+      error: timeout,
+      updatedAt: firstUpdatedAt,
+      refreshing: true,
+    });
+    await advance(1000);
+    expect(result.current).toMatchObject({
+      status: 'ready',
+      data: 2,
+      error: null,
+      updatedAt: 22000,
+      refreshing: false,
+    });
+  });
+
+  it('preserves stale data on an unsolicited poll AbortError and recovers on the next tick', async () => {
+    const pending = deferred<number>();
+    const error = Object.assign(new Error('Response body aborted'), { name: 'AbortError' });
+    const load = vi
+      .fn<(options: { signal: AbortSignal }) => Promise<number>>()
+      .mockResolvedValueOnce(1)
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(2);
+    const { result } = renderHook(() => useResource(load, [], { pollKey: useCaptureTick() }));
+    await advance(0);
+    const firstUpdatedAt = result.current.updatedAt;
+    expect(result.current).toMatchObject({ status: 'ready', data: 1, refreshing: false });
+    expect(firstUpdatedAt).toBe(1000);
+
+    await advance(5000);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(result.current.refreshing).toBe(true);
+    expect(load.mock.calls[1][0].signal.aborted).toBe(false);
+    await act(async () => {
+      pending.reject(error);
+      await expect(pending.promise).rejects.toBe(error);
+    });
+
+    expect(result.current).toMatchObject({
+      status: 'error',
+      data: 1,
+      updatedAt: firstUpdatedAt,
+      refreshing: false,
+    });
+    expect(result.current.error).toBe(error);
+
+    await advance(5000);
+    expect(load).toHaveBeenCalledTimes(3);
+    expect(result.current).toMatchObject({
+      status: 'ready',
+      data: 2,
+      error: null,
+      updatedAt: 11000,
+      refreshing: false,
+    });
+  });
+
+  it('supersedes on dependency and identity changes even when a poll tick coincides', async () => {
+    const load = vi.fn((key: string, revision: number, _options: { signal: AbortSignal }) =>
+      resolveAfter(6000, `${key}-${revision}`),
+    );
+    const { result, rerender } = renderHook(
+      ({ key, revision, pollKey }) =>
+        useResource((options) => load(key, revision, options), [revision], { key, pollKey }),
+      { initialProps: { key: 'A', revision: 0, pollKey: 1000 } },
+    );
+    const oldScope = result.current.scope;
+    await advance(5000);
+    rerender({ key: 'A', revision: 1, pollKey: 6000 });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(load.mock.calls[0][2].signal.aborted).toBe(true);
+    rerender({ key: 'B', revision: 1, pollKey: 6000 });
+    expect(load).toHaveBeenCalledTimes(3);
+    expect(load.mock.calls[1][2].signal.aborted).toBe(true);
+    expect(oldScope.isCurrent()).toBe(false);
+    await advance(6000);
+    expect(result.current).toMatchObject({ status: 'ready', data: 'B-1', refreshing: false });
+    expect(load).toHaveBeenCalledTimes(3);
+  });
+
+  it('cancels the active poll on unmount and ignores retained callbacks and late results', async () => {
+    const load = vi.fn((_options: { signal: AbortSignal }) => resolveAfter(6000, 'late'));
+    const reconcile = vi.fn((_prev: string | undefined, value: string) => value);
+    const { result, unmount } = renderHook(() =>
+      useResource(load, [], { pollKey: useCaptureTick(), reconcile }),
+    );
+    await advance(5000);
+    expect(load).toHaveBeenCalledTimes(1);
+    const before = result.current;
+    const signal = load.mock.calls[0][0].signal;
+    unmount();
+    expect(signal.aborted).toBe(true);
+    expect(before.scope.isCurrent()).toBe(false);
+    await before.reload();
+    await before.scope.invalidate();
+    await advance(10000);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(result.current).toBe(before);
   });
 });
