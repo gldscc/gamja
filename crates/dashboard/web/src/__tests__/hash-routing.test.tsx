@@ -63,12 +63,11 @@ describe('Hash routing (#/user/*, #/account) & User/Admin app isolation', () => 
     vi.mocked(api.getOpsTelemetry).mockResolvedValue(FULL_TELEMETRY);
     vi.mocked(api.getAutopilotStatus).mockResolvedValue(CONFIGURED_AUTOPILOT_STATUS);
     vi.mocked(api.getSnapshot).mockRejectedValue(new Error('not needed'));
-    vi.mocked(api.getCatalog).mockResolvedValue({
-      buckets: ['ml-data'],
-      prefixes: [],
-      objects: [],
-      s3_endpoint: 'https://s3.gamja.local',
-    });
+    vi.mocked(api.getCatalog).mockImplementation(async (params) =>
+      params?.bucket
+        ? { prefixes: [], objects: [] }
+        : { buckets: ['ml-data'], endpoint: 'https://s3.gamja.local' },
+    );
     vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
     vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
     vi.mocked(api.getUserTables).mockResolvedValue({ tables: [] });

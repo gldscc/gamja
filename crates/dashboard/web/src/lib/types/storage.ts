@@ -18,7 +18,7 @@ export interface UserCatalogResponse {
   can_mkdir?: boolean;
   max_upload_bytes?: number;
   resumable?: boolean;
-  s3_endpoint?: string | null;
+  endpoint?: string | null;
   containers?: ContainerRecord[];
 }
 
