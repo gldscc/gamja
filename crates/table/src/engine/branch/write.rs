@@ -228,6 +228,9 @@ impl TableEngine {
         Ok(())
     }
 
+    pub(crate) const HISTORY_WRITE_PAGE_LIMIT_ERROR: &str =
+        "item too large for a history-bearing write on this table";
+
     pub(crate) fn is_write_byte_limit_error(error: &Error) -> bool {
         matches!(error, Error::InvalidArgument(message) if message.as_ref() == WRITE_BYTE_LIMIT_ERROR)
     }
@@ -247,7 +250,7 @@ impl TableEngine {
         let mut table_ops = tx.staged_table_ops().peekable();
         let capture_history = main_history_active(snap) && table_ops.peek().is_some();
         // Use the bulk estimate as an additional cut for history-bearing CoW chunks.
-        // Only the exact logical charge can establish that an item is invalid on its own.
+        // The CoW writer enforces the physical page limit for every commit.
         let mut pages = (capture_history && can_split).then(BulkEstimate::default);
         let mut bytes = 0usize;
         let mut charge = |key_len, value_len| -> Result<()> {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_support::{create_branch_meta, simple_schema};
 use contracts::{
-    storage::KvDurabilityPort,
+    storage::{KvBatchOp, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
     table::{
         AttributeType, AttributeValue, KeyAttribute, KeyScalar, LocalSecondaryIndex, Projection,
         TablePort, TransactWriteAction, TransactWriteReq,
@@ -22,12 +22,16 @@ const TID: TableId = TableId(1);
 struct ChunkBridge {
     attempts: AtomicUsize,
     fail_on: usize,
+    disk_full: bool,
     fail_after_commit_on: AtomicUsize,
 }
 
 impl KvDurabilityPort for ChunkBridge {
     fn commit_kv_ops(&self, _: u64, _: &[u8]) -> Result<bool> {
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.disk_full {
+            return Err(Error::resource_exhausted("disk full"));
+        }
         if attempt == self.fail_on {
             return Err(Error::backend_message(
                 "injected failure before chunk commit",
@@ -371,5 +375,241 @@ fn single_item_overflow_is_validation_in_both_write_apis() -> Result<()> {
         );
         assert_eq!(bridge.attempts.load(Ordering::Relaxed), 0);
     }
+    Ok(())
+}
+
+fn page_budget_store() -> Result<(tempfile::TempDir, Arc<Store>)> {
+    let (dir, engine, _) = setup(512, 0, false, 0)?;
+    engine.batch_write(&batch(inline_payload_ops(1, "a")))?;
+    create_branch_meta(&engine.store, "pinned", None, "batch-limit", None, 0);
+    drop(engine);
+    let store = Store::new(
+        Group::open(&[dir.path().join("batch.img")])?,
+        Limits {
+            max_write_bytes: 8 << 10,
+            ..Limits::default()
+        },
+    )?;
+    Ok((dir, Arc::new(store)))
+}
+
+fn raw_row(store: &Store, index: usize) -> Result<Option<volume::Value>> {
+    let key = keys::row_key(
+        TID,
+        &TableKey {
+            pk: KeyScalar::String(format!("row-{index:02}")),
+            sk: Some(KeyScalar::Number("1".into())),
+        },
+    )?;
+    store.snapshot()?.get(&key)
+}
+
+fn assert_page_validation<T: std::fmt::Debug>(result: Result<T>, item: Option<&str>) {
+    let error = result.expect_err("write should exceed only the page budget");
+    assert!(
+        matches!(&error, Error::InvalidArgument(message)
+            if message.starts_with(TableEngine::HISTORY_WRITE_PAGE_LIMIT_ERROR)
+            && item.is_none_or(|key| message.contains(key))),
+        "{error}"
+    );
+}
+
+#[test]
+fn page_budget_rejects_local_singleton_without_consuming_a_generation() -> Result<()> {
+    let (_dir, store) = page_budget_store()?;
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
+    let base = store.generation()?;
+    let old = raw_row(&store, 0)?.expect("seeded row");
+
+    assert_page_validation(
+        engine.batch_write(&batch(inline_payload_ops(1, "b"))),
+        Some("row-00"),
+    );
+    assert_eq!(store.generation()?, base);
+    assert_eq!(raw_row(&store, 0)?.as_deref(), Some(old.as_ref()));
+    assert!(
+        engine
+            .changed_since(Some(&keys::row_prefix(TID)?), base, None, 3)?
+            .keys
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn page_budget_rejects_item_and_commits_batch_neighbors() -> Result<()> {
+    let (dir, store) = page_budget_store()?;
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
+    let base = store.generation()?;
+    let old = raw_row(&store, 0)?.expect("seeded row");
+    let mut ops = put_ops(3);
+    ops[0] = ops[1].clone();
+    ops[1] = inline_payload_ops(1, "b").remove(0);
+
+    assert_page_validation(engine.batch_write(&batch(ops)), Some("row-00"));
+    assert_eq!(store.generation()?, base + 2);
+    assert_eq!(raw_row(&store, 0)?.as_deref(), Some(old.as_ref()));
+    assert!(raw_row(&store, 1)?.is_some());
+    assert!(raw_row(&store, 2)?.is_some());
+    assert_eq!(
+        engine
+            .changed_since(Some(&keys::row_prefix(TID)?), base, None, 3)?
+            .keys
+            .len(),
+        2
+    );
+
+    drop(engine);
+    drop(store);
+    let reopened = Store::new(
+        Group::open(&[dir.path().join("batch.img")])?,
+        Limits::default(),
+    )?;
+    assert_eq!(reopened.generation()?, base + 2);
+    assert_eq!(raw_row(&reopened, 0)?.as_deref(), Some(old.as_ref()));
+    assert!(raw_row(&reopened, 1)?.is_some());
+    assert!(raw_row(&reopened, 2)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn page_budget_halves_a_chunk_that_touches_separate_existing_leaves() -> Result<()> {
+    let (dir, engine, bridge) = setup(512, 0, false, 0)?;
+    for ops in put_ops(150).chunks(25) {
+        assert!(
+            engine
+                .batch_write(&batch(ops.to_vec()))?
+                .unprocessed
+                .is_empty()
+        );
+    }
+    create_branch_meta(&engine.store, "pinned", None, "batch-limit", None, 0);
+    drop(engine);
+    let store = Arc::new(Store::new(
+        Group::open(&[dir.path().join("batch.img")])?,
+        Limits {
+            max_write_bytes: 3 * volume::PAGE_BYTES,
+            ..Limits::default()
+        },
+    )?);
+    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
+    let base = store.generation()?;
+    let attempts = bridge.attempts.load(Ordering::Relaxed);
+    let mut rows = put_ops(150);
+    let [mut near, mut far] = [rows.swap_remove(25), rows.swap_remove(125)];
+    for op in [&mut near, &mut far] {
+        if let BatchWriteOp::Put(item) = op {
+            item.insert("value".into(), AttributeValue::N("3".into()));
+        }
+    }
+
+    assert!(
+        engine
+            .batch_write(&batch(vec![near, far]))?
+            .unprocessed
+            .is_empty()
+    );
+    assert_eq!(bridge.attempts.load(Ordering::Relaxed) - attempts, 3);
+    assert_eq!(store.generation()?, base + 2);
+    let changes = engine.changed_since(Some(&keys::row_prefix(TID)?), base, None, 3)?;
+    assert_eq!(changes.keys.len(), 2);
+    assert_ne!(changes.keys[0].generation, changes.keys[1].generation);
+    Ok(())
+}
+
+#[test]
+fn page_budget_rejects_entire_local_transaction() -> Result<()> {
+    let (_dir, store) = page_budget_store()?;
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
+    let base = store.generation()?;
+    let old = raw_row(&store, 0)?.expect("seeded row");
+    let mut ops = inline_payload_ops(1, "b");
+    ops.push(put_ops(2).remove(1));
+
+    assert_page_validation(engine.transact_write(&transact(ops)), None);
+    assert_eq!(store.generation()?, base);
+    assert_eq!(raw_row(&store, 0)?.as_deref(), Some(old.as_ref()));
+    assert!(raw_row(&store, 1)?.is_none());
+    Ok(())
+}
+
+struct ProjectionBridge {
+    store: Arc<Store>,
+    attempts: AtomicUsize,
+}
+
+impl KvDurabilityPort for ProjectionBridge {
+    fn commit_kv_ops(&self, _: u64, frame: &[u8]) -> Result<bool> {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        let ops = decode_tkv1_ops(frame, &Tkv1Limits::default(), |_| true)?;
+        // Exercise the same raw CoW entry point used by approved TKV1 projection.
+        self.store
+            .transaction_wait(std::time::Duration::from_secs(1), |tx| {
+                for op in ops {
+                    match op {
+                        KvBatchOp::Put(key, value) => tx.put(key, value)?,
+                        KvBatchOp::Delete(key) => tx.delete(key)?,
+                        _ => panic!("fixture has no assertions"),
+                    }
+                }
+                Ok(true)
+            })
+    }
+}
+
+#[test]
+fn page_budget_replicated_projection_error_is_returned_without_a_second_apply() -> Result<()> {
+    for prefix_commits in [false, true] {
+        let (_dir, store) = page_budget_store()?;
+        let bridge = Arc::new(ProjectionBridge {
+            store: Arc::clone(&store),
+            attempts: AtomicUsize::new(0),
+        });
+        let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
+        let base = store.generation()?;
+        let oversized = inline_payload_ops(1, "b").remove(0);
+        let neighbor = put_ops(2).remove(1);
+        let ops = if prefix_commits {
+            vec![neighbor, oversized]
+        } else {
+            vec![oversized, neighbor]
+        };
+
+        let error = engine
+            .batch_write(&batch(ops))
+            .expect_err("replicated page limit");
+        assert!(matches!(error, Error::ResourceExhausted(_)), "{error}");
+        assert_eq!(
+            bridge.attempts.load(Ordering::Relaxed),
+            1 + usize::from(prefix_commits)
+        );
+        assert_eq!(store.generation()?, base + u64::from(prefix_commits));
+        assert_eq!(raw_row(&store, 1)?.is_some(), prefix_commits);
+    }
+    Ok(())
+}
+
+#[test]
+fn page_budget_does_not_reclassify_disk_full() -> Result<()> {
+    let (_dir, store) = page_budget_store()?;
+    let bridge = Arc::new(ChunkBridge {
+        disk_full: true,
+        ..ChunkBridge::default()
+    });
+    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
+    let base = store.generation()?;
+
+    for error in [
+        engine
+            .batch_write(&batch(put_ops(2)))
+            .expect_err("disk full"),
+        engine
+            .transact_write(&transact(put_ops(2)))
+            .expect_err("disk full"),
+    ] {
+        assert!(matches!(error, Error::ResourceExhausted(message) if message == "disk full"));
+    }
+    assert_eq!(bridge.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(store.generation()?, base);
     Ok(())
 }

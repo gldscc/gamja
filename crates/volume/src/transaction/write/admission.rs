@@ -393,6 +393,21 @@ impl Store {
         )
     }
 
+    /// Run a local CoW transaction and report a definite page-budget rejection
+    /// after rollback. Callers that already hold a durable approval must use
+    /// `transaction_wait` to retain its ordinary resource-exhaustion mapping.
+    pub fn local_cow_transaction_wait<T>(
+        &self,
+        timeout: Duration,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        Self::finish_transaction(
+            self.begin_write_wait(timeout)?,
+            operation,
+            Transaction::commit_with_page_budget_error,
+        )
+    }
+
     /// Commit an authorized writer revocation using the same writer and durable root
     /// publication. Only bounded, same-sized replacements of existing rows may use
     /// the reserve. No payload pages or checkpoint can be staged by this operation.

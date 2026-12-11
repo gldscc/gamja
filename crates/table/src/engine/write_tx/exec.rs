@@ -141,6 +141,16 @@ impl TableEngine {
                     wtx.apply_to_store_cow(&self.store, self.write_timeout)
                 } else {
                     wtx.apply_to_store(&self.store, self.write_timeout)
+                        .map_err(|error| {
+                            if matches!(
+                                ctx.kind,
+                                WriteOpKind::BatchWrite | WriteOpKind::TransactWrite
+                            ) {
+                                error
+                            } else {
+                                volume::AppendedPageBudgetExceeded::into_resource_exhausted(error)
+                            }
+                        })
                 }
             })
             .inspect_err(|err| {

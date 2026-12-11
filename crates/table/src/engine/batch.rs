@@ -27,7 +27,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::Arc,
 };
-use volume::Snapshot;
+use volume::{AppendedPageBudgetExceeded, Snapshot};
 
 struct BatchDecodeCtx<'a> {
     slab: &'a dyn contracts::slab::SlabPort,
@@ -236,48 +236,87 @@ impl TableEngine {
     }
 
     fn commit_batch_write(&self, items: &[(TableId, &BatchWriteOp)]) -> Result<BatchWriteResp> {
-        let mut remaining = items;
-        while let Some(&(primary_tid, _)) = remaining.first() {
+        let mut offset = 0;
+        let mut chunk_ends = vec![items.len()];
+        let mut rejected = Vec::new();
+        let mut validate_request = true;
+        while let Some(&end) = chunk_ends.last() {
+            let chunk = &items[offset..end];
+            let Some(&(primary_tid, _)) = chunk.first() else {
+                chunk_ends.pop();
+                continue;
+            };
             let ctx = batch_write_context(primary_tid);
-            let table_ids: Vec<_> = remaining
+            let table_ids: Vec<_> = chunk
                 .iter()
                 .map(|(id, _)| *id)
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
-            let commit = || {
+            let mut staged = 0;
+            let mut singleton_key = None;
+            let mut commit = || {
                 for &id in &table_ids {
                     self.bridge.before_write(&batch_write_context(id))?;
                 }
                 self.execute_write_tx_multi(&table_ids, primary_tid, &ctx, |tx| {
-                    let first_chunk = remaining.len() == items.len();
                     // Share schema resolutions across passes on this snapshot only.
                     let mut schemas = BTreeMap::new();
-                    if first_chunk {
+                    if validate_request {
                         self.validate_batch_write_keys(tx, items, &mut schemas)?;
                     }
-                    let staged = self.stage_batch_write_chunk(tx, remaining, &mut schemas)?;
-                    if first_chunk {
-                        // Beyond the first cut, check for items that could never fit on their
-                        // own before committing any prefix of an invalid request.
-                        self.validate_single_item_sizes(tx, &remaining[staged..], &mut schemas)?;
+                    staged = self.stage_batch_write_chunk(tx, chunk, &mut schemas)?;
+                    if validate_request {
+                        // Clear the logical limits for later items before committing any prefix.
+                        // Only the actual CoW commit can enforce the appended-page budget.
+                        self.validate_single_item_sizes(
+                            tx,
+                            &items[offset + staged..],
+                            &mut schemas,
+                        )?;
                     }
-                    Ok(staged)
+                    if let [(id, op)] = &chunk[..staged] {
+                        let schema = self.batch_write_schema(tx, &mut schemas, *id)?;
+                        singleton_key =
+                            Some(resolve_batch_op(op, &schema.key_schema)?.0.into_owned());
+                    }
+                    Ok(())
                 })
             };
-            let count = match commit() {
-                Ok(count) => count,
+            let result = commit();
+            validate_request = false;
+            match result {
+                Ok(()) => {}
                 Err(error)
-                    if remaining.len() < items.len()
-                        && !matches!(error, Error::OutcomeUnknown(_)) =>
+                    if staged > 0 && AppendedPageBudgetExceeded::from_error(&error).is_some() =>
+                {
+                    if let Some(key) = singleton_key {
+                        rejected.push(format!("item {key:?} in table {primary_tid}"));
+                        offset += 1;
+                    } else {
+                        // Retry only the rejected prefix, left half first, before its untouched tail.
+                        let staged_end = offset + staged;
+                        if staged_end < end {
+                            chunk_ends.push(staged_end);
+                        }
+                        chunk_ends.push(offset + staged / 2);
+                    }
+                    continue;
+                }
+                Err(error)
+                    if offset > 0
+                        && !matches!(
+                            error,
+                            Error::OutcomeUnknown(_) | Error::ResourceExhausted(_)
+                        ) =>
                 {
                     break;
                 }
                 Err(error) => return Err(error),
-            };
+            }
 
-            let (committed, rest) = remaining.split_at(count);
-            remaining = rest;
+            let committed = &chunk[..staged];
+            offset += staged;
             let committed_tables: BTreeSet<_> = committed.iter().map(|(id, _)| *id).collect();
             let notify = self.store.generation().and_then(|generation| {
                 for id in committed_tables {
@@ -292,8 +331,18 @@ impl TableEngine {
                 break;
             }
         }
+        if !rejected.is_empty() {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "{}: {}",
+                    Self::HISTORY_WRITE_PAGE_LIMIT_ERROR,
+                    rejected.join(", ")
+                )
+                .into(),
+            ));
+        }
         Ok(BatchWriteResp {
-            unprocessed: unprocessed_batch_items(remaining),
+            unprocessed: unprocessed_batch_items(&items[offset..]),
         })
     }
 

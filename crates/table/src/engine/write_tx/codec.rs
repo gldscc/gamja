@@ -35,7 +35,7 @@ impl TableWriteTx {
             }
             return store.commit_kv_ops(&ops, timeout);
         }
-        self.apply_to_store_cow(store, timeout)
+        store.local_cow_transaction_wait(timeout, |tx| self.stage_cow(tx))
     }
 
     /// Applies all staged mutations via [`Store::transaction_wait`] (CoW B+Tree commit).
@@ -46,15 +46,17 @@ impl TableWriteTx {
         if self.staged.is_empty() {
             return Ok(());
         }
-        store.transaction_wait(timeout, |tx| {
-            for (key, val) in &self.staged {
-                match val {
-                    StagedValue::Put { bytes, .. } => tx.put(key, bytes)?,
-                    StagedValue::Delete => tx.delete(key)?,
-                }
+        store.transaction_wait(timeout, |tx| self.stage_cow(tx))
+    }
+
+    fn stage_cow(&self, tx: &mut volume::Transaction<'_>) -> Result<()> {
+        for (key, val) in &self.staged {
+            match val {
+                StagedValue::Put { bytes, .. } => tx.put(key, bytes)?,
+                StagedValue::Delete => tx.delete(key)?,
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }
 
