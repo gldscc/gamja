@@ -47,6 +47,7 @@ fn to_wire_http_error(
         SqsWireFormat::Json10 => serde_json::to_vec(&json!({
             "__type": err.short_type,
             "message": err.message,
+            "RequestId": req_id,
         }))
         .unwrap_or_else(|_| b"{}".to_vec()),
         SqsWireFormat::QueryXml => format!(
@@ -170,5 +171,41 @@ const fn short_type_name(code: SqsErrorCode) -> &'static str {
         SqsErrorCode::ResourceNotFoundException => "ResourceNotFoundException",
         SqsErrorCode::AccessDenied => "AccessDeniedException",
         SqsErrorCode::InternalError => "InternalError",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn access_denied_error_bodies_include_request_id_in_json_and_xml() {
+        let req_id = contracts::RequestId::new().to_string();
+        let err = SqsError::access_denied("denied");
+
+        let json_resp = to_http_error(&err, SqsWireFormat::Json10, &req_id);
+        assert_eq!(
+            json_resp
+                .headers()
+                .get("x-amzn-requestid")
+                .and_then(|v| v.to_str().ok()),
+            Some(req_id.as_str())
+        );
+        let json_bytes = json_resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(parsed["RequestId"], req_id);
+
+        let xml_resp = to_http_error(&err, SqsWireFormat::QueryXml, &req_id);
+        assert_eq!(
+            xml_resp
+                .headers()
+                .get("x-amzn-requestid")
+                .and_then(|v| v.to_str().ok()),
+            Some(req_id.as_str())
+        );
+        let xml_bytes = xml_resp.into_body().collect().await.unwrap().to_bytes();
+        let xml = std::str::from_utf8(&xml_bytes).unwrap();
+        assert!(xml.contains(&format!("<RequestId>{req_id}</RequestId>")));
     }
 }

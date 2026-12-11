@@ -10,10 +10,9 @@ use function::{
         types::InvocationType,
         wire::X_AMZ_INVOCATION_TYPE,
     },
-    new_uuid_v4,
 };
 use gateway_kit::{
-    http::{ClusterTlsSlot, HttpServerConfig, serve_api_http},
+    http::{ClusterTlsSlot, HttpServerConfig, request_id, serve_api_http, with_request_id_span},
     sigv4::{GatewaySigV4Authorizer, QuarantineMode},
 };
 use http::{Method, Request, Response};
@@ -89,117 +88,126 @@ impl FunctionGatewayApp {
         request: Request<Incoming>,
         peer: Option<SocketAddr>,
     ) -> LambdaHttpResponse {
-        let id = match new_uuid_v4() {
-            Ok(id) => id,
-            Err(error) => return LambdaHttpResponse::error(&error, ""),
-        };
-        let deadline = Instant::now() + self.request_timeout;
-        let Ok(permit) = Arc::clone(&self.active).try_acquire_owned() else {
-            return LambdaHttpResponse::error(
-                &FunctionError::TooManyRequests("Gateway active request limit reached".into()),
-                &id,
-            );
-        };
         let (parts, body) = request.into_parts();
-        if !self.verifier.has_service_invocation_headers(&parts.headers) {
-            match timeout_at(
-                deadline,
-                self.verifier.has_active_credential(&parts.headers),
-            )
-            .await
-            {
-                Ok(Ok(true)) => {}
-                Ok(Ok(false)) => {
-                    return LambdaHttpResponse::error(
-                        &FunctionError::AccessDenied("Missing or invalid AWS credentials".into()),
-                        &id,
-                    );
+        let req_id = request_id(&parts);
+        let id = req_id.to_string();
+        with_request_id_span(req_id, async move {
+            let deadline = Instant::now() + self.request_timeout;
+            let Ok(permit) = Arc::clone(&self.active).try_acquire_owned() else {
+                return LambdaHttpResponse::error(
+                    &FunctionError::TooManyRequests("Gateway active request limit reached".into()),
+                    &id,
+                );
+            };
+            if !self.verifier.has_service_invocation_headers(&parts.headers) {
+                match timeout_at(
+                    deadline,
+                    self.verifier.has_active_credential(&parts.headers),
+                )
+                .await
+                {
+                    Ok(Ok(true)) => {}
+                    Ok(Ok(false)) => {
+                        return LambdaHttpResponse::error(
+                            &FunctionError::AccessDenied(
+                                "Missing or invalid AWS credentials".into(),
+                            ),
+                            &id,
+                        );
+                    }
+                    Ok(Err(error)) => {
+                        return LambdaHttpResponse::error(&FunctionError::from(error), &id);
+                    }
+                    Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
                 }
+            }
+            let policy = self.service.policy();
+            let limit = request_body_limit(
+                &parts.method,
+                parts.uri.path(),
+                policy.max_body_bytes,
+                policy.max_payload_bytes,
+            );
+            let declared = parts
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            let exact_size = body.size_hint().exact();
+            if [declared, exact_size]
+                .into_iter()
+                .flatten()
+                .any(|len| len > limit as u64)
+            {
+                return LambdaHttpResponse::error(&body_too_large(limit), &id);
+            }
+            // HTTP framing guarantees the exact length when present. Chunked requests reserve
+            // their entire route limit so concurrent streams cannot collectively overrun the budget.
+            let reserved = exact_size.map_or(limit, |size| size as usize);
+            let Ok(body_permit) = Arc::clone(&self.body_budget)
+                .try_acquire_many_owned(reserved.div_ceil(BODY_PERMIT_BYTES) as u32)
+            else {
+                return LambdaHttpResponse::error(
+                    &FunctionError::TooManyRequests(
+                        "Gateway in-flight body budget exhausted".into(),
+                    ),
+                    &id,
+                );
+            };
+            let body = match timeout_at(deadline, collect_limited_body(body, reserved)).await {
+                Ok(Ok(body)) => body,
                 Ok(Err(error)) => {
-                    return LambdaHttpResponse::error(&FunctionError::from(error), &id);
+                    let error = if error == BodyReadError::TooLarge {
+                        body_too_large(limit)
+                    } else {
+                        FunctionError::invalid("Could not read Lambda request body")
+                    };
+                    return LambdaHttpResponse::error(&error, &id);
                 }
                 Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
-            }
-        }
-        let policy = self.service.policy();
-        let limit = request_body_limit(
-            &parts.method,
-            parts.uri.path(),
-            policy.max_body_bytes,
-            policy.max_payload_bytes,
-        );
-        let declared = parts
-            .headers
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok());
-        let exact_size = body.size_hint().exact();
-        if [declared, exact_size]
-            .into_iter()
-            .flatten()
-            .any(|len| len > limit as u64)
-        {
-            return LambdaHttpResponse::error(&body_too_large(limit), &id);
-        }
-        // HTTP framing guarantees the exact length when present. Chunked requests reserve
-        // their entire route limit so concurrent streams cannot collectively overrun the budget.
-        let reserved = exact_size.map_or(limit, |size| size as usize);
-        let Ok(body_permit) = Arc::clone(&self.body_budget)
-            .try_acquire_many_owned(reserved.div_ceil(BODY_PERMIT_BYTES) as u32)
-        else {
-            return LambdaHttpResponse::error(
-                &FunctionError::TooManyRequests("Gateway in-flight body budget exhausted".into()),
-                &id,
+            };
+            let transport = self.verifier.resolve_edge_transport(
+                peer.map(|addr| addr.ip()),
+                gateway_kit::http::verified_peer(&parts.extensions),
+                &parts.headers,
             );
-        };
-        let body = match timeout_at(deadline, collect_limited_body(body, reserved)).await {
-            Ok(Ok(body)) => body,
-            Ok(Err(error)) => {
-                let error = if error == BodyReadError::TooLarge {
-                    body_too_large(limit)
-                } else {
-                    FunctionError::invalid("Could not read Lambda request body")
-                };
-                return LambdaHttpResponse::error(&error, &id);
+            let req = LambdaHttpRequest {
+                request_id: id.clone(),
+                method: parts.method,
+                path: parts.uri.path().to_owned(),
+                query: parts.uri.query().unwrap_or_default().to_owned(),
+                headers: parts.headers,
+                body,
+            };
+            // Keep tracking invocations and writes if the connection drops or the response times out.
+            let task = tokio::spawn(with_request_id_span(req_id, async move {
+                let _permit = permit;
+                let mut body_permit = body_permit;
+                self.dispatch(req, req_id, transport, &mut body_permit)
+                    .await
+            }));
+            match timeout_at(deadline, task).await {
+                Ok(Ok(response)) => response,
+                Ok(Err(error)) => {
+                    LambdaHttpResponse::error(&FunctionError::Service(error.to_string()), &id)
+                }
+                Err(_) => LambdaHttpResponse::error(&deadline_error(), &id),
             }
-            Err(_) => return LambdaHttpResponse::error(&deadline_error(), &id),
-        };
-        let transport = self.verifier.resolve_edge_transport(
-            peer.map(|addr| addr.ip()),
-            gateway_kit::http::verified_peer(&parts.extensions),
-            &parts.headers,
-        );
-        let req = LambdaHttpRequest {
-            request_id: id.clone(),
-            method: parts.method,
-            path: parts.uri.path().to_owned(),
-            query: parts.uri.query().unwrap_or_default().to_owned(),
-            headers: parts.headers,
-            body,
-        };
-        // Keep tracking invocations and writes if the connection drops or the response times out.
-        let task = tokio::spawn(async move {
-            let _permit = permit;
-            let mut body_permit = body_permit;
-            self.dispatch(req, transport, &mut body_permit).await
-        });
-        match timeout_at(deadline, task).await {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                LambdaHttpResponse::error(&FunctionError::Service(error.to_string()), &id)
-            }
-            Err(_) => LambdaHttpResponse::error(&deadline_error(), &id),
-        }
+        })
+        .await
     }
 
     async fn dispatch(
         &self,
         req: LambdaHttpRequest,
+        req_id: contracts::RequestId,
         transport: gateway_kit::security::FrontDoorTransport,
         body_permit: &mut OwnedSemaphorePermit,
     ) -> LambdaHttpResponse {
         if self.verifier.has_service_invocation_headers(&req.headers) {
-            return self.dispatch_service_invocation(req, transport).await;
+            return self
+                .dispatch_service_invocation(req, req_id, transport)
+                .await;
         }
         let sig_request = SigV4Request {
             method: req.method.as_str(),
@@ -245,6 +253,7 @@ impl FunctionGatewayApp {
             classified.authorization().clone(),
             resource_policy,
             transport,
+            Some(req_id),
         )
         .await
         {
@@ -267,6 +276,7 @@ impl FunctionGatewayApp {
     async fn dispatch_service_invocation(
         &self,
         req: LambdaHttpRequest,
+        req_id: contracts::RequestId,
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> LambdaHttpResponse {
         if !req.query.is_empty() {
@@ -341,6 +351,7 @@ impl FunctionGatewayApp {
             classified.authorization().clone(),
             resource_policy,
             transport,
+            Some(req_id),
         )
         .await
         {

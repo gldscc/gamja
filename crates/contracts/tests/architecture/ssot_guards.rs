@@ -8853,3 +8853,70 @@ fn stateless_gateway_authority_boot_detector_catches_synthetic_violations() {
         scan_stateless_gateway_authority_boot("apps/id-vault/src/node.rs", synthetic).is_empty()
     );
 }
+
+/// #1489: Gateway-local request-ID generators (`req_seq`, `gjtbl-`, `gjsqs-`, `gjrdb-`, `gjkv-`,
+/// or `new_uuid_v4()` in HTTP request handlers) are permanently banned in `apps/gw-*/src/`.
+/// Every gateway must obtain its `RequestId` from `gateway_kit::http::request_id(&parts)`.
+fn scan_gateway_local_request_id_generators(rel: &str, content: &str) -> Vec<String> {
+    if !rel.starts_with("apps/gw-") {
+        return Vec::new();
+    }
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        for forbidden in ["req_seq", "gjtbl-", "gjsqs-", "gjrdb-", "gjkv-"] {
+            if code.contains(forbidden) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden gateway-local request-ID generator `{forbidden}` (use `gateway_kit::http::request_id(&parts)`)"
+                ));
+            }
+        }
+        if rel == "apps/gw-function/src/gateway/handler.rs" && code.contains("new_uuid_v4") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden gateway-local request-ID generator `new_uuid_v4` (use `gateway_kit::http::request_id(&parts)`)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn no_gateway_local_request_id_generators() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_gateway_local_request_id_generators(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "#1489 gateway-local request-ID generator violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn gateway_local_request_id_detector_catches_synthetic_violations() {
+    let synthetic = r#"
+        struct App { req_seq: AtomicU64 }
+        fn handle() {
+            let a = format!("gjtbl-{}", 1);
+            let b = format!("gjsqs-{}", 1);
+            let c = format!("gjrdb-{}", 1);
+            let d = format!("gjkv-{}", 1);
+        }
+        // req_seq gjtbl- comment ignored
+        #[cfg(test)]
+        mod tests { fn t() { let _ = "gjtbl-1"; } }
+    "#;
+    let hits = scan_gateway_local_request_id_generators("apps/gw-table/src/demo.rs", synthetic);
+    assert_eq!(hits.len(), 5, "unexpected synthetic hits: {hits:?}");
+    let fn_hits = scan_gateway_local_request_id_generators(
+        "apps/gw-function/src/gateway/handler.rs",
+        "fn handle() { let id = new_uuid_v4(); }",
+    );
+    assert_eq!(fn_hits.len(), 1, "unexpected fn hits: {fn_hits:?}");
+}

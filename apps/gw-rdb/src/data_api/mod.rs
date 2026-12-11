@@ -23,7 +23,7 @@ use contracts::{
     rdb::{RdbCommandTag, RdbIsolationLevel, RdbPort, RdbSessionContext},
 };
 use error::{DataApiError, body_collect_error_response, to_http_error};
-use gateway_kit::http::BodyByteBudget;
+use gateway_kit::http::{BodyByteBudget, request_id, with_request_id_span};
 use http::{Method, Request, Response};
 use http_body_util::Full;
 use http_server::{collect_budgeted_body, ok_json_response};
@@ -31,14 +31,7 @@ use hyper::body::{Body, Incoming};
 use params::{bind_parameters, rewrite_named_sql};
 use secret::{SecretResolver, resolve_and_verify_db_user, validate_secret_arn};
 use serde::Serialize;
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use tx_token::{decode_tx_token, encode_tx_token};
 use types::{
@@ -72,7 +65,6 @@ pub struct RdsDataApiApp {
     max_body_bytes: usize,
     body_read_timeout: Duration,
     request_timeout: Duration,
-    req_seq: AtomicU64,
 }
 
 impl RdsDataApiApp {
@@ -96,7 +88,6 @@ impl RdsDataApiApp {
             max_body_bytes: options.max_body_bytes,
             body_read_timeout: options.body_read_timeout,
             request_timeout: options.request_timeout,
-            req_seq: AtomicU64::new(1),
         })
     }
 
@@ -113,82 +104,86 @@ impl RdsDataApiApp {
         B: Body + Unpin,
         B::Data: Buf,
     {
-        let req_id = format!("gjrdb-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (parts, body) = req.into_parts();
-        let transport = self.verifier.resolve_edge_transport(
-            parts.extensions.get::<SocketAddr>().map(SocketAddr::ip),
-            gateway_kit::http::verified_peer(&parts.extensions),
-            &parts.headers,
-        );
-
-        if parts.method != Method::POST {
-            return to_http_error(
-                &DataApiError::bad_request("RDS Data API requires HTTP POST"),
-                &req_id,
+        let req_id_val = request_id(&parts);
+        let req_id = req_id_val.to_string();
+        with_request_id_span(req_id_val, async move {
+            let transport = self.verifier.resolve_edge_transport(
+                parts.extensions.get::<SocketAddr>().map(SocketAddr::ip),
+                gateway_kit::http::verified_peer(&parts.extensions),
+                &parts.headers,
             );
-        }
 
-        let Ok(_permit) = self.active_limit.try_acquire() else {
-            return to_http_error(
-                &DataApiError::bad_request("gateway active request limit reached"),
-                &req_id,
-            );
-        };
+            if parts.method != Method::POST {
+                return to_http_error(
+                    &DataApiError::bad_request("RDS Data API requires HTTP POST"),
+                    &req_id,
+                );
+            }
 
-        let body_bytes = match collect_budgeted_body(
-            body,
-            &parts.headers,
-            self.max_body_bytes,
-            &self.body_budget,
-            self.body_read_timeout,
-        )
+            let Ok(_permit) = self.active_limit.try_acquire() else {
+                return to_http_error(
+                    &DataApiError::bad_request("gateway active request limit reached"),
+                    &req_id,
+                );
+            };
+
+            let body_bytes = match collect_budgeted_body(
+                body,
+                &parts.headers,
+                self.max_body_bytes,
+                &self.body_budget,
+                self.body_read_timeout,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(err) => return body_collect_error_response(err, &req_id),
+            };
+
+            let path = parts.uri.path();
+            let query = parts.uri.query().unwrap_or("");
+            let sig_req = SigV4Request {
+                method: parts.method.as_str(),
+                path,
+                query,
+                headers: &parts.headers,
+                body: body_bytes.as_bytes(),
+            };
+
+            let result = match path {
+                "/Execute" => {
+                    self.handle_execute(sig_req, body_bytes.as_bytes(), transport)
+                        .await
+                }
+                "/BatchExecute" => {
+                    self.handle_batch_execute(sig_req, body_bytes.as_bytes(), transport)
+                        .await
+                }
+                "/BeginTransaction" => {
+                    self.handle_begin_tx(sig_req, body_bytes.as_bytes(), transport)
+                        .await
+                }
+                "/CommitTransaction" => {
+                    self.handle_commit_tx(sig_req, body_bytes.as_bytes(), transport)
+                        .await
+                }
+                "/RollbackTransaction" => {
+                    self.handle_rollback_tx(sig_req, body_bytes.as_bytes(), transport)
+                        .await
+                }
+                _ => Err(DataApiError::not_found(format!(
+                    "unknown RDS Data API route '{path}'"
+                ))),
+            };
+            drop(body_bytes);
+
+            match result {
+                Ok(json_bytes) => ok_json_response(json_bytes, &req_id),
+                Err(err) => to_http_error(&err, &req_id),
+            }
+        })
         .await
-        {
-            Ok(b) => b,
-            Err(err) => return body_collect_error_response(err, &req_id),
-        };
-
-        let path = parts.uri.path();
-        let query = parts.uri.query().unwrap_or("");
-        let sig_req = SigV4Request {
-            method: parts.method.as_str(),
-            path,
-            query,
-            headers: &parts.headers,
-            body: body_bytes.as_bytes(),
-        };
-
-        let result = match path {
-            "/Execute" => {
-                self.handle_execute(sig_req, body_bytes.as_bytes(), transport)
-                    .await
-            }
-            "/BatchExecute" => {
-                self.handle_batch_execute(sig_req, body_bytes.as_bytes(), transport)
-                    .await
-            }
-            "/BeginTransaction" => {
-                self.handle_begin_tx(sig_req, body_bytes.as_bytes(), transport)
-                    .await
-            }
-            "/CommitTransaction" => {
-                self.handle_commit_tx(sig_req, body_bytes.as_bytes(), transport)
-                    .await
-            }
-            "/RollbackTransaction" => {
-                self.handle_rollback_tx(sig_req, body_bytes.as_bytes(), transport)
-                    .await
-            }
-            _ => Err(DataApiError::not_found(format!(
-                "unknown RDS Data API route '{path}'"
-            ))),
-        };
-        drop(body_bytes);
-
-        match result {
-            Ok(json_bytes) => ok_json_response(json_bytes, &req_id),
-            Err(err) => to_http_error(&err, &req_id),
-        }
     }
 
     async fn handle_execute(

@@ -220,6 +220,8 @@ struct ErrorWireBody<'a> {
     message: &'a str,
     #[serde(rename = "CancellationReasons", skip_serializing_if = "slice_is_empty")]
     cancellation_reasons: &'a [CancellationReason],
+    #[serde(rename = "RequestId", skip_serializing_if = "str::is_empty")]
+    request_id: &'a str,
 }
 
 fn slice_is_empty<T>(s: &&[T]) -> bool {
@@ -250,11 +252,12 @@ impl DynamoErrorMapper {
         }
     }
 
-    pub fn to_json_bytes(err: &DynamoError) -> Vec<u8> {
+    pub fn to_json_bytes_with_request_id(err: &DynamoError, request_id: &str) -> Vec<u8> {
         let body = ErrorWireBody {
             __type: err.code.wire_type(),
             message: &err.message,
             cancellation_reasons: &err.cancellation_reasons,
+            request_id,
         };
         serde_json::to_vec(&body).unwrap_or_else(|_| {
             br#"{"__type":"com.amazonaws.dynamodb.v20120810#InternalServerError","message":"error serialization failed"}"#.to_vec()
@@ -294,7 +297,7 @@ impl DynamoErrorMapper {
         status: StatusCode,
         request_id: &str,
     ) -> Response<Full<Bytes>> {
-        let payload = Self::to_json_bytes(err);
+        let payload = Self::to_json_bytes_with_request_id(err, request_id);
         let mut resp = Response::new(Full::new(Bytes::from(payload)));
         *resp.status_mut() = status;
         resp.headers_mut().insert(
@@ -438,5 +441,30 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn access_denied_error_body_includes_request_id() {
+        use http_body_util::BodyExt;
+
+        let req_id = contracts::RequestId::new().to_string();
+        let resp =
+            DynamoErrorMapper::to_http_response(&DynamoError::access_denied("denied"), &req_id);
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            resp.headers()
+                .get("x-amzn-requestid")
+                .and_then(|v| v.to_str().ok()),
+            Some(req_id.as_str())
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            parsed["__type"]
+                .as_str()
+                .unwrap()
+                .ends_with("AccessDeniedException")
+        );
+        assert_eq!(parsed["RequestId"], req_id);
     }
 }

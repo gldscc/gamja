@@ -59,6 +59,7 @@ pub mod redact;
 pub mod registry;
 #[cfg(feature = "control")]
 pub mod replication;
+pub mod request_id;
 #[cfg(any(feature = "block", feature = "control"))]
 pub mod routing;
 pub mod rpc_wire;
@@ -105,6 +106,7 @@ pub use branch::{
 };
 #[cfg(feature = "control")]
 pub use quarantine::QuarantineSet;
+pub use request_id::{RequestId, RequestIdError, ULID_STR_LEN, Ulid};
 pub use secret::{REDACTED, SecretString};
 #[cfg(feature = "control")]
 pub use security_shield::{

@@ -153,8 +153,11 @@ fn dynamo_json_codec_errors_and_admission_bounds() {
         let m = DynamoErrorMapper::from_model_error(err);
         let resp = DynamoErrorMapper::to_http_response(&m, "r1");
         assert!(resp.status() == 400 && resp.headers()["content-type"] == DYNAMO_JSON_CONTENT_TYPE);
-        let b: Value = serde_json::from_slice(&DynamoErrorMapper::to_json_bytes(&m)).unwrap();
+        let b: Value =
+            serde_json::from_slice(&DynamoErrorMapper::to_json_bytes_with_request_id(&m, "r1"))
+                .unwrap();
         assert!(b["__type"].as_str().unwrap().ends_with(code));
+        assert_eq!(b["RequestId"], "r1");
     }
     let tx = DynamoError::transaction_canceled(
         "c",
@@ -163,7 +166,9 @@ fn dynamo_json_codec_errors_and_admission_bounds() {
             message: None,
         }],
     );
-    let tb: Value = serde_json::from_slice(&DynamoErrorMapper::to_json_bytes(&tx)).unwrap();
+    let tb: Value =
+        serde_json::from_slice(&DynamoErrorMapper::to_json_bytes_with_request_id(&tx, "r2"))
+            .unwrap();
     assert!(
         tb["__type"]
             .as_str()

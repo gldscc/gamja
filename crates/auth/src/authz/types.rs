@@ -381,6 +381,7 @@ pub struct AuthzRequest<'a> {
     pub allow_console_admin: Option<bool>,
     pub email_verified: Option<bool>,
     pub tag_loader: Option<LazyTagLoader<'a>>,
+    pub request_id: Option<contracts::RequestId>,
 }
 
 static EMPTY_STR_MAP: BTreeMap<String, String> = BTreeMap::new();
@@ -409,7 +410,13 @@ impl<'a> AuthzRequest<'a> {
             allow_console_admin: None,
             email_verified: None,
             tag_loader: None,
+            request_id: None,
         }
+    }
+
+    pub fn with_request_id(mut self, request_id: contracts::RequestId) -> Self {
+        self.request_id = Some(request_id);
+        self
     }
 
     pub fn with_inline_policy(mut self, inline_policy_json: &'a str) -> Self {

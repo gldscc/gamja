@@ -364,3 +364,145 @@ async fn readiness_distinguishes_proxy_listener_from_unrelated_listener() {
     upstream_shutdown.notify_one();
     let _ = upstream_task.await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edge_mints_overwrites_sanitizes_and_echoes_request_id_on_proxy_and_errors() {
+    use contracts::{RequestId, headers};
+    use parking_lot::Mutex;
+
+    type ObservedHeaders = Vec<(Option<String>, Option<String>)>;
+    let observed_headers: Arc<Mutex<ObservedHeaders>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_for_srv = Arc::clone(&observed_headers);
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream_addr = upstream_listener.local_addr().expect("addr");
+    let upstream_shutdown = Arc::new(Notify::new());
+    let upstream_shutdown_rx = Arc::clone(&upstream_shutdown);
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = upstream_shutdown_rx.notified() => break,
+                (tcp, _) = streaming::net::accept_resilient(&upstream_listener) => {
+                    let observed = Arc::clone(&observed_for_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(tcp);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let observed = Arc::clone(&observed);
+                            async move {
+                                let req_id = req
+                                    .headers()
+                                    .get(headers::REQUEST_ID)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                let client_id = req
+                                    .headers()
+                                    .get(headers::CLIENT_REQUEST_ID)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                observed.lock().push((req_id, client_id));
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from_static(b"ok")))
+                                        .expect("resp"),
+                                )
+                            }
+                        });
+                        let _ = AutoHttpBuilder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let edge_addr = free_loopback_addr();
+    let probe_addr = free_loopback_addr();
+    let mut cfg = EdgeConfig::for_role(EdgeRole::Control);
+    cfg.bind = edge_addr;
+    cfg.metrics_bind = Some(probe_addr);
+    cfg.downstream_tls = DownstreamTlsMode::Plaintext;
+    cfg.upstream_tls = false;
+    cfg.drain_timeout_seconds = 1;
+    cfg.upstreams = loopback_upstreams(upstream_addr);
+
+    let daemon = RunningDaemon::start(cfg, None).await;
+
+    // 1. Client-sent x-gamja-request-id is overwritten with a freshly minted ULID,
+    //    and the valid client value is moved to x-gamja-client-request-id.
+    let spoofed = RequestId::new().to_string();
+    let resp1 = send_h1_request(
+        edge_addr,
+        Request::builder()
+            .uri("/console/api/snapshot")
+            .header(header::HOST, "edge.gamja.local")
+            .header(headers::REQUEST_ID, spoofed.as_str())
+            .body(Empty::<Bytes>::new())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let resp1_id = resp1
+        .headers()
+        .get(headers::REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .expect("edge must echo x-gamja-request-id");
+    assert_ne!(
+        resp1_id, spoofed,
+        "client x-gamja-request-id must never be used"
+    );
+    assert!(RequestId::parse_strict(resp1_id).is_ok());
+    let (up_req_id, up_client_id) = observed_headers.lock()[0].clone();
+    assert_eq!(up_req_id.as_deref(), Some(resp1_id));
+    assert_eq!(up_client_id.as_deref(), Some(spoofed.as_str()));
+
+    // 2. Oversize (>128 bytes) client x-gamja-request-id is dropped rather than forwarded.
+    let oversize = "x".repeat(129);
+    let resp2 = send_h1_request(
+        edge_addr,
+        Request::builder()
+            .uri("/console/api/snapshot")
+            .header(header::HOST, "edge.gamja.local")
+            .header(headers::REQUEST_ID, oversize.as_str())
+            .header(headers::CLIENT_REQUEST_ID, "spoofed-client-header")
+            .body(Empty::<Bytes>::new())
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let resp2_id = resp2
+        .headers()
+        .get(headers::REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .expect("edge must echo x-gamja-request-id");
+    assert!(RequestId::parse_strict(resp2_id).is_ok());
+    let (up_req_id2, up_client_id2) = observed_headers.lock()[1].clone();
+    assert_eq!(up_req_id2.as_deref(), Some(resp2_id));
+    assert_eq!(up_client_id2, None);
+
+    // 3. Edge-generated error (403/404 route denial) also returns x-gamja-request-id.
+    let denied = send_h1_request(
+        edge_addr,
+        Request::builder()
+            .uri("/s3-bucket/object")
+            .header(header::HOST, "s3.gamja.local")
+            .header(headers::REQUEST_ID, spoofed.as_str())
+            .body(Empty::<Bytes>::new())
+            .expect("req"),
+    )
+    .await;
+    assert!(denied.status().is_client_error());
+    let denied_id = denied
+        .headers()
+        .get(headers::REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .expect("edge-generated error must return x-gamja-request-id");
+    assert_ne!(denied_id, spoofed);
+    assert!(RequestId::parse_strict(denied_id).is_ok());
+
+    daemon.shutdown.notify_one();
+    let _ = tokio::task::spawn_blocking(move || daemon.stop()).await;
+    upstream_shutdown.notify_one();
+    let _ = upstream_task.await;
+}

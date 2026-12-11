@@ -84,6 +84,8 @@ pub use defaults::{
     default_true, default_workers, loopback_addr, parse_bool_env, resolve_relative_path,
     split_csv_entries,
 };
+#[cfg(feature = "http-server")]
+pub use http::{request_id, with_request_id_span};
 #[cfg(feature = "http-mtls")]
 pub use lifecycle::bootstrap_gateway_mtls_async;
 pub use lifecycle::{

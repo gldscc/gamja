@@ -40,6 +40,7 @@ pub struct TableAuthContext<'a> {
     pub executor: Option<&'a Arc<dyn PartitionExecutor>>,
     pub source_ip: Option<IpAddr>,
     pub secure_transport: Option<bool>,
+    pub request_id: Option<contracts::RequestId>,
 }
 
 struct LeadingKeysContext {
@@ -172,6 +173,7 @@ impl SigV4Verifier {
                     resource_policy_namespace: None,
                     transport: FrontDoorTransport::resolved(ctx.source_ip, ctx.secure_transport),
                     deny_message: "caller policy denies requested table operation",
+                    request_id: ctx.request_id,
                 },
                 Some(loader),
             )
@@ -441,6 +443,7 @@ mod tests {
             executor: Some(&executor),
             source_ip: None,
             secure_transport: None,
+            request_id: None,
         };
 
         // Prove per-table loader contexts share the exact same Arc<Value> allocation (zero deep copy).
@@ -514,6 +517,7 @@ mod tests {
             executor: Some(&executor),
             source_ip: None,
             secure_transport: None,
+            request_id: None,
         };
         for table in ["orders", "users"] {
             verifier
@@ -547,6 +551,7 @@ mod tests {
             executor: Some(&executor),
             source_ip: None,
             secure_transport: None,
+            request_id: None,
         };
         verifier
             .verify_and_authorize_ctx_at(
@@ -609,6 +614,7 @@ mod tests {
                 executor: Some(&executor),
                 source_ip: None,
                 secure_transport: None,
+                request_id: None,
             };
             verifier
                 .verify_and_authorize_ctx_at(
