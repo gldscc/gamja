@@ -416,6 +416,8 @@ struct InMemoryOwnerState {
     legacy_branch_owners: BTreeMap<String, Vec<u8>>,
     #[cfg(feature = "user")]
     branch_migration_done: bool,
+    #[cfg(feature = "user")]
+    fail_legacy_branch_owner_removal: bool,
 }
 
 /// Test-only in-memory User Space metadata backend.
@@ -423,6 +425,13 @@ struct InMemoryOwnerState {
 #[derive(Default)]
 pub(crate) struct InMemoryOwnerStateBackend {
     state: parking_lot::Mutex<InMemoryOwnerState>,
+}
+
+#[cfg(all(test, feature = "user"))]
+impl InMemoryOwnerStateBackend {
+    pub(crate) fn fail_legacy_branch_owner_removal(&self) {
+        self.state.lock().fail_legacy_branch_owner_removal = true;
+    }
 }
 
 #[cfg(test)]
@@ -506,7 +515,13 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
 
     #[cfg(feature = "user")]
     fn remove_legacy_branch_owner(&self, branch_id: &str) -> Result<()> {
-        self.state.lock().legacy_branch_owners.remove(branch_id);
+        let mut state = self.state.lock();
+        if state.fail_legacy_branch_owner_removal {
+            return Err(Error::Io(std::io::Error::other(
+                "injected legacy branch owner removal failure",
+            )));
+        }
+        state.legacy_branch_owners.remove(branch_id);
         Ok(())
     }
 

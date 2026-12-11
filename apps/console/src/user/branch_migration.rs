@@ -280,12 +280,14 @@ mod tests {
     use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput};
     use contracts::{
         authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
-        branch::{BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
+        branch::{AsOfPoint, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
         branch_rpc::{
             BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_req,
             encode_branch_rpc_resp,
         },
+        rpc_wire::decode_rpc_wire,
     };
+    use model::binary::Magic;
     use std::{collections::BTreeMap, time::Instant};
     use transport::{
         AgentEndpoint, AgentPool, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
@@ -680,6 +682,99 @@ mod tests {
         Ok(())
     }
 
+    #[derive(serde::Deserialize)]
+    enum LegacyBranchCreateRpc {
+        CreateBranch(LegacyCreateBranchReq),
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyCreateBranchReq {
+        branch_id: BranchId,
+        parent_branch: Option<BranchId>,
+        scope: BranchScope,
+        as_of: Option<AsOfPoint>,
+    }
+
+    async fn assert_create_waits_for_gjbr02(advertises_gjbr01: bool) -> Result<()> {
+        let branches = Arc::new(InMemoryBranchBackend::with_frame_format(
+            BranchFrameFormat::Gjbr01,
+        ));
+        let mut router = MultiplexRouter::new();
+        router.register(ExtensionRoute::new(
+            PATH_BRANCH_CALL,
+            ExtensionRbacPolicy::roles([pki::PeerRole::Console]),
+            Arc::new({
+                let branches = branches.clone();
+                move |ctx: ExtensionContext| {
+                    let branches = branches.clone();
+                    async move {
+                        let reply = if advertises_gjbr01
+                            && decode_branch_rpc_req(&ctx.body)? == BranchRpcReq::GetFrameFormat
+                        {
+                            BranchRpcResp::FrameFormat(BranchFrameFormat::Gjbr01)
+                        } else {
+                            // A released peer accepts legacy creates but rejects the new field
+                            // and, before the probe was introduced, the unknown request variant.
+                            let LegacyBranchCreateRpc::CreateBranch(req) =
+                                decode_rpc_wire(Magic::BranchRpcWire, &ctx.body)?;
+                            BranchRpcResp::CreatedBranch(branches.create_branch(
+                                &CreateBranchReq {
+                                    branch_id: req.branch_id,
+                                    parent_branch: req.parent_branch,
+                                    scope: req.scope,
+                                    as_of: req.as_of,
+                                    owner: None,
+                                },
+                            )?)
+                        };
+                        Ok(encode_branch_rpc_resp(&reply)?.into())
+                    }
+                }
+            }),
+        ))?;
+        let pki = crate::test_mtls::get();
+        let server = pki.serve(MultiplexServices::default().with_router(router)?)?;
+        let pool = AgentPool::direct(AgentEndpoint::direct(server.address()), pki.pool_cfg())?;
+        let ops = test_user_ops(None)
+            .await
+            .with_branch_catalog(Arc::new(RpcBranchBackend::new(pool.branch_client()?)));
+        let (alice, _, _) = setup_roles(&ops).await;
+        let branch_id = BranchId::parse("blocked-before-activation")?;
+        let result = ops
+            .user_create_branch(
+                &alice,
+                CreateBranchReq {
+                    branch_id: branch_id.clone(),
+                    parent_branch: None,
+                    scope: BranchScope::Bucket("shared-bucket".into()),
+                    as_of: None,
+                    owner: None,
+                },
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(UserApiError::Core(Error::FeatureNotActive))),
+            "expected retryable FeatureNotActive, got {result:?}"
+        );
+        assert!(matches!(
+            branches.get_branch(&branch_id),
+            Err(Error::NotFound)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_is_retryable_when_agent_rejects_frame_probe() -> Result<()> {
+        assert_create_waits_for_gjbr02(false).await
+    }
+
+    #[tokio::test]
+    async fn create_is_retryable_when_gjbr01_agent_denies_unknown_fields() -> Result<()> {
+        assert_create_waits_for_gjbr02(true).await
+    }
+
     #[tokio::test]
     async fn recreate_retires_stale_owner_row_without_granting_old_owner_access() -> Result<()> {
         let branches = Arc::new(InMemoryBranchBackend::default());
@@ -739,6 +834,87 @@ mod tests {
             ops.run_branch_owner_migration().await?,
             MigrationOutcome::Completed
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recreated_owned_branches_ignore_stranded_legacy_rows() -> Result<()> {
+        let branches = Arc::new(InMemoryBranchBackend::with_frame_format(
+            BranchFrameFormat::Gjbr01,
+        ));
+        let owners = Arc::new(InMemoryOwnerStateBackend::default());
+        let ops = test_user_ops(None)
+            .await
+            .with_branch_catalog(branches.clone())
+            .with_owner_state_backend(owners.clone());
+        let (alice, bob, _) = setup_roles(&ops).await;
+        let console_id = BranchId::parse("recreated-via-console")?;
+        let direct_id = BranchId::parse("recreated-via-catalog")?;
+        let request = |branch_id: &BranchId| CreateBranchReq {
+            branch_id: branch_id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("shared-bucket".into()),
+            as_of: None,
+            owner: None,
+        };
+
+        for id in [&console_id, &direct_id] {
+            branches.create_branch(&request(id))?;
+            owners.save_legacy_branch_owner(id.as_str(), alice.principal.as_bytes())?;
+            ops.validate_user_branch_selector(&alice, Some(id.as_str()))
+                .await
+                .expect("Alice owns the original branch through its legacy row");
+        }
+
+        branches.latch_gjbr02();
+        owners.fail_legacy_branch_owner_removal();
+        for id in [&console_id, &direct_id] {
+            assert!(matches!(
+                ops.user_delete_branch(
+                    &alice,
+                    &DeleteBranchReq {
+                        branch_id: id.clone()
+                    }
+                )
+                .await,
+                Err(UserApiError::Core(Error::Io(_)))
+            ));
+            assert!(matches!(branches.get_branch(id), Err(Error::NotFound)));
+        }
+
+        // The Console commits the branch before trying to remove the legacy row.
+        assert!(matches!(
+            ops.user_create_branch(&bob, request(&console_id)).await,
+            Err(UserApiError::Core(Error::Io(_)))
+        ));
+        let bob_owner = BranchOwner::parse(&bob.principal)?;
+        branches.create_branch(&CreateBranchReq {
+            owner: Some(bob_owner.clone()),
+            ..request(&direct_id)
+        })?;
+
+        for id in [&console_id, &direct_id] {
+            assert_eq!(branches.get_branch(id)?.owner, Some(bob_owner.clone()));
+            assert_eq!(
+                owners.find_legacy_branch_owner(id.as_str())?.as_deref(),
+                Some(alice.principal.as_bytes())
+            );
+            ops.validate_user_branch_selector(&bob, Some(id.as_str()))
+                .await
+                .expect("the persisted frame owner can select the recreated branch");
+            assert!(matches!(
+                ops.validate_user_branch_selector(&alice, Some(id.as_str()))
+                    .await,
+                Err(UserApiError::Forbidden(_))
+            ));
+        }
+        assert!(
+            ops.user_list_branches(&alice, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(ops.user_list_branches(&bob, None).await.unwrap().len(), 2);
         Ok(())
     }
 

@@ -350,6 +350,10 @@ impl UserOpsService {
         )
         .await?;
         self.authorize_branch_scope(auth, &req.scope, true).await?;
+        // Legacy agents cannot decode the owner field in an owned create.
+        if self.catalogs.branches.branch_frame_format()? == BranchFrameFormat::Gjbr01 {
+            return Err(Error::FeatureNotActive.into());
+        }
         if let Some(parent) = &req.parent_branch
             && !parent.is_main()
         {
