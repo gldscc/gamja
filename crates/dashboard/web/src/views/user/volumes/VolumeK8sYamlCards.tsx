@@ -10,14 +10,40 @@ export interface VolumeK8sYamlCardsProps {
   volume: UserVolume;
 }
 
-export function VolumeK8sYamlCards({ volume }: VolumeK8sYamlCardsProps) {
-  const { toast } = useToast();
-  const { copy } = useCopyToClipboard();
-  const scName = volume.storage_class || 'gamja-block';
-  const pvcName = volume.pvc_name || volume.id;
-  const capGiB = Math.max(1, Math.round((volume.capacity_bytes || 10 * 1024 ** 3) / 1024 ** 3));
+const K8S_BINARY_UNITS = [
+  { suffix: 'Pi', factor: 1024 ** 5 },
+  { suffix: 'Ti', factor: 1024 ** 4 },
+  { suffix: 'Gi', factor: 1024 ** 3 },
+  { suffix: 'Mi', factor: 1024 ** 2 },
+  { suffix: 'Ki', factor: 1024 },
+] as const;
 
-  const storageClassYaml = `apiVersion: storage.k8s.io/v1
+export function formatK8sStorageQuantity(bytes: number): string | null {
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) {
+    return null;
+  }
+  for (const { suffix, factor } of K8S_BINARY_UNITS) {
+    if (bytes % factor === 0) {
+      return `${bytes / factor}${suffix}`;
+    }
+  }
+  return String(bytes);
+}
+
+function optionalYamlScalar(
+  value: string | null | undefined,
+  placeholder: string,
+  fieldName: string,
+): string {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : `${placeholder} # placeholder: ${fieldName} not reported`;
+}
+
+export function buildVolumeStorageClassYaml(volume: UserVolume): string {
+  const scName = optionalYamlScalar(volume.storage_class, 'gamja-block', 'storage_class');
+  const tier = optionalYamlScalar(volume.tier, 'hot', 'tier');
+
+  return `apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: ${scName}
@@ -25,20 +51,51 @@ provisioner: block.csi.gamja.io
 allowVolumeExpansion: true
 volumeBindingMode: WaitForFirstConsumer
 parameters:
-  tier: ${volume.tier || 'hot'}`;
+  tier: ${tier}`;
+}
 
-  const pvcYaml = `apiVersion: v1
+export function buildVolumePvcYaml(volume: UserVolume): string {
+  const pvcName = optionalYamlScalar(volume.pvc_name, volume.id, 'pvc_name');
+  const namespace = optionalYamlScalar(volume.namespace, 'default', 'namespace');
+  const scName = optionalYamlScalar(volume.storage_class, 'gamja-block', 'storage_class');
+
+  const reportedVolumeMode = volume.volume_mode?.trim();
+  const volumeModeLine = reportedVolumeMode
+    ? `  volumeMode: ${reportedVolumeMode}`
+    : '  # volumeMode: omitted by volume metadata (Kubernetes defaults to Filesystem)';
+
+  const reportedAccessModes = (volume.access_modes ?? [])
+    .map((mode) => mode.trim())
+    .filter((mode) => mode.length > 0);
+  const accessModesBlock =
+    reportedAccessModes.length > 0
+      ? reportedAccessModes.map((mode) => `    - ${mode}`).join('\n')
+      : '    - ReadWriteOnce # placeholder: access_modes not reported';
+
+  const storageQuantity =
+    formatK8sStorageQuantity(volume.capacity_bytes) ??
+    '10Gi # placeholder: capacity_bytes not reported';
+
+  return `apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: ${pvcName}
-  namespace: ${volume.namespace || 'default'}
+  namespace: ${namespace}
 spec:
+${volumeModeLine}
   accessModes:
-    - ReadWriteOnce
+${accessModesBlock}
   storageClassName: ${scName}
   resources:
     requests:
-      storage: ${capGiB}Gi`;
+      storage: ${storageQuantity}`;
+}
+
+export function VolumeK8sYamlCards({ volume }: VolumeK8sYamlCardsProps) {
+  const { toast } = useToast();
+  const { copy } = useCopyToClipboard();
+  const storageClassYaml = buildVolumeStorageClassYaml(volume);
+  const pvcYaml = buildVolumePvcYaml(volume);
 
   return (
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
