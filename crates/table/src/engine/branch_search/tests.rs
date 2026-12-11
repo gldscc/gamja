@@ -1,6 +1,8 @@
 use super::{
     BranchBm25Stats, BranchSearchBudget, DEFAULT_MAX_EXACT_ROWS, MAX_MAIN_REQUERIES, cmp_table_key,
-    dense::run_bounded_dense_expansion, sparse::compute_branch_bm25_stats_for_terms,
+    delta::{DeltaCollectReq, DeltaScanPrefix},
+    dense::run_bounded_dense_expansion,
+    sparse::compute_branch_bm25_stats_for_terms,
 };
 use crate::{
     engine::{
@@ -1941,4 +1943,387 @@ fn branch_search_nested_child_respects_overlay_cutoffs() {
         Some(&AttributeValue::S("parent_before_child".into()))
     );
     assert!(resp.hits.iter().all(|h| h.key != doc_key(3)));
+}
+
+#[test]
+fn branch_drift_discovery_is_o_changed_under_large_retained_history() {
+    let (_dir, store, engine) = setup_engine("o-changed-history", 64 << 20);
+    let tid = TableId(910);
+    let schema = make_schema(tid, 4, 4, 4);
+    engine.create_table(&schema).unwrap();
+
+    // Seed initial rows on main.
+    let seed_rows: Vec<Item> = (0..64i64)
+        .map(|i| {
+            make_item(
+                i,
+                vec![1.0, (i as f32) * 0.01, 0.0, 0.0],
+                format!("seed_{i} common_token"),
+                "seed",
+                vec![vec![1.0, 0.0, 0.0, 0.0]],
+            )
+        })
+        .collect();
+    put_main_batch(&engine, tid, &seed_rows);
+
+    // Pin an older branch so subsequent main mutations retain a large history log.
+    create_branch_meta(&store, "old-pin", None, &schema.name, None, 1_000);
+    let old_pin_gen = store.generation().unwrap();
+
+    // Perform 300 distinct main mutations (12 batches x 25 rows) retained by `old-pin`.
+    for round in 0..12i64 {
+        let batch: Vec<Item> = (0..25i64)
+            .map(|offset| {
+                let step = round * 25 + offset;
+                let doc_id = step % 64;
+                make_item(
+                    doc_id,
+                    vec![0.0, 1.0, (step as f32) * 0.001, 0.0],
+                    format!("retained_step_{step} common_token"),
+                    "retained",
+                    vec![vec![0.0, 1.0, 0.0, 0.0]],
+                )
+            })
+            .collect();
+        put_main_batch(&engine, tid, &batch);
+    }
+
+    // Create a newer branch after all 300 retained mutations: it has zero drift.
+    create_branch_meta(&store, "fresh", None, &schema.name, None, 2_000);
+    let fresh_sel = branch_selector("fresh");
+    let row_pfx = crate::keys::row_prefix(tid).unwrap();
+    let row_end = crate::keys::prefix_end(&row_pfx);
+
+    let snap0 = store.snapshot().unwrap();
+    // Confirm a large retained change-index log exists above `old-pin`.
+    let (_, retained_stats) = branch::changed_since_counted(
+        &snap0,
+        Some(&row_pfx),
+        old_pin_gen,
+        None,
+        branch::MAX_CHANGE_SCAN_LIMIT,
+    )
+    .unwrap();
+    assert!(
+        retained_stats.index_keys_read >= 300,
+        "expected >= 300 retained change-index keys above old-pin, got {}",
+        retained_stats.index_keys_read
+    );
+
+    let view0 = View::open(&snap0, &fresh_sel).unwrap();
+    let delta0 = engine
+        .vector_registry
+        .branch_deltas()
+        .get_or_collect(DeltaCollectReq {
+            snap: &snap0,
+            slab: engine.slab_port().as_ref(),
+            view: &view0,
+            table_id: tid,
+            prefix: DeltaScanPrefix {
+                start: &row_pfx,
+                end: row_end.as_deref(),
+            },
+            budget: BranchSearchBudget::default(),
+            current_store_gen: store.generation().unwrap(),
+        })
+        .unwrap();
+    assert_eq!(delta0.exact_rows, 0);
+    assert_eq!(
+        delta0.drift_scan_stats.index_keys_read, 0,
+        "zero-drift branch must not scan retained history from older pinned branches"
+    );
+    assert_eq!(delta0.drift_preimage_lookups, 0);
+    drop(delta0);
+    drop(snap0);
+
+    // Now mutate exactly K = 3 distinct rows on main after `fresh` forked.
+    let changed_ids = [2i64, 17, 45];
+    for &doc_id in &changed_ids {
+        engine
+            .put_item(&PutItemReq {
+                table_id: tid,
+                item: make_item(
+                    doc_id,
+                    vec![0.0, 0.0, 0.0, 1.0],
+                    format!("post_fresh_{doc_id}"),
+                    "post",
+                    vec![vec![0.0, 0.0, 0.0, 1.0]],
+                ),
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+
+    // Incremental refresh on the cached zero-drift delta visits only post-fresh change-index keys
+    // and performs exactly K = 3 point pre-image lookups (never scanning retained history).
+    let snap1 = store.snapshot().unwrap();
+    let view1 = View::open(&snap1, &fresh_sel).unwrap();
+    let delta_inc = engine
+        .vector_registry
+        .branch_deltas()
+        .get_or_collect(DeltaCollectReq {
+            snap: &snap1,
+            slab: engine.slab_port().as_ref(),
+            view: &view1,
+            table_id: tid,
+            prefix: DeltaScanPrefix {
+                start: &row_pfx,
+                end: row_end.as_deref(),
+            },
+            budget: BranchSearchBudget::default(),
+            current_store_gen: store.generation().unwrap(),
+        })
+        .unwrap();
+    assert_eq!(delta_inc.exact_rows, changed_ids.len());
+    assert_eq!(delta_inc.drift_preimage_lookups, changed_ids.len() as u64);
+    let inc_keys_read = delta_inc.drift_scan_stats.index_keys_read;
+    assert!(
+        inc_keys_read < retained_stats.index_keys_read / 10,
+        "expected O(changed) index scan ({inc_keys_read}) << retained history ({})",
+        retained_stats.index_keys_read
+    );
+    drop(delta_inc);
+
+    // Cold collection (empty cache) visits the exact same O(changed) post-fresh entries.
+    engine.vector_registry.purge_table(tid);
+    let delta_cold = engine
+        .vector_registry
+        .branch_deltas()
+        .get_or_collect(DeltaCollectReq {
+            snap: &snap1,
+            slab: engine.slab_port().as_ref(),
+            view: &view1,
+            table_id: tid,
+            prefix: DeltaScanPrefix {
+                start: &row_pfx,
+                end: row_end.as_deref(),
+            },
+            budget: BranchSearchBudget::default(),
+            current_store_gen: store.generation().unwrap(),
+        })
+        .unwrap();
+    assert_eq!(delta_cold.exact_rows, changed_ids.len());
+    assert_eq!(delta_cold.drift_scan_stats.index_keys_read, inc_keys_read);
+    assert_eq!(delta_cold.drift_preimage_lookups, changed_ids.len() as u64);
+    for &doc_id in &changed_ids {
+        assert!(delta_cold.shadowed.contains(&doc_key(doc_id)));
+    }
+}
+
+#[test]
+fn branch_delta_incremental_refresh_matches_fresh_collect_across_modalities() {
+    let (_dir, store, engine) = setup_engine("inc-refresh-modalities", 64 << 20);
+    let tid = TableId(911);
+    let schema = make_schema(tid, 4, 4, 4);
+    engine.create_table(&schema).unwrap();
+
+    // Create a second unrelated table to generate cross-table snapshot advances.
+    let other_schema = simple_schema(TableId(tid.0 + 1), "unrelated_tbl", "pk", true);
+    engine.create_table(&other_schema).unwrap();
+
+    let seed_rows: Vec<Item> = (0..24i64)
+        .map(|i| {
+            make_item(
+                i,
+                vec![(i as f32 + 1.0).cos(), (i as f32 + 1.0).sin(), 0.25, 0.0],
+                format!("alpha doc_{i} shared_term"),
+                if i % 2 == 0 { "even" } else { "odd" },
+                vec![vec![
+                    (i as f32 + 1.0).cos(),
+                    (i as f32 + 1.0).sin(),
+                    0.25,
+                    0.0,
+                ]],
+            )
+        })
+        .collect();
+    put_main_batch(&engine, tid, &seed_rows);
+
+    create_branch_meta(&store, "dev", None, &schema.name, None, 1_000);
+    // Overlay write on doc 1 and tombstone on doc 2.
+    put_branch(
+        &engine,
+        tid,
+        "dev",
+        make_item(
+            1,
+            vec![1.0, 0.0, 0.0, 0.0],
+            "alpha overlay_one rare_term".into(),
+            "even",
+            vec![vec![1.0, 0.0, 0.0, 0.0]],
+        ),
+    );
+    delete_branch(&engine, tid, "dev", 2);
+
+    let dev_sel = branch_selector("dev");
+    let dense_req = VectorQueryReq {
+        table_id: tid,
+        index_name: "dense_idx".into(),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+        top_k: 10,
+        nprobe: None,
+        oversample: None,
+        partition_key: None,
+        filter: None,
+        consistent_read: false,
+        include_item: true,
+        include_vector: false,
+    };
+    let hybrid_req = HybridQueryReq {
+        table_id: tid,
+        dense_index: Some("dense_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+        sparse_index: Some("bm25_idx".into()),
+        sparse_vector: None,
+        text_query: Some("alpha shared_term rare_term".into()),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: Some(PayloadPredicate::Eq {
+            attribute: "tag".into(),
+            value: PayloadValue::Keyword("even".into()),
+        }),
+        top_k: 10,
+        nprobe: None,
+        ef_search: None,
+        consistent_read: false,
+        include_item: true,
+        explain: false,
+    };
+    let mv_req = MultiVectorQueryReq {
+        table_id: tid,
+        index_name: "mv_idx".into(),
+        query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
+        payload_filter: None,
+        top_k: 10,
+        consistent_read: false,
+        include_item: true,
+        explain: false,
+    };
+
+    // Warm all lazy sub-caches (dense_matrices, shadowed_doc_ids, sparse_deltas, multivec_views, payload_attrs).
+    let _ = engine
+        .vector_query_selector(&dense_req, Some(&dev_sel))
+        .unwrap();
+    let _ = engine
+        .hybrid_query_selector(&hybrid_req, Some(&dev_sel))
+        .unwrap();
+    let _ = engine
+        .multi_vector_query_selector(&mv_req, Some(&dev_sel))
+        .unwrap();
+
+    // Step 1: Unrelated table write advances store.generation() with zero drift on `tid`.
+    let mut other_item: Item = BTreeMap::new();
+    other_item.insert("pk".into(), AttributeValue::S("u".into()));
+    other_item.insert("sk".into(), AttributeValue::N("1".into()));
+    engine
+        .put_item(&PutItemReq {
+            table_id: other_schema.id,
+            item: other_item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .unwrap();
+
+    let dense_zero = engine
+        .vector_query_selector(&dense_req, Some(&dev_sel))
+        .unwrap();
+    let hybrid_zero = engine
+        .hybrid_query_selector(&hybrid_req, Some(&dev_sel))
+        .unwrap();
+    let mv_zero = engine
+        .multi_vector_query_selector(&mv_req, Some(&dev_sel))
+        .unwrap();
+
+    // Step 2: Main mutates overlay-shadowed doc 1, unshadowed doc 3, deletes doc 4, inserts new doc 99.
+    for item in [
+        make_item(
+            1,
+            vec![0.0, 0.0, 0.0, 1.0],
+            "main_overwrote_doc1".into(),
+            "odd",
+            vec![vec![0.0, 0.0, 0.0, 1.0]],
+        ),
+        make_item(
+            3,
+            vec![0.0, 0.0, 1.0, 0.0],
+            "main_drifted_doc3".into(),
+            "odd",
+            vec![vec![0.0, 0.0, 1.0, 0.0]],
+        ),
+        make_item(
+            99,
+            vec![1.0, 0.0, 0.0, 0.0],
+            "alpha rare_term main_only_new".into(),
+            "even",
+            vec![vec![1.0, 0.0, 0.0, 0.0]],
+        ),
+    ] {
+        engine
+            .put_item(&PutItemReq {
+                table_id: tid,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    }
+    engine
+        .delete_item(&DeleteItemReq {
+            table_id: tid,
+            key: doc_key(4),
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .unwrap();
+
+    // Run queries via incremental cache refresh.
+    let dense_inc = engine
+        .vector_query_selector(&dense_req, Some(&dev_sel))
+        .unwrap();
+    let hybrid_inc = engine
+        .hybrid_query_selector(&hybrid_req, Some(&dev_sel))
+        .unwrap();
+    let mv_inc = engine
+        .multi_vector_query_selector(&mv_req, Some(&dev_sel))
+        .unwrap();
+
+    // Compare against cold collection after purging table caches.
+    engine.vector_registry.purge_table(tid);
+    let dense_cold = engine
+        .vector_query_selector(&dense_req, Some(&dev_sel))
+        .unwrap();
+    let hybrid_cold = engine
+        .hybrid_query_selector(&hybrid_req, Some(&dev_sel))
+        .unwrap();
+    let mv_cold = engine
+        .multi_vector_query_selector(&mv_req, Some(&dev_sel))
+        .unwrap();
+
+    let hit_sig = |hits: &[contracts::table::VectorSearchHit]| -> Vec<(TableKey, u32)> {
+        hits.iter()
+            .map(|h| (h.key.clone(), h.score.to_bits()))
+            .collect()
+    };
+    let hybrid_sig = |items: &[contracts::table::HybridScoredItem]| -> Vec<(TableKey, u32)> {
+        items
+            .iter()
+            .map(|h| (h.key.clone(), h.score.to_bits()))
+            .collect()
+    };
+    assert_eq!(hit_sig(&dense_inc.hits), hit_sig(&dense_cold.hits));
+    assert_eq!(
+        hybrid_sig(&hybrid_inc.items),
+        hybrid_sig(&hybrid_cold.items)
+    );
+    assert_eq!(hit_sig(&mv_inc.items), hit_sig(&mv_cold.items));
+    assert_eq!(hit_sig(&dense_zero.hits), hit_sig(&dense_cold.hits));
+    assert_eq!(
+        hybrid_sig(&hybrid_zero.items),
+        hybrid_sig(&hybrid_cold.items)
+    );
+    assert_eq!(hit_sig(&mv_zero.items), hit_sig(&mv_cold.items));
+    // Brand-new main doc 99 must stay invisible on `dev`.
+    assert!(dense_inc.hits.iter().all(|h| h.key != doc_key(99)));
+    assert!(hybrid_inc.items.iter().all(|h| h.key != doc_key(99)));
+    assert!(mv_inc.items.iter().all(|h| h.key != doc_key(99)));
 }

@@ -4,8 +4,9 @@
 //! - Deterministic top-k merge by `(score DESC, key ASC)`.
 
 use super::{
-    BranchSearchBudget, TopKEntry, delta::DeltaScanPrefix, hydrate_main_row_optional,
-    matches_payload_pred, push_top_k,
+    BranchSearchBudget, TopKEntry,
+    delta::{DeltaCollectReq, DeltaScanPrefix},
+    hydrate_main_row_optional, matches_payload_pred, push_top_k,
 };
 use crate::{
     engine::{
@@ -64,17 +65,22 @@ pub(super) fn execute_multivec_branch_query(
     let row_pfx = keys::row_prefix(req.table_id)?;
     let row_end = keys::prefix_end(&row_pfx);
     let view = View::open(&snap, sel)?;
-    let delta = engine.vector_registry.branch_deltas().get_or_collect(
-        &snap,
-        engine.slab_port().as_ref(),
-        &view,
-        req.table_id,
-        DeltaScanPrefix {
-            start: &row_pfx,
-            end: row_end.as_deref(),
-        },
-        budget,
-    )?;
+    let current_store_gen = engine.store.generation()?;
+    let delta = engine
+        .vector_registry
+        .branch_deltas()
+        .get_or_collect(DeltaCollectReq {
+            snap: &snap,
+            slab: engine.slab_port().as_ref(),
+            view: &view,
+            table_id: req.table_id,
+            prefix: DeltaScanPrefix {
+                start: &row_pfx,
+                end: row_end.as_deref(),
+            },
+            budget,
+            current_store_gen,
+        })?;
 
     with_hybrid_scratch(|scratch| {
         let filter_stage = match &req.payload_filter {
@@ -125,6 +131,13 @@ pub(super) fn execute_multivec_branch_query(
                 delta_matched += 1;
                 let d_refs: Vec<&[f32]> = doc_tokens.iter().map(Vec::as_slice).collect();
                 let sim = vector::max_sim_metric_exact(&q_refs, &d_refs, mv_spec.metric)?;
+                if heap.len() == req.top_k
+                    && heap
+                        .peek()
+                        .is_some_and(|worst| sim.total_cmp(&worst.score).is_lt())
+                {
+                    continue;
+                }
                 let row = &delta.live_rows[*live_idx];
                 push_top_k(&mut heap, req.top_k, sim, row.key.clone(), || {
                     req.include_item.then(|| row.item.clone())

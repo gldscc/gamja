@@ -607,6 +607,7 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
         + microbatch.concurrent_latency.errors
         + pushdown.unpushed_latency.errors
         + pushdown.pushdown_latency.errors
+        + branch_aware.zero_drift_dense_latency.errors
         + branch_aware.main_dense_latency.errors
         + branch_aware.branch_dense_latency.errors
         + branch_aware.main_hybrid_latency.errors

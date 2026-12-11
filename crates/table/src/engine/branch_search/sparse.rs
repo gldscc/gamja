@@ -1,7 +1,10 @@
 //! Branch-adjusted sparse BM25/Dot statistics and three-set Block-Max WAND execution.
 
 #[cfg(test)]
-use super::{BranchSearchBudget, delta::DeltaScanPrefix};
+use super::{
+    BranchSearchBudget,
+    delta::{DeltaCollectReq, DeltaScanPrefix},
+};
 use super::{
     cmp_table_key,
     delta::{BranchDelta, SparseBranchDelta},
@@ -87,17 +90,21 @@ pub(crate) fn compute_branch_bm25_stats_for_terms(
 ) -> Result<BranchBm25Stats> {
     let row_pfx = keys::row_prefix(table_id)?;
     let row_end = keys::prefix_end(&row_pfx);
-    let delta = engine.vector_registry.branch_deltas().get_or_collect(
-        snap,
-        engine.slab_port().as_ref(),
-        view,
-        table_id,
-        DeltaScanPrefix {
-            start: &row_pfx,
-            end: row_end.as_deref(),
-        },
-        budget,
-    )?;
+    let delta = engine
+        .vector_registry
+        .branch_deltas()
+        .get_or_collect(DeltaCollectReq {
+            snap,
+            slab: engine.slab_port().as_ref(),
+            view,
+            table_id,
+            prefix: DeltaScanPrefix {
+                start: &row_pfx,
+                end: row_end.as_deref(),
+            },
+            budget,
+            current_store_gen: engine.store.generation()?,
+        })?;
     let shadowed_doc_ids = delta.shadowed_doc_ids(snap, table_id)?;
     let sparse_delta = delta.sparse_delta(snap, table_id, spec, &shadowed_doc_ids)?;
     let cached = engine.get_or_open_sparse_index(snap, table_id, spec)?;
@@ -213,8 +220,14 @@ pub(super) fn run_branch_sparse_leg(
     }
 
     // Set 2 + Set 3: Exact sparse scoring over changed rows using the EXACT SAME branch stats.
-    if !ctx.delta.live_rows.is_empty() {
-        let mut delta_scores: HashMap<u32, f32> = HashMap::new();
+    if !ctx.delta.live_rows.is_empty() && ctx.leg_k > 0 {
+        let mut heap: std::collections::BinaryHeap<super::TopKEntry<true>> =
+            std::collections::BinaryHeap::with_capacity(ctx.leg_k.min(1024));
+        for (key, score) in combined.drain(..) {
+            super::push_top_k(&mut heap, ctx.leg_k, score, key, || None);
+        }
+        let mut delta_scores = vec![0.0f32; ctx.delta.live_rows.len()];
+        let mut touched_indices: Vec<u32> = Vec::new();
         for &(tid, qw, _) in &main_lists {
             if !qw.is_finite() || qw <= 0.0 {
                 continue;
@@ -243,14 +256,39 @@ pub(super) fn run_branch_sparse_leg(
                     }
                     SparseMetric::DotProduct => scale * tf,
                 };
-                *delta_scores.entry(live_idx).or_insert(0.0) += contrib;
+                if delta_scores[idx] == 0.0 && contrib > 0.0 {
+                    touched_indices.push(live_idx);
+                }
+                delta_scores[idx] += contrib;
             }
         }
-        for (live_idx, score) in delta_scores {
-            if score > 0.0 {
-                combined.push((ctx.delta.live_rows[live_idx as usize].key.clone(), score));
+        for live_idx in touched_indices {
+            let idx = live_idx as usize;
+            let score = delta_scores[idx];
+            if score <= 0.0 {
+                continue;
             }
+            if heap.len() == ctx.leg_k
+                && heap
+                    .peek()
+                    .is_some_and(|worst| score.total_cmp(&worst.score).is_lt())
+            {
+                continue;
+            }
+            super::push_top_k(
+                &mut heap,
+                ctx.leg_k,
+                score,
+                ctx.delta.live_rows[idx].key.clone(),
+                || None,
+            );
         }
+        combined = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|e| (e.key, e.score))
+            .collect();
+        return Ok(combined);
     }
 
     combined.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| cmp_table_key(&a.0, &b.0)));

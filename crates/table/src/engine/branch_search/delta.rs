@@ -1,6 +1,6 @@
 //! Bounded three-set branch delta collector (`overlay ∪ main drift`) and snapshot-keyed cache.
 
-use super::{BranchSearchBudget, BranchSearchTooLarge};
+use super::{BranchSearchBudget, BranchSearchTooLarge, delta_refresh};
 use crate::{
     engine::{
         branch_view::TableBranchViewExt,
@@ -11,7 +11,11 @@ use crate::{
     },
     keys,
 };
-use branch::{HistoryIter, RangeScanner, ScanRange, View};
+use branch::{
+    ChangeScanStats, MAX_CHANGE_SCAN_LIMIT, RangeScanner, ScanRange, View, changed_since_counted,
+    codec::State,
+    keys::{OverlayEntry, branch_hist_key, branch_state_key, decode_overlay_value},
+};
 use contracts::{
     branch::BranchId,
     slab::SlabPort,
@@ -24,7 +28,10 @@ use model::{ClockCache, Error, Result};
 use parking_lot::RwLock;
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use vector::sparse::coalesce_sparse_terms;
 use volume::Snapshot;
@@ -32,7 +39,7 @@ use volume::Snapshot;
 const MAX_CACHED_BRANCH_DELTAS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct BranchDeltaCacheKey {
+pub(super) struct BranchDeltaCacheKey {
     table_id: TableId,
     chain: Vec<BranchId>,
     overlay_cutoffs: Vec<Option<u64>>,
@@ -47,20 +54,48 @@ pub(crate) struct DeltaScanPrefix<'a> {
     pub(crate) end: Option<&'a [u8]>,
 }
 
+/// Parameters for snapshot-consistent [`BranchDeltaCache::get_or_collect`].
+#[derive(Clone, Copy)]
+pub(crate) struct DeltaCollectReq<'a> {
+    pub(crate) snap: &'a Snapshot,
+    pub(crate) slab: &'a dyn SlabPort,
+    pub(crate) view: &'a View,
+    pub(crate) table_id: TableId,
+    pub(crate) prefix: DeltaScanPrefix<'a>,
+    pub(crate) budget: BranchSearchBudget,
+    pub(crate) current_store_gen: u64,
+}
+
 type RowPayloadAttrs = Vec<(String, PayloadValue)>;
 type CachedPayloadAttrs = Arc<Vec<RowPayloadAttrs>>;
-type ExtractedSparseDoc = (u32, Vec<(u32, f32)>);
+pub(super) type ExtractedSparseDoc = (u32, Vec<(u32, f32)>);
+
+/// RAII guard marking an in-flight main-trunk COW pre-image commit so incremental drift refresh
+/// never advances its safe watermark past a concurrently staging write.
+pub(crate) struct BranchPreimageCommitGuard<'a> {
+    cache: &'a BranchDeltaCache,
+}
+
+impl Drop for BranchPreimageCommitGuard<'_> {
+    fn drop(&mut self) {
+        self.cache
+            .inflight_preimage_commits
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Bounded CLOCK cache of snapshot-validated [`BranchDelta`] structures keyed by
 /// `(table_id, branch_view_identity, scan_prefix)`.
 pub(crate) struct BranchDeltaCache {
-    inner: RwLock<ClockCache<BranchDeltaCacheKey, Arc<BranchDelta>>>,
+    pub(super) inner: RwLock<ClockCache<BranchDeltaCacheKey, Arc<BranchDelta>>>,
+    inflight_preimage_commits: AtomicUsize,
 }
 
 impl BranchDeltaCache {
     pub(crate) fn new() -> Self {
         Self {
             inner: RwLock::new(ClockCache::new(MAX_CACHED_BRANCH_DELTAS)),
+            inflight_preimage_commits: AtomicUsize::new(0),
         }
     }
 
@@ -68,53 +103,65 @@ impl BranchDeltaCache {
         self.inner.write().retain(|k, _| k.table_id != table_id);
     }
 
-    pub(crate) fn get_or_collect(
-        &self,
-        snap: &Snapshot,
-        slab: &dyn SlabPort,
-        view: &View,
-        table_id: TableId,
-        prefix: DeltaScanPrefix<'_>,
-        budget: BranchSearchBudget,
-    ) -> Result<Arc<BranchDelta>> {
-        let key = BranchDeltaCacheKey {
-            table_id,
-            chain: view.chain.clone(),
-            overlay_cutoffs: view.overlay_cutoffs.clone(),
-            as_of_gen: view.as_of_gen,
-            scan_start: prefix.start.to_vec(),
-        };
-        let snap_gen = snap.generation();
-        if let Some(cached) = self.inner.read().get(&key).cloned()
-            && cached.snap_gen == snap_gen
-        {
-            if cached.exact_rows > budget.max_exact_rows {
-                return Err(BranchSearchTooLarge {
-                    exact_rows: cached.exact_rows,
-                    max_exact_rows: budget.max_exact_rows,
-                }
-                .into());
-            }
-            return Ok(cached);
-        }
+    pub(crate) fn begin_preimage_commit(&self) -> BranchPreimageCommitGuard<'_> {
+        self.inflight_preimage_commits
+            .fetch_add(1, Ordering::SeqCst);
+        BranchPreimageCommitGuard { cache: self }
+    }
 
-        let collected = Arc::new(BranchDelta::collect(
-            snap, slab, view, table_id, prefix, budget,
-        )?);
-        let mut cache = self.inner.write();
-        if let Some(existing) = cache.get(&key).cloned()
-            && existing.snap_gen == snap_gen
-        {
-            if existing.exact_rows > budget.max_exact_rows {
-                return Err(BranchSearchTooLarge {
-                    exact_rows: existing.exact_rows,
-                    max_exact_rows: budget.max_exact_rows,
-                }
-                .into());
+    pub(super) fn is_incremental_safe(&self, snap_gen: u64, current_store_gen: u64) -> bool {
+        self.inflight_preimage_commits.load(Ordering::SeqCst) == 0 && current_store_gen == snap_gen
+    }
+
+    pub(crate) fn get_or_collect(&self, req: DeltaCollectReq<'_>) -> Result<Arc<BranchDelta>> {
+        let key = BranchDeltaCacheKey {
+            table_id: req.table_id,
+            chain: req.view.chain.clone(),
+            overlay_cutoffs: req.view.overlay_cutoffs.clone(),
+            as_of_gen: req.view.as_of_gen,
+            scan_start: req.prefix.start.to_vec(),
+        };
+        let overlay_gens = read_chain_overlay_gens(req.snap, req.view)?;
+        let snap_gen = req.snap.generation();
+        let cached = self.inner.read().get(&key).cloned();
+        if let Some(cached) = cached {
+            if cached.snap_gen == snap_gen && cached.overlay_gens == overlay_gens {
+                check_budget(cached.exact_rows, req.budget)?;
+                return Ok(cached);
             }
+            if cached.incremental_safe
+                && snap_gen > cached.snap_gen
+                && cached.overlay_gens == overlay_gens
+            {
+                return delta_refresh::advance_cached(self, &key, cached, req);
+            }
+        }
+        self.collect_and_insert(&key, req, overlay_gens)
+    }
+
+    pub(super) fn collect_and_insert(
+        &self,
+        key: &BranchDeltaCacheKey,
+        req: DeltaCollectReq<'_>,
+        overlay_gens: Vec<u64>,
+    ) -> Result<Arc<BranchDelta>> {
+        let snap_gen = req.snap.generation();
+        let incremental_safe = self.is_incremental_safe(snap_gen, req.current_store_gen);
+        let collected = Arc::new(BranchDelta::collect(req, overlay_gens, incremental_safe)?);
+        let mut cache = self.inner.write();
+        if let Some(existing) = cache.get(key).cloned()
+            && existing.snap_gen == snap_gen
+            && existing.overlay_gens == collected.overlay_gens
+        {
+            check_budget(existing.exact_rows, req.budget)?;
             return Ok(existing);
         }
-        cache.insert(key, Arc::clone(&collected));
+        let should_insert = cache.get(key).is_none_or(|existing| {
+            existing.snap_gen < snap_gen || existing.overlay_gens != collected.overlay_gens
+        });
+        if should_insert {
+            cache.insert(key.clone(), Arc::clone(&collected));
+        }
         Ok(collected)
     }
 }
@@ -127,6 +174,7 @@ pub(crate) struct LiveBranchRow {
 
 /// Contiguous flat `f32` matrix of valid dense vectors across [`BranchDelta::live_rows`].
 pub(crate) struct DenseDeltaMatrix {
+    pub(super) vector_attr: String,
     pub(crate) dim: usize,
     pub(crate) live_indices: Vec<usize>,
     pub(crate) vectors: Vec<f32>,
@@ -134,6 +182,7 @@ pub(crate) struct DenseDeltaMatrix {
 
 /// Pre-computed O(changed rows) sparse corpus delta + mini inverted index over live changed rows.
 pub(crate) struct SparseBranchDelta {
+    pub(super) spec: SparseIndexSpec,
     pub(crate) doc_count_delta: i64,
     pub(crate) total_doc_len_delta: i64,
     pub(crate) df_deltas: HashMap<u32, i64>,
@@ -143,34 +192,36 @@ pub(crate) struct SparseBranchDelta {
 
 /// Pre-extracted multi-vector token sets across [`BranchDelta::live_rows`].
 pub(crate) struct MultiVecDeltaView {
+    pub(super) attribute: String,
     pub(crate) rows: Vec<(usize, Vec<Vec<f32>>)>,
 }
 
 /// Snapshot-consistent Set 2 (overlay) + Set 3 (main drift) materialized within [`BranchSearchBudget`].
 pub(crate) struct BranchDelta {
     pub(crate) snap_gen: u64,
+    pub(super) overlay_gens: Vec<u64>,
+    pub(super) incremental_safe: bool,
     pub(crate) exact_rows: usize,
-    pub(crate) shadowed: HashSet<TableKey>,
-    pub(crate) live_rows: Vec<LiveBranchRow>,
-    dense_matrices: RwLock<HashMap<String, Arc<DenseDeltaMatrix>>>,
-    shadowed_doc_ids: RwLock<Option<Arc<HashSet<u32>>>>,
-    payload_attrs: RwLock<Option<CachedPayloadAttrs>>,
-    sparse_deltas: RwLock<HashMap<String, Arc<SparseBranchDelta>>>,
-    multivec_views: RwLock<HashMap<String, Arc<MultiVecDeltaView>>>,
+    pub(crate) drift_scan_stats: ChangeScanStats,
+    pub(crate) drift_preimage_lookups: u64,
+    pub(crate) shadowed: Arc<HashSet<TableKey>>,
+    pub(crate) live_rows: Arc<Vec<LiveBranchRow>>,
+    pub(super) dense_matrices: RwLock<HashMap<String, Arc<DenseDeltaMatrix>>>,
+    pub(super) shadowed_doc_ids: RwLock<Option<Arc<HashSet<u32>>>>,
+    pub(super) payload_attrs: RwLock<Option<CachedPayloadAttrs>>,
+    pub(super) sparse_deltas: RwLock<HashMap<String, Arc<SparseBranchDelta>>>,
+    pub(super) multivec_views: RwLock<HashMap<String, Arc<MultiVecDeltaView>>>,
 }
 
 impl BranchDelta {
-    fn collect(
-        snap: &Snapshot,
-        slab: &dyn SlabPort,
-        view: &View,
-        table_id: TableId,
-        prefix: DeltaScanPrefix<'_>,
-        budget: BranchSearchBudget,
+    pub(super) fn collect(
+        req: DeltaCollectReq<'_>,
+        overlay_gens: Vec<u64>,
+        incremental_safe: bool,
     ) -> Result<Self> {
         let range = ScanRange {
-            start_inclusive: prefix.start,
-            end_exclusive: prefix.end,
+            start_inclusive: req.prefix.start,
+            end_exclusive: req.prefix.end,
             after_exclusive: None,
             forward: true,
         };
@@ -178,25 +229,18 @@ impl BranchDelta {
         let mut live_rows: Vec<LiveBranchRow> = Vec::new();
 
         // Set 2: Overlay rows across the branch ancestor chain (leaf -> oldest ancestor).
-        for (branch_id, cutoff) in view.chain.iter().zip(view.overlay_cutoffs.iter()) {
-            let mut scanner = RangeScanner::new_at(snap, branch_id, *cutoff, range)?;
+        for (branch_id, cutoff) in req.view.chain.iter().zip(req.view.overlay_cutoffs.iter()) {
+            let mut scanner = RangeScanner::new_at(req.snap, branch_id, *cutoff, range)?;
             while !scanner.is_exhausted() {
                 scanner.ensure_buffered()?;
                 let Some((raw_uk, val_opt)) = scanner.head_entry()? else {
                     break;
                 };
-                let key = keys::decode_row_key(table_id, raw_uk)?;
+                let key = keys::decode_row_key(req.table_id, raw_uk)?;
                 if !shadowed.contains(&key) {
-                    let next_exact = shadowed.len().saturating_add(1);
-                    if next_exact > budget.max_exact_rows {
-                        return Err(BranchSearchTooLarge {
-                            exact_rows: next_exact,
-                            max_exact_rows: budget.max_exact_rows,
-                        }
-                        .into());
-                    }
+                    check_budget(shadowed.len().saturating_add(1), req.budget)?;
                     if let Some(raw_val) = val_opt {
-                        let item = view.decode_row(snap, slab, raw_val)?;
+                        let item = req.view.decode_row(req.snap, req.slab, raw_val)?;
                         live_rows.push(LiveBranchRow {
                             key: key.clone(),
                             item,
@@ -208,26 +252,41 @@ impl BranchDelta {
             }
         }
 
-        // Set 3: Main drift since `view.as_of_gen` from `\x82branch_hist/`.
-        // Keys already present in Set 2 are shadowed by the branch overlay and skipped.
-        let mut hist = HistoryIter::new(snap, view.as_of_gen, range)?;
-        while !hist.is_exhausted() {
-            hist.ensure_buffered()?;
-            let Some((raw_uk, val_opt)) = hist.head_entry() else {
-                break;
-            };
-            let key = keys::decode_row_key(table_id, raw_uk)?;
-            if !shadowed.contains(&key) {
-                let next_exact = shadowed.len().saturating_add(1);
-                if next_exact > budget.max_exact_rows {
-                    return Err(BranchSearchTooLarge {
-                        exact_rows: next_exact,
-                        max_exact_rows: budget.max_exact_rows,
-                    }
-                    .into());
+        // Set 3: Main drift since `view.as_of_gen` via generation-ordered `\x82branch_hgen/`.
+        // Keys already in Set 2 (or already resolved at an earlier write_gen > as_of_gen) are skipped.
+        let mut drift_scan_stats = ChangeScanStats::default();
+        let mut drift_preimage_lookups = 0u64;
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let (page, stats) = changed_since_counted(
+                req.snap,
+                Some(req.prefix.start),
+                req.view.as_of_gen,
+                cursor.as_deref(),
+                MAX_CHANGE_SCAN_LIMIT,
+            )?;
+            drift_scan_stats.seeks = drift_scan_stats.seeks.saturating_add(stats.seeks);
+            drift_scan_stats.index_keys_read = drift_scan_stats
+                .index_keys_read
+                .saturating_add(stats.index_keys_read);
+
+            for entry in page.keys {
+                if req
+                    .prefix
+                    .end
+                    .is_some_and(|end| entry.key.as_slice() >= end)
+                {
+                    continue;
                 }
-                if let Some(raw_val) = val_opt {
-                    let item = view.decode_row(snap, slab, raw_val)?;
+                let key = keys::decode_row_key(req.table_id, &entry.key)?;
+                if shadowed.contains(&key) {
+                    continue;
+                }
+                check_budget(shadowed.len().saturating_add(1), req.budget)?;
+                let preimage =
+                    read_hist_preimage(req.snap, req.slab, req.view, &entry.key, entry.generation)?;
+                drift_preimage_lookups = drift_preimage_lookups.saturating_add(1);
+                if let Some(item) = preimage {
                     live_rows.push(LiveBranchRow {
                         key: key.clone(),
                         item,
@@ -235,15 +294,23 @@ impl BranchDelta {
                 }
                 shadowed.insert(key);
             }
-            hist.discard_head();
+
+            let Some(next) = page.next_cursor else {
+                break;
+            };
+            cursor = Some(next);
         }
 
         let exact_rows = shadowed.len();
         Ok(Self {
-            snap_gen: snap.generation(),
+            snap_gen: req.snap.generation(),
+            overlay_gens,
+            incremental_safe,
             exact_rows,
-            shadowed,
-            live_rows,
+            drift_scan_stats,
+            drift_preimage_lookups,
+            shadowed: Arc::new(shadowed),
+            live_rows: Arc::new(live_rows),
             dense_matrices: RwLock::new(HashMap::new()),
             shadowed_doc_ids: RwLock::new(None),
             payload_attrs: RwLock::new(None),
@@ -275,6 +342,7 @@ impl BranchDelta {
             }
         }
         let built = Arc::new(DenseDeltaMatrix {
+            vector_attr: vidx.vector_attr.clone(),
             dim,
             live_indices,
             vectors,
@@ -292,7 +360,7 @@ impl BranchDelta {
             return Ok(Arc::clone(existing));
         }
         let mut ids = HashSet::with_capacity(self.shadowed.len());
-        for key in &self.shadowed {
+        for key in self.shadowed.iter() {
             if let Some(doc_id) = resolve_doc_id_from_snap(snap, table_id, key)? {
                 ids.insert(doc_id);
             }
@@ -307,7 +375,7 @@ impl BranchDelta {
             return Ok(Arc::clone(existing));
         }
         let mut out = Vec::with_capacity(self.live_rows.len());
-        for row in &self.live_rows {
+        for row in self.live_rows.iter() {
             out.push(extract_payload_attrs(&row.item, schema)?);
         }
         let built = Arc::new(out);
@@ -359,6 +427,7 @@ impl BranchDelta {
         }
 
         let built = Arc::new(SparseBranchDelta {
+            spec: spec.clone(),
             doc_count_delta,
             total_doc_len_delta,
             df_deltas,
@@ -379,10 +448,57 @@ impl BranchDelta {
                 rows.push((idx, doc_tokens.clone()));
             }
         }
-        let built = Arc::new(MultiVecDeltaView { rows });
+        let built = Arc::new(MultiVecDeltaView {
+            attribute: spec.attribute.clone(),
+            rows,
+        });
         let mut guard = self.multivec_views.write();
         Arc::clone(guard.entry(spec.name.clone()).or_insert(built))
     }
+}
+
+pub(super) fn check_budget(exact_rows: usize, budget: BranchSearchBudget) -> Result<()> {
+    if exact_rows > budget.max_exact_rows {
+        return Err(BranchSearchTooLarge {
+            exact_rows,
+            max_exact_rows: budget.max_exact_rows,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+pub(super) fn read_hist_preimage(
+    snap: &Snapshot,
+    slab: &dyn SlabPort,
+    view: &View,
+    raw_user_key: &[u8],
+    write_gen: u64,
+) -> Result<Option<Item>> {
+    let hist_key = branch_hist_key(raw_user_key, write_gen)?;
+    snap.get_with(&hist_key, |raw| match decode_overlay_value(raw)? {
+        OverlayEntry::Live(raw_val) => Ok(Some(view.decode_row(snap, slab, raw_val)?)),
+        OverlayEntry::Tombstone => Ok(None),
+    })?
+    .ok_or_else(|| {
+        Error::Corruption("missing branch history pre-image for change-index entry".into())
+    })
+}
+
+fn read_chain_overlay_gens(snap: &Snapshot, view: &View) -> Result<Vec<u64>> {
+    let mut gens = Vec::with_capacity(view.chain.len());
+    for (branch_id, cutoff) in view.chain.iter().zip(view.overlay_cutoffs.iter()) {
+        if cutoff.is_some() {
+            gens.push(0);
+        } else {
+            let state_key = branch_state_key(branch_id);
+            let last = snap
+                .get_with(&state_key, State::decode)?
+                .map_or(0, |s| s.last_overlay_gen);
+            gens.push(last);
+        }
+    }
+    Ok(gens)
 }
 
 pub(super) fn extract_item_sparse(

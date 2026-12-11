@@ -2,11 +2,11 @@
 //! - Set 1: main SPFresh + `vec_delta` (same `nprobe` as main, bounded candidate expansion
 //!   up to `k + shadowed_in_candidates` with at most 4 re-queries, dropping shadowed keys).
 //! - Set 2: branch overlay rows (scored exactly via flat SIMD matrix; tombstones dropped).
-//! - Set 3: main drift rows since base from `\x82branch_hist/` (scored as of base).
+//! - Set 3: main drift rows since base via `\x82branch_hgen/` + `\x82branch_hist/` pre-images.
 
 use super::{
     BranchSearchBudget, MAX_MAIN_REQUERIES, cmp_table_key,
-    delta::{BranchDelta, DeltaScanPrefix},
+    delta::{BranchDelta, DeltaCollectReq, DeltaScanPrefix},
     hydrate_main_row_optional,
 };
 use crate::{
@@ -102,17 +102,22 @@ pub(super) fn execute_dense_branch_query(
     };
 
     let view = View::open(&snap, sel)?;
-    let delta = engine.vector_registry.branch_deltas().get_or_collect(
-        &snap,
-        engine.slab_port().as_ref(),
-        &view,
-        req.table_id,
-        DeltaScanPrefix {
-            start: &scan_start,
-            end: scan_end.as_deref(),
-        },
-        budget,
-    )?;
+    let current_store_gen = engine.store.generation()?;
+    let delta = engine
+        .vector_registry
+        .branch_deltas()
+        .get_or_collect(DeltaCollectReq {
+            snap: &snap,
+            slab: engine.slab_port().as_ref(),
+            view: &view,
+            table_id: req.table_id,
+            prefix: DeltaScanPrefix {
+                start: &scan_start,
+                end: scan_end.as_deref(),
+            },
+            budget,
+            current_store_gen,
+        })?;
 
     let filter_multiplier = if filter.is_some() { 16 } else { 1 };
     let base_k = req.top_k.saturating_mul(filter_multiplier).max(1);
@@ -299,13 +304,21 @@ fn score_dense_delta(
         .iter()
         .zip(matrix.vectors.chunks_exact(dim))
     {
-        let row = &delta.live_rows[live_idx];
-        if let Some(f) = filter
-            && !f.eval(&row.item)?
+        if let Some(f) = filter {
+            let row = &delta.live_rows[live_idx];
+            if !f.eval(&row.item)? {
+                continue;
+            }
+        }
+        let score = metric.distance(&req.vector, vec_slice);
+        if heap.len() == cap
+            && heap
+                .peek()
+                .is_some_and(|worst| score.total_cmp(&worst.score).is_gt())
         {
             continue;
         }
-        let score = metric.distance(&req.vector, vec_slice);
+        let row = &delta.live_rows[live_idx];
         push_dense_entry(
             heap,
             cap,

@@ -96,6 +96,12 @@ impl TableEngine {
             });
         }
         let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
+        let _branch_preimage_guard = wtx
+            .snapshot_ref()
+            .is_some_and(|s| {
+                s.may_contain_prefix(branch::keys::PIN) || s.may_contain_prefix(branch::keys::TS)
+            })
+            .then(|| self.vector_registry.branch_deltas().begin_preimage_commit());
         self.stage_main_preimages_if_branched(&mut wtx)?;
         let (hybrid_added, hybrid_removed) = wtx.take_hybrid_extent_delta();
         let (payload_deltas, multivec_deltas) = wtx.take_hybrid_deltas();

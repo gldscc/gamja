@@ -2,7 +2,7 @@
 
 use super::{
     BranchSearchBudget, cmp_table_key,
-    delta::{BranchDelta, DeltaScanPrefix},
+    delta::{BranchDelta, DeltaCollectReq, DeltaScanPrefix},
     dense::run_bounded_dense_expansion,
     hydrate_main_row_optional, matches_payload_pred,
     sparse::{BranchSparseCtx, resolve_doc_key, run_branch_sparse_leg},
@@ -76,17 +76,22 @@ pub(super) fn execute_hybrid_branch_query(
     let row_pfx = keys::row_prefix(req.table_id)?;
     let row_end = keys::prefix_end(&row_pfx);
     let view = View::open(&snap, sel)?;
-    let delta = engine.vector_registry.branch_deltas().get_or_collect(
-        &snap,
-        engine.slab_port().as_ref(),
-        &view,
-        req.table_id,
-        DeltaScanPrefix {
-            start: &row_pfx,
-            end: row_end.as_deref(),
-        },
-        budget,
-    )?;
+    let current_store_gen = engine.store.generation()?;
+    let delta = engine
+        .vector_registry
+        .branch_deltas()
+        .get_or_collect(DeltaCollectReq {
+            snap: &snap,
+            slab: engine.slab_port().as_ref(),
+            view: &view,
+            table_id: req.table_id,
+            prefix: DeltaScanPrefix {
+                start: &row_pfx,
+                end: row_end.as_deref(),
+            },
+            budget,
+            current_store_gen,
+        })?;
 
     let dense_vec = req.dense_vector.as_deref();
     let dense_active = dense_spec.is_some() && dense_vec.is_some();
@@ -292,9 +297,14 @@ fn run_branch_dense_leg(
     }
 
     // Set 2 + Set 3: Exact SIMD scoring of changed rows passing payload filter.
-    if !ctx.delta.live_rows.is_empty() {
+    if !ctx.delta.live_rows.is_empty() && ctx.leg_k > 0 {
         let matrix = ctx.delta.dense_matrix(ctx.vidx);
         let metric = ctx.vidx.metric;
+        let mut heap: std::collections::BinaryHeap<super::TopKEntry<false>> =
+            std::collections::BinaryHeap::with_capacity(ctx.leg_k.min(1024));
+        for (key, dist) in combined.drain(..) {
+            super::push_top_k(&mut heap, ctx.leg_k, dist, key, || None);
+        }
         for (&live_idx, vec_slice) in matrix
             .live_indices
             .iter()
@@ -304,8 +314,27 @@ fn run_branch_dense_leg(
                 continue;
             }
             let dist = metric.distance(ctx.query, vec_slice);
-            combined.push((ctx.delta.live_rows[live_idx].key.clone(), dist));
+            if heap.len() == ctx.leg_k
+                && heap
+                    .peek()
+                    .is_some_and(|worst| dist.total_cmp(&worst.score).is_gt())
+            {
+                continue;
+            }
+            super::push_top_k(
+                &mut heap,
+                ctx.leg_k,
+                dist,
+                ctx.delta.live_rows[live_idx].key.clone(),
+                || None,
+            );
         }
+        combined = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|e| (e.key, e.score))
+            .collect();
+        return Ok(combined);
     }
 
     combined.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| cmp_table_key(&a.0, &b.0)));

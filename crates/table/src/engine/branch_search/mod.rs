@@ -1,10 +1,11 @@
 //! Branch-aware three-set vector search (Dense, Hybrid, and ColBERT Multi-Vector):
 //! - Set 1: main ANN / Block-Max WAND / MultiVector index excluding shadowed keys.
 //! - Set 2: branch overlay rows (scored exactly; tombstones mask base/ancestors).
-//! - Set 3: main drift since base from `\x82branch_hist/` (scored as of base).
+//! - Set 3: main drift since base via generation-ordered `\x82branch_hgen/` + `\x82branch_hist/` pre-images.
 //! - Fails closed with [`BranchSearchTooLarge`] when `overlay + drift` exceeds [`BranchSearchBudget`].
 
 mod delta;
+mod delta_refresh;
 mod dense;
 mod hybrid;
 mod multivec;
