@@ -230,6 +230,11 @@ export interface UserTablesResponse {
   can_create?: boolean;
 }
 
+export interface UserTablesCatalog {
+  tables: TableOverviewView[];
+  canCreate: boolean;
+}
+
 export type TableItemRecord = Record<string, unknown>;
 
 export interface TableItemsQueryRequest {

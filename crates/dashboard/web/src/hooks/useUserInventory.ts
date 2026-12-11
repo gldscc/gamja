@@ -12,7 +12,13 @@ import {
   toError,
 } from '@/lib/api';
 import { isAbortError } from '@/lib/polling';
-import type { Session, ShareInfo, TableOverviewView, UserVolume } from '@/lib/types';
+import type {
+  Session,
+  ShareInfo,
+  TableOverviewView,
+  UserTablesCatalog,
+  UserVolume,
+} from '@/lib/types';
 
 export interface UserSelectionState {
   bucket: string | null;
@@ -58,23 +64,33 @@ export function isAuthoritativeEmptyInventoryError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 404;
 }
 
-async function loadOptionalInventory<T>(load: () => Promise<T[]>): Promise<T[]> {
+async function loadOptionalResource<T>(load: () => Promise<T>, empty: () => T): Promise<T> {
   try {
     return await load();
   } catch (err) {
     if (isAuthoritativeEmptyInventoryError(err)) {
-      return [];
+      return empty();
     }
     throw err;
   }
 }
 
-export function loadUserTablesInventory(options?: RequestOptions): Promise<TableOverviewView[]> {
-  return loadOptionalInventory(() => getUserTables(options).then((r) => r.tables ?? []));
+export function loadUserTablesCatalog(options?: RequestOptions): Promise<UserTablesCatalog> {
+  return loadOptionalResource(
+    () =>
+      getUserTables(options).then((r) => ({
+        tables: r.tables ?? [],
+        canCreate: r.can_create === true,
+      })),
+    () => ({ tables: [], canCreate: false }),
+  );
 }
 
 export function loadUserVolumesInventory(options?: RequestOptions): Promise<UserVolume[]> {
-  return loadOptionalInventory(() => getUserVolumes(options).then((r) => r.volumes ?? []));
+  return loadOptionalResource(
+    () => getUserVolumes(options).then((r) => r.volumes ?? []),
+    () => [],
+  );
 }
 
 export function reportPreloadError(
@@ -198,7 +214,7 @@ export function useUserInventory({
 
     void Promise.all([
       buckets.preload((signal) => getCatalog({}, { signal }).then((r) => r.buckets ?? [])),
-      tables.preload((signal) => loadUserTablesInventory({ signal })),
+      tables.preload((signal) => loadUserTablesCatalog({ signal }).then((r) => r.tables)),
       shares.preload((signal) => getShares({ signal }).then((r) => r.shares ?? [])),
       repos.preload((signal) =>
         getRegistry({}, { csrf: session.csrf_token, signal }).then((r) =>

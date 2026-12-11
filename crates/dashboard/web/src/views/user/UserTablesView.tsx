@@ -10,7 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useBranchRequestScope } from '@/hooks/useBranchRequestScope';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
-import { loadUserTablesInventory } from '@/hooks/useUserInventory';
+import { loadUserTablesCatalog } from '@/hooks/useUserInventory';
 import {
   ApiError,
   getUserEndpoints,
@@ -39,6 +39,7 @@ export function UserTablesView({
   const { toast } = useToast();
 
   const [tables, setTables] = React.useState<TableOverviewView[]>([]);
+  const [canCreateTable, setCanCreateTable] = React.useState(false);
   const [tableEndpoint, setTableEndpoint] = React.useState<string>('');
   const [loading, setLoading] = React.useState(true);
   const [tablesError, setTablesError] = React.useState<Error | null>(null);
@@ -67,12 +68,16 @@ export function UserTablesView({
   const loadTables = React.useCallback(async () => {
     setLoading(true);
     await tablesReq.run(
-      () => Promise.all([loadUserTablesInventory(), settle(getUserEndpoints())]),
-      ([list, epRes]) => {
-        setTables(list);
+      () => Promise.all([loadUserTablesCatalog(), settle(getUserEndpoints())]),
+      ([catalog, epRes]) => {
+        setTables(catalog.tables);
+        setCanCreateTable(catalog.canCreate);
+        if (!catalog.canCreate) {
+          setCreateOpen(false);
+        }
         setTablesError(null);
         setTablesUpdatedAt(Date.now());
-        onTablesLoaded?.(list);
+        onTablesLoaded?.(catalog.tables);
         // The endpoint is advisory display text: on failure keep the last known value.
         if (epRes.ok) {
           setTableEndpoint(epRes.value.table?.trim() || epRes.value.dynamodb?.trim() || '');
@@ -148,6 +153,7 @@ export function UserTablesView({
       <div className="space-y-4">
         <TableListCard
           tables={tables}
+          canCreateTable={canCreateTable}
           loading={loading}
           loadError={tablesError}
           loadedAt={tablesUpdatedAt}
@@ -159,13 +165,15 @@ export function UserTablesView({
           onRefresh={loadTables}
         />
 
-        <CreateTableSheet
-          open={createOpen}
-          onOpenChange={setCreateOpen}
-          csrfToken={csrfToken}
-          locale={locale}
-          onCreated={loadTables}
-        />
+        {canCreateTable && (
+          <CreateTableSheet
+            open={createOpen}
+            onOpenChange={setCreateOpen}
+            csrfToken={csrfToken}
+            locale={locale}
+            onCreated={loadTables}
+          />
+        )}
       </div>
     );
   }
