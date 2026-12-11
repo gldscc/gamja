@@ -227,6 +227,12 @@ impl ResolvedRagTableAttrs {
         (self.writes_body() && attr == self.body_attr)
             || self.vec_attr_dim.as_ref().is_some_and(|(v, _)| v == attr)
     }
+
+    fn has_independent_chunk_hash_attr(&self) -> bool {
+        !self.payload_overrides("chunk_hash")
+            && self.pk_attr != "chunk_hash"
+            && self.sk_attr != "chunk_hash"
+    }
 }
 
 fn expected_item_attr_count(attrs: &ResolvedRagTableAttrs) -> usize {
@@ -314,7 +320,12 @@ fn fast_path_matches_target(
 
     let mut seen_slots = vec![false; expected_len];
     for item in existing_items {
-        if item.len() != expected_attr_count {
+        let expected_len_for_item = if item.contains_key(SYSTEM_CHUNK_HASH_ATTR) {
+            expected_attr_count
+        } else {
+            expected_attr_count - 1
+        };
+        if item.len() != expected_len_for_item {
             return false;
         }
         let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
@@ -364,7 +375,7 @@ fn fast_path_matches_target(
         {
             return false;
         }
-        if !has_system_chunk_hash(item, &expected.chunk_hash) {
+        if !verify_chunk_hash(item, attrs, &expected.chunk_hash) {
             return false;
         }
         if !attrs.payload_overrides("chunk_hash")
@@ -390,8 +401,24 @@ fn fast_path_matches_target(
     true
 }
 
-fn has_system_chunk_hash(item: &Item, expected_hash: &str) -> bool {
-    matches!(item.get(SYSTEM_CHUNK_HASH_ATTR), Some(AttributeValue::S(hash)) if hash == expected_hash)
+/// Verify that `item` carries independent hash proof for `expected_hash`.
+///
+/// Post-upgrade rows carry the collision-free system-owned proof attribute; when present,
+/// it is authoritative (no fallback). Legacy rows written before the upgrade lack that
+/// attribute and are verified via their independent `chunk_hash` attribute when no schema
+/// key, body, or vector attribute collides with `"chunk_hash"`.
+fn verify_chunk_hash(item: &Item, attrs: &ResolvedRagTableAttrs, expected_hash: &str) -> bool {
+    match item.get(SYSTEM_CHUNK_HASH_ATTR) {
+        Some(AttributeValue::S(hash)) => hash == expected_hash,
+        Some(_) => false,
+        None => {
+            attrs.has_independent_chunk_hash_attr()
+                && matches!(
+                    item.get("chunk_hash"),
+                    Some(AttributeValue::S(hash)) if hash == expected_hash
+                )
+        }
+    }
 }
 
 type CachedBodies = HashMap<Rc<String>, Option<Rc<Vec<f32>>>>;
@@ -402,7 +429,7 @@ fn index_existing_items(
     planned: &[PlannedChunk<'_>],
 ) -> (BTreeMap<String, ExistingItem>, CachedBodies) {
     // A row may move to another slot after editing. Reuse payloads by exact planned
-    // text only when the system-owned chunk hash attribute also identifies that text.
+    // text only when the row's independent chunk-hash proof also identifies that text.
     let expected_hashes_by_body: HashMap<_, _> = planned
         .iter()
         .map(|chunk| (chunk.text.as_str(), chunk.chunk_hash.as_str()))
@@ -419,7 +446,7 @@ fn index_existing_items(
             item.get(&attrs.body_attr),
             Some(AttributeValue::S(body)) if expected_hashes_by_body
                 .get(body.as_str())
-                .is_some_and(|hash| has_system_chunk_hash(&item, hash))
+                .is_some_and(|hash| verify_chunk_hash(&item, attrs, hash))
         );
         let vec_attr_dim = attrs.vec_attr_dim.as_ref();
         let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);

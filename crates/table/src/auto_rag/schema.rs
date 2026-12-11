@@ -5,9 +5,10 @@ use crate::engine::TableEngine;
 use contracts::{
     auto_rag::AutoRagPolicy,
     table::{
-        AttributeType, DistanceMetric, KeyAttribute, KeySchema, PayloadFieldType, PayloadIndexSpec,
-        ProvisionedThroughput, QuantizationKind, SparseIndexSpec, SparseMetric,
-        SparseTokenizerMode, TableId, TableName, TableSchema, VectorIndexSpec,
+        AttributeType, DistanceMetric, KeyAttribute, KeySchema, MAX_ITEM_ATTR_NAME_BYTES,
+        MAX_SCHEMA_ATTR_NAME_BYTES, PayloadFieldType, PayloadIndexSpec, ProvisionedThroughput,
+        QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId, TableName,
+        TableSchema, VectorIndexSpec,
     },
 };
 use model::{Error, Result};
@@ -112,11 +113,24 @@ pub fn ensure_rag_table(
     }
 }
 
-/// Reserved system-owned chunk-hash attribute written to every Auto-RAG chunk row.
+/// System-owned chunk-hash proof attribute written to every Auto-RAG chunk row.
 ///
-/// Rejected as a user-configured key, body, or vector attribute by [`resolve_table_attrs`]
-/// so cached vector identity is always verified against a non-colliding system field.
-pub(crate) const SYSTEM_CHUNK_HASH_ATTR: &str = "_gamja.autorag.chunk_hash";
+/// Its 256-byte length exceeds [`MAX_SCHEMA_ATTR_NAME_BYTES`] (255) while remaining well within
+/// [`MAX_ITEM_ATTR_NAME_BYTES`] (4096), so no valid user [`TableSchema`] can ever name it as a
+/// key, body, or vector attribute — keeping all existing custom target schemas (including ones
+/// that use `_gamja.autorag.chunk_hash`) indexable without collision.
+pub(crate) const SYSTEM_CHUNK_HASH_ATTR: &str = concat!(
+    "_gamja.autorag.chunk_hash.system_proof.",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000"
+);
+
+const _: () = {
+    assert!(SYSTEM_CHUNK_HASH_ATTR.len() == MAX_SCHEMA_ATTR_NAME_BYTES + 1);
+    assert!(SYSTEM_CHUNK_HASH_ATTR.len() <= MAX_ITEM_ATTR_NAME_BYTES);
+};
 
 pub(crate) struct ResolvedRagTableAttrs {
     pub(crate) pk_attr: String,
@@ -185,7 +199,7 @@ pub(crate) fn resolve_table_attrs(
             .is_some_and(|(attr, _)| attr == SYSTEM_CHUNK_HASH_ATTR)
     {
         return Err(Error::InvalidArgument(
-            "Auto-RAG target table attribute must not use reserved system attribute _gamja.autorag.chunk_hash".into(),
+            "Auto-RAG target table attribute must not use reserved system chunk-hash proof attribute".into(),
         ));
     }
     Ok(ResolvedRagTableAttrs {
