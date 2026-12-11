@@ -271,25 +271,29 @@ impl TableEngine {
                     if remaining.len() < items.len()
                         && !matches!(error, Error::OutcomeUnknown(_)) =>
                 {
-                    return Ok(BatchWriteResp {
-                        unprocessed: unprocessed_batch_items(remaining),
-                    });
+                    break;
                 }
                 Err(error) => return Err(error),
             };
 
-            let commit_gen = self.store.generation()?;
             let (committed, rest) = remaining.split_at(count);
-            let committed_tables: BTreeSet<_> = committed.iter().map(|(id, _)| *id).collect();
-            for id in committed_tables {
-                self.record_write(id);
-                self.bridge
-                    .after_commit(&batch_write_context(id), commit_gen)?;
-            }
             remaining = rest;
+            let committed_tables: BTreeSet<_> = committed.iter().map(|(id, _)| *id).collect();
+            let notify = self.store.generation().and_then(|generation| {
+                for id in committed_tables {
+                    self.record_write(id);
+                    self.bridge
+                        .after_commit(&batch_write_context(id), generation)?;
+                }
+                Ok(())
+            });
+            if notify.is_err() {
+                // The commit already landed. Report only items whose chunks never ran.
+                break;
+            }
         }
         Ok(BatchWriteResp {
-            unprocessed: Vec::new(),
+            unprocessed: unprocessed_batch_items(remaining),
         })
     }
 
@@ -335,9 +339,13 @@ impl TableEngine {
         schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
     ) -> Result<()> {
         let now_ms = (self.now_ms)();
+        let mut preimage_sizes = BTreeMap::new();
         for &(table_id, op) in items {
             let schema = self.batch_write_schema(tx, schemas, table_id)?;
-            tx.probe_empty_overlay(|probe| self.apply_batch_write_op(probe, schema, op, now_ms))?;
+            tx.probe_empty_overlay(|probe| {
+                self.apply_batch_write_op(probe, schema, op, now_ms)?;
+                self.validate_batch_write_bytes(probe, &mut preimage_sizes, false)
+            })?;
         }
         Ok(())
     }
@@ -350,11 +358,21 @@ impl TableEngine {
     ) -> Result<usize> {
         self.limit_table_write_ops(tx)?;
         let now_ms = (self.now_ms)();
+        let mut preimage_sizes = BTreeMap::new();
         for (idx, &(table_id, op)) in items.iter().enumerate() {
             let schema = self.batch_write_schema(tx, schemas, table_id)?;
-            match tx.with_savepoint(|tx| self.apply_batch_write_op(tx, schema, op, now_ms)) {
+            match tx.with_savepoint(|tx| {
+                self.apply_batch_write_op(tx, schema, op, now_ms)?;
+                self.validate_batch_write_bytes(tx, &mut preimage_sizes, idx > 0)
+            }) {
                 // Roll back the entire item, then retry it against the next chunk's snapshot.
-                Err(error) if idx > 0 && is_write_op_limit_error(&error) => return Ok(idx),
+                Err(error)
+                    if idx > 0
+                        && (is_write_op_limit_error(&error)
+                            || Self::is_write_byte_limit_error(&error)) =>
+                {
+                    return Ok(idx);
+                }
                 result => result?,
             }
         }

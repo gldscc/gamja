@@ -9,7 +9,7 @@ use crate::{
         },
         pipeline::{PreparedDelete, PreparedPut, PreparedUpdate, check_condition},
         projection::enforce_split_range_snapshot,
-        write_tx::TableWriteTx,
+        write_tx::{StagedValue, TableWriteTx},
     },
     expr::{CompiledCondition, compute_put_delete_return},
     keys,
@@ -34,8 +34,8 @@ use model::{
     hash::{FxIntHasher, splitmix64},
 };
 use parking_lot::Mutex;
-use std::hash::Hasher;
-use volume::Snapshot;
+use std::{collections::BTreeMap, hash::Hasher};
+use volume::{PAGE_BYTES, Snapshot, tree::BulkEstimate};
 
 const BRANCH_OVERLAY_LOCK_SHARDS: usize = 64;
 static BRANCH_OVERLAY_LOCKS: [CachePadded<Mutex<()>>; BRANCH_OVERLAY_LOCK_SHARDS] =
@@ -49,6 +49,7 @@ fn branch_lock_shard(branch_id: &BranchId) -> usize {
 
 // Each captured table key adds a preimage and a generation-index entry.
 const HISTORY_OPS_PER_KEY: usize = 2;
+const WRITE_BYTE_LIMIT_ERROR: &str = "table write exceeds the raw byte limit";
 
 fn main_history_active(snap: &Snapshot) -> bool {
     snap.may_contain_prefix(PIN) || snap.may_contain_prefix(TS)
@@ -224,6 +225,83 @@ impl TableEngine {
             raw_limit
         };
         tx.set_table_op_limit(table_limit);
+        Ok(())
+    }
+
+    pub(crate) fn is_write_byte_limit_error(error: &Error) -> bool {
+        matches!(error, Error::InvalidArgument(message) if message.as_ref() == WRITE_BYTE_LIMIT_ERROR)
+    }
+
+    /// Check the raw byte charge of the current batch overlay, including history added at commit.
+    /// Preimage costs are reusable across savepoints and probes on the same snapshot.
+    pub(crate) fn validate_batch_write_bytes(
+        &self,
+        tx: &TableWriteTx,
+        preimage_sizes: &mut BTreeMap<Vec<u8>, [(usize, usize); 2]>,
+        can_split: bool,
+    ) -> Result<()> {
+        let snap = tx
+            .snapshot_ref()
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+        let limit = self.store.limits().write_limit().bytes;
+        let mut table_ops = tx.staged_table_ops().peekable();
+        let capture_history = main_history_active(snap) && table_ops.peek().is_some();
+        // Use the bulk estimate as an additional cut for history-bearing CoW chunks.
+        // Only the exact logical charge can establish that an item is invalid on its own.
+        let mut pages = (capture_history && can_split).then(BulkEstimate::default);
+        let mut bytes = 0usize;
+        let mut charge = |key_len, value_len| -> Result<()> {
+            bytes += key_len + value_len;
+            if let Some(estimate) = &mut pages {
+                estimate.add(key_len, value_len)?;
+            }
+            Ok(())
+        };
+        for (key, value) in &tx.staged {
+            let value_len = match value {
+                StagedValue::Put { bytes, .. } => bytes.len(),
+                StagedValue::Delete => 0,
+            };
+            charge(key.len(), value_len)?;
+        }
+        if capture_history {
+            // Both the timestamp and generation have fixed-width encodings.
+            charge(branch_ts_key(0, 0).len(), size_of::<u64>())?;
+            if branch::should_stamp_ready_marker(snap)? {
+                charge(HIST_GEN_MARKER.len(), HIST_GEN_MARKER_VALUE.len())?;
+            }
+            for (key, change_is_put) in table_ops {
+                let sizes = if let Some(&sizes) = preimage_sizes.get(key) {
+                    sizes
+                } else {
+                    let (preimage, change_key) = branch_hist_pair_keys(key, 0)?;
+                    let preimage_len = snap
+                        .get_with(key, |raw| Ok(encode_live_value(raw)?.len()))?
+                        .unwrap_or([OVERLAY_TOMBSTONE].len());
+                    let change = if change_is_put {
+                        HistoryChangeKind::Put
+                    } else {
+                        HistoryChangeKind::Delete
+                    };
+                    let sizes = [
+                        (preimage.len(), preimage_len),
+                        (change_key.len(), change.encode().len()),
+                    ];
+                    preimage_sizes.insert(key.to_vec(), sizes);
+                    sizes
+                };
+                for (key_len, value_len) in sizes {
+                    charge(key_len, value_len)?;
+                }
+            }
+        }
+        let exceeds_page_budget = match pages {
+            Some(estimate) => estimate.pages_upper_bound()? > (limit / PAGE_BYTES) as u64,
+            None => false,
+        };
+        if bytes > limit || exceeds_page_budget {
+            return Err(Error::InvalidArgument(WRITE_BYTE_LIMIT_ERROR.into()));
+        }
         Ok(())
     }
 

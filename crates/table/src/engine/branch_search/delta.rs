@@ -89,13 +89,20 @@ impl Drop for BranchPreimageCommitGuard<'_> {
 pub(crate) struct BranchDeltaCache {
     pub(super) inner: RwLock<ClockCache<BranchDeltaCacheKey, Arc<BranchDelta>>>,
     inflight_preimage_commits: AtomicUsize,
+    #[cfg(test)]
+    pub(super) after_generation_read: parking_lot::Mutex<Option<Box<GenerationReadHook>>>,
 }
+
+#[cfg(test)]
+type GenerationReadHook = dyn FnOnce(u64) + Send;
 
 impl BranchDeltaCache {
     pub(crate) fn new() -> Self {
         Self {
             inner: RwLock::new(ClockCache::new(MAX_CACHED_BRANCH_DELTAS)),
             inflight_preimage_commits: AtomicUsize::new(0),
+            #[cfg(test)]
+            after_generation_read: parking_lot::Mutex::new(None),
         }
     }
 
@@ -113,7 +120,16 @@ impl BranchDeltaCache {
         // Read the live generation after checking the guard. A writer could have committed
         // a change tagged at or below the snapshot generation just before dropping its guard.
         Ok(self.inflight_preimage_commits.load(Ordering::SeqCst) == 0
-            && req.store.generation()? == req.snap.generation())
+            && self.live_generation(req.store)? == req.snap.generation())
+    }
+
+    fn live_generation(&self, store: &Store) -> Result<u64> {
+        let generation = store.generation()?;
+        #[cfg(test)]
+        if let Some(hook) = self.after_generation_read.lock().take() {
+            hook(generation);
+        }
+        Ok(generation)
     }
 
     pub(crate) fn get_or_collect(&self, req: DeltaCollectReq<'_>) -> Result<Arc<BranchDelta>> {

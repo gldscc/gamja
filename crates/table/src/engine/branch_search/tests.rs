@@ -2113,29 +2113,41 @@ fn branch_drift_discovery_is_o_changed_under_large_retained_history() {
 
 #[test]
 fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
+    use std::{sync::mpsc, thread};
+
     struct CaptureOnCommit {
         unrelated: TableEngine,
         pending: parking_lot::Mutex<Option<PutItemReq>>,
-        captured: parking_lot::Mutex<Option<volume::Snapshot>>,
+        captured: mpsc::Sender<volume::Snapshot>,
+        resume: parking_lot::Mutex<mpsc::Receiver<()>>,
     }
 
     impl crate::engine::KvDurabilityPort for CaptureOnCommit {
         fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
             if let Some(tick) = self.pending.lock().take() {
                 self.unrelated.put_item(&tick)?;
-                *self.captured.lock() = Some(self.unrelated.store.snapshot()?);
+                self.captured
+                    .send(self.unrelated.store.snapshot()?)
+                    .unwrap();
+                self.resume.lock().recv().unwrap();
             }
             Ok(false)
         }
     }
 
     let (_dir, store) = temp_store("late-drift-watermark", 64 << 20).unwrap();
+    let (capture_tx, capture_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
     let bridge = Arc::new(CaptureOnCommit {
         unrelated: TableEngine::new_for_test(Arc::clone(&store)),
         pending: parking_lot::Mutex::new(None),
-        captured: parking_lot::Mutex::new(None),
+        captured: capture_tx,
+        resume: parking_lot::Mutex::new(resume_rx),
     });
-    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
+    let engine = Arc::new(TableEngine::with_bridge_for_test(
+        Arc::clone(&store),
+        bridge.clone(),
+    ));
     let tid = TableId(913);
     let schema = make_schema(tid, 4, 4, 4);
     engine.create_table(&schema).unwrap();
@@ -2174,38 +2186,56 @@ fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
         "replacement",
         vec![vec![0.0, 1.0, 0.0, 0.0]],
     );
-    crate::test_support::put(&engine, tid, replacement).unwrap();
-
-    // The first writer has now committed at G+1 and dropped its guard. The branch
-    // lookup at G still sees no drift, so it must never publish G as a safe watermark.
-    let captured = bridge.captured.lock().take().unwrap();
-    assert_eq!(captured.generation(), base_gen + 1);
-    let committed = store.snapshot().unwrap();
-    assert_eq!(committed.generation(), captured.generation() + 1);
-    let row_pfx = crate::keys::row_prefix(tid).unwrap();
-    let changes = branch::changed_since(&committed, Some(&row_pfx), base_gen, None, 2).unwrap();
-    assert_eq!(changes.keys.len(), 1);
-    assert_eq!(changes.keys[0].generation, captured.generation());
-
-    let row_end = crate::keys::prefix_end(&row_pfx);
-    let at_capture = engine
-        .vector_registry
-        .branch_deltas()
-        .get_or_collect(DeltaCollectReq {
-            snap: &captured,
-            slab: engine.slab_port().as_ref(),
-            view: &View::open(&captured, &sel).unwrap(),
-            table_id: tid,
-            prefix: DeltaScanPrefix {
-                start: &row_pfx,
-                end: row_end.as_deref(),
-            },
-            budget: BranchSearchBudget::default(),
-            store: &store,
-        })
+    let writer_engine = Arc::clone(&engine);
+    let writer = thread::spawn(move || crate::test_support::put(&writer_engine, tid, replacement));
+    let captured = capture_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
         .unwrap();
+    let capture_gen = captured.generation();
+    let pending_writer = Arc::new(parking_lot::Mutex::new(Some((resume_tx, writer))));
+    let finish_write = move || {
+        if let Some((resume, writer)) = pending_writer.lock().take() {
+            resume.send(()).unwrap();
+            writer.join().unwrap().unwrap();
+        }
+    };
+
+    let cache = engine.vector_registry.branch_deltas();
+    // A generation-first check sees G and commits the writer before reading the counter.
+    // A counter-first check sees the in-flight writer and skips the generation read.
+    *cache.after_generation_read.lock() = Some(Box::new({
+        let finish_write = finish_write.clone();
+        move |generation| {
+            finish_write();
+            assert_eq!(generation, capture_gen);
+        }
+    }));
+    let row_pfx = crate::keys::row_prefix(tid).unwrap();
+    let row_end = crate::keys::prefix_end(&row_pfx);
+    let at_capture = cache.get_or_collect(DeltaCollectReq {
+        snap: &captured,
+        slab: engine.slab_port().as_ref(),
+        view: &View::open(&captured, &sel).unwrap(),
+        table_id: tid,
+        prefix: DeltaScanPrefix {
+            start: &row_pfx,
+            end: row_end.as_deref(),
+        },
+        budget: BranchSearchBudget::default(),
+        store: &store,
+    });
+    cache.after_generation_read.lock().take();
+    finish_write();
+    let at_capture = at_capture.unwrap();
     assert_eq!(at_capture.exact_rows, 0);
     drop(at_capture);
+
+    let committed = store.snapshot().unwrap();
+    assert_eq!(capture_gen, base_gen + 1);
+    assert_eq!(committed.generation(), capture_gen + 1);
+    let changes = branch::changed_since(&committed, Some(&row_pfx), base_gen, None, 2).unwrap();
+    assert_eq!(changes.keys.len(), 1);
+    assert_eq!(changes.keys[0].generation, capture_gen);
 
     let warmed = engine.vector_query_selector(&query, Some(&sel)).unwrap();
     engine.vector_registry.purge_table(tid);
