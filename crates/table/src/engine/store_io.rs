@@ -390,16 +390,7 @@ pub fn write_centroid_directory_tx(
 ) -> Result<(u64, u64)> {
     let key = keys::spfresh_dir_key(table_id, vidx_id)?;
     let stamp_key = keys::spfresh_dir_format_key(table_id, vidx_id)?;
-    let sizes = write_centroid_directory_bytes_tx(tx, key, dir.encode()?)?;
-    tx.put(&stamp_key, &DIRECTORY_FORMAT_STAMP)?;
-    Ok(sizes)
-}
-
-pub(super) fn write_centroid_directory_bytes_tx(
-    tx: &mut TableWriteTx,
-    key: Vec<u8>,
-    encoded: Vec<u8>,
-) -> Result<(u64, u64)> {
+    let encoded = dir.encode()?;
     let new_bytes = encoded.len() as u64;
     let old_raw = tx.get(&key)?;
     let old_bytes = old_raw
@@ -409,6 +400,7 @@ pub(super) fn write_centroid_directory_bytes_tx(
         .unwrap_or(0) as u64;
     let stored = encode_raw_or_slab_owned_tx(tx, encoded, old_raw.as_deref())?;
     tx.put_owned(key, stored)?;
+    tx.put(&stamp_key, &DIRECTORY_FORMAT_STAMP)?;
     Ok((old_bytes, new_bytes))
 }
 

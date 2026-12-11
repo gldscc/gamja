@@ -628,6 +628,7 @@ mod tests {
     struct CountingSlab {
         live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
         next_off: Mutex<u32>,
+        released_tokens: Mutex<std::collections::BTreeSet<[u8; 32]>>,
     }
 
     impl CountingSlab {
@@ -697,6 +698,16 @@ mod tests {
                 *rc = rc.saturating_sub(1);
                 if *rc == 0 {
                     live.remove(&ptr.byte_offset);
+                }
+            }
+            Ok(())
+        }
+
+        fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+            let mut released = self.released_tokens.lock();
+            for (token, ptr) in items {
+                if released.insert(*token) {
+                    self.release(ptr)?;
                 }
             }
             Ok(())

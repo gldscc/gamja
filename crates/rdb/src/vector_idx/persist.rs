@@ -304,6 +304,7 @@ pub(super) fn persist_full_index(
     durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
 ) -> RdbResult<Option<ExtentPtr>> {
+    super::migration::drain_directory_release(batch.key, store, durability, slab)?;
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
     let pfx = index_prefix(batch.key);
     let old_entries = scan_prefix_entries(&snap, &pfx)?;
@@ -415,6 +416,7 @@ pub(super) fn purge_persisted_index(
     durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
 ) -> RdbResult<()> {
+    super::migration::drain_directory_release(key, store, durability, slab)?;
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
     let pfx = index_prefix(key);
     let entries = scan_prefix_entries(&snap, &pfx)?;

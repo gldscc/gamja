@@ -126,6 +126,15 @@ pub fn spfresh_id_key(table_id: TableId, vidx_id: u32, id: u64) -> Result<Vec<u8
     Ok(out)
 }
 
+/// Returns the prefix for this index's pending SPFresh directory release intent.
+pub(crate) fn spfresh_dir_release_prefix(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
+    table_header(
+        table_id,
+        &[META_TAG, b"spfresh_dir_release/", &vidx_id.to_be_bytes()],
+        0,
+    )
+}
+
 /// Returns the per-index SPFresh directory format stamp key.
 pub fn spfresh_dir_format_key(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
     table_header(
