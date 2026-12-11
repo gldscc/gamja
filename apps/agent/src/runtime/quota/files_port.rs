@@ -33,15 +33,11 @@ struct TreeSizeFrame {
     eof: bool,
 }
 
-/// Compute the total regular-file bytes in the tree rooted at `root_inode` using a bounded
-/// iterative DFS walk (no full tree materialization in memory).
-///
-/// When `unlinked_only` is `true`, regular files with `nlink > 1` are excluded because removing
-/// the subtree will not release their storage while other links remain.
-pub(super) fn subtree_regular_file_bytes(
+/// Measure bytes copied, not visible usage: a copy creates a distinct file for every
+/// regular directory entry, even when several source names link to the same inode.
+pub(super) fn subtree_copy_bytes(
     port: &dyn FilesPort,
     root_inode: u64,
-    unlinked_only: bool,
     cancel: &AtomicBool,
 ) -> FilesResult<u64> {
     if cancel.load(Ordering::Acquire) {
@@ -49,12 +45,7 @@ pub(super) fn subtree_regular_file_bytes(
     }
     let root_attrs = port.getattr(root_inode)?;
     match root_attrs.kind {
-        FileKind::File => {
-            if !unlinked_only || root_attrs.nlink <= 1 {
-                return Ok(root_attrs.size);
-            }
-            return Ok(0);
-        }
+        FileKind::File => return Ok(root_attrs.size),
         FileKind::Symlink => return Ok(0),
         FileKind::Directory => {}
     }
@@ -96,9 +87,7 @@ pub(super) fn subtree_regular_file_bytes(
                 };
                 match entry_attrs.kind {
                     FileKind::File => {
-                        if !unlinked_only || entry_attrs.nlink <= 1 {
-                            total_bytes = total_bytes.saturating_add(entry_attrs.size);
-                        }
+                        total_bytes = total_bytes.saturating_add(entry_attrs.size);
                     }
                     FileKind::Directory => {
                         frame.pending_dirs.push_back((
@@ -213,8 +202,16 @@ impl FilesMetaPort for QuotaFilesPort {
     contracts::delegate_files_meta_port!(self => self.inner;
         namespace_read,
         handle,
-        link,
     );
+
+    fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
+        let scopes = self.quota.resolve_scopes(self.dataset, true);
+        self.inner.link(inode, directory, name)?;
+        // Ordinary hard links have no usage delta. A retained inode with only retired
+        // links can become visible again, so the owner total is authoritative here too.
+        self.settle_delta(&scopes, 0, QuotaReservation::default());
+        Ok(())
+    }
 
     fn create(
         &self,
@@ -517,13 +514,26 @@ impl FilesTreePort for QuotaFilesPort {
 
         let copy_bytes = match (request.kind, source_inode) {
             (TreeEditKind::CopyTree, Some(inode)) if request.recursive => {
-                subtree_regular_file_bytes(self.inner.as_ref(), inode, false, cancel)?
+                subtree_copy_bytes(self.inner.as_ref(), inode, cancel)?
             }
             _ => 0,
         };
         let prev_target = match target_inode {
-            Some(inode) if !same_inode => {
-                subtree_regular_file_bytes(self.inner.as_ref(), inode, true, cancel)?
+            Some(_) if !same_inode => {
+                // The filesystem owns visibility and retired-link counts, including
+                // internally hard-linked trees and links left by earlier retirements.
+                let owner = self
+                    .quota
+                    .catalog
+                    .filesystem_by_dataset(self.dataset, false)
+                    .map_err(FilesError::from)?;
+                owner
+                    .replacement_tree_bytes(
+                        request.target.parent,
+                        &request.target.name,
+                        request.epoch,
+                    )
+                    .map_err(FilesError::from)?
             }
             _ => 0,
         };

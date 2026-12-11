@@ -326,6 +326,18 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
             let _ns = self.locks.lock_namespace_exclusive()?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Conflict);
+            }
+            let (published_bytes, retired_bytes) = if self.adapters.track_dataset_bytes {
+                let view = self.database.begin_read().map_err(backend)?;
+                (
+                    staged_tree_bytes_at(&view, root)?,
+                    self.replacement_tree_bytes_at(&view, to, target)?,
+                )
+            } else {
+                (0, 0)
+            };
             let tx = self.begin_write()?;
             if epoch_in(&tx)? != edit.epoch || cancel.load(Ordering::Acquire) {
                 return Err(Error::Conflict);
@@ -342,12 +354,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 edit.target.condition,
                 existing.as_ref().map(|(_, _, node)| node),
             )?;
-            let mut retired_bytes = 0u64;
             if let Some((id, cookie, mut old)) = existing {
                 if old.attrs.kind != FileKind::Directory {
                     return Err(Error::NotDirectory);
                 }
-                retired_bytes = retire_visible_tree_in(&tx, id)?;
                 old.attrs.nlink = 0;
                 save_node(&tx, &old)?;
                 erase_entry(&tx, to, target, cookie)?;
@@ -365,7 +375,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             if stage.is_none_or(|state| state & ABORTED != 0) {
                 return Err(Error::Stale);
             }
-            let published_bytes = staged_tree_bytes_in(&tx, root)?;
             clear_tree_owners_in(&tx, root)?;
             save_node(&tx, &node)?;
             add_entry(&tx, to, target, root)?;

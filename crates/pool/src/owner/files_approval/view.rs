@@ -226,9 +226,10 @@ impl View {
                 Ok(files) => files
                     .live_file_size_at(&snapshot, inode)
                     .map_err(Error::from)?,
-                Err(Error::NotFound) => 0,
+                Err(Error::NotFound) => None,
                 Err(err) => return Err(err),
             };
+            let Some(base_size) = base_size else { continue };
             let delta = contracts::ops::signed_usage_delta(base_size.max(end), base_size);
             let entry = deltas.entry(dataset).or_insert(0i64);
             *entry = entry.saturating_add(delta);

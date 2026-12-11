@@ -1,4 +1,4 @@
-use super::{files_port::subtree_regular_file_bytes, *};
+use super::{files_port::subtree_copy_bytes, *};
 use contracts::{
     files::{FileKind, FileSetAttributes, FilesError, FilesIoPort, FilesMetaPort},
     test_support::MemFiles,
@@ -39,7 +39,7 @@ fn signed_delta_handles_growth_shrink_and_equality() {
 }
 
 #[test]
-fn subtree_regular_file_bytes_walks_nested_paginated_trees_and_respects_bounds() {
+fn subtree_copy_bytes_walks_nested_paginated_trees_and_respects_bounds() {
     let mem = MemFiles::new(1);
     let root = mem.export_info().unwrap().root;
     let dir_attr = FileSetAttributes {
@@ -75,7 +75,7 @@ fn subtree_regular_file_bytes_walks_nested_paginated_trees_and_respects_bounds()
         expected += bytes.len() as u64;
     }
 
-    // Add a symlink (counts as 0 bytes) and a hard-linked file (excluded when unlinked_only=true).
+    // Add a symlink (counts as 0 bytes) and a hard-linked file (copied as a new file).
     mem.create(
         src,
         "link",
@@ -95,18 +95,14 @@ fn subtree_regular_file_bytes_walks_nested_paginated_trees_and_respects_bounds()
 
     let cancel = AtomicBool::new(false);
     assert_eq!(
-        subtree_regular_file_bytes(&mem, src, false, &cancel).unwrap(),
+        subtree_copy_bytes(&mem, src, &cancel).unwrap(),
         expected + 123
-    );
-    assert_eq!(
-        subtree_regular_file_bytes(&mem, src, true, &cancel).unwrap(),
-        expected
     );
 
     // Cancelled walk fails closed with Conflict.
     let cancelled = AtomicBool::new(true);
     assert!(matches!(
-        subtree_regular_file_bytes(&mem, src, false, &cancelled),
+        subtree_copy_bytes(&mem, src, &cancelled),
         Err(FilesError::Conflict { .. })
     ));
 
@@ -127,7 +123,7 @@ fn subtree_regular_file_bytes_walks_nested_paginated_trees_and_respects_bounds()
     }
     let deep_root = mem.lookup(root, "deep").unwrap();
     assert!(matches!(
-        subtree_regular_file_bytes(&mem, deep_root, false, &cancel),
+        subtree_copy_bytes(&mem, deep_root, &cancel),
         Err(FilesError::Resource { .. })
     ));
 }

@@ -297,7 +297,7 @@ fn apply_atomic_blocks(
     node.attrs.size = node.attrs.size.max(end);
     node.touch(true)?;
     save_node(transaction, &node)?;
-    let live_file = node.attrs.kind == contracts::files::FileKind::File && node.attrs.nlink > 0;
+    let live_file = crate::trees::visible_file_in(transaction, &node)?;
     Ok((old_size, node.attrs.size, live_file))
 }
 

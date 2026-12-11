@@ -132,10 +132,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let old_size = node.attrs.size;
         write.apply(&mut node, end);
         put_node(tx, &node)?;
-        if node.attrs.kind == contracts::files::FileKind::File
-            && node.attrs.nlink > 0
-            && node.attrs.size != old_size
-        {
+        if node.attrs.size != old_size && crate::trees::visible_file_in(tx, &node)? {
             self.stage_dataset_bytes_delta(
                 tx,
                 contracts::ops::signed_usage_delta(node.attrs.size, old_size),

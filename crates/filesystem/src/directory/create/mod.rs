@@ -116,7 +116,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             }
             parent_node.touch(true)?;
             save_node(&tx, &parent_node)?;
-            if kind == FileKind::File && size > 0 {
+            if size > 0 && crate::trees::visible_file_in(&tx, &node)? {
                 self.stage_dataset_bytes_delta(&tx, contracts::ops::signed_usage_delta(size, 0))?;
             }
             if tx.commit_checked().map_err(uncertain)? {

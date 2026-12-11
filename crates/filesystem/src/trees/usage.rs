@@ -1,37 +1,21 @@
-//! Visible logical-byte accounting for namespace subtrees.
-//!
-//! The durable per-dataset counter equals the sum of `size` over distinct regular-file inodes
-//! reachable from the live root. Private copy stages and retired trees are unreachable, so the
-//! counter changes only when a subtree becomes visible (staged root swap) or invisible (tree
-//! replacement), inside that same namespace transaction. Background reaping never accounts.
+//! Logical bytes reachable from the live namespace. A physical nlink is an inode
+//! lifetime count, not a visibility count: deferred retirement retains directory entries
+//! (including hard links) even though their roots have already been detached.
 use crate::{directory::common::*, format::*, model::*};
-use contracts::files::FileKind;
+use contracts::{BlobPort, NamespacePort, files::FileKind};
 use kv::{ReadTransaction, WriteTransaction};
 use std::collections::BTreeMap;
 
 const PAGE: usize = 64;
-/// Upper bound on hard links that a replacement detaches eagerly in its own transaction.
-const MAX_SHARED_LINKS: usize = 64;
+const MAX_DEPTH: usize = 4096;
 
-type Row = (Vec<u8>, u64, u64);
-
-/// A multi-link file inside a replaced subtree that stays visible through outside links.
-struct SharedFile {
-    node: Node,
-    links: Vec<(u64, String, u64)>,
-}
-
-struct Usage {
-    exclusive_bytes: u64,
-    shared: Vec<SharedFile>,
-}
+type Row = (Vec<u8>, u64);
 
 fn decode_row(key: &[u8], value: &[u8]) -> Result<Row> {
-    if value.len() != 16 || key.len() < 8 {
-        return Err(corrupt("invalid directory entry"));
-    }
-    let mut cursor = ::model::binary::ByteCursor::new(value);
-    Ok((key.to_vec(), cursor.read_u64_be()?, cursor.read_u64_be()?))
+    Ok((
+        key.to_vec(),
+        crate::directory::decode_named_entry(key, value)?.inode,
+    ))
 }
 
 fn page_bounds(dir: u64, after: Option<&[u8]>) -> (std::ops::Bound<Vec<u8>>, [u8; 8]) {
@@ -42,171 +26,361 @@ fn page_bounds(dir: u64, after: Option<&[u8]>) -> (std::ops::Bound<Vec<u8>>, [u8
     (lower, prefix)
 }
 
-fn entry_name(key: &[u8]) -> Result<String> {
-    std::str::from_utf8(&key[8..])
-        .map(str::to_owned)
-        .map_err(|_| corrupt("invalid directory entry name"))
-}
-
-/// Walk `root` and sum visible file bytes. With `track_links`, multi-link files whose links are
-/// not all inside the subtree are returned as `shared` instead of being counted as exclusive.
-fn walk(
+// Keep a cursor per ancestor and one page, instead of retaining every child directory.
+fn visit_tree(
     root: u64,
     mut page: impl FnMut(u64, Option<&[u8]>) -> Result<Vec<Row>>,
     mut load: impl FnMut(u64) -> Result<Node>,
-    track_links: bool,
-) -> Result<Usage> {
-    let mut dirs = vec![root];
-    let mut multi: BTreeMap<u64, SharedFile> = BTreeMap::new();
-    let mut tracked_links = 0usize;
-    let mut exclusive_bytes = 0u64;
-    while let Some(dir) = dirs.pop() {
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let rows = page(dir, after.as_deref())?;
-            let full = rows.len() == PAGE;
-            after = rows.last().map(|row| row.0.clone());
-            for (key, inode, cookie) in rows {
-                let node = load(inode)?;
-                match node.attrs.kind {
-                    FileKind::Directory => dirs.push(inode),
-                    FileKind::File if node.attrs.nlink <= 1 => {
-                        exclusive_bytes = exclusive_bytes.saturating_add(node.attrs.size);
-                    }
-                    FileKind::File => {
-                        let file = multi.entry(inode).or_insert_with(|| SharedFile {
-                            node,
-                            links: Vec::new(),
-                        });
-                        if track_links {
-                            tracked_links += 1;
-                            if tracked_links > MAX_SHARED_LINKS {
-                                return Err(Error::Resource);
-                            }
-                            file.links.push((dir, entry_name(&key)?, cookie));
-                        }
-                    }
-                    _ => {}
+    mut visit: impl FnMut(Node) -> Result<()>,
+) -> Result<()> {
+    let mut stack = vec![(root, None)];
+    loop {
+        let depth = stack.len();
+        let Some((dir, after)) = stack.last_mut() else {
+            break;
+        };
+        let rows = page(*dir, after.as_deref())?;
+        let full = rows.len() == PAGE;
+        let mut descended = false;
+        for (key, inode) in rows {
+            *after = Some(key);
+            let node = load(inode)?;
+            if node.attrs.kind == FileKind::Directory {
+                if node.parent != *dir || node.attrs.nlink == 0 {
+                    return Err(corrupt("invalid reachable directory"));
                 }
+                if depth >= MAX_DEPTH {
+                    return Err(corrupt("invalid filesystem depth"));
+                }
+                stack.push((inode, None));
+                descended = true;
+                break;
             }
-            if !full {
+            visit(node)?;
+        }
+        if !descended && !full {
+            stack.pop();
+        }
+    }
+    Ok(())
+}
+
+fn write_page(tx: &WriteTransaction, dir: u64, after: Option<&[u8]>) -> Result<Vec<Row>> {
+    let (lower, prefix) = page_bounds(dir, after);
+    let table = tx.open_table(ENTRIES).map_err(backend)?;
+    let mut rows = Vec::with_capacity(PAGE);
+    for row in table
+        .range::<&[u8]>((
+            lower.as_ref().map(Vec::as_slice),
+            std::ops::Bound::Unbounded,
+        ))
+        .map_err(backend)?
+        .take(PAGE)
+    {
+        let (key, value) = row.map_err(backend)?;
+        if !key.value().starts_with(&prefix) {
+            break;
+        }
+        rows.push(decode_row(key.value(), value.value())?);
+    }
+    Ok(rows)
+}
+
+fn read_page(tx: &ReadTransaction, dir: u64, after: Option<&[u8]>) -> Result<Vec<Row>> {
+    let (lower, prefix) = page_bounds(dir, after);
+    let table = tx.open_table(ENTRIES).map_err(backend)?;
+    let mut rows = Vec::with_capacity(PAGE);
+    for row in table
+        .range::<&[u8]>((
+            lower.as_ref().map(Vec::as_slice),
+            std::ops::Bound::Unbounded,
+        ))
+        .map_err(backend)?
+        .take(PAGE)
+    {
+        let (key, value) = row.map_err(backend)?;
+        if !key.value().starts_with(&prefix) {
+            break;
+        }
+        rows.push(decode_row(key.value(), value.value())?);
+    }
+    Ok(rows)
+}
+
+fn read_node(tx: &ReadTransaction, inode: u64) -> Result<Node> {
+    let table = tx.open_table(NODES).map_err(backend)?;
+    let node = decode_node(
+        table
+            .get(inode)
+            .map_err(backend)?
+            .ok_or(Error::Stale)?
+            .value(),
+    )?;
+    if node.attrs.inode != inode {
+        return Err(corrupt("inode identity mismatch"));
+    }
+    Ok(node)
+}
+
+fn file_links(node: &Node, private: bool) -> u32 {
+    if node.attrs.kind == FileKind::File && !private {
+        node.attrs.nlink
+    } else {
+        0
+    }
+}
+
+fn subtract_retired_links(
+    inode: u64,
+    links: &mut u32,
+    root: u64,
+    page: impl FnMut(u64, Option<&[u8]>) -> Result<Vec<Row>>,
+    load: impl FnMut(u64) -> Result<Node>,
+) -> Result<()> {
+    visit_tree(root, page, load, |node| {
+        if node.attrs.inode == inode {
+            *links = links
+                .checked_sub(1)
+                .ok_or_else(|| corrupt("retired link underflow"))?;
+        }
+        Ok(())
+    })
+}
+
+fn live_links_in(tx: &WriteTransaction, node: &Node) -> Result<u32> {
+    if node.attrs.kind != FileKind::File || node.attrs.nlink == 0 {
+        return Ok(0);
+    }
+    let mut links = file_links(node, super::private_in(tx, node)?);
+    if links != 0 {
+        let retired = tx.open_table(RETIRED_TREES).map_err(backend)?;
+        for row in retired.iter().map_err(backend)? {
+            let (root, _) = row.map_err(backend)?;
+            subtract_retired_links(
+                node.attrs.inode,
+                &mut links,
+                root.value(),
+                |dir, after| write_page(tx, dir, after),
+                |inode| node_in(tx, inode),
+            )?;
+            if links == 0 {
                 break;
             }
         }
     }
-    let mut shared = Vec::new();
-    for (_, file) in multi {
-        if !track_links || file.links.len() >= file.node.attrs.nlink as usize {
-            exclusive_bytes = exclusive_bytes.saturating_add(file.node.attrs.size);
-        } else {
-            shared.push(file);
-        }
-    }
-    Ok(Usage {
-        exclusive_bytes,
-        shared,
-    })
+    Ok(links)
 }
 
-fn walk_in(tx: &WriteTransaction, root: u64, track_links: bool) -> Result<Usage> {
-    walk(
-        root,
-        |dir, after| {
-            let (lower, prefix) = page_bounds(dir, after);
-            let table = tx.open_table(ENTRIES).map_err(backend)?;
-            let mut rows = Vec::with_capacity(PAGE);
-            for row in table
-                .range::<&[u8]>((
-                    lower.as_ref().map(Vec::as_slice),
-                    std::ops::Bound::Unbounded,
-                ))
-                .map_err(backend)?
-                .take(PAGE)
-            {
-                let (key, value) = row.map_err(backend)?;
-                if !key.value().starts_with(&prefix) {
-                    break;
-                }
-                rows.push(decode_row(key.value(), value.value())?);
+pub(crate) fn visible_file_in(tx: &WriteTransaction, node: &Node) -> Result<bool> {
+    Ok(live_links_in(tx, node)? != 0)
+}
+
+pub(crate) fn visible_file_at(tx: &ReadTransaction, node: &Node) -> Result<bool> {
+    if node.attrs.kind != FileKind::File || node.attrs.nlink == 0 {
+        return Ok(false);
+    }
+    let mut links = file_links(node, super::private_at(tx, node)?);
+    if links != 0 {
+        let retired = tx.open_table(RETIRED_TREES).map_err(backend)?;
+        for row in retired.iter().map_err(backend)? {
+            let (root, _) = row.map_err(backend)?;
+            subtract_retired_links(
+                node.attrs.inode,
+                &mut links,
+                root.value(),
+                |dir, after| read_page(tx, dir, after),
+                |inode| read_node(tx, inode),
+            )?;
+            if links == 0 {
+                break;
             }
-            Ok(rows)
+        }
+    }
+    Ok(links != 0)
+}
+
+/// A detached directory may still have a retained inode, but cannot be used as a
+/// destination for new namespace mutations. Private copy stages remain writable.
+pub(crate) fn retired_directory_in(tx: &WriteTransaction, node: &Node) -> Result<bool> {
+    if node.attrs.nlink == 0 {
+        return Ok(true);
+    }
+    if tx
+        .open_table(RETIRED_TREES)
+        .map_err(backend)?
+        .is_empty()
+        .map_err(backend)?
+    {
+        return Ok(false);
+    }
+    let mut cursor = node.clone();
+    for _ in 0..MAX_DEPTH {
+        if cursor.attrs.nlink == 0 {
+            return Ok(true);
+        }
+        if cursor.attrs.inode == contracts::files::ROOT_INODE {
+            return Ok(false);
+        }
+        cursor = node_in(tx, cursor.parent)?;
+    }
+    Err(corrupt("invalid directory ancestry"))
+}
+
+// Accumulate only link multiplicities per inode, not individual names. All
+// accounting walks use immutable, admitted read views outside the write budget.
+struct MultiLinkUsage {
+    size: u64,
+    live_links: u32,
+    inside: u32,
+}
+
+struct TreeUsage {
+    single_bytes: u64,
+    multi: BTreeMap<u64, MultiLinkUsage>,
+    memory: kv::MemoryLease,
+}
+
+fn subtree_usage_at(tx: &ReadTransaction, root: u64) -> Result<TreeUsage> {
+    let mut usage = TreeUsage {
+        single_bytes: 0,
+        multi: BTreeMap::new(),
+        memory: tx.native_snapshot().reserve_memory(0).map_err(backend)?,
+    };
+    visit_tree(
+        root,
+        |dir, after| read_page(tx, dir, after),
+        |inode| read_node(tx, inode),
+        |node| {
+            if node.attrs.kind != FileKind::File {
+                return Ok(());
+            }
+            if node.attrs.nlink == 0 {
+                return Err(corrupt("reachable file has no physical links"));
+            }
+            if node.attrs.nlink == 1 {
+                usage.single_bytes = usage.single_bytes.saturating_add(node.attrs.size);
+            } else {
+                use std::collections::btree_map::Entry;
+                let file = match usage.multi.entry(node.attrs.inode) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let bytes = usage
+                            .memory
+                            .bytes()
+                            .checked_add(128)
+                            .ok_or(Error::Resource)?;
+                        usage.memory.resize(bytes).map_err(backend)?;
+                        entry.insert(MultiLinkUsage {
+                            size: node.attrs.size,
+                            live_links: node.attrs.nlink,
+                            inside: 0,
+                        })
+                    }
+                };
+                file.inside = file.inside.checked_add(1).ok_or(Error::Resource)?;
+                if file.inside > file.live_links {
+                    return Err(corrupt("subtree link count exceeds inode link count"));
+                }
+            }
+            Ok(())
         },
-        |inode| node_in(tx, inode),
-        track_links,
-    )
+    )?;
+    Ok(usage)
 }
 
 /// Visible bytes of a private staged tree that becomes reachable when its root is published.
-pub(crate) fn staged_tree_bytes_in(tx: &WriteTransaction, root: u64) -> Result<u64> {
-    Ok(walk_in(tx, root, false)?.exclusive_bytes)
+pub(crate) fn staged_tree_bytes_at(tx: &ReadTransaction, root: u64) -> Result<u64> {
+    let usage = subtree_usage_at(tx, root)?;
+    Ok(usage
+        .multi
+        .values()
+        .fold(usage.single_bytes, |total, file| {
+            total.saturating_add(file.size)
+        }))
 }
 
-/// Make a replaced subtree invisible inside the replacing transaction and return the bytes that
-/// left the live namespace. Hard links that keep a file reachable from outside the subtree are
-/// detached now, so the retired tree only holds exclusive files and reaping never accounts.
-pub(crate) fn retire_visible_tree_in(tx: &WriteTransaction, root: u64) -> Result<u64> {
-    let usage = walk_in(tx, root, true)?;
-    for mut file in usage.shared {
-        for (parent, name, cookie) in &file.links {
-            erase_entry(tx, *parent, name, *cookie)?;
+/// Determine the bytes leaving the live namespace at the root swap. Physical
+/// links stay intact until deferred reclamation. Scan previous retired roots once
+/// for all multi-linked files and discount their non-visible links.
+fn retire_visible_tree_at(tx: &ReadTransaction, root: u64) -> Result<u64> {
+    let mut usage = subtree_usage_at(tx, root)?;
+    if !usage.multi.is_empty() {
+        let retired = tx.open_table(RETIRED_TREES).map_err(backend)?;
+        for row in retired.iter().map_err(backend)? {
+            let (root, _) = row.map_err(backend)?;
+            visit_tree(
+                root.value(),
+                |dir, after| read_page(tx, dir, after),
+                |inode| read_node(tx, inode),
+                |node| {
+                    if let Some(file) = usage.multi.get_mut(&node.attrs.inode) {
+                        file.live_links = file
+                            .live_links
+                            .checked_sub(1)
+                            .ok_or_else(|| corrupt("retired link underflow"))?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
-        let detached = u32::try_from(file.links.len()).map_err(|_| Error::Resource)?;
-        file.node.attrs.nlink = file
-            .node
-            .attrs
-            .nlink
-            .checked_sub(detached)
-            .ok_or_else(|| corrupt("retired link underflow"))?;
-        file.node.touch(false)?;
-        save_node(tx, &file.node)?;
     }
-    Ok(usage.exclusive_bytes)
+    let mut bytes = usage.single_bytes;
+    for file in usage.multi.values() {
+        if file.inside > file.live_links {
+            return Err(corrupt("live link count underflow"));
+        }
+        if file.inside == file.live_links {
+            bytes = bytes.saturating_add(file.size);
+        }
+    }
+    Ok(bytes)
+}
+
+impl<M: NamespacePort, B: BlobPort> crate::FileSystem<M, B> {
+    /// Exact replacement credit for quota admission, at the caller's live epoch.
+    /// Settle outstanding approved writes first so the admitted snapshot includes
+    /// their bytes, just as the eventual root swap does. The swap rechecks the epoch.
+    pub fn replacement_tree_bytes(&self, parent: u64, name: &str, epoch: u64) -> Result<u64> {
+        self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
+            let tx = self.database.begin_read().map_err(backend)?;
+            if super::epoch_at(&tx)? != epoch {
+                return Err(Error::Conflict);
+            }
+            self.replacement_tree_bytes_at(&tx, parent, name)
+        })
+    }
+
+    /// Measure a replacement from an immutable namespace root. The caller owns
+    /// the namespace lock, then checks the original live epoch in the swap's
+    /// write transaction before applying this delta.
+    pub(crate) fn replacement_tree_bytes_at(
+        &self,
+        tx: &ReadTransaction,
+        parent: u64,
+        name: &str,
+    ) -> Result<u64> {
+        match self.lookup_at(tx, parent, name) {
+            Ok(inode) if read_node(tx, inode)?.attrs.kind == FileKind::Directory => {
+                retire_visible_tree_at(tx, inode)
+            }
+            Ok(_) | Err(Error::NotFound) => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
 }
 
 /// Logical bytes of every distinct regular file reachable from the live root at `tx`.
 pub fn snapshot_visible_file_bytes(tx: &ReadTransaction) -> ::model::Result<u64> {
-    let usage = walk(
-        contracts::files::ROOT_INODE,
-        |dir, after| {
-            let (lower, prefix) = page_bounds(dir, after);
-            let table = tx.open_table(ENTRIES).map_err(backend)?;
-            let mut rows = Vec::with_capacity(PAGE);
-            for row in table
-                .range::<&[u8]>((
-                    lower.as_ref().map(Vec::as_slice),
-                    std::ops::Bound::Unbounded,
-                ))
-                .map_err(backend)?
-                .take(PAGE)
-            {
-                let (key, value) = row.map_err(backend)?;
-                if !key.value().starts_with(&prefix) {
-                    break;
-                }
-                rows.push(decode_row(key.value(), value.value())?);
-            }
-            Ok(rows)
-        },
-        |inode| {
-            let table = tx.open_table(NODES).map_err(backend)?;
-            let node = decode_node(
-                table
-                    .get(inode)
-                    .map_err(backend)?
-                    .ok_or(Error::Stale)?
-                    .value(),
-            )?;
-            if node.attrs.inode != inode {
-                return Err(corrupt("inode identity mismatch"));
-            }
-            Ok(node)
-        },
-        false,
-    );
-    usage
-        .map(|usage| usage.exclusive_bytes)
-        .map_err(|error| match error {
-            Error::Storage(error) => error,
-            _ => ::model::Error::corruption("invalid filesystem snapshot record"),
-        })
+    let root = contracts::files::ROOT_INODE;
+    (|| {
+        let node = read_node(tx, root)?;
+        if node.attrs.kind != FileKind::Directory || node.attrs.nlink == 0 {
+            return Err(corrupt("invalid filesystem root"));
+        }
+        staged_tree_bytes_at(tx, root)
+    })()
+    .map_err(|error| match error {
+        Error::Storage(error) => error,
+        _ => ::model::Error::corruption("invalid filesystem snapshot record"),
+    })
 }

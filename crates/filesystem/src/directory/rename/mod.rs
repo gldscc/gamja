@@ -64,6 +64,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         name_key(spec.target_parent, spec.target)?;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _namespace = self.locks.lock_namespace_exclusive()?;
+            let retired_bytes = if spec.trees && self.adapters.track_dataset_bytes {
+                let view = self.database.begin_read().map_err(backend)?;
+                self.replacement_tree_bytes_at(&view, spec.target_parent, spec.target)?
+            } else {
+                0
+            };
             let mut replaced = None;
             let mut committed = false;
             for _ in 0..16 {
@@ -71,7 +77,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 if epoch.is_some_and(|e| crate::trees::epoch_in(&tx).ok() != Some(e)) {
                     return Err(Error::Conflict);
                 }
-                let Some((rep_inode, freed_bytes)) = apply_rename_tx(&tx, &spec)? else {
+                let Some((rep_inode, freed_bytes)) = apply_rename_tx(&tx, &spec, retired_bytes)?
+                else {
                     return Ok(());
                 };
                 if freed_bytes > 0 {
@@ -123,6 +130,7 @@ enum ReplaceTargetOutcome {
 fn apply_rename_tx(
     tx: &kv::WriteTransaction<'_>,
     spec: &RenameSpec<'_>,
+    retired_bytes: u64,
 ) -> Result<Option<(Option<u64>, u64)>> {
     let mut from = directory(tx, spec.source_parent)?;
     let mut to = if spec.source_parent == spec.target_parent {
@@ -145,11 +153,12 @@ fn apply_rename_tx(
     if node.attrs.kind == FileKind::Directory {
         ensure_not_descendant_dir(tx, spec.target_parent, inode)?;
     }
-    let (replaced, freed_bytes) = match replace_existing_target(tx, spec, &node, &mut to)? {
-        ReplaceTargetOutcome::SameInode => return Ok(None),
-        ReplaceTargetOutcome::NoTarget => (None, 0),
-        ReplaceTargetOutcome::Replaced(other, freed) => (Some(other), freed),
-    };
+    let (replaced, freed_bytes) =
+        match replace_existing_target(tx, spec, &node, &mut to, retired_bytes)? {
+            ReplaceTargetOutcome::SameInode => return Ok(None),
+            ReplaceTargetOutcome::NoTarget => (None, 0),
+            ReplaceTargetOutcome::Replaced(other, freed) => (Some(other), freed),
+        };
     move_entry_and_save_dirs(tx, spec, cookie, &mut node, &mut from, &mut to)?;
     Ok(Some((replaced, freed_bytes)))
 }
@@ -199,6 +208,7 @@ fn replace_existing_target(
     spec: &RenameSpec<'_>,
     node: &Node,
     to: &mut Node,
+    retired_bytes: u64,
 ) -> Result<ReplaceTargetOutcome> {
     let Some((other, other_cookie)) = entry(tx, spec.target_parent, spec.target)? else {
         return Ok(ReplaceTargetOutcome::NoTarget);
@@ -207,7 +217,7 @@ fn replace_existing_target(
         return Ok(ReplaceTargetOutcome::SameInode);
     }
     let mut other_node = node_in(tx, other)?;
-    let mut retired_bytes = 0u64;
+    let was_visible = crate::trees::visible_file_in(tx, &other_node)?;
     if (other_node.attrs.kind == FileKind::Directory) != (node.attrs.kind == FileKind::Directory) {
         return Err(if other_node.attrs.kind == FileKind::Directory {
             Error::IsDirectory
@@ -221,7 +231,6 @@ fn replace_existing_target(
         }
         if spec.trees {
             ensure_source_not_under_target(tx, spec.source_parent, other)?;
-            retired_bytes = crate::trees::retire_visible_tree_in(tx, other)?;
             crate::trees::retire_in(tx, other)?;
         }
         other_node.attrs.nlink = 0;
@@ -237,12 +246,12 @@ fn replace_existing_target(
             .checked_sub(1)
             .ok_or_else(|| corrupt("link count underflow"))?;
     }
-    let freed_bytes = if other_node.attrs.kind == FileKind::File && other_node.attrs.nlink == 0 {
+    erase_entry(tx, spec.target_parent, spec.target, other_cookie)?;
+    let freed_bytes = if was_visible && !crate::trees::visible_file_in(tx, &other_node)? {
         other_node.attrs.size
     } else {
         retired_bytes
     };
-    erase_entry(tx, spec.target_parent, spec.target, other_cookie)?;
     other_node.touch(false)?;
     save_node(tx, &other_node)?;
     Ok(ReplaceTargetOutcome::Replaced(other, freed_bytes))

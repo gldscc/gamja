@@ -1228,6 +1228,22 @@ fn failed_post_commit_refresh_reports_success_and_resyncs_the_stale_cache() -> R
     };
 
     objects.put_object_bytes(bucket_ds, "seed", &[1u8; 100], ObjectCondition::Any, &[])?;
+    let scope = pool::QuotaScope::bucket("refresh-bucket");
+    let rule = |tenant_id: &str, hard_bytes| TenantQuota {
+        tenant_id: tenant_id.into(),
+        limits: QuotaRule {
+            hard_bytes,
+            soft_bytes: 0,
+            max_iops: 0,
+            max_bandwidth_bps: 0,
+            warn_at_pct: 80,
+        },
+    };
+    env.quota
+        .sync_from_quotas(&[rule("bucket:refresh-bucket", 450)])?;
+    let hold = env
+        .quota
+        .admit_known_write(bucket_ds, std::slice::from_ref(&scope), 25, 0)?;
     // A write the cache never saw (another writer), so the fallback delta below is
     // observably different from the durable total.
     b_shard.user_objects().put_object_bytes(
@@ -1266,12 +1282,39 @@ fn failed_post_commit_refresh_reports_success_and_resyncs_the_stale_cache() -> R
     assert_eq!(env.quota.tracked_dataset_bytes(share_ds), 128);
     assert_eq!(env.quota.stale_dataset_count(), 2);
 
-    // Maintenance resync replaces the fallback with the durable totals.
-    assert_eq!(env.quota.resync_stale_dataset_caches(), 2);
+    assert_eq!(env.quota.enforcer().usage(&scope)?.logical_bytes, 350);
+    // Installing another enforcing scope while the dataset cache is stale repairs the
+    // existing scope and seeds the new one from the durable totals, not the approximation.
+    let global = pool::QuotaScope::tenant("*");
+    env.quota
+        .sync_from_quotas(&[rule("bucket:refresh-bucket", 450), rule("*", 1_000)])?;
+    assert_eq!(env.quota.enforcer().usage(&scope)?.logical_bytes, 390);
+    assert_eq!(env.quota.enforcer().usage(&global)?.logical_bytes, 518);
+    assert_eq!(env.quota.enforcer().reserved_bytes(&scope), 25);
+    assert!(matches!(
+        objects.put_object_bytes(bucket_ds, "too-big", &[0; 36], ObjectCondition::Any, &[]),
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        objects.head_object(bucket_ds, "too-big"),
+        Err(Error::NotFound)
+    ));
+    drop(hold);
     assert_eq!(env.quota.stale_dataset_count(), 0);
     assert_eq!(env.quota.tracked_dataset_bytes(bucket_ds), 390);
     assert_eq!(env.quota.tracked_dataset_bytes(share_ds), 128);
 
+    // A later maintenance repair also updates already-installed scopes.
+    b_shard
+        .user_objects()
+        .delete_object(bucket_ds, "unseen", ObjectCondition::Any)?;
+    inject();
+    objects.delete_object(bucket_ds, "seed", ObjectCondition::Any)?;
+    assert_eq!(env.quota.stale_dataset_count(), 1);
+    assert_eq!(env.quota.resync_stale_dataset_caches(), 1);
+    assert_eq!(env.quota.enforcer().usage(&scope)?.logical_bytes, 250);
+    assert_eq!(env.quota.enforcer().usage(&global)?.logical_bytes, 378);
+    assert_eq!(env.quota.enforcer().reserved_bytes(&scope), 0);
     drop((files, objects, b_shard, s_shard));
     env.shutdown()?;
     Ok(())
@@ -1338,6 +1381,13 @@ fn failed_colocated_finalize_keeps_the_route_pin_until_the_counter_is_deleted() 
         "the pin must still route to the original owner"
     );
     let pins = reopened.router.pinned_route_count();
+    // A promoted follower has replicated residuals, but no old-primary local route pins.
+    // Remove just that node-local pin and use the exact promotion rebuild path.
+    reopened.router.unpin_dataset(ds)?;
+    assert_ne!(reopened.router.shard_for_dataset_healthy(ds)?.shard_id, 0);
+    reopened.router.reconcile_routes()?;
+    assert_eq!(reopened.router.shard_for_dataset_healthy(ds)?.shard_id, 0);
+    assert_eq!(reopened.router.pinned_route_count(), pins);
     let (_, finalized) = reopened.catalog.retire_all_with_finalized(128)?;
     assert_eq!(finalized, vec![ds]);
     assert!(pinned.snapshot()?.get(&counter_key)?.is_none());
@@ -1354,5 +1404,383 @@ fn failed_colocated_finalize_keeps_the_route_pin_until_the_counter_is_deleted() 
     drop(pinned);
     reopened.shutdown()?;
     drop(dir);
+    Ok(())
+}
+
+#[test]
+fn legacy_baseline_migration_resumes_fenced_share_after_namespace_purge() -> Result<()> {
+    let (env, dir) = MultiShardEnv::create(4)?;
+    let mut retiring = None;
+    let mut live = None;
+    for n in 0..64 {
+        let name = format!("migration-share-{n}");
+        let ds = env.create_share(&name)?;
+        let shard = env.router.shard_for_dataset_healthy(ds)?;
+        if shard.shard_id == 0 {
+            continue;
+        }
+        match retiring.as_ref() {
+            None => retiring = Some((name, ds, shard.shard_id)),
+            Some((_, _, owner)) if *owner == shard.shard_id => {
+                live = Some(ds);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (name, ds, owner) = retiring.expect("secondary retirement share");
+    let live = live.expect("live share on the same shard");
+    let shard = env.router.shard_for_dataset_healthy(ds)?;
+    let live_fs = shard.filesystem(live, true)?;
+    let inode = live_fs.create_node(
+        ROOT_INODE,
+        "live",
+        FileKind::File,
+        &FileSetAttributes::default(),
+        None,
+    )?;
+    live_fs.write(inode, 0, &[9; 73])?;
+    drop(live_fs);
+    let files = shard.filesystem(ds, true)?;
+    files.suspend_reclamation();
+    use contracts::files::EntryCondition;
+    use filesystem::model::{TreeEdit, TreeEntry};
+    files.create_node(
+        ROOT_INODE,
+        "replacement",
+        FileKind::Directory,
+        &FileSetAttributes::default(),
+        None,
+    )?;
+    let detached = files.create_node(
+        ROOT_INODE,
+        "detached",
+        FileKind::Directory,
+        &FileSetAttributes::default(),
+        None,
+    )?;
+    let inode = files.create_node(
+        detached,
+        "child",
+        FileKind::File,
+        &FileSetAttributes::default(),
+        None,
+    )?;
+    files.write(inode, 0, &[1; 32])?;
+    files.link(inode, detached, "child-link")?;
+    files.rename_tree_condition(TreeEdit {
+        source: TreeEntry {
+            parent: ROOT_INODE,
+            name: "replacement",
+            condition: EntryCondition::Any,
+        },
+        target: TreeEntry {
+            parent: ROOT_INODE,
+            name: "detached",
+            condition: EntryCondition::Any,
+        },
+        epoch: files.live_epoch()?,
+        recursive: true,
+    })?;
+    files.remove(ROOT_INODE, "detached")?;
+    let rev = env
+        .catalog
+        .containers(ContainerKind::Share)?
+        .into_iter()
+        .find(|entry| entry.dataset == ds.0)
+        .expect("share")
+        .revision;
+    env.checkpoint_all()?;
+    env.catalog.delete(ContainerKind::Share, &name, rev)?;
+    // Interrupt the legacy drain after removing a retired child inode while its
+    // directory entries and the filesystem registration still exist.
+    for _ in 0..16 {
+        assert!(files.drain_for_retirement_batch(1)? > 0);
+        if files.getattr(inode).is_err() {
+            break;
+        }
+    }
+    assert!(files.getattr(inode).is_err());
+    assert!(shard.pool().contains_filesystem(ds)?);
+    drop(files);
+    let clear_baseline = |shard: &MicroStoreShard| -> Result<()> {
+        for dataset in [ds, live] {
+            shard.runtime().delete_dataset_quota_counter(dataset)?;
+        }
+        contracts::storage::KvDurabilityPort::commit_replicated_batch(
+            shard.runtime().as_ref(),
+            ds.0,
+            &[contracts::storage::KvBatchOp::Delete(
+                contracts::ops::QUOTA_BASELINE_READY_KEY,
+            )],
+            64,
+        )
+    };
+    clear_baseline(&shard)?;
+    drop(shard);
+    env.shutdown()?;
+    let env = MultiShardEnv::open_in(dir.path(), 4, false)?;
+    let shard = env.router.shard_for_dataset_healthy(ds)?;
+    assert_eq!(shard.durable_dataset_bytes(live)?, Some(73));
+
+    // Leave the durable fence intact while the owner has removed inode rows, then
+    // stop just before catalogue deletion, once namespace table registries are gone.
+    for _ in 0..64 {
+        let residual = shard.pool().dataset_residual_counts(ds)?;
+        if residual.filesystem_keys == 0 && residual.catalogue_present {
+            break;
+        }
+        assert!(env.catalog.retire_step_once()?);
+    }
+    let residual = shard.pool().dataset_residual_counts(ds)?;
+    assert_eq!(residual.filesystem_keys, 0);
+    assert!(residual.catalogue_present);
+    clear_baseline(&shard)?;
+    drop(shard);
+    env.shutdown()?;
+
+    let reopened = MultiShardEnv::open_in(dir.path(), 4, false)?;
+    let shard = reopened.router.shard_for_dataset_healthy(ds)?;
+    assert_eq!(shard.shard_id, owner);
+    assert_eq!(shard.durable_dataset_bytes(live)?, Some(73));
+    let (_, finalized) = reopened.catalog.retire_all_with_finalized(128)?;
+    assert_eq!(finalized, vec![ds]);
+    assert!(shard.pool().dataset_residual_counts(ds)?.is_zero());
+    drop(shard);
+    reopened.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn promoted_follower_discovers_counter_only_retirement_on_old_owner() -> Result<()> {
+    use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer, ReplicaApplier};
+    use std::time::Duration;
+    let primary = MultiShardEnv::create_owned(4)?;
+    let follower = MultiShardEnv::create_owned(4)?;
+    let dir = TempDir::new()?;
+    let group = ReplicaGroupId([91; 16]);
+    let primary_id = ReplicaId([1; 16]);
+    let follower_id = ReplicaId([2; 16]);
+    // Use the existing routed-shard quorum contract: one elected log carries every shard's
+    // owner mutations, and the follower reconstructs its node-local pins on promotion.
+    let make_applier = |env: &MultiShardEnv, tag: &str, replica| -> Result<_> {
+        env.router.project_secondary_tails()?;
+        env.router.install_shard_replication_router();
+        let shard = env.router.primary_shard();
+        let state = Arc::new(shard.repl_state());
+        let log = Arc::new(shard.open_catchup_log(dir.path().join(tag), 1 << 20)?);
+        let applier = Arc::new(ReplicaApplier::new(
+            group,
+            replica,
+            shard.runtime().clone(),
+            Arc::clone(&state),
+            log,
+        )?);
+        Ok((applier, state))
+    };
+    let (p_applier, p_state) = make_applier(&primary, "primary", primary_id)?;
+    let (f_applier, _) = make_applier(&follower, "follower", follower_id)?;
+    let coord = QuorumCoordinator::new(
+        QuorumConfig::new(group, primary_id, AuthorityTerm(1)),
+        vec![QuorumPeer {
+            replica: follower_id,
+            node: "follower".into(),
+            client: f_applier.clone(),
+        }],
+        p_state,
+        p_applier.replicated_log().clone(),
+    )?;
+    p_applier.attach_coordinator(&coord);
+    primary.router.attach_quorum_all(&coord)?;
+    follower.router.set_all_follower_mode();
+
+    let mut retired = None;
+    for n in 0..32 {
+        let name = format!("promo-retired-{n}");
+        let (ds, rev) = primary.create_bucket_with_rev(&name)?;
+        if follower.router.shard_for_dataset_healthy(ds)?.shard_id != 0 {
+            primary.catalog.delete(ContainerKind::Bucket, &name, rev)?;
+            retired = Some(ds);
+            break;
+        }
+    }
+    let retired = retired.expect("dataset whose current placement differs from old shard 0");
+    for _ in 0..64 {
+        if primary.catalog.next_retire_step_is_finalize()? {
+            break;
+        }
+        assert!(primary.catalog.retire_step_once()?);
+    }
+    assert!(primary.catalog.next_retire_step_is_finalize()?);
+    // Counter-only residual left on its former owner after all storage keys were purged.
+    // This is the durable state that a follower sees when placement changed since creation.
+    let key = quota_dataset_bytes_key(retired);
+    contracts::storage::KvDurabilityPort::commit_replicated_batch(
+        primary.owner.runtime().as_ref(),
+        retired.0,
+        &[contracts::storage::KvBatchOp::Put(
+            &key,
+            &0u64.to_be_bytes(),
+        )],
+        64,
+    )?;
+    for shard in primary.router.shards().iter() {
+        shard.runtime().read_fence()?;
+    }
+    let residual = follower
+        .router
+        .primary_shard()
+        .pool()
+        .dataset_residual_counts(retired)?;
+    assert!(
+        residual.storage_is_zero() && residual.quota_counter_present,
+        "{residual:?}"
+    );
+    assert_ne!(
+        follower.router.shard_for_dataset_healthy(retired)?.shard_id,
+        0
+    );
+
+    let (_, final_order) = coord.planned_step_down(AuthorityTerm(1), Duration::from_secs(5))?;
+    primary.router.demote_all_shards_to_follower();
+    coord.shutdown();
+    f_applier.promote_to_term(AuthorityTerm(2), final_order)?;
+    let next = f_applier.assume_leadership(
+        QuorumConfig::new(group, follower_id, AuthorityTerm(2)),
+        vec![QuorumPeer {
+            replica: primary_id,
+            node: "old-primary".into(),
+            client: p_applier.clone(),
+        }],
+    )?;
+    f_applier.attach_coordinator(&next);
+    follower.router.replace_quorum_all(&next);
+    follower.router.reconcile_routes()?;
+    assert_eq!(
+        follower.router.shard_for_dataset_healthy(retired)?.shard_id,
+        0
+    );
+    assert_eq!(
+        follower.catalog.retire_all_with_finalized(128)?.1,
+        vec![retired]
+    );
+    for shard in follower.router.healthy_shards() {
+        assert!(shard.pool().dataset_residual_counts(retired)?.is_zero());
+    }
+    next.shutdown();
+    drop((next, coord, p_applier, f_applier));
+    primary.shutdown()?;
+    follower.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn retired_inode_writes_and_shared_links_account_exactly_across_owner_restart() -> Result<()> {
+    use contracts::files::{
+        EntryCondition, FilesTreePort, TreeEditKind, TreeEditRequest, TreeEntrySpec,
+    };
+    use std::sync::atomic::AtomicBool;
+    let (env, dir) = MultiShardEnv::create(4)?;
+    let ds = env.create_share("retained-handles")?;
+    let shard = env.router.shard_for_dataset_healthy(ds)?;
+    let fs = shard.filesystem(ds, true)?;
+    fs.suspend_reclamation();
+    let create = |parent, name: &str, kind| {
+        fs.create_node(parent, name, kind, &FileSetAttributes::default(), None)
+    };
+    let src = create(ROOT_INODE, "src", FileKind::Directory)?;
+    let dst = create(ROOT_INODE, "dst", FileKind::Directory)?;
+    let source = create(src, "source", FileKind::File)?;
+    let old = create(dst, "old", FileKind::File)?;
+    let shared = create(dst, "shared", FileKind::File)?;
+    fs.write(source, 0, &[1; 20])?;
+    fs.write(old, 0, &[2; 30])?;
+    fs.write(shared, 0, &[3; 40])?;
+    fs.link(shared, ROOT_INODE, "outside")?;
+    for n in 0..70 {
+        fs.link(old, dst, &format!("internal-{n}"))?;
+    }
+    fs.open_inode(old)?;
+    // The target's >64 internal hard links free the old inode's size exactly once.
+    // A copy that reduces live usage must succeed even at the current hard limit.
+    env.quota.reload_durable_counters()?;
+    assert_eq!(env.quota.tracked_dataset_bytes(ds), 90);
+    env.quota.sync_from_quotas(&[TenantQuota {
+        tenant_id: "volume:retained-handles".into(),
+        limits: QuotaRule {
+            soft_bytes: 0,
+            hard_bytes: 90,
+            max_iops: 0,
+            max_bandwidth_bps: 0,
+            warn_at_pct: 80,
+        },
+    }])?;
+    let port = env.quota.wrap_files(ds, fs.clone());
+    port.tree_edit(
+        &TreeEditRequest {
+            kind: TreeEditKind::CopyTree,
+            source: TreeEntrySpec {
+                parent: ROOT_INODE,
+                name: "src".into(),
+                condition: EntryCondition::Any,
+            },
+            target: TreeEntrySpec {
+                parent: ROOT_INODE,
+                name: "dst".into(),
+                condition: EntryCondition::Any,
+            },
+            epoch: fs.live_epoch()?,
+            recursive: true,
+        },
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(
+        env.quota
+            .enforcer()
+            .usage(&pool::QuotaScope::Volume("retained-handles".into()))?
+            .logical_bytes,
+        80
+    );
+    drop(port);
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(80));
+    // A retained, no-longer-reachable inode takes barriered COW instead of an
+    // accounted approval; the shared inode remains visible through its outside link.
+    fs.write(old, 100, &[4; 12])?;
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(80));
+    fs.write(shared, 40, &[5; 12])?;
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(92));
+    env.checkpoint_all()?;
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(92));
+    drop((fs, shard));
+    env.shutdown()?;
+
+    let reopened = MultiShardEnv::open_in(dir.path(), 4, false)?;
+    let shard = reopened.router.shard_for_dataset_healthy(ds)?;
+    let fs = shard.filesystem(ds, false)?;
+    fs.open_inode(old)?;
+    fs.write(old, 200, &[6; 12])?;
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(92));
+    fs.remove(ROOT_INODE, "outside")?;
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(40));
+    // The last visible name is gone, but the legacy retired link still protects the inode.
+    fs.write(shared, 300, &[7; 12])?;
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(40));
+    let quota_port = reopened.quota.wrap_files(ds, fs.clone());
+    quota_port.link(shared, ROOT_INODE, "restored")?;
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(352));
+    assert_eq!(reopened.quota.tracked_dataset_bytes(ds), 352);
+    quota_port.remove(ROOT_INODE, "restored")?;
+    assert_eq!(reopened.quota.tracked_dataset_bytes(ds), 40);
+    drop(quota_port);
+    fs.close_inode(old)?;
+    fs.resume_reclamation();
+    for _ in 0..8 {
+        fs.reap_orphans(None, 32)?;
+    }
+    assert!(fs.getattr(old).is_err());
+    assert!(fs.getattr(shared).is_err());
+    assert_eq!(shard.durable_dataset_bytes(ds)?, Some(40));
+    drop((fs, shard));
+    reopened.shutdown()?;
     Ok(())
 }

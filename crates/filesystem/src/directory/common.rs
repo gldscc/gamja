@@ -52,7 +52,7 @@ pub(crate) fn directory(tx: &WriteTransaction, inode: u64) -> Result<Node> {
     if node.attrs.kind != FileKind::Directory {
         return Err(Error::NotDirectory);
     }
-    if node.attrs.nlink == 0 {
+    if crate::trees::retired_directory_in(tx, &node)? {
         return Err(Error::Stale);
     }
     Ok(node)

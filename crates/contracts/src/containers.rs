@@ -15,6 +15,51 @@ impl Kind {
         }
     }
 }
+/// Durable retirement records fence their dataset before any destructive owner work.
+pub const RETIRE_RECORD_PREFIX: &str = "retire/";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RetireKind {
+    Bucket,
+    Registry,
+    Share,
+}
+
+impl RetireKind {
+    pub fn record_key(self, dataset: u64) -> String {
+        let kind = match self {
+            Self::Bucket => Kind::Bucket.prefix(),
+            Self::Registry => "registry",
+            Self::Share => Kind::Share.prefix(),
+        };
+        format!("{RETIRE_RECORD_PREFIX}{kind}/{dataset}")
+    }
+
+    pub fn decode_record_key(key: &str) -> Result<DatasetId> {
+        let suffix = key
+            .strip_prefix(RETIRE_RECORD_PREFIX)
+            .ok_or_else(|| model::Error::corruption("invalid retirement record key"))?;
+        let (kind, id) = suffix
+            .split_once('/')
+            .ok_or_else(|| model::Error::corruption("invalid retirement record key"))?;
+        let dataset = id
+            .parse::<u64>()
+            .map_err(|_| model::Error::corruption("invalid retirement dataset key"))?;
+        let kind = match kind {
+            "bucket" => Self::Bucket,
+            "registry" => Self::Registry,
+            "share" => Self::Share,
+            _ => return Err(model::Error::corruption("invalid retirement record kind")),
+        };
+        if kind.record_key(dataset) != key {
+            return Err(model::Error::corruption(
+                "noncanonical retirement record key",
+            ));
+        }
+        Ok(DatasetId(dataset))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Container {
     pub kind: Kind,

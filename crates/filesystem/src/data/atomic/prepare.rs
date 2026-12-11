@@ -224,7 +224,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                                 node.attrs.size.max(write.offset + BLOCK_BYTES as u64);
                             node.touch(true)?;
                         }
-                        if node.attrs.kind == FileKind::File && node.attrs.nlink > 0 {
+                        if crate::trees::visible_file_in(&transaction, &node)? {
                             total_growth = total_growth
                                 .saturating_add(node.attrs.size.saturating_sub(old_size));
                         }

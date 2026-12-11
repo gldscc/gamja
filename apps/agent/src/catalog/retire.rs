@@ -3,10 +3,13 @@
 
 use super::{
     Catalog,
-    active::{RetireKind, RetirePhase, RetiredRecord, decode, encode, retire_key},
+    active::{RetirePhase, RetiredRecord, decode, encode},
     kv_store::{KvCondition, KvMutation, put_kv},
 };
-use contracts::ops::quota_dataset_bytes_key;
+use contracts::{
+    containers::{RETIRE_RECORD_PREFIX, RetireKind},
+    ops::quota_dataset_bytes_key,
+};
 use model::{DatasetId, Error, Result};
 use std::sync::Arc;
 
@@ -51,13 +54,12 @@ impl Catalog {
     pub fn retire_registry_dataset(&self, dataset: DatasetId) -> Result<()> {
         let _mutation = self.mutation.lock();
         let _closed = self.gates[dataset.0 as usize % 64].close()?;
-        let key = retire_key(RetireKind::Registry, dataset.0);
+        let key = RetireKind::Registry.record_key(dataset.0);
         let record = RetiredRecord {
             kind: RetireKind::Registry,
             dataset: dataset.0,
             container_key: None,
             phase: RetirePhase::DrainPayload,
-            after: None,
         };
         self.commit_retire(vec![put_kv(key, encode(&record)?)])?;
         if let Ok(owner) = self.owning_owner(dataset) {
@@ -82,7 +84,7 @@ impl Catalog {
     /// Whether the next retirement step is `RetirePhase::Finalize` (deterministic fault tests).
     #[cfg(test)]
     pub(crate) fn next_retire_step_is_finalize(&self) -> Result<bool> {
-        let (keys, _) = self.records.list("retire/", None, 1)?;
+        let (keys, _) = self.records.list(RETIRE_RECORD_PREFIX, None, 1)?;
         let Some(key) = keys.first() else {
             return Ok(false);
         };
@@ -100,7 +102,7 @@ impl Catalog {
     /// Execute one bounded retirement step; returns `(advanced, finalized_dataset)` where
     /// `finalized_dataset` is `Some(ds)` when `ds` completed `RetirePhase::ReleaseRoute`.
     pub fn retire_step_with_finalized(&self) -> Result<(bool, Option<DatasetId>)> {
-        let (keys, _) = self.records.list("retire/", None, 1)?;
+        let (keys, _) = self.records.list(RETIRE_RECORD_PREFIX, None, 1)?;
         let Some(key) = keys.first() else {
             return Ok((false, None));
         };
@@ -129,21 +131,15 @@ impl Catalog {
                                 .filesystem(ds, false)?
                         };
                         fs.reconcile()?;
-                        fs.resume_reclamation();
-                        let next_orphan = fs.reap_orphans(retired.after, RETIRE_PAYLOAD_BATCH)?;
-                        if next_orphan.is_some() {
-                            retired.after = next_orphan;
-                            self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                            return Ok((true, None));
-                        }
+                        // The fenced dataset is no longer a live namespace. Its bounded
+                        // payload drain can leave dangling directory entries across a crash;
+                        // never run the live tree/orphan reaper over that partial namespace.
                         let drained = fs.drain_for_retirement_batch(RETIRE_PAYLOAD_BATCH)?;
                         if drained > 0 {
-                            retired.after = None;
                             self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
                             return Ok((true, None));
                         }
                     }
-                    retired.after = None;
                     retired.phase = RetirePhase::PurgeMetadata;
                     self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
                 } else {
@@ -187,7 +183,6 @@ impl Catalog {
                 let residuals = pool.dataset_residual_counts(ds)?;
                 if !residuals.storage_is_zero() {
                     retired.phase = RetirePhase::DrainPayload;
-                    retired.after = None;
                     self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
                     return Ok((true, None));
                 }
@@ -201,7 +196,6 @@ impl Catalog {
                     }
                     if !pool.dataset_residual_counts(ds)?.is_zero() {
                         retired.phase = RetirePhase::DrainPayload;
-                        retired.after = None;
                         self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
                         return Ok((true, None));
                     }
@@ -257,7 +251,13 @@ impl Catalog {
             }
             steps += 1;
         }
-        if steps == max_steps && !self.records.list("retire/", None, 1)?.0.is_empty() {
+        if steps == max_steps
+            && !self
+                .records
+                .list(RETIRE_RECORD_PREFIX, None, 1)?
+                .0
+                .is_empty()
+        {
             return Err(Error::ResourceExhausted(
                 "dataset retirement exceeded step budget".into(),
             ));
@@ -432,7 +432,13 @@ mod tests {
             0,
             "zero leaked slab refcounts after retiring Bucket, Registry, and Share"
         );
-        assert!(catalog.records.list("retire/", None, 10)?.0.is_empty());
+        assert!(
+            catalog
+                .records
+                .list(RETIRE_RECORD_PREFIX, None, 10)?
+                .0
+                .is_empty()
+        );
         assert!(catalog.records.load("bucket/alpha-bucket")?.is_none());
         assert!(catalog.records.load("share/gamma-share")?.is_none());
 
@@ -589,7 +595,13 @@ mod tests {
                 "retiring dataset {ds:?} leaked residuals: {counts:?}"
             );
         }
-        assert!(catalog.records.list("retire/", None, 10)?.0.is_empty());
+        assert!(
+            catalog
+                .records
+                .list(RETIRE_RECORD_PREFIX, None, 10)?
+                .0
+                .is_empty()
+        );
         Ok(())
     }
 

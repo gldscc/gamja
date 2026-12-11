@@ -3,14 +3,14 @@ use super::*;
 use contracts::files::{FileAttributes, FileKind, FileTime};
 use std::ops::Range;
 
-fn eligible_inode(tx: &kv::ReadTransaction, attrs: &FileAttributes) -> Result<bool> {
-    if attrs.kind != FileKind::File || attrs.nlink == 0 {
+fn eligible_inode(tx: &kv::ReadTransaction, node: &Node) -> Result<bool> {
+    if !crate::trees::visible_file_at(tx, node)? {
         return Ok(false);
     }
     Ok(tx
         .open_table(TRUNCATES)
         .map_err(backend)?
-        .get(attrs.inode)
+        .get(node.attrs.inode)
         .map_err(backend)?
         .is_none())
 }
@@ -62,7 +62,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 Error::Invalid
             });
         }
-        if !eligible_inode(&tx, &node.attrs)? {
+        if !eligible_inode(&tx, &node)? {
             return Ok(None);
         }
         let edit = ApprovedWrite {
@@ -78,21 +78,17 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
 
     /// Return the committed size of `inode` at `snapshot` if it is a live regular file
-    /// (`FileKind::File` with `nlink > 0`), or `0` otherwise.
-    pub fn live_file_size_at(&self, snapshot: &kv::Snapshot, inode: u64) -> Result<u64> {
+    /// (reachable from the live namespace), or `None` otherwise.
+    pub fn live_file_size_at(&self, snapshot: &kv::Snapshot, inode: u64) -> Result<Option<u64>> {
         let tx = self
             .database
             .begin_read_at(snapshot.try_clone().map_err(backend)?)
             .map_err(backend)?;
         let node = match self.projected_node_at(&tx, inode, None) {
             Ok((node, _)) => node,
-            Err(Error::NotFound) => return Ok(0),
+            Err(Error::NotFound) => return Ok(None),
             Err(err) => return Err(err),
         };
-        if node.attrs.kind == FileKind::File && node.attrs.nlink > 0 {
-            Ok(node.attrs.size)
-        } else {
-            Ok(0)
-        }
+        Ok(crate::trees::visible_file_at(&tx, &node)?.then_some(node.attrs.size))
     }
 }

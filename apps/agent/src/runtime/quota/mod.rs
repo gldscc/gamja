@@ -44,7 +44,7 @@ use model::{
     DatasetId, Result,
     time::{Clock, SystemClock},
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use pool::{MicroStoreRouter, QuotaEnforcer};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -90,6 +90,10 @@ pub struct AgentQuotaRuntime {
     pub(super) dataset_bytes: ArcSwap<BTreeMap<DatasetId, Arc<AtomicU64>>>,
     pub(super) dataset_bytes_write: Mutex<()>,
     pub(super) dataset_refresh_locks: [Mutex<()>; 16],
+    /// Rule installation and stale publication/repair exclude admission. Ordinary committed
+    /// settlement and admission are concurrent under shared access; the dataset stripe and
+    /// per-scope ledgers serialize only their own state. Never held during durable I/O.
+    pub(super) usage_gate: RwLock<()>,
     /// Datasets whose cached usage took a committed fallback delta after a failed durable read.
     pub(super) stale_datasets: Mutex<BTreeSet<DatasetId>>,
     #[cfg(test)]
@@ -131,6 +135,7 @@ impl AgentQuotaRuntime {
             dataset_bytes: ArcSwap::from_pointee(seeded_bytes),
             dataset_bytes_write: Mutex::new(()),
             dataset_refresh_locks: std::array::from_fn(|_| Mutex::new(())),
+            usage_gate: RwLock::new(()),
             stale_datasets: Mutex::new(BTreeSet::new()),
             #[cfg(test)]
             inject_refresh_failure: std::sync::atomic::AtomicBool::new(false),

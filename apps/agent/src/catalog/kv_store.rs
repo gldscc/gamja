@@ -1,7 +1,7 @@
 use super::active::{ControlRecord, decode, encode};
 use contracts::{
     containers::UploadActivity,
-    storage::{KvBatchOp, KvDurabilityPort},
+    storage::{CATALOG_PROTOCOL_KV_PREFIX, KvBatchOp, KvDurabilityPort},
     table::{AttributeValue, KeyCondition, PartitionDirectoryPort, QueryReq, TableName, TablePort},
 };
 use model::{ChunkId, DatasetId, Error, Result};
@@ -14,7 +14,6 @@ use std::{
 
 /// Catalog `control` row key; written only by [`CatalogKv::init_control`] and [`CatalogKv::commit`].
 pub(super) const CONTROL_KEY: &str = "control";
-const CATALOG_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
 const MAX_CATALOG_VALUE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,11 +57,13 @@ impl CatalogKv {
     }
 
     fn full_key(key: &str) -> Result<Vec<u8>> {
-        if key.is_empty() || CATALOG_KV_PREFIX.len() + key.len() > volume::tree::MAX_KEY_BYTES {
+        if key.is_empty()
+            || CATALOG_PROTOCOL_KV_PREFIX.len() + key.len() > volume::tree::MAX_KEY_BYTES
+        {
             return Err(Error::InvalidArgument("invalid catalog record key".into()));
         }
-        let mut out = Vec::with_capacity(CATALOG_KV_PREFIX.len() + key.len());
-        out.extend_from_slice(CATALOG_KV_PREFIX);
+        let mut out = Vec::with_capacity(CATALOG_PROTOCOL_KV_PREFIX.len() + key.len());
+        out.extend_from_slice(CATALOG_PROTOCOL_KV_PREFIX);
         out.extend_from_slice(key.as_bytes());
         Ok(out)
     }
@@ -112,7 +113,7 @@ impl CatalogKv {
         limit: usize,
     ) -> Result<(Vec<String>, Option<String>)> {
         let full_prefix = if prefix.is_empty() {
-            CATALOG_KV_PREFIX.to_vec()
+            CATALOG_PROTOCOL_KV_PREFIX.to_vec()
         } else {
             Self::full_key(prefix)?
         };
@@ -122,7 +123,7 @@ impl CatalogKv {
         let mut keys = Vec::with_capacity(page.entries.len());
         for (raw_key, _) in &page.entries {
             let suffix = raw_key
-                .strip_prefix(CATALOG_KV_PREFIX)
+                .strip_prefix(CATALOG_PROTOCOL_KV_PREFIX)
                 .ok_or_else(|| Error::Corruption("invalid catalog prefix key".into()))?;
             let key = std::str::from_utf8(suffix)
                 .map_err(|_| Error::Corruption("non-utf8 catalog key".into()))?

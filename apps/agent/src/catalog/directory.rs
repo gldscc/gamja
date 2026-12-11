@@ -1,13 +1,13 @@
 use super::{
     Catalog,
     active::{
-        ContainerRecord, ControlRecord, MAX_ACTIVE, RetireKind, RetirePhase, RetiredRecord,
-        container_key, decode, encode, retire_key, validate_create,
+        ContainerRecord, ControlRecord, MAX_ACTIVE, RetirePhase, RetiredRecord, container_key,
+        decode, encode, validate_create,
     },
     kv_store::{KvCondition, KvMutation, put_kv},
 };
 use contracts::{
-    containers::{Container, Create, Directory, Kind},
+    containers::{Container, Create, Directory, Kind, RetireKind},
     files::{FilesError, FilesMetaPort},
 };
 use model::{DatasetId, Error, Result};
@@ -324,13 +324,12 @@ impl Directory for Catalog {
         ];
         if kind != Kind::Share || c.slot != 0 {
             changes.push(put_kv(
-                retire_key(retire_kind, c.dataset),
+                retire_kind.record_key(c.dataset),
                 encode(&RetiredRecord {
                     kind: retire_kind,
                     dataset: c.dataset,
                     container_key: Some(k.clone()),
                     phase: RetirePhase::DrainPayload,
-                    after: None,
                 })?,
             ));
         }

@@ -246,6 +246,17 @@ fn discover_shard_datasets(
         }
         Ok(())
     })?;
+    // A crash-resumable retirement may have deleted every payload and catalogue row,
+    // while its quota counter still belongs to this shard. These replicated residuals
+    // also anchor ownership on a promoted follower that has no node-local route pins.
+    crate::scan::scan_prefix_paged(snap, contracts::ops::QUOTA_DATASET_BYTES_PREFIX).visit(
+        |key, value| {
+            let dataset = contracts::ops::decode_quota_dataset_bytes_key(key)
+                .ok_or_else(|| Error::corruption("invalid quota dataset key"))?;
+            let _ = read_u64_be(value)?;
+            record_dataset_pin(dataset, shard_id, current, discovered, budget)
+        },
+    )?;
     Ok(())
 }
 

@@ -146,17 +146,18 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 };
                 let mut freed_bytes = 0u64;
                 if let Some((_, cookie, mut old_node)) = existing {
+                    let was_visible = crate::trees::visible_file_in(&tx, &old_node)?;
                     old_node.attrs.nlink = old_node
                         .attrs
                         .nlink
                         .checked_sub(1)
                         .ok_or_else(|| corrupt("link count underflow"))?;
-                    if old_node.attrs.kind == FileKind::File && old_node.attrs.nlink == 0 {
+                    erase_entry(&tx, parent, name, cookie)?;
+                    if was_visible && !crate::trees::visible_file_in(&tx, &old_node)? {
                         freed_bytes = old_node.attrs.size;
                     }
                     old_node.touch(false)?;
                     save_node(&tx, &old_node)?;
-                    erase_entry(&tx, parent, name, cookie)?;
                 }
                 node.parent = parent;
                 node.attrs.nlink = 1;
@@ -178,19 +179,17 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     .map_err(backend)?
                     .insert(inode, meta_bytes.as_slice())
                     .map_err(backend)?;
-                let attributes = node.attrs;
-                let added_bytes = if attributes.kind == FileKind::File {
-                    attributes.size
+                let added_bytes = if crate::trees::visible_file_in(&tx, &node)? {
+                    node.attrs.size
                 } else {
                     0
                 };
                 // Private copy stages become visible (and accounted) only at their root swap.
-                if !crate::trees::private_in(&tx, &parent_node)? {
-                    self.stage_dataset_bytes_delta(
-                        &tx,
-                        contracts::ops::signed_usage_delta(added_bytes, freed_bytes),
-                    )?;
-                }
+                self.stage_dataset_bytes_delta(
+                    &tx,
+                    contracts::ops::signed_usage_delta(added_bytes, freed_bytes),
+                )?;
+                let attributes = node.attrs;
                 let result = if let Some(request) = publication {
                     super::StageOutcome::Published {
                         info: super::ledger::commit_in(

@@ -157,8 +157,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             node.touch(true)?;
         }
         save_node(&transaction, &node)?;
-        if node.attrs.kind == FileKind::File && node.attrs.nlink > 0 && node.attrs.size != old_size
-        {
+        if node.attrs.size != old_size && crate::trees::visible_file_in(&transaction, &node)? {
             self.stage_dataset_bytes_delta(
                 &transaction,
                 contracts::ops::signed_usage_delta(node.attrs.size, old_size),

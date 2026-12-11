@@ -1,6 +1,6 @@
 use contracts::{
     ObjectService,
-    containers::{Container, Create, Kind},
+    containers::{Container, Create, Kind, RetireKind},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -69,23 +69,6 @@ pub(super) struct ContainerRecord {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RetireKind {
-    Bucket,
-    Registry,
-    Share,
-}
-
-impl RetireKind {
-    pub(super) fn prefix(self) -> &'static str {
-        match self {
-            Self::Bucket => "bucket",
-            Self::Registry => "registry",
-            Self::Share => "share",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RetirePhase {
     DrainPayload,
     PurgeMetadata,
@@ -102,11 +85,6 @@ pub(super) struct RetiredRecord {
     pub(super) dataset: u64,
     pub(super) container_key: Option<String>,
     pub(super) phase: RetirePhase,
-    pub(super) after: Option<u64>,
-}
-
-pub(super) fn retire_key(kind: RetireKind, dataset: u64) -> String {
-    format!("retire/{}/{dataset}", kind.prefix())
 }
 
 #[derive(Serialize, Deserialize)]

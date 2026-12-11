@@ -132,3 +132,34 @@ fn legacy_store_baseline_is_initialized_before_pending_approval_records_replay()
     workers.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn legacy_baseline_rejects_missing_live_filesystem_tables_without_retirement_fence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = create_image(dir.path(), "live-corrupt.img", 32 << 20, Limits::default())?;
+    {
+        let runtime = open(&image)?;
+        let workers = Workers::start(&runtime, 2, false);
+        let files = runtime.filesystem(FILES, true)?;
+        files.create_node(
+            files.root(),
+            "still-live",
+            FileKind::File,
+            &FileSetAttributes::default(),
+            None,
+        )?;
+        drop(files);
+        // Simulate missing namespace tables without the authoritative retirement fence.
+        assert!(runtime.pool().purge_filesystem_dataset_batch(FILES, 64)? > 0);
+        assert!(runtime.pool().contains_filesystem(FILES)?);
+        runtime.delete_dataset_quota_counter(FILES)?;
+        runtime.commit_replicated_batch(
+            FILES.0,
+            &[KvBatchOp::Delete(QUOTA_BASELINE_READY_KEY)],
+            64,
+        )?;
+        workers.shutdown()?;
+    }
+    assert!(matches!(open(&image), Err(Error::Corruption(_))));
+    Ok(())
+}

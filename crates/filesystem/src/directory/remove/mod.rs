@@ -52,6 +52,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 if let Some(condition) = condition {
                     crate::object::check_condition(condition, Some(&node))?;
                 }
+                let was_visible = crate::trees::visible_file_in(&tx, &node)?;
                 if node.attrs.kind == FileKind::Directory {
                     if !is_empty(&tx, inode)? {
                         return Err(Error::NotEmpty);
@@ -74,7 +75,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 parent_node.touch(true)?;
                 save_node(&tx, &node)?;
                 save_node(&tx, &parent_node)?;
-                if node.attrs.kind == FileKind::File && node.attrs.nlink == 0 && node.attrs.size > 0
+                if was_visible && !crate::trees::visible_file_in(&tx, &node)? && node.attrs.size > 0
                 {
                     self.stage_dataset_bytes_delta(
                         &tx,
@@ -109,12 +110,19 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             if entry(&tx, parent, name)?.is_some() {
                 return Err(Error::Exists);
             }
+            let was_visible = crate::trees::visible_file_in(&tx, &node)?;
             add_entry(&tx, parent, name, inode)?;
             node.attrs.nlink = node.attrs.nlink.checked_add(1).ok_or(Error::Resource)?;
             node.touch(false)?;
             parent_node.touch(true)?;
             save_node(&tx, &node)?;
             save_node(&tx, &parent_node)?;
+            if !was_visible && crate::trees::visible_file_in(&tx, &node)? {
+                self.stage_dataset_bytes_delta(
+                    &tx,
+                    contracts::ops::signed_usage_delta(node.attrs.size, 0),
+                )?;
+            }
             tx.commit().map_err(uncertain)
         })
     }

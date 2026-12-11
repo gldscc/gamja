@@ -3,7 +3,9 @@ mod copy;
 mod retire;
 mod usage;
 pub use usage::snapshot_visible_file_bytes;
-pub(crate) use usage::{retire_visible_tree_in, staged_tree_bytes_in};
+pub(crate) use usage::{
+    retired_directory_in, staged_tree_bytes_at, visible_file_at, visible_file_in,
+};
 pub(crate) const ABORTED: u64 = 1 << 63;
 const OWNER_CLEANUP_BATCH: usize = 64;
 use crate::{FileSystem, format::*, model::*};
@@ -76,6 +78,14 @@ pub(crate) fn epoch_in(tx: &WriteTransaction) -> Result<u64> {
         .map_err(backend)?
         .map_or(0, |v| v.value()))
 }
+pub(crate) fn epoch_at(tx: &kv::ReadTransaction) -> Result<u64> {
+    Ok(tx
+        .open_table(SYSTEM)
+        .map_err(backend)?
+        .get("live_epoch")
+        .map_err(backend)?
+        .map_or(0, |v| v.value()))
+}
 pub(crate) fn retire_in(tx: &WriteTransaction, inode: u64) -> Result<()> {
     tx.open_table(RETIRED_TREES)
         .map_err(backend)?
@@ -95,12 +105,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         } else {
             (self.database.begin_read().map_err(backend)?, 0)
         };
-        let base = tx
-            .open_table(SYSTEM)
-            .map_err(backend)?
-            .get("live_epoch")
-            .map_err(backend)?
-            .map_or(0, |v| v.value());
+        let base = epoch_at(&tx)?;
         base.checked_add(pending).ok_or(Error::Resource)
     }
     pub(crate) fn recover_trees(&self) -> Result<()> {
@@ -129,18 +134,22 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(())
     }
     pub(crate) fn hidden_tree_node(&self, tx: &kv::ReadTransaction, node: &Node) -> Result<bool> {
-        let owners = tx.open_table(TREE_OWNERS).map_err(backend)?;
-        private(
-            node,
-            |inode| Ok(owners.get(inode).map_err(backend)?.map(|v| v.value())),
-            |owner| {
-                Ok(tx
-                    .open_table(TREE_STAGES)
-                    .map_err(backend)?
-                    .get(owner)
-                    .map_err(backend)?
-                    .is_some())
-            },
-        )
+        private_at(tx, node)
     }
+}
+
+pub(crate) fn private_at(tx: &kv::ReadTransaction, node: &Node) -> Result<bool> {
+    let owners = tx.open_table(TREE_OWNERS).map_err(backend)?;
+    private(
+        node,
+        |inode| Ok(owners.get(inode).map_err(backend)?.map(|v| v.value())),
+        |owner| {
+            Ok(tx
+                .open_table(TREE_STAGES)
+                .map_err(backend)?
+                .get(owner)
+                .map_err(backend)?
+                .is_some())
+        },
+    )
 }
