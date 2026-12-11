@@ -114,6 +114,14 @@ fn pk_hash64(pk: &[u8]) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
+fn build_spfresh_config(dim: usize, metric: DistanceMetric, initial_rows: usize) -> SpfreshConfig {
+    let mut cfg = SpfreshConfig::new(dim, metric, QuantizerKind::Float32);
+    cfg.initial_nlist = u16::try_from((initial_rows / cfg.max_list_size).max(1))
+        .unwrap_or(contracts::table::MAX_VECTOR_NLIST)
+        .min(contracts::table::MAX_VECTOR_NLIST);
+    cfg
+}
+
 impl VectorIndexRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -212,7 +220,7 @@ impl VectorIndexRegistry {
             .unwrap_or(VectorOpClass::L2)
             .to_distance_metric();
         let effective_dim = dim.max(initial.first().map_or(0, |(_, v)| v.len())).max(1);
-        let cfg = SpfreshConfig::new(effective_dim, metric, QuantizerKind::Float32);
+        let cfg = build_spfresh_config(effective_dim, metric, initial.len());
         let dir = CentroidDirectory::new(cfg).map_err(RdbError::from_model_error)?;
         let mut live = LiveVectorIndex {
             method: meta.method,
@@ -759,12 +767,8 @@ mod tests {
                     vector,
                 })
                 .collect();
-            let directory = CentroidDirectory::new(SpfreshConfig::new(
-                4,
-                DistanceMetric::L2,
-                QuantizerKind::Float32,
-            ))
-            .unwrap();
+            let directory =
+                CentroidDirectory::new(build_spfresh_config(4, DistanceMetric::L2, count)).unwrap();
             // The pre-timeout build contract is one mutation over all rows.
             let expected = apply_mutations(
                 &directory,
