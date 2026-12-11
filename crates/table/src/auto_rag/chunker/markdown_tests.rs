@@ -358,6 +358,26 @@ fn json_string_only_array_and_object_preserve_all_entries() {
 }
 
 #[test]
+fn json_array_preserves_empty_container_elements() {
+    assert_eq!(
+        segment_json("[{}, [], null, [ ], { }]"),
+        vec![(1, 3), (5, 7), (9, 13), (15, 18), (20, 23)]
+    );
+}
+
+#[test]
+fn ndjson_preserves_empty_container_records() {
+    assert_eq!(
+        segment_json("null\n{}\n[]\n"),
+        vec![(0, 4), (5, 7), (8, 10)]
+    );
+    assert_eq!(
+        segment_json("[1, 2]\n  { }  \n[ ]\n"),
+        vec![(1, 2), (4, 5), (9, 12), (15, 18)]
+    );
+}
+
+#[test]
 fn ndjson_preserves_mixed_objects_arrays_strings_and_primitives() {
     let doc = concat!(
         r#"{"id": 1, "msg": "first line"}"#,

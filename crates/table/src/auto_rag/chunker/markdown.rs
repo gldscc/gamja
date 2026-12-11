@@ -229,6 +229,7 @@ struct JsonScanState {
     escaped: bool,
     item_start: Option<usize>,
     item_end: usize,
+    empty_container_start: Option<usize>,
 }
 
 impl JsonScanState {
@@ -237,6 +238,7 @@ impl JsonScanState {
             && self.item_end > st
         {
             spans.push((st, self.item_end));
+            self.empty_container_start = None;
         }
     }
 
@@ -272,6 +274,7 @@ impl JsonScanState {
             '{' | '[' => {
                 if self.depth == 0 {
                     self.flush(spans);
+                    self.empty_container_start = Some(abs_idx);
                 } else if self.depth == 1 && self.item_start.is_none() {
                     self.item_start = Some(abs_idx);
                 }
@@ -283,6 +286,9 @@ impl JsonScanState {
             '}' | ']' => {
                 if self.depth <= 1 {
                     self.flush(spans);
+                    if let Some(start) = self.empty_container_start.take() {
+                        spans.push((start, end));
+                    }
                     self.depth = 0;
                 } else {
                     self.item_end = end;
