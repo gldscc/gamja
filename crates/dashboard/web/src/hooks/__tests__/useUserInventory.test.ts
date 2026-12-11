@@ -591,39 +591,55 @@ describe('useUserInventory Quick Open preload error observability', () => {
 
     let pageCalls = 0;
     let startupSignal: AbortSignal | undefined;
-    apiMocks.getUserVolumes.mockImplementation((opts?: { signal?: AbortSignal }) => {
-      if (opts?.signal) {
-        startupSignal = opts.signal;
+    let pageSignal: AbortSignal | undefined;
+    apiMocks.getUserVolumes
+      .mockImplementationOnce((opts?: { signal?: AbortSignal }) => {
+        startupSignal = opts?.signal;
         return startupVolumes.promise;
-      }
-      pageCalls += 1;
-      if (pageCalls === 1) return pageInitialVolumes.promise;
-      if (pageCalls === 2) return pageRefreshNonEmpty.promise;
-      if (pageCalls === 3) return pageRefreshError503.promise;
-      return pageRefreshEmpty404.promise;
-    });
+      })
+      .mockImplementation((opts?: { signal?: AbortSignal }) => {
+        pageSignal = opts?.signal;
+        pageCalls += 1;
+        if (pageCalls === 1) return pageInitialVolumes.promise;
+        if (pageCalls === 2) return pageRefreshNonEmpty.promise;
+        if (pageCalls === 3) return pageRefreshError503.promise;
+        return pageRefreshEmpty404.promise;
+      });
     apiMocks.getCatalog.mockResolvedValue({ buckets: [] });
     apiMocks.getUserTables.mockResolvedValue({ tables: [] });
     apiMocks.getShares.mockResolvedValue({ shares: [] });
     apiMocks.getRegistry.mockResolvedValue({ items: [] });
 
     let latestInv!: ReturnType<typeof useUserInventory>;
-    function Harness() {
+    function Harness({ showPage }: { showPage: boolean }) {
       const inv = useUserInventory({ phase: 'ready', session: TEST_SESSION });
       latestInv = inv;
-      return React.createElement(UserVolumesView, {
-        csrfToken: TEST_SESSION.csrf_token,
-        locale: 'en',
-        selectedVolumeId: null,
-        onSelectVolumeId: vi.fn(),
-        onVolumesLoaded: inv.inventorySetters.onVolumesLoaded,
-      });
+      return showPage
+        ? React.createElement(UserVolumesView, {
+            csrfToken: TEST_SESSION.csrf_token,
+            locale: 'en',
+            selectedVolumeId: null,
+            onSelectVolumeId: vi.fn(),
+            onVolumesLoaded: inv.inventorySetters.onVolumesLoaded,
+          })
+        : null;
     }
 
-    render(React.createElement(NotificationProvider, null, React.createElement(Harness)));
+    // Start the preload before mounting the page: both requests now carry their
+    // own cancellation signal, so signal presence cannot identify the caller.
+    const { rerender } = render(
+      React.createElement(NotificationProvider, null, React.createElement(Harness, { showPage: false })),
+    );
+    expect(pageCalls).toBe(0);
+    expect(startupSignal?.aborted).toBe(false);
 
+    rerender(
+      React.createElement(NotificationProvider, null, React.createElement(Harness, { showPage: true })),
+    );
     expect(pageCalls).toBe(1);
     expect(startupSignal?.aborted).toBe(false);
+    expect(pageSignal?.aborted).toBe(false);
+    expect(pageSignal).not.toBe(startupSignal);
 
     // Page receives authoritative 404 empty result before startup preload resolves.
     await act(async () => {
@@ -639,6 +655,7 @@ describe('useUserInventory Quick Open preload error observability', () => {
       });
     });
     expect(startupSignal?.aborted).toBe(true);
+    expect(pageSignal?.aborted).toBe(false);
 
     // Older startup preload resolves late with stale volumes; must be dropped.
     const staleVolume: UserVolume = {
