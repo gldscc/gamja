@@ -196,7 +196,7 @@ describe('UserVolumesView persistent error, stale refresh, and authoritative emp
     expect(screen.queryByText('Capacity')).not.toBeInTheDocument();
     expect(screen.queryByText('Tier')).not.toBeInTheDocument();
     expect(screen.queryByText('Kubernetes PVC YAML')).not.toBeInTheDocument();
-    expect(screen.queryByText('Not reported by this cluster')).not.toBeInTheDocument();
+    expect(screen.queryByText('Selected volume was not found.')).not.toBeInTheDocument();
 
     await user.click(within(alert).getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('pg-data')).toBeInTheDocument();
@@ -257,7 +257,7 @@ describe('UserVolumesView persistent error, stale refresh, and authoritative emp
     );
 
     expect(await screen.findByText('No COW snapshots created.')).toBeInTheDocument();
-    expect(screen.getByText('Not reported by this cluster')).toBeInTheDocument();
+    expect(screen.getByText('Selected volume was not found.')).toBeInTheDocument();
     expect(screen.queryByText('Capacity')).not.toBeInTheDocument();
     expect(screen.queryByText('Kubernetes PVC YAML')).not.toBeInTheDocument();
     expect(screen.queryByText('snap-1')).not.toBeInTheDocument();

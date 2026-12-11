@@ -157,7 +157,20 @@ export function VolumeDetailView({
               </Card>
             </div>
           ) : (
-            <EmptyState title={t('state.not_reported', undefined, locale)} />
+            <EmptyState
+              title={t('volumes.selected_not_found', 'Selected volume was not found.', locale)}
+              action={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void volumesResource.reload()}
+                  disabled={volumesResource.refreshing}
+                  icon={RefreshCw}
+                >
+                  {t('nav.refresh', undefined, locale)}
+                </Button>
+              }
+            />
           )
         }
       </ResourceView>
