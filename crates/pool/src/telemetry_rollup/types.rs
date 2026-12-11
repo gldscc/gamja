@@ -289,12 +289,7 @@ impl Decode for RingRollupEnvelope {
     }
 }
 
-pub fn encode_rollup_key(
-    resolution: RollupResolution,
-    bucket_start_ms: u64,
-    metric: &str,
-) -> Vec<u8> {
-    let prefix = resolution.prefix();
+pub(super) fn encode_prefixed_key(prefix: &[u8], bucket_start_ms: u64, metric: &str) -> Vec<u8> {
     let mut key = Vec::with_capacity(prefix.len() + 8 + 1 + metric.len());
     key.extend_from_slice(prefix);
     key.extend_from_slice(&bucket_start_ms.to_be_bytes());
@@ -303,14 +298,33 @@ pub fn encode_rollup_key(
     key
 }
 
-pub fn decode_rollup_key(resolution: RollupResolution, key: &[u8]) -> Option<(u64, String)> {
-    let rest = key.strip_prefix(resolution.prefix())?;
+pub(super) fn decode_prefixed_key<'a>(prefix: &[u8], key: &'a [u8]) -> Option<(u64, &'a str)> {
+    let rest = key.strip_prefix(prefix)?;
     if rest.len() < 10 || rest[8] != b'/' {
         return None;
     }
     let ts = u64::from_be_bytes(rest[0..8].try_into().ok()?);
-    let metric = std::str::from_utf8(&rest[9..]).ok()?.to_owned();
+    let metric = std::str::from_utf8(&rest[9..]).ok()?;
     Some((ts, metric))
+}
+
+pub(super) fn decode_rollup_key_ref(
+    resolution: RollupResolution,
+    key: &[u8],
+) -> Option<(u64, &str)> {
+    decode_prefixed_key(resolution.prefix(), key)
+}
+
+pub fn encode_rollup_key(
+    resolution: RollupResolution,
+    bucket_start_ms: u64,
+    metric: &str,
+) -> Vec<u8> {
+    encode_prefixed_key(resolution.prefix(), bucket_start_ms, metric)
+}
+
+pub fn decode_rollup_key(resolution: RollupResolution, key: &[u8]) -> Option<(u64, String)> {
+    decode_rollup_key_ref(resolution, key).map(|(ts, metric)| (ts, metric.to_owned()))
 }
 
 pub(super) fn encode_bucket(bucket: &RollupBucket) -> Result<Vec<u8>> {

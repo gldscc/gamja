@@ -1,10 +1,10 @@
 use super::{
-    FlushReport, RollupBucket, RollupResolution, TelemetryRollupStore, decode_rollup_key,
-    downsample::require_parent_base_staged,
+    FlushReport, RollupBucket, RollupResolution, TelemetryRollupStore,
+    downsample::{encode_dirty_key, require_parent_base_staged_snap},
     encode_rollup_key,
     types::{
-        RingRollupEnvelope, decode_bucket, decode_ring_envelope, encode_bucket,
-        encode_ring_envelope,
+        RingRollupEnvelope, decode_bucket, decode_ring_envelope, decode_rollup_key_ref,
+        encode_bucket, encode_ring_envelope,
     },
 };
 use crate::telemetry_ring::RingRecord;
@@ -12,8 +12,15 @@ use model::{
     Error, Result,
     binary::{read_bytes, read_u64_be, seal_blake3_frame, verify_blake3_frame},
 };
-use std::{collections::BTreeMap, sync::atomic::Ordering};
-use volume::fault::{RetryClass, is_transient, retry_class};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::Ordering,
+    time::Duration,
+};
+use volume::{
+    KvGuard, KvOp, Snapshot,
+    fault::{RetryClass, is_transient, retry_class},
+};
 
 /// Durable replay cursor stored in the shard `volume::Store` alongside 1m rollups.
 /// Lives under `OPS_KEY_PREFIX` (`b"\x82ops/"`) outside `{1m,5m,1h}/` so resolution
@@ -56,21 +63,61 @@ fn decode_replay_checkpoint(bytes: &[u8]) -> Result<ReplayCheckpoint> {
     })
 }
 
-fn read_replay_checkpoint_tx(tx: &mut volume::Transaction<'_>) -> Result<Option<ReplayCheckpoint>> {
-    match tx.get(RING_REPLAY_CHECKPOINT_KEY)? {
-        Some(bytes) => decode_replay_checkpoint(bytes.as_slice()).map(Some),
-        None => Ok(None),
+pub(super) enum OwnedKvGuard {
+    Absent(Vec<u8>),
+    Equal(Vec<u8>, Vec<u8>),
+}
+
+pub(super) enum OwnedKvOp {
+    Put(Vec<u8>, Vec<u8>),
+    Delete(Vec<u8>),
+}
+
+#[derive(Default)]
+pub(super) struct KvBatch {
+    guards: Vec<OwnedKvGuard>,
+    ops: Vec<OwnedKvOp>,
+}
+
+impl KvBatch {
+    pub(super) fn guard_observed(&mut self, key: Vec<u8>, observed: Option<Vec<u8>>) {
+        match observed {
+            Some(bytes) => self.guards.push(OwnedKvGuard::Equal(key, bytes)),
+            None => self.guards.push(OwnedKvGuard::Absent(key)),
+        }
+    }
+
+    pub(super) fn guard_absent(&mut self, key: Vec<u8>) {
+        self.guards.push(OwnedKvGuard::Absent(key));
+    }
+
+    pub(super) fn guard_equal(&mut self, key: Vec<u8>, expected: Vec<u8>) {
+        self.guards.push(OwnedKvGuard::Equal(key, expected));
+    }
+
+    pub(super) fn put(&mut self, key: Vec<u8>, value: Vec<u8>) {
+        self.ops.push(OwnedKvOp::Put(key, value));
+    }
+
+    pub(super) fn delete(&mut self, key: Vec<u8>) {
+        self.ops.push(OwnedKvOp::Delete(key));
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.ops.is_empty()
     }
 }
 
-fn write_replay_checkpoint_tx(
-    tx: &mut volume::Transaction<'_>,
-    checkpoint: ReplayCheckpoint,
-) -> Result<()> {
-    tx.put(
-        RING_REPLAY_CHECKPOINT_KEY,
-        &encode_replay_checkpoint(&checkpoint),
-    )
+fn read_replay_checkpoint_snap(
+    snap: &Snapshot,
+) -> Result<(Option<Vec<u8>>, Option<ReplayCheckpoint>)> {
+    match snap.get_with(RING_REPLAY_CHECKPOINT_KEY, |bytes| Ok(bytes.to_vec()))? {
+        Some(raw) => {
+            let decoded = decode_replay_checkpoint(&raw)?;
+            Ok((Some(raw), Some(decoded)))
+        }
+        None => Ok((None, None)),
+    }
 }
 
 /// What a failed 1m merge flush does with its chunk.
@@ -94,16 +141,43 @@ pub(super) fn flush_failure_action(err: &model::Error) -> FlushFailureAction {
     }
 }
 
-fn merge_bucket_tx(tx: &mut volume::Transaction<'_>, bucket: &RollupBucket) -> Result<()> {
-    require_parent_base_staged(tx, bucket)?;
+fn stage_bucket_merge<'a>(
+    snap: &Snapshot,
+    batch: &mut KvBatch,
+    bucket: &'a RollupBucket,
+    checked_parents: &mut BTreeSet<(u64, &'a str)>,
+    dirty_5m: &mut BTreeSet<(u64, &'a str)>,
+) -> Result<()> {
+    let parent_start = RollupResolution::FiveMinutes.align_ts(bucket.bucket_start_ms);
+    if checked_parents.insert((parent_start, bucket.metric.as_str())) {
+        require_parent_base_staged_snap(snap, batch, bucket)?;
+    }
     let key = encode_rollup_key(bucket.resolution, bucket.bucket_start_ms, &bucket.metric);
+    let existing_raw = snap.get_with(&key, |bytes| Ok(bytes.to_vec()))?;
     let mut merged = bucket.clone();
-    if let Some(existing_bytes) = tx.get(&key)? {
-        let mut existing = decode_bucket(existing_bytes.as_slice())?;
+    if let Some(ref existing_bytes) = existing_raw {
+        let mut existing = decode_bucket(existing_bytes)?;
         existing.merge(bucket);
         merged = existing;
     }
-    tx.put(&key, &encode_bucket(&merged)?)
+    batch.guard_observed(key.clone(), existing_raw);
+    batch.put(key, encode_bucket(&merged)?);
+    if bucket.resolution == RollupResolution::OneMinute {
+        dirty_5m.insert((parent_start, bucket.metric.as_str()));
+    }
+    Ok(())
+}
+
+fn emit_dirty_markers<'a>(
+    batch: &mut KvBatch,
+    resolution: RollupResolution,
+    windows: impl IntoIterator<Item = (u64, &'a str)>,
+) {
+    for (start, metric) in windows {
+        if let Some(dirty_key) = encode_dirty_key(resolution, start, metric) {
+            batch.put(dirty_key, Vec::new());
+        }
+    }
 }
 
 impl TelemetryRollupStore {
@@ -148,13 +222,10 @@ impl TelemetryRollupStore {
             // Staging writes only idempotent baselines, never the pending
             // observations, so any retryable staging failure keeps the chunk
             // replayable. Drop semantics apply only to an ambiguous merge.
-            let staged = self.store.snapshot().and_then(|snap| {
-                self.stage_historical_bases(
-                    &snap,
-                    RollupResolution::OneMinute,
-                    chunk.iter().map(|b| (b.bucket_start_ms, b.metric.as_str())),
-                )
-            });
+            let staged = self.stage_historical_bases(
+                RollupResolution::OneMinute,
+                chunk.iter().map(|b| (b.bucket_start_ms, b.metric.as_str())),
+            );
             if let Err(err) = staged {
                 if retry_class(&err) == RetryClass::Permanent {
                     return Err(err);
@@ -264,7 +335,6 @@ impl TelemetryRollupStore {
             .collect();
 
         self.stage_historical_bases(
-            &self.store.snapshot()?,
             RollupResolution::OneMinute,
             decoded.iter().filter_map(|(_, bucket)| {
                 bucket
@@ -273,12 +343,8 @@ impl TelemetryRollupStore {
             }),
         )?;
 
-        let mut flushed = 0usize;
-        let mut corrupt = 0usize;
-        self.write_rollup_tx(|tx| {
-            flushed = 0;
-            corrupt = 0;
-            let current_checkpoint = read_replay_checkpoint_tx(tx)?;
+        self.run_kv_cas(|snap| {
+            let (raw_checkpoint, current_checkpoint) = read_replay_checkpoint_snap(snap)?;
             if current_checkpoint.is_some_and(|c| c.ring_identity != ring_identity)
                 && current_checkpoint != observed_checkpoint
             {
@@ -290,6 +356,8 @@ impl TelemetryRollupStore {
             }
             let current_seq = ReplayCheckpoint::seq_for(current_checkpoint, ring_identity);
             let mut max_seq = current_seq;
+            let mut flushed = 0usize;
+            let mut corrupt = 0usize;
             let mut merged_in_chunk: BTreeMap<(RollupResolution, u64, String), RollupBucket> =
                 BTreeMap::new();
 
@@ -315,22 +383,32 @@ impl TelemetryRollupStore {
             }
 
             if max_seq == current_seq {
-                return Ok(());
+                return Ok((KvBatch::default(), (0, 0)));
             }
 
+            let mut batch = KvBatch::default();
+            batch.guard_observed(RING_REPLAY_CHECKPOINT_KEY.to_vec(), raw_checkpoint);
+            let mut checked_parents = BTreeSet::new();
+            let mut dirty_5m = BTreeSet::new();
             for bucket in merged_in_chunk.values() {
-                merge_bucket_tx(tx, bucket)?;
+                stage_bucket_merge(
+                    snap,
+                    &mut batch,
+                    bucket,
+                    &mut checked_parents,
+                    &mut dirty_5m,
+                )?;
             }
-            write_replay_checkpoint_tx(
-                tx,
-                ReplayCheckpoint {
+            emit_dirty_markers(&mut batch, RollupResolution::FiveMinutes, dirty_5m);
+            batch.put(
+                RING_REPLAY_CHECKPOINT_KEY.to_vec(),
+                encode_replay_checkpoint(&ReplayCheckpoint {
                     ring_identity,
                     seq: max_seq,
-                },
-            )?;
-            Ok(())
-        })?;
-        Ok((flushed, corrupt))
+                }),
+            );
+            Ok((batch, (flushed, corrupt)))
+        })
     }
 
     pub(super) fn query_range(
@@ -375,60 +453,143 @@ impl TelemetryRollupStore {
             if !row.key().starts_with(resolution.prefix()) {
                 break;
             }
-            let Some((ts, metric)) = decode_rollup_key(resolution, row.key()) else {
+            let Some((ts, metric)) = decode_rollup_key_ref(resolution, row.key()) else {
                 continue;
             };
-            if !on_row(ts, &metric, row.value())? {
+            if !on_row(ts, metric, row.value())? {
                 break;
             }
         }
         Ok(())
     }
 
-    pub(super) fn write_rollup_tx(
-        &self,
-        op: impl FnMut(&mut volume::Transaction<'_>) -> Result<()>,
-    ) -> Result<()> {
+    pub(super) fn commit_kv_batch(&self, batch: &KvBatch) -> Result<bool> {
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        let ops: Vec<KvOp<'_>> = batch
+            .ops
+            .iter()
+            .map(|op| match op {
+                OwnedKvOp::Put(key, value) => KvOp::Put(key, value),
+                OwnedKvOp::Delete(key) => KvOp::Delete(key),
+            })
+            .collect();
+        if batch.guards.is_empty() {
+            self.commit_kv_unconditional(&ops)?;
+            return Ok(true);
+        }
+        let guards: Vec<KvGuard<'_>> = batch
+            .guards
+            .iter()
+            .map(|guard| match guard {
+                OwnedKvGuard::Absent(key) => KvGuard::Absent(key),
+                OwnedKvGuard::Equal(key, value) => KvGuard::Equal(key, value),
+            })
+            .collect();
+        self.commit_kv_checked(&guards, &ops)
+    }
+
+    pub(super) fn commit_kv_unconditional(&self, ops: &[KvOp<'_>]) -> Result<()> {
         #[cfg(test)]
         {
             match self.test_fault.swap(0, Ordering::SeqCst) {
                 3 => {
-                    return Err(model::Error::ResourceExhausted("writer busy".into()));
+                    return Err(Error::ResourceExhausted("writer busy".into()));
                 }
                 4 => {
-                    return Err(model::Error::OutcomeUnknown(
+                    return Err(Error::OutcomeUnknown(
                         "commit outcome unknown before durability".into(),
                     ));
                 }
                 1 => {
-                    self.store.transaction(op)?;
-                    return Err(model::Error::OutcomeUnknown(
-                        "root durable, publish failed".into(),
-                    ));
+                    self.store.commit_kv_ops(ops, Duration::ZERO)?;
+                    return Err(Error::OutcomeUnknown("root durable, publish failed".into()));
                 }
                 2 => {
-                    self.store.transaction(op)?;
-                    return Err(model::Error::Io(std::io::Error::other(
-                        "post-commit device fault",
-                    )));
+                    self.store.commit_kv_ops(ops, Duration::ZERO)?;
+                    return Err(Error::Io(std::io::Error::other("post-commit device fault")));
                 }
                 _ => {}
             }
         }
-        self.store.transaction(op)
+        self.store.commit_kv_ops(ops, Duration::ZERO)
+    }
+
+    pub(super) fn commit_kv_checked(
+        &self,
+        guards: &[KvGuard<'_>],
+        ops: &[KvOp<'_>],
+    ) -> Result<bool> {
+        #[cfg(test)]
+        {
+            match self.test_fault.swap(0, Ordering::SeqCst) {
+                3 => {
+                    return Err(Error::ResourceExhausted("writer busy".into()));
+                }
+                4 => {
+                    return Err(Error::OutcomeUnknown(
+                        "commit outcome unknown before durability".into(),
+                    ));
+                }
+                1 => {
+                    let _ = self
+                        .store
+                        .commit_kv_ops_checked(guards, ops, Duration::ZERO)?;
+                    return Err(Error::OutcomeUnknown("root durable, publish failed".into()));
+                }
+                2 => {
+                    let _ = self
+                        .store
+                        .commit_kv_ops_checked(guards, ops, Duration::ZERO)?;
+                    return Err(Error::Io(std::io::Error::other("post-commit device fault")));
+                }
+                _ => {}
+            }
+        }
+        self.store
+            .commit_kv_ops_checked(guards, ops, Duration::ZERO)
+    }
+
+    /// Build a pure-KV batch from a fresh snapshot, drop the snapshot before
+    /// committing so `max_read_views == 1` is always respected, and retry on
+    /// guard mismatch for a bounded number of attempts.
+    pub(super) fn run_kv_cas<T>(
+        &self,
+        mut build: impl FnMut(&Snapshot) -> Result<(KvBatch, T)>,
+    ) -> Result<T> {
+        const KV_COMMIT_ATTEMPTS: usize = 16;
+        for _ in 0..KV_COMMIT_ATTEMPTS {
+            let (batch, output) = {
+                let snap = self.store.snapshot()?;
+                build(&snap)?
+            };
+            if self.commit_kv_batch(&batch)? {
+                return Ok(output);
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "telemetry rollup concurrent mutation contention".into(),
+        ))
     }
 
     fn write_merge_buckets_nonblocking(&self, buckets: &[RollupBucket]) -> Result<usize> {
-        let mut count = 0usize;
-        self.write_rollup_tx(|tx| {
-            count = 0;
+        self.run_kv_cas(|snap| {
+            let mut batch = KvBatch::default();
+            let mut checked_parents = BTreeSet::new();
+            let mut dirty_5m = BTreeSet::new();
             for bucket in buckets {
-                merge_bucket_tx(tx, bucket)?;
-                count += 1;
+                stage_bucket_merge(
+                    snap,
+                    &mut batch,
+                    bucket,
+                    &mut checked_parents,
+                    &mut dirty_5m,
+                )?;
             }
-            Ok(())
-        })?;
-        Ok(count)
+            emit_dirty_markers(&mut batch, RollupResolution::FiveMinutes, dirty_5m);
+            Ok((batch, buckets.len()))
+        })
     }
 
     fn spill_buckets_to_ring(&self, buckets: &[RollupBucket]) -> Result<usize> {
@@ -953,17 +1114,18 @@ mod tests {
 
         // Both pre-accounting parents (5m and 1h) lack accounting bases in the
         // same window, yet max_write_operations = 21 (< old 24-op combined cost)
-        // must stage bases and advance through aggregation and pruning.
+        // must stage bases and advance through pruning without rewriting
+        // already-matching historical parents.
         let report = rollups.downsample_and_prune(start + minute.ttl_ms())?;
         assert_eq!(
             (report.written_5m, report.written_1h, report.pruned_1m),
-            (1, 1, 1)
+            (0, 0, 1)
         );
         assert_stats(&rollups, five, start, (2, 105, 5, 100))?;
         assert_stats(&rollups, hour, start, (3, 305, 5, 200))?;
 
         let report = rollups.downsample_and_prune(start + five.ttl_ms())?;
-        assert_eq!((report.written_1h, report.pruned_5m), (1, 1));
+        assert_eq!((report.written_1h, report.pruned_5m), (0, 1));
         assert_stats(&rollups, hour, start, (3, 305, 5, 200))?;
 
         let report = rollups.downsample_and_prune(start + hour.ttl_ms())?;
@@ -1084,11 +1246,12 @@ mod tests {
         }
         rollups.record_sample(TelemetrySample::point("next", start + five.bucket_ms(), 2))?;
         let now = start + 2 * five.bucket_ms();
-        for _ in 0..2 {
-            let report = rollups.downsample_and_prune(now)?;
-            assert_eq!(report.written_5m, metrics + 1);
-            assert_eq!(report.written_1h, metrics + 1);
-        }
+        let first = rollups.downsample_and_prune(now)?;
+        assert_eq!(first.written_5m, metrics + 1);
+        assert_eq!(first.written_1h, metrics + 1);
+        // Sealed windows with no new mutations must not be rewritten on repeat ticks.
+        let second = rollups.downsample_and_prune(now)?;
+        assert_eq!((second.written_5m, second.written_1h), (0, 0));
         let report = rollups.downsample_and_prune(start + minute.ttl_ms() + five.bucket_ms())?;
         assert_eq!(report.pruned_1m, metrics + 1);
         let rows = rollups.query(five, None, start, start + five.bucket_ms(), 64)?;
@@ -1209,7 +1372,7 @@ mod tests {
                 rollups.downsample_and_prune(start + minute.ttl_ms() + five.bucket_ms())?;
             assert_eq!(report.pruned_1m, 2 * metrics);
             let report = rollups.downsample_and_prune(start + five.ttl_ms())?;
-            assert_eq!((report.written_1h, report.pruned_5m), (metrics, metrics));
+            assert_eq!((report.written_1h, report.pruned_5m), (0, metrics));
             let report = rollups.downsample_and_prune(start + five.ttl_ms() + five.bucket_ms())?;
             assert_eq!(report.pruned_5m, metrics);
             let rows = rollups.query(hour, None, start, start, metrics + 1)?;
@@ -1919,5 +2082,277 @@ mod tests {
             super::decode_replay_checkpoint,
         );
         model::binary::contract::assert_rejects_legacy_json(super::decode_replay_checkpoint);
+    }
+
+    #[test]
+    fn steady_state_full_retention_bounds_downsampling_and_avoids_physical_writer_admission()
+    -> Result<()> {
+        use super::super::downsample::{DIRTY_1H_PREFIX, DIRTY_5M_PREFIX};
+
+        const AGENT_METRICS: [&str; 11] = [
+            "agent.io.reads",
+            "agent.io.writes",
+            "agent.io.read_bytes",
+            "agent.io.write_bytes",
+            "agent.io.errors",
+            "agent.memory.used_bytes",
+            "agent.memory.cache_hits",
+            "agent.store.transactions",
+            "agent.disk.total_bytes",
+            "agent.disk.used_bytes",
+            "agent.disk.available_bytes",
+        ];
+
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("rollup-retained.img");
+        let ring_dir = dir.path().join("ring");
+        let minute = RollupResolution::OneMinute;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let base_start = hour.bucket_ms();
+        let historical_5m_windows = 36u64; // 3 hours = 180 1m buckets * 11 metrics = 1,980 1m rows
+
+        {
+            let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default())?;
+            let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+            let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+
+            // Seed sealed historical windows across all 11 agent metrics.
+            for win in 0..historical_5m_windows {
+                let win_start = base_start + win * five.bucket_ms();
+                for slot in 0..5u64 {
+                    let ts = win_start + slot * minute.bucket_ms();
+                    for (idx, metric) in AGENT_METRICS.iter().enumerate() {
+                        rollups.record_sample(TelemetrySample::point(
+                            *metric,
+                            ts,
+                            10 + idx as u64 + slot,
+                        ))?;
+                    }
+                }
+                let report = rollups.downsample_and_prune(win_start + five.bucket_ms())?;
+                assert_eq!(report.written_5m, AGENT_METRICS.len());
+                assert_eq!(report.written_1h, AGENT_METRICS.len());
+            }
+
+            let active_start = base_start + historical_5m_windows * five.bucket_ms();
+            let baseline_admissions = rollups.store().telemetry().commit.writer_admission.count;
+
+            // Idle tick over sealed history must perform zero writes and zero
+            // physical CoW writer admissions.
+            let idle = rollups.downsample_and_prune(active_start)?;
+            assert_eq!(
+                (
+                    idle.flushed_1m,
+                    idle.written_5m,
+                    idle.written_1h,
+                    idle.pruned_1m,
+                    idle.pruned_5m,
+                    idle.pruned_1h,
+                ),
+                (0, 0, 0, 0, 0, 0)
+            );
+            assert_eq!(
+                rollups.store().telemetry().commit.writer_admission.count,
+                baseline_admissions
+            );
+
+            // 10 steady-state 10-second ticks in the active window must only
+            // recompute the 11 changed metrics, never the 396 sealed 5m windows,
+            // and never acquire physical CoW writer admission.
+            for tick in 0..10u64 {
+                let now_ms = active_start + tick * 10_000;
+                for (idx, metric) in AGENT_METRICS.iter().enumerate() {
+                    rollups.record_sample(TelemetrySample::point(
+                        *metric,
+                        now_ms,
+                        100 + idx as u64 + tick,
+                    ))?;
+                }
+                let report = rollups.downsample_and_prune(now_ms)?;
+                assert_eq!(
+                    (report.flushed_1m, report.written_5m, report.written_1h),
+                    (
+                        AGENT_METRICS.len(),
+                        AGENT_METRICS.len(),
+                        AGENT_METRICS.len()
+                    ),
+                    "tick {tick} must only downsample changed windows"
+                );
+                assert_eq!(
+                    rollups.store().telemetry().commit.writer_admission.count,
+                    baseline_admissions,
+                    "tick {tick} must stay on pure-KV WAL without physical writer admission"
+                );
+            }
+
+            let snap = rollups.store().snapshot()?;
+            for prefix in [DIRTY_5M_PREFIX, DIRTY_1H_PREFIX] {
+                assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+            }
+        }
+
+        // Reopen and verify both sealed historical windows and active window integrity.
+        let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default())?;
+        let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
+        let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
+        let active_start = base_start + historical_5m_windows * five.bucket_ms();
+        let sealed_5m = rollups.query(five, Some(AGENT_METRICS[0]), base_start, base_start, 2)?;
+        assert_eq!(sealed_5m.len(), 1);
+        assert_eq!(
+            (
+                sealed_5m[0].count,
+                sealed_5m[0].sum,
+                sealed_5m[0].min,
+                sealed_5m[0].max,
+            ),
+            (5, 10 + 11 + 12 + 13 + 14, 10, 14)
+        );
+        let active_5m =
+            rollups.query(five, Some(AGENT_METRICS[0]), active_start, active_start, 2)?;
+        assert_eq!(active_5m.len(), 1);
+        assert_eq!(
+            (
+                active_5m[0].count,
+                active_5m[0].sum,
+                active_5m[0].min,
+                active_5m[0].max,
+                active_5m[0].last,
+                active_5m[0].last_observed_at_ms,
+            ),
+            (10, (100..110).sum(), 100, 109, 109, active_start + 90_000)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn downsample_backlog_is_bounded_per_tick_and_cleans_expired_dirty_markers() -> Result<()> {
+        use super::super::downsample::{
+            DIRTY_1H_PREFIX, DIRTY_5M_PREFIX, MAX_DOWNSAMPLE_WINDOWS_PER_TICK,
+        };
+
+        let (_dir, rollups) = harness(0)?;
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let total_metrics = MAX_DOWNSAMPLE_WINDOWS_PER_TICK + 40;
+
+        for idx in 0..total_metrics {
+            rollups.record_sample(TelemetrySample::point(
+                format!("m-{idx:04}"),
+                start,
+                idx as u64 + 1,
+            ))?;
+        }
+        assert_eq!(rollups.flush_pending()?.flushed_to_store, total_metrics);
+
+        // First tick is capped at MAX_DOWNSAMPLE_WINDOWS_PER_TICK.
+        let first = rollups.downsample_and_prune(start + five.bucket_ms())?;
+        assert_eq!(first.written_5m, MAX_DOWNSAMPLE_WINDOWS_PER_TICK);
+        assert_eq!(first.written_1h, MAX_DOWNSAMPLE_WINDOWS_PER_TICK);
+        let remaining_dirty = rollups
+            .store()
+            .snapshot()?
+            .scan_prefix(DIRTY_5M_PREFIX, None, 100)?
+            .entries
+            .len();
+        assert_eq!(remaining_dirty, 40);
+
+        // Second tick drains the remaining 40 dirty windows to exact zero residual.
+        let second = rollups.downsample_and_prune(start + five.bucket_ms())?;
+        assert_eq!((second.written_5m, second.written_1h), (40, 40));
+        let snap = rollups.store().snapshot()?;
+        for prefix in [DIRTY_5M_PREFIX, DIRTY_1H_PREFIX] {
+            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+        }
+        drop(snap);
+
+        // Expired dirty markers must be cleaned up without materializing an expired parent.
+        let stale_start = start + 2 * hour.bucket_ms();
+        rollups.record_sample(TelemetrySample::point("expired_metric", stale_start, 77))?;
+        assert_eq!(rollups.flush_pending()?.flushed_to_store, 1);
+        let after_expiry = rollups.downsample_and_prune(stale_start + five.ttl_ms())?;
+        assert_eq!(after_expiry.written_5m, 0);
+        assert!(
+            rollups
+                .query(five, Some("expired_metric"), stale_start, stale_start, 2)?
+                .is_empty()
+        );
+        let snap = rollups.store().snapshot()?;
+        for prefix in [DIRTY_5M_PREFIX, DIRTY_1H_PREFIX] {
+            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_retention_downsampling_runs_alongside_concurrent_foreground_io() -> Result<()> {
+        use super::super::downsample::{DIRTY_1H_PREFIX, DIRTY_5M_PREFIX};
+        use std::sync::atomic::AtomicBool;
+
+        let (_dir, rollups) = harness(0)?;
+        let rollups = Arc::new(rollups);
+        let five = RollupResolution::FiveMinutes;
+        let hour = RollupResolution::OneHour;
+        let start = hour.bucket_ms();
+        let metrics = ["fg.reads", "fg.writes", "fg.bytes", "fg.latency"];
+
+        // Seed 24 historical 5m windows (2 hours) and drain them.
+        for win in 0..24u64 {
+            let ts = start + win * five.bucket_ms();
+            for metric in metrics {
+                rollups.record_sample(TelemetrySample::point(metric, ts, 5))?;
+            }
+            rollups.downsample_and_prune(ts + five.bucket_ms())?;
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let fg_store = Arc::clone(rollups.store());
+        let fg_stop = Arc::clone(&stop);
+        let fg_handle = std::thread::spawn(move || -> Result<usize> {
+            let mut written = 0usize;
+            while !fg_stop.load(Ordering::Relaxed) || written < 40 {
+                let key = format!("fg/object/{written:06}");
+                fg_store.put_kv(key.as_bytes(), b"payload")?;
+                written += 1;
+                if written >= 200 {
+                    break;
+                }
+            }
+            Ok(written)
+        });
+
+        let active_start = start + 24 * five.bucket_ms();
+        let ticks = 12u64;
+        for tick in 0..ticks {
+            let now_ms = active_start + tick * 10_000;
+            for metric in metrics {
+                rollups.record_sample(TelemetrySample::point(metric, now_ms, 10 + tick))?;
+            }
+            let report = rollups.downsample_and_prune(now_ms)?;
+            assert!(report.written_5m <= metrics.len());
+            assert!(report.written_1h <= metrics.len());
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let fg_written = fg_handle.join().expect("foreground IO thread panicked")?;
+        assert!(fg_written >= 40);
+
+        // One final drain ensures any transiently spilled samples are replayed.
+        rollups.downsample_and_prune(active_start + ticks * 10_000)?;
+        let expected_sum: u64 = (0..ticks).map(|t| 10 + t).sum();
+        for metric in metrics {
+            let rows = rollups.query(five, Some(metric), active_start, active_start, 2)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].count, rows[0].sum, rows[0].min, rows[0].max),
+                (ticks, expected_sum, 10, 10 + ticks - 1)
+            );
+        }
+        let snap = rollups.store().snapshot()?;
+        for prefix in [DIRTY_5M_PREFIX, DIRTY_1H_PREFIX] {
+            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+        }
+        Ok(())
     }
 }

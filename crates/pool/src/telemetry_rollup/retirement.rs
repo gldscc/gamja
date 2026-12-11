@@ -3,13 +3,15 @@
 //! decoded, and no v2 merges or downsampling can start until retirement finishes.
 
 use super::{
-    RollupResolution, TelemetryRollupStore, decode_rollup_key, types::is_obsolete_bucket_frame,
+    RollupResolution, TelemetryRollupStore,
+    downsample::{encode_dirty_key, parent_resolution},
+    types::{decode_rollup_key_ref, is_obsolete_bucket_frame},
 };
 use model::{
     Error, Result,
     binary::{seal_blake3_frame, verify_blake3_frame},
 };
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 use volume::{KvGuard, KvOp, Snapshot};
 
 const RETIREMENT_KEY: &[u8] = b"\x82ops/rollup_retirement_v2";
@@ -142,9 +144,16 @@ impl TelemetryRollupStore {
             self.retirement_page_limit(),
         )?;
         let mut obsolete = Vec::new();
+        let mut dirty_parents = BTreeSet::new();
         for (key, value) in &page.entries {
-            if decode_rollup_key(*resolution, key).is_some() && is_obsolete_bucket_frame(value)? {
-                obsolete.push(key.clone());
+            if let Some((ts, metric)) = decode_rollup_key_ref(*resolution, key) {
+                if is_obsolete_bucket_frame(value)? {
+                    obsolete.push(key.clone());
+                } else if let Some(parent) = parent_resolution(*resolution)
+                    && let Some(dirty_key) = encode_dirty_key(parent, parent.align_ts(ts), metric)
+                {
+                    dirty_parents.insert(dirty_key);
+                }
             }
         }
         let next = match &page.next_cursor {
@@ -159,11 +168,15 @@ impl TelemetryRollupStore {
 
         // Guard the exact observed intent/cursor. A competing handle might
         // have finished retirement and begun writing v2 since our scan; a
-        // stale guard cannot delete any of those fresh buckets. Cursor advance
-        // and deletes commit atomically through the canonical KV WAL lane.
+        // stale guard cannot delete any of those fresh buckets. Cursor advance,
+        // deletes, and dirty markers for surviving v2 rows commit atomically
+        // through the canonical KV WAL lane.
         let expected = state.encode();
         let value = next.encode();
         let mut ops: Vec<_> = obsolete.iter().map(|key| KvOp::Delete(key)).collect();
+        for dirty_key in &dirty_parents {
+            ops.push(KvOp::Put(dirty_key, &[]));
+        }
         ops.push(KvOp::Put(RETIREMENT_KEY, &value));
         let committed = self.store.commit_kv_ops_checked(
             &[KvGuard::Equal(RETIREMENT_KEY, &expected)],
@@ -502,7 +515,7 @@ mod tests {
                 assert!(
                     rows.entries
                         .iter()
-                        .all(|(key, _)| decode_rollup_key(resolution, key).is_none())
+                        .all(|(key, _)| decode_rollup_key_ref(resolution, key).is_none())
                 );
                 assert!(rows.next_cursor.is_none());
             }

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod downsample;
+mod prune;
 mod retirement;
 mod storage;
 mod types;
