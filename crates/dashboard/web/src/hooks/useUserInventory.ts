@@ -1,11 +1,13 @@
 import * as React from 'react';
 import type { ConsolePhase } from '@/hooks/useConsoleSession';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   getCatalog,
   getRegistry,
   getShares,
   getUserTables,
   getUserVolumes,
+  toError,
 } from '@/lib/api';
 import { isAbortError } from '@/lib/polling';
 import type { Session, ShareInfo, TableOverviewView, UserVolume } from '@/lib/types';
@@ -24,6 +26,22 @@ export interface UserInventoryData {
   shares: ShareInfo[];
   repos: string[];
   volumes: UserVolume[];
+}
+
+export type InventoryCollectionStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+export interface InventoryCollectionState<T> {
+  status: InventoryCollectionStatus;
+  items: T[];
+  error: Error | null;
+}
+
+export interface UserInventoryState {
+  buckets: InventoryCollectionState<string>;
+  tables: InventoryCollectionState<TableOverviewView>;
+  shares: InventoryCollectionState<ShareInfo>;
+  repos: InventoryCollectionState<string>;
+  volumes: InventoryCollectionState<UserVolume>;
 }
 
 export interface UserInventoryCallbacks {
@@ -45,6 +63,91 @@ export function reportPreloadError(
   console.warn(`[console] Quick Open preload failed for ${resource}:`, err);
 }
 
+const INITIAL_COLLECTION_STATE: InventoryCollectionState<never> = {
+  status: 'idle',
+  items: [],
+  error: null,
+};
+
+function useInventoryCollection<T>(resource: string) {
+  const req = useLatestRequest();
+  const controllerRef = React.useRef<AbortController | null>(null);
+  const [state, setState] = React.useState<InventoryCollectionState<T>>(INITIAL_COLLECTION_STATE);
+
+  const abortInFlight = React.useCallback(() => {
+    controllerRef.current?.abort();
+    controllerRef.current = null;
+  }, []);
+
+  const commit = React.useCallback(
+    (items: T[]) => {
+      req.invalidate();
+      abortInFlight();
+      setState({ status: 'ready', items, error: null });
+    },
+    [abortInFlight, req],
+  );
+
+  const cancel = React.useCallback(() => {
+    req.invalidate();
+    abortInFlight();
+  }, [abortInFlight, req]);
+
+  const reset = React.useCallback(() => {
+    req.invalidate();
+    abortInFlight();
+    setState(INITIAL_COLLECTION_STATE);
+  }, [abortInFlight, req]);
+
+  const preload = React.useCallback(
+    (load: (signal: AbortSignal) => Promise<T[]>): Promise<void> => {
+      abortInFlight();
+      const controller = new AbortController();
+      controllerRef.current = controller;
+      const { signal } = controller;
+      const token = req.begin();
+
+      setState((prev) => ({
+        status: 'loading',
+        items: prev.items,
+        error: null,
+      }));
+
+      return load(signal)
+        .then((items) => {
+          if (!req.isCurrent(token) || signal.aborted) return;
+          if (controllerRef.current === controller) {
+            controllerRef.current = null;
+          }
+          setState({ status: 'ready', items, error: null });
+        })
+        .catch((err: unknown) => {
+          if (!req.isCurrent(token)) return;
+          if (controllerRef.current === controller) {
+            controllerRef.current = null;
+          }
+          if (signal.aborted || isAbortError(err)) {
+            setState((prev) =>
+              prev.status === 'loading' ? { ...prev, status: 'idle' } : prev,
+            );
+            return;
+          }
+          reportPreloadError(resource, err, signal);
+          setState((prev) => ({
+            status: 'error',
+            items: prev.items,
+            error: toError(err),
+          }));
+        });
+    },
+    [abortInFlight, req, resource],
+  );
+
+  React.useEffect(() => abortInFlight, [abortInFlight]);
+
+  return { state, commit, preload, cancel, reset };
+}
+
 export function useUserInventory({
   phase,
   session,
@@ -52,78 +155,99 @@ export function useUserInventory({
   phase: ConsolePhase;
   session: Session | null;
 }) {
-  const [userBuckets, setUserBuckets] = React.useState<string[]>([]);
-  const [userTables, setUserTables] = React.useState<TableOverviewView[]>([]);
-  const [userShares, setUserShares] = React.useState<ShareInfo[]>([]);
-  const [userRepos, setUserRepos] = React.useState<string[]>([]);
-  const [userVolumes, setUserVolumes] = React.useState<UserVolume[]>([]);
+  const buckets = useInventoryCollection<string>('buckets');
+  const tables = useInventoryCollection<TableOverviewView>('tables');
+  const shares = useInventoryCollection<ShareInfo>('shares');
+  const repos = useInventoryCollection<string>('registry');
+  const volumes = useInventoryCollection<UserVolume>('volumes');
 
   React.useEffect(() => {
-    if (phase !== 'ready' || !session) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    let active = true;
-    const isCurrent = () => active && !signal.aborted;
-
-    const preload = <T,>(
-      resource: string,
-      request: Promise<T>,
-      onSuccess: (value: T) => void,
-    ): Promise<void> =>
-      request
-        .then((value) => {
-          if (isCurrent()) onSuccess(value);
-        })
-        .catch((err: unknown) => {
-          if (!active) return;
-          reportPreloadError(resource, err, signal);
-        });
+    if (phase !== 'ready' || !session) {
+      buckets.reset();
+      tables.reset();
+      shares.reset();
+      repos.reset();
+      volumes.reset();
+      return;
+    }
 
     void Promise.all([
-      preload('buckets', getCatalog({}, { signal }), (r) => {
-        setUserBuckets(r.buckets ?? []);
-      }),
-      preload('tables', getUserTables({ signal }), (r) => {
-        setUserTables(r.tables ?? []);
-      }),
-      preload('shares', getShares({ signal }), (r) => {
-        setUserShares(r.shares ?? []);
-      }),
-      preload('registry', getRegistry({}, { csrf: session.csrf_token, signal }), (r) => {
-        setUserRepos((r.items ?? []).filter((x): x is string => typeof x === 'string'));
-      }),
-      preload('volumes', getUserVolumes({ signal }), (r) => {
-        setUserVolumes(r.volumes ?? []);
-      }),
+      buckets.preload((signal) => getCatalog({}, { signal }).then((r) => r.buckets ?? [])),
+      tables.preload((signal) => getUserTables({ signal }).then((r) => r.tables ?? [])),
+      shares.preload((signal) => getShares({ signal }).then((r) => r.shares ?? [])),
+      repos.preload((signal) =>
+        getRegistry({}, { csrf: session.csrf_token, signal }).then((r) =>
+          (r.items ?? []).filter((x): x is string => typeof x === 'string'),
+        ),
+      ),
+      volumes.preload((signal) => getUserVolumes({ signal }).then((r) => r.volumes ?? [])),
     ]);
 
     return () => {
-      active = false;
-      controller.abort();
+      buckets.cancel();
+      tables.cancel();
+      shares.cancel();
+      repos.cancel();
+      volumes.cancel();
     };
-  }, [phase, session]);
+  }, [
+    phase,
+    session,
+    buckets.preload,
+    buckets.cancel,
+    buckets.reset,
+    tables.preload,
+    tables.cancel,
+    tables.reset,
+    shares.preload,
+    shares.cancel,
+    shares.reset,
+    repos.preload,
+    repos.cancel,
+    repos.reset,
+    volumes.preload,
+    volumes.cancel,
+    volumes.reset,
+  ]);
 
   const inventory: UserInventoryData = React.useMemo(
     () => ({
-      buckets: userBuckets,
-      tables: userTables,
-      shares: userShares,
-      repos: userRepos,
-      volumes: userVolumes,
+      buckets: buckets.state.items,
+      tables: tables.state.items,
+      shares: shares.state.items,
+      repos: repos.state.items,
+      volumes: volumes.state.items,
     }),
-    [userBuckets, userTables, userShares, userRepos, userVolumes],
+    [
+      buckets.state.items,
+      tables.state.items,
+      shares.state.items,
+      repos.state.items,
+      volumes.state.items,
+    ],
+  );
+
+  const inventoryState: UserInventoryState = React.useMemo(
+    () => ({
+      buckets: buckets.state,
+      tables: tables.state,
+      shares: shares.state,
+      repos: repos.state,
+      volumes: volumes.state,
+    }),
+    [buckets.state, tables.state, shares.state, repos.state, volumes.state],
   );
 
   const inventorySetters: UserInventoryCallbacks = React.useMemo(
     () => ({
-      onBucketsLoaded: setUserBuckets,
-      onTablesLoaded: setUserTables,
-      onSharesLoaded: setUserShares,
-      onReposLoaded: setUserRepos,
-      onVolumesLoaded: setUserVolumes,
+      onBucketsLoaded: buckets.commit,
+      onTablesLoaded: tables.commit,
+      onSharesLoaded: shares.commit,
+      onReposLoaded: repos.commit,
+      onVolumesLoaded: volumes.commit,
     }),
-    [],
+    [buckets.commit, tables.commit, shares.commit, repos.commit, volumes.commit],
   );
 
-  return { inventory, inventorySetters };
+  return { inventory, inventoryState, inventorySetters };
 }
