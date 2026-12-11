@@ -11,13 +11,13 @@ pub(crate) use dotenv::interpolate_env_str;
 pub use endpoints::{StackEndpoints, derive_endpoints};
 pub(crate) use owned_files::{
     OWNER_OVERRIDE_FILE_NAME, discard_staged_file, owned_override_path, publish_owner_override,
-    stage_owned_file, validate_owner_override_path,
+    replace_staged_file, validate_owner_override_path,
 };
 pub use owned_files::{StagingJournal, purge_state_dir};
 #[cfg(test)]
 pub(crate) use owned_files::{
     StagingOwnershipLossReason, StagingOwnershipLost, discard_staged_file_reporting,
-    publish_owner_override_with_hook, purge_state_dir_reporting_staging,
+    publish_owner_override_with_hook, purge_state_dir_reporting_staging, stage_owned_file,
     stage_owned_file_with_hooks, write_owner_override,
 };
 

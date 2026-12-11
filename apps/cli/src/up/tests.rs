@@ -3980,15 +3980,15 @@ fn staging_test_stack() -> StackState {
 fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("direct-state");
-    // Treat the pre-existing secrets directory as a separate mount for the rename adapter.
+    // Model a separate secrets mount by checking the paths before each rename.
     let mount = state_dir.join("secrets");
     fs::create_dir_all(&mount).unwrap();
-    let mut rename_on_same_device = |source: &Path, target: &Path| {
+    let mut check_same_device_staging = |source: &Path, target: &Path| {
         if source.starts_with(&mount) != target.starts_with(&mount) {
             return Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices).into());
         }
         assert_eq!(source.parent().and_then(Path::parent), target.parent());
-        model::fs::atomic_rename(source, target)
+        Ok(())
     };
 
     let workloads = enabled_workloads(StackProfile::Direct, &[]);
@@ -4024,7 +4024,7 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
                 staged_seen = Some(staged.to_path_buf());
                 return Err(Error::backend_message("simulated kill before leaf rename"));
             }
-            rename_on_same_device(staged, target)
+            check_same_device_staging(staged, target)
         },
     );
     assert!(interrupted.is_err());
@@ -4049,7 +4049,7 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
         &workloads,
         &effective_ids,
         &mut |_| Ok(()),
-        &mut rename_on_same_device,
+        &mut check_same_device_staging,
     )
     .unwrap();
     assert!(!staged_path.exists());

@@ -3,9 +3,9 @@
 mod staging;
 
 pub use staging::StagingJournal;
-pub(crate) use staging::stage_owned_file;
+pub(crate) use staging::replace_staged_file;
 #[cfg(test)]
-pub(crate) use staging::stage_owned_file_with_hooks;
+pub(crate) use staging::{stage_owned_file, stage_owned_file_with_hooks};
 
 use super::{ENV_FILE_MODE, STATE_FILE_NAME, StackState};
 use contracts::validation::MAX_CONFIG_BYTES;
@@ -248,10 +248,14 @@ fn replace_owned_override(
     path: &Path,
     yaml: &str,
 ) -> Result<()> {
-    let staged = stage_owned_handle(state_dir, stack, path, yaml.as_bytes(), ENV_FILE_MODE)?;
-    staged.rename_to(OWNER_OVERRIDE_FILE_NAME)?;
-    staged.cleanup(state_dir, stack, true)?;
-    stack.save(state_dir)
+    replace_staged_file(
+        state_dir,
+        stack,
+        path,
+        yaml.as_bytes(),
+        ENV_FILE_MODE,
+        &mut |_, _| Ok(()),
+    )
 }
 
 #[cfg(test)]

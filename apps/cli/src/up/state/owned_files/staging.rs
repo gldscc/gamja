@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::ffi::OsString;
 use std::{
+    ffi::OsStr,
     fs::File,
     io::Write,
     path::{Path, PathBuf},
@@ -82,9 +83,28 @@ pub(super) enum StagingCleanup {
     OwnershipLost(StagingOwnershipLost),
 }
 
+pub(crate) fn replace_staged_file(
+    state_dir: &Path,
+    stack: &mut StackState,
+    target: &Path,
+    bytes: &[u8],
+    mode: u32,
+    before_rename: &mut dyn FnMut(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    let name = target
+        .file_name()
+        .ok_or_else(|| Error::InvalidArgument("invalid bootstrap staging target".into()))?;
+    let staged = stage_owned_handle(state_dir, stack, target, bytes, mode)?;
+    before_rename(staged.path(), target)?;
+    staged.rename_to(name)?;
+    staged.cleanup(state_dir, stack, true)?;
+    stack.save(state_dir)
+}
+
 /// Create an exclusive `0700` per-run staging directory on the destination filesystem beneath
 /// `state_dir`, write its ownership marker, persist the journal, and create the staged file
 /// through the held directory fd.
+#[cfg(test)]
 pub(crate) fn stage_owned_file(
     state_dir: &Path,
     stack: &mut StackState,
@@ -93,7 +113,7 @@ pub(crate) fn stage_owned_file(
     mode: u32,
 ) -> Result<PathBuf> {
     let staged = stage_owned_handle(state_dir, stack, target, bytes, mode)?;
-    Ok(staged.into_path())
+    Ok(staged.path().to_path_buf())
 }
 
 #[cfg(test)]
@@ -107,7 +127,7 @@ pub(crate) fn stage_owned_file_with_hooks(
 ) -> Result<PathBuf> {
     let staged =
         stage_owned_handle_with_hooks(state_dir, stack, target, mode, before_mkdir, write)?;
-    Ok(staged.into_path())
+    Ok(staged.path().to_path_buf())
 }
 
 pub(super) fn stage_owned_handle(
@@ -143,8 +163,8 @@ struct StagingLocation {
 
 #[cfg(unix)]
 impl StagedHandle {
-    fn into_path(self) -> PathBuf {
-        self.path
+    fn path(&self) -> &Path {
+        &self.path
     }
 
     pub(super) fn link_to(&self, target_name: &str) -> std::io::Result<()> {
@@ -159,7 +179,7 @@ impl StagedHandle {
         fsync(&self.location.parent_fd).map_err(std::io::Error::from)
     }
 
-    pub(super) fn rename_to(&self, target_name: &str) -> Result<()> {
+    pub(super) fn rename_to(&self, target_name: &OsStr) -> Result<()> {
         renameat(
             &self.location.dirfd,
             STAGED_ENTRY_FILE_NAME,
@@ -543,15 +563,15 @@ pub(super) enum StagedHandle {}
 
 #[cfg(not(unix))]
 impl StagedHandle {
-    fn into_path(self) -> PathBuf {
-        match self {}
+    fn path(&self) -> &Path {
+        match *self {}
     }
 
     pub(super) fn link_to(&self, _: &str) -> std::io::Result<()> {
         match *self {}
     }
 
-    pub(super) fn rename_to(&self, _: &str) -> Result<()> {
+    pub(super) fn rename_to(&self, _: &OsStr) -> Result<()> {
         match *self {}
     }
 
