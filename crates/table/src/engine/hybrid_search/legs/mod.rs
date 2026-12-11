@@ -6,6 +6,8 @@ mod sparse;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use dense::{DensePrefilterRequest, score_dense_prefilter_exact_for_ids};
+
 use self::{
     dense::{DenseLegInput, run_dense_leg},
     sparse::{MultivecLegInput, SparseLegInput, run_multivec_leg, run_sparse_leg},
@@ -16,10 +18,11 @@ use super::{
 };
 use crate::engine::{TableEngine, hybrid::codec::validate_payload_predicate};
 use contracts::table::{
-    MultiVectorIndexSpec, PayloadPredicate, SparseIndexSpec, TableId, TableSchema, VectorIndexSpec,
+    MultiVectorIndexSpec, PayloadPredicate, SparseIndexSpec, TableId, TableKey, TableSchema,
+    VectorIndexSpec,
 };
 use model::Result;
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use vector::{FilterExecutionPlan, OptimizerConfig, PlannedFilter};
 use volume::Snapshot;
 
@@ -46,6 +49,7 @@ pub(crate) enum SearchLeg<'a> {
         spec: &'a MultiVectorIndexSpec,
         query_vectors: &'a [Vec<f32>],
         top_k: usize,
+        shadowed: Option<&'a HashSet<u32>>,
     },
 }
 
@@ -54,7 +58,7 @@ pub(crate) enum LegOutput {
     Dense(DenseLegHits),
     Sparse(Vec<(u64, f32)>),
     MultiVector {
-        hits: Vec<(u64, f32)>,
+        hits: Vec<(TableKey, f32)>,
         index_len: usize,
     },
 }
@@ -81,7 +85,7 @@ impl LegOutput {
         }
     }
 
-    pub(crate) fn into_multivec(self) -> (Vec<(u64, f32)>, usize) {
+    pub(crate) fn into_multivec(self) -> (Vec<(TableKey, f32)>, usize) {
         match self {
             Self::MultiVector { hits, index_len } => (hits, index_len),
             _ => (Vec::new(), 0),
@@ -152,6 +156,7 @@ pub(crate) fn execute_leg(
             spec,
             query_vectors,
             top_k,
+            shadowed,
         } => {
             let (hits, index_len) = run_multivec_leg(
                 &ctx,
@@ -159,6 +164,7 @@ pub(crate) fn execute_leg(
                     spec,
                     query_vectors,
                     top_k,
+                    shadowed,
                 },
                 filter,
                 scratch,
@@ -168,18 +174,16 @@ pub(crate) fn execute_leg(
     }
 }
 
-fn plan_payload_filter(
+pub(crate) fn plan_payload_filter(
     engine: &TableEngine,
     snap: &Snapshot,
     schema: &TableSchema,
     predicate: &PayloadPredicate,
 ) -> Result<FilterStage> {
     validate_payload_predicate(predicate, schema)?;
-    let p_cache = engine.get_or_open_payload_index(snap, schema)?;
-    let planned = {
-        let guard = p_cache.state.read();
-        vector::plan_filter(&guard.index, predicate, OptimizerConfig::default())?
-    };
+    let (p_cache, planned) = engine.with_payload_index(snap, schema, |index| {
+        vector::plan_filter(index, predicate, OptimizerConfig::default())
+    })?;
     let selectivity_bps = planned.selectivity_bps.min(10_000) as u16;
     let estimated_candidates = planned.matched_count as u64;
     let constraint = constraint_from_plan(planned);

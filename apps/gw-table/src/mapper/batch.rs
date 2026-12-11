@@ -735,4 +735,125 @@ mod tests {
             (BTreeSet::from(["alpha".into(), "zeta".into()]), 1)
         );
     }
+
+    struct ScriptedBatchPort {
+        responses: parking_lot::Mutex<std::collections::VecDeque<ModelResult<BatchWriteResp>>>,
+    }
+
+    impl ScriptedBatchPort {
+        fn new(responses: Vec<ModelResult<BatchWriteResp>>) -> Self {
+            Self {
+                responses: parking_lot::Mutex::new(responses.into()),
+            }
+        }
+    }
+
+    impl TestTablePort for ScriptedBatchPort {
+        fn batch_write(&self, _req: &BatchWriteReq) -> ModelResult<BatchWriteResp> {
+            self.responses
+                .lock()
+                .pop_front()
+                .expect("scripted batch_write response")
+        }
+    }
+    impl_table_port!(ScriptedBatchPort);
+
+    fn put_op(pk: &str) -> BatchWriteOp {
+        BatchWriteOp::Put(BTreeMap::from([(
+            "pk".into(),
+            AttributeValue::S(pk.into()),
+        )]))
+    }
+
+    #[test]
+    fn batch_write_wire_mapping_preserves_unprocessed_and_retry_convergence() {
+        let adm = test_adm();
+        let schema = make_schema(42, "batch_tbl", false, 0, 0);
+        let dir = PartitionDirectorySnapshot {
+            table_id: schema.id,
+            epoch: 1,
+            partitions: vec![make_range(1, schema.id, vec![], None, 1)],
+        };
+        let port = Arc::new(ScriptedBatchPort::new(vec![
+            // (a) Oversized row-00 rejected + neighbor row-01 committed + suffix [row-02, row-03]
+            Ok(BatchWriteResp {
+                unprocessed: vec![BatchWriteTableOps {
+                    table_id: schema.id,
+                    ops: vec![put_op("row-00"), put_op("row-02"), put_op("row-03")],
+                }],
+            }),
+            // (d) Retry 1: neighbors commit, only oversized row-00 remains unprocessed
+            Ok(BatchWriteResp {
+                unprocessed: vec![BatchWriteTableOps {
+                    table_id: schema.id,
+                    ops: vec![put_op("row-00")],
+                }],
+            }),
+            // (d) Retry 2: oversized singleton alone -> ValidationException naming row-00
+            Err(ModelError::InvalidArgument(
+                "item too large for a history-bearing write on this table: item TableKey { pk: String(\"row-00\"), sk: None } in table TableId(42)".into(),
+            )),
+            // (b) Capacity rejection after a committed chunk -> 200 with exact suffix
+            Ok(BatchWriteResp {
+                unprocessed: vec![BatchWriteTableOps {
+                    table_id: schema.id,
+                    ops: vec![put_op("row-02"), put_op("row-03")],
+                }],
+            }),
+            // (c) Capacity rejection before any commit -> ProvisionedThroughputExceededException
+            Err(ModelError::segment_reserve_exhausted()),
+        ]));
+        let ex = MapCluster::with_ports(
+            Some(schema),
+            Some(dir),
+            BTreeMap::from([(PartitionId(1), port)]),
+        );
+
+        let full_req = json!({
+            "RequestItems": {
+                "batch_tbl": [
+                    {"PutRequest": {"Item": {"pk": {"S": "row-00"}}}},
+                    {"PutRequest": {"Item": {"pk": {"S": "row-01"}}}},
+                    {"PutRequest": {"Item": {"pk": {"S": "row-02"}}}},
+                    {"PutRequest": {"Item": {"pk": {"S": "row-03"}}}}
+                ]
+            }
+        });
+        let resp1 = handle_batch_write(&full_req, ex.as_ref(), &adm).unwrap();
+        let unp1 = resp1["UnprocessedItems"]["batch_tbl"].as_array().unwrap();
+        let unp1_pks: Vec<_> = unp1
+            .iter()
+            .map(|entry| entry["PutRequest"]["Item"]["pk"]["S"].as_str().unwrap())
+            .collect();
+        assert_eq!(unp1_pks, vec!["row-00", "row-02", "row-03"]);
+
+        let retry1 = json!({ "RequestItems": resp1["UnprocessedItems"] });
+        let resp2 = handle_batch_write(&retry1, ex.as_ref(), &adm).unwrap();
+        let unp2 = resp2["UnprocessedItems"]["batch_tbl"].as_array().unwrap();
+        let unp2_pks: Vec<_> = unp2
+            .iter()
+            .map(|entry| entry["PutRequest"]["Item"]["pk"]["S"].as_str().unwrap())
+            .collect();
+        assert_eq!(unp2_pks, vec!["row-00"]);
+
+        let retry2 = json!({ "RequestItems": resp2["UnprocessedItems"] });
+        let err_val = handle_batch_write(&retry2, ex.as_ref(), &adm).unwrap_err();
+        assert_eq!(err_val.code, DynamoErrorCode::ValidationException);
+        assert!(err_val.message.contains("row-00"), "{}", err_val.message);
+
+        let cap_after_commit = handle_batch_write(&full_req, ex.as_ref(), &adm).unwrap();
+        let cap_pks: Vec<_> = cap_after_commit["UnprocessedItems"]["batch_tbl"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["PutRequest"]["Item"]["pk"]["S"].as_str().unwrap())
+            .collect();
+        assert_eq!(cap_pks, vec!["row-02", "row-03"]);
+
+        let cap_before_commit = handle_batch_write(&full_req, ex.as_ref(), &adm).unwrap_err();
+        assert_eq!(
+            cap_before_commit.code,
+            DynamoErrorCode::ProvisionedThroughputExceededException
+        );
+    }
 }

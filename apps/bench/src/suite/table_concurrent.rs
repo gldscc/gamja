@@ -31,7 +31,7 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn build_kv_schema(id: TableId, name: &str) -> TableSchema {
+pub(crate) fn build_kv_schema(id: TableId, name: &str) -> TableSchema {
     TableSchema {
         id,
         name: name.into(),

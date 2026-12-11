@@ -93,6 +93,41 @@ pub(super) fn run_dense_leg(
     }
 }
 
+/// Parameters for scoring a caller-filtered list of payload `matched_ids`.
+pub(crate) struct DensePrefilterRequest<'a> {
+    pub(crate) table_id: contracts::table::TableId,
+    pub(crate) vidx: &'a VectorIndexSpec,
+    pub(crate) query: &'a [f32],
+    pub(crate) matched_ids: &'a [u32],
+    pub(crate) p_cache: &'a CachedPayloadIndex,
+    pub(crate) cap: usize,
+}
+
+/// Scores a caller-filtered list of payload `matched_ids` directly from `vec_delta` and SPFresh.
+pub(crate) fn score_dense_prefilter_exact_for_ids(
+    engine: &crate::engine::TableEngine,
+    snap: &volume::Snapshot,
+    req: DensePrefilterRequest<'_>,
+    vec_buf: &mut Vec<f32>,
+) -> Result<Vec<(u64, f32)>> {
+    let ctx = LegExecCtx {
+        engine,
+        snap,
+        table_id: req.table_id,
+    };
+    score_dense_prefilter_exact(
+        &ctx,
+        DensePrefilterInput {
+            vidx: req.vidx,
+            query: req.query,
+            matched_ids: req.matched_ids,
+            p_cache: req.p_cache,
+            cap: req.cap,
+        },
+        vec_buf,
+    )
+}
+
 /// Scores pre-filtered `matched_ids` directly from `vec_delta` and SPFresh raw extents,
 /// guaranteeing zero primary row (`row_key`) reads.
 fn score_dense_prefilter_exact(

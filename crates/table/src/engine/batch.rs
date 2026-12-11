@@ -11,24 +11,95 @@ use crate::{
             validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
-        write_tx::TableWriteTx,
+        write_tx::{TableWriteTx, is_write_op_limit_error},
     },
     expr::CompiledProjection,
     keys,
 };
 use contracts::table::{
     BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
-    BatchWriteResp, Item, KeySchema, MAX_PLATFORM_ITEM_BYTES, TableId, TableKey, TableSchema,
-    validate_item_with_limit,
+    BatchWriteResp, BatchWriteTableOps, Item, KeySchema, MAX_PLATFORM_ITEM_BYTES, TableId,
+    TableKey, TableSchema, validate_item_with_limit,
 };
 use model::{Error, Result};
-use std::{borrow::Cow, collections::BTreeSet};
-use volume::Snapshot;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    sync::Arc,
+};
+use volume::{AppendedPageBudgetExceeded, Snapshot};
 
 struct BatchDecodeCtx<'a> {
     slab: &'a dyn contracts::slab::SlabPort,
     proj: Option<&'a CompiledProjection>,
     max_item_bytes: usize,
+}
+
+#[derive(Debug)]
+enum BatchRejectReason {
+    /// Local CoW commit rolled back because this single item exceeded the appended-page budget.
+    PageBudget { key: TableKey },
+    /// Definite pre-commit capacity or local reserve rejection before writing.
+    Capacity,
+}
+
+#[derive(Debug)]
+struct BatchRejectedItem<'a> {
+    table_id: TableId,
+    op: &'a BatchWriteOp,
+    reason: BatchRejectReason,
+}
+
+#[derive(Debug)]
+struct BatchOutcome<'a> {
+    committed: usize,
+    rejected: Vec<BatchRejectedItem<'a>>,
+    untouched: &'a [(TableId, &'a BatchWriteOp)],
+    stop_error: Option<Error>,
+}
+
+impl BatchOutcome<'_> {
+    fn into_batch_write_resp(self) -> Result<BatchWriteResp> {
+        // Single wire rule: did anything commit in this request?
+        if self.committed > 0 {
+            let mut unprocessed = Vec::with_capacity(self.rejected.len() + self.untouched.len());
+            unprocessed.extend(self.rejected.iter().map(|item| (item.table_id, item.op)));
+            unprocessed.extend(self.untouched.iter().copied());
+            return Ok(BatchWriteResp {
+                unprocessed: unprocessed_batch_items(&unprocessed),
+            });
+        }
+        let page_rejected: Vec<_> = self
+            .rejected
+            .iter()
+            .filter_map(|item| match &item.reason {
+                BatchRejectReason::PageBudget { key } => {
+                    Some(format!("item {key:?} in table {}", item.table_id))
+                }
+                BatchRejectReason::Capacity => None,
+            })
+            .collect();
+        if !page_rejected.is_empty() {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "{}: {}",
+                    TableEngine::HISTORY_WRITE_PAGE_LIMIT_ERROR,
+                    page_rejected.join(", ")
+                )
+                .into(),
+            ));
+        }
+        if let Some(error) = self.stop_error {
+            return Err(error);
+        }
+        Ok(BatchWriteResp {
+            unprocessed: unprocessed_batch_items(self.untouched),
+        })
+    }
+}
+
+fn is_ambiguous_batch_error(error: &Error) -> bool {
+    matches!(error, Error::OutcomeUnknown(_)) || AppendedPageBudgetExceeded::is_legacy_error(error)
 }
 
 fn store_projected_item(item: Item, entries: &[(Vec<u8>, usize)], results: &mut [Option<Item>]) {
@@ -207,60 +278,23 @@ impl TableEngine {
         req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
         let exceeds_user_cap = req.validate().is_err();
         let mut any_platform = false;
+        let mut items = Vec::new();
         for table_ops in &req.tables {
             if exceeds_user_cap {
                 let schema = self.get_table_schema(table_ops.table_id)?;
-                if schema.is_platform_managed() {
-                    any_platform = true;
-                }
-                let max_item_bytes = schema.max_item_bytes();
+                any_platform |= schema.is_platform_managed();
                 for op in &table_ops.ops {
                     if let BatchWriteOp::Put(item) = op {
-                        validate_item_with_limit(item, max_item_bytes)?;
+                        validate_item_with_limit(item, schema.max_item_bytes())?;
                     }
                 }
-            } else if self.schema_catalog.peek_is_platform(table_ops.table_id) {
-                any_platform = true;
+            } else {
+                any_platform |= self.schema_catalog.peek_is_platform(table_ops.table_id);
             }
-            let ctx = WriteContext {
-                table_id: table_ops.table_id,
-                kind: WriteOpKind::BatchWrite,
-            };
-            self.bridge.before_write(&ctx)?;
+            items.extend(table_ops.ops.iter().map(|op| (table_ops.table_id, op)));
         }
 
-        let run = || {
-            let primary_tid = req.tables[0].table_id;
-            let primary_ctx = WriteContext {
-                table_id: primary_tid,
-                kind: WriteOpKind::BatchWrite,
-            };
-            let table_ids: Vec<TableId> = req.tables.iter().map(|t| t.table_id).collect();
-            self.execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
-                let now_ms = (self.now_ms)();
-                let mut seen_keys = BTreeSet::new();
-                for table_ops in &req.tables {
-                    let schema = self.get_table_schema_for_write(tx, table_ops.table_id)?;
-                    for op in &table_ops.ops {
-                        self.apply_batch_write_op(tx, &schema, op, &mut seen_keys, now_ms)?;
-                    }
-                }
-                Ok(())
-            })?;
-
-            let commit_gen = self.store.generation()?;
-            for table_ops in &req.tables {
-                self.record_write(table_ops.table_id);
-                let ctx = WriteContext {
-                    table_id: table_ops.table_id,
-                    kind: WriteOpKind::BatchWrite,
-                };
-                self.bridge.after_commit(&ctx, commit_gen)?;
-            }
-            Ok(BatchWriteResp {
-                unprocessed: Vec::new(),
-            })
-        };
+        let run = || self.commit_batch_write(&items);
         if any_platform {
             model::io::with_class(model::io::Class::Control, run)
         } else {
@@ -268,12 +302,217 @@ impl TableEngine {
         }
     }
 
+    fn commit_batch_write(&self, items: &[(TableId, &BatchWriteOp)]) -> Result<BatchWriteResp> {
+        self.execute_batch_write(items)?.into_batch_write_resp()
+    }
+
+    fn execute_batch_write<'a>(
+        &self,
+        items: &'a [(TableId, &'a BatchWriteOp)],
+    ) -> Result<BatchOutcome<'a>> {
+        let mut offset = 0;
+        let mut committed = 0;
+        let mut chunk_ends = vec![items.len()];
+        let mut rejected = Vec::new();
+        let mut stop_error = None;
+        let mut validate_request = true;
+        while let Some(&end) = chunk_ends.last() {
+            let chunk = &items[offset..end];
+            let Some(&(primary_tid, _)) = chunk.first() else {
+                chunk_ends.pop();
+                continue;
+            };
+            let ctx = batch_write_context(primary_tid);
+            let table_ids: Vec<_> = chunk
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut staged = 0;
+            let mut singleton_key = None;
+            let mut commit = || {
+                for &id in &table_ids {
+                    self.bridge.before_write(&batch_write_context(id))?;
+                }
+                self.execute_write_tx_multi(&table_ids, primary_tid, &ctx, |tx| {
+                    // Share schema resolutions across passes on this snapshot only.
+                    let mut schemas = BTreeMap::new();
+                    if validate_request {
+                        self.validate_batch_write_keys(tx, items, &mut schemas)?;
+                    }
+                    staged = self.stage_batch_write_chunk(tx, chunk, &mut schemas)?;
+                    if validate_request {
+                        // Clear the logical limits for later items before committing any prefix.
+                        // Only the actual CoW commit can enforce the appended-page budget.
+                        self.validate_single_item_sizes(
+                            tx,
+                            &items[offset + staged..],
+                            &mut schemas,
+                        )?;
+                    }
+                    if let [(id, op)] = &chunk[..staged] {
+                        let schema = self.batch_write_schema(tx, &mut schemas, *id)?;
+                        singleton_key =
+                            Some(resolve_batch_op(op, &schema.key_schema)?.0.into_owned());
+                    }
+                    Ok(())
+                })
+            };
+            let result = commit();
+            validate_request = false;
+            match result {
+                Ok(()) => {}
+                Err(error)
+                    if staged > 0 && AppendedPageBudgetExceeded::from_error(&error).is_some() =>
+                {
+                    if let Some(key) = singleton_key {
+                        rejected.push(BatchRejectedItem {
+                            table_id: primary_tid,
+                            op: chunk[0].1,
+                            reason: BatchRejectReason::PageBudget { key },
+                        });
+                        offset += 1;
+                    } else {
+                        // Retry only the rejected prefix, left half first, before its untouched tail.
+                        let staged_end = offset + staged;
+                        if staged_end < end {
+                            chunk_ends.push(staged_end);
+                        }
+                        chunk_ends.push(offset + staged / 2);
+                    }
+                    continue;
+                }
+                Err(error) if is_ambiguous_batch_error(&error) => return Err(error),
+                Err(error) => {
+                    if matches!(error, Error::ResourceExhausted(_)) {
+                        let rejected_len = if staged > 0 { staged } else { chunk.len() };
+                        rejected.extend(chunk[..rejected_len].iter().map(|&(table_id, op)| {
+                            BatchRejectedItem {
+                                table_id,
+                                op,
+                                reason: BatchRejectReason::Capacity,
+                            }
+                        }));
+                        offset += rejected_len;
+                    }
+                    stop_error = Some(error);
+                    break;
+                }
+            }
+
+            let committed_chunk = &chunk[..staged];
+            committed += staged;
+            offset += staged;
+            let committed_tables: BTreeSet<_> = committed_chunk.iter().map(|(id, _)| *id).collect();
+            let notify = self.store.generation().and_then(|generation| {
+                for id in committed_tables {
+                    self.record_write(id);
+                    self.bridge
+                        .after_commit(&batch_write_context(id), generation)?;
+                }
+                Ok(())
+            });
+            if notify.is_err() {
+                // The commit already landed. Report only items whose chunks never ran.
+                break;
+            }
+        }
+        Ok(BatchOutcome {
+            committed,
+            rejected,
+            untouched: &items[offset..],
+            stop_error,
+        })
+    }
+
+    fn batch_write_schema<'a>(
+        &self,
+        tx: &TableWriteTx,
+        schemas: &'a mut BTreeMap<TableId, Arc<TableSchema>>,
+        table_id: TableId,
+    ) -> Result<&'a TableSchema> {
+        let schema: &Arc<TableSchema> = match schemas.entry(table_id) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(self.get_table_schema_for_write(tx, table_id)?),
+        };
+        Ok(schema)
+    }
+
+    fn validate_batch_write_keys(
+        &self,
+        tx: &TableWriteTx,
+        items: &[(TableId, &BatchWriteOp)],
+        schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
+    ) -> Result<()> {
+        let mut seen_keys = BTreeSet::new();
+        for &(table_id, op) in items {
+            let schema = self.batch_write_schema(tx, schemas, table_id)?;
+            let (key, new_item) = resolve_batch_op(op, &schema.key_schema)?;
+            if new_item.is_some() {
+                validate_platform_key_not_reserved(schema, &key)?;
+            }
+            if !seen_keys.insert(keys::row_key(table_id, &key)?) {
+                return Err(Error::InvalidArgument(
+                    "duplicate key in single BatchWrite request".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_single_item_sizes(
+        &self,
+        tx: &mut TableWriteTx,
+        items: &[(TableId, &BatchWriteOp)],
+        schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
+    ) -> Result<()> {
+        let now_ms = (self.now_ms)();
+        let mut preimage_sizes = BTreeMap::new();
+        for &(table_id, op) in items {
+            let schema = self.batch_write_schema(tx, schemas, table_id)?;
+            tx.probe_empty_overlay(|probe| {
+                self.apply_batch_write_op(probe, schema, op, now_ms)?;
+                self.validate_batch_write_bytes(probe, &mut preimage_sizes, false)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn stage_batch_write_chunk(
+        &self,
+        tx: &mut TableWriteTx,
+        items: &[(TableId, &BatchWriteOp)],
+        schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
+    ) -> Result<usize> {
+        self.limit_table_write_ops(tx)?;
+        let now_ms = (self.now_ms)();
+        let mut preimage_sizes = BTreeMap::new();
+        for (idx, &(table_id, op)) in items.iter().enumerate() {
+            let schema = self.batch_write_schema(tx, schemas, table_id)?;
+            match tx.with_savepoint(|tx| {
+                self.apply_batch_write_op(tx, schema, op, now_ms)?;
+                self.validate_batch_write_bytes(tx, &mut preimage_sizes, idx > 0)
+            }) {
+                // Roll back the entire item, then retry it against the next chunk's snapshot.
+                Err(error)
+                    if idx > 0
+                        && (is_write_op_limit_error(&error)
+                            || Self::is_write_byte_limit_error(&error)) =>
+                {
+                    return Ok(idx);
+                }
+                result => result?,
+            }
+        }
+        Ok(items.len())
+    }
+
     fn apply_batch_write_op(
         &self,
         tx: &mut TableWriteTx,
         schema: &TableSchema,
         op: &BatchWriteOp,
-        seen_keys: &mut BTreeSet<Vec<u8>>,
         now_ms: u64,
     ) -> Result<()> {
         let table_id = schema.id;
@@ -285,14 +524,8 @@ impl TableEngine {
             validate_platform_key_not_reserved(schema, &key)?;
         }
         let r_key = keys::row_key(table_id, &key)?;
-        if seen_keys.contains(&r_key) {
-            return Err(Error::InvalidArgument(
-                "duplicate key in single BatchWrite request".into(),
-            ));
-        }
         enforce_split_range_tx(tx, table_id, &key.pk)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
-        seen_keys.insert(r_key);
         self.with_table_io_class(schema, || {
             let (old_item, old_bytes) =
                 load_existing_row(tx, table_id, &key, schema.max_item_bytes())?;
@@ -314,3 +547,23 @@ impl TableEngine {
         })
     }
 }
+
+fn batch_write_context(table_id: TableId) -> WriteContext {
+    WriteContext {
+        table_id,
+        kind: WriteOpKind::BatchWrite,
+    }
+}
+
+fn unprocessed_batch_items(items: &[(TableId, &BatchWriteOp)]) -> Vec<BatchWriteTableOps> {
+    items
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|group| BatchWriteTableOps {
+            table_id: group[0].0,
+            ops: group.iter().map(|(_, op)| (*op).clone()).collect(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod write_tests;

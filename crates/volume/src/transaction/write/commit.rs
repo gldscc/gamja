@@ -1,4 +1,7 @@
-use super::{Transaction, writer::Writer};
+use super::{
+    Transaction,
+    writer::{AppendedPageBudgetExceeded, Writer},
+};
 use crate::{
     Error, Result,
     fault::{WritePhase, must_fence},
@@ -36,6 +39,11 @@ impl Transaction<'_> {
         Ok(())
     }
     pub fn commit(self) -> Result<u64> {
+        self.commit_with_page_budget_error()
+            .map_err(AppendedPageBudgetExceeded::into_resource_exhausted)
+    }
+
+    pub(super) fn commit_with_page_budget_error(self) -> Result<u64> {
         self.commit_batch(None)
     }
 
@@ -101,6 +109,7 @@ impl Transaction<'_> {
         self.operations = cost.operations;
         self.logical_bytes = cost.bytes;
         self.commit_batch(Some(mutations))
+            .map_err(AppendedPageBudgetExceeded::into_resource_exhausted)
     }
 
     pub(in crate::transaction) fn commit_overlay_batch(
@@ -120,6 +129,7 @@ impl Transaction<'_> {
             .ok_or_else(crate::budget::exhausted)?;
         self.logical_bytes = bytes;
         self.commit_batch(Some(mutations))
+            .map_err(AppendedPageBudgetExceeded::into_resource_exhausted)
     }
 
     fn commit_batch(self, borrowed: Option<&[Mutation<'_>]>) -> Result<u64> {
@@ -155,7 +165,8 @@ impl Transaction<'_> {
         {
             // Applying mutations writes uncommitted tree pages; nothing is published
             // until `commit_app_data`, and the rollback below discards them.
-            let fence = must_fence(&error, WritePhase::Staged);
+            let fence = AppendedPageBudgetExceeded::from_error(&error).is_none()
+                && must_fence(&error, WritePhase::Staged);
             let rollback = self.rollback();
             if fence {
                 self.inner.fenced.store(true, Ordering::Release);

@@ -159,8 +159,9 @@ impl TableEngine {
             .iter()
             .map(TransactWriteAction::table_id)
             .collect();
-        let committed_at_ms =
-            self.execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
+        let committed_at_ms = self
+            .execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
+                self.limit_table_write_ops(tx)?;
                 let now_ms = (self.now_ms)();
                 if let Some((token, tk, req_digest)) = &token_entry
                     && let Some((stored_digest, ts)) = tx.with_value(tk, decode_token_record)?
@@ -209,6 +210,13 @@ impl TableEngine {
                     )?;
                 }
                 Ok(now_ms)
+            })
+            .map_err(|error| {
+                if volume::AppendedPageBudgetExceeded::from_error(&error).is_some() {
+                    Error::InvalidArgument(Self::HISTORY_WRITE_PAGE_LIMIT_ERROR.into())
+                } else {
+                    error
+                }
             })?;
 
         let commit_gen = self.store.generation()?;

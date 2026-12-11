@@ -4,12 +4,13 @@ use crate::{
         hybrid_search::{
             HybridSearchScratch,
             fusion::{FilterConstraint, FilterStage},
+            snapshot_rank_key,
         },
         sparse::ops::{SparseScoreMode, wand_search_lists_with_scratch},
     },
     keys,
 };
-use contracts::table::{MultiVectorIndexSpec, SparseIndexSpec};
+use contracts::table::{MultiVectorIndexSpec, SparseIndexSpec, TableKey};
 use model::Result;
 use std::{collections::HashSet, sync::Arc};
 use vector::sparse::{PostingList, coalesce_sparse_terms_in_place};
@@ -25,6 +26,7 @@ pub(super) struct MultivecLegInput<'a> {
     pub(super) spec: &'a MultiVectorIndexSpec,
     pub(super) query_vectors: &'a [Vec<f32>],
     pub(super) top_k: usize,
+    pub(super) shadowed: Option<&'a HashSet<u32>>,
 }
 
 pub(super) fn run_sparse_leg(
@@ -92,37 +94,36 @@ pub(super) fn run_multivec_leg(
     input: MultivecLegInput<'_>,
     filter: &FilterStage,
     scratch: &mut HybridSearchScratch,
-) -> Result<(Vec<(u64, f32)>, usize)> {
-    let mv_cached = ctx
-        .engine
-        .get_or_open_multivec_index(ctx.snap, ctx.table_id, input.spec)?;
-    let mut q_refs: Vec<&[f32]> = Vec::with_capacity(input.query_vectors.len());
-    q_refs.extend(input.query_vectors.iter().map(Vec::as_slice));
-    let guard = mv_cached.state.read();
-    let hits = match filter {
+) -> Result<(Vec<(TableKey, f32)>, usize)> {
+    let q_refs: Vec<&[f32]> = input.query_vectors.iter().map(Vec::as_slice).collect();
+    let exact_ids = match filter {
         FilterStage::Filtered(state) => match &state.constraint {
-            FilterConstraint::ExactIds(ids) => {
-                let mut allowed: HashSet<u64> = HashSet::with_capacity(ids.len());
-                allowed.extend(ids.iter().copied().map(u64::from));
-                guard.index.search_with_scratch(
+            FilterConstraint::ExactIds(ids) => Some(ids.iter().copied().map(u64::from)),
+            FilterConstraint::Bitmap(_) => None,
+        },
+        FilterStage::Unfiltered => None,
+    };
+    let (ranked, index_len) =
+        ctx.engine
+            .with_multivec_index(ctx.snap, ctx.table_id, input.spec, |index| {
+                let hits = index.search_ranked_with_scratch(
                     &q_refs,
                     input.top_k,
-                    Some(&allowed),
+                    exact_ids,
+                    |doc_id| {
+                        input
+                            .shadowed
+                            .is_none_or(|ids| !ids.contains(&(doc_id as u32)))
+                            && filter.allows_doc_id(doc_id)
+                    },
+                    |doc_id| snapshot_rank_key(ctx.snap, ctx.table_id, doc_id),
                     &mut scratch.multivec,
-                )?
-            }
-            FilterConstraint::Bitmap(bitset) => guard.index.search_filtered_with_scratch(
-                &q_refs,
-                input.top_k,
-                |id| bitset.contains(id as u32),
-                &mut scratch.multivec,
-            )?,
-        },
-        FilterStage::Unfiltered => {
-            guard
-                .index
-                .search_with_scratch(&q_refs, input.top_k, None, &mut scratch.multivec)?
-        }
-    };
-    Ok((hits, guard.index.len()))
+                )?;
+                Ok((hits, index.len()))
+            })?;
+    let hits = ranked
+        .into_iter()
+        .map(|(key, score)| Ok((keys::decode_composite_table_key(&key)?, score)))
+        .collect::<Result<_>>()?;
+    Ok((hits, index_len))
 }

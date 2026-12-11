@@ -1,6 +1,7 @@
 //! Lock-free `ArcSwap`-backed CoW registries and cache-line-padded write-lock shards.
 
 use crate::engine::{
+    branch_search::BranchDeltaCache,
     hybrid::cache::{MultiVectorIndexCache, PayloadIndexCache, SparseIndexCache},
     vector_search,
     vector_tiering::VectorPerfMetricsSnapshot,
@@ -146,6 +147,7 @@ pub(super) struct VectorIndexRegistry {
     payload_indexes: PayloadIndexCache,
     sparse_indexes: SparseIndexCache,
     multivec_indexes: MultiVectorIndexCache,
+    branch_deltas: Arc<BranchDeltaCache>,
     maint_lock: Arc<Mutex<()>>,
     #[cfg(test)]
     payload_rebuilds: Arc<AtomicUsize>,
@@ -162,6 +164,7 @@ impl VectorIndexRegistry {
             payload_indexes: Arc::new(CowMap::new()),
             sparse_indexes: Arc::new(CowMap::new()),
             multivec_indexes: Arc::new(CowMap::new()),
+            branch_deltas: Arc::new(BranchDeltaCache::new()),
             maint_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
             payload_rebuilds: Arc::new(AtomicUsize::new(0)),
@@ -211,6 +214,11 @@ impl VectorIndexRegistry {
     #[inline]
     pub(super) fn multivec_indexes(&self) -> &MultiVectorIndexCache {
         &self.multivec_indexes
+    }
+
+    #[inline]
+    pub(super) fn branch_deltas(&self) -> &Arc<BranchDeltaCache> {
+        &self.branch_deltas
     }
 
     pub(super) fn spfresh_gen_state(
@@ -271,6 +279,7 @@ impl VectorIndexRegistry {
         self.payload_indexes.remove(&table_id);
         self.sparse_indexes.retain(|&(tid, _), _| tid != table_id);
         self.multivec_indexes.retain(|&(tid, _), _| tid != table_id);
+        self.branch_deltas.purge_table(table_id);
     }
 
     pub(super) fn accumulate_microbatch_stats(&self, snap: &mut VectorPerfMetricsSnapshot) {

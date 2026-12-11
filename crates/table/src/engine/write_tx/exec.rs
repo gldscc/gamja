@@ -96,6 +96,12 @@ impl TableEngine {
             });
         }
         let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
+        let _branch_preimage_guard = wtx
+            .snapshot_ref()
+            .is_some_and(|s| {
+                s.may_contain_prefix(branch::keys::PIN) || s.may_contain_prefix(branch::keys::TS)
+            })
+            .then(|| self.vector_registry.branch_deltas().begin_preimage_commit());
         self.stage_main_preimages_if_branched(&mut wtx)?;
         let (hybrid_added, hybrid_removed) = wtx.take_hybrid_extent_delta();
         let (payload_deltas, multivec_deltas) = wtx.take_hybrid_deltas();
@@ -135,6 +141,16 @@ impl TableEngine {
                     wtx.apply_to_store_cow(&self.store, self.write_timeout)
                 } else {
                     wtx.apply_to_store(&self.store, self.write_timeout)
+                        .map_err(|error| {
+                            if matches!(
+                                ctx.kind,
+                                WriteOpKind::BatchWrite | WriteOpKind::TransactWrite
+                            ) {
+                                error
+                            } else {
+                                volume::AppendedPageBudgetExceeded::into_resource_exhausted(error)
+                            }
+                        })
                 }
             })
             .inspect_err(|err| {

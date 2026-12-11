@@ -1,357 +1,525 @@
-//! Branch-isolated Sparse + Dense Hybrid query strategy implementing [`QueryPlan`].
+//! Three-set branch-aware Hybrid (Dense + Sparse BM25/Dot + Payload Filter) search.
 
-use super::{PreparedBranchScan, QueryPlan, RowVisitCtx, matches_payload_pred};
+use super::{
+    BranchSearchBudget, cmp_table_key,
+    delta::{BranchDelta, DeltaCollectReq, DeltaScanPrefix},
+    dense::run_bounded_dense_expansion,
+    hydrate_main_row_optional, matches_payload_pred,
+    sparse::{BranchSparseCtx, resolve_doc_key, run_branch_sparse_leg},
+};
 use crate::{
     engine::{
-        branch_view::TableBranchViewExt,
-        hybrid::codec::{extract_payload_attrs, to_bm25_params, validate_payload_predicate},
+        TableEngine,
+        hybrid_search::{
+            fusion::{FilterConstraint, FilterStage, build_hybrid_plan_info},
+            legs::{
+                DensePrefilterRequest, plan_payload_filter, score_dense_prefilter_exact_for_ids,
+            },
+            with_hybrid_scratch,
+        },
+        vector_search::DenseHybridQuery,
     },
     keys,
 };
-use contracts::table::{
-    AttributeValue, ExecutionPath, FusionStrategy, HybridQueryReq, HybridQueryResp,
-    HybridScoredItem, Item, QueryPlanInfo, SparseIndexSpec, SparseMetric, SparseTokenizerMode,
-    TableId, TableKey, TableSchema, VectorIndexSpec,
-};
-use model::{Error, Result};
-use std::collections::HashMap;
-use vector::{
-    DistanceMetricExt, LinearNorm,
-    sparse::{
-        HybridFuseHit, bm25_idf, bm25_tf, coalesce_sparse_terms, coalesce_sparse_terms_in_place,
+use branch::View;
+use contracts::{
+    branch::BranchSelector,
+    table::{
+        FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem, SparseIndexSpec,
+        TableId, TableKey, TableSchema, VectorIndexSpec,
     },
 };
+use model::{Error, Result};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+use vector::{DistanceMetricExt, LinearNorm, sparse::HybridFuseHit};
 use volume::Snapshot;
 
-type ExtractedSparseTerms = (u32, Vec<(u32, f32)>);
+pub(super) fn execute_hybrid_branch_query(
+    engine: &TableEngine,
+    req: &HybridQueryReq,
+    sel: &BranchSelector,
+    budget: BranchSearchBudget,
+) -> Result<HybridQueryResp> {
+    req.validate()?;
+    let (schema, snap) = if req.consistent_read {
+        let schema = engine.get_table_schema(req.table_id)?;
+        engine.bridge.read_fence(req.table_id, None)?;
+        let snap = engine.store.snapshot()?;
+        (schema, snap)
+    } else {
+        let snap = engine.store.snapshot()?;
+        let schema = engine.get_table_schema_from_snap(&snap, req.table_id)?;
+        (schema, snap)
+    };
 
-pub(super) struct HybridPlan;
-
-pub(super) struct HybridPrepared<'a> {
-    req: &'a HybridQueryReq,
-    dense_spec: Option<&'a VectorIndexSpec>,
-    sparse_spec: Option<&'a SparseIndexSpec>,
-}
-
-pub(super) struct HybridState {
-    rows: Vec<(TableKey, Item)>,
-    matched_indices: Vec<usize>,
-}
-
-impl QueryPlan for HybridPlan {
-    type Request = HybridQueryReq;
-    type Response = HybridQueryResp;
-    type Prepared<'a> = HybridPrepared<'a>;
-    type State = HybridState;
-
-    fn validate_req(req: &HybridQueryReq) -> Result<()> {
-        req.validate()
+    let dense_spec = req
+        .dense_index
+        .as_deref()
+        .map(|name| find_vidx(&schema, name))
+        .transpose()?;
+    if let (Some(vidx), Some(vec)) = (dense_spec, &req.dense_vector)
+        && vec.len() != vidx.dimension as usize
+    {
+        return Err(Error::InvalidArgument(
+            "dense query vector dimension mismatches vector index".into(),
+        ));
     }
+    let sparse_spec = req
+        .sparse_index
+        .as_deref()
+        .map(|name| find_sidx(&schema, name))
+        .transpose()?;
 
-    fn table_id(req: &HybridQueryReq) -> TableId {
-        req.table_id
-    }
-
-    fn consistent_read(req: &HybridQueryReq) -> bool {
-        req.consistent_read
-    }
-
-    fn prepare<'a>(
-        &self,
-        _snap: &Snapshot,
-        schema: &'a TableSchema,
-        req: &'a HybridQueryReq,
-    ) -> Result<PreparedBranchScan<Self::Prepared<'a>, Self::State>> {
-        let dense_spec =
-            req.dense_index
-                .as_deref()
-                .map(|name| {
-                    schema.vector_indexes.iter().find(|v| v.name == name).ok_or(
-                        Error::InvalidArgument("vector index not found in table".into()),
-                    )
-                })
-                .transpose()?;
-        if let (Some(vidx), Some(vec)) = (dense_spec, &req.dense_vector)
-            && vec.len() != vidx.dimension as usize
-        {
-            return Err(Error::InvalidArgument(
-                "dense query vector dimension mismatches vector index".into(),
-            ));
-        }
-        let sparse_spec =
-            req.sparse_index
-                .as_deref()
-                .map(|name| {
-                    schema.sparse_indexes.iter().find(|s| s.name == name).ok_or(
-                        Error::InvalidArgument("sparse index not found in table".into()),
-                    )
-                })
-                .transpose()?;
-        if let Some(p) = req.payload_filter.as_ref() {
-            validate_payload_predicate(p, schema)?;
-        }
-        let row_pfx = keys::row_prefix(req.table_id)?;
-        let row_end = keys::prefix_end(&row_pfx);
-        Ok(PreparedBranchScan {
-            scan_start: row_pfx,
-            scan_end: row_end,
-            prepared: HybridPrepared {
-                req,
-                dense_spec,
-                sparse_spec,
+    let row_pfx = keys::row_prefix(req.table_id)?;
+    let row_end = keys::prefix_end(&row_pfx);
+    let view = View::open(&snap, sel)?;
+    let delta = engine
+        .vector_registry
+        .branch_deltas()
+        .get_or_collect(DeltaCollectReq {
+            snap: &snap,
+            slab: engine.slab_port().as_ref(),
+            view: &view,
+            table_id: req.table_id,
+            prefix: DeltaScanPrefix {
+                start: &row_pfx,
+                end: row_end.as_deref(),
             },
-            state: HybridState {
-                rows: Vec::new(),
-                matched_indices: Vec::new(),
-            },
-        })
-    }
+            budget,
+            store: &engine.store,
+        })?;
 
-    fn visit_row(
-        &self,
-        row: RowVisitCtx<'_>,
-        prepared: &Self::Prepared<'_>,
-        state: &mut Self::State,
-    ) -> Result<()> {
-        let item = row.view.decode_row(row.snap, row.slab, row.raw_val)?;
-        let idx = state.rows.len();
-        let matched = match prepared.req.payload_filter.as_ref() {
-            Some(pred) => {
-                let attrs = extract_payload_attrs(&item, row.schema)?;
-                matches_payload_pred(&attrs, pred)
-            }
-            None => true,
+    let dense_vec = req.dense_vector.as_deref();
+    let dense_active = dense_spec.is_some() && dense_vec.is_some();
+    let sparse_active =
+        sparse_spec.is_some() && (req.text_query.is_some() || req.sparse_vector.is_some());
+    let leg_k = req
+        .top_k
+        .saturating_mul(4)
+        .clamp(64, contracts::table::MAX_VECTOR_TOP_K);
+    let oversample = req
+        .ef_search
+        .map(|ef| (ef / req.top_k.max(1)).max(4))
+        .unwrap_or(4);
+
+    with_hybrid_scratch(|scratch| {
+        let filter_stage = match &req.payload_filter {
+            Some(predicate) => plan_payload_filter(engine, &snap, &schema, predicate)?,
+            None => FilterStage::Unfiltered,
         };
-        state.rows.push((row.key, item));
-        if matched {
-            state.matched_indices.push(idx);
-        }
-        Ok(())
-    }
 
-    fn finish(
-        self,
-        _schema: &TableSchema,
-        prepared: Self::Prepared<'_>,
-        state: Self::State,
-    ) -> Result<HybridQueryResp> {
-        let req = prepared.req;
-        let dense_active = prepared.dense_spec.is_some() && req.dense_vector.is_some();
-        let sparse_active = prepared.sparse_spec.is_some()
-            && (req.text_query.is_some() || req.sparse_vector.is_some());
-        let leg_k = req.top_k.saturating_mul(2).clamp(req.top_k, 1024);
+        let delta_payload_mask =
+            build_delta_payload_mask(&delta, &schema, req.payload_filter.as_ref())?;
+        let need_doc_ids = sparse_active || filter_stage.is_filtered();
+        let shadowed_doc_ids = if need_doc_ids {
+            Some(delta.shadowed_doc_ids(&snap, req.table_id)?)
+        } else {
+            None
+        };
 
-        let mut dense_hits: Vec<(u64, f32)> = Vec::new();
-        if let (Some(vidx), Some(qvec)) = (prepared.dense_spec, req.dense_vector.as_deref()) {
-            let metric = vidx.metric;
-            for &idx in &state.matched_indices {
-                let (_, item) = &state.rows[idx];
-                if let Some(AttributeValue::V(v)) = item.get(&vidx.vector_attr)
-                    && v.len() == vidx.dimension as usize
-                {
-                    dense_hits.push((idx as u64, metric.distance(qvec, v)));
-                }
-            }
-            dense_hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-            dense_hits.truncate(leg_k);
-        }
-
-        let sparse_hits = match prepared.sparse_spec {
-            Some(s_spec) if sparse_active => score_branch_sparse(
-                s_spec,
-                &state.rows,
-                &state.matched_indices,
-                req.text_query.as_deref(),
-                req.sparse_vector.as_deref(),
-                leg_k,
+        let dense_hits = match (dense_spec, dense_vec) {
+            (Some(vidx), Some(qvec)) => run_branch_dense_leg(
+                BranchDenseCtx {
+                    engine,
+                    snap: &snap,
+                    table_id: req.table_id,
+                    vidx,
+                    query: qvec,
+                    leg_k,
+                    nprobe: req.nprobe,
+                    oversample,
+                    filter_stage: &filter_stage,
+                    delta: &delta,
+                    delta_mask: delta_payload_mask.as_deref(),
+                    shadowed_doc_ids: shadowed_doc_ids.as_deref(),
+                },
+                &mut scratch.vec_buf,
             )?,
             _ => Vec::new(),
         };
 
-        let fused = fuse_branch_results(
+        let sparse_hits = match sparse_spec {
+            Some(s_spec) if sparse_active => {
+                let s_doc_ids = shadowed_doc_ids
+                    .as_deref()
+                    .ok_or_else(|| Error::corruption("missing shadowed doc ids for sparse leg"))?;
+                run_branch_sparse_leg(
+                    BranchSparseCtx {
+                        engine,
+                        snap: &snap,
+                        table_id: req.table_id,
+                        spec: s_spec,
+                        text_query: req.text_query.as_deref(),
+                        sparse_vector: req.sparse_vector.as_deref(),
+                        leg_k,
+                        filter_stage: &filter_stage,
+                        delta: &delta,
+                        delta_mask: delta_payload_mask.as_deref(),
+                        shadowed_doc_ids: s_doc_ids,
+                    },
+                    scratch,
+                )?
+            }
+            _ => Vec::new(),
+        };
+
+        let cand_count = dense_hits.len().max(sparse_hits.len());
+        let plan = build_hybrid_plan_info(
             dense_active,
             sparse_active,
-            &dense_hits,
-            &sparse_hits,
             req.fusion,
-            req.top_k,
+            &filter_stage,
+            cand_count,
         );
-        let items = fused
-            .into_iter()
-            .filter_map(|hit| {
-                let (key, item) = state.rows.get(hit.id as usize)?;
-                Some(HybridScoredItem {
-                    key: key.clone(),
-                    item: req.include_item.then(|| item.clone()),
-                    score: hit.score,
-                    dense_rank: hit.dense_rank,
-                    sparse_rank: hit.sparse_rank,
-                })
-            })
-            .collect();
-
-        let execution_path = match (dense_active, sparse_active, req.fusion) {
-            (true, true, FusionStrategy::Rrf { .. }) => ExecutionPath::HybridRrf,
-            (true, true, FusionStrategy::WeightedLinear { .. }) => ExecutionPath::HybridLinear,
-            (true, false, _) => ExecutionPath::DenseOnly,
-            (false, true, _) => ExecutionPath::SparseWand,
-            (false, false, _) => ExecutionPath::DenseOnly,
-        };
-        let plan = req.explain.then_some(QueryPlanInfo {
-            execution_path,
-            estimated_candidates: state.matched_indices.len() as u64,
-            selectivity_bps: if state.rows.is_empty() {
-                10_000
-            } else {
-                ((state.matched_indices.len() * 10_000) / state.rows.len()).min(10_000) as u16
-            },
-        });
-        Ok(HybridQueryResp { items, plan })
-    }
+        let items = fuse_and_materialize_branch_hybrid(BranchFuseCtx {
+            engine,
+            snap: &snap,
+            req,
+            delta: &delta,
+            dense_active,
+            sparse_active,
+            dense_hits: &dense_hits,
+            sparse_hits: &sparse_hits,
+        })?;
+        engine.record_vector_query(req.table_id);
+        Ok(HybridQueryResp {
+            items,
+            plan: req.explain.then_some(plan),
+        })
+    })
 }
 
-fn score_branch_sparse(
-    spec: &SparseIndexSpec,
-    all_rows: &[(TableKey, Item)],
-    matched_indices: &[usize],
-    text_query: Option<&str>,
-    sparse_vector: Option<&[(u32, f32)]>,
+struct BranchDenseCtx<'a> {
+    engine: &'a TableEngine,
+    snap: &'a Snapshot,
+    table_id: TableId,
+    vidx: &'a VectorIndexSpec,
+    query: &'a [f32],
     leg_k: usize,
-) -> Result<Vec<(u64, f32)>> {
-    let mut q_terms = Vec::new();
-    if let Some(text) = text_query {
-        for (tid, qtf) in vector::tokenize_unicode_cjk(text) {
-            q_terms.push((tid, qtf as f32));
-        }
-    }
-    if let Some(sv) = sparse_vector {
-        q_terms.extend_from_slice(sv);
-    }
-    coalesce_sparse_terms_in_place(&mut q_terms)?;
-    if q_terms.is_empty() {
-        return Ok(Vec::new());
-    }
+    nprobe: Option<usize>,
+    oversample: usize,
+    filter_stage: &'a FilterStage,
+    delta: &'a BranchDelta,
+    delta_mask: Option<&'a [bool]>,
+    shadowed_doc_ids: Option<&'a HashSet<u32>>,
+}
 
-    let mut total_dl = 0u64;
-    let mut doc_count = 0u64;
-    let mut df_map: HashMap<u32, u64> = HashMap::new();
-    for (_, item) in all_rows {
-        if let Some((dl, terms)) = extract_item_sparse(spec, item)? {
-            doc_count += 1;
-            total_dl = total_dl.saturating_add(u64::from(dl));
-            for (tid, _) in terms {
-                *df_map.entry(tid).or_insert(0) += 1;
-            }
-        }
-    }
-    if doc_count == 0 {
-        return Ok(Vec::new());
-    }
-    let avg_dl = (total_dl as f64 / doc_count as f64).max(1.0) as f32;
-    let params = to_bm25_params(spec.metric)?;
+fn run_branch_dense_leg(
+    ctx: BranchDenseCtx<'_>,
+    vec_buf: &mut Vec<f32>,
+) -> Result<Vec<(TableKey, f32)>> {
+    let mut combined: Vec<(TableKey, f32)> = Vec::with_capacity(ctx.leg_k);
 
-    let mut scored: Vec<(u64, f32)> = Vec::new();
-    for &idx in matched_indices {
-        let (_, item) = &all_rows[idx];
-        let Some((dl, terms)) = extract_item_sparse(spec, item)? else {
-            continue;
-        };
-        let mut score = 0.0f32;
-        for &(q_tid, q_w) in &q_terms {
-            if let Some(&(_, tf)) = terms.iter().find(|&&(tid, _)| tid == q_tid) {
-                score += match spec.metric {
-                    SparseMetric::Bm25 { .. } => {
-                        let df = df_map.get(&q_tid).copied().unwrap_or(0);
-                        q_w * bm25_idf(df, doc_count) * bm25_tf(tf, dl as f32, avg_dl, params)
+    // Set 1: Main dense candidates.
+    if !ctx.filter_stage.is_empty_exact() {
+        match ctx.filter_stage {
+            FilterStage::Filtered(state) => match &state.constraint {
+                FilterConstraint::ExactIds(matched_ids) => {
+                    let s_ids = ctx.shadowed_doc_ids;
+                    let filtered_ids: Vec<u32> = matched_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| s_ids.is_none_or(|set| !set.contains(id)))
+                        .collect();
+                    if !filtered_ids.is_empty() {
+                        let main_hits = score_dense_prefilter_exact_for_ids(
+                            ctx.engine,
+                            ctx.snap,
+                            DensePrefilterRequest {
+                                table_id: ctx.table_id,
+                                vidx: ctx.vidx,
+                                query: ctx.query,
+                                matched_ids: &filtered_ids,
+                                p_cache: &state.cache,
+                                cap: ctx.leg_k,
+                            },
+                            vec_buf,
+                        )?;
+                        for (doc_id, dist) in main_hits {
+                            if let Some(key) = resolve_doc_key(
+                                ctx.snap,
+                                ctx.table_id,
+                                doc_id as u32,
+                                Some(&state.cache),
+                            )? && !ctx.delta.shadowed.contains(&key)
+                            {
+                                combined.push((key, dist));
+                            }
+                        }
                     }
-                    SparseMetric::DotProduct => q_w * tf,
-                };
+                }
+                FilterConstraint::Bitmap(bitset) => {
+                    let (main_cands, _) =
+                        run_bounded_dense_expansion(ctx.leg_k, &ctx.delta.shadowed, |request_k| {
+                            ctx.engine.search_dense_for_hybrid_with_counts(
+                                ctx.snap,
+                                DenseHybridQuery {
+                                    table_id: ctx.table_id,
+                                    vidx: ctx.vidx,
+                                    query: ctx.query,
+                                    top_k: request_k,
+                                    nprobe: ctx.nprobe,
+                                    oversample: ctx.oversample,
+                                    bitset: Some(Arc::clone(bitset)),
+                                },
+                            )
+                        })?;
+                    for (dist, key) in main_cands {
+                        combined.push((key, dist));
+                    }
+                }
+            },
+            FilterStage::Unfiltered => {
+                let (main_cands, _) =
+                    run_bounded_dense_expansion(ctx.leg_k, &ctx.delta.shadowed, |request_k| {
+                        ctx.engine.search_dense_for_hybrid_with_counts(
+                            ctx.snap,
+                            DenseHybridQuery {
+                                table_id: ctx.table_id,
+                                vidx: ctx.vidx,
+                                query: ctx.query,
+                                top_k: request_k,
+                                nprobe: ctx.nprobe,
+                                oversample: ctx.oversample,
+                                bitset: None,
+                            },
+                        )
+                    })?;
+                for (dist, key) in main_cands {
+                    combined.push((key, dist));
+                }
             }
         }
-        if score > 0.0 {
-            scored.push((idx as u64, score));
-        }
     }
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    scored.truncate(leg_k);
-    Ok(scored)
+
+    // Set 2 + Set 3: Exact SIMD scoring of changed rows passing payload filter.
+    if !ctx.delta.live_rows.is_empty() && ctx.leg_k > 0 {
+        let matrix = ctx.delta.dense_matrix(ctx.vidx);
+        let metric = ctx.vidx.metric;
+        let mut heap: std::collections::BinaryHeap<super::TopKEntry<false>> =
+            std::collections::BinaryHeap::with_capacity(ctx.leg_k.min(1024));
+        for (key, dist) in combined.drain(..) {
+            super::push_top_k(&mut heap, ctx.leg_k, dist, key, || None);
+        }
+        for (&live_idx, vec_slice) in matrix
+            .live_indices
+            .iter()
+            .zip(matrix.vectors.chunks_exact(matrix.dim))
+        {
+            if ctx.delta_mask.is_some_and(|m| !m[live_idx]) {
+                continue;
+            }
+            let dist = metric.distance(ctx.query, vec_slice);
+            if heap.len() == ctx.leg_k
+                && heap
+                    .peek()
+                    .is_some_and(|worst| dist.total_cmp(&worst.score).is_gt())
+            {
+                continue;
+            }
+            super::push_top_k(
+                &mut heap,
+                ctx.leg_k,
+                dist,
+                ctx.delta.live_rows[live_idx].key.clone(),
+                || None,
+            );
+        }
+        combined = heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|e| (e.key, e.score))
+            .collect();
+        return Ok(combined);
+    }
+
+    combined.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| cmp_table_key(&a.0, &b.0)));
+    combined.truncate(ctx.leg_k);
+    Ok(combined)
 }
 
-fn extract_item_sparse(
-    spec: &SparseIndexSpec,
-    item: &Item,
-) -> Result<Option<ExtractedSparseTerms>> {
-    let Some(val) = item.get(&spec.attribute) else {
-        return Ok(None);
-    };
-    match (spec.tokenizer, val) {
-        (SparseTokenizerMode::UnicodeWordCjk2Gram, AttributeValue::S(text)) => {
-            let (tf_pairs, total_tokens) = vector::tokenize_for_bm25(text);
-            let terms = tf_pairs
-                .into_iter()
-                .map(|(tid, tf)| (tid, tf as f32))
-                .collect();
-            Ok(Some((total_tokens.max(1), terms)))
-        }
-        (SparseTokenizerMode::PreTokenizedSparse, AttributeValue::SparseVector(sv)) => {
-            let terms = coalesce_sparse_terms(sv.iter().copied())?;
-            let term_len = model::binary::checked_u32_len(terms.len(), "sparse terms")?.max(1);
-            Ok(Some((term_len, terms)))
-        }
-        _ => Err(Error::InvalidArgument(
-            "sparse attribute type does not match SparseIndexSpec tokenizer mode".into(),
-        )),
-    }
-}
-
-fn fuse_branch_results(
+struct BranchFuseCtx<'a> {
+    engine: &'a TableEngine,
+    snap: &'a Snapshot,
+    req: &'a HybridQueryReq,
+    delta: &'a BranchDelta,
     dense_active: bool,
     sparse_active: bool,
-    dense_hits: &[(u64, f32)],
-    sparse_hits: &[(u64, f32)],
-    fusion: FusionStrategy,
-    top_k: usize,
-) -> Vec<HybridFuseHit> {
-    match (dense_active, sparse_active) {
-        (true, true) => match fusion {
-            FusionStrategy::Rrf { k } => {
-                vector::rrf_fuse_detailed(dense_hits, sparse_hits, k, top_k)
-            }
-            FusionStrategy::WeightedLinear {
-                dense_weight,
-                sparse_weight,
-            } => vector::weighted_linear_fuse_with_norm(
-                dense_hits,
-                sparse_hits,
-                dense_weight,
-                sparse_weight,
-                true,
-                LinearNorm::MinMax,
-                top_k,
-            ),
-        },
-        (true, false) => dense_hits
-            .iter()
-            .take(top_k)
-            .enumerate()
-            .map(|(i, &(id, score))| HybridFuseHit {
-                id,
-                score,
-                dense_rank: Some((i as u32).saturating_add(1)),
-                sparse_rank: None,
-            })
-            .collect(),
-        (false, true) => sparse_hits
-            .iter()
-            .take(top_k)
-            .enumerate()
-            .map(|(i, &(id, score))| HybridFuseHit {
-                id,
-                score,
-                dense_rank: None,
-                sparse_rank: Some((i as u32).saturating_add(1)),
-            })
-            .collect(),
-        (false, false) => Vec::new(),
+    dense_hits: &'a [(TableKey, f32)],
+    sparse_hits: &'a [(TableKey, f32)],
+}
+
+fn fuse_and_materialize_branch_hybrid(ctx: BranchFuseCtx<'_>) -> Result<Vec<HybridScoredItem>> {
+    if !ctx.dense_active && !ctx.sparse_active {
+        return Ok(Vec::new());
     }
+    if ctx.dense_active && !ctx.sparse_active {
+        let mut out = Vec::with_capacity(ctx.req.top_k.min(ctx.dense_hits.len()));
+        for (idx, (key, dist)) in ctx.dense_hits.iter().take(ctx.req.top_k).enumerate() {
+            let item = hydrate_branch_item_if_requested(
+                ctx.engine,
+                ctx.snap,
+                ctx.req.table_id,
+                ctx.delta,
+                key,
+                ctx.req.include_item,
+            )?;
+            out.push(HybridScoredItem {
+                key: key.clone(),
+                item,
+                score: *dist,
+                dense_rank: Some((idx as u32).saturating_add(1)),
+                sparse_rank: None,
+            });
+        }
+        return Ok(out);
+    }
+    if !ctx.dense_active && ctx.sparse_active {
+        let mut out = Vec::with_capacity(ctx.req.top_k.min(ctx.sparse_hits.len()));
+        for (idx, (key, score)) in ctx.sparse_hits.iter().take(ctx.req.top_k).enumerate() {
+            let item = hydrate_branch_item_if_requested(
+                ctx.engine,
+                ctx.snap,
+                ctx.req.table_id,
+                ctx.delta,
+                key,
+                ctx.req.include_item,
+            )?;
+            out.push(HybridScoredItem {
+                key: key.clone(),
+                item,
+                score: *score,
+                dense_rank: None,
+                sparse_rank: Some((idx as u32).saturating_add(1)),
+            });
+        }
+        return Ok(out);
+    }
+
+    // Assign ascending TableKey ordinals so vector's fusion tie-breaking (`a.id.cmp(&b.id)`)
+    // is identically deterministic `cmp_table_key` order.
+    let mut keys: Vec<TableKey> = Vec::with_capacity(ctx.dense_hits.len() + ctx.sparse_hits.len());
+    for (k, _) in ctx.dense_hits {
+        keys.push(k.clone());
+    }
+    for (k, _) in ctx.sparse_hits {
+        keys.push(k.clone());
+    }
+    keys.sort_by(cmp_table_key);
+    keys.dedup();
+    let key_to_ord: HashMap<&TableKey, u64> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k, i as u64))
+        .collect();
+
+    let dense_ord: Vec<(u64, f32)> = ctx
+        .dense_hits
+        .iter()
+        .map(|(k, s)| (key_to_ord[k], *s))
+        .collect();
+    let sparse_ord: Vec<(u64, f32)> = ctx
+        .sparse_hits
+        .iter()
+        .map(|(k, s)| (key_to_ord[k], *s))
+        .collect();
+
+    let fused: Vec<HybridFuseHit> = match ctx.req.fusion {
+        FusionStrategy::Rrf { k } => {
+            vector::rrf_fuse_detailed(&dense_ord, &sparse_ord, k, ctx.req.top_k)
+        }
+        FusionStrategy::WeightedLinear {
+            dense_weight,
+            sparse_weight,
+        } => vector::weighted_linear_fuse_with_norm(
+            &dense_ord,
+            &sparse_ord,
+            dense_weight,
+            sparse_weight,
+            true,
+            LinearNorm::MinMax,
+            ctx.req.top_k,
+        ),
+    };
+
+    let mut out = Vec::with_capacity(fused.len());
+    for hit in fused {
+        let key = &keys[hit.id as usize];
+        let item = hydrate_branch_item_if_requested(
+            ctx.engine,
+            ctx.snap,
+            ctx.req.table_id,
+            ctx.delta,
+            key,
+            ctx.req.include_item,
+        )?;
+        out.push(HybridScoredItem {
+            key: key.clone(),
+            item,
+            score: hit.score,
+            dense_rank: hit.dense_rank,
+            sparse_rank: hit.sparse_rank,
+        });
+    }
+    Ok(out)
+}
+
+fn hydrate_branch_item_if_requested(
+    engine: &TableEngine,
+    snap: &Snapshot,
+    table_id: TableId,
+    delta: &BranchDelta,
+    key: &TableKey,
+    include_item: bool,
+) -> Result<Option<contracts::table::Item>> {
+    if !include_item {
+        return Ok(None);
+    }
+    if let Some(item) = delta.live_item_by_key(key) {
+        return Ok(Some(item.clone()));
+    }
+    hydrate_main_row_optional(engine, snap, table_id, key)
+}
+
+fn build_delta_payload_mask(
+    delta: &BranchDelta,
+    schema: &TableSchema,
+    predicate: Option<&contracts::table::PayloadPredicate>,
+) -> Result<Option<Vec<bool>>> {
+    let Some(pred) = predicate else {
+        return Ok(None);
+    };
+    if delta.live_rows.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let attrs = delta.payload_attrs(schema)?;
+    Ok(Some(
+        attrs
+            .iter()
+            .map(|row_attrs| matches_payload_pred(row_attrs, pred))
+            .collect(),
+    ))
+}
+
+fn find_vidx<'a>(schema: &'a TableSchema, name: &str) -> Result<&'a VectorIndexSpec> {
+    schema
+        .vector_indexes
+        .iter()
+        .find(|v| v.name == name)
+        .ok_or(Error::InvalidArgument(
+            "vector index not found in table".into(),
+        ))
+}
+
+fn find_sidx<'a>(schema: &'a TableSchema, name: &str) -> Result<&'a SparseIndexSpec> {
+    schema
+        .sparse_indexes
+        .iter()
+        .find(|s| s.name == name)
+        .ok_or(Error::InvalidArgument(
+            "sparse index not found in table".into(),
+        ))
 }

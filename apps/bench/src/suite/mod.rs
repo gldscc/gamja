@@ -14,6 +14,8 @@ use crate::{Result, metrics::Series, settings::Args};
 use serde::Serialize;
 use std::fs;
 
+pub(crate) use table_concurrent::build_kv_schema;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BenchMetric {
     pub category: &'static str,

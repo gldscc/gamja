@@ -31,6 +31,15 @@ fn main() -> ExitCode {
             println!("{}", settings::USAGE);
             Ok(true)
         }
+        Some(args) if args.vector_bench && args.suite_filter == "branch" => {
+            let report = vector::run_branch(&args)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                vector::human_branch(&report);
+            }
+            Ok(true)
+        }
         Some(args) if args.vector_bench => {
             let report = vector::run(&args)?;
             if args.json {
