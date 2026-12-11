@@ -2,7 +2,7 @@ import { t } from '@/lib/i18n';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { compact, latency, number } from '@/lib/format';
 import { cn } from '@/lib/utils';
-import { formatBucketEdge, msToBucketIndex } from './svgScale';
+import { formatBucketRange, LATENCY_BUCKET_COUNT, msToBucketIndex } from './svgScale';
 
 export function LatencyHistogramSvg({
   histogram,
@@ -14,7 +14,7 @@ export function LatencyHistogramSvg({
   p50Ms: number | null;
   p99Ms: number | null;
 }) {
-  const buckets = Array.from({ length: 64 }, (_, i) => histogram[i] ?? 0);
+  const buckets = Array.from({ length: LATENCY_BUCKET_COUNT }, (_, i) => histogram[i] ?? 0);
   const maxCount = Math.max(1, ...buckets);
   const totalSamples = buckets.reduce((acc, n) => acc + n, 0);
 
@@ -23,11 +23,12 @@ export function LatencyHistogramSvg({
   const padT = 18;
   const padB = 22;
   const plotH = h - padT - padB;
-  const barSlot = w / 64;
+  const barSlot = w / LATENCY_BUCKET_COUNT;
+  const bucketX = (index: number) => (index + 0.5) * barSlot;
 
-  const p50X = p50Ms !== null ? msToBucketIndex(p50Ms) * barSlot + barSlot / 2 : null;
+  const p50X = p50Ms !== null ? bucketX(msToBucketIndex(p50Ms)) : null;
   const p99Idx = p99Ms !== null ? msToBucketIndex(p99Ms) : null;
-  const p99X = p99Idx !== null ? p99Idx * barSlot + barSlot / 2 : null;
+  const p99X = p99Idx !== null ? bucketX(p99Idx) : null;
 
   return (
     <div className="space-y-2.5">
@@ -43,7 +44,7 @@ export function LatencyHistogramSvg({
           </span>
         </div>
         <span className="tabular-nums text-muted">
-          {compact(totalSamples)} samples / 64 buckets
+          {compact(totalSamples)} samples / {LATENCY_BUCKET_COUNT} buckets
         </span>
       </div>
 
@@ -81,8 +82,7 @@ export function LatencyHistogramSvg({
                   <div>
                     {t('telemetry.bucket_range', {
                       idx,
-                      from: formatBucketEdge(idx),
-                      to: formatBucketEdge(idx + 1),
+                      ...formatBucketRange(idx),
                     })}
                   </div>
                   <div>{t('telemetry.ops_count', { n: number(count) })}</div>
@@ -133,14 +133,14 @@ export function LatencyHistogramSvg({
           </>
         )}
 
-        <text x="2" y={h - 5} className="fill-subtle tabular-nums text-2xs">
+        <text x={bucketX(msToBucketIndex(0.000001))} y={h - 5} className="fill-subtle tabular-nums text-2xs">
           1ns
         </text>
-        <text x={w / 2} y={h - 5} textAnchor="middle" className="fill-subtle tabular-nums text-2xs">
+        <text x={bucketX(msToBucketIndex(1))} y={h - 5} textAnchor="middle" className="fill-subtle tabular-nums text-2xs">
           1ms
         </text>
         <text x={w - 2} y={h - 5} textAnchor="end" className="fill-subtle font-code text-2xs">
-          64-bucket log2(ns)
+          {LATENCY_BUCKET_COUNT}-bucket log2(ns)
         </text>
       </svg>
     </div>
