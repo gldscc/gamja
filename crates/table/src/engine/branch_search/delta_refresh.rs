@@ -65,7 +65,7 @@ pub(super) fn advance_cached(
     let overlay_gens = existing.overlay_gens.clone();
 
     let (raw_touched, stats) = scan_incremental_drift(req, base_gen, &existing)?;
-    let incremental_safe = cache.is_incremental_safe(snap_gen, req.current_store_gen);
+    let incremental_safe = cache.is_incremental_safe(req)?;
 
     if raw_touched.is_empty() {
         drop(existing);

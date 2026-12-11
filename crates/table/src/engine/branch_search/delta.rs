@@ -34,7 +34,7 @@ use std::{
     },
 };
 use vector::sparse::coalesce_sparse_terms;
-use volume::Snapshot;
+use volume::{Snapshot, Store};
 
 const MAX_CACHED_BRANCH_DELTAS: usize = 16;
 
@@ -63,7 +63,7 @@ pub(crate) struct DeltaCollectReq<'a> {
     pub(crate) table_id: TableId,
     pub(crate) prefix: DeltaScanPrefix<'a>,
     pub(crate) budget: BranchSearchBudget,
-    pub(crate) current_store_gen: u64,
+    pub(crate) store: &'a Store,
 }
 
 type RowPayloadAttrs = Vec<(String, PayloadValue)>;
@@ -109,8 +109,11 @@ impl BranchDeltaCache {
         BranchPreimageCommitGuard { cache: self }
     }
 
-    pub(super) fn is_incremental_safe(&self, snap_gen: u64, current_store_gen: u64) -> bool {
-        self.inflight_preimage_commits.load(Ordering::SeqCst) == 0 && current_store_gen == snap_gen
+    pub(super) fn is_incremental_safe(&self, req: DeltaCollectReq<'_>) -> Result<bool> {
+        // Read the live generation after checking the guard. A writer could have committed
+        // a change tagged at or below the snapshot generation just before dropping its guard.
+        Ok(self.inflight_preimage_commits.load(Ordering::SeqCst) == 0
+            && req.store.generation()? == req.snap.generation())
     }
 
     pub(crate) fn get_or_collect(&self, req: DeltaCollectReq<'_>) -> Result<Arc<BranchDelta>> {
@@ -146,7 +149,7 @@ impl BranchDeltaCache {
         overlay_gens: Vec<u64>,
     ) -> Result<Arc<BranchDelta>> {
         let snap_gen = req.snap.generation();
-        let incremental_safe = self.is_incremental_safe(snap_gen, req.current_store_gen);
+        let incremental_safe = self.is_incremental_safe(req)?;
         let collected = Arc::new(BranchDelta::collect(req, overlay_gens, incremental_safe)?);
         let mut cache = self.inner.write();
         if let Some(existing) = cache.get(key).cloned()

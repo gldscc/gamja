@@ -32,6 +32,10 @@ use vector::{
 };
 use volume::{Store, device::Group};
 
+pub use branch::human as human_branch;
+
+const HYBRID_TABLE_ID: TableId = TableId(101);
+
 #[derive(Serialize)]
 pub struct DenseReport {
     pub engine: &'static str,
@@ -552,14 +556,18 @@ fn run_multivec_variant(
     })
 }
 
-pub fn run(args: &Args) -> Result<VectorBenchReport> {
+fn open_vector_engine(args: &Args) -> Result<(Arc<Store>, Arc<TableEngine>)> {
     args.settings.validate()?;
     fs::create_dir(&args.directory)?;
     let store_dir = args.directory.join("store");
     fs::create_dir(&store_dir)?;
 
     let group = Group::create_image(store_dir.join("vector.img"), args.settings.capacity_bytes)?;
-    let mut limits = args.settings.native_limits()?;
+    let mut limits = volume::Limits::for_memory_budget(512 << 20)?;
+    // Setup compacts the full fixture while branch pins retain history for each index write.
+    limits.max_write_operations = 128 * 1024;
+    limits.max_transfer_bytes = 4 << 20;
+    limits.cache_bytes = args.settings.metadata_cache_bytes;
     limits.max_read_views = limits.max_read_views.max(64);
     let store = Arc::new(Store::new(group, limits)?);
     let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
@@ -567,8 +575,27 @@ pub fn run(args: &Args) -> Result<VectorBenchReport> {
         Some(Arc::clone(&store)),
     )?);
     let engine = Arc::new(TableEngine::new(Arc::clone(&store), slab));
+    Ok((store, engine))
+}
 
-    let tid_hybrid = TableId(101);
+pub fn run_branch(args: &Args) -> Result<BranchVectorReport> {
+    let (store, engine) = open_vector_engine(args)?;
+    engine.create_table(&build_hybrid_schema(HYBRID_TABLE_ID))?;
+    let num_queries = args.settings.iterations.clamp(20, 500);
+    let corpus = generate_dense_corpus(args.settings.seed, num_queries);
+    populate_dense_table(&engine, HYBRID_TABLE_ID, &corpus)?;
+    bench_branch_vector_search(
+        &store,
+        &engine,
+        HYBRID_TABLE_ID,
+        &corpus,
+        args.settings.seed,
+    )
+}
+
+pub fn run(args: &Args) -> Result<VectorBenchReport> {
+    let (store, engine) = open_vector_engine(args)?;
+    let tid_hybrid = HYBRID_TABLE_ID;
     let tid_mv = TableId(102);
     engine.create_table(&build_hybrid_schema(tid_hybrid))?;
     engine.create_table(&build_multivec_schema(tid_mv))?;

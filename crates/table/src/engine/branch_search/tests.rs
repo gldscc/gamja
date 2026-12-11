@@ -2024,7 +2024,7 @@ fn branch_drift_discovery_is_o_changed_under_large_retained_history() {
                 end: row_end.as_deref(),
             },
             budget: BranchSearchBudget::default(),
-            current_store_gen: store.generation().unwrap(),
+            store: &store,
         })
         .unwrap();
     assert_eq!(delta0.exact_rows, 0);
@@ -2072,7 +2072,7 @@ fn branch_drift_discovery_is_o_changed_under_large_retained_history() {
                 end: row_end.as_deref(),
             },
             budget: BranchSearchBudget::default(),
-            current_store_gen: store.generation().unwrap(),
+            store: &store,
         })
         .unwrap();
     assert_eq!(delta_inc.exact_rows, changed_ids.len());
@@ -2100,7 +2100,7 @@ fn branch_drift_discovery_is_o_changed_under_large_retained_history() {
                 end: row_end.as_deref(),
             },
             budget: BranchSearchBudget::default(),
-            current_store_gen: store.generation().unwrap(),
+            store: &store,
         })
         .unwrap();
     assert_eq!(delta_cold.exact_rows, changed_ids.len());
@@ -2109,6 +2109,109 @@ fn branch_drift_discovery_is_o_changed_under_large_retained_history() {
     for &doc_id in &changed_ids {
         assert!(delta_cold.shadowed.contains(&doc_key(doc_id)));
     }
+}
+
+#[test]
+fn branch_delta_rejects_watermark_when_staged_change_commits_after_snapshot() {
+    struct CaptureOnCommit {
+        unrelated: TableEngine,
+        pending: parking_lot::Mutex<Option<PutItemReq>>,
+        captured: parking_lot::Mutex<Option<volume::Snapshot>>,
+    }
+
+    impl crate::engine::KvDurabilityPort for CaptureOnCommit {
+        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
+            if let Some(tick) = self.pending.lock().take() {
+                self.unrelated.put_item(&tick)?;
+                *self.captured.lock() = Some(self.unrelated.store.snapshot()?);
+            }
+            Ok(false)
+        }
+    }
+
+    let (_dir, store) = temp_store("late-drift-watermark", 64 << 20).unwrap();
+    let bridge = Arc::new(CaptureOnCommit {
+        unrelated: TableEngine::new_for_test(Arc::clone(&store)),
+        pending: parking_lot::Mutex::new(None),
+        captured: parking_lot::Mutex::new(None),
+    });
+    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
+    let tid = TableId(913);
+    let schema = make_schema(tid, 4, 4, 4);
+    engine.create_table(&schema).unwrap();
+    let other = simple_schema(TableId(914), "watermark_tick", "pk", false);
+    bridge.unrelated.create_table(&other).unwrap();
+    let original = make_item(
+        1,
+        vec![1.0, 0.0, 0.0, 0.0],
+        "branch base".into(),
+        "original",
+        vec![vec![1.0, 0.0, 0.0, 0.0]],
+    );
+    crate::test_support::put(&engine, tid, original.clone()).unwrap();
+    create_branch_meta(&store, "dev", None, &schema.name, None, 1_000);
+    let sel = branch_selector("dev");
+    let query = VectorQueryReq {
+        include_vector: true,
+        ..crate::test_support::vec_req(tid, "dense_idx", vec![1.0, 0.0, 0.0, 0.0], 1)
+    };
+    let initial = engine.vector_query_selector(&query, Some(&sel)).unwrap();
+    let base_gen = store.generation().unwrap();
+    assert_eq!(initial.hits[0].item.as_ref(), Some(&original));
+
+    // The bridge runs after staging the change at G. The unrelated write advances the
+    // store to G and the query captures that snapshot while the guard is still held.
+    *bridge.pending.lock() = Some(PutItemReq {
+        table_id: other.id,
+        item: BTreeMap::from([("pk".into(), AttributeValue::S("tick".into()))]),
+        condition: None,
+        return_values: ReturnValues::None,
+    });
+    let replacement = make_item(
+        1,
+        vec![0.0, 1.0, 0.0, 0.0],
+        "updated main".into(),
+        "replacement",
+        vec![vec![0.0, 1.0, 0.0, 0.0]],
+    );
+    crate::test_support::put(&engine, tid, replacement).unwrap();
+
+    // The first writer has now committed at G+1 and dropped its guard. The branch
+    // lookup at G still sees no drift, so it must never publish G as a safe watermark.
+    let captured = bridge.captured.lock().take().unwrap();
+    assert_eq!(captured.generation(), base_gen + 1);
+    let committed = store.snapshot().unwrap();
+    assert_eq!(committed.generation(), captured.generation() + 1);
+    let row_pfx = crate::keys::row_prefix(tid).unwrap();
+    let changes = branch::changed_since(&committed, Some(&row_pfx), base_gen, None, 2).unwrap();
+    assert_eq!(changes.keys.len(), 1);
+    assert_eq!(changes.keys[0].generation, captured.generation());
+
+    let row_end = crate::keys::prefix_end(&row_pfx);
+    let at_capture = engine
+        .vector_registry
+        .branch_deltas()
+        .get_or_collect(DeltaCollectReq {
+            snap: &captured,
+            slab: engine.slab_port().as_ref(),
+            view: &View::open(&captured, &sel).unwrap(),
+            table_id: tid,
+            prefix: DeltaScanPrefix {
+                start: &row_pfx,
+                end: row_end.as_deref(),
+            },
+            budget: BranchSearchBudget::default(),
+            store: &store,
+        })
+        .unwrap();
+    assert_eq!(at_capture.exact_rows, 0);
+    drop(at_capture);
+
+    let warmed = engine.vector_query_selector(&query, Some(&sel)).unwrap();
+    engine.vector_registry.purge_table(tid);
+    let cold = engine.vector_query_selector(&query, Some(&sel)).unwrap();
+    assert_eq!(warmed.hits, cold.hits);
+    assert_eq!(warmed.hits, initial.hits);
 }
 
 #[test]

@@ -103,7 +103,7 @@ pub(crate) fn compute_branch_bm25_stats_for_terms(
                 end: row_end.as_deref(),
             },
             budget,
-            current_store_gen: engine.store.generation()?,
+            store: &engine.store,
         })?;
     let shadowed_doc_ids = delta.shadowed_doc_ids(snap, table_id)?;
     let sparse_delta = delta.sparse_delta(snap, table_id, spec, &shadowed_doc_ids)?;

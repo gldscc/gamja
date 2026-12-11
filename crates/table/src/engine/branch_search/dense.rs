@@ -102,7 +102,6 @@ pub(super) fn execute_dense_branch_query(
     };
 
     let view = View::open(&snap, sel)?;
-    let current_store_gen = engine.store.generation()?;
     let delta = engine
         .vector_registry
         .branch_deltas()
@@ -116,7 +115,7 @@ pub(super) fn execute_dense_branch_query(
                 end: scan_end.as_deref(),
             },
             budget,
-            current_store_gen,
+            store: &engine.store,
         })?;
 
     let filter_multiplier = if filter.is_some() { 16 } else { 1 };

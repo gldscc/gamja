@@ -13,8 +13,8 @@ use contracts::{
     table::{
         AttributeType, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
         DeleteItemReq, FusionStrategy, HybridQueryReq, Item, KeyAttribute, KeyScalar, KeySchema,
-        PutItemReq, ReturnValues, TableBranchContext, TableId, TableKey, TablePort, TableSchema,
-        VectorQueryReq, VectorSearchPort,
+        MAX_BATCH_WRITE_ITEMS, PutItemReq, ReturnValues, TableBranchContext, TableId, TableKey,
+        TablePort, TableSchema, VectorQueryReq, VectorSearchPort,
     },
 };
 use serde::Serialize;
@@ -95,11 +95,14 @@ fn make_doc_item(id: usize, vec: Vec<f32>, body: &str, tier: &str) -> Item {
 }
 
 fn write_main_batches(engine: &TableEngine, tid: TableId, items: &[Item]) -> Result<()> {
-    for chunk in items.chunks(50) {
+    for chunk in items.chunks(MAX_BATCH_WRITE_ITEMS) {
         let ops = chunk.iter().cloned().map(BatchWriteOp::Put).collect();
-        engine.batch_write(&BatchWriteReq {
+        let result = engine.batch_write(&BatchWriteReq {
             tables: vec![BatchWriteTableOps { table_id: tid, ops }],
         })?;
+        if !result.unprocessed.is_empty() {
+            return Err("branch benchmark corpus batch was not fully written".into());
+        }
     }
     Ok(())
 }
@@ -191,8 +194,11 @@ pub fn bench_branch_vector_search(
             )
         })
         .collect();
-    write_main_batches(engine, tid, &extra_docs)?;
-    SpfreshMaintainer::new(engine).maintain_once(tid, "dense_idx")?;
+    write_main_batches(engine, tid, &extra_docs)
+        .map_err(|err| format!("expand main corpus: {err}"))?;
+    SpfreshMaintainer::new(engine)
+        .maintain_once(tid, "dense_idx")
+        .map_err(|err| format!("compact expanded corpus: {err}"))?;
 
     // 2) Pin an older branch and accumulate RETAINED_HISTORY_ROWS main mutations so a large
     //    history log stays retained throughout all benchmark queries.
@@ -207,8 +213,11 @@ pub fn bench_branch_vector_search(
             )
         })
         .collect();
-    write_main_batches(engine, tid, &retained_updates)?;
-    SpfreshMaintainer::new(engine).maintain_once(tid, "dense_idx")?;
+    write_main_batches(engine, tid, &retained_updates)
+        .map_err(|err| format!("write retained history: {err}"))?;
+    SpfreshMaintainer::new(engine)
+        .maintain_once(tid, "dense_idx")
+        .map_err(|err| format!("compact retained-history writes: {err}"))?;
 
     // 3) Create zero-drift branch after retained history; verify O(changed) under changing snapshots.
     let zero_bid = create_bench_branch(store, "bench-zero-drift", "ann_hybrid")?;
@@ -242,8 +251,8 @@ pub fn bench_branch_vector_search(
             ..warm_dense.clone()
         };
         let t0 = Instant::now();
-        let ok = engine.vector_query_selector(&req, Some(&zero_sel)).is_ok();
-        zero_d_series.push(nanos(t0), 0, ok);
+        engine.vector_query_selector(&req, Some(&zero_sel))?;
+        zero_d_series.push(nanos(t0), 0, true);
     }
     let zero_drift_dense_latency = summarize_series(zero_d_series, nanos(zero_d_wall));
 
@@ -285,8 +294,11 @@ pub fn bench_branch_vector_search(
             )
         })
         .collect();
-    write_main_batches(engine, tid, &drift_items)?;
-    SpfreshMaintainer::new(engine).maintain_once(tid, "dense_idx")?;
+    write_main_batches(engine, tid, &drift_items)
+        .map_err(|err| format!("write main drift: {err}"))?;
+    SpfreshMaintainer::new(engine)
+        .maintain_once(tid, "dense_idx")
+        .map_err(|err| format!("compact main drift: {err}"))?;
 
     let _ = engine.vector_query(&warm_dense)?;
     let _ = engine.vector_query_selector(&warm_dense, Some(&sel))?;
@@ -301,8 +313,8 @@ pub fn bench_branch_vector_search(
             ..warm_dense.clone()
         };
         let t0 = Instant::now();
-        let ok = engine.vector_query(&req).is_ok();
-        main_d_series.push(nanos(t0), 0, ok);
+        engine.vector_query(&req)?;
+        main_d_series.push(nanos(t0), 0, true);
     }
     let main_dense_latency = summarize_series(main_d_series, nanos(main_d_wall));
 
@@ -315,8 +327,8 @@ pub fn bench_branch_vector_search(
             ..warm_dense.clone()
         };
         let t0 = Instant::now();
-        let ok = engine.vector_query_selector(&req, Some(&sel)).is_ok();
-        branch_d_series.push(nanos(t0), 0, ok);
+        engine.vector_query_selector(&req, Some(&sel))?;
+        branch_d_series.push(nanos(t0), 0, true);
     }
     let branch_dense_latency = summarize_series(branch_d_series, nanos(branch_d_wall));
 
@@ -355,8 +367,8 @@ pub fn bench_branch_vector_search(
             ..warm_hybrid.clone()
         };
         let t0 = Instant::now();
-        let ok = engine.hybrid_query(&req).is_ok();
-        main_h_series.push(nanos(t0), 0, ok);
+        engine.hybrid_query(&req)?;
+        main_h_series.push(nanos(t0), 0, true);
     }
     let main_hybrid_latency = summarize_series(main_h_series, nanos(main_h_wall));
 
@@ -375,8 +387,8 @@ pub fn bench_branch_vector_search(
             ..warm_hybrid.clone()
         };
         let t0 = Instant::now();
-        let ok = engine.hybrid_query_selector(&req, Some(&sel)).is_ok();
-        branch_h_series.push(nanos(t0), 0, ok);
+        engine.hybrid_query_selector(&req, Some(&sel))?;
+        branch_h_series.push(nanos(t0), 0, true);
     }
     let branch_hybrid_latency = summarize_series(branch_h_series, nanos(branch_h_wall));
 

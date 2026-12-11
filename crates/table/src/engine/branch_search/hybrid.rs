@@ -76,7 +76,6 @@ pub(super) fn execute_hybrid_branch_query(
     let row_pfx = keys::row_prefix(req.table_id)?;
     let row_end = keys::prefix_end(&row_pfx);
     let view = View::open(&snap, sel)?;
-    let current_store_gen = engine.store.generation()?;
     let delta = engine
         .vector_registry
         .branch_deltas()
@@ -90,7 +89,7 @@ pub(super) fn execute_hybrid_branch_query(
                 end: row_end.as_deref(),
             },
             budget,
-            current_store_gen,
+            store: &engine.store,
         })?;
 
     let dense_vec = req.dense_vector.as_deref();
