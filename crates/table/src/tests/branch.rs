@@ -577,6 +577,13 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
             .any(|w| w == branch::keys::HIST),
         "expected \\x82branch_hist/ pre-image inside main write TKV1 batch"
     );
+    assert!(
+        bridge.commits.lock()[0]
+            .1
+            .windows(branch::keys::HIST_GEN.len())
+            .any(|w| w == branch::keys::HIST_GEN),
+        "expected \\x82branch_hgen/ change entry inside same main write TKV1 batch"
+    );
     assert_eq!(
         get_br(
             &engine,
@@ -668,5 +675,233 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
         Some(&AttributeValue::S("main-v2".into()))
     );
     assert!(get_br(&engine, tid, "p1", 3, Some(&bctx)).is_none());
+    Ok(())
+}
+
+#[test]
+fn table_branch_history_index_zero_overhead_unbranched_backfill_and_gc() -> model::Result<()> {
+    struct FencedOnlyBridge;
+    impl contracts::storage::KvDurabilityPort for FencedOnlyBridge {
+        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
+            Err(Error::OutcomeUnknown("fenced".into()))
+        }
+        fn commit_kv_ops(&self, _scope_id: u64, _payload: &[u8]) -> model::Result<bool> {
+            Err(Error::OutcomeUnknown("fenced".into()))
+        }
+        fn after_commit(&self, _scope_id: u64, _gen: u64) -> model::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = open_store(&dir.path().join("tbl-hgen.img"));
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
+    let tid = TableId(602);
+    engine.create_table(&branch_schema(tid, "tbl-hgen"))?;
+
+    // 1. Unbranched writes must write ZERO `_hist`, `hist_gen/`, or marker keys.
+    put(
+        &engine,
+        tid,
+        bitem("p1", 1, "t1", "v1", "fin", [1.0, 0.0, 0.0, 0.0]),
+    )?;
+    let snap = store.snapshot()?;
+    assert!(!snap.may_contain_prefix(branch::keys::HIST));
+    assert!(!snap.may_contain_prefix(branch::keys::HIST_GEN));
+    assert!(!branch::is_history_index_ready(&snap)?);
+    assert!(!branch::needs_history_index_backfill(&snap)?);
+    drop(snap);
+
+    // 2. Recording a branch timestamp stamps the marker and enables atomic `_hist`+`hist_gen/` writes.
+    let base_gen = engine.record_branch_timestamp(1_000)?;
+    put(
+        &engine,
+        tid,
+        bitem("p1", 1, "t1", "v2", "fin", [0.0, 1.0, 0.0, 0.0]),
+    )?;
+    engine.delete_item_branch(
+        &DeleteItemReq {
+            table_id: tid,
+            key: tkey("p1", Some(1)),
+            condition: None,
+            return_values: ReturnValues::None,
+        },
+        None,
+    )?;
+
+    let tbl_pfx = crate::keys::row_prefix(tid)?;
+    let (page, stats) = engine.changed_since_counted(Some(&tbl_pfx), base_gen, None, 64)?;
+    assert_eq!(page.keys.len(), 2);
+    assert_eq!(page.keys[0].change, branch::keys::HistoryChangeKind::Put);
+    assert_eq!(page.keys[1].change, branch::keys::HistoryChangeKind::Delete);
+    assert_eq!(stats.seeks, 1);
+
+    // 3. While timestamp 1_000 is retained (even with zero branch pins), `prune_unpinned_branch_history`
+    //    must preserve the post-timestamp history required for `as_of(1_000)` reads.
+    assert_eq!(engine.prune_unpinned_branch_history()?, 0);
+    // Explicit `prune_branch_history_through(None)` prunes Table `_hist` and `hist_gen/` to zero.
+    let pruned = engine.prune_branch_history_through(None)?;
+    assert!(pruned >= 2);
+    let snap = store.snapshot()?;
+    assert!(
+        !snap.may_contain_prefix(branch::keys::HIST)
+            || snap
+                .scan_prefix(branch::keys::HIST, None, 1)?
+                .entries
+                .is_empty()
+    );
+    assert!(
+        !snap.may_contain_prefix(branch::keys::HIST_GEN)
+            || snap
+                .scan_prefix(branch::keys::HIST_GEN, None, 1)?
+                .entries
+                .is_empty()
+    );
+    drop(snap);
+
+    // 4. Open-triggered backfill on a store with legacy `_hist` and no marker:
+    //    when fenced, `changed_since` fails closed with BranchHistoryIndexPending;
+    //    when opened unfenced, backfill populates `hist_gen/` and sets the marker.
+    let legacy_key = crate::keys::row_key(tid, &tkey("p9", Some(9)))?;
+    let legacy_hk = branch::keys::branch_hist_key(&legacy_key, 999)?;
+    store.commit_kv_ops(
+        &[
+            volume::KvOp::Delete(branch::keys::HIST_GEN_MARKER),
+            volume::KvOp::Put(&legacy_hk, &[branch::keys::OVERLAY_TOMBSTONE]),
+            volume::KvOp::Put(&legacy_key, b"legacy-live"),
+        ],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+
+    let fenced_engine =
+        TableEngine::with_bridge_for_test(Arc::clone(&store), Arc::new(FencedOnlyBridge));
+    let pending_err = fenced_engine
+        .changed_since(Some(&tbl_pfx), 0, None, 16)
+        .unwrap_err();
+    assert!(branch::is_branch_history_index_pending(&pending_err));
+
+    let reopened = TableEngine::new_for_test(Arc::clone(&store));
+    let backfilled = reopened.changed_since(Some(&tbl_pfx), 0, None, 16)?;
+    assert_eq!(backfilled.keys.len(), 1);
+    assert_eq!(backfilled.keys[0].generation, 999);
+    assert_eq!(backfilled.keys[0].key, legacy_key);
+    assert_eq!(
+        backfilled.keys[0].change,
+        branch::keys::HistoryChangeKind::Put
+    );
+    Ok(())
+}
+
+#[test]
+fn table_timestamp_only_as_of_read_survives_prune_and_reopen() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("tbl-ts-prune-reopen.img");
+    let tid = TableId(603);
+    let rdb_key = b"\x83rdb/r\x00\x00\x00\x01\x00\x00\x00\x01row1".to_vec();
+
+    {
+        let store = open_store(&img);
+        let clock = Arc::new(AtomicU64::new(1_000));
+        let clock_c = Arc::clone(&clock);
+        let engine = TableEngine::new_for_test(Arc::clone(&store))
+            .with_clock(Arc::new(move || clock_c.load(Ordering::Relaxed)));
+        engine.create_table(&branch_schema(tid, "tbl-ts-retain"))?;
+
+        // Write initial row before recording any branch pin or timestamp.
+        put(
+            &engine,
+            tid,
+            bitem("p1", 1, "t1", "historical-v1", "fin", [1.0, 0.0, 0.0, 0.0]),
+        )?;
+
+        // Seed an older Table pre-image (gen 1, before our retained timestamp) and a foreign RDB
+        // history entry (gen 1) to verify `prune_unpinned_branch_history` prunes ONLY pre-timestamp
+        // Table history while leaving both post-timestamp Table history and RDB history intact.
+        let older_tbl_key = crate::keys::row_key(tid, &tkey("old", Some(1)))?;
+        let (old_tbl_hk, old_tbl_hgk) = branch::keys::branch_hist_pair_keys(&older_tbl_key, 1)?;
+        let (rdb_hk, rdb_hgk) = branch::keys::branch_hist_pair_keys(&rdb_key, 1)?;
+        store.commit_kv_ops(
+            &[
+                volume::KvOp::Put(&old_tbl_hk, &[branch::keys::OVERLAY_TOMBSTONE]),
+                volume::KvOp::Put(&old_tbl_hgk, &branch::keys::HistoryChangeKind::Put.encode()),
+                volume::KvOp::Put(&rdb_hk, &branch::keys::encode_live_value(b"rdb-toast-row")?),
+                volume::KvOp::Put(&rdb_hgk, &branch::keys::HistoryChangeKind::Put.encode()),
+                volume::KvOp::Put(
+                    branch::keys::HIST_GEN_MARKER,
+                    &branch::keys::HIST_GEN_MARKER_VALUE,
+                ),
+            ],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )?;
+
+        // Record timestamp 1_000 WITHOUT any branch pin.
+        let ts_gen = engine.record_branch_timestamp(1_000)?;
+        assert!(ts_gen > 1);
+        assert!(
+            !store.snapshot()?.may_contain_prefix(branch::keys::PIN),
+            "test requires timestamp-only retention with zero branch pins"
+        );
+
+        // Mutate the row twice after timestamp 1_000.
+        clock.store(2_000, Ordering::Relaxed);
+        put(
+            &engine,
+            tid,
+            bitem("p1", 1, "t2", "middle-v2", "fin", [0.0, 1.0, 0.0, 0.0]),
+        )?;
+        clock.store(3_000, Ordering::Relaxed);
+        put(
+            &engine,
+            tid,
+            bitem("p1", 1, "t3", "current-v3", "fin", [0.0, 0.0, 1.0, 0.0]),
+        )?;
+
+        // Prune unpinned Table history: pre-timestamp Table entry (gen 1) is pruned, while
+        // post-timestamp Table pre-images AND foreign RDB history survive.
+        let pruned = engine.prune_unpinned_branch_history()?;
+        assert_eq!(pruned, 1, "only pre-timestamp Table history may be pruned");
+
+        let snap = store.snapshot()?;
+        assert!(snap.get(&old_tbl_hk)?.is_none());
+        assert!(snap.get(&old_tbl_hgk)?.is_none());
+        assert!(
+            snap.get(&rdb_hk)?.is_some() && snap.get(&rdb_hgk)?.is_some(),
+            "Table GC must never prune RDB-owned history"
+        );
+    }
+
+    // Reopen from disk and verify timestamp-only as-of reads still return historical values.
+    let reopened_store = open_store(&img);
+    let reopened = TableEngine::new_for_test(reopened_store);
+    assert_eq!(
+        get_br(
+            &reopened,
+            tid,
+            "p1",
+            1,
+            Some(&branch_ctx("main", Some(1_000)))
+        )
+        .expect("historical row at ts=1_000 must exist after prune and reopen")
+        .get("body"),
+        Some(&AttributeValue::S("historical-v1".into()))
+    );
+    assert_eq!(
+        get_br(
+            &reopened,
+            tid,
+            "p1",
+            1,
+            Some(&branch_ctx("main", Some(2_000)))
+        )
+        .expect("historical row at ts=2_000 must exist after prune and reopen")
+        .get("body"),
+        Some(&AttributeValue::S("middle-v2".into()))
+    );
+    assert_eq!(
+        get_br(&reopened, tid, "p1", 1, None)
+            .expect("current row must exist")
+            .get("body"),
+        Some(&AttributeValue::S("current-v3".into()))
+    );
     Ok(())
 }

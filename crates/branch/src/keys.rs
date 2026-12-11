@@ -16,6 +16,18 @@ pub const TS: &[u8] = b"\x82branch_ts/";
 pub const OVERLAY: &[u8] = b"\x82br/";
 /// Historical COW pre-image prefix for time-travel reads: `\x82branch_hist/<user_key>\0<gen_u64_be>`.
 pub const HIST: &[u8] = b"\x82branch_hist/";
+/// Generation-ordered branch history change index prefix: `\x82branch_hgen/<gen_u64_be>/<user_key>`.
+pub const HIST_GEN: &[u8] = b"\x82branch_hgen/";
+/// Metadata prefix for the generation-ordered branch history change index (`ready` marker & backfill cursor).
+pub const HIST_GEN_META: &[u8] = b"\x82branch_hgen_meta/";
+/// Durable format-ready marker written once `\x82branch_hgen/` covers all retained `\x82branch_hist/`.
+pub const HIST_GEN_MARKER: &[u8] = b"\x82branch_hgen_meta/ready";
+/// Durable resumable backfill cursor pointing to the last indexed `\x82branch_hist/` key.
+pub const HIST_GEN_CURSOR: &[u8] = b"\x82branch_hgen_meta/cursor";
+/// Current on-disk format version stored in [`HIST_GEN_MARKER`].
+pub const HIST_GEN_FORMAT_VERSION: u16 = 1;
+/// Encoded marker bytes for [`HIST_GEN_FORMAT_VERSION`].
+pub const HIST_GEN_MARKER_VALUE: [u8; 2] = HIST_GEN_FORMAT_VERSION.to_be_bytes();
 /// Historical COW pre-image prefix for parent branch overlays: `\x82branch_ohist/<branch_id>\0<user_key>\0<gen_u64_be>`.
 pub const OHIST: &[u8] = b"\x82branch_ohist/";
 /// Per-branch internal state prefix: `\x82branch_state/<branch_id>`.
@@ -59,6 +71,40 @@ pub enum OverlayHistoryEntry<'a> {
     Absent,
 }
 
+/// Mutation kind recorded in a generation-ordered branch history change index entry (`\x82branch_hgen/`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum HistoryChangeKind {
+    /// Key was inserted or updated at this generation.
+    Put = 0x01,
+    /// Key was deleted at this generation.
+    Delete = 0x02,
+}
+
+impl HistoryChangeKind {
+    /// Encode as a minimal 1-byte value payload (`[0x01]` for `Put`, `[0x02]` for `Delete`).
+    pub const fn encode(self) -> [u8; 1] {
+        [self as u8]
+    }
+}
+
+/// Decode a 1-byte [`HistoryChangeKind`] value payload from `\x82branch_hgen/`.
+pub fn decode_history_change_kind(raw: &[u8]) -> Result<HistoryChangeKind> {
+    match raw {
+        [0x01] => Ok(HistoryChangeKind::Put),
+        [0x02] => Ok(HistoryChangeKind::Delete),
+        [] => Err(Error::Corruption(
+            "empty branch history change index value".into(),
+        )),
+        [_] => Err(Error::Corruption(
+            "unknown branch history change index tag".into(),
+        )),
+        _ => Err(Error::Corruption(
+            "invalid branch history change index value length".into(),
+        )),
+    }
+}
+
 /// Returns `true` if `key` belongs to internal branch catalog/overlay metadata.
 pub fn is_internal_branch_key(key: &[u8]) -> bool {
     key.starts_with(META)
@@ -66,6 +112,8 @@ pub fn is_internal_branch_key(key: &[u8]) -> bool {
         || key.starts_with(TS)
         || key.starts_with(OVERLAY)
         || key.starts_with(HIST)
+        || key.starts_with(HIST_GEN)
+        || key.starts_with(HIST_GEN_META)
         || key.starts_with(OHIST)
         || key.starts_with(STATE)
         || key == MAIN_LAST_GEN
@@ -299,6 +347,65 @@ pub fn decode_hist_suffix(rest: &[u8]) -> Result<(&[u8], u64)> {
     let write_gen = model::binary::read_u64_be(&rest[rest.len() - 8..])?;
     Ok((user_key, write_gen))
 }
+
+/// Generation-ordered change-index key: `\x82branch_hgen/<write_gen_u64_be>/<user_key>`.
+///
+/// Exact byte-length parity with [`branch_hist_key`] (`22 + user_key.len()`), so any `user_key`
+/// valid for `_hist` is guaranteed valid for `hist_gen/`.
+pub fn branch_hist_gen_key(write_gen: u64, user_key: &[u8]) -> Result<Vec<u8>> {
+    let total = HIST_GEN
+        .len()
+        .checked_add(9)
+        .and_then(|n| n.checked_add(user_key.len()))
+        .filter(|&len| len <= volume::tree::MAX_KEY_BYTES)
+        .ok_or(Error::InvalidArgument(
+            "branch history gen-index key exceeds tree key limit".into(),
+        ))?;
+    let mut key = Vec::with_capacity(total);
+    key.extend_from_slice(HIST_GEN);
+    key.extend_from_slice(&write_gen.to_be_bytes());
+    key.push(b'/');
+    key.extend_from_slice(user_key);
+    Ok(key)
+}
+
+/// Exclusive seek lower bound for scanning `\x82branch_hgen/` strictly after `base_generation`
+/// (i.e. all entries with `generation >= base_generation + 1`).
+///
+/// Returns `None` when `base_generation == u64::MAX` (no higher generation can exist).
+pub fn branch_hist_gen_seek_after(base_generation: u64) -> Option<[u8; 21]> {
+    let next_gen = base_generation.checked_add(1)?;
+    let mut key = [0u8; 21];
+    key[..HIST_GEN.len()].copy_from_slice(HIST_GEN);
+    key[HIST_GEN.len()..].copy_from_slice(&next_gen.to_be_bytes());
+    Some(key)
+}
+
+/// Decode `\x82branch_hgen/<write_gen_u64_be>/<user_key>` into `(write_gen, user_key)`.
+pub fn decode_branch_hist_gen_key(key: &[u8]) -> Result<(u64, &[u8])> {
+    let rest = key
+        .strip_prefix(HIST_GEN)
+        .filter(|r| r.len() >= 9 && r[8] == b'/')
+        .ok_or_else(|| Error::Corruption("invalid branch history gen-index key".into()))?;
+    let write_gen = model::binary::read_u64_be(&rest[..8])?;
+    Ok((write_gen, &rest[9..]))
+}
+
+/// Encode both the key-ordered COW pre-image key (`\x82branch_hist/`) and its matching
+/// generation-ordered change-index key (`\x82branch_hgen/`) for `(user_key, write_gen)`.
+pub fn branch_hist_pair_keys(user_key: &[u8], write_gen: u64) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok((
+        branch_hist_key(user_key, write_gen)?,
+        branch_hist_gen_key(write_gen, user_key)?,
+    ))
+}
+
+pub use crate::change_index::{
+    BranchHistoryIndexPending, ChangeEntry, ChangePage, ChangeScanStats,
+    branch_history_index_pending, changed_since, changed_since_counted,
+    is_branch_history_index_pending, is_history_index_ready, needs_history_index_backfill,
+    should_stamp_ready_marker,
+};
 
 /// Prefix for all overlay pre-images belonging to `branch_id`: `\x82branch_ohist/<branch_id>\0`.
 pub fn branch_ohist_branch_prefix(branch_id: &BranchId) -> Vec<u8> {

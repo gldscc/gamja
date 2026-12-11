@@ -41,6 +41,7 @@ pub(crate) fn is_allowed_tkv1_kv_key(key: &[u8]) -> bool {
 fn is_cow_gen_key(key: &[u8]) -> bool {
     is_ddl_schema_key(key)
         || key.starts_with(branch::keys::HIST)
+        || key.starts_with(branch::keys::HIST_GEN)
         || key.starts_with(branch::keys::PIN)
         || key == branch::keys::MAIN_LAST_GEN
 }

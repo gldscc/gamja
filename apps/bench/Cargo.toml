@@ -18,6 +18,7 @@ name = "gamja-ci-metrics"
 path = "src/bin/ci_metrics.rs"
 
 [dependencies]
+branch = { path = "../../crates/branch" }
 contracts = { path = "../../crates/contracts", features = ["object", "table", "sqs", "rdb", "test-support"] }
 model = { path = "../../crates/model" }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }

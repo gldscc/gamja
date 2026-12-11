@@ -59,7 +59,10 @@ impl TableWriteTx {
 }
 
 pub(super) fn is_cow_gen_key(key: &[u8]) -> bool {
-    key.starts_with(br_keys::HIST) || key.starts_with(br_keys::PIN) || key == br_keys::MAIN_LAST_GEN
+    key.starts_with(br_keys::HIST)
+        || key.starts_with(br_keys::HIST_GEN)
+        || key.starts_with(br_keys::PIN)
+        || key == br_keys::MAIN_LAST_GEN
 }
 
 fn check_key_len(key: &[u8], label: &str) -> Result<()> {

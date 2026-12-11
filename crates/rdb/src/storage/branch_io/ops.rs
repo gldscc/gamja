@@ -304,18 +304,21 @@ pub fn commit_branch_mutations_locked(
     } else if !req.mutations.is_empty() {
         let pin_cache = pin_cache_for_store(req.store.id());
         let pins_active = pin_cache.has_any_pins_snap(&pre_snap)?;
+        let stamp_marker = pins_active && branch::should_stamp_ready_marker(&pre_snap)?;
         for m in req.mutations {
-            let key = match m {
-                LogicalMutation::Put(k, _) | LogicalMutation::Delete(k) => k,
+            let (key, change) = match m {
+                LogicalMutation::Put(k, _) => (k, bkeys::HistoryChangeKind::Put),
+                LogicalMutation::Delete(k) => (k, bkeys::HistoryChangeKind::Delete),
             };
             let prev = pre_snap.get_with(key, |v| Ok(v.to_vec()))?;
             if pins_active {
-                let hist_key = bkeys::branch_hist_key(key, req.commit_seq)?;
+                let (hist_key, hist_gen_key) = bkeys::branch_hist_pair_keys(key, req.commit_seq)?;
                 let hist_val = match prev {
                     Some(old) => bkeys::encode_live_value(&old)?,
                     None => bkeys::encode_tombstone().to_vec(),
                 };
                 owned_ops.push((hist_key, Some(hist_val)));
+                owned_ops.push((hist_gen_key, Some(change.encode().to_vec())));
             } else if is_rdb_row_key(key)
                 && let Some(old) = prev.as_deref()
             {
@@ -334,6 +337,12 @@ pub fn commit_branch_mutations_locked(
                 owned_ops.push((
                     bkeys::MAIN_LAST_GEN.to_vec(),
                     Some(req.commit_seq.to_be_bytes().to_vec()),
+                ));
+            }
+            if stamp_marker {
+                owned_ops.push((
+                    bkeys::HIST_GEN_MARKER.to_vec(),
+                    Some(bkeys::HIST_GEN_MARKER_VALUE.to_vec()),
                 ));
             }
         }
