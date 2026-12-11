@@ -118,15 +118,12 @@ impl TableEngine {
     pub(crate) fn prepare_put_item<'a>(&self, req: &'a PutItemReq) -> Result<PreparedPut<'a>> {
         req.table_id.validate()?;
         let schema = self.get_table_schema(req.table_id)?;
-        let max_item_bytes = schema.max_item_bytes();
-        req.validate_with_limit(max_item_bytes)?;
+        let condition = req.validate_for_compile(schema.max_item_bytes())?;
         let key = TableKey::from_item(&req.item, &schema.key_schema)?;
         validate_key_against_schema(&key, &schema.key_schema)?;
         validate_platform_key_not_reserved(&schema, &key)?;
-        let cond = req
-            .condition
-            .as_ref()
-            .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
+        let cond = condition
+            .map(CompiledCondition::compile_validated)
             .transpose()?;
         Ok(PreparedPut { schema, key, cond })
     }
@@ -137,15 +134,13 @@ impl TableEngine {
     ) -> Result<PreparedUpdate<'a>> {
         req.table_id.validate()?;
         let schema = self.get_table_schema(req.table_id)?;
-        let max_item_bytes = schema.max_item_bytes();
-        req.validate_with_limit(max_item_bytes)?;
+        let expressions = req.validate_for_compile(schema.max_item_bytes())?;
         validate_key_against_schema(&req.key, &schema.key_schema)?;
         validate_platform_key_not_reserved(&schema, &req.key)?;
-        let compiled_update = CompiledUpdate::compile_with_limit(&req.update, max_item_bytes)?;
-        let cond = req
+        let compiled_update = CompiledUpdate::compile_validated(expressions.update)?;
+        let cond = expressions
             .condition
-            .as_ref()
-            .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
+            .map(CompiledCondition::compile_validated)
             .transpose()?;
         Ok(PreparedUpdate {
             schema,
@@ -158,14 +153,12 @@ impl TableEngine {
         &self,
         req: &'a DeleteItemReq,
     ) -> Result<PreparedDelete<'a>> {
-        req.validate()?;
+        // Delete requests use the standard expression limit, which every table supports.
+        let condition = req.validate_for_compile()?;
         let schema = self.get_table_schema(req.table_id)?;
         validate_key_against_schema(&req.key, &schema.key_schema)?;
-        let max_item_bytes = schema.max_item_bytes();
-        let cond = req
-            .condition
-            .as_ref()
-            .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
+        let cond = condition
+            .map(CompiledCondition::compile_validated)
             .transpose()?;
         Ok(PreparedDelete { schema, cond })
     }

@@ -1,13 +1,148 @@
 use super::*;
 use crate::{
     keys,
-    test_support::{simple_schema, tkey},
+    test_support::{simple_schema, temp_engine, tkey},
 };
 use contracts::table::{
-    AttributeValue, ConditionExpr, FilterExpr, Item, KeyScalar, ReturnValues, TableId, TableKey,
-    UpdateExpr, cmp_number_str,
+    AttributeValue, ConditionExpr, DeleteItemReq, FilterExpr, Item, KeyScalar, MAX_ITEM_BYTES,
+    PutItemReq, ReturnValues, TableId, TableKey, UpdateExpr, UpdateItemReq, cmp_number_str,
+    expr::count_expr_validations,
 };
+use model::Error;
 use std::{cmp::Ordering, collections::BTreeMap};
+
+fn write_expressions() -> (ConditionExpr, UpdateExpr) {
+    let expr_attr_names = BTreeMap::from([("#doc".into(), "doc".into())]);
+    let expr_attr_values = BTreeMap::from([(
+        ":doc".into(),
+        AttributeValue::L(vec![AttributeValue::S("rust".into())]),
+    )]);
+    (
+        ConditionExpr {
+            expression: "#doc = :doc".into(),
+            expr_attr_names: expr_attr_names.clone(),
+            expr_attr_values: expr_attr_values.clone(),
+        },
+        UpdateExpr {
+            expression: "SET #doc = :doc".into(),
+            expr_attr_names,
+            expr_attr_values,
+        },
+    )
+}
+
+#[test]
+fn write_expression_validation_walks_each_prepare_map_once() {
+    let (_dir, _store, engine) = temp_engine("expression-prepare.img").unwrap();
+    let table_id = TableId(1);
+    engine
+        .create_table(&simple_schema(table_id, "documents", "pk", false))
+        .unwrap();
+
+    let (condition, update) = write_expressions();
+    let item = Item::from([
+        ("pk".into(), AttributeValue::S("row".into())),
+        ("doc".into(), update.expr_attr_values[":doc"].clone()),
+    ]);
+    let put = PutItemReq {
+        table_id,
+        item: item.clone(),
+        condition: Some(condition.clone()),
+        return_values: ReturnValues::None,
+    };
+    let drop_item = DeleteItemReq {
+        table_id,
+        key: tkey("row", None),
+        condition: Some(condition.clone()),
+        return_values: ReturnValues::None,
+    };
+    let mut update = UpdateItemReq {
+        table_id,
+        key: tkey("row", None),
+        update,
+        condition: Some(condition),
+        return_values: ReturnValues::None,
+    };
+
+    let (prepared, count) = count_expr_validations(|| engine.prepare_put_item(&put));
+    assert_eq!(count, 1);
+    assert!(prepared.unwrap().cond.unwrap().eval(&item).unwrap());
+
+    let (prepared, count) = count_expr_validations(|| engine.prepare_delete_item(&drop_item));
+    assert_eq!(count, 1);
+    assert!(prepared.unwrap().cond.unwrap().eval(&item).unwrap());
+
+    let (prepared, count) = count_expr_validations(|| engine.prepare_update_item(&update));
+    assert_eq!(count, 2);
+    let prepared = prepared.unwrap();
+    assert!(prepared.cond.unwrap().eval(&item).unwrap());
+    let (updated, _) = prepared
+        .compiled_update
+        .apply(
+            None,
+            &update.key,
+            &prepared.schema.key_schema,
+            ReturnValues::None,
+        )
+        .unwrap();
+    assert_eq!(updated, item);
+
+    update.condition.as_mut().unwrap().expr_attr_values.insert(
+        ":doc".into(),
+        AttributeValue::L(vec![AttributeValue::S("x".repeat(MAX_ITEM_BYTES))]),
+    );
+    let (prepared, count) = count_expr_validations(|| engine.prepare_update_item(&update));
+    assert_eq!(count, 2);
+    assert!(matches!(prepared, Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn write_expression_validation_standalone_compilers_check_syntax_and_maps() {
+    let (condition, update) = write_expressions();
+    // Four bytes of list framing plus the four-byte string fit exactly.
+    let limit = 8;
+    CompiledCondition::compile_with_limit(&condition, limit).unwrap();
+    CompiledUpdate::compile_with_limit(&update, limit).unwrap();
+
+    let assert_invalid = |condition: &ConditionExpr, update: &UpdateExpr, limit| {
+        assert!(matches!(
+            CompiledCondition::compile_with_limit(condition, limit),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            CompiledUpdate::compile_with_limit(update, limit),
+            Err(Error::InvalidArgument(_))
+        ));
+    };
+    assert_invalid(&condition, &update, limit - 1);
+
+    let mut bad_condition = condition.clone();
+    let mut bad_update = update.clone();
+    bad_condition.expression = "#doc =".into();
+    bad_update.expression = "SET #doc =".into();
+    assert_invalid(&bad_condition, &bad_update, limit);
+
+    let mut bad_condition = condition.clone();
+    let mut bad_update = update.clone();
+    bad_condition
+        .expr_attr_names
+        .insert("unused".into(), "doc".into());
+    bad_update
+        .expr_attr_names
+        .insert("unused".into(), "doc".into());
+    assert_invalid(&bad_condition, &bad_update, limit);
+
+    let mut bad_condition = condition;
+    let mut bad_update = update;
+    let invalid_value = AttributeValue::L(vec![AttributeValue::N("invalid".into())]);
+    bad_condition
+        .expr_attr_values
+        .insert(":doc".into(), invalid_value.clone());
+    bad_update
+        .expr_attr_values
+        .insert(":doc".into(), invalid_value);
+    assert_invalid(&bad_condition, &bad_update, limit);
+}
 
 fn sample_item() -> Item {
     let nested = BTreeMap::from([

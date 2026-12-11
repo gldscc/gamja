@@ -18,7 +18,7 @@ pub use ast::{
 };
 use contracts::table::{
     AttributeValue, ConditionExpr, FilterExpr, Item, KeyCondition, KeySchema, ReturnValues,
-    TableKey, UpdateExpr,
+    TableKey, UpdateExpr, expr::ValidatedExpr,
 };
 use model::Result;
 use std::collections::BTreeMap;
@@ -38,7 +38,11 @@ impl<'a> CompiledCondition<'a> {
 
     /// Compiles and validates a `ConditionExpr` enforcing `max_attr_bytes`.
     pub fn compile_with_limit(expr: &'a ConditionExpr, max_attr_bytes: usize) -> Result<Self> {
-        expr.validate_with_limit(max_attr_bytes)?;
+        Self::compile_validated(expr.validated_with_limit(max_attr_bytes)?)
+    }
+
+    pub(crate) fn compile_validated(expr: ValidatedExpr<'a, ConditionExpr>) -> Result<Self> {
+        let expr = expr.into_expr();
         let node = parser::parse_condition(
             &expr.expression,
             &expr.expr_attr_names,
@@ -132,7 +136,11 @@ impl<'a> CompiledUpdate<'a> {
 
     /// Compiles and validates an `UpdateExpr` enforcing `max_attr_bytes`.
     pub fn compile_with_limit(expr: &'a UpdateExpr, max_attr_bytes: usize) -> Result<Self> {
-        expr.validate_with_limit(max_attr_bytes)?;
+        Self::compile_validated(expr.validated_with_limit(max_attr_bytes)?)
+    }
+
+    pub(crate) fn compile_validated(expr: ValidatedExpr<'a, UpdateExpr>) -> Result<Self> {
+        let expr = expr.into_expr();
         let plan = parser::parse_update(
             &expr.expression,
             &expr.expr_attr_names,
