@@ -392,11 +392,6 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
             after_sequence: 10,
             limit: 128,
         }),
-        TableRpcRequest::AckCdc(AckCdcReq {
-            table_id: tid,
-            partition_id: pid,
-            up_to_sequence: 138,
-        }),
         TableRpcRequest::GetMetrics(tid),
         TableRpcRequest::HybridQuery(j(
             r#"{"table_id":42,"dense_index":"embedding-cosine","dense_vector":[0.1,0.2,0.3,0.4],"sparse_index":"body-bm25","sparse_vector":[[3,0.5],[10,1.25]],"text_query":null,"fusion":{"Rrf":{"k":60}},"payload_filter":{"And":[{"Eq":{"attribute":"category","value":{"Keyword":"storage"}}},{"Range":{"attribute":"price","min":10.0,"max":99.5}},{"TagContainsAny":{"attribute":"labels","tags":["rust","nvme"]}}]},"top_k":10,"nprobe":8,"ef_search":64,"consistent_read":false,"include_item":true,"explain":true}"#,
@@ -1488,21 +1483,25 @@ fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
     v1_trailing.push(0);
     assert!(decode_table_schema(&v1_trailing).is_err());
 
-    // Upgraded encoder emits FrameKind::TableSchemaV2 (10) with trailing incarnation u64.
-    let mut upgraded = decoded_v1.clone();
-    upgraded.incarnation = 0x1122_3344_5566_7788;
-    let v2_frame = encode_table_schema(&upgraded).unwrap();
-    assert_eq!(v2_frame[6], 10);
-    assert_eq!(v2_frame.len(), v1_frame.len() + 8);
-    assert_eq!(&v2_frame[7..7 + v1_body.len()], v1_body.as_slice());
+    // Golden prior v2 schema: tag 10 + original v1 body + incarnation.
+    let mut v2_frame = v1_frame.clone();
+    v2_frame[6] = 10;
+    v2_frame.extend_from_slice(&0x1122_3344_5566_7788u64.to_be_bytes());
     let decoded_v2 = decode_table_schema(&v2_frame).unwrap();
-    assert_eq!(decoded_v2, upgraded);
+    assert!(!decoded_v2.stream_enabled());
+    assert_eq!(decoded_v2.schema_version, 0);
+    assert_eq!(decoded_v2.stream_specification, None);
+    let upgraded = decoded_v2.clone();
+    let encoded_v3 = encode_table_schema(&upgraded).unwrap();
+    assert_eq!(encoded_v3[6], 11);
+    assert_eq!(decode_table_schema(&encoded_v3).unwrap(), upgraded);
+    for cut in 0..encoded_v3.len() {
+        assert!(decode_table_schema(&encoded_v3[..cut]).is_err());
+    }
     assert_ne!(
         decoded_v1.incarnation_fingerprint(),
         decoded_v2.incarnation_fingerprint()
     );
-    // Truncating the v2 frame by 8 bytes must NOT silently decode as v1.
-    assert!(decode_table_schema(&v2_frame[..v2_frame.len() - 8]).is_err());
 
     // Hard cut (#889): the id-carrying CreateTable tags 23 (v1) and 28 (v2) are gone; only the
     // id-less spec tag 29 decodes, and it preserves the incarnation.
@@ -1519,7 +1518,7 @@ fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
         upgraded_spec.clone(),
     )))
     .unwrap();
-    assert_eq!(spec_create_req[7], 29);
+    assert_eq!(spec_create_req[7], 30);
     assert_eq!(
         decode_rpc_request(&spec_create_req).unwrap(),
         TableRpcRequest::CreateTable(Box::new(upgraded_spec.clone()))
@@ -1558,7 +1557,7 @@ fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
     upgraded_second.incarnation = 0x99aa_bbcc_ddee_ff01;
     let v2_schema_resp =
         encode_rpc_response(&TableRpcResponse::TableSchema(Box::new(upgraded.clone()))).unwrap();
-    assert_eq!(v2_schema_resp[7], 21);
+    assert_eq!(v2_schema_resp[7], 23);
     assert_eq!(
         decode_rpc_response(&v2_schema_resp).unwrap(),
         TableRpcResponse::TableSchema(Box::new(upgraded.clone()))
@@ -1568,7 +1567,7 @@ fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
         upgraded_second.clone(),
     ]))
     .unwrap();
-    assert_eq!(v2_list_resp[7], 22);
+    assert_eq!(v2_list_resp[7], 24);
     assert_eq!(
         decode_rpc_response(&v2_list_resp).unwrap(),
         TableRpcResponse::TableList(vec![upgraded, upgraded_second])
@@ -1611,7 +1610,7 @@ fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
     );
     assert_eq!(
         TableWireVersion::from_header_value(Some("3")).unwrap(),
-        TableWireVersion::V2
+        TableWireVersion::V3
     );
     assert!(TableWireVersion::from_header_value(Some("0")).is_err());
     assert!(TableWireVersion::from_header_value(Some("v2")).is_err());
@@ -1621,7 +1620,11 @@ fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
         TableWireVersion::V1,
     )
     .unwrap();
-    assert_eq!(v1_create_req, spec_create_req);
+    assert_eq!(v1_create_req[7], 29);
+    assert_eq!(
+        decode_rpc_request(&v1_create_req).unwrap(),
+        decode_rpc_request(&spec_create_req).unwrap()
+    );
 
     // Fenced requests must fail closed when encoding as V1 (cannot silently drop fences).
     let fence_err = encode_rpc_request_versioned(&fenced_req, TableWireVersion::V1).unwrap_err();
@@ -1660,4 +1663,54 @@ fn pre_upgrade_v1_schema_and_mixed_version_rpc_codecs_decode_cleanly() {
     )
     .unwrap();
     assert_eq!(plat_v1_schema[7], 13);
+}
+
+#[test]
+fn stream_schema_v3_roundtrip_and_wire_versions_fail_closed() {
+    let mut schema = sample_schema();
+    let spec = StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::NewAndOldImages),
+        label_ms: 1234,
+    };
+    let update = TableSchemaUpdate::SetStreamSpecification(spec.clone());
+    assert!(schema.apply_schema_update(0, &update).unwrap());
+    assert_eq!(schema.schema_version, 1);
+    assert_eq!(schema.stream_specification, Some(spec));
+    assert!(!schema.apply_schema_update(1, &update).unwrap());
+    let prior = schema.clone();
+    assert!(schema.apply_schema_update(0, &update).is_err());
+    assert_eq!(schema, prior);
+    assert_eq!(
+        decode_table_schema(&encode_table_schema(&schema).unwrap()).unwrap(),
+        schema
+    );
+    model::binary::assert_unchecksummed_codec_contract(
+        &schema,
+        model::binary::Magic::TableWire,
+        encode_table_schema,
+        decode_table_schema,
+    );
+    let resp = TableRpcResponse::TableSchema(Box::new(schema.clone()));
+    model::binary::assert_unchecksummed_codec_contract(
+        &resp,
+        model::binary::Magic::TableWire,
+        encode_rpc_response,
+        decode_rpc_response,
+    );
+    assert!(encode_rpc_response_versioned(&resp, TableWireVersion::V2).is_err());
+    assert_eq!(
+        decode_rpc_response(&encode_rpc_response(&resp).unwrap()).unwrap(),
+        resp
+    );
+    let req = TableRpcRequest::UpdateTableSchema {
+        table_id: schema.id,
+        expected_schema_version: 1,
+        update,
+    };
+    assert!(encode_rpc_request_versioned(&req, TableWireVersion::V2).is_err());
+    assert_eq!(
+        decode_rpc_request(&encode_rpc_request(&req).unwrap()).unwrap(),
+        req
+    );
 }

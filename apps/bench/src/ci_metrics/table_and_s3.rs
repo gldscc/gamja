@@ -70,6 +70,8 @@ fn build_table_schema(id: TableId) -> TableSchema {
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 

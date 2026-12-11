@@ -13,11 +13,11 @@ use contracts::{
     slab::SlabPort,
     storage::{KvBatchOp, encode_tkv1_ops},
     table::{
-        AckCdcReq, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
-        CompactVectorsReq, ExecutionPath, FusionStrategy, GetItemReq, HybridQueryReq, Item,
-        KeyScalar, PartitionId, PayloadPredicate, PollCdcReq, PutItemReq, ReturnValues, ScanReq,
-        StreamConsumerPort, TableId, TableKey, TablePort, TableScanPort, TableSchema,
-        TableStreamRecord, TableTelemetrySummary, VectorQueryReq, VectorSearchPort,
+        AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, CompactVectorsReq,
+        ExecutionPath, FusionStrategy, GetItemReq, HybridQueryReq, Item, KeyScalar, PartitionId,
+        PayloadPredicate, PollCdcReq, PutItemReq, ReturnValues, ScanReq, StreamConsumerPort,
+        TableId, TableKey, TablePort, TableScanPort, TableSchema, TableStreamRecord,
+        TableTelemetrySummary, VectorQueryReq, VectorSearchPort,
     },
 };
 use gamja_agent::{
@@ -288,8 +288,13 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
         cfg.network.max_blocking_workers = 8;
         let node = AgentNode::start(cfg)?;
         let tr = node.table_runtime().unwrap();
-        tr.create_table(&base_schema(901, "docs-vector", false))?;
-        tr.set_cdc_stream_enabled(tid, true)?;
+        let mut schema = base_schema(901, "docs-vector", false);
+        schema.stream_specification = Some(contracts::table::StreamSpecification {
+            enabled: true,
+            view_type: Some(contracts::table::StreamViewType::NewAndOldImages),
+            label_ms: 1,
+        });
+        tr.create_table(&schema)?;
         let cli = test_pki().table(node.rpc_addr())?;
 
         cli.put_item(&put_req(
@@ -352,11 +357,7 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
             limit: 10,
         })?;
         assert!(!cdc.records.is_empty());
-        cli.ack_cdc(&AckCdcReq {
-            table_id: tid,
-            partition_id: PartitionId(1),
-            up_to_sequence: cdc.high_watermark,
-        })?;
+
         let prom = http_get(node.metrics_addr().unwrap(), "/metrics")?.1;
         for m in [
             "gamja_table_ops_total{op=\"read\"}",
@@ -1350,6 +1351,8 @@ fn multi_partition_gsi_routed_write_projection_and_o1_single_partition_query() -
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     };
 
     let now = model::time::now_secs();

@@ -205,12 +205,14 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        if let Ok(existing) = self.get_table_schema(table_id) {
-            if existing.key_schema != parsed.schema.key_schema {
-                return Err(TableConflict::ImportSchemaMismatch.into());
+        match self.get_table_schema(table_id) {
+            Ok(existing) if existing.schema_version < parsed.schema.schema_version => {
+                self.sync_table_schema_revision(&parsed.schema)?;
             }
-        } else {
-            self.create_table(&parsed.schema)?;
+            Ok(existing) if *existing == parsed.schema => {}
+            Ok(_) => return Err(TableConflict::ImportSchemaMismatch.into()),
+            Err(Error::NotFound) => self.create_table(&parsed.schema)?,
+            Err(err) => return Err(err),
         }
 
         let target_epoch = parsed.epoch.max(1);

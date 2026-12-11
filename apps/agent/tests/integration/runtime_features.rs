@@ -1195,12 +1195,18 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
             CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
             ProjectionMode, ProjectionRbacScope, ProjectionRef, ProjectionSource,
         },
+        table::{
+            GetItemReq, PartitionDirectorySnapshot, PartitionId, PartitionRange, TableIdCatalog,
+            TableKey, TableName, TablePort, TableSpec, allocate_table_incarnation,
+        },
     };
     use pki::{CaAuthority, PeerRole, now_secs};
     use std::net::{IpAddr, Ipv4Addr};
+    use table::auto_rag::{chunk_sort_key, default_rag_table_schema, object_partition_key};
     use transport::{
-        ControllerHttpResponse, MultiplexServices, ServerConfig, bootstrap::write_pki_files_atomic,
-        start_controller_tls,
+        ControllerClient, ControllerHttpResponse, CreateTableReply, CreateTableRequest,
+        DescribeTableReply, DescribeTableRequest, MultiplexServices, ServerConfig, TableSplitPort,
+        bootstrap::write_pki_files_atomic, start_controller_tls,
     };
 
     let dir = tempfile::tempdir()?;
@@ -1216,12 +1222,15 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     let (con_cert, con_key) = sign_leaf(&ca, now, 12, PeerRole::Console, "console-1")?;
     let (nfs_cert, nfs_key) = sign_leaf(&ca, now, 13, PeerRole::GatewayNfs, "gw-nfs-1")?;
     let (s3_cert, s3_key) = sign_leaf(&ca, now, 14, PeerRole::GatewayS3, "gw-s3-1")?;
+    let (admin_cert, admin_key) = sign_leaf(&ca, now, 15, PeerRole::CliAdmin, "cli-admin")?;
 
     let pki_dir = dir.path().join("agent-pki");
     write_pki_files_atomic(&pki_dir, &ca_pem, &ag_cert, &ag_key)?;
 
-    // Minimal mTLS controller stub for agent heartbeat startup.
-    let ctrl_handler = Arc::new(|req: transport::ControllerHttpRequest| {
+    let table_catalog = Arc::new(Mutex::new(Vec::<DescribeTableReply>::new()));
+    let controller_catalog = Arc::clone(&table_catalog);
+    let ctrl_handler = Arc::new(move |req: transport::ControllerHttpRequest| {
+        let catalog = Arc::clone(&controller_catalog);
         Box::pin(async move {
             match req.path.as_str() {
                 "/v1/ctrl/heartbeat" => ControllerHttpResponse::binary(
@@ -1249,6 +1258,57 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
                     serde_json::to_vec(&json!({ "scrub_iops_limits": [] })).unwrap(),
                 ),
                 "/v1/ctrl/ops/quotas/list" => ControllerHttpResponse::json(200, b"[]".to_vec()),
+                "/v1/ctrl/tables/create" => {
+                    if req.peer.as_ref().map(|peer| peer.role) != Some(PeerRole::CliAdmin) {
+                        return ControllerHttpResponse::json(
+                            403,
+                            br#"{"error":"forbidden"}"#.to_vec(),
+                        );
+                    }
+                    let mut create: CreateTableRequest = serde_json::from_slice(&req.body).unwrap();
+                    create.validate().unwrap();
+                    assert_eq!(create.initial_partitions, 1);
+                    let mut catalog = catalog.lock();
+                    let max_id = catalog.iter().map(|entry| entry.schema.id.get()).max();
+                    let id = TableIdCatalog::next_user_id(0, max_id.unwrap_or_default()).unwrap();
+                    create.spec.incarnation = allocate_table_incarnation();
+                    let schema = create.spec.into_schema(id);
+                    let directory = PartitionDirectorySnapshot {
+                        table_id: id,
+                        epoch: 1,
+                        partitions: vec![PartitionRange {
+                            id: PartitionId(id.get()),
+                            table_id: id,
+                            start_key: Vec::new(),
+                            end_key: None,
+                            group_id: ReplicaGroupId([1; 16]),
+                            epoch: 1,
+                        }],
+                    };
+                    catalog.push(DescribeTableReply {
+                        schema: schema.clone(),
+                        directory: directory.clone(),
+                    });
+                    let reply = CreateTableReply { schema, directory };
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
+                }
+                "/v1/ctrl/tables/describe" => {
+                    let selector: DescribeTableRequest = serde_json::from_slice(&req.body).unwrap();
+                    selector.validate().unwrap();
+                    let catalog = catalog.lock();
+                    match catalog.iter().find(|entry| {
+                        selector.table_id == Some(entry.schema.id)
+                            || selector.table_name.as_deref() == Some(&entry.schema.name)
+                    }) {
+                        Some(reply) => {
+                            ControllerHttpResponse::json(200, serde_json::to_vec(reply).unwrap())
+                        }
+                        None => ControllerHttpResponse::json(
+                            404,
+                            br#"{"error":"not found","code":"not_found"}"#.to_vec(),
+                        ),
+                    }
+                }
                 "/v1/ctrl/ops/shield/status" => ControllerHttpResponse::json(
                     200,
                     serde_json::to_vec(&contracts::security_shield::ShieldStatusReply {
@@ -1280,13 +1340,39 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     ))
     .unwrap();
     cfg.network.metrics_bind = None;
+    cfg.storage.media_class = MediaClass::Nvme;
+    cfg.storage.nvme_shards_per_disk = 4;
     let node = AgentNode::start(cfg)?;
+    assert!(node.microstore_router().shards().len() >= 4);
+    let router = node.table_router().unwrap();
 
     let ctrl_pool = DirectPeerPool::new_mtls(&ca_pem, &ctrl_cert, &ctrl_key)?;
     let con_pool = DirectPeerPool::new_mtls(&ca_pem, &con_cert, &con_key)?;
     let nfs_pool = DirectPeerPool::new_mtls(&ca_pem, &nfs_cert, &nfs_key)?;
     let s3_pool = DirectPeerPool::new_mtls(&ca_pem, &s3_cert, &s3_key)?;
     let t = Duration::from_secs(5);
+    let admin = ControllerClient::connect_mtls(
+        vec![format!("https://{}", ctrl_srv.address())],
+        &ca_pem,
+        &admin_cert,
+        &admin_key,
+    )?;
+    let ctrl_table = ctrl_pool.table_client(node.rpc_addr(), t)?;
+    let create_table = |spec: TableSpec| {
+        let reply = admin
+            .create_table(&CreateTableRequest {
+                spec,
+                initial_partitions: 1,
+            })
+            .expect("CliAdmin creates table through controller");
+        ctrl_table
+            .sync_table_schema(&reply.schema)
+            .expect("controller publishes committed table to enrolled agent");
+        reply.schema
+    };
+    let orders = create_table(j::<TableSpec>(
+        r#"{"name":"orders","key_schema":{"partition_key":{"name":"pk","kind":"String"}}}"#,
+    ));
 
     // 1. Real Branch SSOT across Controller mTLS <-> Console mTLS <-> live BranchStore!
     let ctrl_br = ctrl_pool.branch_client(node.rpc_addr(), t)?;
@@ -1297,7 +1383,10 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         scope: BranchScope::Table("orders".into()),
         as_of: None,
     };
-    let created: BranchRef = match ctrl_br.call(&BranchRpcReq::CreateBranch(create_req))? {
+    let created: BranchRef = match ctrl_br
+        .call(&BranchRpcReq::CreateBranch(create_req))
+        .expect("create branch for controller-created orders table")
+    {
         BranchRpcResp::CreatedBranch(b) => b,
         other => panic!("unexpected branch reply: {other:?}"),
     };
@@ -1309,9 +1398,13 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     assert_eq!(con_fetched, created);
 
     // Mutate a real key on the branch overlay and verify Controller sees real non-empty diff & merge!
-    let raw_store = node.microstore_router().primary_shard().raw_store();
-    let branch_store = pool::branch::BranchStore::new(Arc::clone(&raw_store));
-    let view = branch_store.open_view(&BranchId::parse("exp/ctrl-3way")?, None)?;
+    let orders_shard = node
+        .microstore_router()
+        .shard_for_key_healthy(&orders.id.get().to_be_bytes())?;
+    let raw_store = orders_shard.raw_store();
+    let view = orders_shard
+        .branch_store()
+        .open_view(&created.branch_id, None)?;
     view.put(b"order/100", b"branch-value-100")?;
 
     let diff_req = DiffBranchReq {
@@ -1365,13 +1458,43 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     )?
     .with_scope("user")?;
 
-    let rt = node.table_runtime().unwrap();
     let rag_pol = j::<CreateAutoRagPolicyReq>(
         r#"{"policy_id":"ctrl-rag-3way","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_3way_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
     )
     .into_policy(1_700_000_000_000)?;
-    let _ = rt.ensure_auto_rag_table(TableId(976), &rag_pol)?;
-    ctrl_rag.call(&AutoRagRpcReq::UpsertPolicy(rag_pol))?;
+    let unallocated_id = TableId(976);
+    assert!(matches!(
+        ctrl_rag.call(&AutoRagRpcReq::EnsureTableAndUpsertPolicy {
+            table_id: unallocated_id,
+            policy: rag_pol.clone(),
+        }),
+        Err(Error::Conflict(msg))
+            if msg == "Auto-RAG target must be created with CreateTable on enrolled agents"
+    ));
+    assert!(matches!(
+        router.get_table_schema(unallocated_id),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        ctrl_rag.call(&AutoRagRpcReq::UpsertPolicy(rag_pol.clone())),
+        Err(Error::NotFound)
+    ));
+    let mut new_disabled = rag_pol.clone();
+    new_disabled.enabled = false;
+    assert!(matches!(
+        ctrl_rag.call(&AutoRagRpcReq::UpsertPolicy(new_disabled)),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(
+        ctrl_rag.call(&AutoRagRpcReq::ListPolicies)?,
+        AutoRagRpcResp::Policies(Vec::new())
+    );
+
+    let target_name = TableName::parse(&rag_pol.target_table)?;
+    let target = create_table(default_rag_table_schema(unallocated_id, &rag_pol)?.into());
+    ctrl_rag
+        .call(&AutoRagRpcReq::UpsertPolicy(rag_pol.clone()))
+        .expect("persist policy for controller-created target");
     let con_pols: Vec<AutoRagPolicy> = match con_rag.call(&AutoRagRpcReq::ListPolicies)? {
         AutoRagRpcResp::Policies(p) => p,
         other => panic!("unexpected autorag reply: {other:?}"),
@@ -1439,6 +1562,125 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         other => panic!("unexpected autorag status: {other:?}"),
     };
     assert_eq!(ctrl_status.stats.indexed_objects, 1);
+    let resolved = router.get_table_schema_by_name(&target_name)?;
+    assert_eq!(resolved, target);
+    let chunk = router
+        .get_item(&GetItemReq {
+            table_id: resolved.id,
+            key: TableKey {
+                pk: KeyScalar::String(object_partition_key("kbase", "docs/hello.md")),
+                sk: Some(KeyScalar::String(chunk_sort_key(0))),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })?
+        .item
+        .expect("indexed document chunk");
+    assert_eq!(
+        chunk.get("body"),
+        Some(&AttributeValue::S(
+            "gamja controller console agent unified auto-rag indexing".into()
+        ))
+    );
+
+    // Model a newer catalog incarnation that has not reached this agent.
+    let new_incarnation = allocate_table_incarnation();
+    assert_ne!(new_incarnation, target.incarnation);
+    table_catalog
+        .lock()
+        .iter_mut()
+        .find(|entry| entry.schema.id == target.id)
+        .unwrap()
+        .schema
+        .incarnation = new_incarnation;
+    assert_eq!(
+        router.get_table_schema(target.id)?.incarnation,
+        target.incarnation
+    );
+    assert!(matches!(
+        router.get_table_schema_by_name(&target_name),
+        Err(Error::NotFound)
+    ));
+    let mut stale_enabled_update = rag_pol.clone();
+    stale_enabled_update.chunk_overlap = 16;
+    assert!(matches!(
+        ctrl_rag.call(&AutoRagRpcReq::UpsertPolicy(stale_enabled_update)),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(
+        ctrl_rag.call(&AutoRagRpcReq::ListPolicies)?,
+        AutoRagRpcResp::Policies(con_pols)
+    );
+
+    let mut disable_update = rag_pol;
+    disable_update.enabled = false;
+    ctrl_rag
+        .call(&AutoRagRpcReq::UpsertPolicy(disable_update))
+        .expect("disabling existing policy must succeed even when target is unavailable");
+    let listed_after_disable = match ctrl_rag.call(&AutoRagRpcReq::ListPolicies)? {
+        AutoRagRpcResp::Policies(p) => p,
+        other => panic!("unexpected autorag reply: {other:?}"),
+    };
+    assert_eq!(listed_after_disable.len(), 1);
+    assert!(!listed_after_disable[0].enabled);
+
+    let queue_before = match ctrl_rag.call(&AutoRagRpcReq::QueueStats)? {
+        AutoRagRpcResp::QueueStats(s) => s,
+        other => panic!("unexpected autorag queue stats: {other:?}"),
+    };
+    s3_objs.put_object_bytes(
+        kb_ds,
+        "docs/after-disable.md",
+        b"should not be indexed while policy is disabled",
+        ObjectCondition::Any,
+        &[],
+    )?;
+    let evt_after_disable = CloudEvent::new(
+        "evt-3way-2",
+        "gamja/gw-s3",
+        "io.gamja.storage.object.put",
+        1_700_000_002_000,
+        "kbase/docs/after-disable.md",
+        EventSeverity::Info,
+        json!({"bucket": "kbase", "key": "docs/after-disable.md", "dataset_id": kb_ds.0, "etag": "et-3way-2"}),
+    );
+    s3_rag.call(&AutoRagRpcReq::EnqueueEvent {
+        event: evt_after_disable,
+        dataset_hint_id: Some(kb_ds.0),
+    })?;
+    let drained = match ctrl_rag.call(&AutoRagRpcReq::DrainNow)? {
+        AutoRagRpcResp::Drained(n) => n,
+        other => panic!("unexpected autorag drain reply: {other:?}"),
+    };
+    assert_eq!(drained, 0);
+    let queue_after = match ctrl_rag.call(&AutoRagRpcReq::QueueStats)? {
+        AutoRagRpcResp::QueueStats(s) => s,
+        other => panic!("unexpected autorag queue stats: {other:?}"),
+    };
+    assert_eq!(queue_after.enqueued_total, queue_before.enqueued_total);
+    let status_after_disable = match ctrl_rag.call(&AutoRagRpcReq::GetStatus {
+        policy_id: "ctrl-rag-3way".into(),
+    })? {
+        AutoRagRpcResp::Status(Some(s)) => s,
+        other => panic!("unexpected autorag status: {other:?}"),
+    };
+    assert_eq!(status_after_disable.stats.indexed_objects, 1);
+    assert_eq!(
+        router
+            .get_item(&GetItemReq {
+                table_id: resolved.id,
+                key: TableKey {
+                    pk: KeyScalar::String(object_partition_key("kbase", "docs/after-disable.md")),
+                    sk: Some(KeyScalar::String(chunk_sort_key(0))),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })?
+            .item,
+        None
+    );
 
     // 3. Real Projection SSOT across Controller mTLS <-> Console mTLS <-> GatewayNfs mTLS!
     let ctrl_proj = ctrl_pool.projection_client(node.rpc_addr(), t)?;

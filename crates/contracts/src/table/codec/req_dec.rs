@@ -3,7 +3,7 @@
 use super::{MAX_SCHEMA_FENCES, Reader, TableRpcRequest};
 use crate::table::{
     dto::{
-        AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
+        AbortTransactReq, BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
         BatchWriteTableOps, CommitTransactReq, CompactVectorsReq, MAX_BATCH_GET_ITEMS,
         MAX_BATCH_WRITE_ITEMS, MAX_TRANSACT_WRITE_ITEMS, PollCdcReq, PrepareTransactReq,
         TransactId, TransactWriteAction, TransactWriteReq, VectorQueryReq,
@@ -160,8 +160,8 @@ impl<'a> Reader<'a> {
             tag @ 6..=7 => self.read_batch_req(tag),
             tag @ 8..=11 => self.read_transact_req(tag),
             tag @ (12 | 13 | 21 | 22) => self.read_vector_req(tag),
-            tag @ (14..=17 | 20 | 24..=25 | 29) => self.read_directory_metrics_req(tag),
-            tag @ (18..=19 | 26) => self.read_cdc_req(tag),
+            tag @ (14..=17 | 20 | 24..=25 | 29..=31) => self.read_directory_metrics_req(tag),
+            tag @ (18 | 26) => self.read_cdc_req(tag),
             27 => self.read_fenced_req(),
             _ => Err(Error::corruption("unknown table RPC request tag")),
         }
@@ -411,10 +411,25 @@ impl<'a> Reader<'a> {
                 id.validate()?;
                 Ok(TableRpcRequest::GetMetrics(id))
             }
-            29 => {
-                let spec = self.read_table_spec()?;
+            29 | 30 => {
+                let spec = if tag == 30 {
+                    self.read_table_spec_v3()?
+                } else {
+                    self.read_table_spec()?
+                };
                 spec.validate()?;
                 Ok(TableRpcRequest::CreateTable(Box::new(spec)))
+            }
+            31 => {
+                let table_id = TableId(self.u64()?);
+                table_id.validate()?;
+                let expected_schema_version = self.u64()?;
+                let update = self.read_table_schema_update()?;
+                Ok(TableRpcRequest::UpdateTableSchema {
+                    table_id,
+                    expected_schema_version,
+                    update,
+                })
             }
             24 => Ok(TableRpcRequest::ListTables),
             25 => {
@@ -438,15 +453,7 @@ impl<'a> Reader<'a> {
                 r.validate()?;
                 Ok(TableRpcRequest::PollCdc(r))
             }
-            19 => {
-                let r = AckCdcReq {
-                    table_id: TableId(self.u64()?),
-                    partition_id: PartitionId(self.u64()?),
-                    up_to_sequence: self.u64()?,
-                };
-                r.validate()?;
-                Ok(TableRpcRequest::AckCdc(r))
-            }
+
             26 => {
                 let r = ApplyGsiBatchReq {
                     table_id: TableId(self.u64()?),

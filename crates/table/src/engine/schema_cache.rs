@@ -70,7 +70,7 @@ impl SchemaCatalog {
             .is_some_and(|entry| entry.schema.is_platform_managed())
     }
 
-    pub(super) fn record_created(&self, schema: &TableSchema, commit_gen: u64) {
+    pub(super) fn record_upserted(&self, schema: &TableSchema, commit_gen: u64) {
         let arc = Arc::new(schema.clone());
         self.ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
         let ddl_epoch = self
@@ -128,7 +128,7 @@ impl SchemaCatalog {
         table_id: TableId,
     ) -> (u64, Option<CachedTableSchema>, Option<Arc<TableSchema>>) {
         // Acquire-load `known_gen` before `ddl_epoch` and `schemas` to pair with the
-        // Release order in `record_created` / `finish_delete`.
+        // Release order in `record_upserted` / `finish_delete`.
         let known_gen = self.known_gen.load(Ordering::Acquire);
         let ddl_epoch = self.ddl_epoch.load(Ordering::Acquire);
         let schemas = self.schemas.load();
@@ -306,7 +306,10 @@ impl TableEngine {
     pub(crate) fn note_local_write_commit(&self, ctx: &WriteContext, pre_gen: Option<u64>) {
         if matches!(
             ctx.kind,
-            WriteOpKind::CreateTable | WriteOpKind::DeleteTable | WriteOpKind::MigrateTable
+            WriteOpKind::CreateTable
+                | WriteOpKind::UpdateTableSchema
+                | WriteOpKind::DeleteTable
+                | WriteOpKind::MigrateTable
         ) {
             return;
         }

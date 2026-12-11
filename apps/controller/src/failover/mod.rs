@@ -141,6 +141,13 @@ fn reconcile_once_inner(
     if !consensus.store().list_table_split_ops().is_empty() {
         let _ = crate::table_split::reconcile_all_table_splits(consensus);
     }
+    if !consensus
+        .store()
+        .list_table_schema_publications()
+        .is_empty()
+    {
+        let _ = crate::table_api::reconcile_all_table_schema_publications(consensus);
+    }
     let grace_ms = consensus.config().failover_grace_ms;
     if grace_ms == 0 {
         return Ok(ReconcileOutcome::SkippedDisabled);

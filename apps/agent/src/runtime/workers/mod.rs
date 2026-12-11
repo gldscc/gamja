@@ -1,13 +1,18 @@
 mod control_sync;
+#[cfg(test)]
+pub(super) use control_sync::{
+    ControlSyncBackend, ControlSyncInit, reconcile_table_schemas, sync_dirty_domains,
+};
 mod controller_bootstrap;
 
-use self::control_sync::ControlSyncMailbox;
+pub(super) use self::control_sync::ControlSyncMailbox;
 use self::controller_bootstrap::{
     perform_initial_controller_sync, spawn_control_sync_and_heartbeat_workers,
     spawn_epoch_and_lifecycle_workers,
 };
 use super::{
     admin::AgentAdminService,
+    microstore_routing::MicroStoreTableRouter,
     slab::SlabPlane,
     tree::{HeartbeatTarget, TreeSyncState},
 };
@@ -272,6 +277,7 @@ pub(super) struct ControllerLoopContext<'a> {
     pub(super) admin: &'a Arc<AgentAdminService>,
     pub(super) tree_state: &'a Arc<TreeSyncState>,
     pub(super) slab_plane: &'a Arc<SlabPlane>,
+    pub(super) table_router: &'a Arc<MicroStoreTableRouter>,
     pub(super) replication: &'a Option<Arc<ReplicationCluster>>,
     pub(super) quota: &'a Arc<super::quota::AgentQuotaRuntime>,
     pub(super) shield: &'a Arc<super::shield::AgentShieldRuntime>,

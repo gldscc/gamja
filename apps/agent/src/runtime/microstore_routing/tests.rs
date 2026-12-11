@@ -167,6 +167,8 @@ fn user_schema(id: TableId, name: &str) -> TableSchema {
         },
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 
@@ -1163,7 +1165,7 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
         }
     }
 
-    let fx = MultiDiskFixture::open(3)?;
+    let fx = MultiDiskFixture::open(4)?;
     let cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
     let catalog = Catalog::open(
         Arc::clone(&fx.owner),
@@ -1216,7 +1218,16 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
         policy: p1.into_policy(1_700_000_000_000)?,
     })?;
 
-    // ListPolicies fans out across shard[0] and shard[1].
+    // Both ensured targets are visible through the same lookup the indexer uses.
+    for (name, expected_id) in [("rag_t0", tid0), ("rag_t1", tid1)] {
+        assert_eq!(
+            table_router
+                .get_table_schema_by_name(&TableName::parse(name)?)?
+                .id,
+            expected_id
+        );
+    }
+
     let listed = match rag_rpc.handle(AutoRagRpcReq::ListPolicies)? {
         AutoRagRpcResp::Policies(p) => p,
         other => panic!("unexpected autorag resp: {other:?}"),

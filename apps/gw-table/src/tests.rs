@@ -130,7 +130,7 @@ fn dynamo_json_codec_errors_and_admission_bounds() {
     assert_eq!((parts, schema.vector_indexes.len()), (1, 1));
     let key = decode_key(&json!({"pk":{"S":"u1"},"sk":{"N":"7"}}), &schema.key_schema).unwrap();
     assert_eq!(encode_key(&key, &schema.key_schema)["pk"]["S"], "u1");
-    let desc = encode_table_description(&schema, 1, "ACTIVE");
+    let desc = encode_table_description(&schema, 1, "ACTIVE", "us-east-1");
     assert_eq!(
         (&desc["TableName"], &desc["TableStatus"]),
         (&json!("docs"), &json!("ACTIVE"))
@@ -557,6 +557,17 @@ async fn a48_post_dispatch_write_timeout_and_worker_failure_return_500_never_thr
     }
 
     impl TableControlPlane for SlowWriteCluster {
+        fn region(&self) -> &str {
+            "us-east-1"
+        }
+        fn update_table_schema(
+            &self,
+            _: &str,
+            _: &contracts::table::TableSchemaUpdate,
+        ) -> std::result::Result<DescribeTableReply, DynamoError> {
+            Err(DynamoError::validation("unexpected test schema update"))
+        }
+
         fn create_table(
             &self,
             _: &CreateTableRequest,
@@ -838,4 +849,59 @@ async fn layer1_gateway_blocks_platform_tables_even_under_wildcard_iam_and_filte
 
     let _ = tx.send(true);
     srv.await.unwrap();
+}
+
+#[test]
+fn stream_specification_create_update_describe_and_reenable() {
+    use crate::mapper::{
+        handle_create_table, handle_describe_table, handle_update_table, inspect_target_auth,
+    };
+    let cluster = MapCluster::<MockPart>::empty();
+    let create = json!({
+        "TableName": "streams",
+        "AttributeDefinitions": [{"AttributeName":"pk","AttributeType":"S"}],
+        "KeySchema": [{"AttributeName":"pk","KeyType":"HASH"}],
+        "StreamSpecification": {"StreamEnabled": true,"StreamViewType":"NEW_AND_OLD_IMAGES"}
+    });
+    let created = handle_create_table(&create, cluster.as_ref()).unwrap();
+    let first = created["TableDescription"]["LatestStreamLabel"].clone();
+    assert!(first.is_string());
+    assert_eq!(
+        created["TableDescription"]["StreamSpecification"],
+        create["StreamSpecification"]
+    );
+    let arn = created["TableDescription"]["LatestStreamArn"]
+        .as_str()
+        .unwrap();
+    assert!(arn.starts_with("arn:aws:dynamodb:us-east-1:000000000000:table/streams/stream/"));
+    let disabled = json!({"TableName":"streams", "StreamSpecification":{"StreamEnabled":false}});
+    let auth = inspect_target_auth("DynamoDB_20120810.UpdateTable", &disabled).unwrap();
+    assert_eq!(
+        auth.iam_action,
+        contracts::iam_actions::dynamodb::UPDATE_TABLE
+    );
+    assert_eq!(auth.table_names, vec!["streams"]);
+    assert!(auth.access_mode.is_write());
+    let off = handle_update_table(&disabled, cluster.as_ref()).unwrap();
+    assert!(off["TableDescription"].get("LatestStreamArn").is_none());
+    assert_eq!(
+        off["TableDescription"]["StreamSpecification"]["StreamEnabled"],
+        false
+    );
+    let malformed = json!({"TableName":"streams","ProvisionedThroughput":{}, "StreamSpecification":{"StreamEnabled":false}});
+    assert_eq!(
+        handle_update_table(&malformed, cluster.as_ref())
+            .unwrap_err()
+            .code,
+        DynamoErrorCode::ValidationException
+    );
+    let update = json!({"TableName":"streams", "StreamSpecification":{"StreamEnabled":true,"StreamViewType":"KEYS_ONLY"}});
+    let on = handle_update_table(&update, cluster.as_ref()).unwrap();
+    assert_ne!(on["TableDescription"]["LatestStreamLabel"], first);
+    assert_eq!(
+        on["TableDescription"]["StreamSpecification"],
+        update["StreamSpecification"]
+    );
+    let desc = handle_describe_table(&json!({"TableName":"streams"}), cluster.as_ref()).unwrap();
+    assert_eq!(desc["Table"], on["TableDescription"]);
 }

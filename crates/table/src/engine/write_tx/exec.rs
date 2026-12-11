@@ -103,7 +103,10 @@ impl TableEngine {
         if !self.bridge.commit_kv_ops(table_id, &encoded)? {
             if matches!(
                 ctx.kind,
-                WriteOpKind::CreateTable | WriteOpKind::DeleteTable | WriteOpKind::MigrateTable
+                WriteOpKind::CreateTable
+                    | WriteOpKind::UpdateTableSchema
+                    | WriteOpKind::DeleteTable
+                    | WriteOpKind::MigrateTable
             ) {
                 wtx.apply_to_store_cow(&self.store, self.write_timeout)?;
             } else {

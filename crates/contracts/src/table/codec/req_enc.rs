@@ -3,7 +3,7 @@
 use super::{FrameKind, MAX_SCHEMA_FENCES, TableRpcRequest, Writer, encode_framed};
 use crate::table::{
     dto::{
-        AckCdcReq, BatchGetReq, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, CompactVectorsReq,
+        BatchGetReq, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, CompactVectorsReq,
         PollCdcReq, PrepareTransactReq, TransactId, TransactWriteAction, TransactWriteReq,
         VectorQueryReq,
     },
@@ -22,13 +22,15 @@ use std::collections::BTreeMap;
 /// Negotiated wire protocol version for `:7000` Table RPC frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TableWireVersion {
-    /// Legacy pre-incarnation wire format (`CreateTable` tag 23, `TableSchema` resp tag 13,
+    /// Legacy pre-incarnation response format (`TableSchema` resp tag 13,
     /// `TableList` resp tag 20). Cannot carry `Fenced` (tag 27) requests.
     V1,
-    /// Incarnation-aware wire format (`CreateTable` tag 28, `Fenced` tag 27,
+    /// Incarnation-aware wire format (id-less `CreateTable` tag 29, `Fenced` tag 27,
     /// `TableSchemaV2` resp tag 21, `TableListV2` resp tag 22).
-    #[default]
     V2,
+    /// Stream metadata and schema revision aware.
+    #[default]
+    V3,
 }
 
 impl TableWireVersion {
@@ -36,11 +38,12 @@ impl TableWireVersion {
         match self {
             Self::V1 => "1",
             Self::V2 => "2",
+            Self::V3 => "3",
         }
     }
 
     /// Negotiates the wire version from an optional `x-gamja-table-wire-version` header.
-    /// Absent header indicates a pre-upgrade V1 peer; numeric versions `>= 2` negotiate V2;
+    /// Absent header indicates a pre-upgrade V1 peer; versions 2 and >=3 negotiate V2/V3;
     /// `0` or malformed values fail closed with `InvalidArgument`.
     pub fn from_header_value(raw: Option<&str>) -> Result<Self> {
         let Some(raw) = raw else {
@@ -51,7 +54,8 @@ impl TableWireVersion {
         })?;
         match parsed {
             1 => Ok(Self::V1),
-            2.. => Ok(Self::V2),
+            2 => Ok(Self::V2),
+            3.. => Ok(Self::V3),
             0 => Err(Error::InvalidArgument(
                 "invalid x-gamja-table-wire-version header".into(),
             )),
@@ -190,7 +194,7 @@ impl Writer<'_> {
     }
 
     pub(crate) fn write_rpc_req(&mut self, req: &TableRpcRequest) -> Result<()> {
-        self.write_rpc_req_versioned(req, TableWireVersion::V2)
+        self.write_rpc_req_versioned(req, TableWireVersion::V3)
     }
 
     pub(crate) fn write_rpc_req_versioned(
@@ -227,7 +231,7 @@ impl Writer<'_> {
                 self.write_route_key(*table_id, pk_bytes)
             }
             TableRpcRequest::PollCdc(r) => self.write_poll_cdc(r),
-            TableRpcRequest::AckCdc(r) => self.write_ack_cdc(r),
+
             TableRpcRequest::GetMetrics(id) => self.write_table_id_req(20, *id),
             TableRpcRequest::HybridQuery(r) => {
                 self.u8(21);
@@ -240,8 +244,34 @@ impl Writer<'_> {
             TableRpcRequest::CreateTable(spec) => {
                 // Id-less spec (#889): the receiving table catalog assigns the `TableId`.
                 spec.validate()?;
-                self.u8(29);
-                self.write_table_spec(spec)
+                if version == TableWireVersion::V3 {
+                    self.u8(30);
+                    self.write_table_spec_v3(spec)
+                } else {
+                    if spec.stream_specification.is_some() {
+                        return Err(Error::Conflict(
+                            "stream specification requires table wire version 3".into(),
+                        ));
+                    }
+                    self.u8(29);
+                    self.write_table_spec(spec)
+                }
+            }
+            TableRpcRequest::UpdateTableSchema {
+                table_id,
+                expected_schema_version,
+                update,
+            } => {
+                if version != TableWireVersion::V3 {
+                    return Err(Error::Conflict(
+                        "schema updates require table wire version 3".into(),
+                    ));
+                }
+                table_id.validate()?;
+                self.u8(31);
+                self.u64(table_id.0);
+                self.u64(*expected_schema_version);
+                self.write_table_schema_update(update)
             }
             TableRpcRequest::ListTables => {
                 self.u8(24);
@@ -255,12 +285,17 @@ impl Writer<'_> {
                         "schema incarnation fencing requires table wire version 2".into(),
                     ));
                 }
-                self.write_fenced(fences, inner)
+                self.write_fenced(fences, inner, version)
             }
         }
     }
 
-    fn write_fenced(&mut self, fences: &[(TableId, u64)], inner: &TableRpcRequest) -> Result<()> {
+    fn write_fenced(
+        &mut self,
+        fences: &[(TableId, u64)],
+        inner: &TableRpcRequest,
+        version: TableWireVersion,
+    ) -> Result<()> {
         if fences.is_empty() || fences.len() > MAX_SCHEMA_FENCES {
             return Err(Error::InvalidArgument(
                 format!(
@@ -282,7 +317,7 @@ impl Writer<'_> {
             self.u64(table_id.0);
             self.u64(*incarnation);
         }
-        self.write_rpc_req(inner)
+        self.write_rpc_req_versioned(inner, version)
     }
 
     fn write_put_item(&mut self, r: &PutItemReq) -> Result<()> {
@@ -474,15 +509,6 @@ impl Writer<'_> {
         self.u64(r.partition_id.0);
         self.u64(r.after_sequence);
         self.u32(r.limit as u32);
-        Ok(())
-    }
-
-    fn write_ack_cdc(&mut self, r: &AckCdcReq) -> Result<()> {
-        r.validate()?;
-        self.u8(19);
-        self.u64(r.table_id.0);
-        self.u64(r.partition_id.0);
-        self.u64(r.up_to_sequence);
         Ok(())
     }
 

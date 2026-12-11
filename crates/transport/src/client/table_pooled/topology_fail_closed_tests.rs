@@ -8,10 +8,10 @@ use contracts::{
     controller::{AgentRecord, ReplicaGroupRecord},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
     table::{
-        AbortTransactReq, AckCdcReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
-        BatchWriteReq, BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
-        DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
-        Item, KeyAttribute, KeySchema, MultiVectorQueryReq, MultiVectorQueryResp,
+        AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
+        BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
+        DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, Item,
+        KeyAttribute, KeySchema, MultiVectorQueryReq, MultiVectorQueryResp,
         PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq, PollCdcResp,
         PrepareTransactReq, PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp,
         QueryReq, QueryResp, ReturnValues, StreamConsumerPort, TableId, TableMetricsSnapshot,
@@ -104,9 +104,6 @@ impl StreamConsumerPort for CountingStubPort {
     fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
         Err(Error::NotFound)
     }
-    fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
-        Ok(())
-    }
 }
 
 fn test_schema(tid: TableId) -> TableSchema {
@@ -134,6 +131,8 @@ fn test_schema(tid: TableId) -> TableSchema {
         },
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 

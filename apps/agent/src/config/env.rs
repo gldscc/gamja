@@ -27,6 +27,7 @@ impl AgentConfig {
             gc: GcSettings::default(),
             ec: EcSettings::default(),
             lifecycle: LifecycleSettings::default(),
+            cdc_retention_ms: super::default_cdc_retention_ms(),
             cluster: None,
             nfs_root: None,
             block: Some(BlockConfig::default()),

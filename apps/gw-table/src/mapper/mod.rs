@@ -31,6 +31,12 @@ use transport::{
 
 /// Control-plane table catalog port (delegating to `ControllerClient` in production).
 pub trait TableControlPlane: Send + Sync {
+    fn region(&self) -> &str;
+    fn update_table_schema(
+        &self,
+        table_name: &str,
+        update: &contracts::table::TableSchemaUpdate,
+    ) -> Result<DescribeTableReply, DynamoError>;
     fn create_table(&self, req: &CreateTableRequest) -> Result<CreateTableReply, DynamoError>;
     fn describe_table(&self, table_name: &str) -> Result<DescribeTableReply, DynamoError>;
     fn list_tables(&self, req: &ListTablesRequest) -> Result<ListTablesReply, DynamoError>;
@@ -96,10 +102,11 @@ pub enum TargetOp {
     CompactVectors = 15,
     HybridSearch = 16,
     MultiVectorSearch = 17,
+    UpdateTable = 18,
 }
 
 impl TargetOp {
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 19;
 }
 
 /// Function pointer type for operation-specific `dynamodb:LeadingKeys` extractors.
@@ -248,8 +255,42 @@ pub(super) fn handle_create_table(
     };
     let reply = control.create_table(&req)?;
     Ok(serde_json::json!({
-        "TableDescription": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE")
+        "TableDescription": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region())
     }))
+}
+
+pub(super) fn handle_update_table(
+    body: &Value,
+    control: &dyn TableControlPlane,
+) -> Result<Value, DynamoError> {
+    let name = require_table_name(body)?;
+    let obj = body
+        .as_object()
+        .ok_or_else(|| DynamoError::validation("UpdateTable must be an object"))?;
+    if obj
+        .keys()
+        .any(|key| !matches!(key.as_str(), "TableName" | "StreamSpecification"))
+    {
+        return Err(DynamoError::validation(
+            "only StreamSpecification updates are supported",
+        ));
+    }
+    if contracts::table::is_platform_table_name(name) {
+        return Err(DynamoError::access_denied("platform-managed table"));
+    }
+    let stream = contracts::table::json_codec::decode_stream_specification(
+        obj.get("StreamSpecification")
+            .ok_or_else(|| DynamoError::validation("UpdateTable requires StreamSpecification"))?,
+        model::time::now_ms(),
+    )
+    .map_err(DynamoErrorMapper::from_model_error)?;
+    let reply = control.update_table_schema(
+        name,
+        &contracts::table::TableSchemaUpdate::SetStreamSpecification(stream),
+    )?;
+    Ok(
+        serde_json::json!({ "TableDescription": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region()) }),
+    )
 }
 
 pub(super) fn handle_describe_table(
@@ -269,7 +310,7 @@ pub(super) fn handle_describe_table(
         )));
     }
     Ok(serde_json::json!({
-        "Table": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE")
+        "Table": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region())
     }))
 }
 
@@ -516,6 +557,7 @@ mod tests {
     fn target_spec_extracts_tables_across_dynamo_and_vector_ops() {
         for target in [
             "DynamoDB_20120810.CreateTable",
+            "DynamoDB_20120810.UpdateTable",
             "DynamoDB_20120810.DescribeTable",
             "DynamoDB_20120810.DeleteTable",
             "DynamoDB_20120810.PutItem",

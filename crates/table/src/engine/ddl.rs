@@ -10,8 +10,8 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    LocalTableIds, TableConflict, TableId, TableIdCatalog, TableSchema, decode_table_schema,
-    encode_table_schema,
+    LocalTableIds, TableConflict, TableId, TableIdCatalog, TableSchema, TableSchemaUpdate,
+    decode_table_schema, encode_table_schema,
 };
 use model::{Error, Result};
 
@@ -92,7 +92,7 @@ impl TableEngine {
         let (commit_gen, pending) = {
             // Serialize global schema directory / name-pointer DDL across all tables while
             // holding the target table's write shard across commit + catalog registration
-            // (`ddl_lock` -> shard) so writers never race ahead of `record_created`.
+            // (`ddl_lock` -> shard) so writers never race ahead of `record_upserted`.
             let _ddl_guard = self.schema_catalog.lock_ddl();
             let _write_guard = self.lock_write_shard(schema.id);
             let (_, pending) = self.run_write_tx_locked_deferred(schema.id, &ctx, |tx| {
@@ -115,7 +115,7 @@ impl TableEngine {
                 Ok(())
             })?;
             let commit_gen = self.store.generation()?;
-            self.schema_catalog.record_created(schema, commit_gen);
+            self.schema_catalog.record_upserted(schema, commit_gen);
             (commit_gen, pending)
         };
         pending.flush();
@@ -126,6 +126,67 @@ impl TableEngine {
             self.vec_delta_tracker(schema.id, vidx_id).reset_unknown();
         }
         Ok(())
+    }
+
+    /// Apply an embedded catalog schema CAS through the same durable descriptor publication.
+    pub fn update_table_schema(
+        &self,
+        id: TableId,
+        expected: u64,
+        update: &TableSchemaUpdate,
+    ) -> Result<TableSchema> {
+        self.mutate_table_schema(id, |current| {
+            current.apply_schema_update(expected, update)?;
+            Ok(())
+        })
+    }
+
+    /// Install an already committed controller descriptor without allowing a stale revision or
+    /// unrelated immutable fields to overwrite the existing table.
+    pub fn sync_table_schema_revision(&self, schema: &TableSchema) -> Result<TableSchema> {
+        schema.validate()?;
+        self.mutate_table_schema(schema.id, |current| {
+            current.validate_schema_revision(schema)?;
+            *current = schema.clone();
+            Ok(())
+        })
+    }
+
+    fn mutate_table_schema(
+        &self,
+        table_id: TableId,
+        mutate: impl FnOnce(&mut TableSchema) -> Result<()>,
+    ) -> Result<TableSchema> {
+        let ctx = WriteContext {
+            table_id,
+            kind: WriteOpKind::UpdateTableSchema,
+        };
+        self.bridge.before_write(&ctx)?;
+        let ddl_guard = self.schema_catalog.lock_ddl();
+        let write_guard = self.lock_write_shard(table_id);
+        let current = self.get_table_schema(table_id)?;
+        let mut next = (*current).clone();
+        mutate(&mut next)?;
+        if next == *current {
+            return Ok(next);
+        }
+        next.validate()?;
+        let encoded = encode_table_schema(&next)?;
+        let global_key = global_table_id_key(table_id)?;
+        let local_key = keys::meta_key(table_id, b"schema")?;
+        self.schema_catalog.begin_delete(table_id);
+        let (_, pending) = self.run_write_tx_locked_deferred(table_id, &ctx, |tx| {
+            tx.put(&global_key, &encoded)?;
+            tx.put(&local_key, &encoded)?;
+            Ok(())
+        })?;
+        let commit_gen = self.store.generation()?;
+        self.schema_catalog.record_upserted(&next, commit_gen);
+        drop(write_guard);
+        drop(ddl_guard);
+        pending.flush();
+        self.bridge.after_commit(&ctx, commit_gen)?;
+        Ok(next)
     }
 
     /// Deletes a logical table, its global directory pointers, and all persisted `\x82tbl/<id>/` keys.
@@ -280,6 +341,7 @@ impl TableEngine {
 
     fn purge_table_caches(&self, table_id: TableId) {
         self.ops.remove(&table_id);
+        self.clear_cdc_reclaim_cursor(table_id);
         self.vector_registry.purge_table(table_id);
         self.cold_runtime.invalidate_table(table_id);
     }

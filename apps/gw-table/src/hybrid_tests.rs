@@ -255,7 +255,7 @@ fn sv_mv_codec_ddl_and_scatter_gather_merge() {
         ),
         (128, DistanceMetric::Dot, QuantizationKind::Float16)
     );
-    let desc = encode_table_description(&schema, 2, "ACTIVE");
+    let desc = encode_table_description(&schema, 2, "ACTIVE", "us-east-1");
     assert_eq!(
         (
             &desc["SparseIndexes"][0]["Metric"],

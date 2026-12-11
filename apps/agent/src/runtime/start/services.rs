@@ -246,6 +246,7 @@ fn open_table_services(
     storage: &StoragePlane,
 ) -> Result<OpenedTableServices> {
     let table_cfg = TableRuntimeConfig {
+        cdc_retention_ms: config.cdc_retention_ms,
         group_id: config
             .replication
             .as_ref()
@@ -254,14 +255,29 @@ fn open_table_services(
     };
     // #889: an enrolled agent takes every table id from the controller catalog and fails closed
     // without one; only a controller-less (direct mode) agent embeds the catalog.
-    let table_ids: Arc<dyn contracts::table::TableIdAuthorityPort> =
-        match storage.bootstrap_handle.as_ref() {
-            None => Arc::new(contracts::table::EmbeddedTableIdCatalog),
-            Some(handle) => match handle.controller() {
-                Some(controller) => Arc::new(controller.clone()),
-                None => Arc::new(contracts::table::UnreachableTableIdAuthority),
-            },
-        };
+    use contracts::table::{
+        EmbeddedTableIdCatalog, TableIdAuthorityPort, TableSchemaAuthority,
+        UnreachableTableIdAuthority,
+    };
+    let (table_ids, schema_authority): (
+        Arc<dyn TableIdAuthorityPort>,
+        Arc<dyn TableSchemaAuthority>,
+    ) = match storage.bootstrap_handle.as_ref() {
+        None => (
+            Arc::new(EmbeddedTableIdCatalog),
+            Arc::new(EmbeddedTableIdCatalog),
+        ),
+        Some(handle) => match handle.controller() {
+            Some(controller) => {
+                let authority = Arc::new(controller.clone());
+                (authority.clone(), authority)
+            }
+            None => (
+                Arc::new(UnreachableTableIdAuthority),
+                Arc::new(UnreachableTableIdAuthority),
+            ),
+        },
+    };
     let routed = Arc::new(
         MicroStoreTableRouter::new(
             Arc::clone(&storage.microstore_router),
@@ -269,7 +285,8 @@ fn open_table_services(
             Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
             Some(storage.maintenance.clone()),
         )
-        .with_table_id_authority(table_ids),
+        .with_table_id_authority(table_ids)
+        .with_schema_authority(schema_authority),
     );
     // Eagerly initialize shard engines so startup validates table config & inventory.
     let _ = routed.all_shard_engines()?;

@@ -46,6 +46,8 @@ enum RespTag {
     TableList = 20,
     TableSchemaV2 = 21,
     TableListV2 = 22,
+    TableSchemaV3 = 23,
+    TableListV3 = 24,
 }
 
 impl RespTag {
@@ -67,6 +69,7 @@ impl RespTag {
             TableRpcResponse::TableSchema(_) => match version {
                 TableWireVersion::V1 => Self::TableSchema,
                 TableWireVersion::V2 => Self::TableSchemaV2,
+                TableWireVersion::V3 => Self::TableSchemaV3,
             },
             TableRpcResponse::DirectorySnapshot(_) => Self::DirectorySnapshot,
             TableRpcResponse::PartitionRange(_) => Self::PartitionRange,
@@ -77,6 +80,7 @@ impl RespTag {
             TableRpcResponse::TableList(_) => match version {
                 TableWireVersion::V1 => Self::TableList,
                 TableWireVersion::V2 => Self::TableListV2,
+                TableWireVersion::V3 => Self::TableListV3,
             },
         }
     }
@@ -106,6 +110,8 @@ impl RespTag {
             20 => Ok(Self::TableList),
             21 => Ok(Self::TableSchemaV2),
             22 => Ok(Self::TableListV2),
+            23 => Ok(Self::TableSchemaV3),
+            24 => Ok(Self::TableListV3),
             _ => Err(Error::corruption("unknown table RPC response tag")),
         }
     }
@@ -146,7 +152,7 @@ pub fn encode_rpc_response_versioned(
 
 impl Writer<'_> {
     pub(crate) fn write_rpc_resp(&mut self, resp: &TableRpcResponse) -> Result<()> {
-        self.write_rpc_resp_versioned(resp, TableWireVersion::V2)
+        self.write_rpc_resp_versioned(resp, TableWireVersion::V3)
     }
 
     pub(crate) fn write_rpc_resp_versioned(
@@ -199,9 +205,17 @@ impl Writer<'_> {
                 self.u8(tag as u8);
                 self.vec(tables, |w, s| {
                     s.validate()?;
+                    if version != TableWireVersion::V3
+                        && (s.schema_version != 0 || s.stream_specification.is_some())
+                    {
+                        return Err(Error::Conflict(
+                            "stream metadata requires table wire version 3".into(),
+                        ));
+                    }
                     match version {
                         TableWireVersion::V1 => w.write_schema_v1(s),
                         TableWireVersion::V2 => w.write_schema_v2(s),
+                        TableWireVersion::V3 => w.write_schema_v3(s),
                     }
                 })
             }
@@ -285,6 +299,13 @@ impl Writer<'_> {
         version: TableWireVersion,
     ) -> Result<()> {
         s.validate()?;
+        if version != TableWireVersion::V3
+            && (s.schema_version != 0 || s.stream_specification.is_some())
+        {
+            return Err(Error::Conflict(
+                "stream metadata requires table wire version 3".into(),
+            ));
+        }
         match version {
             TableWireVersion::V1 => {
                 self.u8(RespTag::TableSchema as u8);
@@ -293,6 +314,10 @@ impl Writer<'_> {
             TableWireVersion::V2 => {
                 self.u8(RespTag::TableSchemaV2 as u8);
                 self.write_schema_v2(s)
+            }
+            TableWireVersion::V3 => {
+                self.u8(RespTag::TableSchemaV3 as u8);
+                self.write_schema_v3(s)
             }
         }
     }
@@ -395,6 +420,11 @@ impl<'a> Reader<'a> {
             RespTag::TableSchemaV2 => Ok(TableRpcResponse::TableSchema(Box::new(
                 self.read_validated_schema_resp(true)?,
             ))),
+            RespTag::TableSchemaV3 => {
+                let schema = self.read_schema_v3()?;
+                schema.validate()?;
+                Ok(TableRpcResponse::TableSchema(Box::new(schema)))
+            }
             RespTag::DirectorySnapshot => Ok(TableRpcResponse::DirectorySnapshot(
                 self.read_validated_directory_resp()?,
             )),
@@ -416,6 +446,11 @@ impl<'a> Reader<'a> {
             })?)),
             RespTag::TableListV2 => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
                 let s = r.read_schema_v2()?;
+                s.validate()?;
+                Ok(s)
+            })?)),
+            RespTag::TableListV3 => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
+                let s = r.read_schema_v3()?;
                 s.validate()?;
                 Ok(s)
             })?)),
@@ -556,17 +591,23 @@ mod tests {
     use crate::{
         shared_ids::ReplicaGroupId,
         table::{
-            codec::{TABLE_WIRE_MAGIC, decode_rpc_response, encode_rpc_response},
+            codec::{
+                TABLE_WIRE_MAGIC, TableWireVersion, decode_rpc_response, encode_rpc_response,
+                encode_rpc_response_versioned,
+            },
             dto::{BatchWriteOp, BatchWriteTableOps},
             dto_hybrid::{
                 ExecutionPath, HybridQueryResp, HybridScoredItem, MultiVectorQueryResp,
                 QueryPlanInfo, ScoredTableItem,
             },
             item::{AttributeValue, KeyScalar},
-            schema::{AttributeType, KeyAttribute, KeySchema, ProvisionedThroughput},
+            schema::{
+                AttributeType, KeyAttribute, KeySchema, ProvisionedThroughput, StreamSpecification,
+                StreamViewType,
+            },
         },
     };
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     const RPC_RESP_FRAME_KIND: u8 = 6;
 
@@ -615,6 +656,8 @@ mod tests {
             },
             created_at_ms: 100,
             incarnation: 0,
+            stream_specification: None,
+            schema_version: 0,
         }
     }
 
@@ -759,10 +802,17 @@ mod tests {
     }
 
     #[test]
-    fn all_twenty_response_variants_roundtrip_deterministically_with_exact_tags() {
+    fn all_response_variants_and_versioned_tags_roundtrip_deterministically() {
         let item = minimal_item();
         let key = minimal_key();
         let schema = minimal_schema();
+        let mut v3_schema = schema.clone();
+        v3_schema.schema_version = 1;
+        v3_schema.stream_specification = Some(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::NewAndOldImages),
+            label_ms: 1_700_000_000_000,
+        });
         let part = minimal_partition();
         let dir = PartitionDirectorySnapshot {
             table_id: TableId(1),
@@ -880,7 +930,10 @@ mod tests {
                     segment_bytes: 2048,
                 }),
             ),
-            (21, TableRpcResponse::TableSchema(Box::new(schema.clone()))),
+            (
+                23,
+                TableRpcResponse::TableSchema(Box::new(v3_schema.clone())),
+            ),
             (14, TableRpcResponse::DirectorySnapshot(dir)),
             (15, TableRpcResponse::PartitionRange(part)),
             (
@@ -935,11 +988,13 @@ mod tests {
                     }),
                 }),
             ),
-            (22, TableRpcResponse::TableList(vec![schema])),
+            (24, TableRpcResponse::TableList(vec![v3_schema.clone()])),
         ];
 
         assert_eq!(cases.len(), 21);
+        let mut seen_tags = BTreeSet::new();
         for (expected_tag, resp) in cases {
+            seen_tags.insert(expected_tag);
             let encoded = encode_rpc_response(&resp).unwrap();
             assert_eq!(&encoded[..6], TABLE_WIRE_MAGIC);
             assert_eq!(encoded[6], RPC_RESP_FRAME_KIND);
@@ -949,11 +1004,64 @@ mod tests {
             // Re-encoding the decoded value must produce byte-identical output.
             assert_eq!(encode_rpc_response(&decoded).unwrap(), encoded);
         }
+
+        // Cover every versioned schema/list wire tag (V1, V2, and V3) exhaustively.
+        let versioned_cases: Vec<(TableWireVersion, u8, TableRpcResponse)> = vec![
+            (
+                TableWireVersion::V1,
+                13,
+                TableRpcResponse::TableSchema(Box::new(schema.clone())),
+            ),
+            (
+                TableWireVersion::V1,
+                20,
+                TableRpcResponse::TableList(vec![schema.clone()]),
+            ),
+            (
+                TableWireVersion::V2,
+                21,
+                TableRpcResponse::TableSchema(Box::new(schema.clone())),
+            ),
+            (
+                TableWireVersion::V2,
+                22,
+                TableRpcResponse::TableList(vec![schema]),
+            ),
+            (
+                TableWireVersion::V3,
+                23,
+                TableRpcResponse::TableSchema(Box::new(v3_schema.clone())),
+            ),
+            (
+                TableWireVersion::V3,
+                24,
+                TableRpcResponse::TableList(vec![v3_schema]),
+            ),
+        ];
+        for (version, expected_tag, resp) in versioned_cases {
+            seen_tags.insert(expected_tag);
+            let encoded = encode_rpc_response_versioned(&resp, version).unwrap();
+            assert_eq!(&encoded[..6], TABLE_WIRE_MAGIC);
+            assert_eq!(encoded[6], RPC_RESP_FRAME_KIND);
+            assert_eq!(encoded[7], expected_tag);
+            let decoded = decode_rpc_response(&encoded).unwrap();
+            assert_eq!(decoded, resp);
+            assert_eq!(
+                encode_rpc_response_versioned(&decoded, version).unwrap(),
+                encoded
+            );
+        }
+
+        let valid_tags: BTreeSet<u8> = (0u8..=u8::MAX)
+            .filter(|&tag| RespTag::decode(tag).is_ok())
+            .collect();
+        assert_eq!(seen_tags, valid_tags);
+        assert_eq!(seen_tags.len(), 25);
     }
 
     #[test]
     fn corrupt_response_tags_and_cdc_kinds_are_rejected() {
-        assert!(decode_rpc_response(&frame(23, &[])).is_err());
+        assert!(decode_rpc_response(&frame(25, &[])).is_err());
         assert!(decode_rpc_response(&frame(255, &[])).is_err());
         assert!(decode_rpc_response(&frame(9, &[2])).is_err());
         assert!(decode_rpc_response(&frame(10, &[0])).is_err());

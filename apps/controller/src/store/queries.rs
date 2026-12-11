@@ -307,21 +307,39 @@ impl ControllerStore {
     }
 
     pub fn get_table_split_op(&self, table_id: TableId) -> Option<crate::store::TableSplitOp> {
-        self.snapshot
-            .load()
-            .catalog
+        let snap = self.snapshot.load();
+        snap.catalog
             .split_ops
             .get(&table_id)
             .map(|op| (**op).clone())
     }
 
     pub fn list_table_split_ops(&self) -> Vec<crate::store::TableSplitOp> {
-        self.snapshot
-            .load()
-            .catalog
+        let snap = self.snapshot.load();
+        snap.catalog
             .split_ops
             .values()
             .map(|op| (**op).clone())
+            .collect()
+    }
+
+    pub fn get_table_schema_publication(
+        &self,
+        table_id: TableId,
+    ) -> Option<crate::store::TableSchemaPublication> {
+        let snap = self.snapshot.load();
+        snap.catalog
+            .schema_publications
+            .get(&table_id)
+            .map(|p| (**p).clone())
+    }
+
+    pub fn list_table_schema_publications(&self) -> Vec<crate::store::TableSchemaPublication> {
+        let snap = self.snapshot.load();
+        snap.catalog
+            .schema_publications
+            .values()
+            .map(|p| (**p).clone())
             .collect()
     }
 
@@ -660,6 +678,8 @@ mod tests {
             throughput: ProvisionedThroughput::default(),
             created_at_ms: 0,
             incarnation: 0,
+            stream_specification: None,
+            schema_version: 0,
         }
     }
 

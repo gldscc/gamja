@@ -10,6 +10,7 @@ mod rpc;
 
 pub(crate) use platform::authorize_table_schema_peer;
 pub(crate) use platform_ids::table_id_conflicts_total;
+pub(crate) use rpc::reconcile_all_table_schema_publications;
 
 use crate::{
     api::{
@@ -75,6 +76,16 @@ pub(crate) async fn handle_request(
                 TABLE_MUTATE_ROLES,
                 "table create worker failed",
                 crud::handle_create_table,
+            )
+            .await
+        }
+        "/v1/ctrl/tables/update" => {
+            dispatch_write(
+                consensus,
+                req,
+                TABLE_MUTATE_ROLES,
+                "table update worker failed",
+                crud::handle_update_table_schema,
             )
             .await
         }

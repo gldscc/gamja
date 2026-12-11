@@ -13,6 +13,10 @@ use crate::{
         projection_rpc::AgentProjectionRpc,
         rdb::{RdbExtensionDeps, build_rdb_extension},
         sqs::MicroStoreSqsRouter,
+        workers::{
+            ControlSyncBackend, ControlSyncInit, ControlSyncMailbox, reconcile_table_schemas,
+            sync_dirty_domains,
+        },
     },
     table_runtime::TableRuntimeConfig,
 };
@@ -20,6 +24,7 @@ use contracts::{
     block::{Attachment, BlockAdmin, BlockImport, RelocationImport, SECTOR_BYTES, VolumeId},
     branch::{BranchId, BranchScope, CreateBranchReq},
     containers::{Create, Directory, Kind, UploadActivity},
+    controller::ControlDomainRevisions,
     projection_rpc::ProjectionRpcReq,
     rdb::{RdbPort, RdbSessionContext},
     routing::{OwnerEpoch, ShardId},
@@ -27,8 +32,9 @@ use contracts::{
     sqs::{CreateQueueReq, DeleteQueueReq, ReceiveMessageReq, SendMessageReq, SqsPort},
     table::{
         AttributeType, EnsurePlatformTableSpec, EnsurePlatformTablesRequest, KeyAttribute,
-        KeySchema, PlatformService, PlatformTableEnsurePort, ProvisionedThroughput, TableId,
-        TableOwnership, TablePort, TableSchema,
+        KeySchema, PartitionDirectoryPort, PlatformService, PlatformTableEnsurePort,
+        ProvisionedThroughput, TableId, TableName, TableOwnership, TablePort, TableSchema,
+        TableSchemaAuthority, UnreachableTableIdAuthority,
     },
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
@@ -53,12 +59,12 @@ impl UploadActivity for NoUploads {
     }
 }
 
-struct TestFixture {
+pub(crate) struct TestFixture {
     workers: crate::lifecycle::ApprovalWorkers,
     router: Arc<MicroStoreRouter>,
     slab: Arc<dyn SlabPort>,
     owner: Arc<pool::approval::Owner>,
-    dir: TempDir,
+    dir: Arc<TempDir>,
 }
 
 impl Drop for TestFixture {
@@ -68,15 +74,19 @@ impl Drop for TestFixture {
 }
 
 impl TestFixture {
-    fn open(shard_count: usize) -> Result<Self> {
-        let dir = TempDir::new()?;
+    pub(crate) fn open(shard_count: usize) -> Result<Self> {
+        let dir = Arc::new(TempDir::new()?);
+        drop(pool::Pool::create_image(
+            dir.path().join("primary.img"),
+            32 << 20,
+            volume::Limits::default(),
+        )?);
+        Self::open_at(dir, shard_count)
+    }
+
+    fn open_at(dir: Arc<TempDir>, shard_count: usize) -> Result<Self> {
         let limits = volume::Limits::default();
         let primary_img = dir.path().join("primary.img");
-        drop(pool::Pool::create_image(
-            &primary_img,
-            32 << 20,
-            limits.clone(),
-        )?);
         let owner = Arc::new(pool::approval::Owner::open_for_serving(
             std::slice::from_ref(&primary_img),
             limits.clone(),
@@ -144,7 +154,7 @@ impl TestFixture {
         )
     }
 
-    fn table_router(&self) -> Arc<MicroStoreTableRouter> {
+    pub(crate) fn table_router(&self) -> Arc<MicroStoreTableRouter> {
         Arc::new(MicroStoreTableRouter::new(
             Arc::clone(&self.router),
             TableRuntimeConfig::default(),
@@ -206,6 +216,8 @@ fn test_table_schema(id: u64, name: &str) -> TableSchema {
         },
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 
@@ -642,6 +654,461 @@ fn first_write_pinning_covers_share_block_import_and_table_paths() -> Result<()>
     );
     assert!(table_router.get_table_schema(TableId(sync_tid)).is_ok());
     assert!(table_router.get_table_schema(plat_tid).is_ok());
+    Ok(())
+}
+
+pub(crate) struct CatalogAuthority(pub(crate) parking_lot::Mutex<Option<TableSchema>>);
+
+impl CatalogAuthority {
+    fn describe(&self, id: TableId) -> Result<TableSchema> {
+        self.0
+            .lock()
+            .as_ref()
+            .filter(|schema| schema.id == id)
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+}
+
+impl TableSchemaAuthority for CatalogAuthority {
+    fn resolve_user_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.0
+            .lock()
+            .as_ref()
+            .filter(|schema| schema.name == name.as_str())
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+
+    fn authorize_schema_install(&self, target: &TableSchema) -> Result<()> {
+        self.describe(target.id)?.validate_schema_revision(target)
+    }
+}
+
+#[test]
+fn missing_initial_schema_recovers_only_while_catalog_incarnation_is_live() -> Result<()> {
+    use contracts::table::{
+        AttributeValue, PartitionId, PollCdcReq, PutItemReq, ReturnValues, StreamConsumerPort,
+        StreamSpecification, StreamViewType, TableSchemaUpdate,
+    };
+
+    let fx = TestFixture::open(4)?;
+    let tid = TableId(504);
+    let mut initial = test_table_schema(tid.0, "missed_initial_schema");
+    initial.incarnation = contracts::table::allocate_table_incarnation();
+    let authority = Arc::new(CatalogAuthority(parking_lot::Mutex::new(Some(
+        initial.clone(),
+    ))));
+    let router = fx
+        .table_router()
+        .as_ref()
+        .clone()
+        .with_table_id_authority(Arc::new(UnreachableTableIdAuthority))
+        .with_schema_authority(authority.clone());
+    let baseline_pins = fx.router.pinned_route_count();
+    let mut pending = initial.clone();
+    pending.apply_schema_update(
+        0,
+        &TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::NewImage),
+            label_ms: 1,
+        }),
+    )?;
+
+    // This primary missed the entire initial installation, including the pin.
+    // The pending v1 publication must install the live incarnation atomically.
+    assert!(matches!(router.get_table_schema(tid), Err(Error::NotFound)));
+    let mut wrong_incarnation = pending.clone();
+    wrong_incarnation.incarnation = contracts::table::allocate_table_incarnation();
+    assert!(matches!(
+        router.sync_table_schema(&wrong_incarnation),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(fx.router.pinned_route_count(), baseline_pins);
+    router.sync_table_schema(&pending)?;
+    assert_eq!(router.get_table_schema(tid)?, pending);
+    assert_eq!(fx.router.pinned_route_count(), baseline_pins + 1);
+    router.sync_table_schema(&pending)?;
+
+    // Reopen the runtime over the durable shard and verify the recovered
+    // descriptor drives actual stream emission, not just metadata lookup.
+    drop(router);
+    let router = fx
+        .table_router()
+        .as_ref()
+        .clone()
+        .with_table_id_authority(Arc::new(UnreachableTableIdAuthority))
+        .with_schema_authority(authority.clone());
+    assert_eq!(router.get_table_schema(tid)?, pending);
+    router.put_item(&PutItemReq {
+        table_id: tid,
+        item: BTreeMap::from([("pk".into(), AttributeValue::S("after-recovery".into()))]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let cdc = router.poll_cdc(&PollCdcReq {
+        table_id: tid,
+        partition_id: PartitionId(1),
+        after_sequence: 0,
+        limit: 10,
+    })?;
+    assert_eq!(cdc.records.len(), 1);
+    assert_eq!(cdc.high_watermark, 1);
+
+    // Once the catalog drops the incarnation, neither a delayed initial nor
+    // a delayed positive revision may allocate any schema or routing state.
+    *authority.0.lock() = None;
+    router.drop_table_schema(tid)?;
+    for schema in [&initial, &pending] {
+        assert!(matches!(
+            router.sync_table_schema(schema),
+            Err(Error::NotFound)
+        ));
+    }
+    assert!(router.list_tables()?.is_empty());
+    assert_eq!(fx.router.pinned_route_count(), baseline_pins);
+    let prefix = ::table::keys::table_prefix(tid)?;
+    for shard in fx.router.healthy_shards() {
+        assert!(
+            shard
+                .snapshot()?
+                .scan_prefix(&prefix, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn table_schema_reconciliation_cleans_install_authorized_before_missed_drop() -> Result<()> {
+    use std::{sync::mpsc, time::Duration};
+
+    struct PausedCatalog {
+        committed: CatalogAuthority,
+        authorized: mpsc::Sender<()>,
+        resume: parking_lot::Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl TableSchemaAuthority for PausedCatalog {
+        fn resolve_user_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+            self.committed.resolve_user_schema_by_name(name)
+        }
+
+        fn authorize_schema_install(&self, target: &TableSchema) -> Result<()> {
+            self.committed.authorize_schema_install(target)?;
+            self.authorized
+                .send(())
+                .expect("test waits for authorization");
+            self.resume
+                .lock()
+                .recv_timeout(Duration::from_secs(10))
+                .expect("test resumes installation");
+            Ok(())
+        }
+    }
+
+    let fx = TestFixture::open(4)?;
+    let mut schema = test_table_schema(505, "delete_during_install");
+    schema.incarnation = contracts::table::allocate_table_incarnation();
+    let (authorized, authorization) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let catalog = Arc::new(PausedCatalog {
+        committed: CatalogAuthority(parking_lot::Mutex::new(Some(schema.clone()))),
+        authorized,
+        resume: parking_lot::Mutex::new(paused),
+    });
+    let router = fx
+        .table_router()
+        .as_ref()
+        .clone()
+        .with_table_id_authority(Arc::new(UnreachableTableIdAuthority))
+        .with_schema_authority(catalog.clone());
+
+    std::thread::scope(|scope| -> Result<()> {
+        let install = scope.spawn(|| router.sync_table_schema(&schema));
+        authorization
+            .recv_timeout(Duration::from_secs(10))
+            .expect("installation waits after the catalog read");
+        assert!(!fx.router.is_key_pinned(&schema.id.0.to_be_bytes()));
+
+        // Commit deletion while the install is paused. The best-effort drop never reaches the agent.
+        *catalog.committed.0.lock() = None;
+        resume.send(()).expect("resume the authorized installation");
+        install.join().expect("join the installation")?;
+        Ok(())
+    })?;
+
+    assert_eq!(router.get_table_schema(schema.id)?, schema);
+    assert!(fx.router.is_key_pinned(&schema.id.0.to_be_bytes()));
+    assert!(reconcile_table_schemas(&router, |id| catalog
+        .committed
+        .describe(id)));
+    assert_table_route_removed(&fx, &router, schema.id)?;
+    assert!(reconcile_table_schemas(&router, |_| panic!(
+        "the route was already removed"
+    )));
+    Ok(())
+}
+
+#[test]
+fn table_schema_reconciliation_reclaims_pin_after_restart_between_delete_and_unpin() -> Result<()> {
+    let fx = TestFixture::open(4)?;
+    let schema = test_table_schema(506, "restart_during_drop");
+    let router = fx.table_router();
+    router.sync_table_schema(&schema)?;
+    // The shard committed the drop, but the process stopped before the router unpinned it.
+    router
+        .engine_for_table(schema.id)?
+        .delete_table(schema.id)?;
+    assert!(fx.router.is_key_pinned(&schema.id.0.to_be_bytes()));
+    let dir = Arc::clone(&fx.dir);
+    drop(router);
+    drop(fx);
+
+    let fx = TestFixture::open_at(Arc::clone(&dir), 4)?;
+    let router = fx.table_router();
+    assert!(matches!(
+        router.get_table_schema(schema.id),
+        Err(Error::NotFound)
+    ));
+    assert!(fx.router.is_key_pinned(&schema.id.0.to_be_bytes()));
+    let catalog = CatalogAuthority(parking_lot::Mutex::new(None));
+    assert!(!reconcile_table_schemas(&router, |_| Err(
+        Error::backend_message("controller unavailable")
+    )));
+    assert!(fx.router.is_key_pinned(&schema.id.0.to_be_bytes()));
+    assert!(reconcile_table_schemas(&router, |id| catalog.describe(id)));
+    assert_table_route_removed(&fx, &router, schema.id)?;
+    assert!(reconcile_table_schemas(&router, |_| panic!(
+        "the route was already removed"
+    )));
+    drop(router);
+    drop(fx);
+
+    let fx = TestFixture::open_at(dir, 4)?;
+    assert_table_route_removed(&fx, &fx.table_router(), schema.id)
+}
+
+#[test]
+fn table_schema_reconciliation_applies_delete_reported_by_first_heartbeat() -> Result<()> {
+    struct Backend {
+        router: MicroStoreTableRouter,
+        catalog: Arc<CatalogAuthority>,
+    }
+
+    impl ControlSyncBackend for Backend {
+        fn sync_topology(&mut self) -> bool {
+            reconcile_table_schemas(&self.router, |id| self.catalog.describe(id))
+        }
+
+        fn sync_limits(&mut self) -> bool {
+            true
+        }
+
+        fn sync_policy(&mut self) -> bool {
+            true
+        }
+
+        fn sync_quota(&mut self) -> bool {
+            true
+        }
+
+        fn sync_shield(&mut self) -> bool {
+            true
+        }
+    }
+
+    let fx = TestFixture::open(4)?;
+    let mut schema = test_table_schema(507, "delete_before_first_heartbeat");
+    schema.incarnation = contracts::table::allocate_table_incarnation();
+    let catalog = Arc::new(CatalogAuthority(parking_lot::Mutex::new(Some(
+        schema.clone(),
+    ))));
+    let router = fx
+        .table_router()
+        .as_ref()
+        .clone()
+        .with_table_id_authority(Arc::new(UnreachableTableIdAuthority))
+        .with_schema_authority(catalog.clone());
+    let mut backend = Backend { router, catalog };
+    backend.router.sync_table_schema(&schema)?;
+    let topology = backend.sync_topology();
+    assert!(topology);
+    assert_eq!(backend.router.get_table_schema(schema.id)?, schema);
+    assert!(fx.router.is_key_pinned(&schema.id.0.to_be_bytes()));
+
+    // The catalog commits DeleteTable after startup reconciliation. Its drop RPC
+    // misses this agent, but the first heartbeat advertises the delete revision.
+    *backend.catalog.0.lock() = None;
+    let revs = ControlDomainRevisions {
+        topology: 2,
+        ..ControlDomainRevisions::default()
+    };
+    let (mailbox, mut applied) = ControlSyncMailbox::after_bootstrap(
+        revs,
+        ControlSyncInit {
+            topology,
+            ..ControlSyncInit::default()
+        },
+    );
+    assert!(!sync_dirty_domains(
+        &mut backend,
+        &mailbox,
+        &mut applied,
+        &gateway_kit::ShutdownSignal::new(),
+    ));
+    assert_eq!(applied.topology, revs.topology);
+    assert_table_route_removed(&fx, &backend.router, schema.id)
+}
+
+#[test]
+fn table_schema_reconciliation_allows_same_name_replacement_on_another_shard() -> Result<()> {
+    let fx = TestFixture::open(4)?;
+    let name = "replacement_after_missed_drop";
+    let old_shard = fx.router.healthy_shards()[0].shard_id;
+    let old_id = (508u64..600)
+        .find(|id| rendezvous_winner(&[0, 1, 2, 3], &id.to_be_bytes()) == old_shard)
+        .expect("an old id on the first shard the local lookup would scan");
+    let mut old = test_table_schema(old_id, name);
+    old.incarnation = contracts::table::allocate_table_incarnation();
+    let new_id = (old_id + 1..650)
+        .find(|id| rendezvous_winner(&[0, 1, 2, 3], &id.to_be_bytes()) != old_shard)
+        .expect("a replacement id on another shard");
+    let mut replacement = test_table_schema(new_id, name);
+    replacement.incarnation = contracts::table::allocate_table_incarnation();
+    let catalog = Arc::new(CatalogAuthority(parking_lot::Mutex::new(Some(old.clone()))));
+    let router = fx
+        .table_router()
+        .as_ref()
+        .clone()
+        .with_table_id_authority(Arc::new(UnreachableTableIdAuthority))
+        .with_schema_authority(catalog.clone());
+
+    router.sync_table_schema(&old)?;
+    // A drop was missed, then the controller committed a new incarnation under the same name.
+    *catalog.0.lock() = Some(replacement.clone());
+    let name = TableName::parse(name)?;
+    let lookup = || PartitionDirectoryPort::get_table_schema_by_name(&router, &name);
+    assert!(matches!(lookup(), Err(Error::NotFound)));
+    router.sync_table_schema(&replacement)?;
+    assert_ne!(
+        fx.router
+            .shard_for_key_healthy(&new_id.to_be_bytes())?
+            .shard_id,
+        old_shard
+    );
+    assert_eq!(router.get_table_schema(old.id)?, old);
+    assert_eq!(router.get_table_schema(replacement.id)?, replacement);
+    assert_eq!(lookup()?, replacement);
+    assert_eq!(old.schema_version, replacement.schema_version);
+    router.sync_table_schema(&old)?;
+    assert_eq!(lookup()?, replacement);
+
+    // A cold name cache must also resolve the replacement while both shards still
+    // hold descriptors and the old shard comes first in the local scan order.
+    router.name_index.remove(name.as_str());
+    assert_eq!(lookup()?, replacement);
+    assert_eq!(router.get_table_schema(old.id)?, old);
+
+    assert!(reconcile_table_schemas(&router, |id| catalog.describe(id)));
+    assert_table_route_removed(&fx, &router, old.id)?;
+    assert_eq!(lookup()?, replacement);
+    assert!(fx.router.is_key_pinned(&new_id.to_be_bytes()));
+    Ok(())
+}
+
+fn assert_table_route_removed(
+    fx: &TestFixture,
+    router: &MicroStoreTableRouter,
+    id: TableId,
+) -> Result<()> {
+    assert!(matches!(router.get_table_schema(id), Err(Error::NotFound)));
+    assert!(!fx.router.is_key_pinned(&id.0.to_be_bytes()));
+    let prefix = ::table::keys::table_prefix(id)?;
+    for shard in fx.router.healthy_shards() {
+        assert!(
+            shard
+                .snapshot()?
+                .scan_prefix(&prefix, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn delayed_schema_update_after_drop_leaves_no_schema_keys_or_route_pin() -> Result<()> {
+    use contracts::table::{
+        AttributeValue, PutItemReq, ReturnValues, StreamSpecification, StreamViewType,
+        TableSchemaUpdate,
+    };
+
+    let fx = TestFixture::open(4)?;
+    let router = fx.table_router();
+    let tid = TableId(503);
+    let schema = test_table_schema(tid.0, "delayed_publication");
+    let baseline_pins = fx.router.pinned_route_count();
+    router.sync_table_schema(&schema)?;
+    let mut pending = router.get_table_schema(tid)?;
+    pending.apply_schema_update(
+        0,
+        &TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::NewImage),
+            label_ms: 1,
+        }),
+    )?;
+    router.put_item(&PutItemReq {
+        table_id: tid,
+        item: BTreeMap::from([("pk".into(), AttributeValue::S("before-drop".into()))]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    router.drop_table_schema(tid)?;
+
+    // The stale publication was already in flight when the lifecycle drop
+    // committed. Updating it must neither recreate a schema nor pin a shard.
+    assert!(matches!(
+        router.sync_table_schema(&pending),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(router.get_table_schema(tid), Err(Error::NotFound)));
+    assert!(router.list_tables()?.is_empty());
+    assert_eq!(fx.router.pinned_route_count(), baseline_pins);
+    let prefix = ::table::keys::table_prefix(tid)?;
+    for shard in fx.router.healthy_shards() {
+        assert!(
+            shard
+                .snapshot()?
+                .scan_prefix(&prefix, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
+
+    // Reusing the ID in a fixture cannot make an old incarnation update valid.
+    let mut replacement = schema;
+    replacement.incarnation = contracts::table::allocate_table_incarnation();
+    router.sync_table_schema(&replacement)?;
+    assert!(matches!(
+        router.sync_table_schema(&pending),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(router.get_table_schema(tid)?, replacement);
+    router.drop_table_schema(tid)?;
+    assert_eq!(fx.router.pinned_route_count(), baseline_pins);
+    for shard in fx.router.healthy_shards() {
+        assert!(
+            shard
+                .snapshot()?
+                .scan_prefix(&prefix, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
     Ok(())
 }
 
