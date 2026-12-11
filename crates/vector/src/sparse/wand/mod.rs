@@ -43,28 +43,28 @@ pub enum SparseScoreMode<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct ScoredDoc {
+pub(super) struct ScoredDoc<K> {
     pub(super) score: f32,
-    pub(super) doc_id: u64,
+    pub(super) key: K,
 }
 
-impl PartialEq for ScoredDoc {
+impl<K: Ord> PartialEq for ScoredDoc<K> {
     fn eq(&self, other: &Self) -> bool {
-        self.score.to_bits() == other.score.to_bits() && self.doc_id == other.doc_id
+        self.cmp(other).is_eq()
     }
 }
 
-impl Eq for ScoredDoc {}
+impl<K: Ord> Eq for ScoredDoc<K> {}
 
-impl Ord for ScoredDoc {
+impl<K: Ord> Ord for ScoredDoc<K> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.score
             .total_cmp(&other.score)
-            .then_with(|| other.doc_id.cmp(&self.doc_id))
+            .then_with(|| other.key.cmp(&self.key))
     }
 }
 
-impl PartialOrd for ScoredDoc {
+impl<K: Ord> PartialOrd for ScoredDoc<K> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
@@ -82,17 +82,30 @@ pub(super) struct CursorState {
 }
 
 /// Reusable per-worker sparse WAND search buffers eliminating per-query cursor, heap, and merge allocations.
-#[derive(Debug, Default)]
-pub struct WandSearchScratch {
+#[derive(Debug)]
+pub struct WandSearchScratch<K: Ord = u64> {
     pub(super) merged_bm25: Vec<(u32, u32)>,
     pub(super) merged_dot: Vec<(u32, f32)>,
     pub(super) cursors: Vec<CursorState>,
-    pub(super) heap: BinaryHeap<Reverse<ScoredDoc>>,
-    pub(super) scored_buf: Vec<ScoredDoc>,
+    pub(super) heap: BinaryHeap<Reverse<ScoredDoc<K>>>,
+    pub(super) scored_buf: Vec<ScoredDoc<K>>,
     pub(super) last_stats: SearchStats,
 }
 
-impl WandSearchScratch {
+impl<K: Ord> Default for WandSearchScratch<K> {
+    fn default() -> Self {
+        Self {
+            merged_bm25: Vec::new(),
+            merged_dot: Vec::new(),
+            cursors: Vec::new(),
+            heap: BinaryHeap::new(),
+            scored_buf: Vec::new(),
+            last_stats: SearchStats::default(),
+        }
+    }
+}
+
+impl<K: Ord> WandSearchScratch<K> {
     /// Creates an empty [`WandSearchScratch`].
     pub fn new() -> Self {
         Self::default()
@@ -109,8 +122,8 @@ impl WandSearchScratch {
         self.merged_bm25.capacity() * std::mem::size_of::<(u32, u32)>()
             + self.merged_dot.capacity() * std::mem::size_of::<(u32, f32)>()
             + self.cursors.capacity() * std::mem::size_of::<CursorState>()
-            + self.heap.capacity() * std::mem::size_of::<Reverse<ScoredDoc>>()
-            + self.scored_buf.capacity() * std::mem::size_of::<ScoredDoc>()
+            + self.heap.capacity() * std::mem::size_of::<Reverse<ScoredDoc<K>>>()
+            + self.scored_buf.capacity() * std::mem::size_of::<ScoredDoc<K>>()
     }
 }
 
@@ -310,14 +323,14 @@ fn collect_top_k<F: FnMut(u64) -> bool>(
     top_k: usize,
     filter: &mut F,
 ) -> Vec<(u64, f32)> {
-    let mut ranked: Vec<ScoredDoc> = scores
+    let mut ranked: Vec<ScoredDoc<u64>> = scores
         .into_iter()
         .filter(|(doc_id, _)| filter(*doc_id))
-        .map(|(doc_id, score)| ScoredDoc { score, doc_id })
+        .map(|(doc_id, score)| ScoredDoc { score, key: doc_id })
         .collect();
     ranked.sort_by(|a, b| b.cmp(a));
     ranked.truncate(top_k);
-    ranked.into_iter().map(|s| (s.doc_id, s.score)).collect()
+    ranked.into_iter().map(|s| (s.key, s.score)).collect()
 }
 
 pub(super) fn merge_bm25_terms(query_terms: &[(u32, u32)], out: &mut Vec<(u32, u32)>) {

@@ -34,9 +34,8 @@ use std::{
 use vector::DistanceMetricExt;
 use volume::Snapshot;
 
-#[derive(Clone)]
 enum HitOrigin {
-    Main,
+    Main(Option<Item>),
     Delta(usize),
 }
 
@@ -130,10 +129,26 @@ pub(super) fn execute_dense_branch_query(
     )?;
 
     // Merge Set 1 + Set 2 + Set 3 deterministically by (score ASC, key ASC).
-    let merge_cap = if filter.is_some() { base_k } else { req.top_k };
+    let merge_cap = req.top_k;
     let mut heap: BinaryHeap<DenseMergedEntry> = BinaryHeap::with_capacity(merge_cap.min(1024));
     for (score, key) in main_candidates {
-        push_dense_entry(&mut heap, merge_cap, score, key, HitOrigin::Main);
+        if let Some(pk_filter) = &req.partition_key
+            && !key_matches_partition(&key.pk, pk_filter, schema.key_schema.partition_key.kind)?
+        {
+            continue;
+        }
+        let item = if let Some(filter) = &filter {
+            let Some(item) = hydrate_main_row_optional(engine, &snap, req.table_id, &key)? else {
+                continue;
+            };
+            if !filter.eval(&item)? {
+                continue;
+            }
+            format_dense_item(item, req, vidx)
+        } else {
+            None
+        };
+        push_dense_entry(&mut heap, merge_cap, score, key, HitOrigin::Main(item));
     }
 
     // Set 2 + Set 3: Exact SIMD scoring over contiguous delta vector matrix.
@@ -145,10 +160,8 @@ pub(super) fn execute_dense_branch_query(
             engine,
             snap: &snap,
             req,
-            schema: &schema,
             vidx,
             delta: &delta,
-            filter: filter.as_ref(),
         },
         merged,
     )?;
@@ -334,10 +347,8 @@ struct HydrateDenseCtx<'a> {
     engine: &'a TableEngine,
     snap: &'a Snapshot,
     req: &'a VectorQueryReq,
-    schema: &'a TableSchema,
     vidx: &'a VectorIndexSpec,
     delta: &'a BranchDelta,
-    filter: Option<&'a CompiledFilter<'a>>,
 }
 
 fn hydrate_dense_hits(
@@ -346,15 +357,6 @@ fn hydrate_dense_hits(
 ) -> Result<Vec<VectorSearchHit>> {
     let mut hits = Vec::with_capacity(ctx.req.top_k);
     for entry in merged {
-        if let Some(pk_filter) = &ctx.req.partition_key
-            && !key_matches_partition(
-                &entry.key.pk,
-                pk_filter,
-                ctx.schema.key_schema.partition_key.kind,
-            )?
-        {
-            continue;
-        }
         let out_item = match entry.origin {
             HitOrigin::Delta(live_idx) => {
                 // Filter was already evaluated during delta scoring.
@@ -368,26 +370,14 @@ fn hydrate_dense_hits(
                     None
                 }
             }
-            HitOrigin::Main => {
-                if !ctx.req.include_item && ctx.filter.is_none() {
-                    None
-                } else {
-                    let Some(item) = hydrate_main_row_optional(
-                        ctx.engine,
-                        ctx.snap,
-                        ctx.req.table_id,
-                        &entry.key,
-                    )?
-                    else {
-                        continue;
-                    };
-                    if let Some(f) = ctx.filter
-                        && !f.eval(&item)?
-                    {
-                        continue;
-                    }
-                    format_dense_item(item, ctx.req, ctx.vidx)
-                }
+            HitOrigin::Main(item) if item.is_some() || !ctx.req.include_item => item,
+            HitOrigin::Main(_) => {
+                let Some(item) =
+                    hydrate_main_row_optional(ctx.engine, ctx.snap, ctx.req.table_id, &entry.key)?
+                else {
+                    continue;
+                };
+                format_dense_item(item, ctx.req, ctx.vidx)
             }
         };
         hits.push(VectorSearchHit {

@@ -12,18 +12,20 @@ use self::{
     },
     legs::{LegOutput, SearchLeg, execute_leg},
 };
-use crate::engine::TableEngine;
+use crate::{engine::TableEngine, keys};
 use contracts::table::{
     ExecutionPath, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp,
-    QueryPlanInfo, SparseIndexSpec, TableSchema, VectorIndexSpec,
+    QueryPlanInfo, SparseIndexSpec, TableId, TableSchema, VectorIndexSpec,
 };
 use model::{Error, Result};
 use std::{cell::RefCell, sync::Arc};
 use vector::{MultiVectorSearchScratch, WandSearchScratch};
+use volume::Snapshot;
 
 pub(crate) struct HybridSearchScratch {
     pub(crate) wand: WandSearchScratch,
-    pub(crate) multivec: MultiVectorSearchScratch,
+    pub(crate) keyed_wand: WandSearchScratch<Vec<u8>>,
+    pub(crate) multivec: MultiVectorSearchScratch<Vec<u8>>,
     pub(crate) raw_q: Vec<(u32, f32)>,
     pub(crate) vec_buf: Vec<f32>,
 }
@@ -36,6 +38,7 @@ impl HybridSearchScratch {
     fn with_vec_buf(vec_buf: Vec<f32>) -> Self {
         Self {
             wand: WandSearchScratch::new(),
+            keyed_wand: WandSearchScratch::new(),
             multivec: MultiVectorSearchScratch::new(),
             raw_q: Vec::new(),
             vec_buf,
@@ -66,6 +69,19 @@ pub(crate) fn hybrid_scratch_reserved_bytes() -> (usize, usize) {
             (s.wand.reserved_bytes(), s.multivec.reserved_bytes())
         })
     })
+}
+
+/// Reads the canonical order-encoded TableKey for a snapshot index candidate.
+pub(crate) fn snapshot_rank_key(
+    snap: &Snapshot,
+    table_id: TableId,
+    doc_id: u64,
+) -> Result<Vec<u8>> {
+    let doc_id =
+        u32::try_from(doc_id).map_err(|_| Error::corruption("invalid table document ID"))?;
+    let key = keys::doc_key_by_id(table_id, doc_id)?;
+    snap.get_with(&key, |raw| Ok(raw.to_vec()))?
+        .ok_or_else(|| Error::corruption("table index document is missing its key mapping"))
 }
 
 impl TableEngine {
@@ -265,6 +281,7 @@ impl TableEngine {
                     spec: mv_spec,
                     query_vectors: &req.query_vectors,
                     top_k: req.top_k,
+                    shadowed: None,
                 },
                 &filter_stage,
                 scratch,
@@ -278,14 +295,8 @@ impl TableEngine {
                     .unwrap_or(index_len as u64),
                 selectivity_bps: filter_stage.selectivity_bps(),
             };
-            let items = materialize_multivec_items(
-                self,
-                &snap,
-                req.table_id,
-                &ranked,
-                req.include_item,
-                filter_stage.payload_cache(),
-            )?;
+            let items =
+                materialize_multivec_items(self, &snap, req.table_id, ranked, req.include_item)?;
 
             self.record_vector_query(req.table_id);
             Ok(MultiVectorQueryResp {

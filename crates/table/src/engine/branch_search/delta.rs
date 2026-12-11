@@ -5,7 +5,7 @@ use crate::{
     engine::{
         branch_view::TableBranchViewExt,
         hybrid::{
-            cache::CachedPayloadIndex,
+            cache::resolve_doc_id_from_snap,
             codec::{SparseDocRecord, extract_payload_attrs},
         },
     },
@@ -287,41 +287,14 @@ impl BranchDelta {
         &self,
         snap: &Snapshot,
         table_id: TableId,
-        p_cache: Option<&CachedPayloadIndex>,
     ) -> Result<Arc<HashSet<u32>>> {
         if let Some(existing) = self.shadowed_doc_ids.read().as_ref() {
             return Ok(Arc::clone(existing));
         }
         let mut ids = HashSet::with_capacity(self.shadowed.len());
-        if !self.shadowed.is_empty() {
-            if let Some(pc) = p_cache {
-                let guard = pc.state.read();
-                for key in &self.shadowed {
-                    let comp = key.encode_composite_key()?;
-                    if let Some(&doc_id) = guard.key_to_doc.get(&comp) {
-                        ids.insert(doc_id);
-                    }
-                }
-            } else {
-                let mut map_keys: Vec<Vec<u8>> = Vec::with_capacity(self.shadowed.len());
-                for key in &self.shadowed {
-                    let comp = key.encode_composite_key()?;
-                    map_keys.push(keys::doc_map_key(table_id, &comp)?);
-                }
-                map_keys.sort_unstable();
-                map_keys.dedup();
-                for chunk in map_keys.chunks(volume::tree::MAX_INLINE_LOOKUPS) {
-                    let refs: Vec<&[u8]> = chunk.iter().map(Vec::as_slice).collect();
-                    snap.visit_inline_sorted(&refs, |_idx, raw| {
-                        if let Some(raw) = raw {
-                            if raw.len() != 4 {
-                                return Err(Error::corruption("invalid doc_map length"));
-                            }
-                            ids.insert(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]));
-                        }
-                        Ok(())
-                    })?;
-                }
+        for key in &self.shadowed {
+            if let Some(doc_id) = resolve_doc_id_from_snap(snap, table_id, key)? {
+                ids.insert(doc_id);
             }
         }
         let built = Arc::new(ids);
@@ -358,25 +331,14 @@ impl BranchDelta {
         let mut df_deltas: HashMap<u32, i64> = HashMap::new();
 
         // Subtract main's current sparse state M(K) for every shadowed key present in main.
-        if !shadowed_doc_ids.is_empty() {
-            let mut sdoc_keys: Vec<Vec<u8>> = Vec::with_capacity(shadowed_doc_ids.len());
-            for &doc_id in shadowed_doc_ids {
-                sdoc_keys.push(keys::sparse_doc_key(table_id, sidx_id, doc_id)?);
-            }
-            sdoc_keys.sort_unstable();
-            for chunk in sdoc_keys.chunks(volume::tree::MAX_INLINE_LOOKUPS) {
-                let refs: Vec<&[u8]> = chunk.iter().map(Vec::as_slice).collect();
-                snap.visit_inline_sorted(&refs, |_idx, raw| {
-                    if let Some(raw) = raw {
-                        let rec = SparseDocRecord::decode(raw)?;
-                        doc_count_delta -= 1;
-                        total_doc_len_delta -= i64::from(rec.doc_len);
-                        for tid in rec.term_ids {
-                            *df_deltas.entry(tid).or_insert(0) -= 1;
-                        }
-                    }
-                    Ok(())
-                })?;
+        for &doc_id in shadowed_doc_ids {
+            let key = keys::sparse_doc_key(table_id, sidx_id, doc_id)?;
+            if let Some(rec) = snap.get_with(&key, SparseDocRecord::decode)? {
+                doc_count_delta -= 1;
+                total_doc_len_delta -= i64::from(rec.doc_len);
+                for tid in rec.term_ids {
+                    *df_deltas.entry(tid).or_insert(0) -= 1;
+                }
             }
         }
 

@@ -3,7 +3,10 @@ use super::{
     dense::run_bounded_dense_expansion, sparse::compute_branch_bm25_stats_for_terms,
 };
 use crate::{
-    engine::{TableEngine, vector_search::MainDenseCandidates},
+    engine::{
+        TableEngine,
+        vector_search::{DenseHybridQuery, MainDenseCandidates},
+    },
     test_support::{branch_ctx, create_branch_meta, simple_schema, temp_store, tkey},
     workers::SpfreshMaintainer,
 };
@@ -12,7 +15,7 @@ use contracts::{
     branch::{BranchId, BranchSelector},
     table::{
         AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, DeleteItemReq,
-        DistanceMetric, FusionStrategy, GetItemReq, HybridQueryReq, Item, KeyScalar,
+        DistanceMetric, FilterExpr, FusionStrategy, GetItemReq, HybridQueryReq, Item, KeyScalar,
         MultiVectorIndexSpec, MultiVectorQueryReq, PayloadFieldType, PayloadIndexSpec,
         PayloadPredicate, PayloadValue, PutItemReq, QuantizationKind, ReturnValues,
         SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId, TableKey, TablePort,
@@ -28,7 +31,7 @@ use vector::{
     DistanceMetricExt,
     sparse::{bm25_idf, bm25_tf, coalesce_sparse_terms},
 };
-use volume::Store;
+use volume::{Limits, Store, device::Group};
 
 struct TestRng(u64);
 
@@ -189,7 +192,7 @@ fn setup_engine(name: &str, size_bytes: u64) -> (tempfile::TempDir, Arc<Store>, 
 
 fn put_main_batch(engine: &TableEngine, tid: TableId, items: &[Item]) {
     for chunk in items.chunks(25) {
-        engine
+        let resp = engine
             .batch_write(&BatchWriteReq {
                 tables: vec![BatchWriteTableOps {
                     table_id: tid,
@@ -197,6 +200,10 @@ fn put_main_batch(engine: &TableEngine, tid: TableId, items: &[Item]) {
                 }],
             })
             .expect("batch put");
+        assert!(
+            resp.unprocessed.is_empty(),
+            "fixture batch was not fully written"
+        );
     }
 }
 
@@ -269,19 +276,37 @@ fn score_item_bm25(
         return 0.0;
     };
     let (tf_pairs, total_tokens) = vector::tokenize_for_bm25(text);
-    let tf_map: HashMap<u32, f32> = tf_pairs.into_iter().map(|(t, c)| (t, c as f32)).collect();
     let dl = total_tokens.max(1) as f32;
     let mut score = 0.0f32;
     for &(tid, qw) in q_terms {
-        if let Some(&tf) = tf_map.get(&tid) {
+        if let Some((_, tf)) = tf_pairs.iter().find(|(term, _)| *term == tid) {
             let df = stats.df(tid);
             if df > 0 {
                 let idf = bm25_idf(df, stats.doc_count);
-                score += qw * idf * bm25_tf(tf, dl, stats.avg_dl, params);
+                score += qw * idf * bm25_tf(*tf as f32, dl, stats.avg_dl, params);
             }
         }
     }
     score
+}
+
+fn reference_top_k(
+    mut scored: Vec<(i64, f32)>,
+    top_k: usize,
+    score_order: impl Fn(&f32, &f32) -> std::cmp::Ordering,
+) -> Vec<(TableKey, f32)> {
+    // All fixture keys share one partition and sort by their numeric row ID.
+    let order =
+        |a: &(i64, f32), b: &(i64, f32)| score_order(&a.1, &b.1).then_with(|| a.0.cmp(&b.0));
+    if scored.len() > top_k {
+        scored.select_nth_unstable_by(top_k, &order);
+        scored.truncate(top_k);
+    }
+    scored.sort_unstable_by(order);
+    scored
+        .into_iter()
+        .map(|(id, score)| (doc_key(id), score))
+        .collect()
 }
 
 fn brute_force_dense_topk(
@@ -289,18 +314,16 @@ fn brute_force_dense_topk(
     query: &[f32],
     top_k: usize,
 ) -> Vec<(TableKey, f32)> {
-    let mut scored: Vec<(TableKey, f32)> = rows
+    let scored: Vec<(i64, f32)> = rows
         .iter()
         .filter_map(|(&id, item)| {
             let AttributeValue::V(v) = item.get("emb")? else {
                 return None;
             };
-            Some((doc_key(id), DistanceMetric::L2.distance(query, v)))
+            Some((id, DistanceMetric::L2.distance(query, v)))
         })
         .collect();
-    scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| cmp_table_key(&a.0, &b.0)));
-    scored.truncate(top_k);
-    scored
+    reference_top_k(scored, top_k, f32::total_cmp)
 }
 
 fn brute_force_multivec_topk(
@@ -309,7 +332,7 @@ fn brute_force_multivec_topk(
     top_k: usize,
 ) -> Vec<(TableKey, f32)> {
     let q_refs: Vec<&[f32]> = query_tokens.iter().map(Vec::as_slice).collect();
-    let mut scored: Vec<(TableKey, f32)> = rows
+    let scored: Vec<(i64, f32)> = rows
         .iter()
         .filter_map(|(&id, item)| {
             let AttributeValue::MultiVector(toks) = item.get("mv")? else {
@@ -317,12 +340,10 @@ fn brute_force_multivec_topk(
             };
             let d_refs: Vec<&[f32]> = toks.iter().map(Vec::as_slice).collect();
             let sim = vector::max_sim_metric_exact(&q_refs, &d_refs, DistanceMetric::Dot).ok()?;
-            Some((doc_key(id), sim))
+            Some((id, sim))
         })
         .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| cmp_table_key(&a.0, &b.0)));
-    scored.truncate(top_k);
-    scored
+    reference_top_k(scored, top_k, |a, b| b.total_cmp(a))
 }
 
 fn brute_force_sparse_topk(
@@ -337,16 +358,14 @@ fn brute_force_sparse_topk(
         .collect();
     let q_terms = coalesce_sparse_terms(raw).unwrap();
     let params = vector::sparse::Bm25Params::from_millis(1200, 750).unwrap();
-    let mut scored: Vec<(TableKey, f32)> = rows
+    let scored: Vec<(i64, f32)> = rows
         .iter()
         .filter_map(|(&id, item)| {
             let s = score_item_bm25(item, &q_terms, stats, params);
-            (s > 0.0).then(|| (doc_key(id), s))
+            (s > 0.0).then_some((id, s))
         })
         .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| cmp_table_key(&a.0, &b.0)));
-    scored.truncate(top_k);
-    scored
+    reference_top_k(scored, top_k, |a, b| b.total_cmp(a))
 }
 
 fn fuse_reference_rrf(
@@ -382,13 +401,64 @@ fn key_to_id(k: &TableKey) -> Option<i64> {
     }
 }
 
+// Reproduce the issue's expansion rules independently of the branch implementation.
+fn reference_main_candidates(
+    base_k: usize,
+    shadowed: &HashSet<TableKey>,
+    mut query: impl FnMut(usize) -> MainDenseCandidates,
+) -> Vec<(TableKey, f32)> {
+    let mut requested = base_k;
+    let mut candidates;
+    let mut attempt = 0;
+    loop {
+        let result = query(requested);
+        let saturated = result.delta_returned.max(result.spfresh_returned) >= requested;
+        candidates = result.candidates;
+        let window = candidates.len().min(requested);
+        let hidden = candidates[..window]
+            .iter()
+            .filter(|(_, key)| shadowed.contains(key))
+            .count();
+        let next = base_k + hidden;
+        if !saturated || window - hidden >= base_k || next <= requested || attempt == 4 {
+            break;
+        }
+        requested = next;
+        attempt += 1;
+    }
+    candidates
+        .into_iter()
+        .filter_map(|(distance, key)| (!shadowed.contains(&key)).then_some((key, distance)))
+        .collect()
+}
+
 fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queries: usize) {
-    let size_bytes = if main_rows > 10_000 {
-        512 << 20
+    let at_scale = main_rows > 10_000;
+    let (_dir, store, engine) = if at_scale {
+        let dir = tempfile::tempdir().unwrap();
+        let group =
+            Group::create_image(dir.path().join("branch-three-set-prop.img"), 128_u64 << 30)
+                .unwrap();
+        let limits = Limits {
+            // Keep SPFresh's batched transactions below the raw limit even when generation
+            // history adds preimages, while avoiding repeated small B+Tree commits.
+            max_write_operations: 1 << 20,
+            max_write_bytes: 128 << 20,
+            max_transfer_bytes: 32 << 20,
+            ..Limits::for_memory_budget(4 << 30).unwrap()
+        };
+        let store = Arc::new(Store::new(group, limits).unwrap());
+        // The scale fixture needs room for a full CAS checkpoint outside the metadata ring.
+        let slab = replication::slab::SlabFabric::open_embedded_container(
+            store.block_container(),
+            Some(Arc::clone(&store)),
+        )
+        .unwrap();
+        let engine = Arc::new(TableEngine::new(Arc::clone(&store), Arc::new(slab)));
+        (dir, store, engine)
     } else {
-        64 << 20
+        setup_engine("branch-three-set-prop.img", 64 << 20)
     };
-    let (_dir, store, engine) = setup_engine("branch-three-set-prop.img", size_bytes);
     let tid = TableId(501);
     let dim = 16usize;
     let mv_dim = 8usize;
@@ -403,11 +473,25 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
         .collect();
 
     let mut main_at_base: HashMap<i64, Item> = HashMap::with_capacity(main_rows);
-    let mut batch = Vec::with_capacity(main_rows);
+    let mut batch = Vec::with_capacity(25);
+    let maintainer = SpfreshMaintainer::new(&engine);
     for i in 0..main_rows {
         let cid = i % num_clusters;
         let emb = rng.clustered_vec(&centers[cid], 0.25);
-        let body = gen_body(&mut rng, 8);
+        let body = if at_scale {
+            // Include vector-only rows with an empty body in the BM25 corpus. Every fourth row
+            // contributes a posting, and the branch mutations exercise multi-term documents.
+            let term = VOCAB[(rng.next_u64() as usize) % VOCAB.len()];
+            if i % 4 == 0 {
+                std::iter::repeat_n(term, i % 7 + 1)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                String::new()
+            }
+        } else {
+            gen_body(&mut rng, 8)
+        };
         let tag = if i % 4 == 0 { "hot" } else { "cold" };
         let mv = vec![
             rng.clustered_vec(&mv_centers[cid], 0.2),
@@ -416,11 +500,17 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
         let item = make_item(i as i64, emb, body, tag, mv);
         main_at_base.insert(i as i64, item.clone());
         batch.push(item);
+        if batch.len() == 25 {
+            put_main_batch(&engine, tid, &batch);
+            batch.clear();
+        }
+        if (i + 1) % 10_000 == 0 {
+            store.checkpoint().unwrap();
+        }
     }
     put_main_batch(&engine, tid, &batch);
-    SpfreshMaintainer::new(&engine)
-        .maintain_once(tid, "dense_idx")
-        .unwrap();
+    let compacted = maintainer.maintain_once(tid, "dense_idx").unwrap();
+    assert_eq!(compacted.compacted_vectors, main_rows as u64);
 
     create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
     let feat_sel = branch_selector("feat");
@@ -608,6 +698,7 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
     let mut mv_branch_hits = 0usize;
     let mut mv_main_hits = 0usize;
 
+    let mut sparse_references = HashMap::new();
     for q_idx in 0..num_queries {
         let cid = q_idx % num_clusters;
         let q_vec = rng.clustered_vec(&centers[cid], 0.30);
@@ -641,8 +732,10 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
             .vector_query_selector(&vreq, Some(&feat_sel))
             .unwrap();
 
-        let bf_branch_dense = brute_force_dense_topk(&branch_truth, &q_vec, top_k);
-        let bf_main_dense = brute_force_dense_topk(&main_current, &q_vec, top_k);
+        let bf_branch_dense_leg = brute_force_dense_topk(&branch_truth, &q_vec, leg_k);
+        let bf_main_dense_leg = brute_force_dense_topk(&main_current, &q_vec, leg_k);
+        let bf_branch_dense = &bf_branch_dense_leg[..top_k];
+        let bf_main_dense = &bf_main_dense_leg[..top_k];
 
         let branch_dense_keys: Vec<TableKey> =
             branch_dense.hits.iter().map(|h| h.key.clone()).collect();
@@ -650,7 +743,7 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
             main_dense.hits.iter().map(|h| h.key.clone()).collect();
 
         // Property (ii): every changed row in brute-force branch top-10 MUST be returned!
-        for (bf_k, _) in &bf_branch_dense {
+        for (bf_k, _) in bf_branch_dense {
             if changed_ids.contains(bf_k) {
                 assert!(
                     branch_dense_keys.contains(bf_k),
@@ -659,16 +752,22 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
             }
         }
         // Property (i): exact parity with ANN-main-minus-shadowed + exact changed rows.
-        let mut ref_dense_map: HashMap<TableKey, f32> = HashMap::new();
-        let vreq_wide = VectorQueryReq {
-            top_k: top_k + shadowed_keys.len().min(64),
-            ..vreq.clone()
-        };
-        for h in engine.vector_query(&vreq_wide).unwrap().hits {
-            if !shadowed_keys.contains(&h.key) {
-                ref_dense_map.insert(h.key, h.score);
-            }
-        }
+        let snap = store.snapshot().unwrap();
+        let mut ref_dense_map: HashMap<TableKey, f32> =
+            reference_main_candidates(top_k, &shadowed_keys, |requested| {
+                engine
+                    .gather_vector_candidates_with_k(
+                        &snap,
+                        &vreq,
+                        &schema.vector_indexes[0],
+                        None,
+                        requested,
+                        1,
+                    )
+                    .unwrap()
+            })
+            .into_iter()
+            .collect();
         for k in &changed_ids {
             if let Some(id) = key_to_id(k)
                 && let Some(item) = branch_truth.get(&id)
@@ -720,16 +819,16 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
             .hybrid_query_selector(&hreq, Some(&feat_sel))
             .unwrap();
 
-        let bf_branch_dense_leg = brute_force_dense_topk(&branch_truth, &q_vec, leg_k);
-        let bf_branch_sparse_leg =
-            brute_force_sparse_topk(&branch_truth, &q_text, &expected_branch_stats, leg_k);
+        let (bf_branch_sparse_leg, bf_main_sparse_leg) =
+            sparse_references.entry(q_text).or_insert_with_key(|text| {
+                (
+                    brute_force_sparse_topk(&branch_truth, text, &expected_branch_stats, leg_k),
+                    brute_force_sparse_topk(&main_current, text, &expected_main_stats, leg_k),
+                )
+            });
         let bf_branch_hybrid =
-            fuse_reference_rrf(&bf_branch_dense_leg, &bf_branch_sparse_leg, 60, top_k);
-
-        let bf_main_dense_leg = brute_force_dense_topk(&main_current, &q_vec, leg_k);
-        let bf_main_sparse_leg =
-            brute_force_sparse_topk(&main_current, &q_text, &expected_main_stats, leg_k);
-        let bf_main_hybrid = fuse_reference_rrf(&bf_main_dense_leg, &bf_main_sparse_leg, 60, top_k);
+            fuse_reference_rrf(&bf_branch_dense_leg, bf_branch_sparse_leg, 60, top_k);
+        let bf_main_hybrid = fuse_reference_rrf(&bf_main_dense_leg, bf_main_sparse_leg, 60, top_k);
 
         let branch_hybrid_keys: Vec<TableKey> =
             branch_hybrid.items.iter().map(|h| h.key.clone()).collect();
@@ -758,16 +857,25 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
             );
         }
 
-        let mut ref_hybrid_dense_map: HashMap<TableKey, f32> = HashMap::new();
-        let vreq_leg = VectorQueryReq {
-            top_k: leg_k + shadowed_keys.len().min(128),
-            ..vreq.clone()
-        };
-        for h in engine.vector_query(&vreq_leg).unwrap().hits {
-            if !shadowed_keys.contains(&h.key) {
-                ref_hybrid_dense_map.insert(h.key, h.score);
-            }
-        }
+        let mut ref_hybrid_dense_map: HashMap<TableKey, f32> =
+            reference_main_candidates(leg_k, &shadowed_keys, |requested| {
+                engine
+                    .search_dense_for_hybrid_with_counts(
+                        &snap,
+                        DenseHybridQuery {
+                            table_id: tid,
+                            vidx: &schema.vector_indexes[0],
+                            query: &q_vec,
+                            top_k: requested,
+                            nprobe: Some(nprobe),
+                            oversample: 4,
+                            bitset: None,
+                        },
+                    )
+                    .unwrap()
+            })
+            .into_iter()
+            .collect();
         for k in &changed_ids {
             if let Some(id) = key_to_id(k)
                 && let Some(item) = branch_truth.get(&id)
@@ -780,13 +888,21 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
         ref_hybrid_dense
             .sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| cmp_table_key(&a.0, &b.0)));
         ref_hybrid_dense.truncate(leg_k);
-        let ref_hybrid = fuse_reference_rrf(&ref_hybrid_dense, &bf_branch_sparse_leg, 60, top_k);
+        let ref_hybrid = fuse_reference_rrf(&ref_hybrid_dense, bf_branch_sparse_leg, 60, top_k);
         let ref_hybrid_keys: Vec<TableKey> = ref_hybrid.into_iter().map(|(k, _)| k).collect();
         assert_eq!(
             branch_hybrid_keys, ref_hybrid_keys,
             "query {q_idx}: hybrid branch top-10 diverged from three-set reference"
         );
 
+        for (key, _) in &bf_branch_hybrid {
+            if changed_ids.contains(key) {
+                assert!(
+                    branch_hybrid_keys.contains(key),
+                    "query {q_idx}: hybrid branch search missed changed row {key:?} in brute-force top-10"
+                );
+            }
+        }
         let bf_bh_set: HashSet<TableKey> =
             bf_branch_hybrid.iter().map(|(k, _)| k.clone()).collect();
         let bf_mh_set: HashSet<TableKey> = bf_main_hybrid.iter().map(|(k, _)| k.clone()).collect();
@@ -872,9 +988,244 @@ fn branch_search_three_set_property_dense_hybrid_multivec() {
 }
 
 #[test]
-#[ignore = "1M-row scale acceptance test; run with cargo test --release -- --ignored"]
+#[ignore = "1M-row scale acceptance test; run with the optimized CI profile and --ignored"]
 fn branch_search_1m_scale_property_200_queries() {
     run_three_set_property_suite(1_000_000, 1_000, 200);
+}
+
+#[test]
+fn branch_dense_filter_keeps_overlay_hit_behind_rejected_main_candidates() {
+    let (_dir, store, engine) = setup_engine("branch-dense-filter.img", 64 << 20);
+    let tid = TableId(511);
+    let schema = make_schema(tid, 2, 2, 1);
+    engine.create_table(&schema).unwrap();
+    let main: Vec<_> = (0..16)
+        .map(|id| {
+            make_item(
+                id,
+                vec![0.0, 0.0],
+                "rust".into(),
+                "cold",
+                vec![vec![1.0, 0.0]],
+            )
+        })
+        .collect();
+    put_main_batch(&engine, tid, &main);
+    create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
+    put_branch(
+        &engine,
+        tid,
+        "feat",
+        make_item(
+            16,
+            vec![1.0, 0.0],
+            "rust".into(),
+            "hot",
+            vec![vec![1.0, 0.0]],
+        ),
+    );
+    let req = VectorQueryReq {
+        table_id: tid,
+        index_name: "dense_idx".into(),
+        vector: vec![0.0, 0.0],
+        top_k: 1,
+        nprobe: Some(1),
+        oversample: None,
+        partition_key: None,
+        filter: Some(FilterExpr {
+            expression: "tag = :wanted".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":wanted".into(), AttributeValue::S("hot".into()))]),
+        }),
+        consistent_read: false,
+        include_item: false,
+        include_vector: false,
+    };
+    let hits = engine
+        .vector_query_selector(&req, Some(&branch_selector("feat")))
+        .unwrap()
+        .hits;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].key, doc_key(16));
+}
+
+#[test]
+fn branch_sparse_subtracts_shadowed_overflow_record_from_captured_snapshot() {
+    let (_dir, store, engine) = setup_engine("branch-sparse-overflow.img", 64 << 20);
+    let tid = TableId(512);
+    let schema = make_schema(tid, 2, 2, 1);
+    engine.create_table(&schema).unwrap();
+    let long_body = (0..80)
+        .map(|i| format!("token{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let main = make_item(0, vec![1.0, 0.0], long_body, "hot", vec![vec![1.0, 0.0]]);
+    put_main_batch(&engine, tid, &[main]);
+    create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
+    let overlay = make_item(
+        0,
+        vec![1.0, 0.0],
+        "replacement".into(),
+        "hot",
+        vec![vec![1.0, 0.0]],
+    );
+    put_branch(&engine, tid, "feat", overlay.clone());
+    store.checkpoint().unwrap();
+    let snap = store.snapshot().unwrap();
+    let doc_id = crate::engine::hybrid::cache::resolve_doc_id_from_snap(&snap, tid, &doc_key(0))
+        .unwrap()
+        .unwrap();
+    let sidx_id = crate::keys::deterministic_index_id("bm25_idx");
+    let key = crate::keys::sparse_doc_key(tid, sidx_id, doc_id).unwrap();
+    assert!(snap.visit_inline_sorted(&[&key], |_, _| Ok(())).is_err());
+
+    let (cached_payload, ()) = engine
+        .with_payload_index(&snap, &schema, |_| Ok(()))
+        .unwrap();
+    assert!(cached_payload.state.read().doc_to_key.contains_key(&doc_id));
+    engine
+        .delete_item(&DeleteItemReq {
+            table_id: tid,
+            key: doc_key(0),
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .unwrap();
+    assert!(!cached_payload.state.read().doc_to_key.contains_key(&doc_id));
+
+    let view = View::open(&snap, &branch_selector("feat")).unwrap();
+    let terms = [
+        vector::sparse::term_id("token0"),
+        vector::sparse::term_id("replacement"),
+    ];
+    let stats = compute_branch_bm25_stats_for_terms(
+        &engine,
+        &snap,
+        tid,
+        &schema.sparse_indexes[0],
+        &view,
+        BranchSearchBudget::default(),
+        &terms,
+    )
+    .unwrap();
+    assert_eq!(
+        stats,
+        recount_bm25_from_items(&HashMap::from([(0, overlay)]), &terms)
+    );
+}
+
+#[test]
+fn branch_sparse_and_multivec_break_main_cutoff_ties_by_table_key() {
+    let (_dir, store, engine) = setup_engine("branch-cutoff-ties.img", 64 << 20);
+    let tid = TableId(513);
+    let schema = make_schema(tid, 2, 2, 1);
+    engine.create_table(&schema).unwrap();
+    for id in (0..65).rev() {
+        let item = make_item(
+            id,
+            vec![1.0, 0.0],
+            "rust".into(),
+            "hot",
+            vec![vec![1.0, 0.0]],
+        );
+        put_main_batch(&engine, tid, &[item]);
+    }
+    create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
+    let selector = branch_selector("feat");
+    let sparse = HybridQueryReq {
+        table_id: tid,
+        dense_index: None,
+        dense_vector: None,
+        sparse_index: Some("bm25_idx".into()),
+        sparse_vector: None,
+        text_query: Some("rust".into()),
+        fusion: FusionStrategy::Rrf { k: 60 },
+        payload_filter: None,
+        top_k: 1,
+        nprobe: None,
+        ef_search: None,
+        consistent_read: false,
+        include_item: false,
+        explain: false,
+    };
+    let hits = engine
+        .hybrid_query_selector(&sparse, Some(&selector))
+        .unwrap()
+        .items;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].key, doc_key(0));
+
+    let multivec = MultiVectorQueryReq {
+        table_id: tid,
+        index_name: "mv_idx".into(),
+        query_vectors: vec![vec![1.0, 0.0]],
+        payload_filter: None,
+        top_k: 1,
+        consistent_read: false,
+        include_item: false,
+        explain: false,
+    };
+    for selector in [None, Some(&selector)] {
+        let hits = engine
+            .multi_vector_query_selector(&multivec, selector)
+            .unwrap()
+            .items;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, doc_key(0));
+    }
+}
+
+#[test]
+fn branch_multivec_scores_captured_version_after_main_update() {
+    use crate::engine::hybrid_search::{
+        fusion::FilterStage,
+        legs::{SearchLeg, execute_leg},
+        with_hybrid_scratch,
+    };
+
+    let (_dir, store, engine) = setup_engine("branch-multivec-snapshot.img", 64 << 20);
+    let tid = TableId(514);
+    let schema = make_schema(tid, 2, 2, 1);
+    engine.create_table(&schema).unwrap();
+    let make_doc = |token| make_item(0, vec![1.0, 0.0], "rust".into(), "hot", vec![token]);
+    put_main_batch(&engine, tid, &[make_doc(vec![1.0, 0.0])]);
+    create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
+    let snap = store.snapshot().unwrap();
+    let spec = &schema.multi_vector_indexes[0];
+    engine
+        .with_multivec_index(&snap, tid, spec, |_| Ok(()))
+        .unwrap();
+    let mv_id = crate::keys::deterministic_index_id(&spec.name);
+    let cached = Arc::clone(&engine.vector_registry.multivec_indexes().load()[&(tid, mv_id)]);
+    let captured_version = cached.state.read().version;
+
+    put_main_batch(&engine, tid, &[make_doc(vec![5.0, 0.0])]);
+    assert!(cached.state.read().version > captured_version);
+    assert!(cached.read_at(captured_version).is_none());
+
+    let query = [vec![1.0, 0.0]];
+    let shadowed = HashSet::new();
+    let score = |snapshot| {
+        with_hybrid_scratch(|scratch| {
+            execute_leg(
+                &engine,
+                snapshot,
+                tid,
+                SearchLeg::MultiVectorMaxSim {
+                    spec,
+                    query_vectors: &query,
+                    top_k: 1,
+                    shadowed: Some(&shadowed),
+                },
+                &FilterStage::Unfiltered,
+                scratch,
+            )
+            .map(|output| output.into_multivec().0)
+        })
+        .unwrap()
+    };
+    assert_eq!(score(&snap), vec![(doc_key(0), 1.0)]);
+    assert_eq!(score(&store.snapshot().unwrap()), vec![(doc_key(0), 5.0)]);
 }
 
 #[test]

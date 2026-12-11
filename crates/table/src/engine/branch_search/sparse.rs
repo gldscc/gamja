@@ -10,7 +10,7 @@ use crate::{
     engine::{
         TableEngine,
         hybrid::cache::{CachedPayloadIndex, CachedSparseIndex, resolve_doc_key_from_snap},
-        hybrid_search::{HybridSearchScratch, fusion::FilterStage},
+        hybrid_search::{HybridSearchScratch, fusion::FilterStage, snapshot_rank_key},
         sparse::ops::{SparseScoreMode, wand_search_lists_with_df_and_scratch},
     },
     keys,
@@ -98,7 +98,7 @@ pub(crate) fn compute_branch_bm25_stats_for_terms(
         },
         budget,
     )?;
-    let shadowed_doc_ids = delta.shadowed_doc_ids(snap, table_id, None)?;
+    let shadowed_doc_ids = delta.shadowed_doc_ids(snap, table_id)?;
     let sparse_delta = delta.sparse_delta(snap, table_id, spec, &shadowed_doc_ids)?;
     let cached = engine.get_or_open_sparse_index(snap, table_id, spec)?;
     let sidx_id = keys::deterministic_index_id(&spec.name);
@@ -202,15 +202,12 @@ pub(super) fn run_branch_sparse_leg(
                     !ctx.shadowed_doc_ids.contains(&(doc_id as u32))
                         && ctx.filter_stage.allows_doc_id(doc_id)
                 },
-                &mut scratch.wand,
-            );
-            let p_cache = ctx.filter_stage.payload_cache();
-            for (doc_id, score) in main_hits {
-                if let Some(key) = resolve_doc_key(ctx.snap, ctx.table_id, doc_id as u32, p_cache)?
-                    && !ctx.delta.shadowed.contains(&key)
-                {
-                    combined.push((key, score));
-                }
+                |doc_id| snapshot_rank_key(ctx.snap, ctx.table_id, doc_id),
+                &mut scratch.keyed_wand,
+            )?;
+            for (encoded_key, score) in main_hits {
+                let key = keys::decode_composite_table_key(&encoded_key)?;
+                combined.push((key, score));
             }
         }
     }

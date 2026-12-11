@@ -111,7 +111,7 @@ pub(super) fn execute_hybrid_branch_query(
             build_delta_payload_mask(&delta, &schema, req.payload_filter.as_ref())?;
         let need_doc_ids = sparse_active || filter_stage.is_filtered();
         let shadowed_doc_ids = if need_doc_ids {
-            Some(delta.shadowed_doc_ids(&snap, req.table_id, filter_stage.payload_cache())?)
+            Some(delta.shadowed_doc_ids(&snap, req.table_id)?)
         } else {
             None
         };

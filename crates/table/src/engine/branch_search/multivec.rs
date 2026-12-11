@@ -10,8 +10,11 @@ use super::{
 use crate::{
     engine::{
         TableEngine,
-        hybrid::cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
-        hybrid_search::{fusion::FilterStage, legs::plan_payload_filter, with_hybrid_scratch},
+        hybrid_search::{
+            fusion::FilterStage,
+            legs::{SearchLeg, execute_leg, plan_payload_filter},
+            with_hybrid_scratch,
+        },
     },
     keys,
 };
@@ -19,13 +22,11 @@ use branch::View;
 use contracts::{
     branch::BranchSelector,
     table::{
-        ExecutionPath, MultiVectorQueryReq, MultiVectorQueryResp, QueryPlanInfo, TableId, TableKey,
-        VectorSearchHit,
+        ExecutionPath, MultiVectorQueryReq, MultiVectorQueryResp, QueryPlanInfo, VectorSearchHit,
     },
 };
 use model::{Error, Result};
 use std::collections::BinaryHeap;
-use volume::Snapshot;
 
 pub(super) fn execute_multivec_branch_query(
     engine: &TableEngine,
@@ -75,48 +76,41 @@ pub(super) fn execute_multivec_branch_query(
         budget,
     )?;
 
-    let q_refs: Vec<&[f32]> = req.query_vectors.iter().map(Vec::as_slice).collect();
-
     with_hybrid_scratch(|scratch| {
         let filter_stage = match &req.payload_filter {
             Some(predicate) => plan_payload_filter(engine, &snap, &schema, predicate)?,
             None => FilterStage::Unfiltered,
         };
-        let shadowed_doc_ids =
-            delta.shadowed_doc_ids(&snap, req.table_id, filter_stage.payload_cache())?;
-
         let mut heap: BinaryHeap<TopKEntry<true>> = BinaryHeap::with_capacity(req.top_k);
         let mut main_index_len = 0usize;
 
         // Set 1: Main multi-vector index excluding shadowed docs and respecting payload filter.
         if !filter_stage.is_empty_exact() {
-            let mv_cached = engine.get_or_open_multivec_index(&snap, req.table_id, mv_spec)?;
-            let main_hits = {
-                let guard = mv_cached.state.read();
-                main_index_len = guard.index.len();
-                guard.index.search_filtered_with_scratch(
-                    &q_refs,
-                    req.top_k,
-                    |doc_id| {
-                        !shadowed_doc_ids.contains(&(doc_id as u32))
-                            && filter_stage.allows_doc_id(doc_id)
-                    },
-                    &mut scratch.multivec,
-                )?
-            };
-            let p_cache = filter_stage.payload_cache();
-            for (doc_id, score) in main_hits {
-                if let Some(key) = resolve_doc_key(&snap, req.table_id, doc_id as u32, p_cache)?
-                    && !delta.shadowed.contains(&key)
-                {
-                    push_top_k(&mut heap, req.top_k, score, key, || None);
-                }
+            let shadowed_doc_ids = delta.shadowed_doc_ids(&snap, req.table_id)?;
+            let (main_hits, index_len) = execute_leg(
+                engine,
+                &snap,
+                req.table_id,
+                SearchLeg::MultiVectorMaxSim {
+                    spec: mv_spec,
+                    query_vectors: &req.query_vectors,
+                    top_k: req.top_k,
+                    shadowed: Some(&shadowed_doc_ids),
+                },
+                &filter_stage,
+                scratch,
+            )?
+            .into_multivec();
+            main_index_len = index_len;
+            for (key, score) in main_hits {
+                push_top_k(&mut heap, req.top_k, score, key, || None);
             }
         }
 
         // Set 2 + Set 3: Exact MaxSim over live overlay and drift rows.
         let mut delta_matched = 0u64;
         if !delta.live_rows.is_empty() {
+            let q_refs: Vec<&[f32]> = req.query_vectors.iter().map(Vec::as_slice).collect();
             let payload_attrs = match req.payload_filter.as_ref() {
                 Some(_) => Some(delta.payload_attrs(&schema)?),
                 None => None,
@@ -166,19 +160,4 @@ pub(super) fn execute_multivec_branch_query(
         engine.record_vector_query(req.table_id);
         Ok(MultiVectorQueryResp { items, plan })
     })
-}
-
-#[inline]
-fn resolve_doc_key(
-    snap: &Snapshot,
-    table_id: TableId,
-    doc_id: u32,
-    p_cache: Option<&CachedPayloadIndex>,
-) -> Result<Option<TableKey>> {
-    if let Some(pc) = p_cache
-        && let Some(k) = pc.state.read().doc_to_key.get(&doc_id)
-    {
-        return Ok(Some(k.clone()));
-    }
-    resolve_doc_key_from_snap(snap, table_id, doc_id)
 }

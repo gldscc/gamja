@@ -18,7 +18,7 @@ use contracts::table::{
 };
 use model::Error;
 use model::{CachePadded, ClockCache, Result};
-use parking_lot::RwLock;
+use parking_lot::{RwLock, RwLockReadGuard};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -202,6 +202,16 @@ pub(crate) struct CachedMultiVectorIndex {
     pub state: RwLock<MultiVectorIndexState>,
 }
 
+impl CachedMultiVectorIndex {
+    pub(crate) fn read_at(
+        &self,
+        version: u64,
+    ) -> Option<RwLockReadGuard<'_, MultiVectorIndexState>> {
+        let guard = self.state.read();
+        (guard.version == version).then_some(guard)
+    }
+}
+
 pub(crate) type PayloadIndexCache = Arc<CowMap<TableId, Arc<CachedPayloadIndex>>>;
 pub(crate) type SparseIndexCache = Arc<CowMap<(TableId, u32), Arc<CachedSparseIndex>>>;
 pub(crate) type MultiVectorIndexCache = Arc<CowMap<(TableId, u32), Arc<CachedMultiVectorIndex>>>;
@@ -212,11 +222,12 @@ impl TableEngine {
         self.vector_registry.hybrid_rebuild_counts()
     }
 
-    pub(crate) fn get_or_open_payload_index(
+    pub(crate) fn with_payload_index<R>(
         &self,
         snap: &Snapshot,
         schema: &TableSchema,
-    ) -> Result<Arc<CachedPayloadIndex>> {
+        read: impl FnOnce(&PayloadIndex) -> Result<R>,
+    ) -> Result<(Arc<CachedPayloadIndex>, R)> {
         let ver_key = keys::payload_ver_key(schema.id)?;
         let disk_ver = snap
             .get_with(&ver_key, |raw| {
@@ -232,9 +243,11 @@ impl TableEngine {
             .payload_indexes()
             .load()
             .get(&schema.id)
-            && cached.state.read().version == disk_ver
         {
-            return Ok(Arc::clone(cached));
+            let guard = cached.state.read();
+            if guard.version == disk_ver {
+                return Ok((Arc::clone(cached), read(&guard.index)?));
+            }
         }
 
         let mut index = PayloadIndex::new();
@@ -265,6 +278,7 @@ impl TableEngine {
             Ok(true)
         })?;
 
+        let result = read(&index)?;
         #[cfg(test)]
         self.vector_registry.record_payload_rebuild();
         let opened = Arc::new(CachedPayloadIndex {
@@ -275,12 +289,12 @@ impl TableEngine {
                 key_to_doc,
             }),
         });
-        Ok(self
-            .vector_registry
-            .payload_indexes()
-            .insert_unless(schema.id, opened, |existing| {
-                existing.state.read().version == disk_ver
-            }))
+        self.vector_registry.payload_indexes().insert_unless(
+            schema.id,
+            Arc::clone(&opened),
+            |existing| existing.state.read().version >= disk_ver,
+        );
+        Ok((opened, result))
     }
 
     pub(crate) fn get_or_open_sparse_index(
@@ -334,12 +348,13 @@ impl TableEngine {
         ))
     }
 
-    pub(crate) fn get_or_open_multivec_index(
+    pub(crate) fn with_multivec_index<R>(
         &self,
         snap: &Snapshot,
         table_id: TableId,
         spec: &MultiVectorIndexSpec,
-    ) -> Result<Arc<CachedMultiVectorIndex>> {
+        read: impl FnOnce(&MultiVectorIndex) -> Result<R>,
+    ) -> Result<R> {
         let mv_id = keys::deterministic_index_id(&spec.name);
         let ver_key = keys::mv_ver_key(table_id, mv_id)?;
         let disk_ver = snap
@@ -356,9 +371,9 @@ impl TableEngine {
             .multivec_indexes()
             .load()
             .get(&(table_id, mv_id))
-            && cached.state.read().version == disk_ver
+            && let Some(guard) = cached.read_at(disk_ver)
         {
-            return Ok(Arc::clone(cached));
+            return read(&guard.index);
         }
 
         let compression = to_mv_compression(spec.compression);
@@ -375,6 +390,7 @@ impl TableEngine {
             Ok(true)
         })?;
 
+        let result = read(&index)?;
         #[cfg(test)]
         self.vector_registry.record_multivec_rebuild();
         let opened = Arc::new(CachedMultiVectorIndex {
@@ -383,11 +399,12 @@ impl TableEngine {
                 index,
             }),
         });
-        Ok(self.vector_registry.multivec_indexes().insert_unless(
+        self.vector_registry.multivec_indexes().insert_unless(
             (table_id, mv_id),
             opened,
-            |existing| existing.state.read().version == disk_ver,
-        ))
+            |existing| existing.state.read().version >= disk_ver,
+        );
+        Ok(result)
     }
 }
 

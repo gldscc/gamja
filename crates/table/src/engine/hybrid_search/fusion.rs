@@ -300,15 +300,11 @@ pub(crate) fn materialize_multivec_items(
     engine: &TableEngine,
     snap: &Snapshot,
     table_id: TableId,
-    ranked: &[(u64, f32)],
+    ranked: Vec<(TableKey, f32)>,
     include_item: bool,
-    p_cache: Option<&CachedPayloadIndex>,
 ) -> Result<Vec<VectorSearchHit>> {
     let mut items = Vec::with_capacity(ranked.len());
-    for &(doc_id_u64, score) in ranked {
-        let Some(key) = resolve_key(snap, table_id, doc_id_u64 as u32, p_cache)? else {
-            continue;
-        };
+    for (key, score) in ranked {
         let HydratedRow::Present(item) =
             hydrate_row_if_requested(engine, snap, table_id, &key, include_item)?
         else {
