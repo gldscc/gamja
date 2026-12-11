@@ -23,7 +23,7 @@ is the dedicated-host router key, emitted only for a host distinct from the shar
     (list $v.idVault.enabled $i.idVaultHost "id-vault" (int $v.idVault.port) "id_vault_host" "id_vault") -}}
 {{- if index $r 0 -}}
 {{- $host := "" -}}
-{{- if and (index $r 1) (ne (index $r 1) $i.consoleHost) }}{{ $host = index $r 1 }}{{ end -}}
+{{- if and (index $r 1) (ne (lower (index $r 1)) (lower $i.consoleHost)) }}{{ $host = index $r 1 }}{{ end -}}
 {{- $routes = append $routes (dict "host" $host "component" (index $r 2) "port" (index $r 3) "routerKey" (index $r 4) "upstreamKey" (index $r 5)) -}}
 {{- end -}}
 {{- end -}}
@@ -104,8 +104,53 @@ from the real binary's output.
 {{- if eq (lower $i.adminConsoleHost) (lower $i.consoleHost) -}}
 {{- fail "ingress.adminConsoleHost must differ from ingress.consoleHost (the data host serves the User Portal)" -}}
 {{- end -}}
-{{- if and .Values.kvstore.enabled $i.kvstoreHost (eq (lower $i.kvstoreHost) (lower $i.adminConsoleHost)) -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Dedicated KVStore control-plane hostname (empty when sharing consoleHost or disabled). */}}
+{{- define "gamja.dedicatedKvstoreHost" -}}
+{{- $v := .Values -}}
+{{- $i := $v.ingress -}}
+{{- $kv := trim (default "" $i.kvstoreHost) -}}
+{{- if and $v.daemon.enabled $i.enabled $v.kvstore.enabled $kv (ne (lower $kv) (lower (trim (default "" $i.consoleHost)))) -}}
+{{- $kv -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Fail closed (#701):
+- When console.enabled=false, the shared consoleHost and adminConsoleHost Ingress rules are not
+  emitted, so kvstore.enabled + ingress.enabled requires a dedicated ingress.kvstoreHost distinct
+  from ingress.consoleHost to expose both /v1/kvstore/* and root-path ElastiCache requests.
+- A dedicated ingress.kvstoreHost must never collide with ingress.adminConsoleHost or any enabled
+  data-plane hostname (including virtual-hosted S3 subdomains, matching router_match::is_s3_host).
+*/}}
+{{- define "gamja.validateKvstoreHost" -}}
+{{- $v := .Values -}}
+{{- $i := $v.ingress -}}
+{{- if and $v.daemon.enabled $i.enabled $v.kvstore.enabled -}}
+{{- $kv := lower (trim (default "" $i.kvstoreHost)) -}}
+{{- $console := lower (trim (default "" $i.consoleHost)) -}}
+{{- if not $v.console.enabled -}}
+{{- if empty $kv -}}
+{{- fail "ingress.kvstoreHost is required when kvstore.enabled and ingress.enabled with console.enabled=false" -}}
+{{- end -}}
+{{- if eq $kv $console -}}
+{{- fail "ingress.kvstoreHost must differ from ingress.consoleHost when console.enabled=false" -}}
+{{- end -}}
+{{- end -}}
+{{- if and $kv (ne $kv $console) -}}
+{{- if and $v.console.enabled $i.adminConsoleHost (eq $kv (lower (trim $i.adminConsoleHost))) -}}
 {{- fail "ingress.kvstoreHost must differ from ingress.adminConsoleHost" -}}
+{{- end -}}
+{{- range (include "gamja.edgeDataRoutes" . | fromJsonArray) -}}
+{{- if .host -}}
+{{- $dataHost := lower (trim .host) -}}
+{{- if or (eq $kv $dataHost) (and (eq .component "gw-s3") (hasSuffix (printf ".%s" $dataHost) $kv)) -}}
+{{- fail (printf "ingress.kvstoreHost (%s) must differ from enabled %s data host (%s)" $i.kvstoreHost .component .host) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

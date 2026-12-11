@@ -829,6 +829,75 @@ def check_kvstore_tls_credentials():
     reused = {**combined, "kvstore": {**kvstore, "tlsSecretName": ingress_secret}}
     assert "kvstore.tlsSecretName must differ from ingress.tlsSecretName" in render(reused, ok=False)
 
+    # Console-enabled with shared/absent kvstoreHost (including case-only match to consoleHost):
+    # /v1/kvstore on consoleHost and / on adminConsoleHost both route to edge-control without duplicating hosts.
+    for shared_host in ("", "GAMJA.example.invalid"):
+        shared_docs = render({
+            "ingress": {**combined["ingress"], "kvstoreHost": shared_host},
+            "kvstore": kvstore,
+            "networkPolicy": network_policy,
+        })
+        shared_ing = one(shared_docs, "Ingress")["spec"]
+        shared_hosts = [r["host"] for r in shared_ing["rules"]]
+        assert len(shared_hosts) == len(set(shared_hosts)), shared_hosts
+        console_rule = next(r for r in shared_ing["rules"] if r["host"] == "gamja.example.invalid")
+        assert any(
+            p["path"] == "/v1/kvstore" and p["backend"]["service"]["name"] == "test-gamja-edge-control"
+            for p in console_rule["http"]["paths"]
+        ), console_rule
+        shared_data_cfg = tomllib.loads(one(shared_docs, "ConfigMap", suffix="-edge-data")["data"]["edge-data.toml"])
+        assert "kvstore_host" not in shared_data_cfg["router"], shared_data_cfg["router"]
+
+    # Console-disabled with kvstore + ingress requires a dedicated kvstoreHost distinct from consoleHost.
+    no_console_base = {
+        "console": {"enabled": False},
+        "ingress": {
+            "enabled": True,
+            "className": "nginx",
+            "tlsSecretName": ingress_secret,
+            "trustedOuterCIDRs": ["10.240.10.0/24"],
+        },
+        "kvstore": kvstore,
+        "networkPolicy": network_policy,
+    }
+    assert "ingress.kvstoreHost is required" in render(no_console_base, ok=False)
+    assert "ingress.kvstoreHost must differ from ingress.consoleHost" in render(
+        {**no_console_base, "ingress": {**no_console_base["ingress"], "kvstoreHost": "GAMJA.example.invalid"}},
+        ok=False,
+    )
+    kv_only_host = "kvstore.gamja.example.invalid"
+    no_console_docs = render({
+        **no_console_base,
+        "ingress": {**no_console_base["ingress"], "kvstoreHost": kv_only_host},
+    })
+    check_kvstore_route(no_console_docs, port=6379, api_port=8088, tls_secret=tls_secret, client_cidrs=[], http_ingress=True)
+    no_console_ing = one(no_console_docs, "Ingress")["spec"]
+    assert kv_only_host in no_console_ing["tls"][0]["hosts"], no_console_ing["tls"]
+    kv_rule = next(r for r in no_console_ing["rules"] if r["host"] == kv_only_host)
+    assert kv_rule["http"]["paths"] == [{
+        "path": "/",
+        "pathType": "Prefix",
+        "backend": {"service": {"name": "test-gamja-edge-control", "port": {"name": "http"}}},
+    }], kv_rule
+    no_console_ctrl = tomllib.loads(one(no_console_docs, "ConfigMap", suffix="-edge-control")["data"]["edge-control.toml"])
+    assert no_console_ctrl["router"] == {"kvstore_enabled": True, "kvstore_host": kv_only_host}, no_console_ctrl["router"]
+    no_console_data = tomllib.loads(one(no_console_docs, "ConfigMap", suffix="-edge-data")["data"]["edge-data.toml"])
+    assert no_console_data["router"]["kvstore_host"] == kv_only_host, no_console_data["router"]
+
+    # Dedicated kvstoreHost must not collide with any enabled data-plane host (exact, case-insensitive, or S3 subdomain).
+    data_host_collisions = [
+        ({"s3": {"enabled": True}}, "s3.gamja.example.invalid", "gw-s3"),
+        ({"s3": {"enabled": True}}, "S3.GAMJA.EXAMPLE.INVALID", "gw-s3"),
+        ({"s3": {"enabled": True}}, "bucket.s3.gamja.example.invalid", "gw-s3"),
+        ({"table": {"enabled": True}, "ingress": {"tableHost": "table.gamja.example.invalid"}}, "TABLE.gamja.example.invalid", "gw-table"),
+        ({"idVault": {"enabled": True}, "ingress": {"idVaultHost": "id.gamja.example.invalid"}}, "id.gamja.example.invalid", "id-vault"),
+    ]
+    for extra_vals, colliding_host, comp in data_host_collisions:
+        merged_ingress = {**combined["ingress"], **extra_vals.get("ingress", {}), "kvstoreHost": colliding_host}
+        bad = {**combined, **extra_vals, "ingress": merged_ingress, "kvstore": kvstore}
+        err = render(bad, ok=False)
+        assert f"must differ from enabled {comp} data host" in err, (colliding_host, comp, err)
+
 
 def check_pgwire_tls_credentials():
     """The data Edge never receives the admin HTTPS identity, even with HTTP Ingress enabled."""

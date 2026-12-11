@@ -1,5 +1,6 @@
 {{- if and .Values.daemon.enabled .Values.ingress.enabled }}
 {{- include "gamja.validateAdminConsoleHost" . }}
+{{- include "gamja.validateKvstoreHost" . }}
 {{- include "gamja.validateWebdavAuthFrontDoor" . }}
 {{- $fullname := include "gamja.fullname" . }}
 {{- $edgeData := printf "%s-edge-data" $fullname }}
@@ -44,8 +45,8 @@ spec:
         {{- if and .Values.rdb.enabled .Values.ingress.rdbDataHost (ne .Values.ingress.rdbDataHost .Values.ingress.consoleHost) }}
         - {{ .Values.ingress.rdbDataHost | quote }}
         {{- end }}
-        {{- if and .Values.kvstore.enabled .Values.ingress.kvstoreHost (ne .Values.ingress.kvstoreHost .Values.ingress.consoleHost) }}
-        - {{ .Values.ingress.kvstoreHost | quote }}
+        {{- with include "gamja.dedicatedKvstoreHost" . }}
+        - {{ . | quote }}
         {{- end }}
         {{- if and .Values.idVault.enabled .Values.ingress.idVaultHost (ne .Values.ingress.idVaultHost .Values.ingress.consoleHost) }}
         - {{ .Values.ingress.idVaultHost | quote }}
@@ -104,8 +105,8 @@ spec:
                 port: {name: http}
     {{- end }}
     {{- end }}
-    {{- if and .Values.kvstore.enabled .Values.ingress.kvstoreHost (ne .Values.ingress.kvstoreHost .Values.ingress.consoleHost) }}
-    - host: {{ .Values.ingress.kvstoreHost | quote }}
+    {{- with include "gamja.dedicatedKvstoreHost" . }}
+    - host: {{ . | quote }}
       http:
         paths:
           - path: /

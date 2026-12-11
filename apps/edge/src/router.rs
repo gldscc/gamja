@@ -216,10 +216,12 @@ fn route_control(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
     // 1. id-vault Control Plane native paths paired with accepted auth scopes
     //    (bearer/vault token or SigV4 iam/sts/kms/secretsmanager per id-vault::http::mod).
     if is_id_vault_control_path(req.path) {
-        if host_matches(host, cfg.kvstore_host.as_deref()) {
+        if host_matches(host, cfg.kvstore_host.as_deref())
+            || query_has_cache_cluster_action(req.query)
+        {
             return RouteTarget::Deny {
                 status: 404,
-                reason: "conflicting host for id-vault control path",
+                reason: "conflicting kvstore signal on id-vault control path",
             };
         }
         return match sigv4_svc {
@@ -233,12 +235,25 @@ fn route_control(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
         };
     }
 
-    // 2. Dedicated KVStore host or path/Action dispatch when enabled.
-    if cfg.kvstore_enabled
-        && (host_matches(host, cfg.kvstore_host.as_deref())
-            || path_is_or_under(req.path, "/v1/kvstore")
-            || query_has_cache_cluster_action(req.query))
+    // 2. Dedicated KVStore host, path, or ElastiCache Action dispatch.
+    //    Classified independently of `kvstore_enabled` so disabled or conflicting kvstore
+    //    signals always fail closed instead of falling through to unrelated control routes.
+    if host_matches(host, cfg.kvstore_host.as_deref())
+        || path_is_or_under(req.path, "/v1/kvstore")
+        || query_has_cache_cluster_action(req.query)
     {
+        if !cfg.kvstore_enabled {
+            return RouteTarget::Deny {
+                status: 404,
+                reason: "kvstore route disabled on control role",
+            };
+        }
+        if is_admin_console_path(req.path) || path_is_or_under(req.path, "/v1/rdb") {
+            return RouteTarget::Deny {
+                status: 404,
+                reason: "conflicting control path for kvstore route",
+            };
+        }
         return match sigv4_svc {
             None | Some("kvstore" | "elasticache") => {
                 RouteTarget::Proxy(UpstreamService::GwKvstore)
@@ -282,12 +297,8 @@ fn route_control(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
         };
     }
 
-    // 5. Unsigned `/` -> 302 /console/ (never on a disabled kvstore host or ElastiCache Action query).
-    if req.path == "/"
-        && is_unsigned(req)
-        && !host_matches(host, cfg.kvstore_host.as_deref())
-        && !query_has_cache_cluster_action(req.query)
-    {
+    // 5. Unsigned `/` -> 302 /console/.
+    if req.path == "/" && is_unsigned(req) {
         return RouteTarget::Redirect {
             status: 302,
             location: "/console/",
