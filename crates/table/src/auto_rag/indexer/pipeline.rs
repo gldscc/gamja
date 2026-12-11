@@ -3,7 +3,7 @@
 
 use super::{
     AutoRagIndexer, ChunkEmbedder, IndexObjectRequest, IndexedObjectOutcome, PlannedChunk,
-    batch::{apply_batch_ops, build_chunk_write_ops, query_object_items},
+    batch::{ExistingItem, apply_batch_ops, build_chunk_write_ops, query_object_items},
     object_partition_key,
 };
 use crate::auto_rag::{
@@ -18,7 +18,7 @@ use contracts::{
 use model::{Error, Result};
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
-    sync::Arc,
+    rc::Rc,
 };
 
 impl AutoRagIndexer<'_> {
@@ -58,7 +58,7 @@ impl AutoRagIndexer<'_> {
         }
 
         let (by_sk, by_source_hash, by_chunk_hash) = index_existing_items(
-            &existing_items,
+            existing_items,
             &attrs.sk_attr,
             &attrs.body_attr,
             attrs.vec_attr_dim.as_ref(),
@@ -71,6 +71,7 @@ impl AutoRagIndexer<'_> {
             by_chunk_hash: &by_chunk_hash,
             requires_dense_emb: attrs.vec_attr_dim.is_some(),
         });
+        drop((by_source_hash, by_chunk_hash));
         if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
             populate_missing_embeddings(
                 &mut planned,
@@ -96,7 +97,7 @@ impl AutoRagIndexer<'_> {
 /// Each plan belongs to one indexing request and embedder configuration, so exact text equality
 /// is sufficient here and no identity or embedding is retained across requests.
 fn populate_missing_embeddings(
-    planned: &mut [PlannedChunk],
+    planned: &mut [PlannedChunk<'_>],
     embedder: &dyn ChunkEmbedder,
     batch_size: usize,
     expected_dim: usize,
@@ -111,7 +112,7 @@ fn populate_missing_embeddings(
             if chunk.cached_emb.is_some() {
                 continue;
             }
-            match first_by_text.entry(chunk.text.as_ref()) {
+            match first_by_text.entry(chunk.text.as_str()) {
                 Entry::Vacant(entry) => {
                     entry.insert(idx);
                     unique_missing.push(idx);
@@ -122,7 +123,7 @@ fn populate_missing_embeddings(
     }
 
     for batch in unique_missing.chunks(batch_size) {
-        let texts: Vec<&str> = batch.iter().map(|&i| &*planned[i].text).collect();
+        let texts: Vec<&str> = batch.iter().map(|&i| planned[i].text.as_str()).collect();
         let vecs = embedder.embed_batch(&texts)?;
         if vecs.len() != batch.len() {
             return Err(Error::backend_message(
@@ -135,7 +136,7 @@ fn populate_missing_embeddings(
                     "ChunkEmbedder returned invalid dimension or non-finite vector".into(),
                 ));
             }
-            planned[idx].cached_emb = Some(Arc::from(vec));
+            planned[idx].cached_emb = Some(Rc::new(vec));
         }
     }
     for (idx, representative) in duplicate_missing {
@@ -174,31 +175,31 @@ fn build_chunk_record(
     }
 }
 
-struct ChunkPlanInput<'a> {
+struct ChunkPlanInput<'a, 'src> {
     req: &'a IndexObjectRequest<'a>,
-    source_chunks: &'a [SourceChunk<'a>],
+    source_chunks: &'src [SourceChunk<'src>],
     unchanged_flags: &'a [bool],
     by_source_hash: &'a HashMap<String, Vec<CachedChunk>>,
-    by_chunk_hash: &'a HashMap<String, CachedChunk>,
+    by_chunk_hash: &'a HashMap<Rc<String>, Option<Rc<Vec<f32>>>>,
     requires_dense_emb: bool,
 }
 
-fn plan_chunks(input: ChunkPlanInput<'_>) -> (Vec<PlannedChunk>, u64) {
+fn plan_chunks<'src>(input: ChunkPlanInput<'_, 'src>) -> (Vec<PlannedChunk<'src>>, u64) {
     let req = input.req;
     let format = ContentFormat::detect(req.content_type, req.object_key);
-    let mut planned: Vec<PlannedChunk> = Vec::new();
+    let mut planned = Vec::new();
     let mut skipped_unchanged_chunks = 0u64;
 
     for (src, &is_unchanged) in input.source_chunks.iter().zip(input.unchanged_flags.iter()) {
-        let src_hash: Arc<str> = Arc::from(src.blake3_hex.as_str());
+        let src_hash = src.blake3_hex.as_str();
         if is_unchanged && let Some(cached_list) = input.by_source_hash.get(&src.blake3_hex) {
             for cached in cached_list {
                 skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
                 planned.push(PlannedChunk {
-                    text: Arc::clone(&cached.body),
-                    chunk_hash: Arc::clone(&cached.chunk_hash),
-                    source_chunk_hash: Arc::clone(&src_hash),
-                    cached_emb: cached.emb.as_ref().map(Arc::clone),
+                    text: Rc::clone(&cached.body),
+                    chunk_hash: Rc::clone(&cached.chunk_hash),
+                    source_chunk_hash: src_hash,
+                    cached_emb: cached.emb.clone(),
                 });
             }
             continue;
@@ -216,19 +217,20 @@ fn plan_chunks(input: ChunkPlanInput<'_>) -> (Vec<PlannedChunk>, u64) {
             req.policy.chunk_overlap,
         );
         for tc in chunks {
-            let ch_hash: Arc<str> = Arc::from(diff::blake3_hex(tc.text.as_bytes()));
-            let cached_emb = if let Some(cached) = input.by_chunk_hash.get(&*ch_hash) {
-                if !input.requires_dense_emb || cached.emb.is_some() {
-                    skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
-                }
-                cached.emb.as_ref().map(Arc::clone)
-            } else {
-                None
-            };
+            let ch_hash = diff::blake3_hex(tc.text.as_bytes());
+            let (chunk_hash, cached_emb) =
+                if let Some((hash, emb)) = input.by_chunk_hash.get_key_value(&ch_hash) {
+                    if !input.requires_dense_emb || emb.is_some() {
+                        skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
+                    }
+                    (Rc::clone(hash), emb.clone())
+                } else {
+                    (Rc::new(ch_hash), None)
+                };
             planned.push(PlannedChunk {
-                text: Arc::from(tc.text),
-                chunk_hash: ch_hash,
-                source_chunk_hash: Arc::clone(&src_hash),
+                text: Rc::new(tc.text),
+                chunk_hash,
+                source_chunk_hash: src_hash,
                 cached_emb,
             });
         }
@@ -249,63 +251,64 @@ fn all_items_satisfy_mode(items: &[Item], vec_attr_dim: Option<&(String, usize)>
 }
 
 struct CachedChunk {
-    chunk_hash: Arc<str>,
-    body: Arc<str>,
-    emb: Option<Arc<[f32]>>,
+    chunk_hash: Rc<String>,
+    body: Rc<String>,
+    emb: Option<Rc<Vec<f32>>>,
 }
 
 type ExistingIndexMaps = (
-    BTreeMap<String, Item>,
+    BTreeMap<String, ExistingItem>,
     HashMap<String, Vec<CachedChunk>>,
-    HashMap<String, CachedChunk>,
+    HashMap<Rc<String>, Option<Rc<Vec<f32>>>>,
 );
 
 fn index_existing_items(
-    items: &[Item],
+    items: Vec<Item>,
     sk_attr: &str,
     body_attr: &str,
     vec_attr_dim: Option<&(String, usize)>,
 ) -> ExistingIndexMaps {
     let mut by_sk = BTreeMap::new();
     let mut by_source_hash: HashMap<String, Vec<CachedChunk>> = HashMap::new();
-    let mut by_chunk_hash: HashMap<String, CachedChunk> = HashMap::new();
+    let mut by_chunk_hash = HashMap::new();
 
     for item in items {
         let Some(AttributeValue::S(sk)) = item.get(sk_attr) else {
             continue;
         };
-        by_sk.insert(sk.clone(), item.clone());
-
-        let Some(AttributeValue::S(body)) = item.get(body_attr) else {
-            continue;
-        };
-        let body_arc: Arc<str> = Arc::from(body.as_str());
-        let chunk_hash: Arc<str> = match item.get("chunk_hash") {
-            Some(AttributeValue::S(h)) => Arc::from(h.as_str()),
-            _ => Arc::from(diff::blake3_hex(body.as_bytes())),
-        };
-        let emb: Option<Arc<[f32]>> = vec_attr_dim.and_then(|(attr, dim)| match item.get(attr) {
-            Some(AttributeValue::V(v)) if v.len() == *dim => Some(Arc::from(v.as_slice())),
+        let sk = sk.clone();
+        let chunk_hash = match item.get("chunk_hash") {
+            Some(AttributeValue::S(h)) => Some(h.clone()),
             _ => None,
-        });
-        let mode_satisfied = vec_attr_dim.is_none() || emb.is_some();
-        if mode_satisfied && let Some(AttributeValue::S(src_hash)) = item.get("source_chunk_hash") {
-            by_source_hash
-                .entry(src_hash.clone())
-                .or_default()
-                .push(CachedChunk {
-                    chunk_hash: Arc::clone(&chunk_hash),
-                    body: Arc::clone(&body_arc),
-                    emb: emb.as_ref().map(Arc::clone),
-                });
+        };
+        let source_hash = match item.get("source_chunk_hash") {
+            Some(AttributeValue::S(h)) => Some(h.clone()),
+            _ => None,
+        };
+        let existing = ExistingItem::new(item, body_attr, vec_attr_dim);
+        if let Some(body) = &existing.body {
+            let chunk_hash =
+                Rc::new(chunk_hash.unwrap_or_else(|| diff::blake3_hex(body.as_bytes())));
+            let emb = existing
+                .emb
+                .as_ref()
+                .filter(|v| vec_attr_dim.is_some_and(|(_, dim)| v.len() == *dim))
+                .cloned();
+            if (vec_attr_dim.is_none() || emb.is_some())
+                && let Some(src_hash) = source_hash
+            {
+                by_source_hash
+                    .entry(src_hash)
+                    .or_default()
+                    .push(CachedChunk {
+                        chunk_hash: Rc::clone(&chunk_hash),
+                        body: Rc::clone(body),
+                        emb: emb.clone(),
+                    });
+            }
+            by_chunk_hash.entry(chunk_hash).or_insert(emb);
         }
-        by_chunk_hash
-            .entry(chunk_hash.as_ref().to_owned())
-            .or_insert(CachedChunk {
-                chunk_hash,
-                body: body_arc,
-                emb,
-            });
+        by_sk.insert(sk, existing);
     }
     (by_sk, by_source_hash, by_chunk_hash)
 }
@@ -339,12 +342,12 @@ mod tests {
         }
     }
 
-    fn chunk(text: &str) -> PlannedChunk {
+    fn chunk(text: &str) -> PlannedChunk<'static> {
         let hash = diff::blake3_hex(text.as_bytes());
         PlannedChunk {
-            text: Arc::from(text),
-            chunk_hash: Arc::from(hash.as_str()),
-            source_chunk_hash: Arc::from(hash),
+            text: Rc::new(text.to_owned()),
+            chunk_hash: Rc::new(hash),
+            source_chunk_hash: "test-source",
             cached_emb: None,
         }
     }
@@ -352,9 +355,9 @@ mod tests {
     #[test]
     fn coalesces_missing_texts_across_batches_and_preserves_cached_slots() -> Result<()> {
         let embedder = CountingEmbedder::default();
-        let cached_emb: Arc<[f32]> = Arc::from([7.0, 9.0]);
+        let cached_emb = Rc::new(vec![7.0, 9.0]);
         let mut cached = chunk("cached");
-        cached.cached_emb = Some(Arc::clone(&cached_emb));
+        cached.cached_emb = Some(Rc::clone(&cached_emb));
         // Ten separately planned copies of the boilerplate, interleaved with distinct texts.
         let mut planned = vec![
             cached,
@@ -371,16 +374,16 @@ mod tests {
             *embedder.calls.lock(),
             [vec!["boilerplate", "other"], vec!["third"]]
         );
-        assert!(Arc::ptr_eq(
+        assert!(Rc::ptr_eq(
             planned[0].cached_emb.as_ref().unwrap(),
             &cached_emb
         ));
         let shared = planned[1].cached_emb.as_ref().unwrap();
         for slot in &planned[1..] {
             let emb = slot.cached_emb.as_ref().unwrap();
-            assert_eq!(&**emb, CountingEmbedder::embedding(&slot.text));
-            if &*slot.text == "boilerplate" {
-                assert!(Arc::ptr_eq(emb, shared));
+            assert_eq!(**emb, CountingEmbedder::embedding(&slot.text));
+            if slot.text.as_str() == "boilerplate" {
+                assert!(Rc::ptr_eq(emb, shared));
             }
         }
 
@@ -394,11 +397,11 @@ mod tests {
         populate_missing_embeddings(&mut fresh, &embedder, 1, 2)?;
         assert_eq!(embedder.calls.lock()[2], ["boilerplate"]);
         assert_eq!(embedder.calls.lock().len(), 3);
-        assert!(Arc::ptr_eq(
+        assert!(Rc::ptr_eq(
             fresh[0].cached_emb.as_ref().unwrap(),
             fresh[1].cached_emb.as_ref().unwrap()
         ));
-        assert!(!Arc::ptr_eq(
+        assert!(!Rc::ptr_eq(
             fresh[0].cached_emb.as_ref().unwrap(),
             planned[1].cached_emb.as_ref().unwrap()
         ));

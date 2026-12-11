@@ -4,11 +4,11 @@ use crate::{
     engine::TableEngine,
 };
 use contracts::{
-    auto_rag::{AUTO_RAG_IDX_PREFIX, CreateAutoRagPolicyReq},
+    auto_rag::{AUTO_RAG_IDX_PREFIX, CreateAutoRagPolicyReq, EmbedEndpointConfig},
     table::{
         AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteOp, BatchWriteReq,
         BatchWriteResp, BatchWriteTableOps, CommitTransactReq, DeleteItemReq, DeleteItemResp,
-        GetItemReq, GetItemResp, KeyScalar, MAX_BATCH_WRITE_ITEMS, MAX_TRANSACT_WRITE_ITEMS,
+        GetItemReq, GetItemResp, Item, KeyScalar, MAX_BATCH_WRITE_ITEMS, MAX_TRANSACT_WRITE_ITEMS,
         PartitionDirectoryPort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
         QueryReq, QueryResp, TableId, TableKey, TableMetricsSnapshot, TransactWriteReq,
         TransactWriteResp, UpdateItemReq, UpdateItemResp,
@@ -147,6 +147,23 @@ struct PartialAckTarget {
     table: MemTable,
     partial_on_batch: Option<usize>,
     batch_sizes: Mutex<Vec<usize>>,
+    payload_allocations: Option<Mutex<PayloadAllocations>>,
+}
+
+#[derive(Default)]
+struct PayloadAllocations {
+    queried: Vec<[(usize, usize); 2]>,
+    written: Vec<[(usize, usize); 2]>,
+}
+
+fn payload_allocations(item: &Item) -> [(usize, usize); 2] {
+    let (AttributeValue::S(body), AttributeValue::V(emb)) = (&item["body"], &item["emb"]) else {
+        panic!("expected a dense chunk row");
+    };
+    [
+        (body.as_ptr().addr(), body.capacity()),
+        (emb.as_ptr().addr(), emb.capacity() * size_of::<f32>()),
+    ]
 }
 
 impl PartialAckTarget {
@@ -157,6 +174,7 @@ impl PartialAckTarget {
             table,
             partial_on_batch,
             batch_sizes: Mutex::new(Vec::new()),
+            payload_allocations: None,
         })
     }
 
@@ -191,7 +209,14 @@ impl TablePort for PartialAckTarget {
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.table.query(req)
+        let response = self.table.query(req)?;
+        if let Some(allocations) = &self.payload_allocations {
+            allocations
+                .lock()
+                .queried
+                .extend(response.items.iter().map(payload_allocations));
+        }
+        Ok(response)
     }
 
     fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
@@ -203,6 +228,15 @@ impl TablePort for PartialAckTarget {
         let [entry] = req.tables.as_slice() else {
             panic!("expected single-table batch");
         };
+        if let Some(allocations) = &self.payload_allocations {
+            allocations
+                .lock()
+                .written
+                .extend(entry.ops.iter().filter_map(|op| match op {
+                    BatchWriteOp::Put(item) => Some(payload_allocations(item)),
+                    BatchWriteOp::Delete(_) => None,
+                }));
+        }
         let mut sizes = self.batch_sizes.lock();
         sizes.push(entry.ops.len());
         if self.partial_on_batch != Some(sizes.len()) {
@@ -267,6 +301,100 @@ fn exact_chunk_request<'a>(
     }
 }
 
+const DENSE_DIM: usize = 1536;
+
+struct DenseEmbedder;
+
+impl ChunkEmbedder for DenseEmbedder {
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        Ok(texts
+            .iter()
+            .map(|text| {
+                let hash = blake3::hash(text.as_bytes());
+                hash.as_bytes()
+                    .iter()
+                    .cycle()
+                    .take(DENSE_DIM)
+                    .map(|&b| f32::from(b))
+                    .collect()
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn dense_reorder_reuses_the_queried_payload_allocations_across_batches() -> Result<()> {
+    let mut policy = test_policy()?;
+    policy.chunk_tokens = 1024;
+    policy.dense_embed = Some(EmbedEndpointConfig {
+        endpoint_url: "https://embeddings.example.com/v1".into(),
+        model: "fixture".into(),
+        api_key: None,
+        dimensions: DENSE_DIM,
+        allow_local_loopback: false,
+    });
+    let count = 8 * MAX_BATCH_WRITE_ITEMS + 1;
+    let mut chunks: Vec<_> = (0..count)
+        .map(|idx| {
+            format!(
+                "Distinct document chunk {idx:03}. {}",
+                "payload ".repeat(120)
+            )
+            .into_bytes()
+        })
+        .collect();
+    let mut target = PartialAckTarget::new(&policy, None)?;
+    let initial_req = exact_chunk_request(&policy, &chunks);
+    let first = AutoRagIndexer::new(&target, &DenseEmbedder, FastCdcParams::default())
+        .index_object(initial_req)?;
+    assert_eq!(first.indexed_chunks, count as u64);
+    let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
+    let pk = object_partition_key(initial_req.bucket, initial_req.object_key);
+    let mut expected_rows = batch::query_object_items(&target, &schema, &pk)?;
+    expected_rows.rotate_left(1);
+    for (idx, item) in expected_rows.iter_mut().enumerate() {
+        item.insert("sk".into(), AttributeValue::S(chunk_sort_key(idx)));
+        item.insert("chunk_index".into(), AttributeValue::N(idx.to_string()));
+    }
+
+    chunks.rotate_left(1);
+    target.batch_sizes.get_mut().clear();
+    target.payload_allocations = Some(Mutex::new(PayloadAllocations::default()));
+    let second = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default())
+        .index_object(IndexObjectRequest {
+            prev_record: Some(&first.record),
+            etag: Some("etag-2"),
+            now_ms: first.record.updated_at_ms + 1,
+            ..exact_chunk_request(&policy, &chunks)
+        })?;
+    assert_eq!(second.indexed_chunks, count as u64);
+    assert_eq!(second.skipped_unchanged_chunks, count as u64);
+    assert_eq!(
+        *target.batch_sizes.lock(),
+        [vec![MAX_BATCH_WRITE_ITEMS; 8], vec![1]].concat()
+    );
+
+    let observed = target.payload_allocations.take().unwrap().into_inner();
+    let mut expected = observed.queried;
+    assert_eq!(expected.len(), count);
+    expected.rotate_left(1);
+    // Count the actual large buffers at the query and write boundaries. Each
+    // written payload keeps its queried address and capacity, so the move does
+    // not add a second live body or vector allocation for any chunk.
+    assert_eq!(observed.written, expected);
+    assert_eq!(
+        batch::query_object_items(&target, &schema, &pk)?,
+        expected_rows
+    );
+
+    let mut expected_record = first.record;
+    expected_record.source_chunk_hashes.rotate_left(1);
+    expected_record.source_etag = Some("etag-2".into());
+    expected_record.updated_at_ms += 1;
+    assert_eq!(second.record, expected_record);
+    Ok(())
+}
+
 #[test]
 fn chunk_write_plan_preserves_put_delete_and_record_keys() -> Result<()> {
     let policy = test_policy()?;
@@ -274,13 +402,13 @@ fn chunk_write_plan_preserves_put_delete_and_record_keys() -> Result<()> {
     let schema = default_rag_table_schema(TableId(910), &policy)?;
     let attrs = resolve_table_attrs(&schema, &policy)?;
     let pk = object_partition_key(req.bucket, req.object_key);
-    let plan = |texts: &[&str]| {
+    let plan = |texts: &[&'static str]| {
         texts
             .iter()
             .map(|&text| PlannedChunk {
-                text: text.into(),
-                chunk_hash: text.into(),
-                source_chunk_hash: text.into(),
+                text: Rc::new(text.to_owned()),
+                chunk_hash: Rc::new(text.to_owned()),
+                source_chunk_hash: text,
                 cached_emb: None,
             })
             .collect()
@@ -311,7 +439,10 @@ fn chunk_write_plan_preserves_put_delete_and_record_keys() -> Result<()> {
                 let Some(AttributeValue::S(sk)) = item.get(&attrs.sk_attr) else {
                     panic!("a planned item must have a string sort key");
                 };
-                (sk.clone(), item)
+                (
+                    sk.clone(),
+                    batch::ExistingItem::new(item, &attrs.body_attr, attrs.vec_attr_dim.as_ref()),
+                )
             })
             .collect();
 
@@ -396,8 +527,11 @@ fn index_object_rejects_partial_ack_and_only_counts_writes_on_success() -> Resul
         let err = indexer
             .index_object(req)
             .expect_err("partial ack must not publish an outcome");
+        let requested = count.min(max);
         assert!(
-            err.to_string().contains("1 unprocessed operations"),
+            err.to_string().contains(&format!(
+                "1 unprocessed operations in batch {failed_batch} ({requested} requested)"
+            )),
             "{err}"
         );
         assert_eq!(
