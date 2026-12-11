@@ -7,7 +7,7 @@ use std::{
 };
 
 use vector::{
-    DistanceMetric, KmeansConfig, QuantizerKind, RawEncoding, Result,
+    DistanceMetric, DistanceMetricExt, KmeansConfig, QuantizerKind, RawEncoding, Result,
     spfresh::{
         CentroidDirectory, InMemoryPostingStorage, SpfreshConfig, VectorUpsert, apply_mutations,
     },
@@ -105,7 +105,8 @@ fn deterministic_training_preserves_baseline() -> Result<()> {
     let vectors = [
         2., 0., 4., 0., 8., 0., 2., 0., -2., 0., -4., 0., -8., 0., -2., 0.,
     ];
-    // Captured from the original flattening trainer. Cap 0 is unbounded;
+    // Captured from the original flattening trainer, with the full Dot run's
+    // iteration count corrected for worst-sample reseeding. Cap 0 is unbounded;
     // cap 5 exercises reservoir order; cap 1 forces empty-cluster recovery.
     for (metric, full, subset, single) in [
         (
@@ -116,7 +117,7 @@ fn deterministic_training_preserves_baseline() -> Result<()> {
         ),
         (
             DistanceMetric::Dot,
-            ([-4., 0., 2., 0., 4., 0.], 2, -128.),
+            ([-4., 0., 2., 0., 4., 0.], 3, -128.),
             ([2., 0., 2., 0., -2.6666667, 0.], 2, -29.33333396911621),
             ([2., 0., 2., 0., 2., 0.], 1, -4.),
         ),
@@ -141,6 +142,151 @@ fn deterministic_training_preserves_baseline() -> Result<()> {
             assert_eq!(model.iters, iters, "{metric:?} cap={cap}");
             assert_eq!(model.inertia, inertia, "{metric:?} cap={cap}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn dot_empty_cluster_reseeds_first_maximum_assignment_distance() -> Result<()> {
+    struct Case {
+        vectors: &'static [f32],
+        nlist: usize,
+        seed: u64,
+        distances: &'static [f32],
+        worst_idx: usize,
+    }
+
+    // Each seed produces exactly one empty cluster on the first Lloyd pass.
+    // The first sample is never the worst one, including the distinct tied rows.
+    for case in [
+        Case {
+            vectors: &[4., 0., 2., 0.],
+            nlist: 2,
+            seed: 2,
+            distances: &[-16., -8.],
+            worst_idx: 1,
+        },
+        Case {
+            vectors: &[4., 0., 0.25, 0.],
+            nlist: 2,
+            seed: 2,
+            distances: &[-16., -1.],
+            worst_idx: 1,
+        },
+        Case {
+            vectors: &[0.5, 0., 0.25, 0.],
+            nlist: 2,
+            seed: 2,
+            distances: &[-0.25, -0.125],
+            worst_idx: 1,
+        },
+        Case {
+            vectors: &[4., 0., 2., 1., 2., -1.],
+            nlist: 2,
+            seed: 3,
+            distances: &[-16., -8., -8.],
+            worst_idx: 1,
+        },
+        Case {
+            vectors: &[4., 0., 0., 0., 2., 0.],
+            nlist: 2,
+            seed: 3,
+            distances: &[-16., 0., -8.],
+            worst_idx: 1,
+        },
+        Case {
+            vectors: &[4., 0., 3., 0., 2., 0., -0.125, 0.],
+            nlist: 3,
+            seed: 14,
+            distances: &[-16., -12., -8., 0.25],
+            worst_idx: 3,
+        },
+    ] {
+        let mut cfg = KmeansConfig {
+            max_iters: 0,
+            seed: case.seed,
+            metric: DistanceMetric::Dot,
+            ..KmeansConfig::new(case.nlist)
+        };
+        let initial = train_kmeans(case.vectors, 2, &cfg)?;
+        let (rows, remainder) = case.vectors.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        let mut counts = vec![0; case.nlist];
+        let distances: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let nearest = initial.assign_nearest(row);
+                counts[nearest] += 1;
+                cfg.metric.distance(row, initial.centroid(nearest))
+            })
+            .collect();
+        assert_eq!(distances, case.distances);
+        let worst_distance = distances.iter().copied().reduce(f32::max).unwrap();
+        let worst_idx = distances.iter().position(|&d| d == worst_distance).unwrap();
+        assert_eq!(worst_idx, case.worst_idx);
+        let mut empty = (0..case.nlist).filter(|&c| counts[c] == 0);
+        let empty_idx = empty.next().expect("fixture must produce an empty cluster");
+        assert!(empty.next().is_none());
+
+        cfg.max_iters = 1;
+        let trained = train_kmeans(case.vectors, 2, &cfg)?;
+        assert_eq!(
+            trained.centroid(empty_idx),
+            &rows[worst_idx],
+            "worst assignment distance {worst_distance}"
+        );
+        assert_eq!(
+            trained.inertia,
+            distances.iter().map(|&d| f64::from(d)).sum::<f64>()
+        );
+        assert_eq!(trained.iters, 1);
+        let repeated = train_kmeans(case.vectors, 2, &cfg)?;
+        assert_eq!(trained.centroids, repeated.centroids);
+        assert_eq!(trained.inertia, repeated.inertia);
+    }
+    Ok(())
+}
+
+#[test]
+fn l2_and_cosine_empty_cluster_recovery_preserves_centroid_invariants() -> Result<()> {
+    // Duplicated rows force the third centroid to receive no assignments;
+    // all assignment distances tie at zero, so recovery uses the first row.
+    let vectors = [2., 0., 2., 0., 0., 4.];
+    for (metric, expected_initial, expected_trained) in [
+        (
+            DistanceMetric::L2,
+            [2., 0., 0., 4., 0., 4.],
+            [2., 0., 0., 4., 2., 0.],
+        ),
+        (
+            DistanceMetric::Cosine,
+            [1., 0., 0., 1., 0., 1.],
+            [1., 0., 0., 1., 1., 0.],
+        ),
+    ] {
+        let mut cfg = KmeansConfig {
+            max_iters: 0,
+            seed: 3,
+            metric,
+            ..KmeansConfig::new(3)
+        };
+        let initial = train_kmeans(&vectors, 2, &cfg)?;
+        assert_eq!(initial.centroids, expected_initial);
+        let assignments: Vec<_> = vectors
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|row| initial.assign_nearest(row))
+            .collect();
+        assert_eq!(assignments, [0, 0, 1]);
+
+        cfg.max_iters = 1;
+        let trained = train_kmeans(&vectors, 2, &cfg)?;
+        assert_eq!(trained.centroids, expected_trained);
+        assert_eq!((trained.iters, trained.inertia), (1, 0.0));
+        let repeated = train_kmeans(&vectors, 2, &cfg)?;
+        assert_eq!(trained.centroids, repeated.centroids);
+        assert_eq!(trained.inertia, repeated.inertia);
     }
     Ok(())
 }

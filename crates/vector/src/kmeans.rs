@@ -125,7 +125,8 @@ pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Resul
         inertia = 0.0;
 
         let mut worst_idx = 0usize;
-        let mut worst_dist = -1.0f32;
+        // Dot distances are negative inner products and have no finite lower bound.
+        let mut worst_dist = f32::NEG_INFINITY;
 
         for i in 0..n_train {
             let v = samples.row(i);
