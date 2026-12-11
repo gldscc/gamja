@@ -11,6 +11,7 @@ use crate::{
     table_runtime::{TableRuntime, TableRuntimeConfig},
 };
 use contracts::{
+    agent::OnlineGcRequest,
     auto_rag::{
         AutoRagPolicy, BucketAutoIndexPhase, CreateAutoRagPolicyReq, EmbedEndpointConfig,
         PutBucketAutoIndexReq, is_auto_index_id_conflict, is_auto_index_table_conflict,
@@ -28,7 +29,10 @@ use contracts::{
 use model::{DatasetId, Error, Result};
 use parking_lot::RwLock;
 use placement::MediaClass;
-use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter};
+use pool::{
+    DiskSpec, MicroStoreConfig, MicroStoreRouter,
+    gc::{OnlineGcConfig, OnlineGcEngine},
+};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -173,6 +177,7 @@ fn counting_embedder_factory(calls: Arc<AtomicUsize>) -> AutoRagEmbedderFactory 
 
 struct SingleNodeFixture {
     owner: Arc<pool::approval::Owner>,
+    gc: OnlineGcEngine,
     tr: Arc<TableRuntime>,
 }
 
@@ -189,21 +194,20 @@ impl SingleNodeFixture {
             &[img.to_path_buf()],
             limits,
         )?);
+        let gc = OnlineGcEngine::for_runtime(owner.runtime().clone(), OnlineGcConfig::default())?;
         let cfg = TableRuntimeConfig {
             partition_id: PartitionId(1),
             group_id: ReplicaGroupId([7; 16]),
             ..TableRuntimeConfig::default()
         };
         let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
-        Ok(Self { owner, tr })
+        Ok(Self { owner, gc, tr })
     }
 
     fn run_gc(&self) -> Result<()> {
         let batch = self.owner.runtime().checkpoint_batch_limit().max(64);
         while self.owner.runtime().checkpoint(batch)? > 0 {}
-        let st = self.owner.raw_store();
-        let _ = st.flush_delta_overlay()?;
-        let _ = pool::gc::try_sweep_indexed(st.as_ref(), Duration::from_secs(5))?;
+        let _ = self.gc.run_once(OnlineGcRequest::default())?;
         Ok(())
     }
 }
