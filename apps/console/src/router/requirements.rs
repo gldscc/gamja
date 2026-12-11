@@ -581,14 +581,29 @@ mod tests {
                     .status(),
                 401
             );
-            let fresh =
-                SecuritySyncTracker::new(model::time::now_ms(), DEFAULT_SECURITY_MAX_STALENESS_MS);
+            let fresh = make_cfg(SecuritySyncTracker::new(
+                model::time::now_ms(),
+                DEFAULT_SECURITY_MAX_STALENESS_MS,
+            ));
             assert!(
-                gate_delegated_request(&authority, &make_cfg(fresh), &req)
+                gate_delegated_request(&authority, &fresh, &req)
                     .await
                     .unwrap()
                     .0
                     .is_some()
+            );
+
+            let cookie_name = contracts::headers::CONSOLE_SESSION_COOKIE;
+            let forged = Request::get(path)
+                .header("cookie", format!("{cookie_name}=forged"))
+                .body(())
+                .unwrap();
+            assert_eq!(
+                gate_delegated_request(&authority, &fresh, &forged)
+                    .await
+                    .expect_err("forged session cookies must be rejected on denial routes")
+                    .status(),
+                401
             );
         }
     }

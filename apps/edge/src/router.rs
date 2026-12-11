@@ -145,6 +145,8 @@ pub struct RequestMeta<'a> {
     pub query: Option<&'a str>,
     pub authorization: Option<&'a str>,
     pub amz_target: Option<&'a str>,
+    /// A Console session cookie name was present. Console validates its value.
+    pub console_session_present: bool,
 }
 
 /// The public control-only path set a shared data host forwards to `--role control` (deploy

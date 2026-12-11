@@ -46,6 +46,23 @@ pub(super) fn route_data_by_host(
     if host_matches(Some(h), cfg.id_vault_host.as_deref()) {
         return Some(RouteTarget::Proxy(UpstreamService::IdVault));
     }
+
+    // On the unified origin, a denial URL can also be a path-style S3 object.
+    // Dispatch cookie-bearing GETs to Console for session verification, while
+    // keeping Authorization, presign, and X-Amz-Target signals on their usual routes.
+    if cfg.console_host.is_none()
+        && req.console_session_present
+        && req.method.eq_ignore_ascii_case("GET")
+        && is_access_denial_path(req.path)
+        && req.authorization.is_none()
+        && req.amz_target.and_then(route_amz_target).is_none()
+        && !req.query.is_some_and(|query| {
+            model::encoding::parse_urlencoded_pairs(query.as_bytes())
+                .any(|(name, _)| matches!(name.as_str(), "X-Amz-Signature" | "X-Amz-Credential"))
+        })
+    {
+        return Some(RouteTarget::Proxy(UpstreamService::ConsoleUser));
+    }
     None
 }
 
@@ -190,7 +207,7 @@ pub(super) fn is_admin_console_path(path: &str) -> bool {
     if path.starts_with("/console/") {
         return true;
     }
-    path_is_or_under(path, "/auth/v1/denials")
+    is_access_denial_path(path)
         || path_is_or_under(path, "/auth/v1/authz")
         || path_is_or_under(path, "/auth/scim")
         || path_is_or_under(path, "/scim")
@@ -212,14 +229,17 @@ pub(super) fn is_user_console_path(path: &str) -> bool {
 }
 
 /// User-facing `auth::Authority` HTTP routes: sessions/SSO, DAV credentials, static keys,
-/// revocation, and the session capability probe. Denial queries use the dedicated Console
-/// hostname because that path can also name an S3 object on shared data hosts.
+/// revocation, and the session capability probe.
 pub(super) fn is_user_auth_front_door_path(path: &str) -> bool {
     is_shared_auth_session_path(path)
         || path.starts_with("/auth/v1/static-keys")
         || path == "/auth/dav/credentials"
         || path == "/auth/revoke"
         || path == "/auth/v1/authz/capabilities"
+}
+
+fn is_access_denial_path(path: &str) -> bool {
+    path_is_or_under(path, "/auth/v1/denials")
 }
 
 fn is_shared_auth_session_path(path: &str) -> bool {

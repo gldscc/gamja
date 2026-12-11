@@ -152,7 +152,8 @@ impl ConsoleHttpHandler {
         let query = request.uri().query().unwrap_or("").to_owned();
         validate_console_route_request(&method, &path, &query, &request, &self.authority)?;
 
-        let cookie = request_cookie(&request, "gamja_session").unwrap_or_default();
+        let cookie = request_cookie(&request, contracts::headers::CONSOLE_SESSION_COOKIE)
+            .unwrap_or_default();
         let csrf = front_door::single_header(request.headers(), "x-csrf-token")
             .unwrap_or("")
             .to_owned();

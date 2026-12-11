@@ -30,7 +30,7 @@ impl Authority {
                 let mut response = text(204, "");
                 set_cookie(
                     &mut response,
-                    "gamja_session",
+                    contracts::headers::CONSOLE_SESSION_COOKIE,
                     "",
                     "Strict",
                     self.config.network.public_origin.scheme() == "https",
@@ -90,7 +90,7 @@ impl Authority {
         let mut response = json(&session)?;
         set_cookie(
             &mut response,
-            "gamja_session",
+            contracts::headers::CONSOLE_SESSION_COOKIE,
             &session.cookie,
             "Strict",
             self.config.network.public_origin.scheme() == "https",

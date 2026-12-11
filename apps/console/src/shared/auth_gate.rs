@@ -155,7 +155,8 @@ pub async fn authorize_http_caller(
 
     let origin_guard = CsrfOriginGuard::new(public_origin)?;
     origin_guard.verify_mutation_origin(method, headers)?;
-    let cookie = request_cookie(headers, "gamja_session").unwrap_or_default();
+    let cookie =
+        request_cookie(headers, contracts::headers::CONSOLE_SESSION_COOKIE).unwrap_or_default();
     let session = authority.user_session(&cookie).await?;
     CsrfOriginGuard::verify_mutation_csrf(method, headers, &session.csrf_token)?;
     Ok(ConsoleHttpAuth {

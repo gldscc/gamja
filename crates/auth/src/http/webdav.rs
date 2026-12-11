@@ -101,7 +101,8 @@ impl Authority {
                 .await?
             }
         } else {
-            let cookie = request_cookie(&request, "gamja_session").ok_or(Error::Unauthorized)?;
+            let cookie = request_cookie(&request, contracts::headers::CONSOLE_SESSION_COOKIE)
+                .ok_or(Error::Unauthorized)?;
             let write = !matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS");
             let csrf = if write {
                 origin_guard.verify_origin(headers)?;
