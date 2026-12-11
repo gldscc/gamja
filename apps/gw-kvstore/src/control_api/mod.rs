@@ -139,7 +139,9 @@ impl ControlApiApp {
         peer: Option<SocketAddr>,
     ) -> Response<Full<Bytes>> {
         let (parts, body) = req.into_parts();
-        let req_id_val = request_id(&parts);
+        let Ok(req_id_val) = request_id(&parts) else {
+            return gateway_kit::http::request_id_unavailable_response();
+        };
         let req_id = req_id_val.to_string();
         with_request_id_span(req_id_val, async move {
             let peer_ip = peer.map(|addr| addr.ip());
@@ -316,11 +318,7 @@ impl ControlApiApp {
                         req.request_id = request_id;
                         authorizer.authorize(&principal, &req)
                     };
-                    if let Some(id) = request_id {
-                        model::log::with_request_id(&id.to_string(), eval)
-                    } else {
-                        eval()
-                    }
+                    gateway_kit::with_blocking_request_id(request_id, eval)
                 })
                 .await
                 .map_err(|_| ControlAuthError::Backend("authorization worker failed".into()))?

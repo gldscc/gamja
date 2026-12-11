@@ -150,11 +150,7 @@ where
             }
             Ok::<_, model::Error>(decision)
         };
-        if let Some(req_id) = input.request_id {
-            model::log::with_request_id(&req_id.to_string(), eval)
-        } else {
-            eval()
-        }
+        crate::with_blocking_request_id(input.request_id, eval)
     })
     .await
     .map_err(|_| GatewaySigV4Error::AccessDenied("authorization worker failed".to_owned()))?

@@ -37,6 +37,52 @@ async fn cluster_h2_listener_contract() {
 }
 
 #[tokio::test]
+async fn denied_request_preserves_edge_id_at_detached_authorizer() {
+    use gateway_kit::http::test_support::{
+        assert_authorizer_request_id, attach_edge_request_id, h2_send,
+    };
+
+    let fixture = Fixture::start_clustered().await;
+    let pki = fixture.cluster.as_ref().unwrap();
+    let key = fixture
+        .create_scoped_key(
+            "request-id-denied",
+            json!({
+                "Version":"2012-10-17",
+                "Statement":[{"Effect":"Deny","Action":"lambda:ListFunctions","Resource":"*"}]
+            }),
+        )
+        .await;
+    let addr = fixture.addr();
+    let call = SignedCall {
+        method: Method::GET,
+        path: FUNCTIONS,
+        service: "lambda",
+        region: "us-east-1",
+        headers: &[],
+        body: b"",
+    };
+    let mut request = signed_h2_request(
+        addr.port(),
+        &key.access_key,
+        key.secret_access_key.expose_secret(),
+        &call,
+    );
+    let id = attach_edge_request_id(&mut request);
+    let capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
+    let response = h2_send(&pki.slot(PeerRole::Edge, "request-id-edge"), addr, request).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{response:?}");
+    assert_eq!(response.headers()["x-amzn-requestid"], id.as_str());
+    assert_eq!(
+        response.headers()["x-amzn-errortype"],
+        "AccessDeniedException"
+    );
+    let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+    assert_eq!(body["RequestId"], id);
+    assert_authorizer_request_id(&capture, &id, "lambda:ListFunctions", None);
+}
+
+#[tokio::test]
 async fn async_destination_reaches_gw_sqs_over_cluster_mtls_as_gateway_function() {
     let fixture = Fixture::start_clustered().await;
     assert_status(

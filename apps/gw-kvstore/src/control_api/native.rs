@@ -470,7 +470,7 @@ mod request_id_tests {
 
     #[tokio::test]
     async fn access_denied_error_body_includes_request_id() {
-        let req_id = contracts::RequestId::new().to_string();
+        let req_id = contracts::RequestId::try_new().unwrap().to_string();
         let resp = auth_error_response(ControlAuthError::AccessDenied("denied".into()), &req_id);
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert_eq!(

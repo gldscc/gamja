@@ -95,7 +95,9 @@ impl GatewayApp {
         B::Data: Buf,
     {
         let (parts, body) = req.into_parts();
-        let req_id = request_id(&parts);
+        let Ok(req_id) = request_id(&parts) else {
+            return gateway_kit::http::request_id_unavailable_response();
+        };
         let req_id_str = req_id.to_string();
         with_request_id_span(req_id, async move {
             let _slot = match self.admission.try_acquire_request_slot() {

@@ -6,7 +6,7 @@
 //! non-Edge mTLS peer), or when the header is missing/malformed/duplicated, a fresh [`RequestId`]
 //! is minted locally so client-supplied headers are never trusted.
 
-use contracts::{RequestId, headers};
+use contracts::{RequestId, RequestIdError, headers};
 use http::request::Parts;
 use std::{
     future::Future,
@@ -18,7 +18,16 @@ use std::{
 ///
 /// - Verified `PeerRole::Edge` mTLS hop + single valid `x-gamja-request-id`: returns the edge ID.
 /// - Direct mode (no verified edge peer) or missing/invalid/duplicated header: mints a fresh ID.
-pub fn request_id(parts: &Parts) -> RequestId {
+pub fn request_id(parts: &Parts) -> Result<RequestId, RequestIdError> {
+    extract_or_mint(parts, RequestId::try_new).inspect_err(|_| {
+        model::log::error("gateway", "request ID entropy unavailable", &[]);
+    })
+}
+
+fn extract_or_mint(
+    parts: &Parts,
+    mint: impl FnOnce() -> Result<RequestId, RequestIdError>,
+) -> Result<RequestId, RequestIdError> {
     if is_verified_edge_peer(parts) {
         let mut values = parts.headers.get_all(headers::REQUEST_ID).iter();
         if let Some(first) = values.next()
@@ -26,10 +35,18 @@ pub fn request_id(parts: &Parts) -> RequestId {
             && let Ok(raw) = first.to_str()
             && let Ok(parsed) = RequestId::parse_strict(raw)
         {
-            return parsed;
+            return Ok(parsed);
         }
     }
-    RequestId::new()
+    mint()
+}
+
+/// Reject admission if no canonical ID could be minted. There is no ID to echo in this
+/// exceptional response; in particular, never issue a sentinel or duplicate correlation key.
+pub fn request_id_unavailable_response<B: Default>() -> http::Response<B> {
+    let mut response = http::Response::new(B::default());
+    *response.status_mut() = http::StatusCode::SERVICE_UNAVAILABLE;
+    response
 }
 
 #[cfg(feature = "http-mtls")]
@@ -74,15 +91,28 @@ mod tests {
 
     #[test]
     fn direct_mode_never_trusts_client_request_id_header() {
-        let client_id = RequestId::new();
+        let client_id = RequestId::try_new().unwrap();
         let req = Request::builder()
             .header(headers::REQUEST_ID, client_id.to_string())
             .body(())
             .unwrap();
         let (parts, _) = req.into_parts();
-        let extracted = request_id(&parts);
+        let extracted = request_id(&parts).unwrap();
         assert_ne!(extracted, client_id);
         assert_eq!(extracted.to_string().len(), contracts::ULID_STR_LEN);
+    }
+
+    #[test]
+    fn minting_failure_rejects_admission_without_a_synthetic_id() {
+        let (parts, _) = Request::new(()).into_parts();
+        assert_eq!(
+            extract_or_mint(&parts, || Err(RequestIdError::EntropyUnavailable)),
+            Err(RequestIdError::EntropyUnavailable)
+        );
+        let response = request_id_unavailable_response::<http_body_util::Full<bytes::Bytes>>();
+        assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!response.headers().contains_key(headers::REQUEST_ID));
+        assert!(!response.headers().contains_key(headers::amz::REQUEST_ID));
     }
 
     #[cfg(feature = "http-mtls")]
@@ -91,7 +121,7 @@ mod tests {
         use crate::http::VerifiedPeer;
         use pki::{PeerPrincipal, PeerRole};
 
-        let edge_id = RequestId::new();
+        let edge_id = RequestId::try_new().unwrap();
         let mut req = Request::builder()
             .header(headers::REQUEST_ID, edge_id.to_string())
             .body(())
@@ -102,7 +132,11 @@ mod tests {
             node_id: "edge-1".into(),
         }));
         let (parts, _) = req.into_parts();
-        assert_eq!(request_id(&parts), edge_id);
+        assert_eq!(request_id(&parts).unwrap(), edge_id);
+        assert_eq!(
+            extract_or_mint(&parts, || Err(RequestIdError::EntropyUnavailable)),
+            Ok(edge_id)
+        );
 
         // Non-Edge mTLS peer (e.g. GatewayFunction) cannot spoof x-gamja-request-id.
         let mut fn_req = Request::builder()
@@ -115,7 +149,7 @@ mod tests {
             node_id: "fn-1".into(),
         }));
         let (fn_parts, _) = fn_req.into_parts();
-        assert_ne!(request_id(&fn_parts), edge_id);
+        assert_ne!(request_id(&fn_parts).unwrap(), edge_id);
 
         // Malformed or duplicated edge header falls back to a freshly minted RequestId.
         let mut bad_req = Request::builder()
@@ -128,7 +162,7 @@ mod tests {
             node_id: "edge-1".into(),
         }));
         let (bad_parts, _) = bad_req.into_parts();
-        let minted = request_id(&bad_parts);
+        let minted = request_id(&bad_parts).unwrap();
         assert_ne!(minted.to_string(), "not-a-ulid");
 
         let mut dup_req = Request::builder().body(()).unwrap();
@@ -138,7 +172,7 @@ mod tests {
         );
         dup_req.headers_mut().append(
             headers::REQUEST_ID,
-            HeaderValue::from_str(&RequestId::new().to_string()).unwrap(),
+            HeaderValue::from_str(&RequestId::try_new().unwrap().to_string()).unwrap(),
         );
         dup_req.extensions_mut().insert(VerifiedPeer(PeerPrincipal {
             fingerprint: [0x22; 16],
@@ -146,12 +180,49 @@ mod tests {
             node_id: "edge-1".into(),
         }));
         let (dup_parts, _) = dup_req.into_parts();
-        assert_ne!(request_id(&dup_parts), edge_id);
+        assert_ne!(request_id(&dup_parts).unwrap(), edge_id);
+    }
+
+    #[test]
+    fn blocking_authorization_span_restores_previous_context_on_error() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let id = RequestId::try_new().unwrap();
+        let expected = id.to_string();
+        runtime.block_on(async {
+            tokio::task::spawn_blocking(move || {
+                assert_eq!(model::log::current_request_id(), None);
+                model::log::with_request_id("previous", || {
+                    let result = crate::with_blocking_request_id(Some(id), || {
+                        assert_eq!(
+                            model::log::current_request_id().as_deref(),
+                            Some(expected.as_str())
+                        );
+                        Err::<(), _>("authorization denied")
+                    });
+                    assert_eq!(result, Err("authorization denied"));
+                    assert_eq!(
+                        model::log::current_request_id().as_deref(),
+                        Some("previous")
+                    );
+                });
+                assert_eq!(model::log::current_request_id(), None);
+            })
+            .await
+            .unwrap();
+            tokio::task::spawn_blocking(|| {
+                assert_eq!(model::log::current_request_id(), None);
+            })
+            .await
+            .unwrap();
+        });
     }
 
     #[tokio::test]
     async fn with_request_id_span_binds_current_log_span_across_awaits() {
-        let id = RequestId::new();
+        let id = RequestId::try_new().unwrap();
         let expected = id.to_string();
         assert_eq!(model::log::current_request_id(), None);
         let observed = with_request_id_span(id, async {

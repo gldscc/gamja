@@ -723,6 +723,7 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     // 5. Missing rds-data:* IAM permission fails closed with HTTP 403 AccessDeniedException.
     let deny_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#;
     let (denied_ak, denied_sk) = mint_akia_key(&authority, "rds-data-denied", deny_policy).await;
+    stack.sync_gw_authz();
     let (st, err_type, _) = send_rds_data_request(
         &stack,
         stack.gw.data_api_addr(),
@@ -740,6 +741,51 @@ async fn rds_data_api_sigv4_transactions_batch_and_authz() {
     .await;
     assert_eq!(st, 403);
     assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
+
+    use gateway_kit::http::{
+        ClusterTlsReloader,
+        test_support::{
+            SignedCall, assert_authorizer_request_id, attach_edge_request_id, h2_send,
+            signed_h2_request,
+        },
+    };
+    let edge = ClusterTlsReloader::new()
+        .install_material(&stack.edge_cert_pem, &stack.edge_key_pem, &stack.ca_pem)
+        .unwrap();
+    let addr = stack.gw.data_api_addr();
+    let body = json!({
+        "resourceArn": resource_arn,
+        "secretArn": secret_arn,
+        "database": "postgres",
+        "sql": "SELECT 1"
+    })
+    .to_string();
+    let call = SignedCall {
+        method: http::Method::POST,
+        path: "/Execute",
+        service: "rds-data",
+        region: "us-east-1",
+        headers: &[("content-type", "application/json")],
+        body: body.as_bytes(),
+    };
+    let mut denied = signed_h2_request(addr.port(), &denied_ak, &denied_sk, &call);
+    let id = attach_edge_request_id(&mut denied);
+    let capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
+    let response = h2_send(&edge, addr, denied).await;
+    assert_eq!(
+        response.status(),
+        http::StatusCode::FORBIDDEN,
+        "{response:?}"
+    );
+    assert_eq!(
+        response.headers()["x-amzn-errortype"],
+        "AccessDeniedException"
+    );
+    assert_eq!(response.headers()["x-amzn-requestid"], id.as_str());
+    let denied_json: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+    assert_eq!(denied_json["RequestId"], id);
+    assert_authorizer_request_id(&capture, &id, "rds-data:ExecuteStatement", None);
+    drop(capture);
 
     // 6. Missing or invalid secretArn fails closed with HTTP 400 BadRequestException.
     for (path, payload) in [

@@ -94,7 +94,9 @@ impl SqsGatewayApp {
 
     pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
         let (parts, body) = req.into_parts();
-        let req_id_val = request_id(&parts);
+        let Ok(req_id_val) = request_id(&parts) else {
+            return gateway_kit::http::request_id_unavailable_response();
+        };
         let req_id = req_id_val.to_string();
         with_request_id_span(req_id_val, async move {
             let peer_ip = parts.extensions.get::<SocketAddr>().map(SocketAddr::ip);

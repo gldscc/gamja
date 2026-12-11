@@ -176,7 +176,10 @@ async fn handle_http_request(
     runtime: Arc<HttpRuntime>,
 ) -> http::Response<deadline::ResponseBody> {
     let (parts, body) = request.into_parts();
-    let req_id = request_id(&parts);
+    let Ok(req_id) = request_id(&parts) else {
+        return deadline::Token::begin(runtime.timeout, None)
+            .respond_generated(gateway_kit::http::request_id_unavailable_response());
+    };
     let mut request = http::Request::from_parts(parts, body);
     request.extensions_mut().insert(req_id);
     with_request_id_span(
@@ -451,7 +454,7 @@ mod request_id_tests {
 
     #[test]
     fn attach_s3_request_id_echoes_header_and_injects_xml_error_request_id() {
-        let req_id = RequestId::new();
+        let req_id = RequestId::try_new().unwrap();
         let expected = req_id.to_string();
         let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
         let mut resp = http::Response::new(Body::from(bytes::Bytes::from_static(xml.as_bytes())));

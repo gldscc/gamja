@@ -6,11 +6,7 @@
 //! randomness.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use std::{
-    fmt,
-    str::FromStr,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{fmt, str::FromStr};
 
 /// Fixed length of a canonical Crockford Base32 ULID representation.
 pub const ULID_STR_LEN: usize = 26;
@@ -27,9 +23,7 @@ const CROCKFORD_DECODE: [u8; 128] = {
     table
 };
 
-static FALLBACK_ENTROPY_SEQ: AtomicU64 = AtomicU64::new(1);
-
-/// Strict parsing error for [`Ulid`] / [`RequestId`].
+/// Minting or strict parsing error for [`Ulid`] / [`RequestId`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestIdError {
     /// Input byte length was not 26.
@@ -38,6 +32,8 @@ pub enum RequestIdError {
     Overflow,
     /// Input contained a byte outside the canonical uppercase Crockford Base32 alphabet.
     InvalidChar(usize),
+    /// The operating system could not supply random bytes.
+    EntropyUnavailable,
 }
 
 impl fmt::Display for RequestIdError {
@@ -52,6 +48,7 @@ impl fmt::Display for RequestIdError {
             Self::Overflow => {
                 f.write_str("invalid request id: leading character overflows 128 bits")
             }
+            Self::EntropyUnavailable => f.write_str("request ID entropy unavailable"),
             Self::InvalidChar(pos) => {
                 write!(f, "invalid request id character at byte offset {pos}")
             }
@@ -67,18 +64,21 @@ pub struct Ulid(u128);
 
 impl Ulid {
     /// Mint a fresh ULID using the canonical wall clock (`model::time::now_ms`) and OS CSPRNG.
-    pub fn new() -> Self {
-        let ts_ms = model::time::now_ms() & 0x0000_FFFF_FFFF_FFFF;
+    pub fn try_new() -> Result<Self, RequestIdError> {
+        Self::mint(model::time::now_ms(), getrandom::fill)
+    }
+
+    fn mint(
+        timestamp_ms: u64,
+        fill: impl FnOnce(&mut [u8]) -> Result<(), getrandom::Error>,
+    ) -> Result<Self, RequestIdError> {
         let mut rand = [0u8; 10];
-        if getrandom::fill(&mut rand).is_err() {
-            let seq = FALLBACK_ENTROPY_SEQ.fetch_add(1, Ordering::Relaxed);
-            rand[0..8].copy_from_slice(&seq.to_be_bytes());
-            rand[8..10].copy_from_slice(&(ts_ms as u16).to_be_bytes());
-        }
+        // Never issue a process-local substitute: a distinct process could mint the same ID.
+        fill(&mut rand).map_err(|_| RequestIdError::EntropyUnavailable)?;
         let mut bytes = [0u8; 16];
-        bytes[0..6].copy_from_slice(&ts_ms.to_be_bytes()[2..8]);
+        bytes[0..6].copy_from_slice(&timestamp_ms.to_be_bytes()[2..8]);
         bytes[6..16].copy_from_slice(&rand);
-        Self(u128::from_be_bytes(bytes))
+        Ok(Self(u128::from_be_bytes(bytes)))
     }
 
     /// Construct a ULID from explicit 48-bit millisecond timestamp and 80-bit random payload.
@@ -140,12 +140,6 @@ impl Ulid {
     }
 }
 
-impl Default for Ulid {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl fmt::Display for Ulid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let buf = self.to_ascii_bytes();
@@ -190,8 +184,8 @@ pub struct RequestId(pub Ulid);
 
 impl RequestId {
     /// Mint a fresh [`RequestId`].
-    pub fn new() -> Self {
-        Self(Ulid::new())
+    pub fn try_new() -> Result<Self, RequestIdError> {
+        Ulid::try_new().map(Self)
     }
 
     /// Wrap an existing [`Ulid`].
@@ -212,12 +206,6 @@ impl RequestId {
     /// Strictly parse a 26-character uppercase Crockford Base32 [`RequestId`].
     pub fn parse_strict(input: &str) -> Result<Self, RequestIdError> {
         Ulid::parse_strict(input).map(Self)
-    }
-}
-
-impl Default for RequestId {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -323,9 +311,18 @@ mod tests {
     }
 
     #[test]
+    fn entropy_failure_never_issues_an_id_even_with_partial_bytes() {
+        let minted = Ulid::mint(1_700_000_000_000, |bytes| {
+            bytes[..5].fill(0xAB);
+            Err(getrandom::Error::UNSUPPORTED)
+        });
+        assert_eq!(minted, Err(RequestIdError::EntropyUnavailable));
+    }
+
+    #[test]
     fn minted_request_ids_are_valid_and_distinct() {
-        let a = RequestId::new();
-        let b = RequestId::new();
+        let a = RequestId::try_new().unwrap();
+        let b = RequestId::try_new().unwrap();
         assert_ne!(a, b);
         assert_eq!(a.to_string().len(), ULID_STR_LEN);
         assert_eq!(a.to_string().parse::<RequestId>(), Ok(a));

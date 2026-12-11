@@ -25,6 +25,15 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+/// Bind the canonical request ID while evaluating a synchronous worker closure. The log
+/// owner restores the previous thread-local span on return or unwind.
+pub fn with_blocking_request_id<R>(id: Option<contracts::RequestId>, run: impl FnOnce() -> R) -> R {
+    match id {
+        Some(id) => model::log::with_request_id(&id.to_string(), run),
+        None => run(),
+    }
+}
+
 /// Shared bounded memory charge callback returning an RAII lease released on drop (`#274`).
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
 

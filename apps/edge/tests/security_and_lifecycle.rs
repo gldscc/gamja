@@ -431,7 +431,7 @@ async fn edge_mints_overwrites_sanitizes_and_echoes_request_id_on_proxy_and_erro
 
     // 1. Client-sent x-gamja-request-id is overwritten with a freshly minted ULID,
     //    and the valid client value is moved to x-gamja-client-request-id.
-    let spoofed = RequestId::new().to_string();
+    let spoofed = RequestId::try_new().unwrap().to_string();
     let resp1 = send_h1_request(
         edge_addr,
         Request::builder()

@@ -233,6 +233,19 @@ impl Authorizer {
         (policy_epoch, resource_epoch): (u64, u64),
         tracer: &mut T,
     ) -> Result<Decision> {
+        // Keep the structured AuthzRequest ID separate from the ambient log span: both
+        // are useful when diagnosing correlation across asynchronous gateway boundaries.
+        if let Some(id) = req.request_id {
+            model::log::debug(
+                "authz",
+                "evaluate request",
+                &[
+                    model::log::Field::display("authz_request_id", &id),
+                    model::log::Field::str("action", req.action),
+                    model::log::Field::str("resource", req.resource),
+                ],
+            );
+        }
         let now_ms = self.clock.now_ms();
         let now_secs = now_ms / 1_000;
 
@@ -304,8 +317,12 @@ impl Authorizer {
     ) -> Result<bool> {
         let prefix = wildcard_arn.trim_end_matches('*');
         let probe_arn = format!("{prefix}__gamja_prefix_probe_0123456789abcdef__");
-        let req = AuthzRequest::new(action, wildcard_arn);
-        let probe_req = AuthzRequest::new(action, &probe_arn);
+        let request_id = model::log::current_request_id()
+            .and_then(|id| contracts::RequestId::parse_strict(&id).ok());
+        let mut req = AuthzRequest::new(action, wildcard_arn);
+        req.request_id = request_id;
+        let mut probe_req = AuthzRequest::new(action, &probe_arn);
+        probe_req.request_id = request_id;
         if !self.authorize(principal, &req)?.is_allow()
             || !self.authorize(principal, &probe_req)?.is_allow()
         {

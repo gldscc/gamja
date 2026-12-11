@@ -459,18 +459,21 @@ pub(crate) async fn evaluate_batch_permissions<T>(
             let req_id = request.extensions.get::<contracts::RequestId>().copied();
             return tokio::task::spawn_blocking(move || {
                 let key_refs: Vec<&str> = owned_keys.iter().map(String::as_str).collect();
-                evaluate_authorizer_batch(
-                    &eval_state,
-                    &authorizer,
-                    &principal,
-                    &action,
-                    &bucket,
-                    &key_refs,
-                    context::S3BatchAuthMeta {
-                        transport,
-                        request_id: req_id,
-                    },
-                )
+                let eval = || {
+                    evaluate_authorizer_batch(
+                        &eval_state,
+                        &authorizer,
+                        &principal,
+                        &action,
+                        &bucket,
+                        &key_refs,
+                        context::S3BatchAuthMeta {
+                            transport,
+                            request_id: req_id,
+                        },
+                    )
+                };
+                gateway_kit::with_blocking_request_id(req_id, eval)
             })
             .await
             .map_err(|_| s3s::s3_error!(InternalError))?

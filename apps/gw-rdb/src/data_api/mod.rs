@@ -105,7 +105,9 @@ impl RdsDataApiApp {
         B::Data: Buf,
     {
         let (parts, body) = req.into_parts();
-        let req_id_val = request_id(&parts);
+        let Ok(req_id_val) = request_id(&parts) else {
+            return gateway_kit::http::request_id_unavailable_response();
+        };
         let req_id = req_id_val.to_string();
         with_request_id_span(req_id_val, async move {
             let transport = self.verifier.resolve_edge_transport(

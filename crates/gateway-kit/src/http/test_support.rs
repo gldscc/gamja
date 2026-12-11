@@ -264,3 +264,49 @@ pub async fn assert_cluster_api_contract(
         "unauthorized PeerRole"
     );
 }
+
+/// Assert the exact correlation fields at the real IAM evaluator, not at the middleware or
+/// serializer. The independently logged AuthzRequest field must agree with the ambient span.
+pub fn assert_authorizer_request_id(
+    capture: &model::log::LogCapture,
+    id: &str,
+    action: &str,
+    resource: Option<&str>,
+) {
+    use model::log::LogFormat;
+    let logs = capture.snapshot();
+    let format = LogFormat::current();
+    let has = |line: &str, key: &str, value: &str| match format {
+        LogFormat::Text => line
+            .split_whitespace()
+            .any(|word| word == format!("{key}={value}")),
+        LogFormat::Json => serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|record| record["fields"][key].as_str() == Some(value)),
+    };
+    let matching: Vec<_> = logs
+        .lines()
+        .filter(|line| {
+            has(line, "authz_request_id", id)
+                && has(line, "action", action)
+                && resource.is_none_or(|res| has(line, "resource", res))
+        })
+        .collect();
+    assert!(
+        !matching.is_empty(),
+        "no AuthzRequest evaluation for {id} ({action}): {logs}"
+    );
+    assert!(
+        matching.iter().all(|line| has(line, "request_id", id)),
+        "AuthzRequest ID differs from the active gateway span: {matching:?}"
+    );
+}
+
+/// Emulate only the already-tested minting/forwarding edge boundary; the caller must send the
+/// resulting request over a real mTLS connection with an Edge role, not a fabricated extension.
+pub fn attach_edge_request_id<B>(request: &mut Request<B>) -> String {
+    let id = contracts::RequestId::try_new().unwrap().to_string();
+    request
+        .headers_mut()
+        .insert(contracts::headers::REQUEST_ID, id.parse().unwrap());
+    id
+}

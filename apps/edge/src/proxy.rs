@@ -53,9 +53,9 @@ pub fn sanitize_client_request_id(raw: Option<&[u8]>) -> Option<String> {
 }
 
 /// Per-request context carried across Pingora proxy filter phases.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct EdgeCtx {
-    pub request_id: RequestId,
+    pub request_id: Option<RequestId>,
     pub client_request_id: Option<String>,
     pub service: Option<UpstreamService>,
     pub peer_ip: Option<IpAddr>,
@@ -63,21 +63,6 @@ pub struct EdgeCtx {
     pub is_sse: bool,
     pub max_body_bytes: u64,
     pub body_bytes_seen: u64,
-}
-
-impl Default for EdgeCtx {
-    fn default() -> Self {
-        Self {
-            request_id: RequestId::new(),
-            client_request_id: None,
-            service: None,
-            peer_ip: None,
-            original_host: None,
-            is_sse: false,
-            max_body_bytes: 0,
-            body_bytes_seen: 0,
-        }
-    }
 }
 
 /// Core Pingora HTTP proxy implementing Gamja's unified edge contract.
@@ -236,6 +221,11 @@ impl ProxyHttp for EdgeProxy {
         ctx: &mut Self::CTX,
     ) -> PingoraResult<bool> {
         self.metrics.inc_requests();
+        let request_id = RequestId::try_new().map_err(|err| {
+            model::log::error("edge", "request ID entropy unavailable", &[]);
+            PingoraError::explain(ErrorType::HTTPStatus(503), err.to_string())
+        })?;
+        ctx.request_id = Some(request_id);
         ctx.client_request_id = sanitize_client_request_id(
             session
                 .req_header()
@@ -417,7 +407,10 @@ impl ProxyHttp for EdgeProxy {
             upstream_request.insert_header(headers::CLIENT_REQUEST_ID, client_id.as_str())?;
         }
         upstream_request.remove_header(headers::REQUEST_ID);
-        upstream_request.insert_header(headers::REQUEST_ID, ctx.request_id.to_string())?;
+        let request_id = ctx.request_id.ok_or_else(|| {
+            PingoraError::explain(ErrorType::InternalError, "missing admitted request ID")
+        })?;
+        upstream_request.insert_header(headers::REQUEST_ID, request_id.to_string())?;
         Ok(())
     }
 
@@ -427,7 +420,10 @@ impl ProxyHttp for EdgeProxy {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> PingoraResult<()> {
-        upstream_response.insert_header(headers::REQUEST_ID, ctx.request_id.to_string())?;
+        let request_id = ctx.request_id.ok_or_else(|| {
+            PingoraError::explain(ErrorType::InternalError, "missing admitted request ID")
+        })?;
+        upstream_response.insert_header(headers::REQUEST_ID, request_id.to_string())?;
         let is_event_stream = upstream_response
             .headers
             .get("content-type")
@@ -527,12 +523,14 @@ async fn write_simple_response(
     status: u16,
     body: &str,
     location: Option<&str>,
-    request_id: RequestId,
+    request_id: Option<RequestId>,
 ) -> PingoraResult<()> {
     let mut resp = ResponseHeader::build(status, Some(5))?;
     resp.insert_header("content-type", "text/plain; charset=utf-8")?;
     resp.insert_header("content-length", body.len().to_string())?;
-    resp.insert_header(headers::REQUEST_ID, request_id.to_string())?;
+    if let Some(id) = request_id {
+        resp.insert_header(headers::REQUEST_ID, id.to_string())?;
+    }
     if let Some(loc) = location {
         resp.insert_header("location", loc)?;
     }

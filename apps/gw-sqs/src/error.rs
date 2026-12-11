@@ -181,7 +181,7 @@ mod tests {
 
     #[tokio::test]
     async fn access_denied_error_bodies_include_request_id_in_json_and_xml() {
-        let req_id = contracts::RequestId::new().to_string();
+        let req_id = contracts::RequestId::try_new().unwrap().to_string();
         let err = SqsError::access_denied("denied");
 
         let json_resp = to_http_error(&err, SqsWireFormat::Json10, &req_id);

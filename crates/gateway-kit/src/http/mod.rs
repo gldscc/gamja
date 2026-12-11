@@ -38,7 +38,9 @@ pub use h2::{Http2Tuning, build_http1_builder, build_http2_builder, normalize_h2
 pub use id_vault_sts::{ID_VAULT_CONNECT_TIMEOUT, ID_VAULT_REQUEST_TIMEOUT, IdVaultStsClient};
 #[cfg(feature = "http-mtls")]
 pub use pki::{PeerPrincipal, PeerRole};
-pub use request_id::{RequestIdSpan, request_id, with_request_id_span};
+pub use request_id::{
+    RequestIdSpan, request_id, request_id_unavailable_response, with_request_id_span,
+};
 #[cfg(feature = "http-mtls")]
 pub use server::serve_http_mtls;
 pub use server::{Http1ServerConfig, HttpServerConfig, serve_http, serve_http1};

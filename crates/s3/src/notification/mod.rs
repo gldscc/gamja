@@ -55,8 +55,8 @@ impl EventRequestContext {
             .extensions
             .get::<contracts::RequestId>()
             .copied()
-            .unwrap_or_else(contracts::RequestId::new)
-            .to_string();
+            .map(|id| id.to_string())
+            .unwrap_or_default();
         Self {
             principal_id,
             source_ip,

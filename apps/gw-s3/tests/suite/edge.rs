@@ -90,3 +90,94 @@ async fn edge_h2_sigv4_streams_multi_mib_put_and_get_without_host_header() -> Re
     edge.stop().await;
     h.shutdown().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edge_request_id_correlates_denied_and_batch_s3_authorization() -> Result<()> {
+    use auth::authz::{ActorAuthority, UpsertResourcePolicyInput};
+    use gateway_kit::http::test_support::assert_authorizer_request_id;
+    use http_body_util::Full;
+
+    let h = Harness::start_seeded(&["demo"], Duration::ZERO, |_| {}, |authority| {
+        authority.authz_store().put_resource_policy(
+            &ActorAuthority::root(),
+            UpsertResourcePolicyInput {
+                bucket: "demo".into(),
+                authoring_namespace: "root".into(),
+                policy_json: r#"{"Version":"2012-10-17","Statement":[
+                    {"Effect":"Allow","Principal":"*","Action":"s3:DeleteObjects","Resource":"arn:aws:s3:::demo"},
+                    {"Effect":"Deny","Principal":"*","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::demo/private/*"}
+                ]}"#.into(),
+            },
+        )?;
+        Ok(())
+    }).await?;
+    let gw_addr = h.gw.s3_addr().to_string();
+    let edge = EdgeUnderTest::start(EdgeRole::Data, h.edge_tls.clone(), |up| {
+        up.gw_s3 = gamja_edge::config::UpstreamTarget::new(gw_addr, "localhost");
+    })
+    .await;
+    let port = edge.addr.port();
+    let mut sender = edge.h2c().await;
+    let capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
+
+    let denied = sender
+        .send_request(
+            http::Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://localhost:{port}/demo/private/denied"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let id = denied.headers()[contracts::headers::REQUEST_ID]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    id.parse::<contracts::RequestId>().unwrap();
+    assert_eq!(denied.headers()["x-amz-request-id"], id.as_str());
+    let body = denied.into_body().collect().await.unwrap().to_bytes();
+    let xml = std::str::from_utf8(&body).unwrap();
+    assert!(xml.contains("<Code>AccessDenied</Code>"), "{xml}");
+    assert!(
+        xml.contains(&format!("<RequestId>{id}</RequestId>")),
+        "{xml}"
+    );
+    assert_authorizer_request_id(&capture, &id, "s3:GetObject", None);
+
+    // DeleteObjects itself is allowed, but per-key DeleteObject is denied by the explicit
+    // bucket resource policy. This must reach the blocking batch evaluation, not just the
+    // initial request check or its wildcard/probe authorization.
+    let batch = sender
+        .send_request(
+            http::Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://localhost:{port}/demo?delete"))
+                .header("content-type", "application/xml")
+                .body(Full::new(Bytes::from_static(
+                    b"<Delete><Object><Key>private/denied</Key></Object></Delete>",
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.status(), StatusCode::OK);
+    let batch_id = batch.headers()[contracts::headers::REQUEST_ID]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    batch_id.parse::<contracts::RequestId>().unwrap();
+    assert_ne!(batch_id, id);
+    assert_eq!(batch.headers()["x-amz-request-id"], batch_id.as_str());
+    let body = batch.into_body().collect().await.unwrap().to_bytes();
+    let xml = std::str::from_utf8(&body).unwrap();
+    assert!(xml.contains("<Key>private/denied</Key>"), "{xml}");
+    assert!(xml.contains("<Code>AccessDenied</Code>"), "{xml}");
+    let arn = contracts::authz::Arn::s3_object("demo", "private/denied").to_gamja_arn();
+    assert_authorizer_request_id(&capture, &batch_id, "s3:DeleteObject", Some(&arn));
+
+    drop(sender);
+    edge.stop().await;
+    h.shutdown().await
+}

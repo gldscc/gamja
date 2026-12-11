@@ -89,7 +89,9 @@ impl FunctionGatewayApp {
         peer: Option<SocketAddr>,
     ) -> LambdaHttpResponse {
         let (parts, body) = request.into_parts();
-        let req_id = request_id(&parts);
+        let Ok(req_id) = request_id(&parts) else {
+            return LambdaHttpResponse::empty(http::StatusCode::SERVICE_UNAVAILABLE);
+        };
         let id = req_id.to_string();
         with_request_id_span(req_id, async move {
             let deadline = Instant::now() + self.request_timeout;

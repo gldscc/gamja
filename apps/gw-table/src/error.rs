@@ -447,7 +447,7 @@ mod tests {
     async fn access_denied_error_body_includes_request_id() {
         use http_body_util::BodyExt;
 
-        let req_id = contracts::RequestId::new().to_string();
+        let req_id = contracts::RequestId::try_new().unwrap().to_string();
         let resp =
             DynamoErrorMapper::to_http_response(&DynamoError::access_denied("denied"), &req_id);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);

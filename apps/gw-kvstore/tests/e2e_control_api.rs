@@ -231,7 +231,119 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     }"#;
     let (beta_ak, beta_sk) =
         mint_akia_key_in_ns(&stack.id_authority, "beta", "beta-kv", beta_policy).await;
+    let denied_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"kvstore:DescribeClusters","Resource":"*"}]}"#;
+    let (denied_ak, denied_sk) = mint_akia_key_in_ns(
+        &stack.id_authority,
+        "beta",
+        "request-id-denied",
+        denied_policy,
+    )
+    .await;
+    let denied_oidc_role = create_oidc_role_in_ns(
+        &stack.id_authority,
+        "beta",
+        "request-id-oidc-denied",
+        "request-id@beta.test",
+        denied_policy,
+    );
+    let denied_jwt = stack
+        .oidc
+        .sign_jwt("request-id@beta.test", &denied_oidc_role);
     stack.sync_all_pods_authz();
+
+    // A valid signed but IAM-denied operation must echo the same ID through all control wire
+    // formats, with the structured request ID and thread-local log span present at evaluation.
+    {
+        use gateway_kit::http::{
+            ClusterTlsReloader,
+            test_support::{
+                SignedCall, assert_authorizer_request_id, attach_edge_request_id, h2_send,
+                signed_h2_request,
+            },
+        };
+        let edge = ClusterTlsReloader::new()
+            .install_material(&stack.edge_cert_pem, &stack.edge_key_pem, &stack.ca_pem)
+            .unwrap();
+        for (method, path, service, headers, body, xml) in [
+            (
+                Method::GET,
+                "/v1/kvstore/clusters/protected",
+                "kvstore",
+                &[][..],
+                b"".as_slice(),
+                false,
+            ),
+            (
+                Method::POST,
+                "/",
+                "elasticache",
+                &[
+                    ("x-amz-target", "AmazonElastiCache.DescribeCacheClusters"),
+                    ("content-type", "application/x-amz-json-1.1"),
+                ][..],
+                b"{}",
+                false,
+            ),
+            (
+                Method::POST,
+                "/",
+                "elasticache",
+                &[("content-type", "application/x-www-form-urlencoded")][..],
+                b"Action=DescribeCacheClusters&Version=2015-02-02",
+                true,
+            ),
+        ] {
+            let call = SignedCall {
+                method,
+                path,
+                service,
+                region: "us-east-1",
+                headers,
+                body,
+            };
+            let mut request = signed_h2_request(api_addr.port(), &denied_ak, &denied_sk, &call);
+            let id = attach_edge_request_id(&mut request);
+            let capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
+            let response = h2_send(&edge, api_addr, request).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{response:?}");
+            assert_eq!(response.headers()["x-amzn-requestid"], id.as_str());
+            if xml {
+                let body = std::str::from_utf8(response.body()).unwrap();
+                assert!(body.contains(&format!("<RequestId>{id}</RequestId>")));
+                assert!(body.contains("<Code>AccessDeniedException</Code>"));
+            } else {
+                let body: Value = serde_json::from_slice(response.body()).unwrap();
+                assert_eq!(body["RequestId"], id);
+                if service == "kvstore" {
+                    assert_eq!(body["error"]["code"], "AccessDenied");
+                } else {
+                    assert_eq!(body["__type"], "AccessDeniedException");
+                }
+            }
+            assert_authorizer_request_id(&capture, &id, "kvstore:DescribeClusters", None);
+        }
+
+        // The native bearer path has its own blocking authorization boundary.
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .version(http::Version::HTTP_2)
+            .uri(format!(
+                "https://localhost:{}/v1/kvstore/clusters/protected",
+                api_addr.port()
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {denied_jwt}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let id = attach_edge_request_id(&mut request);
+        let capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
+        let response = h2_send(&edge, api_addr, request).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{response:?}");
+        assert_eq!(response.headers()["x-amzn-requestid"], id.as_str());
+        let body: Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(body["RequestId"], id);
+        assert_eq!(body["error"]["code"], "AccessDenied");
+        assert_authorizer_request_id(&capture, &id, "kvstore:DescribeClusters", None);
+    }
 
     let acme_ec = SigV4Creds {
         service: "elasticache",

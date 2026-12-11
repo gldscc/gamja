@@ -21,7 +21,7 @@ use tokio::{net::TcpListener, sync::watch};
 #[tokio::test]
 async fn cluster_h2_listener_contract() {
     let (authority, ak, sk) = static_key_authority(
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"}]}"#,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sqs:*","Resource":"*"},{"Effect":"Deny","Action":"sqs:CreateQueue","Resource":"*"}]}"#,
     )
     .await;
     let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
@@ -82,6 +82,38 @@ async fn cluster_h2_listener_contract() {
     *req.version_mut() = http::Version::HTTP_11;
     let resp = function.send(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+
+    // A real signed denial on the Edge-only trusted correlation path.
+    use gateway_kit::http::test_support::{
+        assert_authorizer_request_id, attach_edge_request_id, h2_send,
+    };
+    let edge = pki.slot(PeerRole::Edge, "request-id-edge");
+    let denied_call = SignedCall {
+        method: Method::POST,
+        path: "/",
+        service: "sqs",
+        region: "us-east-1",
+        headers: &[
+            ("x-amz-target", "AmazonSQS.CreateQueue"),
+            ("content-type", "application/x-amz-json-1.0"),
+        ],
+        body: br#"{"QueueName":"protected"}"#,
+    };
+    let mut denied = signed_h2_request(addr.port(), &ak, &sk, &denied_call);
+    let id = attach_edge_request_id(&mut denied);
+    let capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
+    let denied = h2_send(&edge, addr, denied).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{denied:?}");
+    assert_eq!(denied.headers()["x-amzn-requestid"], id.as_str());
+    let body: serde_json::Value = serde_json::from_slice(denied.body()).unwrap();
+    assert_eq!(body["RequestId"], id);
+    assert!(
+        body["__type"]
+            .as_str()
+            .unwrap()
+            .ends_with("AccessDeniedException")
+    );
+    assert_authorizer_request_id(&capture, &id, "sqs:CreateQueue", None);
 
     let _ = stop_tx.send(true);
     let _ = server.await;
