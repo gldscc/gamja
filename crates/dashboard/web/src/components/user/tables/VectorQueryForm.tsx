@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Play } from 'lucide-react';
+import { PayloadFilterFields } from '@/components/shared/PayloadFilterFields';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -72,7 +73,7 @@ export function VectorQueryForm({
 }: VectorQueryFormProps) {
   return (
     <form onSubmit={onSubmit} className="space-y-3">
-      <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
         <div className="space-y-1">
           <label className="block text-xs font-medium text-muted">
             {vecMode === 'colbert_maxsim' ? t('tables.mv_index') : t('tables.dense_index')}
@@ -126,22 +127,6 @@ export function VectorQueryForm({
           />
         </div>
 
-        <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">{t('tables.payload_filter')}</label>
-          <Select value={payloadOp} onValueChange={(v) => onPayloadOpChange(v as PayloadOpKind)}>
-            <SelectTrigger aria-label={t('tables.payload_op_aria')}>
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="none">{t('tables.no_filter')}</SelectItem>
-              <SelectItem value="eq">Eq</SelectItem>
-              <SelectItem value="range">{t('tables.op_range')}</SelectItem>
-              <SelectItem value="booleq">BoolEq</SelectItem>
-              <SelectItem value="tag">TagContainsAny</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-
         <div className="flex items-end">
           <Button
             type="submit"
@@ -169,7 +154,7 @@ export function VectorQueryForm({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <div className="space-y-1 md:col-span-2">
+          <div className="space-y-1 md:col-span-2 md:only:col-span-3">
             <label className="block text-xs font-medium text-muted">{t('tables.dense_vector')}</label>
             <Input
               value={denseVecRaw}
@@ -177,50 +162,43 @@ export function VectorQueryForm({
               className="font-code"
             />
           </div>
-          {vecMode === 'bm25_rrf' ? (
+          {vecMode === 'bm25_rrf' && (
             <div className="space-y-1">
               <label className="block text-xs font-medium text-muted">
                 {t('tables.sparse_bm25', { index: sparseIndex || t('tables.none_lower') })}
               </label>
               <Input value={textQuery} onChange={(e) => onTextQueryChange(e.target.value)} />
             </div>
-          ) : (
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-muted">{t('tables.payload_attribute')}</label>
-              <Input
-                value={payloadAttr}
-                onChange={(e) => onPayloadAttrChange(e.target.value)}
-                placeholder="tenant"
-                className="font-code"
-              />
-            </div>
           )}
         </div>
       )}
 
-      {payloadOp !== 'none' && (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <Input
-            value={payloadAttr}
-            onChange={(e) => onPayloadAttrChange(e.target.value)}
-            placeholder={t('tables.payload_attribute_ph')}
-            className="font-code text-xs"
-          />
-          <Input
-            value={payloadVal}
-            onChange={(e) => onPayloadValChange(e.target.value)}
-            placeholder={payloadOp === 'range' ? t('tables.min_value') : t('tables.value')}
-            className="text-xs"
-          />
-          <Input
-            value={payloadMax}
-            onChange={(e) => onPayloadMaxChange(e.target.value)}
-            placeholder={t('tables.max_value')}
-            disabled={payloadOp !== 'range'}
-            className="text-xs"
-          />
-        </div>
-      )}
+      <PayloadFilterFields
+        payloadOp={payloadOp}
+        onChangeOp={onPayloadOpChange}
+        payloadVal={payloadVal}
+        onChangeVal={onPayloadValChange}
+        payloadMax={payloadMax}
+        onChangeMax={onPayloadMaxChange}
+        hideInactiveFields
+        valuePlaceholder={t('tables.value')}
+        minValuePlaceholder={t('tables.min_value')}
+        maxValuePlaceholder={t('tables.max_value')}
+        attributeControl={
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-muted">
+              {t('tables.payload_attribute')}
+            </label>
+            <Input
+              value={payloadAttr}
+              onChange={(e) => onPayloadAttrChange(e.target.value)}
+              placeholder={t('tables.payload_attribute_ph')}
+              aria-label={t('tables.payload_attribute_ph')}
+              className="font-code"
+            />
+          </div>
+        }
+      />
     </form>
   );
 }
