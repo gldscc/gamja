@@ -17,8 +17,10 @@ import {
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { formatTableKey } from '@/lib/format';
 import type {
+  HybridScoredItem,
   HybridSearchResponse,
   MultiVecSearchResponse,
+  ScoredTableItem,
   TableOverviewView,
 } from '@/lib/types';
 import { USER_TABLE_KEY_FORMAT } from './tableUtils';
@@ -41,7 +43,7 @@ export function VectorResultsPanel({
   vecPageSize,
   onVecPageSizeChange,
 }: VectorResultsPanelProps) {
-  const vecHits = vecResult?.items ?? [];
+  const vecHits: readonly (HybridScoredItem | ScoredTableItem)[] = vecResult?.items ?? [];
   const pagedVecHits = paginateSlice(vecHits, vecPage, vecPageSize);
 
   return (
@@ -74,26 +76,30 @@ export function VectorResultsPanel({
                 }
               />
             ) : (
-              pagedVecHits.rows.map((hit, idx) => (
-                <TableRow key={`${pagedVecHits.window.start + idx}`}>
-                  <TableCell className="tabular-nums">
-                    #{pagedVecHits.window.start + idx + 1}
-                  </TableCell>
-                  <TableCell className="font-code text-xs">
-                    {formatTableKey(hit.key, USER_TABLE_KEY_FORMAT)}
-                  </TableCell>
-                  <TableCell className="text-xs tabular-nums">
-                    {Number.isFinite(hit.score) ? hit.score.toFixed(4) : '-'}
-                  </TableCell>
-                  <TableCell className="text-xs tabular-nums text-muted">
-                    {hit.dense_rank != null ? `#${hit.dense_rank}` : '-'} /{' '}
-                    {hit.sparse_rank != null ? `#${hit.sparse_rank}` : '-'}
-                  </TableCell>
-                  <TableCell className="max-w-xs truncate font-code text-xs text-muted">
-                    {formatItemPreview(hit.item)}
-                  </TableCell>
-                </TableRow>
-              ))
+              pagedVecHits.rows.map((hit, idx) => {
+                const denseRank = 'dense_rank' in hit ? hit.dense_rank : null;
+                const sparseRank = 'sparse_rank' in hit ? hit.sparse_rank : null;
+                return (
+                  <TableRow key={`${pagedVecHits.window.start + idx}`}>
+                    <TableCell className="tabular-nums">
+                      #{pagedVecHits.window.start + idx + 1}
+                    </TableCell>
+                    <TableCell className="font-code text-xs">
+                      {formatTableKey(hit.key, USER_TABLE_KEY_FORMAT)}
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      {Number.isFinite(hit.score) ? hit.score.toFixed(4) : '-'}
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums text-muted">
+                      {denseRank != null ? `#${denseRank}` : '-'} /{' '}
+                      {sparseRank != null ? `#${sparseRank}` : '-'}
+                    </TableCell>
+                    <TableCell className="max-w-xs truncate font-code text-xs text-muted">
+                      {formatItemPreview(hit.item)}
+                    </TableCell>
+                  </TableRow>
+                );
+              })
             )}
           </TableBody>
         </Table>

@@ -153,20 +153,15 @@ export interface QueryPlanInfo {
   selectivity_bps: number;
 }
 
-export interface HybridScoredItem {
-  key: Record<string, unknown>;
-  score: number;
-  dense_rank?: number | null;
-  sparse_rank?: number | null;
-  item?: Record<string, unknown> | null;
-}
-
 export interface ScoredTableItem {
   key: Record<string, unknown>;
   score: number;
+  item?: Record<string, unknown> | null;
+}
+
+export interface HybridScoredItem extends ScoredTableItem {
   dense_rank?: number | null;
   sparse_rank?: number | null;
-  item?: Record<string, unknown> | null;
 }
 
 export interface HybridSearchResponse {

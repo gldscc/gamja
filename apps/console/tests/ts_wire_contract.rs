@@ -47,9 +47,10 @@ use contracts::{
         WormLockTarget,
     },
     table::{
-        AttributeType, DistanceMetric, KeyAttribute, MultiVectorIndexSpec, PayloadFieldType,
-        PayloadIndexSpec, QuantizationKind, TableId, TableMetricsSnapshot, TableTelemetrySummary,
-        VectorIndexSpec,
+        AttributeType, AttributeValue, DistanceMetric, ExecutionPath, HybridQueryResp,
+        HybridScoredItem, KeyAttribute, KeyScalar, MultiVectorIndexSpec, MultiVectorQueryResp,
+        PayloadFieldType, PayloadIndexSpec, QuantizationKind, QueryPlanInfo, ScoredTableItem,
+        TableId, TableKey, TableMetricsSnapshot, TableTelemetrySummary, VectorIndexSpec,
     },
     unified_view::{
         ProjectionId, ProjectionMode, ProjectionRbacScope, ProjectionRef, ProjectionSource,
@@ -61,9 +62,9 @@ use dashboard::model::{
 };
 use gamja_console::wire::{
     AdminOpPreviewReply, AgentCardView, AutoRagReplayReply, AutopilotProxy, ClusterView,
-    ErasureSummaryReply, ReplicaGroupView, ReplicaMemberView, TableClusterTelemetry,
-    TableMetricsView, TableOverviewView, TablePartitionView, TableSecondaryIndexView,
-    TableSparseIndexView,
+    ErasureSummaryReply, HybridSearchResp, MultiVecSearchResp, ReplicaGroupView, ReplicaMemberView,
+    TableClusterTelemetry, TableMetricsView, TableOverviewView, TablePartitionView,
+    TableSecondaryIndexView, TableSparseIndexView,
 };
 use model::{Error, Result};
 use serde::Serialize;
@@ -90,6 +91,8 @@ struct WireContractsFixture {
     table_overview_view: TableOverviewView,
     table_overview_view_null_metrics: TableOverviewView,
     table_telemetry_summary: TableTelemetrySummary,
+    hybrid_search_response: HybridSearchResp,
+    multivec_search_response: MultiVecSearchResp,
     cluster_telemetry_summary: ClusterTelemetrySummary,
     autopilot_status_unconfigured: serde_json::Value,
     auto_rag_policy: AutoRagPolicy,
@@ -1038,7 +1041,83 @@ async fn sample_autopilot_unconfigured() -> Result<serde_json::Value> {
     serde_json::from_slice(&reply.body).map_err(Error::backend)
 }
 
+fn sample_vector_search_responses() -> (HybridSearchResp, MultiVecSearchResp) {
+    let hybrid = HybridSearchResp {
+        table: "docs_rag".to_owned(),
+        table_id: 42,
+        result: HybridQueryResp {
+            items: vec![
+                HybridScoredItem {
+                    key: TableKey {
+                        pk: KeyScalar::String("doc#1".to_owned()),
+                        sk: Some(KeyScalar::Number("1".to_owned())),
+                    },
+                    item: Some(BTreeMap::from([
+                        ("doc_id".to_owned(), AttributeValue::S("doc#1".to_owned())),
+                        (
+                            "title".to_owned(),
+                            AttributeValue::S("NVMe Latency".to_owned()),
+                        ),
+                    ])),
+                    score: 0.9375,
+                    dense_rank: Some(1),
+                    sparse_rank: Some(2),
+                },
+                HybridScoredItem {
+                    key: TableKey {
+                        pk: KeyScalar::String("doc#2".to_owned()),
+                        sk: None,
+                    },
+                    item: None,
+                    score: 0.5,
+                    dense_rank: None,
+                    sparse_rank: None,
+                },
+            ],
+            plan: Some(QueryPlanInfo {
+                execution_path: ExecutionPath::HybridRrf,
+                estimated_candidates: 64,
+                selectivity_bps: 1200,
+            }),
+        },
+    };
+    let multivec = MultiVecSearchResp {
+        table: "docs_rag".to_owned(),
+        table_id: 42,
+        result: MultiVectorQueryResp {
+            items: vec![
+                ScoredTableItem {
+                    key: TableKey {
+                        pk: KeyScalar::String("doc#1".to_owned()),
+                        sk: Some(KeyScalar::Number("1".to_owned())),
+                    },
+                    item: Some(BTreeMap::from([(
+                        "doc_id".to_owned(),
+                        AttributeValue::S("doc#1".to_owned()),
+                    )])),
+                    score: 0.875,
+                },
+                ScoredTableItem {
+                    key: TableKey {
+                        pk: KeyScalar::String("doc#2".to_owned()),
+                        sk: None,
+                    },
+                    item: None,
+                    score: 0.625,
+                },
+            ],
+            plan: Some(QueryPlanInfo {
+                execution_path: ExecutionPath::MultiVectorMaxSim,
+                estimated_candidates: 32,
+                selectivity_bps: 500,
+            }),
+        },
+    };
+    (hybrid, multivec)
+}
+
 async fn build_fixture() -> Result<WireContractsFixture> {
+    let (hybrid_search_response, multivec_search_response) = sample_vector_search_responses();
     let (auto_rag_policy, auto_rag_status_reply, auto_rag_replay_reply) = sample_auto_rag()?;
     let (branch_ref, branch_diff_reply, merge_report) = sample_branch_contracts()?;
     let (projection_ref_s3_ro, projection_ref_oci_cow) = sample_projections()?;
@@ -1060,6 +1139,8 @@ async fn build_fixture() -> Result<WireContractsFixture> {
         table_overview_view: sample_table_overview(true)?,
         table_overview_view_null_metrics: sample_table_overview(false)?,
         table_telemetry_summary: sample_table_telemetry(),
+        hybrid_search_response,
+        multivec_search_response,
         cluster_telemetry_summary: sample_cluster_telemetry()?,
         autopilot_status_unconfigured: sample_autopilot_unconfigured().await?,
         auto_rag_policy,

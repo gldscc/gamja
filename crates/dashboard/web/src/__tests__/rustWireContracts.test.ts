@@ -24,8 +24,10 @@ import type {
   HookDlqEntry,
   HookPreset,
   HookSeverity,
+  HybridSearchResponse,
   MergeReport,
   MergeStrategy,
+  MultiVecSearchResponse,
   NodeState,
   OidcPreset,
   OutboxEventRecord,
@@ -82,6 +84,10 @@ const tableOverviewNullMetrics =
   wireContracts.table_overview_view_null_metrics satisfies JsonWireShape<TableOverviewView>;
 const tableTelemetrySummary =
   wireContracts.table_telemetry_summary satisfies JsonWireShape<TableClusterTelemetry>;
+const hybridSearchResponse =
+  wireContracts.hybrid_search_response satisfies JsonWireShape<HybridSearchResponse>;
+const multivecSearchResponse =
+  wireContracts.multivec_search_response satisfies JsonWireShape<MultiVecSearchResponse>;
 const clusterTelemetrySummary =
   wireContracts.cluster_telemetry_summary satisfies JsonWireShape<ClusterTelemetrySummary>;
 const autopilotStatusUnconfigured =
@@ -229,6 +235,43 @@ describe('Rust <-> TypeScript Serde Wire-Contract Parity', () => {
 
     expect(tableTelemetrySummary.read_ops_total).toBe(12_500);
     expect(tableTelemetrySummary.vector_rabitq4_fastscan_queries_total).toBe(4_100);
+  });
+
+  it('verifies HybridSearchResponse and MultiVecSearchResponse scored-item wire contracts', () => {
+    expect(hybridSearchResponse.table).toBe('docs_rag');
+    expect(hybridSearchResponse.table_id).toBe(42);
+    expect(hybridSearchResponse.items).toHaveLength(2);
+    expect(hybridSearchResponse.items[0]?.score).toBeCloseTo(0.9375, 5);
+    expect(hybridSearchResponse.items[0]?.dense_rank).toBe(1);
+    expect(hybridSearchResponse.items[0]?.sparse_rank).toBe(2);
+    expect(hybridSearchResponse.items[0]?.item).toEqual({
+      doc_id: { S: 'doc#1' },
+      title: { S: 'NVMe Latency' },
+    });
+    expect(hybridSearchResponse.items[1]?.dense_rank).toBeNull();
+    expect(hybridSearchResponse.items[1]?.sparse_rank).toBeNull();
+    expect(hybridSearchResponse.items[1]?.item).toBeNull();
+    expect(hybridSearchResponse.plan).toEqual({
+      execution_path: 'HybridRrf',
+      estimated_candidates: 64,
+      selectivity_bps: 1200,
+    });
+
+    expect(multivecSearchResponse.table).toBe('docs_rag');
+    expect(multivecSearchResponse.table_id).toBe(42);
+    expect(multivecSearchResponse.items).toHaveLength(2);
+    expect(multivecSearchResponse.items[0]?.score).toBeCloseTo(0.875, 5);
+    expect(multivecSearchResponse.items[0]?.item).toEqual({
+      doc_id: { S: 'doc#1' },
+    });
+    expect('dense_rank' in (multivecSearchResponse.items[0] ?? {})).toBe(false);
+    expect('sparse_rank' in (multivecSearchResponse.items[0] ?? {})).toBe(false);
+    expect(multivecSearchResponse.items[1]?.item).toBeNull();
+    expect(multivecSearchResponse.plan).toEqual({
+      execution_path: 'MultiVectorMaxSim',
+      estimated_candidates: 32,
+      selectivity_bps: 500,
+    });
   });
 
   it('verifies ClusterTelemetrySummary and standalone AutopilotProxy unconfigured status', () => {
