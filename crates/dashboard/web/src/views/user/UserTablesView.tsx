@@ -9,10 +9,10 @@ import { VectorHybridWorkbench } from '@/components/user/tables/VectorHybridWork
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { loadUserTablesInventory } from '@/hooks/useUserInventory';
 import {
   ApiError,
   getUserEndpoints,
-  getUserTables,
   queryUserTableItems,
   settle,
   toError,
@@ -60,9 +60,8 @@ export function UserTablesView({
   const loadTables = React.useCallback(async () => {
     setLoading(true);
     await tablesReq.run(
-      () => Promise.all([getUserTables(), settle(getUserEndpoints())]),
-      ([res, epRes]) => {
-        const list = res.tables ?? [];
+      () => Promise.all([loadUserTablesInventory(), settle(getUserEndpoints())]),
+      ([list, epRes]) => {
         setTables(list);
         setTablesError(null);
         setTablesUpdatedAt(Date.now());
@@ -74,12 +73,6 @@ export function UserTablesView({
         }
       },
       (err) => {
-        // 404: the table service is not enabled for this scope, which is an empty result.
-        if (err instanceof ApiError && err.status === 404) {
-          setTables([]);
-          setTablesError(null);
-          return;
-        }
         setTablesError(toError(err));
       },
       () => setLoading(false),

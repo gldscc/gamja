@@ -1,10 +1,10 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/notifications';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { loadUserVolumesInventory } from '@/hooks/useUserInventory';
 import {
   ApiError,
   createUserVolumeSnapshot,
-  getUserVolumes,
   getUserVolumeSnapshots,
   restoreUserVolumeSnapshot,
 } from '@/lib/api';
@@ -40,17 +40,13 @@ export function UserVolumesView({
   const loadVolumes = React.useCallback(async () => {
     setLoading(true);
     await volumesReq.run(
-      () => getUserVolumes(),
-      (res) => {
-        const list = res.volumes ?? [];
+      () => loadUserVolumesInventory(),
+      (list) => {
         setVolumes(list);
         onVolumesLoaded?.(list);
       },
-      (err) => {
-        if (!(err instanceof ApiError && err.status === 404)) {
-          toast(t('volumes.load_failed', undefined, locale), 'error');
-        }
-        setVolumes([]);
+      () => {
+        toast(t('volumes.load_failed', undefined, locale), 'error');
       },
       () => setLoading(false),
     );
