@@ -236,6 +236,7 @@ pub(super) const MAX_STAGED_KV_BATCH_BYTES: usize = 256 * 1024;
 /// batch at a time using reusable path scratch buffers.
 pub(super) struct TreeKvBatchEncoder<'a> {
     projection_id: &'a ProjectionId,
+    incarnation: u128,
     built: &'a BuiltTree,
     node_idx: usize,
     dentry_idx: usize,
@@ -246,9 +247,14 @@ pub(super) struct TreeKvBatchEncoder<'a> {
 }
 
 impl<'a> TreeKvBatchEncoder<'a> {
-    pub(super) fn new(projection_id: &'a ProjectionId, built: &'a BuiltTree) -> Self {
+    pub(super) fn new(
+        projection_id: &'a ProjectionId,
+        incarnation: u128,
+        built: &'a BuiltTree,
+    ) -> Self {
         Self {
             projection_id,
+            incarnation,
             built,
             node_idx: 0,
             dentry_idx: 0,
@@ -289,7 +295,7 @@ impl<'a> TreeKvBatchEncoder<'a> {
                 spans: &node.spans,
             };
             return Ok(Some((
-                keys::proj_inode_key(self.projection_id, node.inode),
+                keys::proj_inode_key(self.projection_id, self.incarnation, node.inode),
                 KvValue::Bytes(keys::encode_inode_ref(&inode_ref)?),
             )));
         }
@@ -297,14 +303,14 @@ impl<'a> TreeKvBatchEncoder<'a> {
             let (parent, name, child) = &self.built.dentries[self.dentry_idx];
             self.dentry_idx += 1;
             return Ok(Some((
-                keys::proj_dentry_key(self.projection_id, *parent, name)?,
+                keys::proj_dentry_key(self.projection_id, self.incarnation, *parent, name)?,
                 KvValue::U64Be(child.to_be_bytes()),
             )));
         }
         if !self.emitted_next_inode {
             self.emitted_next_inode = true;
             return Ok(Some((
-                keys::proj_next_inode_key(self.projection_id),
+                keys::proj_next_inode_key(self.projection_id, self.incarnation),
                 KvValue::U64Be(self.built.next_inode.to_be_bytes()),
             )));
         }

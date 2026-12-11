@@ -33,6 +33,17 @@ pub(super) fn catalog_lock(projection_id: &ProjectionId) -> &'static RwLock<()> 
     &PROJECTION_CATALOG_LOCKS[(hash as usize) & (CATALOG_LOCK_SHARDS - 1)]
 }
 
+fn allocate_mount_incarnation() -> Result<u128> {
+    let mut bytes = [0u8; 16];
+    loop {
+        getrandom::fill(&mut bytes).map_err(Error::backend)?;
+        let value = u128::from_be_bytes(bytes);
+        if value != 0 {
+            return Ok(value);
+        }
+    }
+}
+
 /// Classified failure of a projection create, split at the catalog publish boundary.
 enum PublishFailure {
     /// The catalog row was never written: staged rows are invisible and safe to discard.
@@ -102,8 +113,13 @@ impl ProjectionStore {
         }
         self.ensure_projection_branch(spec)?;
 
-        let encoded_ref = keys::encode_projection_ref(&projection_ref)?;
-        match self.stage_and_publish(spec, &built, &meta_key, &encoded_ref) {
+        let incarnation = allocate_mount_incarnation()?;
+        let catalog_record = keys::ProjectionCatalogRecord {
+            record: projection_ref.clone(),
+            incarnation,
+        };
+        let encoded_ref = keys::encode_catalog_record(&catalog_record)?;
+        match self.stage_and_publish(spec, incarnation, &built, &meta_key, &encoded_ref) {
             Ok(()) => Ok(projection_ref),
             Err(PublishFailure::BeforePublish(err)) => {
                 Err(self.discard_staged_tree(&spec.projection_id, err))
@@ -166,6 +182,7 @@ impl ProjectionStore {
     fn stage_and_publish(
         &self,
         spec: &MountProjectionSpec,
+        incarnation: u128,
         built: &BuiltTree,
         meta_key: &[u8],
         encoded_ref: &[u8],
@@ -177,7 +194,7 @@ impl ProjectionStore {
             .min(MAX_STAGED_KV_BATCH_BYTES)
             .saturating_sub(meta_key.len() + encoded_ref.len() + 64)
             .max(1);
-        let mut encoder = TreeKvBatchEncoder::new(&spec.projection_id, built);
+        let mut encoder = TreeKvBatchEncoder::new(&spec.projection_id, incarnation, built);
         let mut batch = Vec::new();
         encoder
             .next_batch(max_ops, max_bytes, &mut batch)

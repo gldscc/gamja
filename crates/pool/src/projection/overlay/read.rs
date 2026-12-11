@@ -2,12 +2,12 @@
 //! Read-only and COW-branch-merged virtual POSIX metadata lookup and `readdir` traversal.
 
 use super::{MAX_MERGED_SCAN, decode_inode_id};
-use crate::projection::keys;
+use crate::projection::keys::{self, ProjectionCatalogRecord};
 use branch::view::OverlaySnapshot;
 use contracts::files::{FilesError, ROOT_INODE};
 use contracts::unified_view::{
     ProjectedDirPage, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
-    ProjectionRef, validate_entry_name,
+    validate_entry_name,
 };
 use model::{Error, Result};
 use std::{collections::HashSet, sync::Arc};
@@ -44,8 +44,13 @@ impl ProjectionReader {
         }
     }
 
-    fn load_inode(&self, projection_id: &ProjectionId, inode: u64) -> Result<ProjectedInode> {
-        resolve_inode(projection_id, inode, None, |key| self.get(key))
+    fn load_inode(
+        &self,
+        projection_id: &ProjectionId,
+        incarnation: u128,
+        inode: u64,
+    ) -> Result<ProjectedInode> {
+        resolve_inode(projection_id, incarnation, inode, None, |key| self.get(key))
     }
 
     fn max_scan_batch(&self) -> usize {
@@ -138,12 +143,13 @@ impl ProjectionReader {
 /// moving any ancestor changes the current path without rewriting descendant records.
 pub(super) fn resolve_inode(
     projection_id: &ProjectionId,
+    incarnation: u128,
     inode_id: u64,
     forbidden_ancestor: Option<u64>,
     get: impl Fn(&[u8]) -> Result<Option<Vec<u8>>>,
 ) -> Result<ProjectedInode> {
     let load = |id| {
-        let key = keys::proj_inode_key(projection_id, id);
+        let key = keys::proj_inode_key(projection_id, incarnation, id);
         let inode = keys::decode_inode(&get(&key)?.ok_or(Error::NotFound)?)?;
         if inode.inode != id {
             return Err(Error::Corruption("projected inode id mismatch".into()));
@@ -219,52 +225,54 @@ pub(in crate::projection) fn verify_readable(
 
 pub(in crate::projection) fn load_inode(
     snapshot: volume::Snapshot,
-    record: &ProjectionRef,
+    mounted: &ProjectionCatalogRecord,
     inode: u64,
 ) -> Result<ProjectedInode> {
-    let reader = ProjectionReader::from_snapshot(snapshot, &record.mode)?;
-    reader.load_inode(&record.projection_id, inode)
+    let reader = ProjectionReader::from_snapshot(snapshot, &mounted.record.mode)?;
+    reader.load_inode(&mounted.record.projection_id, mounted.incarnation, inode)
 }
 
 pub(in crate::projection) fn lookup_child(
     snapshot: volume::Snapshot,
-    record: &ProjectionRef,
+    mounted: &ProjectionCatalogRecord,
     parent_inode: u64,
     name: &str,
 ) -> Result<ProjectedInode> {
-    let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
-    let reader = ProjectionReader::from_snapshot(snapshot, &record.mode)?;
-    let parent = reader.load_inode(&record.projection_id, parent_inode)?;
+    let pid = &mounted.record.projection_id;
+    let dkey = keys::proj_dentry_key(pid, mounted.incarnation, parent_inode, name)?;
+    let reader = ProjectionReader::from_snapshot(snapshot, &mounted.record.mode)?;
+    let parent = reader.load_inode(pid, mounted.incarnation, parent_inode)?;
     if parent.kind != ProjectedInodeKind::Directory {
         return Err(FilesError::NotDirectory.into());
     }
     let child_bytes = reader.get(&dkey)?.ok_or(Error::NotFound)?;
     let child_inode = decode_inode_id(&child_bytes)?;
-    reader.load_inode(&record.projection_id, child_inode)
+    reader.load_inode(pid, mounted.incarnation, child_inode)
 }
 
 pub(in crate::projection) fn list_dir(
     snapshot: volume::Snapshot,
-    record: &ProjectionRef,
+    mounted: &ProjectionCatalogRecord,
     dir_inode: u64,
 ) -> Result<Vec<ProjectedInode>> {
-    let reader = ProjectionReader::from_snapshot(snapshot, &record.mode)?;
-    let dir = reader.load_inode(&record.projection_id, dir_inode)?;
+    let pid = &mounted.record.projection_id;
+    let reader = ProjectionReader::from_snapshot(snapshot, &mounted.record.mode)?;
+    let dir = reader.load_inode(pid, mounted.incarnation, dir_inode)?;
     if dir.kind != ProjectedInodeKind::Directory {
         return Err(FilesError::NotDirectory.into());
     }
-    let prefix = keys::proj_dentry_prefix(&record.projection_id, dir_inode);
+    let prefix = keys::proj_dentry_prefix(pid, mounted.incarnation, dir_inode);
     let child_inodes = collect_dentries(&reader, &prefix)?;
     let mut entries = Vec::with_capacity(child_inodes.len());
     for (_, child_id) in child_inodes {
-        entries.push(reader.load_inode(&record.projection_id, child_id)?);
+        entries.push(reader.load_inode(pid, mounted.incarnation, child_id)?);
     }
     Ok(entries)
 }
 
 pub(in crate::projection) fn list_dir_page(
     snapshot: volume::Snapshot,
-    record: &ProjectionRef,
+    mounted: &ProjectionCatalogRecord,
     dir_inode: u64,
     after: Option<&str>,
     limit: usize,
@@ -274,19 +282,20 @@ pub(in crate::projection) fn list_dir_page(
             "readdir_page limit must be positive".into(),
         ));
     }
-    let prefix = keys::proj_dentry_prefix(&record.projection_id, dir_inode);
+    let pid = &mounted.record.projection_id;
+    let prefix = keys::proj_dentry_prefix(pid, mounted.incarnation, dir_inode);
     let after_key = after
-        .map(|name| keys::proj_dentry_key(&record.projection_id, dir_inode, name))
+        .map(|name| keys::proj_dentry_key(pid, mounted.incarnation, dir_inode, name))
         .transpose()?;
-    let reader = ProjectionReader::from_snapshot(snapshot, &record.mode)?;
-    let dir = reader.load_inode(&record.projection_id, dir_inode)?;
+    let reader = ProjectionReader::from_snapshot(snapshot, &mounted.record.mode)?;
+    let dir = reader.load_inode(pid, mounted.incarnation, dir_inode)?;
     if dir.kind != ProjectedInodeKind::Directory {
         return Err(FilesError::NotDirectory.into());
     }
     let (child_ids, eof) = collect_dentries_page(&reader, &prefix, after_key.as_deref(), limit)?;
     let mut entries = Vec::with_capacity(child_ids.len());
     for child_id in child_ids {
-        entries.push(reader.load_inode(&record.projection_id, child_id)?);
+        entries.push(reader.load_inode(pid, mounted.incarnation, child_id)?);
     }
     Ok(ProjectedDirPage { entries, eof })
 }
@@ -362,34 +371,37 @@ mod tests {
         id: &str,
         branch: &str,
         names: &[&str],
-    ) -> Result<ProjectionRef> {
-        pool.projection_store()
-            .create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-                projection_id: ProjectionId::parse(id)?,
-                export_path: format!("/{id}"),
-                source: ProjectionSource::S3Bucket {
-                    bucket: "b".into(),
-                    prefix: "p/".into(),
-                },
-                mode: ProjectionMode::CowBranchOverlay {
-                    branch_id: BranchId::parse(branch)?,
-                },
-                rbac: ProjectionRbacScope {
-                    owner_principal: "alice".into(),
-                    allowed_principals: Vec::new(),
-                    allow_read_roles: Vec::new(),
-                    allow_write_roles: Vec::new(),
-                    read_only_for_non_owners: true,
-                },
-                entries: names
-                    .iter()
-                    .map(|name| ProjectedSourceObject {
-                        logical_path: (*name).to_owned(),
-                        size_bytes: 0,
-                        chunks: Vec::new(),
-                    })
-                    .collect(),
-            }))
+    ) -> Result<ProjectionCatalogRecord> {
+        let pid = ProjectionId::parse(id)?;
+        let proj = pool.projection_store();
+        proj.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
+            projection_id: pid.clone(),
+            export_path: format!("/{id}"),
+            source: ProjectionSource::S3Bucket {
+                bucket: "b".into(),
+                prefix: "p/".into(),
+            },
+            mode: ProjectionMode::CowBranchOverlay {
+                branch_id: BranchId::parse(branch)?,
+            },
+            rbac: ProjectionRbacScope {
+                owner_principal: "alice".into(),
+                allowed_principals: Vec::new(),
+                allow_read_roles: Vec::new(),
+                allow_write_roles: Vec::new(),
+                read_only_for_non_owners: true,
+            },
+            entries: names
+                .iter()
+                .map(|name| ProjectedSourceObject {
+                    logical_path: (*name).to_owned(),
+                    size_bytes: 0,
+                    chunks: Vec::new(),
+                })
+                .collect(),
+        }))?;
+        let (_, mounted, _) = proj.read_projection(&pid)?;
+        Ok(mounted)
     }
 
     #[test]
@@ -410,18 +422,21 @@ mod tests {
             &["alpha.txt", "beta.txt", "gamma.txt"],
         )?;
 
+        let pid = &record.record.projection_id;
+        let inc = record.incarnation;
         // 1. Lookup interleaving: open reader, resolve dentry, then unlink & rename before inode load.
-        let lookup_reader = ProjectionReader::from_snapshot(store.snapshot()?, &record.mode)?;
+        let lookup_reader =
+            ProjectionReader::from_snapshot(store.snapshot()?, &record.record.mode)?;
         assert_eq!(store.activity().read_views, 1);
-        let alpha_dkey = keys::proj_dentry_key(&record.projection_id, ROOT_INODE, "alpha.txt")?;
-        let beta_dkey = keys::proj_dentry_key(&record.projection_id, ROOT_INODE, "beta.txt")?;
+        let alpha_dkey = keys::proj_dentry_key(pid, inc, ROOT_INODE, "alpha.txt")?;
+        let beta_dkey = keys::proj_dentry_key(pid, inc, ROOT_INODE, "beta.txt")?;
         let alpha_id = decode_inode_id(&lookup_reader.get(&alpha_dkey)?.ok_or(Error::NotFound)?)?;
         let beta_id = decode_inode_id(&lookup_reader.get(&beta_dkey)?.ok_or(Error::NotFound)?)?;
 
         // 2. Listing interleaving: open a second pinned reader and scan dentries BEFORE mutations.
-        let list_reader = ProjectionReader::from_snapshot(store.snapshot()?, &record.mode)?;
+        let list_reader = ProjectionReader::from_snapshot(store.snapshot()?, &record.record.mode)?;
         assert_eq!(store.activity().read_views, 2);
-        let prefix = keys::proj_dentry_prefix(&record.projection_id, ROOT_INODE);
+        let prefix = keys::proj_dentry_prefix(pid, inc, ROOT_INODE);
         let scanned_all = collect_dentries(&list_reader, &prefix)?;
         assert_eq!(scanned_all.len(), 3);
         let (page_ids, page_eof) = collect_dentries_page(&list_reader, &prefix, None, 2)?;
@@ -447,14 +462,14 @@ mod tests {
         )?;
 
         // Both pinned readers still resolve the coherent pre-mutation inodes without NotFound or torn names.
-        let alpha_inode = lookup_reader.load_inode(&record.projection_id, alpha_id)?;
-        let beta_inode = lookup_reader.load_inode(&record.projection_id, beta_id)?;
+        let alpha_inode = lookup_reader.load_inode(pid, inc, alpha_id)?;
+        let beta_inode = lookup_reader.load_inode(pid, inc, beta_id)?;
         assert_eq!(alpha_inode.name, "alpha.txt");
         assert_eq!(beta_inode.name, "beta.txt");
 
         let mut listed_names = Vec::with_capacity(scanned_all.len());
         for (dentry_name, child_id) in &scanned_all {
-            let inode = list_reader.load_inode(&record.projection_id, *child_id)?;
+            let inode = list_reader.load_inode(pid, inc, *child_id)?;
             assert_eq!(inode.name, *dentry_name);
             listed_names.push(inode.name);
         }
@@ -462,18 +477,18 @@ mod tests {
 
         let page_names: Vec<String> = page_ids
             .iter()
-            .map(|id| Ok(list_reader.load_inode(&record.projection_id, *id)?.name))
+            .map(|id| Ok(list_reader.load_inode(pid, inc, *id)?.name))
             .collect::<Result<_>>()?;
         assert_eq!(page_names, vec!["alpha.txt", "beta.txt"]);
 
         // Second page on the same pinned reader still observes gamma.txt (not delta.txt).
-        let after_key = keys::proj_dentry_key(&record.projection_id, ROOT_INODE, "beta.txt")?;
+        let after_key = keys::proj_dentry_key(pid, inc, ROOT_INODE, "beta.txt")?;
         let (tail_ids, tail_eof) =
             collect_dentries_page(&list_reader, &prefix, Some(&after_key), 2)?;
         assert!(tail_eof);
         let tail_names: Vec<String> = tail_ids
             .iter()
-            .map(|id| Ok(list_reader.load_inode(&record.projection_id, *id)?.name))
+            .map(|id| Ok(list_reader.load_inode(pid, inc, *id)?.name))
             .collect::<Result<_>>()?;
         assert_eq!(tail_names, vec!["gamma.txt"]);
 
@@ -548,7 +563,7 @@ mod tests {
             assert_eq!(proj.write_overlay(&pid, added, 0, b"content", actor)?, 7);
 
             let pinned =
-                ProjectionReader::from_snapshot(pool.raw_store().snapshot()?, &record.mode)?;
+                ProjectionReader::from_snapshot(pool.raw_store().snapshot()?, &record.record.mode)?;
             proj.rename_overlay(&pid, old, "moving", old, "renamed", actor)?;
             assert_eq!(
                 proj.getattr(&pid, base, "alice", &[])?.full_path,
@@ -556,11 +571,13 @@ mod tests {
             );
             proj.rename_overlay(&pid, old, "renamed", destination, "moved", actor)?;
             assert_eq!(
-                pinned.load_inode(&pid, added)?.full_path,
+                pinned
+                    .load_inode(&pid, record.incarnation, added)?
+                    .full_path,
                 "/old/moving/deep/overlay/added.txt"
             );
             assert_eq!(
-                pinned.load_inode(&pid, base)?.full_path,
+                pinned.load_inode(&pid, record.incarnation, base)?.full_path,
                 "/old/moving/deep/base.txt"
             );
             drop(pinned);
@@ -675,6 +692,7 @@ mod tests {
         };
         let root = node(ROOT_INODE, ROOT_INODE, "/", ProjectedInodeKind::Directory);
         let leaf = node(3, 2, "leaf", ProjectedInodeKind::File);
+        let inc = 7u128;
         for parent in [
             None,
             Some(node(2, 2, "parent", ProjectedInodeKind::Directory)),
@@ -684,19 +702,19 @@ mod tests {
             Some(node(2, ROOT_INODE, "..", ProjectedInodeKind::Directory)),
         ] {
             let get = |key: &[u8]| {
-                if key == keys::proj_inode_key(&pid, ROOT_INODE) {
+                if key == keys::proj_inode_key(&pid, inc, ROOT_INODE) {
                     return keys::encode_inode(&root).map(Some);
                 }
-                if key == keys::proj_inode_key(&pid, 2) {
+                if key == keys::proj_inode_key(&pid, inc, 2) {
                     return parent.as_ref().map(keys::encode_inode).transpose();
                 }
-                if key == keys::proj_inode_key(&pid, 3) {
+                if key == keys::proj_inode_key(&pid, inc, 3) {
                     return keys::encode_inode(&leaf).map(Some);
                 }
                 Ok(None)
             };
             assert!(matches!(
-                resolve_inode(&pid, 3, None, get),
+                resolve_inode(&pid, inc, 3, None, get),
                 Err(Error::Corruption(_))
             ));
         }

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     branch::{BranchOverlayView, OverlayMutation},
-    projection::keys,
+    projection::keys::{self, ProjectionCatalogRecord},
 };
 use contracts::{
     BlobPort, OperationAllocator,
@@ -54,17 +54,19 @@ pub(in crate::projection) struct OverlayRename<'a> {
 
 pub(in crate::projection) fn write_file_overlay(
     ctx: OverlayWriteContext<'_>,
-    record: &ProjectionRef,
+    mounted: &ProjectionCatalogRecord,
     inode_id: u64,
     offset: u64,
     data: &[u8],
     now_secs: u64,
 ) -> Result<u64> {
+    let record = &mounted.record;
+    let inc = mounted.incarnation;
     let branch_id = require_cow_branch(&record.mode)?;
     let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
         .with_bridge(Arc::clone(ctx.durability));
     let mutation = view.begin_mutation();
-    let ikey = keys::proj_inode_key(&record.projection_id, inode_id);
+    let ikey = keys::proj_inode_key(&record.projection_id, inc, inode_id);
     let raw = view.get(&ikey)?.ok_or(Error::NotFound)?;
     let mut inode = keys::decode_inode(&raw)?;
     if inode.kind != ProjectedInodeKind::File {
@@ -87,8 +89,12 @@ pub(in crate::projection) fn write_file_overlay(
     inode.mtime_secs = now_secs;
 
     let encoded_inode = keys::encode_inode(&inode)?;
-    let rkey =
-        keys::proj_overlay_receipt_key(&record.projection_id, inode_id, receipt.operation_id.0);
+    let rkey = keys::proj_overlay_receipt_key(
+        &record.projection_id,
+        inc,
+        inode_id,
+        receipt.operation_id.0,
+    );
     let rpayload = crate::branch::keys::encode_receipt_payload(&receipt, &[])?;
     let live = live_receipt_operations(Some(&inode))?;
     let fixed = [
@@ -104,6 +110,7 @@ pub(in crate::projection) fn write_file_overlay(
             &view,
             &mutation,
             &record.projection_id,
+            inc,
             inode_id,
             &live,
             &fixed,
@@ -114,7 +121,7 @@ pub(in crate::projection) fn write_file_overlay(
 
 pub(in crate::projection) fn create_entry_overlay(
     ctx: OverlayStoreContext<'_>,
-    record: &ProjectionRef,
+    mounted: &ProjectionCatalogRecord,
     parent_inode: u64,
     name: &str,
     kind: ProjectedInodeKind,
@@ -122,18 +129,20 @@ pub(in crate::projection) fn create_entry_overlay(
     now_secs: u64,
 ) -> Result<ProjectedInode> {
     validate_entry_name(name)?;
+    let record = &mounted.record;
+    let inc = mounted.incarnation;
     let branch_id = require_cow_branch(&record.mode)?;
     let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
         .with_bridge(Arc::clone(ctx.durability));
     let mutation = view.begin_mutation();
-    let parent = load_dir_inode(&view, &record.projection_id, parent_inode, None)?;
+    let parent = load_dir_inode(&view, &record.projection_id, inc, parent_inode, None)?;
 
-    let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
+    let dkey = keys::proj_dentry_key(&record.projection_id, inc, parent_inode, name)?;
     if view.get(&dkey)?.is_some() {
         return Err(FilesError::Exists.into());
     }
 
-    let nkey = keys::proj_next_inode_key(&record.projection_id);
+    let nkey = keys::proj_next_inode_key(&record.projection_id, inc);
     let next_raw = view
         .get(&nkey)?
         .ok_or_else(|| Error::Corruption("missing projection next_inode counter".into()))?;
@@ -158,7 +167,7 @@ pub(in crate::projection) fn create_entry_overlay(
     let encoded_inode = keys::encode_inode(&inode)?;
     let id_bytes = new_inode_id.to_be_bytes();
     let next_bytes = next_after.to_be_bytes();
-    let ikey = keys::proj_inode_key(&record.projection_id, new_inode_id);
+    let ikey = keys::proj_inode_key(&record.projection_id, inc, new_inode_id);
     mutation.write_batch(&[
         KvOp::Put(&ikey, &encoded_inode),
         KvOp::Put(&dkey, &id_bytes),
@@ -169,27 +178,29 @@ pub(in crate::projection) fn create_entry_overlay(
 
 pub(in crate::projection) fn unlink_entry_overlay(
     ctx: OverlayStoreContext<'_>,
-    record: &ProjectionRef,
+    mounted: &ProjectionCatalogRecord,
     parent_inode: u64,
     name: &str,
 ) -> Result<()> {
     validate_entry_name(name)?;
+    let record = &mounted.record;
+    let inc = mounted.incarnation;
     let branch_id = require_cow_branch(&record.mode)?;
     let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
         .with_bridge(Arc::clone(ctx.durability));
     let mutation = view.begin_mutation();
-    load_dir_inode(&view, &record.projection_id, parent_inode, None)?;
+    load_dir_inode(&view, &record.projection_id, inc, parent_inode, None)?;
 
-    let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
+    let dkey = keys::proj_dentry_key(&record.projection_id, inc, parent_inode, name)?;
     let child_raw = view.get(&dkey)?.ok_or(Error::NotFound)?;
     let child_id = decode_inode_id(&child_raw)?;
     if child_id == 1 {
         return Err(Error::InvalidArgument("cannot unlink root inode".into()));
     }
-    let ikey = keys::proj_inode_key(&record.projection_id, child_id);
+    let ikey = keys::proj_inode_key(&record.projection_id, inc, child_id);
     let child = keys::decode_inode(&view.get(&ikey)?.ok_or(Error::NotFound)?)?;
     if child.kind == ProjectedInodeKind::Directory {
-        let dir_prefix = keys::proj_dentry_prefix(&record.projection_id, child_id);
+        let dir_prefix = keys::proj_dentry_prefix(&record.projection_id, inc, child_id);
         if !view.scan_merged(&dir_prefix, None, 1)?.is_empty() {
             return Err(FilesError::NotEmpty.into());
         }
@@ -199,6 +210,7 @@ pub(in crate::projection) fn unlink_entry_overlay(
         &view,
         &mutation,
         &record.projection_id,
+        inc,
         child_id,
         &HashSet::new(),
         &[KvOp::Delete(&dkey), KvOp::Delete(&ikey)],
@@ -208,7 +220,7 @@ pub(in crate::projection) fn unlink_entry_overlay(
 
 pub(in crate::projection) fn rename_entry_overlay(
     ctx: OverlayStoreContext<'_>,
-    record: &ProjectionRef,
+    mounted: &ProjectionCatalogRecord,
     rename: OverlayRename<'_>,
     now_secs: u64,
 ) -> Result<()> {
@@ -220,21 +232,24 @@ pub(in crate::projection) fn rename_entry_overlay(
     } = rename;
     validate_entry_name(src_name)?;
     validate_entry_name(dst_name)?;
+    let record = &mounted.record;
+    let inc = mounted.incarnation;
     let branch_id = require_cow_branch(&record.mode)?;
     let view = BranchOverlayView::open(Arc::clone(ctx.store), branch_id, None)?
         .with_bridge(Arc::clone(ctx.durability));
     let mutation = view.begin_mutation();
 
-    load_dir_inode(&view, &record.projection_id, src_parent, None)?;
+    load_dir_inode(&view, &record.projection_id, inc, src_parent, None)?;
 
-    let src_dkey = keys::proj_dentry_key(&record.projection_id, src_parent, src_name)?;
+    let src_dkey = keys::proj_dentry_key(&record.projection_id, inc, src_parent, src_name)?;
     let src_id = decode_inode_id(&view.get(&src_dkey)?.ok_or(Error::NotFound)?)?;
-    let src_ikey = keys::proj_inode_key(&record.projection_id, src_id);
+    let src_ikey = keys::proj_inode_key(&record.projection_id, inc, src_id);
     let mut src_inode = keys::decode_inode(&view.get(&src_ikey)?.ok_or(Error::NotFound)?)?;
 
     let dst_parent_inode = load_dir_inode(
         &view,
         &record.projection_id,
+        inc,
         dst_parent,
         (src_inode.kind == ProjectedInodeKind::Directory).then_some(src_id),
     )?;
@@ -242,12 +257,12 @@ pub(in crate::projection) fn rename_entry_overlay(
         return Ok(());
     }
 
-    let dst_dkey = keys::proj_dentry_key(&record.projection_id, dst_parent, dst_name)?;
+    let dst_dkey = keys::proj_dentry_key(&record.projection_id, inc, dst_parent, dst_name)?;
     let mut replaced_ikey: Option<Vec<u8>> = None;
     let mut replaced_id = None;
     if let Some(existing_raw) = view.get(&dst_dkey)? {
         let existing_id = decode_inode_id(&existing_raw)?;
-        let existing_ikey = keys::proj_inode_key(&record.projection_id, existing_id);
+        let existing_ikey = keys::proj_inode_key(&record.projection_id, inc, existing_id);
         let existing = keys::decode_inode(&view.get(&existing_ikey)?.ok_or(Error::NotFound)?)?;
         match (src_inode.kind, existing.kind) {
             // rename(2): a non-directory cannot replace a directory (EISDIR) and a
@@ -261,7 +276,7 @@ pub(in crate::projection) fn rename_entry_overlay(
             _ => {}
         }
         if existing.kind == ProjectedInodeKind::Directory {
-            let dir_prefix = keys::proj_dentry_prefix(&record.projection_id, existing_id);
+            let dir_prefix = keys::proj_dentry_prefix(&record.projection_id, inc, existing_id);
             if !view.scan_merged(&dir_prefix, None, 1)?.is_empty() {
                 return Err(FilesError::NotEmpty.into());
             }
@@ -289,6 +304,7 @@ pub(in crate::projection) fn rename_entry_overlay(
             &view,
             &mutation,
             &record.projection_id,
+            inc,
             inode_id,
             &HashSet::new(),
             &ops,
@@ -309,13 +325,18 @@ fn require_cow_branch(mode: &ProjectionMode) -> Result<&contracts::BranchId> {
 fn load_dir_inode(
     view: &BranchOverlayView,
     projection_id: &ProjectionId,
+    incarnation: u128,
     inode_id: u64,
     forbidden_ancestor: Option<u64>,
 ) -> Result<ProjectedInode> {
     let snapshot = view.snapshot()?;
-    let inode = resolve_inode(projection_id, inode_id, forbidden_ancestor, |key| {
-        snapshot.get(key)
-    })?;
+    let inode = resolve_inode(
+        projection_id,
+        incarnation,
+        inode_id,
+        forbidden_ancestor,
+        |key| snapshot.get(key),
+    )?;
     if inode.kind != ProjectedInodeKind::Directory {
         return Err(FilesError::NotDirectory.into());
     }
@@ -450,13 +471,14 @@ fn publish_with_retirement(
     view: &BranchOverlayView,
     mutation: &OverlayMutation<'_>,
     projection_id: &ProjectionId,
+    incarnation: u128,
     inode_id: u64,
     live: &HashSet<u128>,
     fixed: &[KvOp<'_>],
 ) -> Result<()> {
-    let prefix = keys::proj_overlay_receipt_prefix(projection_id, inode_id);
+    let prefix = keys::proj_overlay_receipt_prefix(projection_id, incarnation, inode_id);
     let page = retirement_page(view, &prefix, live, None)?;
-    let intent = keys::proj_retirement_key(projection_id, inode_id);
+    let intent = keys::proj_retirement_key(projection_id, incarnation, inode_id);
     let mut ops = fixed.to_vec();
     ops.extend(page.retired.iter().map(|key| KvOp::Delete(key.as_slice())));
     let deferred = mutation.write_batch_with_deferred(
@@ -470,7 +492,7 @@ fn publish_with_retirement(
         // failed write/unlink/rename: the persisted intent owns the remaining work.
         report_retirement_result(
             projection_id,
-            drain_retirement(view, mutation, projection_id, inode_id),
+            drain_retirement(view, mutation, projection_id, incarnation, inode_id),
         );
     }
     Ok(())
@@ -480,14 +502,15 @@ fn drain_retirement(
     view: &BranchOverlayView,
     mutation: &OverlayMutation<'_>,
     projection_id: &ProjectionId,
+    incarnation: u128,
     inode_id: u64,
 ) -> Result<()> {
     let inode = view
-        .get(&keys::proj_inode_key(projection_id, inode_id))?
+        .get(&keys::proj_inode_key(projection_id, incarnation, inode_id))?
         .map(|raw| keys::decode_inode(&raw))
         .transpose()?;
     let live = live_receipt_operations(inode.as_ref())?;
-    let prefix = keys::proj_overlay_receipt_prefix(projection_id, inode_id);
+    let prefix = keys::proj_overlay_receipt_prefix(projection_id, incarnation, inode_id);
     let mut after = None;
     loop {
         let page = retirement_page(view, &prefix, &live, after.as_deref())?;
@@ -504,7 +527,7 @@ fn drain_retirement(
         let Some(next) = page.next else { break };
         after = Some(next);
     }
-    let intent = keys::proj_retirement_key(projection_id, inode_id);
+    let intent = keys::proj_retirement_key(projection_id, incarnation, inode_id);
     mutation.write_batch_prefix(&[KvOp::Delete(&intent)])?;
     Ok(())
 }
@@ -513,13 +536,15 @@ fn drain_retirement(
 /// a follower unable to perform maintenance can still read the committed namespace.
 pub(in crate::projection) fn resume_receipt_retirements(
     ctx: OverlayStoreContext<'_>,
-    record: &ProjectionRef,
+    mounted: &ProjectionCatalogRecord,
 ) {
+    let record = &mounted.record;
+    let inc = mounted.incarnation;
     let ProjectionMode::CowBranchOverlay { branch_id } = &record.mode else {
         return;
     };
     let result = (|| {
-        let prefix = keys::proj_retirement_prefix(&record.projection_id);
+        let prefix = keys::proj_retirement_prefix(&record.projection_id, inc);
         // Retirement intents belong to the writing branch. Avoid resolving its overlay
         // and ancestry on ordinary lookups when no local intent key has ever existed.
         let local_prefix = branch::keys::branch_overlay_key(branch_id, &prefix)?;
@@ -549,7 +574,7 @@ pub(in crate::projection) fn resume_receipt_retirements(
                     ));
                 }
                 let inode = keys::decode_retirement_inode(&key, &prefix)?;
-                drain_retirement(&view, &mutation, &record.projection_id, inode)?;
+                drain_retirement(&view, &mutation, &record.projection_id, inc, inode)?;
                 after = Some(key);
             }
         }
