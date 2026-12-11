@@ -197,14 +197,19 @@ fn backfill_retries_when_a_live_write_wins_after_planning() -> model::Result<()>
     let raw = pool.raw_store();
     let branches = BranchStore::new(Arc::clone(&raw));
     let base = raw.snapshot()?.generation();
-    let timestamp_key = branch::keys::branch_ts_key(1, base);
+    let ds = DatasetId(77);
+    branches.pin_history(
+        ds,
+        base,
+        contracts::branch_cow::pins::HistoryPinKind::PitSaga,
+        &BranchId::parse("backfill-race")?,
+    )?;
     let legacy_key = b"race-key";
     let (hist, index) = branch_hist_pair_keys(legacy_key, base + 1)?;
     let (other_hist, other_index) = branch_hist_pair_keys(b"other-key", base + 1)?;
     let preimage = branch::keys::encode_tombstone();
     raw.commit_kv_ops(
         &[
-            KvOp::Put(&timestamp_key, &base.to_be_bytes()),
             KvOp::Put(&hist, &preimage),
             KvOp::Put(&other_hist, &preimage),
         ],
@@ -215,7 +220,6 @@ fn backfill_retries_when_a_live_write_wins_after_planning() -> model::Result<()>
     let capture = Arc::clone(&staged_entries);
     let store = Arc::clone(&raw);
     let objects = pool.user_objects();
-    let ds = DatasetId(77);
     let put = HistoryChangeKind::Put.encode();
     let delete = HistoryChangeKind::Delete.encode();
     let race = InjectBeforeConditionalCommit(Mutex::new(Some(move || {
