@@ -1,14 +1,20 @@
 //! Shared HTTP status and JSON/text error mapping for `gamja-console`.
 
-use super::http::{BoxBody, boxed_text, bytes_response};
+#[cfg(feature = "user")]
+use super::http::bytes_response;
+use super::http::{BoxBody, boxed_text};
+#[cfg(feature = "user")]
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Response, StatusCode, header};
+use http::Response;
+#[cfg(feature = "user")]
+use http::{HeaderName, HeaderValue, StatusCode};
 use model::Error;
 
 /// Error type for IAM- and tenant-scoped user-space HTTP API operations.
 #[derive(Debug)]
 pub enum UserApiError {
     Forbidden(&'static str),
+    #[cfg(feature = "user")]
     Json {
         status: u16,
         body: serde_json::Value,
@@ -41,6 +47,7 @@ impl ConsoleErrorMapper {
     pub(crate) fn user_to_response(err: &UserApiError) -> Response<BoxBody> {
         match err {
             UserApiError::Forbidden(msg) => boxed_text(403, msg),
+            #[cfg(feature = "user")]
             UserApiError::Json {
                 status,
                 body,
@@ -62,7 +69,6 @@ impl ConsoleErrorMapper {
                         val,
                     );
                 }
-                let _ = header::CONTENT_TYPE;
                 resp
             }
             UserApiError::Core(core) => Self::to_response(core),
