@@ -2,7 +2,9 @@
 """Unit tests for scripts/ci/pipeline.py."""
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -16,6 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import pipeline  # noqa: E402
+import deploy  # noqa: E402
 
 CI_YML = (pipeline.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 SMOKE_EDGE = (pipeline.REPO_ROOT / "scripts/ci/smoke_edge.sh").read_text(encoding="utf-8")
@@ -35,6 +38,76 @@ def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
     }
     t.update(over)
     return t
+
+
+class DeploySelectionTests(unittest.TestCase):
+    def test_subset_cli_validates_only_requested_executables_and_runs_both_renderers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            binary = root / "gamja-gw-sqs"
+            binary.write_text("binary")
+            binary.chmod(0o755)
+            with mock.patch.dict(os.environ, {"GAMJA_BIN_DIR": tmp}), \
+                    mock.patch.object(deploy, "check_helm") as helm, \
+                    mock.patch.object(deploy, "check_docker") as docker:
+                deploy.main(["--binaries", "gamja-gw-sqs"])
+                helm.assert_called_once_with(root.resolve(), ("gamja-gw-sqs",))
+                docker.assert_called_once_with(root.resolve(), ("gamja-gw-sqs",))
+                with self.assertRaisesRegex(SystemExit, "gamja-agent"):
+                    deploy.main(["--binaries", "gamja-agent"])
+                with self.assertRaises(SystemExit):
+                    deploy.main(["--binaries", "not-a-binary"])
+                self.assertEqual(deploy.resolve_bin_dir(()), root.resolve())
+                with self.assertRaisesRegex(SystemExit, "missing"):
+                    deploy.main([])
+
+    def test_edge_static_argv_checks_run_even_without_edge_binary(self) -> None:
+        from deploy_edge import check_edge_argv
+        root = pathlib.Path("/bin")
+        with mock.patch("deploy_edge.subprocess.run", return_value=mock.Mock(returncode=1, stderr="invalid config")) as run:
+            with self.assertRaisesRegex(SystemExit, "must pass its mounted config path"):
+                check_edge_argv(root, (), "test", ["serve", "--role", "data"], {}, config="")
+            with self.assertRaisesRegex(SystemExit, "argv must be"):
+                check_edge_argv(root, (), "test", ["invalid"], {})
+            check_edge_argv(root, (), "test", ["serve", "--role", "data", "/edge.toml"], {}, config="")
+            run.assert_not_called()
+            with self.assertRaisesRegex(SystemExit, "real gamja-edge rejected deployed argv"):
+                check_edge_argv(root, ("gamja-edge",), "test", ["serve", "--role", "data"], {})
+            run.assert_called_once()
+
+    def test_compose_and_helm_filter_native_checks_but_not_the_render_inputs(self) -> None:
+        root = pathlib.Path("/bin")
+        selected = ("gamja-gw-sqs",)
+        with mock.patch.object(deploy, "run") as run:
+            for name in ("gamja-agent", "gamja-gw-sqs", "gamja-gw-s3"):
+                deploy.check_service_env_config(root, selected, name, {"environment": {}}, "test")
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0], [str(root / "gamja-gw-sqs"), "check-config"])
+        # The chart's direct caller receives the same selection, including an explicit empty list.
+        spec = importlib.util.spec_from_file_location("helm_check", pipeline.REPO_ROOT / "deploy/helm/tests/check.py")
+        helm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helm)
+        docs = [{"kind": "ConfigMap", "metadata": {"name": "test-config"}, "data": {
+            "agent.toml": "agent", "gw-sqs.toml": "sqs", "console.toml": "console",
+        }}]
+        with mock.patch.object(helm, "run", return_value=mock.Mock(stdout="valid")) as run:
+            helm.validate_msa_configs(root, selected, docs)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][:2], [str(root / "gamja-gw-sqs"), "check-config"])
+            run.reset_mock()
+            helm.validate_msa_configs(root, (), docs)
+            run.assert_not_called()
+        with mock.patch.object(deploy.shutil, "which", return_value="/bin/tool"), \
+                mock.patch.object(deploy, "run", return_value="ok") as run, \
+                mock.patch.object(deploy, "check_helm_autopilot"), \
+                mock.patch.object(deploy, "check_helm_id_vault"), \
+                mock.patch.object(deploy, "check_helm_function"), \
+                mock.patch.object(deploy, "check_helm_edge_data"), \
+                mock.patch.object(deploy, "render_helm_docs", return_value=[
+                    {"kind": "ConfigMap", "data": {"gw-rdb.toml": '[pg_tls]\nmode = "edge_mtls"'}}
+                ]):
+            deploy.check_helm(root, selected)
+            self.assertEqual(run.call_args.args[0][-2:], ["--binaries", "gamja-gw-sqs"])
 
 
 class CrateGroupTests(unittest.TestCase):
@@ -231,7 +304,7 @@ class PlanTests(unittest.TestCase):
             pipeline.package_filter_expr([])
 
 
-def _built_for(plan: dict) -> dict[str, str]:
+def _built_for(plan: dict, *, hotpath: bool = True) -> dict[str, str]:
     """A synthetic build: a lib and an integration-test binary per planned package, plus the
     metrics binary next to the bench package's own binaries."""
     built: dict[str, str] = {}
@@ -241,16 +314,17 @@ def _built_for(plan: dict) -> dict[str, str]:
             if pkg is not None:
                 built[pkg] = pkg.replace("-", "_")
                 built[f"{pkg}::integration"] = "integration"
-    built[f"{pipeline.METRICS_PACKAGE}::{pipeline.METRICS_BINARY}"] = pipeline.METRICS_BINARY
+    if hotpath:
+        built[f"{pipeline.METRICS_PACKAGE}::{pipeline.METRICS_BINARY}"] = pipeline.METRICS_BINARY
     return built
 
 
-def _archive_like_nextest(plan: dict, built: dict[str, str]) -> list[set[str]]:
+def _archive_like_nextest(plan: dict, built: dict[str, str], *, hotpath: bool = True) -> list[set[str]]:
     """Evaluate each job's `archive_filterset` the way nextest does for package/binary
     predicates, independently of `archive_owners`."""
     out: list[set[str]] = []
     for units in plan["assignments"]:
-        expr = pipeline.archive_filterset(units)
+        expr = pipeline.archive_filterset(units, metrics_hotpath=hotpath)
         packages = set(re.findall(r"package\(=([^)]+)\)", expr))
         metrics = f"(({pipeline.METRICS_TEST_FILTER}))" in expr
         held: set[str] = set()
@@ -326,7 +400,14 @@ class ShardArchiveTests(unittest.TestCase):
     def test_shard_extras_follow_the_units_that_read_them(self) -> None:
         spec = pipeline.shard_archive_spec(["gamja", pipeline.DEPLOY_UNIT])
         self.assertIn("ci-bins", spec["includes"])
-        self.assertIn(f"{pipeline.CI_CARGO_PROFILE}/gamja-controller", spec["includes"])
+        self.assertEqual(set(spec["includes"]) - {"ci-bins"}, {
+            f"{pipeline.CI_CARGO_PROFILE}/{binary}" for binary in pipeline.affected.SPAWN_BINARIES["gamja"]
+        })
+        self.assertEqual(pipeline.archive_filterset([pipeline.METRICS_UNIT], metrics_hotpath=False), "none()")
+        self.assertEqual(pipeline.shard_archive_spec([pipeline.METRICS_UNIT], metrics_hotpath=False, staged=False)["includes"], [])
+        self.assertNotIn(pipeline.METRICS_UNIT, pipeline.archive_owners(
+            {"assignments": [[pipeline.METRICS_UNIT]]}, metrics_hotpath=False,
+        ))
         self.assertEqual(spec["runtime_files"], [])
         self.assertEqual(pipeline.shard_archive_spec(["pool", "kv"]), {
             "filterset": f"((package(=kv) | package(=pool)) - ({pipeline.METRICS_TEST_FILTER}))",
@@ -445,6 +526,16 @@ class WorkflowTests(unittest.TestCase):
             ("-fuse-ld=mold", "-fuse-ld=lld"),
         ):
             self.assertIn("mold", self._errors(CI_YML.replace(original, replacement, 1)))
+
+    def test_workflow_restores_metrics_baseline_before_run_job(self) -> None:
+        self.assertEqual(pipeline.validate_workflow_ssot(CI_YML), [])
+        restore = CI_YML.index("      - id: restore-metrics-baseline")
+        run = CI_YML.index("      - name: Run test (${{ matrix.job }}) units from the archive")
+        compare = CI_YML.index("      - id: compare-ci-metrics")
+        late = CI_YML[:restore] + CI_YML[run:compare] + CI_YML[restore:run] + CI_YML[compare:]
+        self.assertIn("restore the main metrics baseline before run-job", self._errors(late))
+        missing = CI_YML.replace('--metrics-baseline "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json"', "")
+        self.assertIn("receive the restored metrics baseline path", self._errors(missing))
 
     def test_staged_binary_packages_have_integration_tests(self) -> None:
         metadata = pipeline.workspace_metadata()
@@ -824,7 +915,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(out["archive_mib"], {"pool": 16.0, "volume": 24.0, ci_bins: 50.0})
         self.assertEqual(timings["archive_mib"], {"pool": 32.0, "volume": 24.0, ci_bins: 50.0})
 
-    def _run_job_with_fake_phases(self, fail_phase: str | None = None) -> tuple[int, list[tuple[str, list[str], dict]], list[tuple[str, str]], dict]:
+    def _run_job_with_fake_phases(self, fail_phase: str | None = None, *, hotpath: bool = True, fixed_only: bool = False) -> tuple[int, list[tuple[str, list[str], dict]], list[tuple[str, str]], dict]:
         """Run cmd_run_job for a job holding a package, a shard, deploy and metrics with every
         phase faked; record each phase's command and env and every pair of overlapping phases."""
         lock = threading.Lock()
@@ -842,8 +933,16 @@ class ExecutionTests(unittest.TestCase):
                 active.discard(name)
             return 3 if name == fail_phase else 0
 
-        units = ["pool", "big:1/2", pipeline.DEPLOY_UNIT, pipeline.METRICS_UNIT]
-        plan = {"job": 1, "assignments": [units, ["big:2/2"], [], [], []], "loads_secs": [1.0] * 5}
+        scope = {
+            "build_packages": [] if fixed_only else ["pool", "big"] + (["bench"] if hotpath else []),
+            "deploy_binaries": [] if fixed_only else ["gamja-gw-sqs"],
+            "metrics_binaries": [] if fixed_only else ["gamja-gw-sqs"],
+            "metrics_hotpath": hotpath,
+        }
+        units = [pipeline.DEPLOY_UNIT, pipeline.METRICS_UNIT]
+        if not fixed_only:
+            units = ["pool", "big:1/2", *units]
+        plan = {"job": 1, "scope": scope, "assignments": [units, ["big:2/2"] if not fixed_only else [], [], [], []], "loads_secs": [1.0] * 5}
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(pipeline, "plan_test_jobs", side_effect=AssertionError("test jobs run the shipped plan")), \
                 mock.patch.object(pipeline, "runner_cpus", return_value=4), \
@@ -857,7 +956,7 @@ class ExecutionTests(unittest.TestCase):
             plan_file.write_text(json.dumps(plan), encoding="utf-8")
             args = argparse.Namespace(
                 job=1, workspace=tmp, temp_dir=str(pathlib.Path(tmp) / "t"),
-                config_file="unused", report_out=str(report_out),
+                config_file="unused", report_out=str(report_out), metrics_baseline="/baseline.json",
             )
             rc = pipeline.cmd_run_job(args)
             report = json.loads(report_out.read_text(encoding="utf-8"))
@@ -885,6 +984,26 @@ class ExecutionTests(unittest.TestCase):
                 self.assertNotIn("-p", cmd, name)
         self.assertEqual(names[-1], "metrics: collect")
 
+    def test_run_job_without_hotpath_passes_binary_lists_and_baseline(self) -> None:
+        rc, calls, _, report = self._run_job_with_fake_phases(hotpath=False)
+        self.assertEqual(rc, 0, report)
+        phases = {name: cmd for name, cmd, _ in calls}
+        self.assertNotIn("metrics: hotpath", phases)
+        self.assertNotIn("metrics: ci_metrics tests", phases)
+        deploy_cmd = phases["deploy: deploy render"]
+        self.assertEqual(deploy_cmd[deploy_cmd.index("--binaries") + 1], "gamja-gw-sqs")
+        collect = phases["metrics: collect"]
+        self.assertNotIn("--hotpath", collect)
+        self.assertEqual(collect[collect.index("--binaries") + 1], "gamja-gw-sqs")
+        self.assertEqual(collect[collect.index("--baseline") + 1], "/baseline.json")
+
+    def test_fixed_only_run_never_extracts_or_runs_rust(self) -> None:
+        rc, calls, _, report = self._run_job_with_fake_phases(hotpath=False, fixed_only=True)
+        self.assertEqual(rc, 0, report)
+        self.assertFalse(any(cmd[0] in ("tar", "cargo-nextest", "cargo") for _, cmd, _ in calls))
+        collect = next(cmd for name, cmd, _ in calls if name == "metrics: collect")
+        self.assertEqual(collect[collect.index("--binaries") + 1], "")
+
     def test_archive_extract_failure_fails_the_job_without_running_tests(self) -> None:
         rc, calls, _, report = self._run_job_with_fake_phases(fail_phase="archive extract")
         self.assertEqual(rc, 1)
@@ -898,13 +1017,15 @@ class ExecutionTests(unittest.TestCase):
         lock = threading.Lock()
         timings = pipeline.load_timings()
         if scope is None:
-            scope = {"full": True, "packages": sorted(timings["units"]),
-                     "build_packages": sorted(timings["units"]), "fixed_units": list(pipeline.FIXED_UNITS)}
+            scope = pipeline.affected.ci_scope([], pipeline.workspace_metadata(), full=True)
         plan = pipeline.plan_test_jobs(pipeline.scoped_timings(timings, scope))
-        built = _built_for(plan)
-        for pkg in set(scope["build_packages"]) - set(scope["packages"]):
+        built = _built_for(plan, hotpath=scope["metrics_hotpath"])
+        for pkg in set(scope["build_packages"]) - set(scope["test_packages"]):
             built[pkg] = pkg
-        shards = archived if archived is not None else _archive_like_nextest(plan, built)
+        shards = archived if archived is not None else _archive_like_nextest(plan, built, hotpath=scope["metrics_hotpath"])
+        graph_binaries = sorted(set(pipeline.staged_binaries(scope)) | {
+            b for pkg in scope["test_packages"] for b in pipeline.affected.SPAWN_BINARIES.get(pkg, ())
+        })
 
         def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None, *, forbid_compile=False):  # noqa: ANN001
             with lock:
@@ -920,7 +1041,7 @@ class ExecutionTests(unittest.TestCase):
                     rust[binary_id] = {"binary-name": name, "package-id": binary_id.split("::")[0] + "-id",
                                        "binary-path": str(deps / binary_id.replace("::", "-"))}
                 meta = {"non-test-binaries": {"staged": [
-                    {"path": f"{pipeline.CI_CARGO_PROFILE}/{b}"} for b in pipeline.STAGED_BINARIES
+                    {"path": f"{pipeline.CI_CARGO_PROFILE}/{b}"} for b in graph_binaries
                 ]}}
                 pathlib.Path(stdout_path).write_text(json.dumps({"rust-binaries": rust, "rust-build-meta": meta}), encoding="utf-8")
             if "--archive-file" in cmd:
@@ -932,7 +1053,7 @@ class ExecutionTests(unittest.TestCase):
         root = pathlib.Path(tmp.name).resolve()
         ci_dir = root / pipeline.CI_TARGET_DIR
         ci_dir.mkdir(parents=True)
-        for b in pipeline.STAGED_BINARIES:
+        for b in graph_binaries:
             if b not in missing:
                 (ci_dir / b).write_bytes(b"bin")
                 (ci_dir / b).chmod(0o755)
@@ -978,7 +1099,7 @@ class ExecutionTests(unittest.TestCase):
         for job in range(1, pipeline.TEST_JOBS + 1):
             overlay = root / pipeline.shard_stage_dir(job)
             shipped = json.loads((overlay / pipeline.PLAN_FILE).read_text(encoding="utf-8"))
-            self.assertEqual(shipped, {"job": job, **plan})
+            self.assertEqual(shipped, {"job": job, "scope": pipeline.affected.ci_scope([], pipeline.workspace_metadata(), full=True), **plan})
             self.assertEqual(pipeline.load_shard_plan(overlay / pipeline.PLAN_FILE, job)["assignments"], plan["assignments"])
             wants_ui = "dashboard" in plan["assignments"][job - 1]
             for rel in pipeline.UI_DIST_DIRS:
@@ -1001,7 +1122,8 @@ class ExecutionTests(unittest.TestCase):
         self.assertTrue(report["archive_partition_errors"])
 
     def test_build_archive_only_plans_in_scope_units(self) -> None:
-        scope = {"full": False, "packages": ["model"], "build_packages": ["model"], "fixed_units": []}
+        scope = pipeline.affected.ci_scope(["crates/model/src/lib.rs"], pipeline.workspace_metadata())
+        scope.update(packages=["model"], test_packages=["model"], build_packages=["model"], fixed_units=[], deploy_binaries=[], metrics_binaries=[], metrics_hotpath=False)
         rc, calls, report, _, _ = self._build_archive(scope=scope)
         self.assertEqual(rc, 0, report)
         self.assertEqual(sorted(u for a in report["shard_assignments"] for u in a), ["model"])
@@ -1009,7 +1131,7 @@ class ExecutionTests(unittest.TestCase):
         for _, cmd in calls:
             self.assertNotIn("--workspace", cmd)
             self.assertEqual(cmd[cmd.index("-p") + 1], "model")
-        scope.update(packages=[], build_packages=[])
+        scope.update(packages=[], test_packages=[], build_packages=[])
         rc, calls, report, _, _ = self._build_archive(scope=scope)
         self.assertEqual(rc, 0, report)
         self.assertEqual(calls, [])
@@ -1023,11 +1145,33 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(rc, 0, report)
         self.assertEqual(
             {pipeline.unit_archive_key(unit) for a in report["shard_assignments"] for unit in a},
-            set(scope["packages"]) | set(scope["fixed_units"]),
+            set(scope["test_packages"]) | set(scope["fixed_units"]),
         )
         for _, cmd in calls:
             actual = sorted(cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-p")
             self.assertEqual(actual, scope["build_packages"])
+
+    def test_leaf_build_stages_only_selected_binary_and_no_hotpath_tests(self) -> None:
+        scope = pipeline.affected.ci_scope(["apps/gw-sqs/src/main.rs"], pipeline.workspace_metadata())
+        rc, calls, report, root, _ = self._build_archive(scope=scope)
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(report["build_packages"], ["gamja-gw-sqs"])
+        self.assertEqual(sorted(p.name for p in (root / pipeline.CI_BINS_DIR).iterdir()), ["gamja-gw-sqs"])
+        self.assertEqual(sorted(p.name for p in (root / pipeline.CI_TARGET_DIR).iterdir()), ["deps", "gamja-gw-sqs"])
+        for _, cmd in calls:
+            self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-p"], ["gamja-gw-sqs"])
+            if "-E" in cmd:
+                self.assertNotIn(f"(({pipeline.METRICS_TEST_FILTER}))", cmd[cmd.index("-E") + 1])
+
+    def test_fixed_only_build_ships_a_plan_without_cargo_or_archive(self) -> None:
+        scope = pipeline.affected.ci_scope(["scripts/ci/metrics.py"], pipeline.workspace_metadata())
+        rc, calls, report, root, files = self._build_archive(scope=scope)
+        self.assertEqual(rc, 0, report)
+        self.assertEqual(calls, [])
+        self.assertEqual(report["build_packages"], [])
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].endswith(pipeline.PLAN_FILE))
+        self.assertEqual(json.loads((root / files[0]).read_text())["scope"], scope)
 
     def test_build_archive_reports_all_missing_staged_binaries(self) -> None:
         missing = ["gamja-gw-s3", "gamja-csi"]
@@ -1048,7 +1192,7 @@ class ExecutionTests(unittest.TestCase):
                 path.chmod(0o755)
             meta = workspace / "binaries.json"
             meta.write_text(json.dumps({"rust-build-meta": {"non-test-binaries": {}}}))
-            self.assertEqual(pipeline.stage_binaries(workspace, meta), list(pipeline.STAGED_BINARIES))
+            self.assertEqual(pipeline.stage_binaries(workspace, meta, pipeline.STAGED_BINARIES, ()), sorted(pipeline.STAGED_BINARIES))
 
     def test_build_only_packages_do_not_run_tests_or_leak_into_shards(self) -> None:
         plan = {"assignments": [["model"], [], [], [], []]}

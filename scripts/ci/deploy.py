@@ -57,7 +57,16 @@ def compose_command():
     raise SystemExit("Docker Compose CLI is required (no daemon needed); or set GAMJA_COMPOSE_BIN")
 
 
-def resolve_bin_dir() -> Path:
+def parse_binaries(raw: str) -> tuple[str, ...]:
+    """Shared CLI selection: empty means render/collect only; omission means all."""
+    names = tuple(raw.split(",")) if raw else ()
+    unknown = set(names) - set(REQUIRED_BINARIES)
+    if unknown or len(names) != len(set(names)):
+        raise argparse.ArgumentTypeError(f"invalid or duplicate binary names: {raw}")
+    return names
+
+
+def resolve_bin_dir(binaries: tuple[str, ...]) -> Path:
     explicit = os.environ.get("GAMJA_BIN_DIR")
     if explicit:
         bin_dir = Path(explicit).resolve()
@@ -65,12 +74,12 @@ def resolve_bin_dir() -> Path:
         target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
         bin_dir = (target / "debug").resolve()
     missing = [
-        name for name in REQUIRED_BINARIES
+        name for name in binaries
         if not (bin_dir / name).is_file() or not os.access(bin_dir / name, os.X_OK)
     ]
     if missing:
         raise SystemExit(
-            f"Build all {len(REQUIRED_BINARIES)} MSA binaries first (`mise run build`) or set GAMJA_BIN_DIR; "
+            f"Build the selected MSA binaries first (`mise run build`) or set GAMJA_BIN_DIR; "
             f"missing in {bin_dir}: {', '.join(missing)}"
         )
     return bin_dir
@@ -108,7 +117,7 @@ def check_controller_configs(bin_dir: Path):
     print("Compose controller configs: single-node + 3-node HA JSONs accepted by real gamja-controller")
 
 
-def check_service_env_config(bin_dir: Path, service_name: str, service_def: dict, label: str):
+def check_service_env_config(bin_dir: Path, binaries: tuple[str, ...], service_name: str, service_def: dict, label: str):
     binary_map = {
         "gamja-agent": "gamja-agent",
         "gamja-agent-1": "gamja-agent",
@@ -128,7 +137,7 @@ def check_service_env_config(bin_dir: Path, service_name: str, service_def: dict
         "gamja-id": "gamja-id",
     }
     binary_name = binary_map.get(service_name)
-    if not binary_name:
+    if binary_name not in binaries:
         return
     env = clean_gamja_env()
     for key, value in (service_def.get("environment") or {}).items():
@@ -505,10 +514,11 @@ def check_compose_host_port_overrides(compose: list[str]):
     print("Compose host-port overrides: HTTPS and TCP TLS host ports, public DNS and admin origin override cleanly")
 
 
-def check_docker(bin_dir: Path):
+def check_docker(bin_dir: Path, binaries: tuple[str, ...]):
     check_dockerfiles()
     check_component_manifest()
-    check_controller_configs(bin_dir)
+    if "gamja-controller" in binaries:
+        check_controller_configs(bin_dir)
 
     if (DOCKER_DIR / "proxy").exists():
         raise SystemExit("deploy/docker/proxy must remain physically deleted (#648 hard-cut)")
@@ -574,12 +584,12 @@ def check_docker(bin_dir: Path):
                     raise SystemExit(f"Compose {label}: '{svc_name}' must attach ONLY to gamja-internal, got {svc_nets}")
 
             # 3. Validate service config with the ACTUAL standalone MSA binary.
-            check_service_env_config(bin_dir, svc_name, svc, label)
+            check_service_env_config(bin_dir, binaries, svc_name, svc, label)
 
         check_compose_internal_ports(label, services)
         check_compose_agent_gateway_parity(label, services)
         check_edge_services(label, services)
-        check_edge_compose_argv(bin_dir, label, services)
+        check_edge_compose_argv(bin_dir, binaries, label, services)
         check_compose_seccomp(label, services)
 
         if label == "autopilot":
@@ -589,7 +599,7 @@ def check_docker(bin_dir: Path):
             if "GAMJA_AUTOPILOT_URL" in (services["gamja-console-user"].get("environment") or {}):
                 raise SystemExit("Compose autopilot: gamja-console-user must have no autopilot proxy")
 
-        print(f"Compose {label}: 2-Zone Edge topology & real MSA binary check-config verified ({len(services)} services)")
+        print(f"Compose {label}: 2-Zone Edge topology & selected MSA binary check-config verified ({len(services)} services)")
 
     check_compose_host_port_overrides(compose)
 
@@ -604,7 +614,7 @@ def render_helm_docs(*extra_args: str) -> list[dict]:
     return json.loads(subprocess.run(["ruby", "-e", ruby_yaml], input=rendered, text=True, capture_output=True, check=True).stdout)
 
 
-def check_helm_autopilot(bin_dir: Path):
+def check_helm_autopilot(bin_dir: Path, binaries: tuple[str, ...]):
     import tempfile
     # 1. Default opt-in check: autopilot.enabled=false (default) must NOT render autopilot resources.
     default_docs = render_helm_docs("--set", "networkPolicy.enabled=true")
@@ -651,18 +661,19 @@ def check_helm_autopilot(bin_dir: Path):
 
     # Validate autopilot.toml with real `gamja-autopilot check-config` (must pass in cluster mode and fail closed without [bootstrap]).
     enabled_cm = next(d["data"] for d in enabled_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
-    with tempfile.TemporaryDirectory(prefix="gamja-helm-ap-") as d:
-        cfg_path = Path(d) / "autopilot.toml"
-        cfg_path.write_text(enabled_cm["autopilot.toml"])
-        run([str(bin_dir / "gamja-autopilot"), "check-config", str(cfg_path)], environment=clean_gamja_env())
-        no_boot_path = Path(d) / "autopilot-no-boot.toml"
-        no_boot_path.write_text(enabled_cm["autopilot.toml"].split("[bootstrap]")[0])
-        no_boot = subprocess.run(
-            [str(bin_dir / "gamja-autopilot"), "check-config", str(no_boot_path)],
-            cwd=ROOT, env=clean_gamja_env(), text=True, capture_output=True,
-        )
-        if no_boot.returncode == 0:
-            raise SystemExit("gamja-autopilot check-config must fail closed without [bootstrap] cluster config")
+    if "gamja-autopilot" in binaries:
+        with tempfile.TemporaryDirectory(prefix="gamja-helm-ap-") as d:
+            cfg_path = Path(d) / "autopilot.toml"
+            cfg_path.write_text(enabled_cm["autopilot.toml"])
+            run([str(bin_dir / "gamja-autopilot"), "check-config", str(cfg_path)], environment=clean_gamja_env())
+            no_boot_path = Path(d) / "autopilot-no-boot.toml"
+            no_boot_path.write_text(enabled_cm["autopilot.toml"].split("[bootstrap]")[0])
+            no_boot = subprocess.run(
+                [str(bin_dir / "gamja-autopilot"), "check-config", str(no_boot_path)],
+                cwd=ROOT, env=clean_gamja_env(), text=True, capture_output=True,
+            )
+            if no_boot.returncode == 0:
+                raise SystemExit("gamja-autopilot check-config must fail closed without [bootstrap] cluster config")
 
     # Verify NetworkPolicy: ONLY gamja-autopilot gets 443/11434 LLM egress; gamja-console-{user,admin} have 0 external egress.
     for comp in ("console-user", "console-admin"):
@@ -691,10 +702,10 @@ def check_helm_autopilot(bin_dir: Path):
         )
         if bad.returncode == 0:
             raise SystemExit(f"Helm must reject {reason}")
-    print("Helm autopilot opt-in (default=false, enabled=true, check-config, 443/11434 egress isolation) verified.")
+    print("Helm autopilot opt-in (default=false, enabled=true, selected check-config, 443/11434 egress isolation) verified.")
 
 
-def check_helm_id_vault(bin_dir: Path):
+def check_helm_id_vault(bin_dir: Path, binaries: tuple[str, ...]):
     import tempfile
     default_docs = render_helm_docs("--set", "networkPolicy.enabled=true")
     default_names = {(d["kind"], d["metadata"]["name"]) for d in default_docs}
@@ -738,11 +749,12 @@ def check_helm_id_vault(bin_dir: Path):
     enabled_cm = next(d["data"] for d in enabled_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
     if "data_dir" in enabled_cm["id-vault.toml"]:
         raise SystemExit("Helm id-vault.toml must use cluster BootstrapConfig, never standalone data_dir")
-    with tempfile.TemporaryDirectory(prefix="gamja-helm-id-") as d:
-        cfg_path = Path(d) / "id-vault.toml"
-        cfg_path.write_text(enabled_cm["id-vault.toml"])
-        run([str(bin_dir / "gamja-id"), "check-config", str(cfg_path)], environment=clean_gamja_env())
-    print("Helm idVault opt-in (default=false, enabled=true, check-config, Ingress, NetworkPolicy 443/587/465) verified.")
+    if "gamja-id" in binaries:
+        with tempfile.TemporaryDirectory(prefix="gamja-helm-id-") as d:
+            cfg_path = Path(d) / "id-vault.toml"
+            cfg_path.write_text(enabled_cm["id-vault.toml"])
+            run([str(bin_dir / "gamja-id"), "check-config", str(cfg_path)], environment=clean_gamja_env())
+    print("Helm idVault opt-in (default=false, enabled=true, selected check-config, Ingress, NetworkPolicy 443/587/465) verified.")
 
 
 FUNCTION_BLOCKED_IPV4 = {
@@ -798,7 +810,7 @@ def check_function_public_blocks(rules: list[dict], expected: dict[str, set[str]
                 raise SystemExit(f"Helm gw-function-egress {cidr} must exclude {item}")
 
 
-def check_helm_function(bin_dir: Path):
+def check_helm_function(bin_dir: Path, binaries: tuple[str, ...]):
     import tempfile
     # 1. Default opt-in check: function.enabled=false must not render or mention gw-function anywhere.
     default_docs = render_helm_docs("--set", "networkPolicy.enabled=true", "--set", "observability.serviceMonitor.enabled=true")
@@ -857,10 +869,11 @@ def check_helm_function(bin_dir: Path):
     check_function_public_blocks(rules, {"0.0.0.0/0": FUNCTION_BLOCKED_IPV4})
 
     config = next(d["data"] for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
-    with tempfile.TemporaryDirectory(prefix="gamja-helm-function-") as d:
-        cfg_path = Path(d) / "gw-function.toml"
-        cfg_path.write_text(config["gw-function.toml"])
-        run([str(bin_dir / "gamja-gw-function"), "check-config", str(cfg_path)], environment=clean_gamja_env())
+    if "gamja-gw-function" in binaries:
+        with tempfile.TemporaryDirectory(prefix="gamja-helm-function-") as d:
+            cfg_path = Path(d) / "gw-function.toml"
+            cfg_path.write_text(config["gw-function.toml"])
+            run([str(bin_dir / "gamja-gw-function"), "check-config", str(cfg_path)], environment=clean_gamja_env())
 
     # 3. Egress variants: operator exclusions per IP family, allowlist replacement, no public egress.
     dual_stack = render_helm_docs(
@@ -919,16 +932,16 @@ def check_helm_function(bin_dir: Path):
     print(f"Helm function opt-in (default=false, check-config, strict gw-function-egress, {len(rejections)} rejections) verified.")
 
 
-def check_helm(bin_dir: Path):
+def check_helm(bin_dir: Path, binaries: tuple[str, ...]):
     if not shutil.which("helm") or not shutil.which("ruby"):
         raise SystemExit("Helm and Ruby's standard YAML parser are required for chart validation")
     environment = dict(os.environ, GAMJA_BIN_DIR=str(bin_dir))
-    output = run([sys.executable, str(ROOT / "deploy/helm/tests/check.py")], environment=environment)
+    output = run([sys.executable, str(ROOT / "deploy/helm/tests/check.py"), "--binaries", ",".join(binaries)], environment=environment)
     print(output.strip())
-    check_helm_autopilot(bin_dir)
-    check_helm_id_vault(bin_dir)
-    check_helm_function(bin_dir)
-    check_helm_edge_data(render_helm_docs, bin_dir)
+    check_helm_autopilot(bin_dir, binaries)
+    check_helm_id_vault(bin_dir, binaries)
+    check_helm_function(bin_dir, binaries)
+    check_helm_edge_data(render_helm_docs, bin_dir, binaries)
     rdb_docs = render_helm_docs("--set", "rdb.enabled=true", "--set", "rdb.pgwireTlsSecretName=gamja-pgwire-tls")
     rdb_config = next(d["data"]["gw-rdb.toml"] for d in rdb_docs
                       if d["kind"] == "ConfigMap" and "gw-rdb.toml" in d.get("data", {}))
@@ -936,16 +949,19 @@ def check_helm(bin_dir: Path):
         raise SystemExit("Helm gamja-gw-rdb pgwire must use only enrolled Edge mTLS")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("component", nargs="?", choices=("docker", "helm"))
-    component = parser.parse_args().component
-    bin_dir = resolve_bin_dir()
+    parser.add_argument("--binaries", type=parse_binaries, default=REQUIRED_BINARIES,
+                        help="Comma-separated MSA binaries (default: all; empty: render only)")
+    args = parser.parse_args(argv)
+    component, binaries = args.component, args.binaries
+    bin_dir = resolve_bin_dir(binaries)
     if component in (None, "helm"):
-        check_helm(bin_dir)
+        check_helm(bin_dir, binaries)
     if component in (None, "docker"):
-        check_docker(bin_dir)
-    print("All MSA render & binary check-config validations passed; image runtime and live CSI/Ingress remain untested.")
+        check_docker(bin_dir, binaries)
+    print(f"MSA render & selected check-config validations passed ({len(binaries)} binaries requested); image runtime and live CSI/Ingress remain untested.")
 
 
 if __name__ == "__main__":

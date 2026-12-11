@@ -223,39 +223,29 @@ METRICS_PACKAGE = "bench"
 METRICS_BINARY = "ci_metrics"
 METRICS_TEST_FILTER = f"package({METRICS_PACKAGE}) & binary({METRICS_BINARY})"
 
-# Executables from the single CI test graph staged for deploy.py and metrics.py.
-STAGED_BINARIES: tuple[str, ...] = (
-    "gamja",
-    "gamja-controller",
-    "gamja-agent",
-    "gamja-console-user",
-    "gamja-console-admin",
-    "gamja-autopilot",
-    "gamja-gw-s3",
-    "gamja-gw-nfs",
-    "gamja-gw-registry",
-    "gamja-gw-webdav",
-    "gamja-gw-function",
-    "gamja-gw-table",
-    "gamja-gw-sqs",
-    "gamja-gw-rdb",
-    "gamja-id",
-    "gamja-edge",
-    "gamja-csi",
-    "gamja-ci-metrics",
-)
+# The deployment manifest owns MSA binaries; the bench target is metrics-only.
+HOTPATH_BINARY = "gamja-ci-metrics"
+STAGED_BINARIES = (*affected.REQUIRED_BINARIES, HOTPATH_BINARY)
 
-# What each test job's shard archive carries beyond its own test binaries (and the non-test
-# binaries of their packages, which nextest adds itself), keyed by archive key (a package, or
-# METRICS_UNIT / DEPLOY_UNIT). ARCHIVE_INCLUDES are `target`-relative nextest `archive.include`
-# paths: the `gamja` MSA E2E tests spawn every MSA binary next to their own executable
-# (`sibling_bin`), and the deploy and metrics units read the CI_BINS_DIR copies. RUNTIME_FILES are workspace-relative
-# directories copied into the shard overlay: the dashboard tests read the UI dist at runtime.
+# The CLI's sibling executables come from the exact test-only spawn-edge table.
+# Fixed units share the selected staged binaries in CI_BINS_DIR, not the full MSA.
 ARCHIVE_INCLUDES: dict[str, tuple[str, ...]] = {
-    "gamja": tuple(f"{CI_TARGET_DIR.removeprefix('target/')}/{b}" for b in STAGED_BINARIES if b != "gamja-ci-metrics"),
+    **{
+        package: tuple(f"{CI_CARGO_PROFILE}/{binary}" for binary in binaries)
+        for package, binaries in affected.SPAWN_BINARIES.items()
+    },
     DEPLOY_UNIT: (CI_BINS_DIR.removeprefix("target/"),),
     METRICS_UNIT: (CI_BINS_DIR.removeprefix("target/"),),
 }
+
+
+def staged_binaries(scope: dict[str, Any]) -> tuple[str, ...]:
+    selected = set(scope["deploy_binaries"]) | set(scope["metrics_binaries"])
+    if scope["metrics_hotpath"]:
+        selected.add(HOTPATH_BINARY)
+    return tuple(sorted(selected))
+
+
 RUNTIME_FILES: dict[str, tuple[str, ...]] = {"dashboard": UI_DIST_DIRS}
 
 
@@ -360,17 +350,22 @@ def validate_staged_binary_targets(metadata: dict[str, Any]) -> list[str]:
         if "bin" in target["kind"]
     }
     errors = []
-    staged_owners = set()
     for binary in STAGED_BINARIES:
         owner = owners.get(binary)
         if owner is None:
             errors.append(f"staged binary {binary} has no Cargo binary target")
         else:
-            staged_owners.add(owner["name"])
+            expected = METRICS_PACKAGE if binary == HOTPATH_BINARY else affected.BINARY_PACKAGES[binary]
+            if owner["name"] != expected:
+                errors.append(f"staged binary {binary}: expected package {expected}, got {owner['name']}")
             if not any("test" in t["kind"] for t in owner["targets"]):
                 errors.append(f"staged binary {binary}: package {owner['name']} needs an integration-test target")
-    if staged_owners != set(affected.MSA_BIN_PACKAGES):
-        errors.append("staged binary package owners must match the spawn-edge table in affected.py")
+    for consumer, binaries in affected.SPAWN_BINARIES.items():
+        if consumer not in {pkg["name"] for pkg in metadata["packages"]}:
+            errors.append(f"unknown spawning test package {consumer}")
+        for binary in binaries:
+            if binary not in affected.BINARY_PACKAGES:
+                errors.append(f"spawn binary {binary} missing from deployment manifest")
     return errors
 
 
@@ -407,12 +402,14 @@ def load_timings(path: pathlib.Path = TIMINGS_PATH) -> dict[str, Any]:
 
 def scoped_timings(timings: dict[str, Any], scope: dict[str, Any]) -> dict[str, Any]:
     """Select only the units in the affected.py job output; never rederive scope."""
-    packages = scope["packages"]
+    packages = scope["test_packages"]
     fixed = scope["fixed_units"]
     return {
         **timings,
         "units": {p: timings["units"][p] for p in packages},
         "fixed_units": {u: timings["fixed_units"][u] for u in fixed},
+        "metrics_hotpath": scope["metrics_hotpath"],
+        "staged": bool(staged_binaries(scope)),
     }
 
 
@@ -483,7 +480,9 @@ def job_archive_mib(units: list[str], timings: dict[str, Any]) -> float:
     """Compressed MiB of the shard archive `units` ship in: each archive content key once
     (`archive_content_keys`), sized by the measured `archive_mib` manifest (unmeasured keys 0)."""
     sizes = timings["archive_mib"]
-    return sum(float(sizes.get(k, 0.0)) for k in archive_content_keys(units))
+    return sum(float(sizes.get(k, 0.0)) for k in archive_content_keys(
+        units, metrics_hotpath=timings.get("metrics_hotpath", True), staged=timings.get("staged", True),
+    ))
 
 
 def job_exec(units: list[str], timings: dict[str, Any]) -> float:
@@ -681,7 +680,7 @@ def binary_archive_key(binary_id: str, binary_name: str) -> str:
     return METRICS_UNIT if (package, binary_name) == (METRICS_PACKAGE, METRICS_BINARY) else package
 
 
-def archive_filterset(units: list[str]) -> str:
+def archive_filterset(units: list[str], *, metrics_hotpath: bool = True) -> str:
     """The nextest `archive -E` filterset of one test job: exactly the binaries its units run.
 
     Package units take their package minus the metrics binary (fast runs exclude it and
@@ -692,7 +691,7 @@ def archive_filterset(units: list[str]) -> str:
     parts: list[str] = []
     if packages:
         parts.append(f"({package_filter_expr(packages)}) - ({METRICS_TEST_FILTER})")
-    if METRICS_UNIT in units:
+    if METRICS_UNIT in units and metrics_hotpath:
         parts.append(f"({METRICS_TEST_FILTER})")
     return " | ".join(f"({p})" for p in parts) if parts else "none()"
 
@@ -702,12 +701,16 @@ def _shard_extras(units: list[str], table: dict[str, tuple[str, ...]]) -> list[s
     return sorted({path for key in keys for path in table.get(key, ())})
 
 
-def archive_content_keys(units: list[str]) -> list[str]:
+def archive_content_keys(units: list[str], *, metrics_hotpath: bool = True, staged: bool = True) -> list[str]:
     """What a job's shard archive holds, as `archive_mib` manifest keys: the binaries of each
     archive key its units run (a split package's once per shard) and each ARCHIVE_INCLUDES path
     once (`include:<path>`), even when several of its units need it."""
-    keys = sorted({unit_archive_key(u) for u in units} - {DEPLOY_UNIT})
-    return keys + [INCLUDE_KEY_PREFIX + p for p in _shard_extras(units, ARCHIVE_INCLUDES)]
+    keys = {unit_archive_key(u) for u in units} - {DEPLOY_UNIT}
+    if not metrics_hotpath:
+        keys.discard(METRICS_UNIT)
+    return sorted(keys) + [INCLUDE_KEY_PREFIX + p for p in shard_archive_spec(
+        units, metrics_hotpath=metrics_hotpath, staged=staged,
+    )["includes"]]
 
 
 def content_key_sizes(binaries: dict[str, Any], target_dir: pathlib.Path, size: Callable[[pathlib.Path], int]) -> dict[str, int]:
@@ -738,21 +741,24 @@ def path_bytes(path: pathlib.Path) -> int:
     return path.stat().st_size if path.is_file() else 0
 
 
-def shard_content_bytes(units: list[str], compressed: int, sizes: dict[str, int]) -> dict[str, int]:
+def shard_content_bytes(units: list[str], compressed: int, sizes: dict[str, int], *, metrics_hotpath: bool = True, staged: bool = True) -> dict[str, int]:
     """Attribute one shard archive's compressed bytes to its content keys by uncompressed share
     (files nextest adds beyond the keyed ones, e.g. build-script outputs, spread with it)."""
-    keys = archive_content_keys(units)
+    keys = archive_content_keys(units, metrics_hotpath=metrics_hotpath, staged=staged)
     total = sum(sizes.get(k, 0) for k in keys)
     if total <= 0:
         return {k: 0 for k in keys}
     return {k: round(compressed * sizes.get(k, 0) / total) for k in keys}
 
 
-def shard_archive_spec(units: list[str]) -> dict[str, Any]:
+def shard_archive_spec(units: list[str], *, metrics_hotpath: bool = True, staged: bool = True) -> dict[str, Any]:
     """Everything one test job's shard carries, derived from its plan units only."""
+    includes = _shard_extras(units, ARCHIVE_INCLUDES)
+    if not staged and CI_BINS_DIR.removeprefix("target/") in includes:
+        includes.remove(CI_BINS_DIR.removeprefix("target/"))
     return {
-        "filterset": archive_filterset(units),
-        "includes": _shard_extras(units, ARCHIVE_INCLUDES),
+        "filterset": archive_filterset(units, metrics_hotpath=metrics_hotpath),
+        "includes": includes,
         "runtime_files": _shard_extras(units, RUNTIME_FILES),
     }
 
@@ -763,19 +769,20 @@ def archive_tool_config(includes: list[str]) -> str:
     return f"[profile.default]\narchive.include = [\n{rows}]\n"
 
 
-def archive_owners(plan: dict[str, Any]) -> dict[str, list[int]]:
+def archive_owners(plan: dict[str, Any], *, metrics_hotpath: bool = True) -> dict[str, list[int]]:
     """Archive key -> the 1-based test jobs whose shard archive must hold its binaries: one job
     for a whole package or the metrics unit, the N distinct jobs of a `count:k/N` split."""
     owners: dict[str, list[int]] = {}
+    excluded = {DEPLOY_UNIT} if metrics_hotpath else {DEPLOY_UNIT, METRICS_UNIT}
     for job, units in enumerate(plan["assignments"], start=1):
-        for key in sorted({unit_archive_key(u) for u in units} - {DEPLOY_UNIT}):
+        for key in sorted({unit_archive_key(u) for u in units} - excluded):
             owners.setdefault(key, []).append(job)
     return owners
 
 
 def archive_partition_errors(
     plan: dict[str, Any], built: dict[str, str], archived: list[set[str]],
-    *, build_only: set[str] | frozenset[str] = frozenset(),
+    *, build_only: set[str] | frozenset[str] = frozenset(), metrics_hotpath: bool = True,
 ) -> list[str]:
     """Prove the shard archives partition the built test binaries along `plan`.
 
@@ -788,7 +795,7 @@ def archive_partition_errors(
     errors: list[str] = []
     if len(archived) != len(plan["assignments"]):
         errors.append(f"{len(archived)} shard archives for {len(plan['assignments'])} test jobs")
-    owners = archive_owners(plan)
+    owners = archive_owners(plan, metrics_hotpath=metrics_hotpath)
     for binary_id in sorted(built):
         key = binary_archive_key(binary_id, built[binary_id])
         expected = owners.get(key, [])
@@ -1083,6 +1090,16 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         errors.append(f"ci.yml `test` matrix must be `job: [1..{TEST_JOBS}]`")
     if "scripts/ci/pipeline.py run-job" not in test:
         errors.append("ci.yml `test` must run `scripts/ci/pipeline.py run-job`")
+    baseline_step = test.find("- id: restore-metrics-baseline")
+    run_step = test.find("scripts/ci/pipeline.py run-job")
+    if not (0 <= baseline_step < run_step) or not all(token in test[baseline_step:run_step] for token in (
+        "actions/cache/restore@", "steps.plan.outputs.has_metrics == 'true'",
+        "github.event_name == 'pull_request'", "ci-metrics-baseline-",
+    )):
+        errors.append("ci.yml must restore the main metrics baseline before run-job on metrics PR shards")
+    if '--metrics-baseline "$RUNNER_TEMP/metrics-baseline/metrics-baseline.json"' not in test:
+        errors.append("ci.yml run-job must receive the restored metrics baseline path")
+
     if counts.get("test") != TEST_JOBS:
         errors.append(f"ci.yml `test` must expand to exactly {TEST_JOBS} checks")
     if not re.search(r"^    needs:\s*\[build\]\s*$", test, re.MULTILINE):
@@ -1622,7 +1639,11 @@ def built_binaries(list_json: pathlib.Path) -> dict[str, str]:
     return {bid: meta["binary-name"] for bid, meta in data["rust-binaries"].items()}
 
 
-def stage_binaries(workspace: pathlib.Path, binaries_json: pathlib.Path) -> list[str]:
+def stage_binaries(
+    workspace: pathlib.Path, binaries_json: pathlib.Path, binaries: tuple[str, ...],
+    spawned: tuple[str, ...],
+) -> list[str]:
+    """Prove every required executable comes from this graph, and stage only fixed-unit inputs."""
     data = json.loads(binaries_json.read_text(encoding="utf-8"))
     produced = {
         b["path"]
@@ -1631,7 +1652,7 @@ def stage_binaries(workspace: pathlib.Path, binaries_json: pathlib.Path) -> list
     }
     build_dir = workspace / CI_TARGET_DIR
     missing = [
-        b for b in STAGED_BINARIES
+        b for b in sorted(set(binaries) | set(spawned))
         if f"{CI_TARGET_DIR.removeprefix('target/')}/{b}" not in produced
         or not (build_dir / b).is_file() or not os.access(build_dir / b, os.X_OK)
     ]
@@ -1639,8 +1660,9 @@ def stage_binaries(workspace: pathlib.Path, binaries_json: pathlib.Path) -> list
         return missing
     staged = workspace / CI_BINS_DIR
     shutil.rmtree(staged, ignore_errors=True)
-    staged.mkdir(parents=True)
-    for b in STAGED_BINARIES:
+    if binaries:
+        staged.mkdir(parents=True)
+    for b in binaries:
         shutil.copy2(build_dir / b, staged / b)
     return []
 
@@ -1655,16 +1677,22 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     scope = json.loads(args.scope)
     timings = scoped_timings(load_timings(pathlib.Path(args.timings)), scope)
     plan = plan_test_jobs(timings)
-    packages = set(scope["packages"])
+    packages = set(scope["test_packages"])
     build_packages = set(scope["build_packages"])
     build_only = build_packages - packages
-    if METRICS_UNIT not in scope["fixed_units"]:
+    hotpath = scope["metrics_hotpath"]
+    staged = staged_binaries(scope)
+    spawned = tuple(sorted({
+        binary for pkg in packages for binary in affected.SPAWN_BINARIES.get(pkg, ())
+    }))
+    if not hotpath:
         build_only.add(METRICS_UNIT)
     errors = verify_partitions(plan, packages, timings, max_spread=1.0, fixed_units=set(scope["fixed_units"]))
     if packages - build_packages:
         errors.append("affected test packages missing from build scope: " + ", ".join(sorted(packages - build_packages)))
     if errors:
         raise SystemExit("invalid affected plan: " + "; ".join(errors))
+    print(f"build_packages={json.dumps(sorted(build_packages))}", flush=True)
     active_jobs = [j for j, units in enumerate(plan["assignments"], 1) if units]
     gh_output = os.environ.get("GITHUB_OUTPUT")
     if gh_output:
@@ -1675,7 +1703,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     work = workspace / "target" / "ci-archive"
     work.mkdir(parents=True, exist_ok=True)
     binaries_json = work / "binaries.json"
-    specs = [shard_archive_spec(units) for units in plan["assignments"]]
+    specs = [shard_archive_spec(units, metrics_hotpath=hotpath, staged=bool(staged)) for units in plan["assignments"]]
     archives = [workspace / shard_stage_dir(j) / ARCHIVE_FILE for j in range(1, TEST_JOBS + 1)]
     failed: list[str] = []
     proof: list[str] = []
@@ -1689,26 +1717,27 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     def archive_shard(job: int) -> int:
         spec, archive = specs[job - 1], archives[job - 1]
         archive.parent.mkdir(parents=True, exist_ok=True)
-        tool_cfg = work / f"archive-include-{job}.toml"
-        tool_cfg.write_text(archive_tool_config(spec["includes"]), encoding="utf-8")
-        rc = runner.phase(
-            f"archive test ({job})",
-            ["cargo", "nextest", "archive", *graph,
-             "--tool-config-file", f"{ARCHIVE_TOOL}:{tool_cfg}", "-E", spec["filterset"],
-             "--archive-file", str(archive), *ARCHIVE_ZSTD_ARGS],
-            env=env,
-            cwd=str(workspace),
-            forbid_compile=True,
-        )
-        if rc != 0:
-            return rc
+        if build_packages:
+            tool_cfg = work / f"archive-include-{job}.toml"
+            tool_cfg.write_text(archive_tool_config(spec["includes"]), encoding="utf-8")
+            rc = runner.phase(
+                f"archive test ({job})",
+                ["cargo", "nextest", "archive", *graph,
+                 "--tool-config-file", f"{ARCHIVE_TOOL}:{tool_cfg}", "-E", spec["filterset"],
+                 "--archive-file", str(archive), *ARCHIVE_ZSTD_ARGS],
+                env=env,
+                cwd=str(workspace),
+                forbid_compile=True,
+            )
+            if rc != 0:
+                return rc
         overlay = workspace / shard_stage_dir(job)
-        (overlay / PLAN_FILE).write_text(json.dumps({"job": job, **plan}, indent=2) + "\n", encoding="utf-8")
+        (overlay / PLAN_FILE).write_text(json.dumps({"job": job, "scope": scope, **plan}, indent=2) + "\n", encoding="utf-8")
         for rel in spec["runtime_files"]:
             shutil.copytree(workspace / rel, overlay / rel)
         return 0
 
-    if active_jobs:
+    if active_jobs and build_packages:
         if runner.phase(
             "build tests",
             ["cargo", "nextest", "list", *graph, "--list-type", "binaries-only", "--message-format", "json"],
@@ -1717,20 +1746,20 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
             stdout_path=str(binaries_json),
         ) != 0:
             failed.append("build tests")
-        elif scope["fixed_units"]:
-            missing = stage_binaries(workspace, binaries_json)
+        elif staged or spawned:
+            missing = stage_binaries(workspace, binaries_json, staged, spawned)
             if missing:
                 print(f"Missing staged binaries from CI test graph: {', '.join(missing)}", file=sys.stderr)
                 failed.append("missing staged binaries: " + ", ".join(missing))
     if active_jobs and not failed:
         results = run_parallel([(f"archive test ({j})", lambda j=j: archive_shard(j)) for j in active_jobs])
         failed.extend(sorted(name for name, rc in results.items() if rc != 0))
-    if active_jobs and not failed:
+    if active_jobs and build_packages and not failed:
         try:
             proof = archive_partition_errors(
                 plan, built_binaries(binaries_json),
                 [archived_binaries(a) if j in active_jobs else set() for j, a in enumerate(archives, 1)],
-                build_only=build_only,
+                build_only=build_only, metrics_hotpath=hotpath,
             )
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             proof = [f"cannot read the built or archived binary lists: {exc}"]
@@ -1742,15 +1771,19 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     shard_bytes = [a.stat().st_size if a.is_file() else 0 for a in archives]
     # What each shard's bytes are made of, for `measure` to refresh the `archive_mib` manifest.
     content: list[dict[str, int]] = []
-    if active_jobs and not failed:
+    if active_jobs and build_packages and not failed:
         try:
             sizes = content_key_sizes(json.loads(binaries_json.read_text(encoding="utf-8")), workspace / "target", path_bytes)
-            content = [shard_content_bytes(units, b, sizes) for units, b in zip(plan["assignments"], shard_bytes)]
+            content = [
+                shard_content_bytes(units, b, sizes, metrics_hotpath=hotpath, staged=bool(staged))
+                for units, b in zip(plan["assignments"], shard_bytes)
+            ]
         except (OSError, ValueError, KeyError) as exc:
             print(f"ARCHIVE CONTENT SIZES FAILED: {exc}", file=sys.stderr)
             failed.append("archive content sizes")
     report = {
         "job": "build",
+        "build_packages": sorted(build_packages),
         "units": [f"archive test ({j})" for j in active_jobs],
         "runner_cpus": cpus,
         "wall_secs": round(time.monotonic() - t0, 1),
@@ -1776,6 +1809,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
 def cmd_run_job(args: argparse.Namespace) -> int:
     workspace = pathlib.Path(args.workspace).resolve()
     plan = load_shard_plan(workspace / PLAN_FILE, args.job)
+    scope = plan["scope"]
     units = plan["assignments"][args.job - 1]
     if not units:
         print(f"test ({args.job}): not in scope")
@@ -1801,7 +1835,7 @@ def cmd_run_job(args: argparse.Namespace) -> int:
     failed: list[str] = []
 
     archive = workspace / ARCHIVE_FILE
-    if runner.phase("archive extract", ["tar", "--zstd", "-xf", str(archive), "-C", str(workspace)], env=base_env) != 0:
+    if scope["build_packages"] and runner.phase("archive extract", ["tar", "--zstd", "-xf", str(archive), "-C", str(workspace)], env=base_env) != 0:
         failed.append("archive extract")
     reuse = archive_reuse_args(workspace)
 
@@ -1886,9 +1920,9 @@ def cmd_run_job(args: argparse.Namespace) -> int:
         env = {**base_env, "GAMJA_BIN_DIR": str(bin_dir)}
         for name, cmd in (
             ("run.sh --help", ["bash", "scripts/ci/run.sh", "--help"]),
-            ("ci unittests", ["python3", "-m", "unittest", "scripts/ci/test_affected.py", "scripts/ci/test_metrics.py", "scripts/ci/test_pipeline.py"]),
+            ("ci unittests", ["python3", "-m", "unittest", "scripts/ci/test_affected.py", "scripts/ci/test_pipeline.py"]),
             ("seccomp check", ["python3", "scripts/ci/seccomp_profile.py", "--check"]),
-            ("deploy render", ["python3", "scripts/ci/deploy.py"]),
+            ("deploy render", ["python3", "scripts/ci/deploy.py", "--binaries", ",".join(scope["deploy_binaries"])]),
         ):
             rc = runner.phase(f"deploy: {name}", cmd, env=env)
             if rc != 0:
@@ -1907,27 +1941,34 @@ def cmd_run_job(args: argparse.Namespace) -> int:
 
     # The metrics tail runs alone: ci_metrics asserts wall-clock bounds.
     if METRICS_UNIT in units and "archive extract" not in failed:
-        hotpath = temp / "hotpath-metrics.json"
-        rc = runner.phase("metrics: hotpath", [str(bin_dir / "gamja-ci-metrics"), "--json-out", str(hotpath)], env=base_env)
+        rc = runner.phase(
+            "metrics: ci unittests", ["python3", "-m", "unittest", "scripts/ci/test_metrics.py"], env=base_env,
+        )
+        collect_args = [
+            "python3", "scripts/ci/metrics.py", "collect", "--bin-dir", str(bin_dir),
+            "--binaries", ",".join(scope["metrics_binaries"]),
+            "--cargo-lock", "Cargo.lock", "--commit", os.environ.get("GITHUB_SHA", "local"),
+            "--out", str(temp / "metrics-current.json"),
+        ]
+        if args.metrics_baseline:
+            collect_args += ["--baseline", args.metrics_baseline]
+        if rc == 0 and scope["metrics_hotpath"]:
+            hotpath = temp / "hotpath-metrics.json"
+            collect_args += ["--hotpath", str(hotpath)]
+            rc = runner.phase("metrics: hotpath", [str(bin_dir / HOTPATH_BINARY), "--json-out", str(hotpath)], env=base_env)
+            if rc == 0:
+                rc = runner.phase(
+                    "metrics: ci_metrics tests",
+                    ["cargo-nextest", "nextest", "run", "--config-file", cfg, "--profile", "fast", *reuse,
+                     "--test-threads", str(cpus), "--no-fail-fast", "-E", metrics_filter_expr()],
+                    env=base_env,
+                    cwd=str(workspace),
+                )
+                junit = workspace / "target" / "nextest" / "fast" / "junit.xml"
+                if junit.is_file():
+                    shutil.copy2(junit, temp / "junit-metrics.xml")
         if rc == 0:
-            rc = runner.phase(
-                "metrics: ci_metrics tests",
-                ["cargo-nextest", "nextest", "run", "--config-file", cfg, "--profile", "fast", *reuse,
-                 "--test-threads", str(cpus), "--no-fail-fast", "-E", metrics_filter_expr()],
-                env=base_env,
-                cwd=str(workspace),
-            )
-            junit = workspace / "target" / "nextest" / "fast" / "junit.xml"
-            if junit.is_file():
-                shutil.copy2(junit, temp / "junit-metrics.xml")
-        if rc == 0:
-            rc = runner.phase(
-                "metrics: collect",
-                ["python3", "scripts/ci/metrics.py", "collect", "--hotpath", str(hotpath), "--bin-dir", str(bin_dir),
-                 "--cargo-lock", "Cargo.lock", "--commit", os.environ.get("GITHUB_SHA", "local"),
-                 "--out", str(temp / "metrics-current.json")],
-                env=base_env,
-            )
+            rc = runner.phase("metrics: collect", collect_args, env=base_env)
         if rc != 0:
             failed.append("metrics")
 
@@ -2119,9 +2160,12 @@ def measure_timings(
         m = _BUILD_REPORT_DIR.match(path.parent.name)
         builds[m.group(1) if m else path.parent.name] = json.loads(path.read_text(encoding="utf-8"))
     archive_mib: dict[str, float] = {}
+    include_keys = {INCLUDE_KEY_PREFIX + path for paths in ARCHIVE_INCLUDES.values() for path in paths}
     for build in builds.values():
         for content in build.get("shard_content_bytes", []):
             for key, size in content.items():
+                if key.startswith(INCLUDE_KEY_PREFIX) and key not in include_keys:
+                    continue
                 archive_mib[key] = max(archive_mib.get(key, 0.0), size / MIB)
     archive_secs, archive_total_mib = 0.0, 0.0
     for blocks in log_jobs:
@@ -2241,6 +2285,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rj.add_argument("--workspace", required=True)
     p_rj.add_argument("--temp-dir", required=True)
     p_rj.add_argument("--report-out", required=True)
+    p_rj.add_argument("--metrics-baseline", help="Restored main metrics snapshot (missing is allowed)")
     p_rj.add_argument("--config-file", default=".config/nextest.toml")
     p_rj.set_defaults(func=cmd_run_job)
 

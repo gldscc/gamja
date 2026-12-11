@@ -132,7 +132,7 @@ def check_edge_data_only_ingress(by_id: dict, component: str, port: int):
         raise SystemExit(f"Helm {component}-from-edge-data must admit only TCP {port}, got {ports}")
 
 
-def check_helm_edge_data(render_helm_docs, bin_dir: Path):
+def check_helm_edge_data(render_helm_docs, bin_dir: Path, binaries: tuple[str, ...]):
     """#646: API ingress hosts reach the cluster-mTLS gateways only through gamja-edge-data."""
     hosts = {
         "tableHost": ("table", "table.gamja.example.invalid", "gw-table"),
@@ -177,11 +177,11 @@ def check_helm_edge_data(render_helm_docs, bin_dir: Path):
     for name in ("console.toml", "gw-s3.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml"):
         if "trusted_proxy" in gateway_cm.get(name, ""):
             raise SystemExit(f"Helm {name} must not trust proxy CIDRs (forwarded headers come only from PeerRole::Edge)")
-    check_helm_control_paths(rules, bin_dir)
+    check_helm_control_paths(rules, bin_dir, binaries)
     public_pods = set(by_id[("NetworkPolicy", "test-gamja-public-http")]["spec"]["podSelector"]["matchExpressions"][0]["values"])
     if public_pods != {"edge-data", "edge-control"}:
         raise SystemExit(f"Helm public-http NetworkPolicy must select only the two Edge roles, got {sorted(public_pods)}")
-    check_helm_edge_argv(bin_dir, docs)
+    check_helm_edge_argv(bin_dir, binaries, docs)
     mtls_np = by_id.get(("NetworkPolicy", "test-gamja-cluster-mtls-gateways"))
     if mtls_np is None or mtls_np["spec"]["ingress"] != []:
         raise SystemExit(f"Helm cluster-mtls-gateways without metrics must default-deny ingress, got {mtls_np}")
@@ -206,10 +206,10 @@ def check_helm_edge_data(render_helm_docs, bin_dir: Path):
     if no_ing_mtls["spec"]["ingress"] != expected_metrics:
         raise SystemExit(f"Helm cluster-mtls-gateways with metricsCIDRs must allow only 9090, got {no_ing_mtls['spec']['ingress']}")
     print("Helm edge ingress routing (5 hosts -> edge-data, admin host + control-paths -> edge-control, "
-          "mTLS upstreams, no gateway CIDR trust, real-binary argv for both roles) verified.")
+          "mTLS upstreams, no gateway CIDR trust, selected real-binary argv for both roles) verified.")
 
 
-def check_helm_control_paths(rules: dict, bin_dir: Path):
+def check_helm_control_paths(rules: dict, bin_dir: Path, binaries: tuple[str, ...]):
     """#647: the data host sends exactly `gamja-edge control-paths` to edge-control (`under` ->
     Prefix, `exact` -> Exact; exclusions as Exact edge-data paths) and everything else to edge-data;
     the admin host goes wholly to edge-control."""
@@ -221,6 +221,10 @@ def check_helm_control_paths(rules: dict, bin_dir: Path):
     got = {(p["path"], p["pathType"], p["backend"]["service"]["name"])
            for p in rules["gamja.example.invalid"]["http"]["paths"]}
     want = {("/", "Prefix", data_be)}
+    if not want <= got:
+        raise SystemExit(f"Helm Ingress data host missing catch-all route to {data_be}")
+    if "gamja-edge" not in binaries:
+        return
     for verb, kind, path in control_path_rules(bin_dir):
         if verb == "exclude":
             want.add((path, "Exact", data_be))
@@ -232,7 +236,7 @@ def check_helm_control_paths(rules: dict, bin_dir: Path):
             f"missing={sorted(want - got)} extra={sorted(got - want)}")
 
 
-def check_edge_argv(bin_dir: Path, label: str, argv: list, env: dict, config: str | None = None):
+def check_edge_argv(bin_dir: Path, binaries: tuple[str, ...], label: str, argv: list, env: dict, config: str | None = None):
     """Parse a deployed gamja-edge argv with the real binary, `serve` swapped for `check-config`.
 
     A static match is not enough: the #646 smoke crash-looped on a correct `serve --role data`
@@ -241,11 +245,13 @@ def check_edge_argv(bin_dir: Path, label: str, argv: list, env: dict, config: st
     if not argv or argv[0] != "serve" or "--role" not in argv:
         raise SystemExit(f"{label}: gamja-edge argv must be `serve --role <control|data> [config]`, got {argv}")
     args = list(argv[1:])
+    path = next((a for a in args if a.endswith(".toml")), None)
+    if config is not None and path is None:
+        raise SystemExit(f"{label}: gamja-edge argv must pass its mounted config path, got {argv}")
+    if "gamja-edge" not in binaries:
+        return
     tmp = None
     if config is not None:
-        path = next((a for a in args if a.endswith(".toml")), None)
-        if path is None:
-            raise SystemExit(f"{label}: gamja-edge argv must pass its mounted config path, got {argv}")
         tmp = tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False)
         tmp.write(config)
         tmp.close()
@@ -268,7 +274,7 @@ def dockerfile_cmd(path: Path) -> list:
     return json.loads(lines[0][len("CMD "):])
 
 
-def check_edge_compose_argv(bin_dir: Path, label: str, services: dict):
+def check_edge_compose_argv(bin_dir: Path, binaries: tuple[str, ...], label: str, services: dict):
     """Every Compose gamja-edge container (command or image CMD) must parse with the real binary."""
     for name, svc in services.items():
         if "gamja-edge" not in str(svc.get("image", "")):
@@ -278,10 +284,10 @@ def check_edge_compose_argv(bin_dir: Path, label: str, services: dict):
             raise SystemExit(f"Compose {label}: {name} must keep the {EDGE_BIN} entrypoint, got {entrypoint}")
         argv = svc.get("command") or dockerfile_cmd(EDGE_DOCKERFILE)
         env = {k: str(v) for k, v in (svc.get("environment") or {}).items() if v is not None}
-        check_edge_argv(bin_dir, f"Compose {label} {name}", argv, env)
+        check_edge_argv(bin_dir, binaries, f"Compose {label} {name}", argv, env)
 
 
-def check_helm_edge_argv(bin_dir: Path, docs: list):
+def check_helm_edge_argv(bin_dir: Path, binaries: tuple[str, ...], docs: list):
     """Both Helm gamja-edge container argvs must parse with the real binary against their rendered ConfigMaps."""
     by_id = {(d["kind"], d["metadata"]["name"]): d for d in docs}
     for role in ("data", "control"):
@@ -293,4 +299,4 @@ def check_helm_edge_argv(bin_dir: Path, docs: list):
         if container["args"][:3] != ["serve", "--role", role]:
             raise SystemExit(f"Helm {name} must run `serve --role {role}`, got {container['args']}")
         config = by_id[("ConfigMap", f"test-gamja-{name}")]["data"][f"{name}.toml"]
-        check_edge_argv(bin_dir, f"Helm {name}", container["args"], {}, config=config)
+        check_edge_argv(bin_dir, binaries, f"Helm {name}", container["args"], {}, config=config)

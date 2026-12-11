@@ -14,6 +14,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from deploy import MANIFEST, REQUIRED_BINARIES
+
 ROOT = Path(__file__).resolve().parents[2]
 # Workspace-wide inputs: a change to any of them selects every workspace crate (local loops and
 # the CI scope alike), because each one can change how every crate compiles or lints.
@@ -32,7 +34,6 @@ WORKSPACE_TRIGGER_FILES = frozenset({
     "scripts/ci/pipeline.py",
     "scripts/ci/timings.json",
     "scripts/ci/run.sh",
-    "scripts/ci/deploy.py",
     "scripts/ci/seccomp_profile.py",
     "scripts/ci/smoke_edge.sh",
 })
@@ -42,19 +43,21 @@ CONSOLE_PACKAGE = "gamja-console"
 # Compose, Helm, and deploy unit render/check-config inputs.
 CI_WORKSPACE_TRIGGER_PREFIXES = ("deploy/",)
 CONSOLE_AUDIT_SCRIPT = "scripts/ci/console_binary_audit.sh"
-# Reverse spawn edges: a change to an MSA package (including through Cargo's
-# reverse closure) selects its process-spawning consumers. The inverse of this
-# same table supplies the extra packages to compile when a consumer is selected.
-# The metrics unit measures the staged binaries, including its own bench binary.
-MSA_BIN_PACKAGES = {
-    pkg: ("gamja", "deploy", "metrics") for pkg in (
-        "gamja-controller", "gamja-agent", "gamja-console", "gamja-autopilot",
-        "gamja-gw-s3", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-webdav",
-        "gamja-gw-table", "gamja-gw-sqs", "gamja-gw-function", "gamja-gw-rdb",
-        "gamja-id", "gamja-edge", "gamja-csi", "gamja",
-    )
-} | {"bench": ("metrics",)}
-FIXED_CONSUMERS = frozenset({"deploy", "metrics"})
+# Test-only process edges, in the direction consumer -> executable names.
+# The guard in test_affected.py proves this table against the actual test sources.
+SPAWN_BINARIES = {
+    "gamja": (
+        "gamja", "gamja-agent", "gamja-console-admin", "gamja-console-user",
+        "gamja-controller", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-s3",
+        "gamja-gw-table", "gamja-gw-webdav", "gamja-id",
+    ),
+}
+BINARY_PACKAGES = {c["binary"]: c["package"] for c in MANIFEST["components"]}
+FIXED_UNIT_INPUTS = {
+    "deploy": frozenset({"scripts/ci/deploy.py", "scripts/ci/deploy_edge.py"}),
+    # deploy.py also owns the manifest and CLI selection parser used by metrics.
+    "metrics": frozenset({"scripts/ci/metrics.py", "scripts/ci/test_metrics.py", "scripts/ci/deploy.py"}),
+}
 # Non-Rust inputs with a known owner. All other unowned CI paths select full scope.
 NON_RUST_PACKAGE_INPUTS = {"docs/openapi/gamja-console.yaml": CONSOLE_PACKAGE}
 # Non-Rust prefix inputs owned by a non-Rust gate rather than their enclosing Cargo package.
@@ -76,6 +79,7 @@ def is_non_rust_input(path: str) -> bool:
     return (
         path in NON_RUST_PACKAGE_INPUTS
         or any(path.startswith(prefix) for prefix in NON_RUST_GATE_PREFIX_INPUTS)
+        or any(path in paths for paths in FIXED_UNIT_INPUTS.values())
         or path == CONSOLE_AUDIT_SCRIPT
         or path in DOC_FILES
         or (path.startswith(("docs/", "apps/website/")) and path.endswith((".md", ".mdx")))
@@ -83,7 +87,17 @@ def is_non_rust_input(path: str) -> bool:
 
 
 def spawn_build_packages(consumers: set[str]) -> set[str]:
-    return {pkg for pkg, edges in MSA_BIN_PACKAGES.items() if consumers.intersection(edges)}
+    return {
+        BINARY_PACKAGES[binary]
+        for consumer in consumers for binary in SPAWN_BINARIES.get(consumer, ())
+    }
+
+
+def spawn_test_packages(packages: set[str]) -> set[str]:
+    return {
+        consumer for consumer in SPAWN_BINARIES
+        if spawn_build_packages({consumer}) & packages
+    }
 
 
 def run_capture(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -206,12 +220,6 @@ def compute_affected(
             if dep_name in pkg_by_name and dep_name != src:
                 rev_deps[dep_name].add(src)
 
-    # Cargo does not know about processes spawned by tests. Treat the declared
-    # package-to-package spawn edges like dev dependencies for reverse closure.
-    for pkg, consumers in MSA_BIN_PACKAGES.items():
-        if pkg in rev_deps:
-            rev_deps[pkg].update(c for c in consumers if c in pkg_by_name and c != pkg)
-
     affected: set[str] = set(direct)
     queue: deque[str] = deque(sorted(direct))
     while queue:
@@ -239,19 +247,32 @@ def ci_scope(changed_files: list[str], metadata: dict, *, full: bool = False) ->
     gates = {gate for gate, _ in gate_hits}
     runtime_test_packages = {pkg for _, pkgs in gate_hits for pkg in pkgs if pkg in all_set}
     packages = rust_packages | runtime_test_packages
-    fixed = set(FIXED_CONSUMERS) if full else {
-        c for pkg in rust_packages for c in MSA_BIN_PACKAGES.get(pkg, ()) if c in FIXED_CONSUMERS
+    test_packages = packages | (spawn_test_packages(rust_packages) & all_set)
+    binaries = [
+        binary for binary in REQUIRED_BINARIES
+        if full or BINARY_PACKAGES[binary] in rust_packages
+    ]
+    hotpath = full or "bench" in rust_packages
+    fixed = {
+        unit for unit, paths in FIXED_UNIT_INPUTS.items()
+        if full or binaries or paths.intersection(changed_files)
     }
-    build = packages | spawn_build_packages(rust_packages | fixed)
+    if hotpath:
+        fixed.add("metrics")
+    build = test_packages | spawn_build_packages(test_packages) | {BINARY_PACKAGES[b] for b in binaries}
     console = full or CONSOLE_PACKAGE in rust_packages or CONSOLE_AUDIT_SCRIPT in changed_files
     smoke = full or any(p.startswith(SMOKE_PREFIXES) or p == "scripts/ci/smoke_edge.sh" for p in changed_files)
     lint = full or bool(rust_packages) or console or smoke
     return {
         "full": full,
         "packages": sorted(packages),
+        "test_packages": sorted(test_packages),
         "clippy_packages": sorted(rust_packages),
         "build_packages": sorted(build & all_set),
         "fixed_units": sorted(fixed),
+        "deploy_binaries": sorted(binaries),
+        "metrics_binaries": sorted(binaries),
+        "metrics_hotpath": hotpath,
         "lint": lint,
         "console": console,
         "web": full or "dashboard" in rust_packages or "web" in gates,
@@ -262,15 +283,15 @@ def ci_scope(changed_files: list[str], metadata: dict, *, full: bool = False) ->
 def format_ci_scope(scope: dict[str, object]) -> list[str]:
     """Serialize the sole scope for GitHub job outputs, plus gates for individual steps."""
     packages = scope["packages"]
-    clippy_packages = scope.get("clippy_packages", packages)
+    clippy_packages = scope["clippy_packages"]
     clippy = "--workspace" if scope["full"] else " ".join(f"-p {name}" for name in clippy_packages)
-    active = bool(packages or scope["console"] or scope["smoke"] or scope["web"])
+    active = bool(packages or scope["fixed_units"] or scope["console"] or scope["smoke"] or scope["web"])
     return [
         f"scope={json.dumps(scope, separators=(',', ':'))}",
         f"clippy_scope={clippy}",
         f"active={str(active).lower()}",
         f"lint={str(scope['lint']).lower()}",
-        f"build={str(bool(scope['build_packages'])).lower()}",
+        f"build={str(bool(scope['build_packages'] or scope['fixed_units'])).lower()}",
         f"metrics={str('metrics' in scope['fixed_units']).lower()}",
         *(f"{key}={str(scope[key]).lower()}" for key in ("console", "web", "smoke")),
     ]
@@ -384,8 +405,14 @@ def main() -> int:
         ])
 
     if args.mode == "test":
-        if workspace_fallback or "gamja" in affected:
-            build_flags = [flag for pkg in sorted(spawn_build_packages({"gamja"})) for flag in ("-p", pkg)]
+        test_packages = set(affected)
+        if not args.changed_only:
+            test_packages |= spawn_test_packages(test_packages)
+        if not workspace_fallback:
+            pkg_flags = [flag for pkg in sorted(test_packages) for flag in ("-p", pkg)]
+        spawned = spawn_build_packages(test_packages)
+        if spawned:
+            build_flags = [flag for pkg in sorted(spawned) for flag in ("-p", pkg)]
             rc = run_passthrough(["cargo", "build", "--locked", *build_flags])
             if rc != 0:
                 return rc
