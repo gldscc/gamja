@@ -554,7 +554,7 @@ async fn capped_runtime_accepts_the_boundary_and_rejects_one_more_byte_on_create
         Some(json!({"Input": "y".repeat(limit)})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(status, StatusCode::ACCEPTED, "{saved}");
 
     let mapping = service
         .metadata()
