@@ -28,18 +28,23 @@ pub(crate) enum Kind {
     Credential,
     DavCredential,
     Flow,
+    StaticKey,
 }
 
 impl Kind {
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::Session,
         Self::Credential,
         Self::DavCredential,
         Self::Flow,
+        Self::StaticKey,
     ];
 
     pub(crate) fn ttl_prefix(self) -> Option<&'static str> {
-        Some(self.stripe_tag())
+        match self {
+            Self::StaticKey => None,
+            _ => Some(self.stripe_tag()),
+        }
     }
 
     pub(crate) fn stripe_tag(self) -> &'static str {
@@ -48,6 +53,7 @@ impl Kind {
             Kind::Flow => "flow",
             Kind::Credential => "credential",
             Kind::DavCredential => "davcredential",
+            Kind::StaticKey => "static",
         }
     }
 
@@ -57,6 +63,7 @@ impl Kind {
             Kind::Credential => 1,
             Kind::DavCredential => 2,
             Kind::Flow => 3,
+            Kind::StaticKey => 4,
         }
     }
 
@@ -65,6 +72,7 @@ impl Kind {
             Kind::Session => limits.max_sessions,
             Kind::Credential | Kind::DavCredential => limits.max_credentials,
             Kind::Flow => limits.max_flows,
+            Kind::StaticKey => limits.max_static_keys,
         }
     }
 }

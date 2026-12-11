@@ -187,7 +187,7 @@ impl ShardedMemTable {
 
     fn record_legacy_if_touched(&self, pk: &KeyScalar, sk: Option<&KeyScalar>) {
         if matches!(pk, KeyScalar::String(p) if p == "meta")
-            && matches!(sk, Some(KeyScalar::String(s)) if s == "v1/counters")
+            && matches!(sk, Some(KeyScalar::String(s)) if matches!(s.as_str(), "v1/counters" | "v1/static_counter"))
         {
             self.legacy_counter_touches.fetch_add(1, Ordering::AcqRel);
         }
@@ -501,7 +501,7 @@ impl TablePort for ShardedMemTable {
             match item {
                 TransactWriteAction::Put { item, .. } => {
                     if matches!(item.get("pk"), Some(AttributeValue::S(p)) if p == "meta")
-                        && matches!(item.get("sk"), Some(AttributeValue::S(s)) if s == "v1/counters")
+                        && matches!(item.get("sk"), Some(AttributeValue::S(s)) if matches!(s.as_str(), "v1/counters" | "v1/static_counter"))
                     {
                         self.legacy_counter_touches.fetch_add(1, Ordering::AcqRel);
                     }
@@ -748,13 +748,16 @@ fn find_key_for_stripe(kind: Kind, target_stripe: usize, active: usize, tag: &st
 #[tokio::test]
 async fn multi_shard_concurrent_mixed_lifecycle_eliminates_singleton_contention() -> Result<()> {
     let table = Arc::new(ShardedMemTable::default());
-    let auth = Authority::new(table.into_client(), test_cfg(64, 64, 64)).await?;
+    let mut cfg = test_cfg(64, 64, 64);
+    cfg.limits.max_static_keys = 64;
+    let auth = Authority::new(table.into_client(), cfg).await?;
     let future = crate::now()? + 3600;
 
     let mut handles = Vec::new();
     for worker in 0..8usize {
         let auth = Arc::clone(&auth);
         let kind = Kind::ALL[worker % Kind::ALL.len()];
+        let limit = kind.limit(&auth.config.limits);
         handles.push(tokio::spawn(async move {
             for seq in 0..16usize {
                 let id = format!("w{worker:02}_s{seq:02}");
@@ -763,7 +766,7 @@ async fn multi_shard_concurrent_mixed_lifecycle_eliminates_singleton_contention(
                     id,
                     expires: future,
                 };
-                auth.create_counted(kind, key.clone(), &rec, 64).await?;
+                auth.create_counted(kind, key.clone(), &rec, limit).await?;
                 let (_, raw) = auth
                     .json::<TestRecord>(key.clone())
                     .await?
@@ -1675,6 +1678,12 @@ fn stripe_caps_and_reconcile_preserve_exact_totals() -> Result<()> {
             make_stripes([0; COUNTER_STRIPES], 4, false, generation),
             make_stripes([0; COUNTER_STRIPES], 4, false, generation),
             make_stripes([0; COUNTER_STRIPES], 4, false, generation),
+            make_stripes(
+                [0; COUNTER_STRIPES],
+                AuthSessionLimits::default().max_static_keys,
+                false,
+                generation,
+            ),
         ]
     };
 
@@ -1908,6 +1917,290 @@ async fn open_readonly_learns_durable_policy_admits_writes_and_fences_stale_gate
     assert_eq!(
         table.assert_replica_parity_and_row_count()?,
         EXPECTED_BASE_ROWS + 2
+    );
+    Ok(())
+}
+
+fn static_key_cfg(max_static_keys: u64, policy_epoch: u64) -> Config {
+    let mut cfg = test_cfg_with_epoch(16, 16, 16, policy_epoch);
+    cfg.limits.max_static_keys = max_static_keys;
+    cfg
+}
+
+fn static_key_req(name: &str) -> crate::static_key::CreateStaticKeyRequest {
+    crate::static_key::CreateStaticKeyRequest {
+        name: name.to_owned(),
+        description: "multi-shard counter test".to_owned(),
+        namespace: None,
+        role_arn: None,
+        policy_json: Some(
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bench/*"}]}"#
+                .to_owned(),
+        ),
+        expires_at: None,
+    }
+}
+
+#[tokio::test]
+async fn multi_shard_concurrent_static_key_creation_enforces_exact_quota_without_singleton_counter()
+-> Result<()> {
+    let limit = 24u64;
+    let workers = 8usize;
+    let per_worker = 5usize;
+    let total_attempts = workers * per_worker;
+    let table = Arc::new(ShardedMemTable::default());
+    let auth = Authority::new(
+        table.into_client(),
+        static_key_cfg(limit, INITIAL_POLICY_GENERATION),
+    )
+    .await?;
+
+    let mut handles = Vec::with_capacity(workers);
+    for worker in 0..workers {
+        let auth = Arc::clone(&auth);
+        handles.push(tokio::spawn(async move {
+            let mut created = Vec::new();
+            let mut exhausted = 0usize;
+            for seq in 0..per_worker {
+                match auth
+                    .create_static_key_as_root(static_key_req(&format!(
+                        "key-w{worker:02}-s{seq:02}"
+                    )))
+                    .await
+                {
+                    Ok(key) => created.push(key.access_key),
+                    Err(Error::ResourceExhausted(msg))
+                        if msg.contains("authority record limit reached") =>
+                    {
+                        exhausted += 1;
+                    }
+                    Err(other) => return Err(other),
+                }
+            }
+            Ok::<(Vec<String>, usize), Error>((created, exhausted))
+        }));
+    }
+
+    let mut created = Vec::new();
+    let mut exhausted = 0usize;
+    for handle in handles {
+        let (keys, rej) = handle.await.unwrap()?;
+        created.extend(keys);
+        exhausted += rej;
+    }
+
+    assert_eq!(created.len(), limit as usize);
+    assert_eq!(exhausted, total_attempts - limit as usize);
+    assert_eq!(table.legacy_counter_touches.load(Ordering::Acquire), 0);
+
+    let static_stripe_writes: BTreeMap<String, usize> = table
+        .counter_row_writes
+        .lock()
+        .iter()
+        .filter(|(pk, _)| pk.starts_with("cnt:static:"))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    assert!(
+        static_stripe_writes.len() >= 8,
+        "expected static-key increments distributed across stripes, got {static_stripe_writes:?}"
+    );
+    let touched_shards: BTreeSet<usize> = static_stripe_writes
+        .keys()
+        .map(|pk| ShardedMemTable::shard_for_pk(pk))
+        .collect();
+    assert!(
+        touched_shards.len() >= 2,
+        "expected static-key counter writes across multiple shards, got {touched_shards:?}"
+    );
+
+    assert_eq!(total_stripe_count(&auth, Kind::StaticKey).await?, limit);
+    assert_eq!(live_record_count(&auth, Kind::StaticKey).await?, limit);
+    assert_eq!(
+        table.assert_replica_parity_and_row_count()?,
+        EXPECTED_BASE_ROWS + limit as usize
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn static_key_counted_creation_handles_conflicts_and_unknown_outcomes() -> Result<()> {
+    let table = Arc::new(ShardedMemTable::default());
+    let auth = Authority::new(
+        table.into_client(),
+        static_key_cfg(8, INITIAL_POLICY_GENERATION),
+    )
+    .await?;
+
+    let key1 = "auth/v1/static/AKIA0000000000000001".to_owned();
+    let rec1 = rec("static-1", 0);
+    auth.create_counted(Kind::StaticKey, key1.clone(), &rec1, 8)
+        .await?;
+    assert_eq!(total_stripe_count(&auth, Kind::StaticKey).await?, 1);
+
+    // Duplicate key must fail with Conflict without double-counting.
+    assert!(matches!(
+        auth.create_counted(Kind::StaticKey, key1.clone(), &rec1, 8)
+            .await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(total_stripe_count(&auth, Kind::StaticKey).await?, 1);
+    assert_eq!(live_record_count(&auth, Kind::StaticKey).await?, 1);
+
+    // OutcomeUnknown before commit must return OutcomeUnknown with zero residual record/count.
+    let key_before = "auth/v1/static/AKIA0000000000000002".to_owned();
+    table.set_next_fault(InjectedTransactFault::OutcomeUnknownBeforeCommit);
+    assert!(matches!(
+        auth.create_counted(Kind::StaticKey, key_before.clone(), &rec("before", 0), 8)
+            .await,
+        Err(Error::OutcomeUnknown(_))
+    ));
+    assert!(auth.load(key_before, MAX_RECORD).await?.is_none());
+    assert_eq!(total_stripe_count(&auth, Kind::StaticKey).await?, 1);
+    assert_eq!(live_record_count(&auth, Kind::StaticKey).await?, 1);
+
+    // OutcomeUnknown after commit must reconcile idempotently to Ok(()) with exact count.
+    let key_after = "auth/v1/static/AKIA0000000000000003".to_owned();
+    let rec_after = rec("after", 0);
+    table.set_next_fault(InjectedTransactFault::OutcomeUnknownAfterCommit);
+    auth.create_counted(Kind::StaticKey, key_after.clone(), &rec_after, 8)
+        .await?;
+    assert!(auth.load(key_after, MAX_RECORD).await?.is_some());
+    assert_eq!(total_stripe_count(&auth, Kind::StaticKey).await?, 2);
+    assert_eq!(live_record_count(&auth, Kind::StaticKey).await?, 2);
+
+    // Backend error before commit leaves zero residual record/count.
+    let key_err = "auth/v1/static/AKIA0000000000000004".to_owned();
+    table.set_next_fault(InjectedTransactFault::BackendErrorBeforeCommit);
+    assert!(
+        auth.create_counted(Kind::StaticKey, key_err.clone(), &rec("err", 0), 8)
+            .await
+            .is_err()
+    );
+    assert!(auth.load(key_err, MAX_RECORD).await?.is_none());
+    assert_eq!(total_stripe_count(&auth, Kind::StaticKey).await?, 2);
+    assert_eq!(live_record_count(&auth, Kind::StaticKey).await?, 2);
+    assert_eq!(table.legacy_counter_touches.load(Ordering::Acquire), 0);
+    assert_eq!(
+        table.assert_replica_parity_and_row_count()?,
+        EXPECTED_BASE_ROWS + 2
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn static_key_durable_counts_survive_restart_failover_policy_transition_and_cleanup()
+-> Result<()> {
+    let table = Arc::new(ShardedMemTable::default());
+    let auth = Authority::new(
+        table.into_client(),
+        static_key_cfg(8, INITIAL_POLICY_GENERATION),
+    )
+    .await?;
+
+    let mut created_keys = Vec::new();
+    for idx in 0..6 {
+        let created = auth
+            .create_static_key_as_root(static_key_req(&format!("pre-restart-{idx}")))
+            .await?;
+        created_keys.push(created.access_key);
+    }
+    assert_eq!(total_stripe_count(&auth, Kind::StaticKey).await?, 6);
+
+    // Restart on the same 4-shard store: durable count persists and exact cap is enforced.
+    let restarted = Authority::new(
+        table.into_client(),
+        static_key_cfg(8, INITIAL_POLICY_GENERATION),
+    )
+    .await?;
+    assert_eq!(total_stripe_count(&restarted, Kind::StaticKey).await?, 6);
+    for idx in 0..2 {
+        let created = restarted
+            .create_static_key_as_root(static_key_req(&format!("post-restart-{idx}")))
+            .await?;
+        created_keys.push(created.access_key);
+    }
+    assert!(matches!(
+        restarted
+            .create_static_key_as_root(static_key_req("over-limit-restart"))
+            .await,
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert_eq!(total_stripe_count(&restarted, Kind::StaticKey).await?, 8);
+    assert_eq!(
+        table.assert_replica_parity_and_row_count()?,
+        EXPECTED_BASE_ROWS + 8
+    );
+
+    // Primary -> Follower failover across all 4 shards.
+    let promoted = table.promote_follower();
+    let failover = Authority::new(
+        promoted.into_client(),
+        static_key_cfg(8, INITIAL_POLICY_GENERATION),
+    )
+    .await?;
+    assert_eq!(total_stripe_count(&failover, Kind::StaticKey).await?, 8);
+    assert_eq!(live_record_count(&failover, Kind::StaticKey).await?, 8);
+    assert!(matches!(
+        failover
+            .create_static_key_as_root(static_key_req("over-limit-failover"))
+            .await,
+        Err(Error::ResourceExhausted(_))
+    ));
+    for ak in &created_keys {
+        assert!(failover.signing_session(ak).await?.is_some());
+    }
+
+    // Advance policy_epoch to raise max_static_keys (8 -> 10) and verify open_readonly learns it.
+    let raised = Authority::new(promoted.into_client(), static_key_cfg(10, 2)).await?;
+    assert_eq!(raised.policy_generation(), 2);
+    let ro = Authority::open_readonly(promoted.into_client(), loopback_cfg()).await?;
+    assert_eq!(ro.policy_generation(), 2);
+    assert_eq!(ro.config.limits.max_static_keys, 10);
+    for idx in 0..2 {
+        let created = raised
+            .create_static_key_as_root(static_key_req(&format!("post-raise-{idx}")))
+            .await?;
+        created_keys.push(created.access_key);
+    }
+    assert!(matches!(
+        raised
+            .create_static_key_as_root(static_key_req("over-limit-raised"))
+            .await,
+        Err(Error::ResourceExhausted(_))
+    ));
+
+    // Lower max_static_keys (10 -> 4, epoch 3) while 10 exist -> draining fail-closed & stale fence.
+    let lowered = Authority::new(promoted.into_client(), static_key_cfg(4, 3)).await?;
+    assert_eq!(lowered.policy_generation(), 3);
+    assert!(matches!(
+        lowered
+            .create_static_key_as_root(static_key_req("draining-blocked"))
+            .await,
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        ro.create_static_key_as_root(static_key_req("stale-ro-blocked"))
+            .await,
+        Err(Error::Conflict(_))
+    ));
+
+    // Clean up every created static key via delete_counted and verify exact zero residual records.
+    for ak in &created_keys {
+        let storage_key = crate::static_key::static_storage_key(ak)?;
+        let raw = lowered
+            .load(storage_key.clone(), MAX_RECORD)
+            .await?
+            .expect("created static key must exist");
+        lowered
+            .delete_counted(Kind::StaticKey, &storage_key, &raw)
+            .await?;
+    }
+    assert_eq!(total_stripe_count(&lowered, Kind::StaticKey).await?, 0);
+    assert_eq!(live_record_count(&lowered, Kind::StaticKey).await?, 0);
+    assert_eq!(promoted.legacy_counter_touches.load(Ordering::Acquire), 0);
+    assert_eq!(
+        promoted.assert_replica_parity_and_row_count()?,
+        EXPECTED_BASE_ROWS
     );
     Ok(())
 }

@@ -2,10 +2,9 @@
 //! Persistent CRUD and secret derivation for AWS-standard `AKIA...` static IAM access keys.
 
 use super::{
-    CreateStaticKeyRequest, STATIC_KEY_COUNTER_KEY, STATIC_KEY_PREFIX, StaticKeyCreated,
-    StaticKeyRecord, StaticKeySummary, UpdateStaticKeyRequest, compile_policy_json,
-    generate_access_key, generate_secret_salt, normalize_namespace, static_storage_key,
-    validate_description, validate_name,
+    CreateStaticKeyRequest, STATIC_KEY_PREFIX, StaticKeyCreated, StaticKeyRecord, StaticKeySummary,
+    UpdateStaticKeyRequest, compile_policy_json, generate_access_key, generate_secret_salt,
+    normalize_namespace, static_storage_key, validate_description, validate_name,
 };
 use crate::{
     Authority,
@@ -15,15 +14,8 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use model::{ChunkId, Error, Result};
-use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use zeroize::{Zeroize, Zeroizing};
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StaticKeyCounter {
-    count: u64,
-}
 
 struct PersistStaticKeyInput {
     name: String,
@@ -98,62 +90,6 @@ impl Authority {
             subject: access.principal.clone(),
             ..Identity::default()
         })
-    }
-
-    async fn create_static_key_counted(&self, record: &StaticKeyRecord) -> Result<()> {
-        let bytes = records::encode(record)?;
-        let key = static_storage_key(&record.access_key)?;
-        for _ in 0..4 {
-            let (count, condition) = match self
-                .json::<StaticKeyCounter>(STATIC_KEY_COUNTER_KEY.into())
-                .await?
-            {
-                Some((counter, raw)) => (
-                    counter.count,
-                    RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                ),
-                None => (0, RecordCondition::Missing),
-            };
-            if count >= self.config.limits.max_static_keys {
-                return Err(Error::ResourceExhausted(
-                    "static access key limit reached".into(),
-                ));
-            }
-            let next = count
-                .checked_add(1)
-                .ok_or_else(|| Error::Corruption("static access key count overflow".into()))?;
-            let changes = vec![
-                AuthRecordMutation::put(
-                    STATIC_KEY_COUNTER_KEY,
-                    condition,
-                    records::encode(&StaticKeyCounter { count: next })?,
-                ),
-                AuthRecordMutation::put(key.clone(), RecordCondition::Missing, bytes.clone()),
-            ];
-            match self.apply(changes).await {
-                Ok(()) => return Ok(()),
-                Err(Error::Conflict(_)) => {
-                    if self.load(key.clone(), records::MAX_RECORD).await?.is_some() {
-                        return Err(Error::Conflict("static access key already exists".into()));
-                    }
-                }
-                Err(error @ Error::OutcomeUnknown(_)) => {
-                    if self
-                        .load(key.clone(), records::MAX_RECORD)
-                        .await?
-                        .as_deref()
-                        == Some(bytes.as_slice())
-                    {
-                        return Ok(());
-                    }
-                    return Err(error);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "static access key counter contention".into(),
-        ))
     }
 
     fn validate_static_key_creation(
@@ -269,7 +205,14 @@ impl Authority {
             disabled: false,
             revoked: false,
         };
-        self.create_static_key_counted(&record).await?;
+        let key = static_storage_key(&record.access_key)?;
+        self.create_counted(
+            records::Kind::StaticKey,
+            key,
+            &record,
+            self.config.limits.max_static_keys,
+        )
+        .await?;
 
         let secret = self.derive_static_key_secret(&record.access_key, &record.secret_salt);
         Ok(StaticKeyCreated {

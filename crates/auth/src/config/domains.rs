@@ -60,8 +60,8 @@ pub struct AuthSessionLimits {
     pub max_static_keys: u64,
     /// Monotonic authoritative quota-policy epoch (`>= 1`).
     ///
-    /// All counted auth families (`Session`, `Credential`, `DavCredential`, `Flow`) transition
-    /// atomically as one cluster-wide policy generation equal to `policy_epoch`. Changing quota
+    /// All counted auth families (`Session`, `Credential`, `DavCredential`, `Flow`, `StaticKey`)
+    /// transition atomically as one cluster-wide policy generation equal to `policy_epoch`. Changing quota
     /// limits on an existing cluster requires advancing `policy_epoch` strictly above the durable
     /// generation; boots with an obsolete epoch or conflicting limits at the current epoch fail
     /// closed.

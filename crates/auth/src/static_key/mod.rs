@@ -16,7 +16,6 @@ use std::fmt;
 use zeroize::Zeroize;
 
 pub(crate) const STATIC_KEY_PREFIX: &str = "auth/v1/static/";
-pub(crate) const STATIC_KEY_COUNTER_KEY: &str = "auth/v1/static_counter";
 pub const STATIC_ACCESS_KEY_PREFIX: &str = AccessKeyKind::Static.prefix();
 pub const STATIC_ACCESS_KEY_LEN: usize = ACCESS_KEY_LEN;
 pub const MAX_STATIC_KEY_NAME_BYTES: usize = 64;

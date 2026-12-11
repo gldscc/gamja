@@ -139,6 +139,7 @@ pub(super) struct DurablePolicySet {
     pub(super) max_sessions: u64,
     pub(super) max_credentials: u64,
     pub(super) max_flows: u64,
+    pub(super) max_static_keys: u64,
 }
 
 impl DurablePolicySet {
@@ -146,10 +147,11 @@ impl DurablePolicySet {
         self.max_sessions == limits.max_sessions
             && self.max_credentials == limits.max_credentials
             && self.max_flows == limits.max_flows
+            && self.max_static_keys == limits.max_static_keys
     }
 }
 
-/// Validates that all 64 stripes across all 4 families form one coherent durable policy.
+/// Validates that all 80 stripes across all 5 families form one coherent durable policy.
 ///
 /// Returns `Ok(Some(policy))` when all families agree on a single `generation >= 1` and
 /// `Credential`/`DavCredential` share one configured limit, `Ok(None)` on a transient torn
@@ -183,6 +185,7 @@ pub(super) fn durable_policy_set(all_stripes: &AllKindStripes) -> Result<Option<
         max_sessions: per_kind[Kind::Session.index()].limit,
         max_credentials: cred_limit,
         max_flows: per_kind[Kind::Flow.index()].limit,
+        max_static_keys: per_kind[Kind::StaticKey.index()].limit,
     }))
 }
 
@@ -269,10 +272,10 @@ fn build_reconcile_updates(
 ///   startup configurations can never supersede a newer durable policy.
 /// - `limits.policy_epoch == policy.generation`: rejected fail-closed (`Conflict`) if any
 ///   configured limit differs from the durable policy; otherwise preserves `policy.generation`
-///   and emits atomic updates across all 64 stripes only when layout normalization is needed.
-/// - `limits.policy_epoch > policy.generation`: atomically publishes all 4 families
-///   (`Session`, `Credential`, `DavCredential`, `Flow`) to `(kind.limit(limits), policy_epoch)`
-///   in one 64-stripe `TransactWriteReq`.
+///   and emits atomic updates across all 80 stripes only when layout normalization is needed.
+/// - `limits.policy_epoch > policy.generation`: atomically publishes all 5 families
+///   (`Session`, `Credential`, `DavCredential`, `Flow`, `StaticKey`) to
+///   `(kind.limit(limits), policy_epoch)` in one 80-stripe `TransactWriteReq`.
 pub(super) fn plan_policy_transition(
     all_stripes: &AllKindStripes,
     policy: DurablePolicySet,
@@ -416,6 +419,7 @@ pub(super) fn load_readonly_policy(
     effective_limits.max_sessions = policy.max_sessions;
     effective_limits.max_credentials = policy.max_credentials;
     effective_limits.max_flows = policy.max_flows;
+    effective_limits.max_static_keys = policy.max_static_keys;
     effective_limits.policy_epoch = policy.generation;
     Ok((policy.generation, effective_limits))
 }
