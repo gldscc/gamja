@@ -3,7 +3,8 @@
 //! decoded, and no v2 merges or downsampling can start until retirement finishes.
 
 use super::{
-    RollupResolution, TelemetryRollupStore, decode_rollup_key, types::is_obsolete_bucket_frame,
+    RollupResolution, TelemetryRollupStore,
+    types::{decode_rollup_key_ref, is_obsolete_bucket_frame},
 };
 use model::{
     Error, Result,
@@ -12,13 +13,13 @@ use model::{
 use std::time::Duration;
 use volume::{KvGuard, KvOp, Snapshot};
 
-const RETIREMENT_KEY: &[u8] = b"\x82ops/rollup_retirement_v2";
+pub(super) const RETIREMENT_KEY: &[u8] = b"\x82ops/rollup_retirement_v2";
 const COMPLETE_TAG: u8 = u8::MAX;
 /// Limit work per background flush even on a large existing store.
 const PAGES_PER_FLUSH: usize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Retirement {
+pub(super) enum Retirement {
     Scan {
         resolution: RollupResolution,
         after: Option<Vec<u8>>,
@@ -46,7 +47,7 @@ impl Retirement {
         }
     }
 
-    fn encode(&self) -> Vec<u8> {
+    pub(super) fn encode(&self) -> Vec<u8> {
         // The dedicated Store key identifies the sealed record type.
         let mut body = Vec::new();
         match self {
@@ -143,7 +144,8 @@ impl TelemetryRollupStore {
         )?;
         let mut obsolete = Vec::new();
         for (key, value) in &page.entries {
-            if decode_rollup_key(*resolution, key).is_some() && is_obsolete_bucket_frame(value)? {
+            if decode_rollup_key_ref(*resolution, key).is_some() && is_obsolete_bucket_frame(value)?
+            {
                 obsolete.push(key.clone());
             }
         }
@@ -502,7 +504,7 @@ mod tests {
                 assert!(
                     rows.entries
                         .iter()
-                        .all(|(key, _)| decode_rollup_key(resolution, key).is_none())
+                        .all(|(key, _)| decode_rollup_key_ref(resolution, key).is_none())
                 );
                 assert!(rows.next_cursor.is_none());
             }

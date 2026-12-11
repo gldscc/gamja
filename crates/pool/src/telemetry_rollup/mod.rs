@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod downsample;
+mod prune;
 mod retirement;
 mod storage;
 mod types;
@@ -43,11 +44,16 @@ pub struct TelemetryRollupStore {
     pub(super) ring: Arc<TelemetryRingBuffer>,
     pub(super) flush_lock: Mutex<()>,
     pub(super) pending: Mutex<BTreeMap<(u64, String), RollupBucket>>,
+    pub(super) prune_cursors: Mutex<[Option<Vec<u8>>; 3]>,
     pub(super) corrupt_ring_envelopes: AtomicU64,
     #[cfg(test)]
     pub(super) test_fault: std::sync::atomic::AtomicU8,
     #[cfg(test)]
+    pub(super) test_backfill_read_fault: Mutex<Option<Error>>,
+    #[cfg(test)]
     pub(super) test_before_prune: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub(super) test_before_prune_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl TelemetryRollupStore {
@@ -58,11 +64,16 @@ impl TelemetryRollupStore {
             ring,
             flush_lock: Mutex::new(()),
             pending: Mutex::new(BTreeMap::new()),
+            prune_cursors: Mutex::new([None, None, None]),
             corrupt_ring_envelopes: AtomicU64::new(0),
             #[cfg(test)]
             test_fault: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
+            test_backfill_read_fault: Mutex::new(None),
+            #[cfg(test)]
             test_before_prune: Mutex::new(None),
+            #[cfg(test)]
+            test_before_prune_commit: Mutex::new(None),
         }
     }
 
