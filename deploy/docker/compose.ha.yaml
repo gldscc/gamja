@@ -21,22 +21,6 @@ x-ha-io-uring-security: &ha-io-uring-security
 x-ha-seeds: &ha-seeds
   GAMJA_CONTROLLER: https://gamja-controller-1:7443,https://gamja-controller-2:7443,https://gamja-controller-3:7443
 
-x-ha-controller-healthcheck: &ha-controller-healthcheck
-  test: [CMD, /usr/local/bin/gamja-controller, probe, "http://127.0.0.1:9090/readyz"]
-  interval: 10s
-  timeout: 3s
-  retries: 3
-  start_period: 15s
-  start_interval: 2s
-
-x-ha-agent-healthcheck: &ha-agent-healthcheck
-  test: [CMD, /usr/local/bin/gamja-agent, probe, "http://127.0.0.1:9090/readyz"]
-  interval: 10s
-  timeout: 3s
-  retries: 3
-  start_period: 60s
-  start_interval: 2s
-
 services:
   # Disable single-node controller/agent when HA ensemble is active.
   gamja-controller:
@@ -113,7 +97,12 @@ services:
     networks:
       gamja-internal:
         ipv4_address: 172.30.95.21
-    healthcheck: *ha-controller-healthcheck
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-controller, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
     stop_grace_period: 30s
     restart: unless-stopped
 
@@ -130,7 +119,12 @@ services:
     networks:
       gamja-internal:
         ipv4_address: 172.30.95.22
-    healthcheck: *ha-controller-healthcheck
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-controller, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
     stop_grace_period: 30s
     restart: unless-stopped
 
@@ -147,7 +141,12 @@ services:
     networks:
       gamja-internal:
         ipv4_address: 172.30.95.23
-    healthcheck: *ha-controller-healthcheck
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-controller, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
     stop_grace_period: 30s
     restart: unless-stopped
 
@@ -184,7 +183,12 @@ services:
     networks:
       gamja-internal:
         ipv4_address: 172.30.95.31
-    healthcheck: *ha-agent-healthcheck
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-agent, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 25s
     stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-90s}
     restart: unless-stopped
 
@@ -218,7 +222,12 @@ services:
     networks:
       gamja-internal:
         ipv4_address: 172.30.95.32
-    healthcheck: *ha-agent-healthcheck
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-agent, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 25s
     stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-90s}
     restart: unless-stopped
 
@@ -252,7 +261,12 @@ services:
     networks:
       gamja-internal:
         ipv4_address: 172.30.95.33
-    healthcheck: *ha-agent-healthcheck
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-agent, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 25s
     stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-90s}
     restart: unless-stopped
 

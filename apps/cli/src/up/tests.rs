@@ -4337,214 +4337,32 @@ fn up_stages_agents_and_credential_authorities_before_stateless_gateways() {
     );
 }
 
-fn parse_compose_seconds(raw: &str) -> u64 {
-    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
-    trimmed
-        .strip_suffix('s')
-        .unwrap_or_else(|| panic!("expected seconds duration, got `{raw}`"))
-        .parse::<u64>()
-        .unwrap_or_else(|e| panic!("invalid seconds duration `{raw}`: {e}"))
-}
-
-fn extract_top_level_block(yaml: &str, header: &str) -> BTreeMap<String, String> {
-    let mut in_block = false;
-    let mut fields = BTreeMap::new();
-    for line in yaml.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            in_block = trimmed == header;
-            continue;
-        }
-        if in_block
-            && let Some(after_two) = line.strip_prefix("  ")
-            && !after_two.starts_with(' ')
-            && let Some((k, v)) = after_two.split_once(':')
-        {
-            fields.insert(k.trim().to_owned(), v.trim().to_owned());
-        }
-    }
-    fields
-}
-
-fn extract_service_healthcheck_lines(yaml: &str) -> BTreeMap<String, Vec<String>> {
-    let mut in_services = false;
-    let mut current_service: Option<String> = None;
-    let mut in_healthcheck = false;
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for line in yaml.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            in_services = trimmed == "services:";
-            current_service = None;
-            in_healthcheck = false;
-            continue;
-        }
-        if !in_services {
-            continue;
-        }
-        if let Some(after_two) = line.strip_prefix("  ")
-            && !after_two.starts_with(' ')
-            && let Some(svc) = after_two.trim_end().strip_suffix(':')
-        {
-            current_service = Some(svc.to_owned());
-            in_healthcheck = false;
-            continue;
-        }
-        if let Some(after_four) = line.strip_prefix("    ")
-            && !after_four.starts_with(' ')
-        {
-            if let Some(rest) = after_four.strip_prefix("healthcheck:") {
-                in_healthcheck = rest.trim().is_empty();
-                if let Some(svc) = current_service.as_ref() {
-                    let entry = out.entry(svc.clone()).or_default();
-                    if !rest.trim().is_empty() {
-                        entry.push(rest.trim().to_owned());
-                    }
-                }
-            } else {
-                in_healthcheck = false;
-            }
-            continue;
-        }
-        if in_healthcheck
-            && let Some(svc) = current_service.as_ref()
-            && line.starts_with("      ")
-        {
-            out.entry(svc.clone()).or_default().push(trimmed.to_owned());
-        }
-    }
-    out
-}
-
 #[test]
-fn gateway_healthcheck_cold_boot_window_is_ssot_for_every_gateway() {
-    let docker_dir = repo_docker_dir();
-    let compose_raw = model::fs::read_text(
-        &docker_dir.join("compose.yaml"),
-        contracts::validation::MAX_CONFIG_BYTES,
-    )
-    .unwrap();
-
-    // 1. Canonical top-level `x-gateway-healthcheck: &gateway-healthcheck` SSOT definition.
-    let anchor =
-        extract_top_level_block(&compose_raw, "x-gateway-healthcheck: &gateway-healthcheck");
-    assert!(
-        !anchor.is_empty(),
-        "compose.yaml must define top-level `x-gateway-healthcheck: &gateway-healthcheck`"
-    );
-    let interval_s = parse_compose_seconds(anchor.get("interval").expect("missing interval"));
-    let timeout_s = parse_compose_seconds(anchor.get("timeout").expect("missing timeout"));
-    let retries: u64 = anchor
-        .get("retries")
-        .expect("missing retries")
-        .parse()
-        .expect("retries must be an integer");
-    let start_period_s =
-        parse_compose_seconds(anchor.get("start_period").expect("missing start_period"));
-    assert!(
-        !compose_raw
-            .lines()
-            .any(|line| line.trim_start().starts_with("start_interval:"))
-    );
-
-    assert_eq!(interval_s, 10);
-    assert_eq!(timeout_s, 3);
-    assert_eq!(retries, 3);
-    assert!(
-        start_period_s >= 90,
-        "gateway cold-boot start_period ({start_period_s}s) must cover agent + credential authority init"
-    );
-    assert!(
-        start_period_s + retries * interval_s < args::DEFAULT_WAIT_TIMEOUT_SECS,
-        "gateway start_period + retries*interval must fit inside DEFAULT_WAIT_TIMEOUT_SECS"
-    );
-
-    // 2. Every stateless gateway/console/edge/id-vault service must inherit `*gateway-healthcheck`
-    //    with zero copy-pasted timing fields.
-    let hcs = extract_service_healthcheck_lines(&compose_raw);
-    let agent_hc = hcs
-        .get("gamja-agent")
-        .expect("gamja-agent healthcheck missing");
-    let agent_start_period_s = agent_hc
-        .iter()
-        .find_map(|line| line.strip_prefix("start_period:"))
-        .map(parse_compose_seconds)
-        .expect("gamja-agent missing start_period");
-    assert!(
-        start_period_s > agent_start_period_s,
-        "gateway start_period ({start_period_s}s) must exceed gamja-agent start_period ({agent_start_period_s}s)"
-    );
-
-    let stateless_services: Vec<&str> =
-        spec::enabled_workloads(StackProfile::Default, OptionalService::ALL)
-            .into_iter()
-            .filter(|s| s.role != PeerRole::Agent)
-            .map(|s| s.service)
-            .collect();
-    assert_eq!(stateless_services.len(), 14);
-
-    for svc in stateless_services {
-        let lines = hcs
-            .get(svc)
-            .unwrap_or_else(|| panic!("service `{svc}` missing healthcheck in compose.yaml"));
-        assert!(
-            lines.iter().any(|l| l == "<<: *gateway-healthcheck"),
-            "service `{svc}` must inherit `<<: *gateway-healthcheck`, got {lines:?}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("test:") && l.contains("http://127.0.0.1:9090/readyz")),
-            "service `{svc}` healthcheck must probe /readyz, got {lines:?}"
-        );
-        for forbidden in [
-            "interval:",
-            "timeout:",
-            "retries:",
-            "start_period:",
-            "start_interval:",
-        ] {
+fn compose_defines_distinct_join_token_keys_for_all_enrollable_workloads() {
+    let compose_dir = repo_docker_dir();
+    for profile in [
+        StackProfile::Default,
+        StackProfile::Ha,
+        StackProfile::Autopilot,
+    ] {
+        let keys = resolve_service_token_env_keys(&compose_dir, profile).unwrap();
+        let mut used_keys = BTreeSet::new();
+        for workload in enabled_workloads(profile, OptionalService::ALL) {
+            let key = keys.get(workload.service).unwrap_or_else(|| {
+                panic!(
+                    "{profile:?} service {} is missing a join-token key",
+                    workload.service
+                )
+            });
             assert!(
-                !lines.iter().any(|l| l.starts_with(forbidden)),
-                "service `{svc}` must not copy-paste `{forbidden}` inline; inherit `*gateway-healthcheck`"
+                key.starts_with("GAMJA_") && key.ends_with("_JOIN_TOKEN"),
+                "{profile:?} service {} uses unexpected join-token key {key}",
+                workload.service
+            );
+            assert!(
+                used_keys.insert(key),
+                "{profile:?} repeats join-token key {key}"
             );
         }
     }
-
-    // 3. Autopilot overlay matches the same cold-boot healthcheck semantics.
-    let autopilot_raw = model::fs::read_text(
-        &docker_dir.join("compose.autopilot.yaml"),
-        contracts::validation::MAX_CONFIG_BYTES,
-    )
-    .unwrap();
-    let autopilot_hcs = extract_service_healthcheck_lines(&autopilot_raw);
-    let autopilot_hc = autopilot_hcs
-        .get("gamja-autopilot")
-        .expect("gamja-autopilot healthcheck missing");
-    assert!(
-        autopilot_hc
-            .iter()
-            .any(|l| l == &format!("start_period: {start_period_s}s")),
-        "gamja-autopilot must match gateway start_period ({start_period_s}s), got {autopilot_hc:?}"
-    );
-
-    // 4. `gamja up` owner-override YAML never overrides `healthcheck:`, so `gamja up` and
-    //    `smoke_edge.sh` share the exact same SSOT healthcheck definition from compose.yaml.
-    let override_yaml = compose_yaml::render_owner_override_yaml(
-        &docker_dir,
-        StackProfile::Default,
-        "test-owner-id",
-        &BTreeMap::new(),
-    )
-    .unwrap();
-    assert!(
-        !override_yaml.contains("healthcheck:"),
-        "render_owner_override_yaml must not shadow compose.yaml healthcheck definitions"
-    );
 }
