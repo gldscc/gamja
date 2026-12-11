@@ -20,7 +20,7 @@ use contracts::table::{
 };
 use model::Result;
 use std::sync::Arc;
-use vector::{FilterExecutionPlan, OptimizerConfig};
+use vector::{FilterExecutionPlan, OptimizerConfig, PlannedFilter};
 use volume::Snapshot;
 
 pub(crate) enum SearchLeg<'a> {
@@ -182,16 +182,22 @@ fn plan_payload_filter(
     };
     let selectivity_bps = planned.selectivity_bps.min(10_000) as u16;
     let estimated_candidates = planned.matched_count as u64;
-    let constraint = match planned.plan {
-        FilterExecutionPlan::PreFilterExact => FilterConstraint::ExactIds(planned.to_sorted_ids()),
-        FilterExecutionPlan::PostFilterIvfBitmap => {
-            FilterConstraint::Bitmap(Arc::new(planned.into_bitset()))
-        }
-    };
+    let constraint = constraint_from_plan(planned);
     Ok(FilterStage::Filtered(PayloadFilterState {
         cache: p_cache,
         constraint,
         estimated_candidates,
         selectivity_bps,
     }))
+}
+
+fn constraint_from_plan(planned: PlannedFilter) -> FilterConstraint {
+    match planned.plan {
+        FilterExecutionPlan::PreFilterExact => {
+            FilterConstraint::ExactIds(planned.into_sorted_ids())
+        }
+        FilterExecutionPlan::PostFilterIvfBitmap => {
+            FilterConstraint::Bitmap(Arc::new(planned.into_bitset()))
+        }
+    }
 }
