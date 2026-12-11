@@ -35,7 +35,7 @@ import {
 } from '@/components/ui/table';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { ApiError, containerCommand } from '@/lib/api';
-import { formatUsageBytes, number } from '@/lib/format';
+import { formatUsageBytes, formatUsageCount, number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { ContainerRecord, Locale, UserUsageResponse } from '@/lib/types';
 import { useStorageInventoryLookup } from '../useStorageInventoryLookup';
@@ -278,7 +278,7 @@ export function BucketListPanel({
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}
                     </TableCell>
                     <TableCell className="text-xs tabular-nums">
-                      {sp?.item_count != null ? number(sp.item_count) : '-'}
+                      {formatUsageCount(sp?.item_count ?? null, sp?.truncated)}
                     </TableCell>
                     <TableCell className="text-right">
                       <RowActions
