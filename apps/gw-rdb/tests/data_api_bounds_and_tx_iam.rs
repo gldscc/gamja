@@ -921,6 +921,7 @@ struct BoundedSlotRdbPort {
     active: Mutex<BTreeSet<RdbTxId>>,
     rollback_calls: AtomicUsize,
     rollback_done: Notify,
+    first_rollback_gate: Option<Notify>,
 }
 
 impl BoundedSlotRdbPort {
@@ -931,6 +932,7 @@ impl BoundedSlotRdbPort {
             active: Mutex::new(BTreeSet::new()),
             rollback_calls: AtomicUsize::new(0),
             rollback_done: Notify::new(),
+            first_rollback_gate: None,
         }
     }
 
@@ -1017,7 +1019,12 @@ impl RdbPort for BoundedSlotRdbPort {
         tx_id: RdbTxId,
     ) -> RdbFuture<'a, ()> {
         Box::pin(async move {
-            self.rollback_calls.fetch_add(1, Ordering::SeqCst);
+            let previous = self.rollback_calls.fetch_add(1, Ordering::SeqCst);
+            if previous == 0
+                && let Some(gate) = &self.first_rollback_gate
+            {
+                gate.notified().await;
+            }
             self.active.lock().remove(&tx_id);
             self.rollback_done.notify_waiters();
             Ok(())
@@ -1055,26 +1062,12 @@ async fn read_json_body(resp: http::Response<Full<Bytes>>) -> serde_json::Value 
     serde_json::from_slice(&bytes).unwrap()
 }
 
-#[tokio::test]
-async fn data_api_denied_rollback_aborts_owner_tx_only_and_releases_bounded_slot() {
-    let stack = LiveRdbStack::start_with_shards(None, 4).await;
-    let authority = stack.authority();
-    let resource_arn = "arn:aws:rds:us-east-1:000000000000:cluster:default";
-    let secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:app-db";
-
-    let no_rollback_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:BeginTransaction","rds-data:ExecuteStatement","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
-    let full_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
-
-    let (owner_ak, owner_sk) =
-        mint_akia_key(&authority, "rdb-rb-deny-owner", no_rollback_policy).await;
-    let (other_ak, other_sk) =
-        mint_akia_key(&authority, "rdb-rb-deny-other", no_rollback_policy).await;
-    let (full_ak, full_sk) = mint_akia_key(&authority, "rdb-rb-allow-owner", full_policy).await;
-    authority.authorizer().record_security_sync();
-
-    let backend = Arc::new(BoundedSlotRdbPort::new(1));
-    let app = RdsDataApiApp::new(
-        Arc::clone(&backend) as Arc<dyn RdbPort>,
+fn bounded_slot_app(
+    authority: Arc<auth::Authority>,
+    backend: Arc<dyn RdbPort>,
+) -> Arc<RdsDataApiApp> {
+    RdsDataApiApp::new(
+        backend,
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(authority))),
         None,
         DataApiOptions {
@@ -1086,7 +1079,29 @@ async fn data_api_denied_rollback_aborts_owner_tx_only_and_releases_bounded_slot
             body_read_timeout: Duration::from_secs(5),
             request_timeout: Duration::from_secs(5),
         },
-    );
+    )
+}
+
+const NO_ROLLBACK_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:BeginTransaction","rds-data:ExecuteStatement","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
+
+#[tokio::test]
+async fn data_api_denied_rollback_aborts_owner_tx_only_and_releases_bounded_slot() {
+    let stack = LiveRdbStack::start_with_shards(None, 4).await;
+    let authority = stack.authority();
+    let resource_arn = "arn:aws:rds:us-east-1:000000000000:cluster:default";
+    let secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:app-db";
+
+    let full_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
+
+    let (owner_ak, owner_sk) =
+        mint_akia_key(&authority, "rdb-rb-deny-owner", NO_ROLLBACK_POLICY).await;
+    let (other_ak, other_sk) =
+        mint_akia_key(&authority, "rdb-rb-deny-other", NO_ROLLBACK_POLICY).await;
+    let (full_ak, full_sk) = mint_akia_key(&authority, "rdb-rb-allow-owner", full_policy).await;
+    authority.authorizer().record_security_sync();
+
+    let backend = Arc::new(BoundedSlotRdbPort::new(1));
+    let app = bounded_slot_app(authority, Arc::clone(&backend) as Arc<dyn RdbPort>);
 
     // (a) Denied rollback by the owner returns AccessDenied, aborts the tx, and frees the sole slot.
     let begin_body = json!({
@@ -1333,6 +1348,109 @@ async fn data_api_denied_rollback_aborts_owner_tx_only_and_releases_bounded_slot
     let ok_rb_json = read_json_body(ok_rb).await;
     assert_eq!(ok_rb_json["transactionStatus"], "Rollback Complete");
     assert_eq!(backend.active_len(), 0);
+
+    stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn data_api_deferred_owner_rollback_releases_slot_after_request_cancellation() {
+    let stack = LiveRdbStack::start_with_shards(None, 4).await;
+    let authority = stack.authority();
+    let (access_key, secret_key) =
+        mint_akia_key(&authority, "rdb-rb-cancel-owner", NO_ROLLBACK_POLICY).await;
+    authority.authorizer().record_security_sync();
+
+    let backend = Arc::new(BoundedSlotRdbPort {
+        first_rollback_gate: Some(Notify::new()),
+        ..BoundedSlotRdbPort::new(2)
+    });
+    let app = bounded_slot_app(authority, Arc::clone(&backend) as Arc<dyn RdbPort>);
+    let resource_arn = "arn:aws:rds:us-east-1:000000000000:cluster:default";
+    let secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:app-db";
+    let begin_body = json!({
+        "resourceArn": resource_arn,
+        "secretArn": secret_arn,
+        "database": "postgres"
+    });
+    let request = |path: &str, body: &serde_json::Value| {
+        signed_data_api_request(path, body, &access_key, &secret_key)
+    };
+    let begin_and_sign_rollback = async || {
+        let begin = Arc::clone(&app)
+            .handle_http_body(request("/BeginTransaction", &begin_body))
+            .await;
+        assert_eq!(begin.status(), StatusCode::OK);
+        let tx = read_json_body(begin).await;
+        request(
+            "/RollbackTransaction",
+            &json!({
+                "resourceArn": resource_arn,
+                "secretArn": secret_arn,
+                "transactionId": tx["transactionId"]
+            }),
+        )
+    };
+    let first = begin_and_sign_rollback().await;
+    let second = begin_and_sign_rollback().await;
+    assert_eq!(backend.active_len(), 2);
+    let control = app.plane().snapshot().control;
+    let control_permits: Vec<_> = (0..control.capacity)
+        .map(|_| {
+            app.plane()
+                .try_acquire_post_auth(PlaneClass::Control)
+                .unwrap()
+        })
+        .collect();
+    let first_deny = tokio::time::timeout(
+        Duration::from_secs(5),
+        Arc::clone(&app).handle_http_body(first),
+    )
+    .await
+    .expect("first deferred rollback must acquire the background slot");
+    assert_eq!(first_deny.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        first_deny.headers().get("x-amzn-errortype").unwrap(),
+        "AccessDeniedException"
+    );
+
+    let mut waiting = Box::pin(Arc::clone(&app).handle_http_body(second));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            if app.plane().snapshot().control.rejected_concurrency_total
+                == control.rejected_concurrency_total + 2
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("second owner must reach the occupied deferred slot");
+    assert_eq!(backend.rollback_calls(), 1);
+    assert_eq!(backend.active_len(), 2);
+    drop(waiting);
+
+    // The canceled request's cleanup still owns queue capacity until its turn.
+    let reserved_after_cancel = app.body_budget().in_use();
+    backend.first_rollback_gate.as_ref().unwrap().notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let done = backend.rollback_done.notified();
+            if backend.active_len() == 0 {
+                break;
+            }
+            done.await;
+        }
+    })
+    .await
+    .expect("both deferred rollbacks must release their slots while control is still full");
+    assert_eq!(backend.rollback_calls(), 2);
+    assert!(reserved_after_cancel > 0);
+    assert_eq!(app.body_budget().in_use(), 0);
+    drop(control_permits);
 
     stack.shutdown().await;
 }

@@ -9,6 +9,7 @@ mod http_server;
 pub mod params;
 pub(crate) mod plane;
 mod result_cap;
+mod rollback;
 pub mod secret;
 pub mod tx_token;
 pub mod types;
@@ -16,7 +17,7 @@ pub mod types;
 pub use http_server::serve_data_api;
 pub use tx_token::{StatelessTxToken, TX_TOKEN_DOMAIN, TxCallerIdentity};
 
-use crate::auth::{RdsDataVerifier, rds_data_sigv4::RdsDataAuthzOutcome};
+use crate::auth::RdsDataVerifier;
 use auth::sigv4::SigV4Request;
 use bytes::{Buf, Bytes};
 use contracts::{
@@ -29,7 +30,7 @@ use gateway_kit::{
     http::{BodyByteBudget, request_id, with_request_id_span},
     plane::{PlaneIsolation, PreAuthPermit},
 };
-use http::{Method, Request, Response};
+use http::{Method, Request, Response, request::Parts};
 use http_body_util::Full;
 use http_server::{collect_budgeted_body, ok_json_response};
 use hyper::body::{Body, Incoming};
@@ -45,7 +46,7 @@ use tx_token::{decode_tx_token, encode_tx_token};
 use types::{
     AwsField, BatchExecuteStatementRequest, BatchExecuteStatementResponse, BeginTransactionRequest,
     BeginTransactionResponse, CommitTransactionRequest, CommitTransactionResponse,
-    ExecuteStatementRequest, RollbackTransactionRequest, RollbackTransactionResponse, UpdateResult,
+    ExecuteStatementRequest, UpdateResult,
 };
 use zeroize::Zeroizing;
 
@@ -155,14 +156,7 @@ impl RdsDataApiApp {
             };
 
             let path = parts.uri.path();
-            let query = parts.uri.query().unwrap_or("");
-            let sig_req = SigV4Request {
-                method: parts.method.as_str(),
-                path,
-                query,
-                headers: &parts.headers,
-                body: body_bytes.as_bytes(),
-            };
+            let sig_req = data_api_sigv4_request(&parts, &body_bytes);
 
             let mut truncated = false;
             let result = match path {
@@ -186,14 +180,13 @@ impl RdsDataApiApp {
                         .await
                 }
                 "/RollbackTransaction" => {
-                    self.handle_rollback_tx(preauth, sig_req, body_bytes.as_bytes(), transport)
+                    self.handle_rollback_tx(preauth, &parts, body_bytes, transport)
                         .await
                 }
                 _ => Err(DataApiError::not_found(format!(
                     "unknown RDS Data API route '{path}'"
                 ))),
             };
-            drop(body_bytes);
 
             match result {
                 Ok(json_bytes) => {
@@ -464,96 +457,15 @@ impl RdsDataApiApp {
             transaction_status: "Transaction Committed".to_owned(),
         })
     }
+}
 
-    async fn handle_rollback_tx(
-        &self,
-        preauth: PreAuthPermit,
-        sig_req: SigV4Request<'_>,
-        body: &[u8],
-        transport: gateway_kit::security::FrontDoorTransport,
-    ) -> std::result::Result<Vec<u8>, DataApiError> {
-        let req: RollbackTransactionRequest = parse_json(body)?;
-        let (cluster, resource_arn) =
-            parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
-        let secret_arn = req
-            .secret_arn
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| validate_secret_arn(Some(s)))
-            .transpose()?;
-        let outcome = self
-            .verifier
-            .verify_and_authorize_outcome(
-                sig_req,
-                iam::ROLLBACK_TRANSACTION,
-                &resource_arn,
-                secret_arn,
-                transport,
-                freshness_for_data_api_path("/RollbackTransaction"),
-            )
-            .await?;
-        let plane_class = classify_data_api_plane("/RollbackTransaction");
-        match outcome {
-            RdsDataAuthzOutcome::Allowed(id) => {
-                let _plane = preauth.handoff(plane_class).map_err(data_api_plane_error)?;
-                let caller = TxCallerIdentity {
-                    principal: &id.principal,
-                    namespace: &id.namespace,
-                };
-                let tx_token =
-                    decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster, caller)?;
-                let session = build_session(cluster, None, None, None, Some(&tx_token));
-                tokio::time::timeout(
-                    self.request_timeout,
-                    self.backend.rollback_tx(&session, tx_token.tx_id),
-                )
-                .await
-                .map_err(|_| DataApiError::timeout("RollbackTransaction timed out"))?
-                .map_err(DataApiError::from_rdb_error)?;
-
-                to_json_vec(&RollbackTransactionResponse {
-                    transaction_status: "Rollback Complete".to_owned(),
-                })
-            }
-            RdsDataAuthzOutcome::Denied {
-                principal,
-                namespace,
-                error,
-            } => {
-                let caller = TxCallerIdentity {
-                    principal: &principal,
-                    namespace: &namespace,
-                };
-                let Ok(tx_token) =
-                    decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster, caller)
-                else {
-                    return Err(error);
-                };
-                let session = build_session(cluster, None, None, None, Some(&tx_token));
-                let backend = Arc::clone(&self.backend);
-                let request_timeout = self.request_timeout;
-                let rollback = async move {
-                    let _ = tokio::time::timeout(
-                        request_timeout,
-                        backend.rollback_tx(&session, tx_token.tx_id),
-                    )
-                    .await;
-                };
-                if let Ok(_plane) = preauth.handoff(plane_class) {
-                    rollback.await;
-                } else {
-                    // Reserve one background rollback at a time so owner cleanup can proceed
-                    // even when control requests fill the plane. The request retains its
-                    // body budget while waiting for this slot.
-                    let cleanup = Arc::clone(&self.deferred_rollback).lock_owned().await;
-                    tokio::spawn(async move {
-                        let _cleanup = cleanup;
-                        rollback.await;
-                    });
-                }
-                Err(error)
-            }
-        }
+fn data_api_sigv4_request<'a>(parts: &'a Parts, body: &'a [u8]) -> SigV4Request<'a> {
+    SigV4Request {
+        method: parts.method.as_str(),
+        path: parts.uri.path(),
+        query: parts.uri.query().unwrap_or(""),
+        headers: &parts.headers,
+        body,
     }
 }
 
