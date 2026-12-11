@@ -1,10 +1,10 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
 import { FileActionDialogs } from '@/components/user/files/FileActionDialogs';
 import { ShareDirectoryPanel } from '@/components/user/files/ShareDirectoryPanel';
 import { ShareListPanel } from '@/components/user/files/ShareListPanel';
 import { ShareMountCards } from '@/components/user/files/ShareMountCards';
 import { useLatestRequest, useRequestScope, type RequestScope } from '@/hooks/useLatestRequest';
+import { useStorageUpload } from '@/hooks/useStorageUpload';
 import {
   ApiError,
   containerCommand,
@@ -13,9 +13,7 @@ import {
   listFiles,
   settle,
   toError,
-  uploadFile,
 } from '@/lib/api';
-import { byteText } from '@/lib/format';
 import type {
   ContainerRecord,
   FileEntry,
@@ -24,8 +22,6 @@ import type {
   ShareInfo,
   UserUsageResponse,
 } from '@/lib/types';
-import { resumableUpload, SourceMismatchError } from '@/lib/upload';
-import { t } from '@/lib/i18n';
 
 export interface FilesViewProps {
   csrfToken: string;
@@ -193,7 +189,6 @@ function DirectoryContents({
   onBackToShares,
   onNavigatePath,
 }: DirectoryContentsProps) {
-  const { toast } = useToast();
   const selectedShareId = share.id;
   const [pathInput, setPathInput] = React.useState(dirPath);
   const [fileList, setFileList] = React.useState<FileListResponse | null>(null);
@@ -202,12 +197,9 @@ function DirectoryContents({
   const [entriesError, setEntriesError] = React.useState<Error | null>(null);
 
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
-  const [uploadProgress, setUploadProgress] = React.useState<number | null>(null);
-  const [uploadStatusText, setUploadStatusText] = React.useState('');
   const [renameTarget, setRenameTarget] = React.useState<FileEntry | null>(null);
   const [deleteEntryTarget, setDeleteEntryTarget] = React.useState<FileEntry | null>(null);
 
-  const uploadAbortRef = React.useRef<AbortController | null>(null);
   const dirReq = useLatestRequest();
 
   const loadDirectory = React.useCallback(async () => {
@@ -236,60 +228,23 @@ function DirectoryContents({
     void loadDirectory();
   }, [loadDirectory]);
 
-  async function handleUploadFile(file: File) {
-    if (!scope.isCurrent()) return;
-    const maxBytes = fileList?.max_upload_bytes ?? 0;
-    if (maxBytes > 0 && file.size > maxBytes) {
-      toast(
-        t('files.upload_too_large', { name: file.name, max: byteText(maxBytes) }, locale),
-        'error',
-      );
-      return;
-    }
-    const targetPath = dirPath ? `${dirPath}/${file.name}` : file.name;
-    const controller = new AbortController();
-    uploadAbortRef.current = controller;
-    setUploadProgress(0);
-    setUploadStatusText(t('user.upload_uploading', { name: file.name }, locale));
+  const uploads = useStorageUpload({
+    canDispatch: scope.isCurrent,
+    onReload: loadDirectory,
+    locale,
+  });
 
-    try {
-      if (fileList?.resumable && file.size > 8 * 1024 * 1024) {
-        await resumableUpload(
-          { csrf: csrfToken, kind: 'files', share: selectedShareId, path: targetPath },
-          file,
-          {
-            signal: controller.signal,
-            onProgress: (ratio, text) => {
-              setUploadProgress(Math.round(ratio * 100));
-              setUploadStatusText(text);
-            },
-          },
-        );
-      } else {
-        await uploadFile(selectedShareId, targetPath, file, csrfToken, {
-          kind: 'files',
-          signal: controller.signal,
-          onProgress: (ratio) => {
-            setUploadProgress(Math.round(ratio * 100));
-            setUploadStatusText(t('user.upload_uploading', { name: file.name }, locale));
-          },
-        });
-      }
-      toast(t('user.upload_done', { name: file.name }, locale), 'success');
-      await loadDirectory();
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        toast(t('files.upload_canceled', undefined, locale), 'warning');
-      } else if (err instanceof SourceMismatchError) {
-        toast(err.message, 'error');
-      } else {
-        toast(t('files.upload_failed', { name: file.name }, locale), 'error');
-      }
-    } finally {
-      uploadAbortRef.current = null;
-      setUploadProgress(null);
-      setUploadStatusText('');
-    }
+  function handleUploadFile(file: File) {
+    return uploads.performUpload(file, {
+      target: {
+        csrf: csrfToken,
+        kind: 'files',
+        share: selectedShareId,
+        path: dirPath ? `${dirPath}/${file.name}` : file.name,
+      },
+      maxBytes: fileList?.max_upload_bytes,
+      resumable: fileList?.resumable,
+    });
   }
 
   function navigatePath(nextPath: string) {
@@ -314,10 +269,10 @@ function DirectoryContents({
         entriesError={entriesError}
         entryPage={entryPage}
         onEntryPageChange={setEntryPage}
-        uploadProgress={uploadProgress}
-        uploadStatusText={uploadStatusText}
+        uploadProgress={uploads.uploadProgress}
+        uploadStatusText={uploads.uploadStatusText}
         onUploadFile={handleUploadFile}
-        onCancelUpload={() => uploadAbortRef.current?.abort()}
+        onCancelUpload={uploads.cancelUpload}
         locale={locale}
         onBackToShares={onBackToShares}
         onOpenMkdir={() => setMkdirOpen(true)}
