@@ -460,6 +460,8 @@ export const ko = {
   'files.delete_item_confirm': '{name}을(를) 영구 삭제할까요?',
   'files.share_exists': '공유가 이미 존재합니다.',
   'files.share_invalid': '공유 이름과 POSIX 매개변수를 확인하세요.',
+  'files.share_id_invalid': '{field}는 0부터 {max}까지의 10진수 정수여야 합니다.',
+  'files.share_mode_invalid': '모드는 0000부터 {max}까지의 8진수 정수여야 합니다.',
   'files.share_created': '파일 공유 {name}을(를) 만들었습니다.',
   'files.share_deleted': '공유 {name}을(를) 삭제했습니다.',
   'files.share_not_empty': '공유를 삭제하려면 먼저 비워야 합니다.',

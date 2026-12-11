@@ -1,8 +1,9 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
+import { parseSharePosix, ShareActionDialogs } from '@/components/user/files/ShareActionDialogs';
 import * as api from '@/lib/api';
 import { computeSourceFingerprint, hashRange, resumableUpload } from '@/lib/upload';
 import { BucketsView } from '@/views/user/BucketsView';
@@ -57,6 +58,131 @@ function wrap(ui: React.ReactNode) {
     </TooltipProvider>,
   );
 }
+
+describe('Share creation POSIX input', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.containerCommand).mockResolvedValue({});
+  });
+
+  it.each([
+    ['1000', '1000', '0775', { uid: 1000, gid: 1000, mode: 0o775 }],
+    ['0', '0', '0000', { uid: 0, gid: 0, mode: 0 }],
+    ['4294967295', '4294967295', '0777', { uid: 4294967295, gid: 4294967295, mode: 0o777 }],
+    ['00042', '17', '64', { uid: 42, gid: 17, mode: 0o64 }],
+  ])('parses complete valid values %s / %s / %s', (uid, gid, mode, values) => {
+    expect(parseSharePosix(uid, gid, mode)).toEqual({ ok: true, values });
+  });
+
+  it.each([
+    '', ' ', '-1', '+1', '1.5', '1e3', '0x10', '1000x', ' 1', '1 ', '1\n',
+    '4294967296', '9007199254740993', '１２',
+  ])('rejects invalid decimal IDs (%j) in either field', (invalid) => {
+    expect(parseSharePosix(invalid, '1000', '0775')).toEqual({ ok: false, field: 'uid' });
+    expect(parseSharePosix('1000', invalid, '0775')).toEqual({ ok: false, field: 'gid' });
+  });
+
+  it.each([
+    '', ' ', '-1', '+7', '0775x', '0780', '8', '7.5', '7e1', '0o775',
+    ' 775', '775 ', '775\n', '1000', '1777', '777777777777777777',
+  ])('rejects invalid or out-of-policy octal mode (%j)', (invalid) => {
+    expect(parseSharePosix('1000', '1000', invalid)).toEqual({ ok: false, field: 'mode' });
+  });
+
+  function renderCreateDialog(locale: 'en' | 'ko' = 'en') {
+    const onCreateOpenChange = vi.fn();
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    wrap(
+      <ShareActionDialogs
+        createOpen
+        onCreateOpenChange={onCreateOpenChange}
+        deleteTarget={null}
+        onDeleteTargetChange={vi.fn()}
+        csrfToken="csrf-user"
+        locale={locale}
+        onRefresh={onRefresh}
+      />,
+    );
+    const dialog = within(screen.getByRole('dialog'));
+    fireEvent.change(dialog.getByPlaceholderText('team-files'), { target: { value: 'team-files' } });
+    return { dialog, onCreateOpenChange, onRefresh };
+  }
+
+  it('dispatches the visible initial defaults without a separate fallback', async () => {
+    const user = userEvent.setup();
+    const { dialog, onCreateOpenChange, onRefresh } = renderCreateDialog();
+    expect(dialog.getByLabelText('UID')).toHaveValue('1000');
+    expect(dialog.getByLabelText('GID')).toHaveValue('1000');
+    expect(dialog.getByLabelText('Mode')).toHaveValue('0775');
+    await user.click(dialog.getByRole('button', { name: 'Create' }));
+    expect(api.containerCommand).toHaveBeenCalledExactlyOnceWith(
+      {
+        operation: 'create', kind: 'share', name: 'team-files',
+        uid: 1000, gid: 1000, mode: 0o775, read_only: false,
+      },
+      'csrf-user',
+    );
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(onCreateOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it.each([
+    ['0', '0', '0000', { uid: 0, gid: 0, mode: 0 }],
+    ['4294967295', '4294967295', '0777', { uid: 4294967295, gid: 4294967295, mode: 0o777 }],
+  ])('dispatches explicit boundary values %s / %s / %s unchanged', async (uid, gid, mode, values) => {
+    const user = userEvent.setup();
+    const { dialog, onRefresh } = renderCreateDialog();
+    fireEvent.change(dialog.getByLabelText('UID'), { target: { value: uid } });
+    fireEvent.change(dialog.getByLabelText('GID'), { target: { value: gid } });
+    fireEvent.change(dialog.getByLabelText('Mode'), { target: { value: mode } });
+    await user.click(dialog.getByRole('button', { name: 'Create' }));
+    expect(api.containerCommand).toHaveBeenCalledExactlyOnceWith(
+      { operation: 'create', kind: 'share', name: 'team-files', ...values, read_only: false },
+      'csrf-user',
+    );
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+  });
+
+  it.each([
+    ['UID', '', 'UID must be a decimal integer from 0 to 4294967295.'],
+    ['UID', '1e3', 'UID must be a decimal integer from 0 to 4294967295.'],
+    ['GID', '', 'GID must be a decimal integer from 0 to 4294967295.'],
+    ['GID', '4294967296', 'GID must be a decimal integer from 0 to 4294967295.'],
+    ['Mode', '', 'Mode must be an octal integer from 0000 to 0777.'],
+    ['Mode', '0775junk', 'Mode must be an octal integer from 0000 to 0777.'],
+    ['Mode', '1000', 'Mode must be an octal integer from 0000 to 0777.'],
+  ])('shows an inline error and does not dispatch invalid %s (%j)', async (field, invalid, message) => {
+    const user = userEvent.setup();
+    const { dialog, onCreateOpenChange, onRefresh } = renderCreateDialog();
+    const input = dialog.getByLabelText(field);
+    fireEvent.change(input, { target: { value: invalid } });
+    await user.click(dialog.getByRole('button', { name: 'Create' }));
+    expect(dialog.getByRole('alert')).toHaveTextContent(message);
+    expect(input).toHaveValue(invalid);
+    expect(api.containerCommand).not.toHaveBeenCalled();
+    expect(onCreateOpenChange).not.toHaveBeenCalled();
+    expect(onRefresh).not.toHaveBeenCalled();
+  });
+
+  it('localizes validation errors and allows a corrected submission', async () => {
+    const user = userEvent.setup();
+    const { dialog, onRefresh } = renderCreateDialog('ko');
+    const mode = dialog.getByLabelText('모드');
+    fireEvent.change(mode, { target: { value: '0899' } });
+    await user.click(dialog.getByRole('button', { name: '생성' }));
+    expect(dialog.getByRole('alert')).toHaveTextContent('모드는 0000부터 0777까지의 8진수 정수여야 합니다.');
+    expect(api.containerCommand).not.toHaveBeenCalled();
+
+    fireEvent.change(mode, { target: { value: '0' } });
+    await user.click(dialog.getByRole('button', { name: '생성' }));
+    expect(api.containerCommand).toHaveBeenCalledExactlyOnceWith(
+      { operation: 'create', kind: 'share', name: 'team-files', uid: 1000, gid: 1000, mode: 0, read_only: false },
+      'csrf-user',
+    );
+    await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
+    expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+  });
+});
 
 describe('User Space 7 menus + SHA-256 upload chunking', () => {
   beforeEach(() => {
