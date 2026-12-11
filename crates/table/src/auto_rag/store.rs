@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! `volume::Store` keyspace encoding and `SlabPort`-backed overflow persistence for Auto-RAG.
 
+use super::object_digest_hex;
 use crate::engine::{
     codec::{
         ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SLAB_SPILL_THRESHOLD_BYTES, decode_raw_or_slab,
@@ -19,7 +20,7 @@ use contracts::{
     },
     slab::SlabPort,
 };
-use model::{Error, Result, hex::encode as hex_encode};
+use model::{Error, Result};
 use volume::{Snapshot, tree::MAX_VALUE_BYTES};
 
 const INLINE_TAG: u8 = 0x00;
@@ -49,14 +50,6 @@ pub(crate) fn idx_policy_prefix(policy_id: &str) -> Vec<u8> {
     out.extend_from_slice(policy_id.as_bytes());
     out.push(b'/');
     out
-}
-
-pub(crate) fn object_digest_hex(bucket: &str, object_key: &str) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(bucket.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(object_key.as_bytes());
-    hex_encode(hasher.finalize().as_bytes())
 }
 
 pub(crate) fn idx_key(policy_id: &str, bucket: &str, object_key: &str) -> Vec<u8> {

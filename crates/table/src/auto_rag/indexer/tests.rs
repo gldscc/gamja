@@ -1,9 +1,72 @@
 use super::*;
-use crate::engine::TableEngine;
-use contracts::{auto_rag::CreateAutoRagPolicyReq, table::TableId};
+use crate::{auto_rag::store::idx_key, engine::TableEngine};
+use contracts::{
+    auto_rag::{AUTO_RAG_IDX_PREFIX, CreateAutoRagPolicyReq},
+    table::TableId,
+};
 use model::{Result, cdc::FastCdcParams};
 use std::sync::Arc;
 use volume::{Limits, Store, device::Group};
+
+#[test]
+fn source_identity_keys_preserve_golden_digests() {
+    for (object_key, digest) in [
+        (
+            "guides/intro.md",
+            "614b39a7f0e3c671ff4ae491888cca0474b1b9bcdf60f534df51a62cb0ddf1f9",
+        ),
+        (
+            "guides/한글📚.md",
+            "6b36edebf8835c4327527b97bfcc720b1add2ffcd5e2045ba60b5b6852527c8c",
+        ),
+    ] {
+        assert_eq!(
+            idx_key("policy", "docs", object_key),
+            [AUTO_RAG_IDX_PREFIX, b"policy/", digest.as_bytes()].concat()
+        );
+        assert_eq!(
+            object_partition_key("docs", object_key),
+            format!("rag#docs#{object_key}")
+        );
+    }
+}
+
+#[test]
+fn oversized_partition_keys_share_metadata_digest_at_byte_boundary() {
+    let below_limit = MAX_PARTITION_KEY_BYTES - "rag#docs#".len() - 1;
+    // Both keys are one byte below the limit, although the Unicode key has fewer characters.
+    let unicode_key = format!(
+        "{}{}",
+        "é".repeat(below_limit / 2),
+        "a".repeat(below_limit % 2)
+    );
+    for (mut key, digest) in [
+        (
+            "a".repeat(below_limit),
+            "c0583ce788188032852848788758a409603c852b772fb0a879d2297849442464",
+        ),
+        (
+            unicode_key,
+            "904f1ad2d05463ee614d4ed71a57998c65008de3c206c8e5edd126fb3f32a054",
+        ),
+    ] {
+        for expected_len in [MAX_PARTITION_KEY_BYTES - 1, MAX_PARTITION_KEY_BYTES] {
+            let candidate = format!("rag#docs#{key}");
+            assert_eq!(candidate.len(), expected_len);
+            assert_eq!(object_partition_key("docs", &key), candidate);
+            key.push('x');
+        }
+        assert_eq!(format!("rag#docs#{key}").len(), MAX_PARTITION_KEY_BYTES + 1);
+        assert_eq!(
+            object_partition_key("docs", &key),
+            format!("rag#docs#h#{digest}")
+        );
+        assert_eq!(
+            idx_key("policy", "docs", &key),
+            [AUTO_RAG_IDX_PREFIX, b"policy/", digest.as_bytes()].concat()
+        );
+    }
+}
 
 #[test]
 fn index_object_request_indexes_and_skips_unchanged_payload() -> Result<()> {
