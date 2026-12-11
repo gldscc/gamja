@@ -226,8 +226,17 @@ describe('FormField accessibility', () => {
         <AutoRagPolicySheet
           open
           onOpenChange={vi.fn()}
+          mode="create"
           form={form}
           onPatch={(patch) => setForm((previous) => ({ ...previous, ...patch }))}
+          existingPolicy={null}
+          collidingPolicy={null}
+          suggestedPolicyId={form.policyId}
+          catalogStatus="ready"
+          onUseSuggestedId={vi.fn()}
+          onLoadExistingPolicy={vi.fn()}
+          allowUnverifiedSave={false}
+          onAllowUnverifiedSaveChange={vi.fn()}
           locale="en"
           busy={false}
           onSubmit={onSubmit}
@@ -242,7 +251,7 @@ describe('FormField accessibility', () => {
     const prefix = await expectNativeField(user, dialog, 'Prefix Filter');
     const prefixId = prefix.id;
     const prefixHint = 'Spaces are literal. Leave empty for the whole bucket.';
-    const save = dialog.getByRole('button', { name: 'Save Policy' });
+    const save = dialog.getByRole('button', { name: 'Create Policy' });
     expect(prefix).toHaveAccessibleDescription(prefixHint);
     await user.paste('docs/\nnotes');
     expect(prefix).toHaveValue('docs/\nnotes');

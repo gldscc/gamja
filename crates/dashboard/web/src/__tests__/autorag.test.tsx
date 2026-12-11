@@ -209,7 +209,7 @@ describe('Auto-RAG Policy UI (User BucketsView + Admin DataView)', () => {
     const tableInput = within(dialog).getByPlaceholderText('rag_chunks');
     await user.clear(tableInput);
     await user.type(tableInput, 'team_a_docs');
-    await user.click(within(dialog).getByRole('button', { name: 'Save Policy' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
 
     await waitFor(() =>
       expect(api.upsertUserAutoRag).toHaveBeenCalledWith(

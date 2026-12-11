@@ -20,15 +20,42 @@ import {
 } from '@/components/ui/sheet';
 import { Switch } from '@/components/ui/switch';
 import { t } from '@/lib/i18n';
-import type { Locale } from '@/lib/types';
+import type { AutoRagPolicy, Locale } from '@/lib/types';
+import {
+  AutoRagCatalogWarning,
+  AutoRagCollisionNotice,
+  AutoRagObsoleteEditNotice,
+  AutoRagUpdateReview,
+} from './AutoRagPolicyReview';
 import { DenseEmbedFields } from './DenseEmbedFields';
-import type { AutoRagFormState } from './autoRagForm';
+import {
+  computeAutoRagPolicyChanges,
+  evaluateAutoRagSubmitGuard,
+  hasAutoRagPrefixControlChars,
+  modeUsesDenseEmbed,
+  type AutoRagCatalogStatus,
+  type AutoRagFormState,
+  type AutoRagSheetMode,
+  type AutoRagUpdateTargetStatus,
+} from './autoRagForm';
 
 export interface AutoRagPolicySheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  mode: AutoRagSheetMode;
   form: AutoRagFormState;
   onPatch: (patch: Partial<AutoRagFormState>) => void;
+  existingPolicy: AutoRagPolicy | null;
+  updateTargetStatus?: AutoRagUpdateTargetStatus;
+  onSwitchToCreate?: () => void;
+  collidingPolicy: AutoRagPolicy | null;
+  suggestedPolicyId: string;
+  catalogStatus: AutoRagCatalogStatus;
+  onRetryCatalog?: () => void;
+  onUseSuggestedId: () => void;
+  onLoadExistingPolicy: (policy: AutoRagPolicy) => void;
+  allowUnverifiedSave: boolean;
+  onAllowUnverifiedSaveChange: (allow: boolean) => void;
   locale: Locale;
   busy: boolean;
   onSubmit: (event: React.FormEvent) => void;
@@ -37,24 +64,82 @@ export interface AutoRagPolicySheetProps {
 export function AutoRagPolicySheet({
   open,
   onOpenChange,
+  mode,
   form,
   onPatch,
+  existingPolicy,
+  updateTargetStatus = 'present',
+  onSwitchToCreate,
+  collidingPolicy,
+  suggestedPolicyId,
+  catalogStatus,
+  onRetryCatalog,
+  onUseSuggestedId,
+  onLoadExistingPolicy,
+  allowUnverifiedSave,
+  onAllowUnverifiedSaveChange,
   locale,
   busy,
   onSubmit,
 }: AutoRagPolicySheetProps) {
-  // Rust's char::is_control uses the Unicode Control (Cc) category.
-  const prefixHasControlChars = /\p{Cc}/u.test(form.prefixFilter);
+  const prefixHasControlChars = hasAutoRagPrefixControlChars(form.prefixFilter);
+  const updateChanges = React.useMemo(
+    () => (mode === 'update' && existingPolicy ? computeAutoRagPolicyChanges(existingPolicy, form) : []),
+    [mode, existingPolicy, form],
+  );
+  const guard = evaluateAutoRagSubmitGuard({
+    mode,
+    form,
+    existingPolicy,
+    collidingPolicy,
+    catalogStatus,
+    allowUnverifiedSave,
+    busy,
+  });
+
+  const isUpdate = mode === 'update';
+  const showCollision = !isUpdate && collidingPolicy !== null;
+  const obsoleteEditReason: Exclude<AutoRagUpdateTargetStatus, 'present'> | null =
+    isUpdate && !existingPolicy
+      ? updateTargetStatus === 'scope_changed'
+        ? 'scope_changed'
+        : 'removed'
+      : null;
+  const showCatalogWarning =
+    catalogStatus !== 'ready' && !showCollision && obsoleteEditReason === null;
+
+  const submitLabel = isUpdate
+    ? t('autorag.update_submit', undefined, locale)
+    : catalogStatus !== 'ready' && allowUnverifiedSave
+      ? t('autorag.save_unverified', undefined, locale)
+      : t('autorag.create_submit', undefined, locale);
+
+  const existingApiKeyMask = isUpdate ? (existingPolicy?.dense_embed?.api_key ?? null) : null;
+  const endpointChanged =
+    isUpdate &&
+    Boolean(existingPolicy?.dense_embed) &&
+    form.embedUrl.trim() !== existingPolicy?.dense_embed?.endpoint_url;
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" size="master-detail">
         <SheetHeader>
-          <SheetTitle>{t('autorag.sheet_title', undefined, locale)}</SheetTitle>
-          <SheetDescription>{t('autorag.sheet_desc', undefined, locale)}</SheetDescription>
+          <SheetTitle>
+            {t(isUpdate ? 'autorag.sheet_title_update' : 'autorag.sheet_title_create', undefined, locale)}
+          </SheetTitle>
+          <SheetDescription>
+            {isUpdate
+              ? t(
+                  'autorag.sheet_desc_update',
+                  { id: existingPolicy?.policy_id ?? form.policyId },
+                  locale,
+                )
+              : t('autorag.sheet_desc_create', undefined, locale)}
+          </SheetDescription>
         </SheetHeader>
         <form
           onSubmit={(event) => {
-            if (prefixHasControlChars) {
+            if (!guard.canSubmit) {
               event.preventDefault();
               return;
             }
@@ -63,16 +148,67 @@ export function AutoRagPolicySheet({
           className="flex flex-1 flex-col overflow-hidden"
         >
           <SheetBody className="space-y-3.5">
+            {obsoleteEditReason && (
+              <AutoRagObsoleteEditNotice
+                policyId={form.policyId}
+                reason={obsoleteEditReason}
+                locale={locale}
+                onSwitchToCreate={onSwitchToCreate}
+              />
+            )}
+            {showCatalogWarning && (
+              <AutoRagCatalogWarning
+                catalogStatus={catalogStatus}
+                mode={mode}
+                locale={locale}
+                allowUnverifiedSave={allowUnverifiedSave}
+                onAllowUnverifiedSaveChange={onAllowUnverifiedSaveChange}
+                onRetryCatalog={onRetryCatalog}
+              />
+            )}
+
             <FormField label={t('autorag.policy_id', undefined, locale)} className="space-y-1">
               {({ id }) => (
-                <Input
-                  id={id}
-                  required
-                  value={form.policyId}
-                  onChange={(e) => onPatch({ policyId: e.target.value })}
-                  placeholder="docs-bm25"
-                  className="font-code text-xs"
-                />
+                <>
+                  <Input
+                    id={id}
+                    required
+                    readOnly={isUpdate}
+                    value={form.policyId}
+                    onChange={(e) => {
+                      if (!isUpdate) onPatch({ policyId: e.target.value });
+                    }}
+                    placeholder="docs-bm25"
+                    aria-invalid={showCollision}
+                    aria-describedby={
+                      showCollision
+                        ? `${id}-collision`
+                        : isUpdate
+                          ? `${id}-locked`
+                          : undefined
+                    }
+                    className={
+                      isUpdate
+                        ? 'bg-canvas font-code text-xs text-muted'
+                        : 'font-code text-xs'
+                    }
+                  />
+                  {isUpdate && (
+                    <p id={`${id}-locked`} className="text-xs text-muted">
+                      {t('autorag.policy_id_locked', undefined, locale)}
+                    </p>
+                  )}
+                  {showCollision && (
+                    <AutoRagCollisionNotice
+                      id={`${id}-collision`}
+                      policy={collidingPolicy}
+                      suggestedPolicyId={suggestedPolicyId}
+                      locale={locale}
+                      onUseSuggestedId={onUseSuggestedId}
+                      onLoadExistingPolicy={onLoadExistingPolicy}
+                    />
+                  )}
+                </>
               )}
             </FormField>
 
@@ -143,7 +279,11 @@ export function AutoRagPolicySheet({
               {(control) => (
                 <Select
                   value={form.ragMode}
-                  onValueChange={(v) => onPatch({ ragMode: v === 'hybrid' ? 'hybrid' : 'bm25' })}
+                  onValueChange={(v) =>
+                    onPatch({
+                      ragMode: v === 'hybrid' ? 'hybrid' : v === 'dense' ? 'dense' : 'bm25',
+                    })
+                  }
                 >
                   <SelectTrigger {...control}>
                     <SelectValue />
@@ -151,6 +291,9 @@ export function AutoRagPolicySheet({
                   <SelectContent>
                     <SelectItem value="bm25">
                       {t('autorag.mode_bm25', undefined, locale)}
+                    </SelectItem>
+                    <SelectItem value="dense">
+                      {t('autorag.mode_dense', undefined, locale)}
                     </SelectItem>
                     <SelectItem value="hybrid">
                       {t('autorag.mode_hybrid', undefined, locale)}
@@ -189,8 +332,14 @@ export function AutoRagPolicySheet({
               </FormField>
             </div>
 
-            {form.ragMode === 'hybrid' && (
-              <DenseEmbedFields form={form} locale={locale} onPatch={onPatch} />
+            {modeUsesDenseEmbed(form.ragMode) && (
+              <DenseEmbedFields
+                form={form}
+                locale={locale}
+                onPatch={onPatch}
+                existingApiKeyMask={existingApiKeyMask}
+                endpointChanged={endpointChanged}
+              />
             )}
 
             <FormField
@@ -205,13 +354,21 @@ export function AutoRagPolicySheet({
                 />
               )}
             </FormField>
+
+            {isUpdate && existingPolicy && (
+              <AutoRagUpdateReview
+                existingPolicy={existingPolicy}
+                changes={updateChanges}
+                locale={locale}
+              />
+            )}
           </SheetBody>
           <SheetFooter>
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
               {t('op.cancel', undefined, locale)}
             </Button>
-            <Button type="submit" variant="primary" disabled={busy || prefixHasControlChars}>
-              {t('autorag.save', undefined, locale)}
+            <Button type="submit" variant="primary" disabled={guard.buttonDisabled}>
+              {submitLabel}
             </Button>
           </SheetFooter>
         </form>
