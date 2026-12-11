@@ -9,8 +9,15 @@ use crate::{
     admission::TableAdmissionController,
     auth_sigv4::{SigV4Request, SigV4Verifier, TableAuthContext},
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
-    error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorMapper},
-    mapper::{TableControlPlane, TargetOp, dispatch_target, inspect_target_auth},
+    error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorCode, DynamoErrorMapper},
+    mapper::{
+        DispatchContext, TableControlPlane, TargetOp, dispatch_target_with_context,
+        inspect_target_auth,
+    },
+    streams::{
+        StreamDispatchContext,
+        authz::{StreamAuthzParams, authorize_stream_op, is_stream_op},
+    },
     vector::VectorGatewayBackend,
 };
 use bytes::{Buf, Bytes};
@@ -23,10 +30,11 @@ use gateway_kit::{
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::{Body, Incoming};
-use model::{Error, Result};
+use model::{Error, Result, time::Clock};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
+use zeroize::Zeroizing;
 
 /// Per-request body size and timeout limits for [`GatewayApp`].
 #[derive(Clone, Copy, Debug)]
@@ -57,12 +65,22 @@ pub struct GatewayApp {
     admission: Arc<TableAdmissionController>,
     plane: Arc<PlaneIsolation>,
     verifier: Arc<SigV4Verifier>,
+    stream_token_key: Option<Zeroizing<[u8; 32]>>,
+    clock: Arc<dyn Clock>,
     max_body_bytes: usize,
     body_read_timeout: Duration,
     request_timeout: Duration,
 }
 
+/// Runtime configuration for [`GatewayApp`], combining HTTP limits and stream runtime state.
+pub struct GatewayRuntimeConfig {
+    pub limits: GatewayLimits,
+    pub stream_token_key: Option<Zeroizing<[u8; 32]>>,
+    pub clock: Arc<dyn Clock>,
+}
+
 impl GatewayApp {
+    #[cfg(test)]
     pub fn new(
         control: Arc<dyn TableControlPlane>,
         executor: Arc<dyn PartitionExecutor>,
@@ -71,6 +89,30 @@ impl GatewayApp {
         plane: Arc<PlaneIsolation>,
         verifier: Arc<SigV4Verifier>,
         limits: GatewayLimits,
+    ) -> Arc<Self> {
+        Self::new_with_stream_runtime(
+            control,
+            executor,
+            vector_backend,
+            admission,
+            plane,
+            verifier,
+            GatewayRuntimeConfig {
+                limits,
+                stream_token_key: None,
+                clock: Arc::new(model::time::SystemClock),
+            },
+        )
+    }
+
+    pub fn new_with_stream_runtime(
+        control: Arc<dyn TableControlPlane>,
+        executor: Arc<dyn PartitionExecutor>,
+        vector_backend: Arc<dyn VectorGatewayBackend>,
+        admission: Arc<TableAdmissionController>,
+        plane: Arc<PlaneIsolation>,
+        verifier: Arc<SigV4Verifier>,
+        runtime: GatewayRuntimeConfig,
     ) -> Arc<Self> {
         let coordinator = Arc::new(TransactCoordinator::new(Arc::clone(&executor)));
         Arc::new(Self {
@@ -81,9 +123,11 @@ impl GatewayApp {
             admission,
             plane,
             verifier,
-            max_body_bytes: limits.max_body_bytes,
-            body_read_timeout: limits.body_read_timeout,
-            request_timeout: limits.request_timeout,
+            stream_token_key: runtime.stream_token_key,
+            clock: runtime.clock,
+            max_body_bytes: runtime.limits.max_body_bytes,
+            body_read_timeout: runtime.limits.body_read_timeout,
+            request_timeout: runtime.limits.request_timeout,
         })
     }
 
@@ -207,19 +251,40 @@ impl GatewayApp {
             request_id: Some(request_id),
             freshness,
         };
-        if let Err(err) = self
-            .authorize_tables(
+        let stream_caller_ns = if is_stream_op(auth_meta.op) {
+            match authorize_stream_op(
+                &self.verifier,
+                StreamAuthzParams {
+                    region: self.control.region(),
+                    stream_token_key: self.stream_token_key.as_deref(),
+                    op: auth_meta.op,
+                    action: auth_meta.iam_action,
+                    body: json_body.as_ref(),
+                },
                 request,
-                auth_meta.iam_action,
-                &auth_meta.table_names,
-                auth_meta.table_scoped,
-                auth_meta.access_mode.is_write(),
                 &auth_ctx,
             )
             .await
-        {
-            return DynamoErrorMapper::to_http_response(&err, req_id);
-        }
+            {
+                Ok(ns) => Some(ns),
+                Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
+            }
+        } else {
+            if let Err(err) = self
+                .authorize_tables(
+                    request,
+                    auth_meta.iam_action,
+                    &auth_meta.table_names,
+                    auth_meta.table_scoped,
+                    auth_meta.access_mode.is_write(),
+                    &auth_ctx,
+                )
+                .await
+            {
+                return DynamoErrorMapper::to_http_response(&err, req_id);
+            }
+            None
+        };
 
         let plane_permit = match preauth.handoff(plane_class) {
             Ok(permit) => permit,
@@ -235,15 +300,31 @@ impl GatewayApp {
             req_id,
             move || {
                 let _plane_permit = plane_permit;
-                dispatch_target(
-                    &target,
-                    json_body.as_ref(),
-                    app.control.as_ref(),
-                    request_executor.as_ref(),
-                    app.vector_backend.as_ref(),
-                    app.coordinator.as_ref(),
-                    app.admission.as_ref(),
-                )
+                let streams_ctx = match stream_caller_ns.as_deref() {
+                    Some(ns) => {
+                        let key = app.stream_token_key.as_deref().ok_or_else(|| {
+                            DynamoError::new(
+                                DynamoErrorCode::InternalServerError,
+                                "stream iterator token key not configured",
+                            )
+                        })?;
+                        Some(StreamDispatchContext {
+                            caller_namespace: ns,
+                            token_key: key,
+                            now_ms: app.clock.now_ms(),
+                        })
+                    }
+                    None => None,
+                };
+                let dispatch_ctx = DispatchContext {
+                    control: app.control.as_ref(),
+                    executor: request_executor.as_ref(),
+                    vector_backend: app.vector_backend.as_ref(),
+                    coordinator: app.coordinator.as_ref(),
+                    admission: app.admission.as_ref(),
+                    streams: streams_ctx.as_ref(),
+                };
+                dispatch_target_with_context(&target, json_body.as_ref(), &dispatch_ctx)
             },
         )
         .await

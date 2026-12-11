@@ -11,8 +11,8 @@ use crate::{
 };
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableDdlPort, TableId, TableName, TablePort, TableScanPort,
-    TableSchema, VectorSearchPort,
+    PartitionId, PartitionRange, StreamConsumerPort, TableDdlPort, TableId, TableName, TablePort,
+    TableScanPort, TableSchema, VectorSearchPort,
 };
 use model::Error;
 use std::sync::Arc;
@@ -443,6 +443,18 @@ impl PartitionExecutor for LiveTableBackend {
 
     fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
         Ok(Arc::new(self.pooled.clone()))
+    }
+
+    fn stream_port_for_partition(
+        &self,
+        table_id: TableId,
+        partition_id: PartitionId,
+    ) -> std::result::Result<Arc<dyn StreamConsumerPort>, DynamoError> {
+        let client = self
+            .pooled
+            .table_client_for_partition(table_id, partition_id)
+            .map_err(DynamoErrorMapper::from_model_error)?;
+        Ok(client)
     }
 
     fn branch_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {

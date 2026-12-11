@@ -14,7 +14,7 @@ pub(crate) mod schema_pin;
 pub mod validate;
 
 pub use gateway_backend::LiveTableBackend;
-pub use router::{GatewayApp, GatewayLimits, serve_http};
+pub use router::{GatewayApp, GatewayLimits, GatewayRuntimeConfig, serve_http};
 
 use crate::{
     admission::TableAdmissionController, auth_sigv4::SigV4Verifier, config::TableGatewayConfig,
@@ -105,17 +105,22 @@ impl TableGatewayNode {
             .with_sync_tracker(Arc::clone(&sync_tracker)),
         );
 
-        let app = GatewayApp::new(
+        let stream_token_key = authority.derive_domain_key(crate::streams::STREAM_ITERATOR_DOMAIN);
+        let app = GatewayApp::new_with_stream_runtime(
             Arc::clone(&backend) as _,
             Arc::clone(&backend) as _,
             backend,
             admission,
             Arc::clone(&plane),
             verifier,
-            GatewayLimits {
-                max_body_bytes: config.max_body_bytes,
-                body_read_timeout,
-                request_timeout: Duration::from_secs(config.request_timeout_seconds),
+            GatewayRuntimeConfig {
+                limits: GatewayLimits {
+                    max_body_bytes: config.max_body_bytes,
+                    body_read_timeout,
+                    request_timeout: Duration::from_secs(config.request_timeout_seconds),
+                },
+                stream_token_key: Some(stream_token_key),
+                clock: Arc::new(model::time::SystemClock),
             },
         );
 

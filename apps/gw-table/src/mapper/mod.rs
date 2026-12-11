@@ -18,6 +18,7 @@ use crate::{
         encode_table_description,
     },
     error::{DynamoError, DynamoErrorMapper},
+    streams::StreamDispatchContext,
     vector::VectorGatewayBackend,
 };
 use contracts::table::{
@@ -34,6 +35,10 @@ use transport::{
 /// Control-plane table catalog port (delegating to `ControllerClient` in production).
 pub trait TableControlPlane: Send + Sync {
     fn region(&self) -> &str;
+    /// Owning IAM namespace for `table_name` (defaults to `"root"`).
+    fn stream_namespace(&self, _table_name: &str) -> &str {
+        "root"
+    }
     fn update_table_schema(
         &self,
         table_name: &str,
@@ -80,6 +85,7 @@ pub struct DispatchContext<'a> {
     pub vector_backend: &'a dyn VectorGatewayBackend,
     pub coordinator: &'a TransactCoordinator,
     pub admission: &'a TableAdmissionController,
+    pub streams: Option<&'a StreamDispatchContext<'a>>,
 }
 
 /// Canonical operation identifier for DynamoDB JSON 1.0 and GamjaVector targets.
@@ -105,10 +111,14 @@ pub enum TargetOp {
     HybridSearch = 16,
     MultiVectorSearch = 17,
     UpdateTable = 18,
+    ListStreams = 19,
+    DescribeStream = 20,
+    GetShardIterator = 21,
+    GetRecords = 22,
 }
 
 impl TargetOp {
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 23;
 }
 
 /// Function pointer type for operation-specific `dynamodb:LeadingKeys` extractors.
@@ -225,6 +235,7 @@ pub fn inspect_target_auth<'a>(
 }
 
 /// Dispatch one parsed DynamoDB JSON 1.0 or GamjaVector operation through [`TABLE_OP_SPECS`].
+#[cfg(test)]
 pub fn dispatch_target(
     target: &str,
     body: &Value,
@@ -234,15 +245,25 @@ pub fn dispatch_target(
     coordinator: &TransactCoordinator,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
-    let spec = TargetSpec::parse(target)?;
     let ctx = DispatchContext {
         control,
         executor,
         vector_backend,
         coordinator,
         admission,
+        streams: None,
     };
-    spec.execute(&ctx, body)
+    dispatch_target_with_context(target, body, &ctx)
+}
+
+/// Dispatch one parsed DynamoDB JSON 1.0, DynamoDB Streams, or GamjaVector operation.
+pub fn dispatch_target_with_context(
+    target: &str,
+    body: &Value,
+    ctx: &DispatchContext<'_>,
+) -> Result<Value, DynamoError> {
+    let spec = TargetSpec::parse(target)?;
+    spec.execute(ctx, body)
 }
 
 pub(super) fn handle_create_table(

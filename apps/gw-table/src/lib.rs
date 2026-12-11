@@ -12,6 +12,7 @@ mod gateway;
 mod leading_keys;
 mod mapper;
 mod schema_refresh;
+mod streams;
 mod vector;
 
 #[cfg(test)]
