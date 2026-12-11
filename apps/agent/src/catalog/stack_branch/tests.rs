@@ -238,7 +238,12 @@ impl K4Fixture {
             let slab_weak = Arc::downgrade(&parts.slab);
             let router_weak = Arc::downgrade(&parts.router);
             let table_router_weak = Arc::downgrade(&parts.table_router);
-            let _ = parts.workers.shutdown();
+            // Match node shutdown: detach cached table runtimes before joining approval workers.
+            parts.table_router.shutdown();
+            parts
+                .workers
+                .shutdown()
+                .expect("pre-crash approval workers must stop cleanly");
             drop(parts);
             assert!(
                 slab_weak.strong_count() == 0
