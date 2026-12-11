@@ -1,13 +1,19 @@
 //! Shared HTTP status and JSON/text error mapping for `gamja-console`.
 
-use super::http::{BoxBody, boxed_text};
-use http::Response;
+use super::http::{BoxBody, boxed_text, bytes_response};
+use bytes::Bytes;
+use http::{HeaderName, HeaderValue, Response, StatusCode, header};
 use model::Error;
 
 /// Error type for IAM- and tenant-scoped user-space HTTP API operations.
 #[derive(Debug)]
 pub enum UserApiError {
     Forbidden(&'static str),
+    Json {
+        status: u16,
+        body: serde_json::Value,
+        request_id: Option<String>,
+    },
     Core(Error),
 }
 
@@ -35,6 +41,30 @@ impl ConsoleErrorMapper {
     pub(crate) fn user_to_response(err: &UserApiError) -> Response<BoxBody> {
         match err {
             UserApiError::Forbidden(msg) => boxed_text(403, msg),
+            UserApiError::Json {
+                status,
+                body,
+                request_id,
+            } => {
+                let code =
+                    StatusCode::from_u16(*status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+                let mut resp = bytes_response(
+                    code,
+                    HeaderValue::from_static("application/json"),
+                    Bytes::from(payload),
+                );
+                if let Some(req_id) = request_id
+                    && let Ok(val) = HeaderValue::from_str(req_id)
+                {
+                    resp.headers_mut().insert(
+                        HeaderName::from_static(contracts::headers::AMZN_REQUEST_ID),
+                        val,
+                    );
+                }
+                let _ = header::CONTENT_TYPE;
+                resp
+            }
             UserApiError::Core(core) => Self::to_response(core),
         }
     }

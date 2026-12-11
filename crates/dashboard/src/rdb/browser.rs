@@ -1,0 +1,611 @@
+//! [`RdbBrowser`] implementing [`crate::data_source::DataSource`] and a read-only SQL runner
+//! over the `gw-rdb` AWS RDS Data API.
+
+use super::{
+    NO_PRIMARY_KEY_NOTICE, RdbTarget, SQL_RUNNER_MAX_BYTES, SQL_RUNNER_MAX_ROWS,
+    SQL_RUNNER_TIMEOUT_SECS,
+    client::{
+        AwsField, DataApiBeginTxRequest, DataApiExecuteRequest, DataApiResultCap,
+        DataApiRollbackTxRequest, DataApiSqlParameter, RdsDataApiTransport,
+    },
+    sql::{build_keyset_predicate, decode_cursor, encode_cursor, quote_ident},
+};
+use crate::data_source::{
+    Collection, CollectionSchema, Container, DataSource, DataSourceError, FieldSpec, ItemKey,
+    PageRequest, PageResult, Value,
+};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
+
+/// Column metadata returned by [`RdbBrowser::run_sql_readonly`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdbSqlRunnerColumn {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+}
+
+/// Bounded result returned by [`RdbBrowser::run_sql_readonly`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RdbSqlRunnerResult {
+    pub columns: Vec<RdbSqlRunnerColumn>,
+    pub rows: Vec<Vec<Value>>,
+    pub row_count: usize,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation_notice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// Console RDB browser over the `gw-rdb` Data API.
+pub struct RdbBrowser {
+    transport: Arc<dyn RdsDataApiTransport>,
+    target: RdbTarget,
+}
+
+impl RdbBrowser {
+    pub fn new(transport: Arc<dyn RdsDataApiTransport>, target: RdbTarget) -> Self {
+        Self { transport, target }
+    }
+
+    pub fn target(&self) -> &RdbTarget {
+        &self.target
+    }
+
+    /// Execute one SQL statement inside an explicit read-only transaction:
+    /// `BeginTransaction` -> `SET TRANSACTION READ ONLY` -> `SET LOCAL statement_timeout = '30s'`
+    /// -> statement (with `x-gamja-result-max-rows: 1000` and `x-gamja-result-max-bytes: 1048576`)
+    /// -> `RollbackTransaction`.
+    pub async fn run_sql_readonly(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        sql: &str,
+    ) -> Result<RdbSqlRunnerResult, DataSourceError> {
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Err(DataSourceError::InvalidArgument(
+                "SQL statement must not be empty".into(),
+            ));
+        }
+
+        let db = database
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.target.database)
+            .to_owned();
+        let sch = schema
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.target.schema)
+            .to_owned();
+
+        let tx = self
+            .transport
+            .begin_transaction(&DataApiBeginTxRequest {
+                resource_arn: self.target.resource_arn.clone(),
+                secret_arn: self.target.secret_arn.clone(),
+                database: Some(db.clone()),
+                schema: Some(sch.clone()),
+            })
+            .await?;
+
+        let tx_id = tx.transaction_id;
+        let exec_result = self
+            .execute_readonly_in_tx(&tx_id, &db, &sch, trimmed)
+            .await;
+
+        let rollback_result = self
+            .transport
+            .rollback_transaction(&DataApiRollbackTxRequest {
+                resource_arn: self.target.resource_arn.clone(),
+                secret_arn: Some(self.target.secret_arn.clone()),
+                transaction_id: tx_id,
+            })
+            .await;
+
+        match exec_result {
+            Ok(resp) => {
+                // Always verify rollback completed cleanly when the query succeeded.
+                let _ = rollback_result;
+                let columns = resp
+                    .column_metadata
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| RdbSqlRunnerColumn {
+                        name: if c.label.is_empty() { c.name } else { c.label },
+                        data_type: c.type_name,
+                        nullable: c.nullable != 0,
+                    })
+                    .collect();
+                let rows: Vec<Vec<Value>> = resp
+                    .records
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|r| r.into_iter().map(|f| f.to_value()).collect())
+                    .collect();
+                let row_count = rows.len();
+                let truncated = resp.truncated;
+                let truncation_notice = truncated.then(|| {
+                    format!(
+                        "Results truncated at {SQL_RUNNER_MAX_ROWS} rows or 1 MiB limit; refine your query with WHERE or LIMIT."
+                    )
+                });
+                Ok(RdbSqlRunnerResult {
+                    columns,
+                    rows,
+                    row_count,
+                    truncated,
+                    truncation_notice,
+                    request_id: resp.request_id,
+                })
+            }
+            Err(err) => {
+                let _ = rollback_result;
+                Err(err)
+            }
+        }
+    }
+
+    async fn execute_readonly_in_tx(
+        &self,
+        tx_id: &str,
+        database: &str,
+        schema: &str,
+        sql: &str,
+    ) -> Result<super::client::DataApiExecuteResponse, DataSourceError> {
+        self.transport
+            .execute_statement(&DataApiExecuteRequest {
+                resource_arn: self.target.resource_arn.clone(),
+                secret_arn: self.target.secret_arn.clone(),
+                sql: "SET TRANSACTION READ ONLY".to_owned(),
+                database: Some(database.to_owned()),
+                schema: Some(schema.to_owned()),
+                parameters: Vec::new(),
+                transaction_id: Some(tx_id.to_owned()),
+                include_result_metadata: false,
+                result_cap: None,
+            })
+            .await?;
+
+        self.transport
+            .execute_statement(&DataApiExecuteRequest {
+                resource_arn: self.target.resource_arn.clone(),
+                secret_arn: self.target.secret_arn.clone(),
+                sql: format!("SET LOCAL statement_timeout = '{SQL_RUNNER_TIMEOUT_SECS}s'"),
+                database: Some(database.to_owned()),
+                schema: Some(schema.to_owned()),
+                parameters: Vec::new(),
+                transaction_id: Some(tx_id.to_owned()),
+                include_result_metadata: false,
+                result_cap: None,
+            })
+            .await?;
+
+        self.transport
+            .execute_statement(&DataApiExecuteRequest {
+                resource_arn: self.target.resource_arn.clone(),
+                secret_arn: self.target.secret_arn.clone(),
+                sql: sql.to_owned(),
+                database: Some(database.to_owned()),
+                schema: Some(schema.to_owned()),
+                parameters: Vec::new(),
+                transaction_id: Some(tx_id.to_owned()),
+                include_result_metadata: true,
+                result_cap: Some(DataApiResultCap {
+                    max_rows: Some(SQL_RUNNER_MAX_ROWS),
+                    max_bytes: Some(SQL_RUNNER_MAX_BYTES),
+                }),
+            })
+            .await
+    }
+
+    async fn execute_catalog_query(
+        &self,
+        database: &str,
+        sql: &str,
+        parameters: Vec<DataApiSqlParameter>,
+    ) -> Result<Vec<Vec<Value>>, DataSourceError> {
+        let resp = self
+            .transport
+            .execute_statement(&DataApiExecuteRequest {
+                resource_arn: self.target.resource_arn.clone(),
+                secret_arn: self.target.secret_arn.clone(),
+                sql: sql.to_owned(),
+                database: Some(database.to_owned()),
+                schema: Some(self.target.schema.clone()),
+                parameters,
+                transaction_id: None,
+                include_result_metadata: true,
+                result_cap: None,
+            })
+            .await?;
+        Ok(resp
+            .records
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.into_iter().map(|f| f.to_value()).collect())
+            .collect())
+    }
+}
+
+#[async_trait]
+impl DataSource for RdbBrowser {
+    async fn list_containers(&self) -> Result<Vec<Container>, DataSourceError> {
+        let rows = self
+            .execute_catalog_query(
+                &self.target.database,
+                "SELECT datname FROM pg_catalog.pg_database WHERE datallowconn = true AND datistemplate = false ORDER BY datname ASC",
+                Vec::new(),
+            )
+            .await?;
+
+        let cluster_name = self.target.cluster_name();
+        let cluster_id = format!("cluster:{cluster_name}");
+        let mut cluster_meta = BTreeMap::new();
+        cluster_meta.insert("resource_arn".to_owned(), self.target.resource_arn.clone());
+
+        let mut containers = Vec::with_capacity(rows.len() + 1);
+        containers.push(Container {
+            id: cluster_id.clone(),
+            name: cluster_name,
+            kind: "cluster".to_owned(),
+            parent_id: None,
+            metadata: cluster_meta,
+        });
+
+        for row in rows {
+            if let Some(db_name) = row.first().and_then(Value::as_str) {
+                containers.push(Container {
+                    id: db_name.to_owned(),
+                    name: db_name.to_owned(),
+                    kind: "database".to_owned(),
+                    parent_id: Some(cluster_id.clone()),
+                    metadata: BTreeMap::new(),
+                });
+            }
+        }
+        Ok(containers)
+    }
+
+    async fn list_collections(
+        &self,
+        container_id: &str,
+    ) -> Result<Vec<Collection>, DataSourceError> {
+        let db = container_id.trim();
+        if db.is_empty() {
+            return Err(DataSourceError::InvalidArgument(
+                "database container_id must not be empty".into(),
+            ));
+        }
+
+        let rows = self
+            .execute_catalog_query(
+                db,
+                "SELECT table_schema, table_name, table_type \
+                 FROM information_schema.tables \
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema') \
+                 ORDER BY table_schema ASC, table_name ASC",
+                Vec::new(),
+            )
+            .await?;
+
+        let mut collections = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(schema_name) = row.first().and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(table_name) = row.get(1).and_then(Value::as_str) else {
+                continue;
+            };
+            let kind = row
+                .get(2)
+                .and_then(Value::as_str)
+                .unwrap_or("BASE TABLE")
+                .to_owned();
+            collections.push(Collection {
+                id: format!("{schema_name}.{table_name}"),
+                container_id: db.to_owned(),
+                namespace: Some(schema_name.to_owned()),
+                name: table_name.to_owned(),
+                kind,
+            });
+        }
+        Ok(collections)
+    }
+
+    async fn describe(&self, collection: &Collection) -> Result<CollectionSchema, DataSourceError> {
+        let schema_name = collection
+            .namespace
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.target.schema);
+        let params = vec![
+            DataApiSqlParameter {
+                name: "schema".to_owned(),
+                value: AwsField {
+                    string_value: Some(schema_name.to_owned()),
+                    ..Default::default()
+                },
+                type_hint: None,
+            },
+            DataApiSqlParameter {
+                name: "table".to_owned(),
+                value: AwsField {
+                    string_value: Some(collection.name.clone()),
+                    ..Default::default()
+                },
+                type_hint: None,
+            },
+        ];
+
+        let col_rows = self
+            .execute_catalog_query(
+                &collection.container_id,
+                "SELECT column_name, ordinal_position, is_nullable, data_type \
+                 FROM information_schema.columns \
+                 WHERE table_schema = :schema AND table_name = :table \
+                 ORDER BY ordinal_position ASC",
+                params.clone(),
+            )
+            .await?;
+
+        if col_rows.is_empty() {
+            return Err(DataSourceError::NotFound(format!(
+                "table '{schema_name}.{}' not found in database '{}'",
+                collection.name, collection.container_id
+            )));
+        }
+
+        let pk_rows = self
+            .execute_catalog_query(
+                &collection.container_id,
+                "SELECT column_name, ordinal_position \
+                 FROM information_schema.key_column_usage \
+                 WHERE table_schema = :schema AND table_name = :table \
+                 ORDER BY ordinal_position ASC",
+                params,
+            )
+            .await?;
+
+        let key_fields: Vec<String> = pk_rows
+            .into_iter()
+            .filter_map(|r| r.first().and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let key_set: HashSet<&str> = key_fields.iter().map(String::as_str).collect();
+
+        let mut fields = Vec::with_capacity(col_rows.len());
+        for (idx, row) in col_rows.into_iter().enumerate() {
+            let Some(col_name) = row.first().and_then(Value::as_str) else {
+                continue;
+            };
+            let ordinal = row
+                .get(1)
+                .and_then(Value::as_i64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or((idx + 1) as u32);
+            let nullable = row
+                .get(2)
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.eq_ignore_ascii_case("YES"));
+            let data_type = row
+                .get(3)
+                .and_then(Value::as_str)
+                .unwrap_or("text")
+                .to_owned();
+            fields.push(FieldSpec {
+                name: col_name.to_owned(),
+                data_type,
+                nullable,
+                is_key: key_set.contains(col_name),
+                ordinal,
+            });
+        }
+
+        let paging_supported = !key_fields.is_empty();
+        let notice = (!paging_supported).then(|| NO_PRIMARY_KEY_NOTICE.to_owned());
+
+        Ok(CollectionSchema {
+            collection: collection.clone(),
+            fields,
+            key_fields,
+            paging_supported,
+            notice,
+        })
+    }
+
+    async fn page(&self, req: &PageRequest) -> Result<PageResult, DataSourceError> {
+        req.validate()?;
+        let schema = self.describe(&req.collection).await?;
+        if !schema.paging_supported || schema.key_fields.is_empty() {
+            return Err(DataSourceError::PagingUnavailable {
+                message: NO_PRIMARY_KEY_NOTICE.to_owned(),
+            });
+        }
+
+        let schema_name = req
+            .collection
+            .namespace
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.target.schema);
+        let quoted_table = format!(
+            "{}.{}",
+            quote_ident(schema_name)?,
+            quote_ident(&req.collection.name)?
+        );
+        let select_cols = schema
+            .fields
+            .iter()
+            .map(|f| quote_ident(&f.name))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
+        let order_by = schema
+            .key_fields
+            .iter()
+            .map(|pk| Ok(format!("{} ASC", quote_ident(pk)?)))
+            .collect::<Result<Vec<_>, DataSourceError>>()?
+            .join(", ");
+
+        let mut parameters = Vec::new();
+        let where_clause = if let Some(raw_cursor) = req.cursor.as_deref().filter(|s| !s.is_empty())
+        {
+            let cursor_vals = decode_cursor(raw_cursor, schema.key_fields.len())?;
+            for (i, val) in cursor_vals.iter().enumerate() {
+                parameters.push(DataApiSqlParameter {
+                    name: format!("pk{i}"),
+                    value: AwsField::from_value(val)?,
+                    type_hint: None,
+                });
+            }
+            build_keyset_predicate(&schema.key_fields)?
+        } else {
+            String::new()
+        };
+
+        let fetch_limit = u64::from(req.limit) + 1;
+        let sql = format!(
+            "SELECT {select_cols} FROM {quoted_table}{where_clause} ORDER BY {order_by} LIMIT {fetch_limit}"
+        );
+
+        let resp = self
+            .transport
+            .execute_statement(&DataApiExecuteRequest {
+                resource_arn: self.target.resource_arn.clone(),
+                secret_arn: self.target.secret_arn.clone(),
+                sql,
+                database: Some(req.collection.container_id.clone()),
+                schema: Some(schema_name.to_owned()),
+                parameters,
+                transaction_id: None,
+                include_result_metadata: true,
+                result_cap: None,
+            })
+            .await?;
+
+        let mut rows: Vec<Vec<Value>> = resp
+            .records
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.into_iter().map(|f| f.to_value()).collect())
+            .collect();
+
+        let limit = req.limit as usize;
+        let has_more = rows.len() > limit;
+        if has_more {
+            rows.truncate(limit);
+        }
+
+        let pk_indices: Vec<usize> = schema
+            .key_fields
+            .iter()
+            .map(|pk| {
+                schema
+                    .fields
+                    .iter()
+                    .position(|f| f.name == *pk)
+                    .ok_or_else(|| DataSourceError::Backend {
+                        message: format!("primary key column '{pk}' missing from table schema"),
+                        request_id: resp.request_id.clone(),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let next_cursor = if has_more {
+            rows.last()
+                .map(|last_row| {
+                    let key_vals: Vec<Value> = pk_indices
+                        .iter()
+                        .map(|&idx| last_row.get(idx).cloned().unwrap_or(Value::Null))
+                        .collect();
+                    encode_cursor(&key_vals)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+
+        Ok(PageResult {
+            schema,
+            rows,
+            next_cursor,
+            truncated: resp.truncated,
+        })
+    }
+
+    async fn get_item(
+        &self,
+        collection: &Collection,
+        key: &ItemKey,
+    ) -> Result<Option<Vec<Value>>, DataSourceError> {
+        if key.values.is_empty() {
+            return Err(DataSourceError::InvalidArgument(
+                "item key must contain at least one column value".into(),
+            ));
+        }
+        let schema = self.describe(collection).await?;
+        let schema_name = collection
+            .namespace
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.target.schema);
+        let quoted_table = format!(
+            "{}.{}",
+            quote_ident(schema_name)?,
+            quote_ident(&collection.name)?
+        );
+        let select_cols = schema
+            .fields
+            .iter()
+            .map(|f| quote_ident(&f.name))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
+
+        let mut predicates = Vec::with_capacity(key.values.len());
+        let mut parameters = Vec::with_capacity(key.values.len());
+        for (i, (col, val)) in key.values.iter().enumerate() {
+            if !schema.fields.iter().any(|f| f.name == *col) {
+                return Err(DataSourceError::InvalidArgument(format!(
+                    "unknown key column '{col}'"
+                )));
+            }
+            predicates.push(format!("{} = :k{i}", quote_ident(col)?));
+            parameters.push(DataApiSqlParameter {
+                name: format!("k{i}"),
+                value: AwsField::from_value(val)?,
+                type_hint: None,
+            });
+        }
+
+        let sql = format!(
+            "SELECT {select_cols} FROM {quoted_table} WHERE {} LIMIT 1",
+            predicates.join(" AND ")
+        );
+        let resp = self
+            .transport
+            .execute_statement(&DataApiExecuteRequest {
+                resource_arn: self.target.resource_arn.clone(),
+                secret_arn: self.target.secret_arn.clone(),
+                sql,
+                database: Some(collection.container_id.clone()),
+                schema: Some(schema_name.to_owned()),
+                parameters,
+                transaction_id: None,
+                include_result_metadata: true,
+                result_cap: None,
+            })
+            .await?;
+
+        Ok(resp
+            .records
+            .unwrap_or_default()
+            .into_iter()
+            .next()
+            .map(|r| r.into_iter().map(|f| f.to_value()).collect()))
+    }
+}

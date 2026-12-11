@@ -250,6 +250,7 @@ fn user_ops(
             registry: None,
             webdav: None,
             nfs: None,
+            rdb: None,
         },
     })
     .unwrap()

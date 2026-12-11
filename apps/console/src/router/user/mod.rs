@@ -4,6 +4,7 @@
 mod catalogs;
 mod events_stream;
 mod exact;
+mod rdb;
 mod routes;
 mod tables;
 mod volumes_webhooks;
@@ -231,6 +232,10 @@ impl UserRouterState {
                     ctx.body_bytes,
                 )
                 .await
+            }
+            UserDomain::Rdb => {
+                ctx.reject_unsupported_branch()?;
+                self.dispatch_user_rdb(ctx, sub_path).await
             }
         }
     }

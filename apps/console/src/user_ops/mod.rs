@@ -36,6 +36,8 @@ pub struct UserEndpointsResponse {
     pub registry: Option<String>,
     pub webdav: Option<String>,
     pub nfs: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdb: Option<String>,
 }
 
 pub struct UserOpsService {
@@ -49,6 +51,8 @@ pub struct UserOpsService {
     pub(crate) catalogs: ResourceCatalogs,
     pub(crate) block_volumes: BlockVolumeCatalog,
     pub(crate) endpoints: UserEndpointsResponse,
+    pub(crate) rdb_region: String,
+    pub(crate) rdb_allow_insecure_http: bool,
     pub(crate) public_origin: String,
 }
 
@@ -88,8 +92,27 @@ impl UserOpsService {
             catalogs,
             block_volumes,
             endpoints,
+            rdb_region: "us-east-1".to_owned(),
+            rdb_allow_insecure_http: false,
             public_origin,
         })
+    }
+
+    pub fn with_rdb_config(
+        mut self,
+        endpoint: Option<String>,
+        region: impl Into<String>,
+        allow_insecure_http: bool,
+    ) -> Self {
+        if endpoint.is_some() {
+            self.endpoints.rdb = endpoint;
+        }
+        let r = region.into();
+        if !r.trim().is_empty() {
+            self.rdb_region = r;
+        }
+        self.rdb_allow_insecure_http = allow_insecure_http;
+        self
     }
 
     #[cfg(test)]
@@ -219,6 +242,7 @@ pub(crate) mod tests {
                 registry: None,
                 webdav: None,
                 nfs: None,
+                rdb: None,
             },
         })
         .unwrap()
