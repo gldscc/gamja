@@ -2,7 +2,7 @@ use super::data::{
     DIM_DENSE, DenseCorpus, LatencySummary, NPROBE, NUM_DENSE_DOCS, OVERSAMPLE, Rng, TOP_K, nanos,
     summarize_series,
 };
-use crate::{Result, metrics::Series};
+use crate::{Result, metrics::Series, suite::build_kv_schema};
 use branch::{
     codec::encode_ref,
     keys::{HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, branch_meta_key, branch_pin_key},
@@ -11,10 +11,10 @@ use branch::{
 use contracts::{
     branch::{BranchId, BranchRef, BranchScope, BranchSelector, BranchStatus},
     table::{
-        AttributeType, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
-        DeleteItemReq, FusionStrategy, HybridQueryReq, Item, KeyAttribute, KeyScalar, KeySchema,
-        MAX_BATCH_WRITE_ITEMS, PutItemReq, ReturnValues, TableBranchContext, TableId, TableKey,
-        TablePort, TableSchema, VectorQueryReq, VectorSearchPort,
+        AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, DeleteItemReq,
+        FusionStrategy, HybridQueryReq, Item, KeyScalar, MAX_BATCH_WRITE_ITEMS, PutItemReq,
+        ReturnValues, TableBranchContext, TableId, TableKey, TablePort, VectorQueryReq,
+        VectorSearchPort,
     },
 };
 use serde::Serialize;
@@ -108,31 +108,7 @@ fn write_main_batches(engine: &TableEngine, tid: TableId, items: &[Item]) -> Res
 }
 
 fn create_tick_table(engine: &TableEngine) -> Result<()> {
-    let schema = TableSchema {
-        id: BENCH_TICK_TABLE_ID,
-        name: "branch_snapshot_tick".into(),
-        ownership: contracts::table::TableOwnership::default(),
-        key_schema: KeySchema {
-            partition_key: KeyAttribute {
-                name: "pk".into(),
-                kind: AttributeType::String,
-            },
-            sort_key: Some(KeyAttribute {
-                name: "sk".into(),
-                kind: AttributeType::Number,
-            }),
-        },
-        lsis: Vec::new(),
-        gsis: Vec::new(),
-        vector_indexes: Vec::new(),
-        sparse_indexes: Vec::new(),
-        payload_indexes: Vec::new(),
-        multi_vector_indexes: Vec::new(),
-        ttl: None,
-        throughput: contracts::table::ProvisionedThroughput::default(),
-        created_at_ms: 1_700_000_000_000,
-        incarnation: 0,
-    };
+    let schema = build_kv_schema(BENCH_TICK_TABLE_ID, "branch_snapshot_tick");
     engine.create_table(&schema)?;
     Ok(())
 }
