@@ -2,7 +2,8 @@ import { RowActions } from '@/components/shared/RowActions';
 import { GitCompare, GitMerge, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
+import type { Resource } from '@/hooks/useResource';
 import {
   Table,
   TableBody,
@@ -17,6 +18,8 @@ import type { BranchRef } from '@/lib/types';
 
 export interface BranchListTableProps {
   branches: BranchRef[];
+  resource: Resource<BranchRef[]>;
+  metadataReady: boolean;
   page: number;
   pageSize: number;
   onPageChange: (page: number) => void;
@@ -28,6 +31,8 @@ export interface BranchListTableProps {
 
 export function BranchListTable({
   branches,
+  resource,
+  metadataReady,
   page,
   pageSize,
   onPageChange,
@@ -37,9 +42,21 @@ export function BranchListTable({
   onDelete,
 }: BranchListTableProps) {
   const paged = paginateSlice(branches, page, pageSize);
+  const { data, error, updatedAt, refreshing, reload } = resource;
+  const subject = t('branches.title');
 
   return (
     <div className="overflow-hidden">
+      {data !== undefined && error && (
+        <StaleNotice
+          error={error}
+          subject={subject}
+          updatedAt={updatedAt}
+          onRetry={() => void reload()}
+          retrying={refreshing}
+          className="m-3"
+        />
+      )}
       <Table>
         <TableHeader>
           <TableRow>
@@ -53,7 +70,14 @@ export function BranchListTable({
         </TableHeader>
         <TableBody>
           {paged.rows.length === 0 ? (
-            <TableEmptyRow colSpan={6} message={t('branches.no_branches')} />
+            <TableStateRow
+              colSpan={6}
+              subject={subject}
+              loading={data === undefined && refreshing}
+              error={data === undefined ? error : null}
+              emptyMessage={t('branches.no_branches')}
+              onRetry={() => void reload()}
+            />
           ) : (
             paged.rows.map((b) => (
               <TableRow key={b.branch_id}>
@@ -77,9 +101,21 @@ export function BranchListTable({
                   <RowActions
                     rowLabel={b.branch_id}
                     inline={[
-                      { label: t('branches.diff'), icon: GitCompare, onClick: () => onDiff(b) },
+                      {
+                        label: t('branches.diff'),
+                        icon: GitCompare,
+                        onClick: () => onDiff(b),
+                        disabled: !metadataReady,
+                      },
                       ...(b.status === 'active'
-                        ? [{ label: t('branches.merge'), icon: GitMerge, onClick: () => onMerge(b) }]
+                        ? [
+                            {
+                              label: t('branches.merge'),
+                              icon: GitMerge,
+                              onClick: () => onMerge(b),
+                              disabled: !metadataReady,
+                            },
+                          ]
                         : []),
                     ]}
                     menu={[
@@ -88,6 +124,7 @@ export function BranchListTable({
                         ariaLabel: t('branches.delete_branch_label', { id: b.branch_id }),
                         icon: Trash2,
                         danger: true,
+                        disabled: !metadataReady,
                         onClick: () => onDelete(b),
                       },
                     ]}

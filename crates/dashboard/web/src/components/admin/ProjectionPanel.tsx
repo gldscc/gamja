@@ -1,4 +1,4 @@
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import { Copy, Layers, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
@@ -25,10 +25,9 @@ import {
 } from '@/components/ui/table';
 import { ApiError, deleteAdminProjection, listAdminProjections } from '@/lib/api';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import { byteText } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import type { ProjectionRef } from '@/lib/types';
 
 export interface ProjectionPanelProps {
   csrfToken: string;
@@ -41,38 +40,30 @@ export function ProjectionPanel({
 }: ProjectionPanelProps) {
   const { toast } = useToast();
   const { copy } = useCopyToClipboard();
-  const [projections, setProjections] = React.useState<ProjectionRef[]>([]);
+  const { status, data, error, updatedAt, refreshing, reload } = useResource(
+    listAdminProjections,
+    [refreshSignal],
+  );
+  const metadataReady = status === 'ready' && !refreshing;
+  const subject = t('projections.title');
   const [kindFilter, setKindFilter] = React.useState<'all' | 's3_bucket' | 'oci_repository_tag'>('all');
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
   const [busy, setBusy] = React.useState(false);
-  const projectionsReq = useLatestRequest();
-
-  const loadProjections = React.useCallback(async () => {
-    await projectionsReq.run(
-      () => Promise.resolve(listAdminProjections()),
-      (list) => setProjections(Array.isArray(list) ? list : []),
-      () => setProjections([]),
-    );
-  }, [projectionsReq]);
-
-  React.useEffect(() => {
-    void loadProjections();
-  }, [loadProjections, refreshSignal]);
 
   const filtered = React.useMemo(
-    () => projections.filter((p) => kindFilter === 'all' || p.source.kind === kindFilter),
-    [projections, kindFilter],
+    () => data?.filter((p) => kindFilter === 'all' || p.source.kind === kindFilter) ?? [],
+    [data, kindFilter],
   );
   const paged = paginateSlice(filtered, page, pageSize);
 
   async function handleUnmount(id: string) {
-    if (busy) return;
+    if (busy || !metadataReady) return;
     setBusy(true);
     try {
       await deleteAdminProjection(id, csrfToken);
       toast(t('projections.toast_unmounted', { id }), 'success');
-      await loadProjections();
+      await reload();
     } catch (err) {
       toast(
         err instanceof ApiError
@@ -111,6 +102,16 @@ export function ProjectionPanel({
       </CardHeader>
 
       <div className="overflow-hidden">
+        {data !== undefined && error && (
+          <StaleNotice
+            error={error}
+            subject={subject}
+            updatedAt={updatedAt}
+            onRetry={() => void reload()}
+            retrying={refreshing}
+            className="m-3"
+          />
+        )}
         <Table>
           <TableHeader>
             <TableRow>
@@ -125,7 +126,14 @@ export function ProjectionPanel({
           </TableHeader>
           <TableBody>
             {paged.rows.length === 0 ? (
-              <TableEmptyRow colSpan={7} message={t('projections.empty')} />
+              <TableStateRow
+                colSpan={7}
+                subject={subject}
+                loading={data === undefined && refreshing}
+                error={data === undefined ? error : null}
+                emptyMessage={t('projections.empty')}
+                onRetry={() => void reload()}
+              />
             ) : (
               paged.rows.map((p) => (
                 <TableRow key={p.projection_id}>
@@ -170,7 +178,7 @@ export function ProjectionPanel({
                       variant="ghost"
                       className="text-muted hover:text-danger-strong"
                       onClick={() => void handleUnmount(p.projection_id)}
-                      disabled={busy}
+                      disabled={busy || !metadataReady}
                       aria-label={t('projections.unmount_label', { id: p.projection_id })}
                       icon={Trash2}
                     >

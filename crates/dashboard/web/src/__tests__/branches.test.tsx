@@ -36,11 +36,13 @@ vi.mock('@/lib/api', async (importOriginal) => {
 });
 
 function wrap(ui: React.ReactNode) {
-  return render(
-    <TooltipProvider>
-      <NotificationProvider>{ui}</NotificationProvider>
-    </TooltipProvider>,
-  );
+  return render(ui, {
+    wrapper: ({ children }) => (
+      <TooltipProvider>
+        <NotificationProvider>{children}</NotificationProvider>
+      </TooltipProvider>
+    ),
+  });
 }
 
 const SAMPLE_BRANCH: BranchRef = {
@@ -79,6 +81,171 @@ const CONFLICT_REPORT: MergeReport = {
   ],
   merged_at_ms: 1_700_000_001_000,
 };
+
+describe('Admin branch list resource states', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.listAdminBranches).mockReset();
+  });
+
+  it('distinguishes first load, failed load and an empty successful retry', async () => {
+    const user = userEvent.setup();
+    let rejectLoad!: (error: Error) => void;
+    let resolveRetry!: (branches: BranchRef[]) => void;
+    vi.mocked(api.listAdminBranches)
+      .mockImplementationOnce(
+        () => new Promise((_, reject) => { rejectLoad = reject; }),
+      )
+      .mockImplementationOnce(
+        () => new Promise((resolve) => { resolveRetry = resolve; }),
+      );
+
+    wrap(<BranchPanel csrfToken="csrf-admin" />);
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+    expect(screen.queryByText('No COW branches created.')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'New branch' })).toBeDisabled();
+
+    await act(async () => rejectLoad(new api.ApiError(503, 'Unavailable')));
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Data Branches (COW)');
+    expect(screen.queryByText('No COW branches created.')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'New branch' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled();
+    await act(async () => resolveRetry([]));
+
+    expect(screen.getByText('No COW branches created.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: 'Loading' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'New branch' })).toBeEnabled();
+    expect(api.listAdminBranches).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { label: 'populated', previous: [SAMPLE_BRANCH] },
+    { label: 'empty', previous: [] },
+  ])('preserves a $label snapshot during a failed refresh and replaces it on retry', async ({ previous }) => {
+    const user = userEvent.setup();
+    let rejectRefresh!: (error: Error) => void;
+    vi.mocked(api.listAdminBranches)
+      .mockResolvedValueOnce(previous)
+      .mockImplementationOnce(
+        () => new Promise((_, reject) => { rejectRefresh = reject; }),
+      )
+      .mockResolvedValueOnce(previous.length ? [] : [SAMPLE_BRANCH]);
+
+    const { rerender } = wrap(<BranchPanel csrfToken="csrf-admin" />);
+    const previousText = previous.length ? SAMPLE_BRANCH.branch_id : 'No COW branches created.';
+    await screen.findByText(previousText);
+    rerender(<BranchPanel csrfToken="csrf-admin" refreshSignal={1} />);
+    expect(screen.getByText(previousText)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'New branch' })).toBeDisabled();
+    await act(async () => rejectRefresh(new api.ApiError(503, 'Unavailable')));
+
+    expect(screen.getByText(/Data Branches \(COW\) could not be refreshed/)).toBeInTheDocument();
+    expect(screen.getByText(previousText)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'New branch' })).toBeDisabled();
+    if (previous.length) {
+      expect(screen.getByRole('button', { name: 'Diff' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Merge' })).toBeDisabled();
+      await user.click(screen.getByRole('button', { name: 'More actions: exp/rag-v2' }));
+      expect(screen.getByRole('menuitem', { name: 'Delete branch exp/rag-v2' })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+      await user.keyboard('{Escape}');
+
+      // A filter that hides every stale row must not also hide the refresh failure.
+      await user.click(screen.getByRole('combobox', { name: 'Branch scope filter' }));
+      await user.click(screen.getByRole('option', { name: 'Bucket' }));
+      expect(screen.getByText('No COW branches created.')).toBeInTheDocument();
+      expect(screen.getByText(/Data Branches \(COW\) could not be refreshed/)).toBeInTheDocument();
+      await user.click(screen.getByRole('combobox', { name: 'Branch scope filter' }));
+      await user.click(screen.getByRole('option', { name: 'All Scopes' }));
+      expect(screen.getByText(previousText)).toBeInTheDocument();
+    }
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await screen.findByText(previous.length ? 'No COW branches created.' : SAMPLE_BRANCH.branch_id);
+    expect(screen.queryByText(/Data Branches \(COW\) could not be refreshed/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'New branch' })).toBeEnabled();
+    expect(api.listAdminBranches).toHaveBeenCalledTimes(3);
+    expect(api.createAdminBranch).not.toHaveBeenCalled();
+    expect(api.mergeAdminBranch).not.toHaveBeenCalled();
+    expect(api.deleteAdminBranch).not.toHaveBeenCalled();
+  });
+
+  it('retains a stale snapshot if reload fails after a committed merge', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.listAdminBranches)
+      .mockResolvedValueOnce([SAMPLE_BRANCH])
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([{ ...SAMPLE_BRANCH, status: 'merged' }]);
+    vi.mocked(api.mergeAdminBranch).mockResolvedValue({
+      ...CONFLICT_REPORT,
+      conflicts: [],
+      committed_generation: 8,
+    });
+
+    wrap(<BranchPanel csrfToken="csrf-admin" />);
+    await user.click(await screen.findByRole('button', { name: 'Merge' }));
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Merge' }));
+
+    expect(await screen.findByText('Merged exp/rag-v2 into main')).toBeInTheDocument();
+    expect(await screen.findByText(/Data Branches \(COW\) could not be refreshed/)).toBeInTheDocument();
+    expect(screen.getByText(SAMPLE_BRANCH.branch_id)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Merge' })).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByText(/Data Branches \(COW\) could not be refreshed/)).not.toBeInTheDocument());
+    expect(screen.queryByRole('button', { name: 'Merge' })).not.toBeInTheDocument();
+    expect(api.mergeAdminBranch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['create', 'merge', 'delete'] as const)('gates an already-open %s dialog when metadata becomes unavailable', async (action) => {
+    const user = userEvent.setup();
+    let rejectRefresh!: (error: Error) => void;
+    vi.mocked(api.listAdminBranches)
+      .mockResolvedValueOnce([SAMPLE_BRANCH])
+      .mockImplementationOnce(
+        () => new Promise((_, reject) => { rejectRefresh = reject; }),
+      )
+      .mockResolvedValueOnce([SAMPLE_BRANCH]);
+
+    const { rerender } = wrap(<BranchPanel csrfToken="csrf-admin" />);
+    await screen.findByText(SAMPLE_BRANCH.branch_id);
+    let submit: HTMLElement;
+    if (action === 'create') {
+      await user.click(screen.getByRole('button', { name: 'New branch' }));
+      const dialog = screen.getByRole('dialog');
+      await user.type(within(dialog).getByPlaceholderText('exp/rag-v2'), 'exp/new');
+      await user.type(within(dialog).getByPlaceholderText('docs_rag'), 'docs_rag');
+      submit = within(dialog).getByRole('button', { name: 'Create' });
+    } else if (action === 'merge') {
+      await user.click(screen.getByRole('button', { name: 'Merge' }));
+      submit = within(screen.getByRole('dialog')).getByRole('button', { name: 'Merge' });
+    } else {
+      await user.click(screen.getByRole('button', { name: 'More actions: exp/rag-v2' }));
+      await user.click(screen.getByRole('menuitem', { name: 'Delete branch exp/rag-v2' }));
+      submit = within(screen.getByRole('alertdialog')).getByRole('button', { name: 'Delete' });
+    }
+    expect(submit).toBeEnabled();
+    rerender(<BranchPanel csrfToken="csrf-admin" refreshSignal={1} />);
+    expect(submit).toBeDisabled();
+
+    await act(async () => rejectRefresh(new Error('offline')));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(screen.getByText(/Data Branches \(COW\) could not be refreshed/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'New branch' })).toBeEnabled());
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(api.createAdminBranch).not.toHaveBeenCalled();
+    expect(api.mergeAdminBranch).not.toHaveBeenCalled();
+    expect(api.deleteAdminBranch).not.toHaveBeenCalled();
+  });
+});
 
 describe('Admin branch merge outcomes', () => {
   beforeEach(() => {

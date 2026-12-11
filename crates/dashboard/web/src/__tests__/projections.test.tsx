@@ -1,6 +1,7 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ProjectionPanel } from '@/components/admin/ProjectionPanel';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
@@ -33,11 +34,13 @@ vi.mock('@/lib/api', async (importOriginal) => {
 });
 
 function wrap(ui: React.ReactNode) {
-  return render(
-    <TooltipProvider>
-      <NotificationProvider>{ui}</NotificationProvider>
-    </TooltipProvider>,
-  );
+  return render(ui, {
+    wrapper: ({ children }) => (
+      <TooltipProvider>
+        <NotificationProvider>{children}</NotificationProvider>
+      </TooltipProvider>
+    ),
+  });
 }
 
 const S3_PROJECTION: ProjectionRef = {
@@ -77,6 +80,114 @@ const OCI_PROJECTION: ProjectionRef = {
   copied_bytes: 0,
   created_at_ms: 1_700_000_000_500,
 };
+
+describe('Admin projection list resource states', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.listAdminProjections).mockReset();
+  });
+
+  it('distinguishes first load, failed load and an empty successful retry', async () => {
+    const user = userEvent.setup();
+    let rejectLoad!: (error: Error) => void;
+    let resolveRetry!: (projections: ProjectionRef[]) => void;
+    vi.mocked(api.listAdminProjections)
+      .mockImplementationOnce(
+        () => new Promise((_, reject) => { rejectLoad = reject; }),
+      )
+      .mockImplementationOnce(
+        () => new Promise((resolve) => { resolveRetry = resolve; }),
+      );
+
+    wrap(<ProjectionPanel csrfToken="csrf-admin" />);
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+    expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
+
+    await act(async () => rejectLoad(new api.ApiError(503, 'Unavailable')));
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Unified Projections');
+    expect(screen.queryByText('No active unified projections.')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled();
+    await act(async () => resolveRetry([]));
+
+    expect(screen.getByText('No active unified projections.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: 'Loading' })).not.toBeInTheDocument();
+    expect(api.listAdminProjections).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { label: 'populated', previous: [S3_PROJECTION] },
+    { label: 'empty', previous: [] },
+  ])('preserves a $label snapshot during a failed refresh and replaces it on retry', async ({ previous }) => {
+    const user = userEvent.setup();
+    let rejectRefresh!: (error: Error) => void;
+    vi.mocked(api.listAdminProjections)
+      .mockResolvedValueOnce(previous)
+      .mockImplementationOnce(
+        () => new Promise((_, reject) => { rejectRefresh = reject; }),
+      )
+      .mockResolvedValueOnce(previous.length ? [] : [S3_PROJECTION]);
+
+    const { rerender } = wrap(<ProjectionPanel csrfToken="csrf-admin" />);
+    const previousText = previous.length ? S3_PROJECTION.projection_id : 'No active unified projections.';
+    await screen.findByText(previousText);
+    rerender(<ProjectionPanel csrfToken="csrf-admin" refreshSignal={1} />);
+    expect(screen.getByText(previousText)).toBeInTheDocument();
+    if (previous.length) {
+      expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
+    }
+    await act(async () => rejectRefresh(new api.ApiError(503, 'Unavailable')));
+
+    expect(screen.getByText(/Unified Projections could not be refreshed/)).toBeInTheDocument();
+    expect(screen.getByText(previousText)).toBeInTheDocument();
+    if (previous.length) {
+      expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Copy export path proj-s3-ml-data' })).toBeEnabled();
+      await user.click(screen.getByRole('combobox', { name: 'Projection source filter' }));
+      await user.click(screen.getByRole('option', { name: 'OCI Registry' }));
+      expect(screen.getByText('No active unified projections.')).toBeInTheDocument();
+      expect(screen.getByText(/Unified Projections could not be refreshed/)).toBeInTheDocument();
+      await user.click(screen.getByRole('combobox', { name: 'Projection source filter' }));
+      await user.click(screen.getByRole('option', { name: 'All Sources' }));
+      expect(screen.getByText(previousText)).toBeInTheDocument();
+    }
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await screen.findByText(previous.length ? 'No active unified projections.' : S3_PROJECTION.projection_id);
+    expect(screen.queryByText(/Unified Projections could not be refreshed/)).not.toBeInTheDocument();
+    if (!previous.length) {
+      expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeEnabled();
+    }
+    expect(api.listAdminProjections).toHaveBeenCalledTimes(3);
+    expect(api.deleteAdminProjection).not.toHaveBeenCalled();
+  });
+
+  it('marks the last projection snapshot stale if the post-unmount reload fails', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.listAdminProjections)
+      .mockResolvedValueOnce([S3_PROJECTION])
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce([]);
+    vi.mocked(api.deleteAdminProjection).mockResolvedValue({
+      deleted: true,
+      projection_id: S3_PROJECTION.projection_id,
+    });
+
+    wrap(<ProjectionPanel csrfToken="csrf-admin" />);
+    await user.click(await screen.findByRole('button', { name: 'Unmount proj-s3-ml-data' }));
+    expect(await screen.findByText(/Unified Projections could not be refreshed/)).toBeInTheDocument();
+    expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Unmount proj-s3-ml-data' })).toBeDisabled();
+    expect(api.deleteAdminProjection).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('No active unified projections.')).toBeInTheDocument();
+    expect(screen.queryByText(S3_PROJECTION.projection_id)).not.toBeInTheDocument();
+    expect(api.deleteAdminProjection).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/RegistryView)', () => {
   beforeEach(() => {
