@@ -35,6 +35,23 @@ interface ConnectedTarget {
   secret_arn: string;
 }
 
+interface ConfirmedConnection {
+  session: number;
+  target: ConnectedTarget;
+}
+
+interface KeyedSqlResult {
+  session: number;
+  targetKey: string;
+  result: RdbSqlRunnerResult;
+}
+
+interface KeyedSqlError {
+  session: number;
+  targetKey: string;
+  error: Error;
+}
+
 function targetCacheKey(target: ConnectedTarget | null): string {
   return target ? `${target.resource_arn}\0${target.secret_arn}` : '';
 }
@@ -44,7 +61,8 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
     'arn:gamja:rdb:us-east-1:root:cluster:default',
   );
   const [secretArn, setSecretArn] = React.useState('');
-  const [connectedTarget, setConnectedTarget] = React.useState<ConnectedTarget | null>(null);
+  const [confirmedConnection, setConfirmedConnection] =
+    React.useState<ConfirmedConnection | null>(null);
   const [activeTab, setActiveTab] = React.useState<RdbTab>('grid');
 
   const [containers, setContainers] = React.useState<DataSourceContainer[]>([]);
@@ -70,14 +88,16 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
 
   const [sql, setSql] = React.useState('SELECT count(*) FROM public.items;');
   const [sqlRunning, setSqlRunning] = React.useState(false);
-  const [sqlResult, setSqlResult] = React.useState<RdbSqlRunnerResult | null>(null);
-  const [sqlError, setSqlError] = React.useState<Error | null>(null);
+  const [sqlResultEntry, setSqlResultEntry] = React.useState<KeyedSqlResult | null>(null);
+  const [sqlErrorEntry, setSqlErrorEntry] = React.useState<KeyedSqlError | null>(null);
 
   const treeReq = useLatestRequest();
   const gridReq = useLatestRequest();
   const sqlReq = useLatestRequest();
   const targetSessionRef = React.useRef(0);
+  const confirmedConnectionRef = React.useRef<ConfirmedConnection | null>(null);
 
+  const connectedTarget = confirmedConnection?.target ?? null;
   const activeTargetKey = targetCacheKey(connectedTarget);
   const collectionsByDb = React.useMemo(() => {
     if (!activeTargetKey) return {};
@@ -91,6 +111,21 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
     return scoped;
   }, [activeTargetKey, collectionsByTargetDb]);
 
+  const activeSqlResult =
+    confirmedConnection &&
+    sqlResultEntry &&
+    sqlResultEntry.session === confirmedConnection.session &&
+    sqlResultEntry.targetKey === activeTargetKey
+      ? sqlResultEntry.result
+      : null;
+  const activeSqlError =
+    confirmedConnection &&
+    sqlErrorEntry &&
+    sqlErrorEntry.session === confirmedConnection.session &&
+    sqlErrorEntry.targetKey === activeTargetKey
+      ? sqlErrorEntry.error
+      : null;
+
   const loadContainers = React.useCallback(async () => {
     const resArn = resourceArn.trim();
     const secArn = secretArn.trim();
@@ -103,7 +138,8 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
     gridReq.invalidate();
     sqlReq.invalidate();
 
-    setConnectedTarget(null);
+    confirmedConnectionRef.current = null;
+    setConfirmedConnection(null);
     setContainers([]);
     setExpandedDatabases({});
     setCollectionsByTargetDb({});
@@ -116,8 +152,8 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
     setGridLoading(false);
     setGridError(null);
     setSqlRunning(false);
-    setSqlResult(null);
-    setSqlError(null);
+    setSqlResultEntry(null);
+    setSqlErrorEntry(null);
     setTreeLoading(true);
     setTreeError(null);
 
@@ -127,7 +163,14 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
         csrfToken,
       );
       if (!treeReq.isCurrent(token) || targetSessionRef.current !== session) return;
-      setConnectedTarget({ resource_arn: resArn, secret_arn: secArn });
+      const nextConnection: ConfirmedConnection = {
+        session,
+        target: { resource_arn: resArn, secret_arn: secArn },
+      };
+      gridReq.invalidate();
+      sqlReq.invalidate();
+      confirmedConnectionRef.current = nextConnection;
+      setConfirmedConnection(nextConnection);
       setContainers(list);
       const firstDb = list.find((c) => c.kind === 'database');
       setSelectedDb(firstDb ? firstDb.id : 'postgres');
@@ -143,15 +186,15 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
 
   const handleToggleDatabase = React.useCallback(
     async (database: string) => {
-      if (!connectedTarget) return;
-      const target = connectedTarget;
+      const active = confirmedConnectionRef.current;
+      if (!active || treeLoading) return;
+      const { session, target } = active;
       const cacheKey = `${targetCacheKey(target)}\0${database}`;
       const nextOpen = !expandedDatabases[database];
       setExpandedDatabases((prev) => ({ ...prev, [database]: nextOpen }));
       setSelectedDb(database);
       if (!nextOpen || collectionsByTargetDb[cacheKey]) return;
 
-      const session = targetSessionRef.current;
       setLoadingDb(database);
       setTreeError(null);
       try {
@@ -163,25 +206,25 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
           },
           csrfToken,
         );
-        if (targetSessionRef.current !== session) return;
+        if (confirmedConnectionRef.current?.session !== session) return;
         setCollectionsByTargetDb((prev) => ({ ...prev, [cacheKey]: list }));
       } catch (err) {
-        if (targetSessionRef.current !== session) return;
+        if (confirmedConnectionRef.current?.session !== session) return;
         setTreeError(err instanceof Error ? err : new Error(String(err)));
       } finally {
-        if (targetSessionRef.current === session) {
+        if (confirmedConnectionRef.current?.session === session) {
           setLoadingDb((cur) => (cur === database ? null : cur));
         }
       }
     },
-    [collectionsByTargetDb, connectedTarget, csrfToken, expandedDatabases],
+    [collectionsByTargetDb, csrfToken, expandedDatabases, treeLoading],
   );
 
   const loadTable = React.useCallback(
     async (collection: DataSourceCollection, cursor: string | null, limit: number, nextPageNum: number) => {
-      if (!connectedTarget) return;
-      const target = connectedTarget;
-      const session = targetSessionRef.current;
+      const active = confirmedConnectionRef.current;
+      if (!active || treeLoading) return;
+      const { session, target } = active;
       const boundedLimit = Math.min(Math.max(1, limit), RDB_MAX_PAGE_LIMIT);
       const token = gridReq.begin();
       setGridLoading(true);
@@ -197,7 +240,7 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
           },
           csrfToken,
         );
-        if (!gridReq.isCurrent(token) || targetSessionRef.current !== session) return;
+        if (!gridReq.isCurrent(token) || confirmedConnectionRef.current?.session !== session) return;
         setSchema(described);
         if (!described.paging_supported) {
           setPage(null);
@@ -216,19 +259,19 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
           },
           csrfToken,
         );
-        if (!gridReq.isCurrent(token) || targetSessionRef.current !== session) return;
+        if (!gridReq.isCurrent(token) || confirmedConnectionRef.current?.session !== session) return;
         setPage(paged);
         setPageNumber(nextPageNum);
       } catch (err) {
-        if (!gridReq.isCurrent(token) || targetSessionRef.current !== session) return;
+        if (!gridReq.isCurrent(token) || confirmedConnectionRef.current?.session !== session) return;
         setGridError(err instanceof Error ? err : new Error(String(err)));
       } finally {
-        if (gridReq.isCurrent(token) && targetSessionRef.current === session) {
+        if (gridReq.isCurrent(token) && confirmedConnectionRef.current?.session === session) {
           setGridLoading(false);
         }
       }
     },
-    [connectedTarget, csrfToken, gridReq],
+    [csrfToken, gridReq, treeLoading],
   );
 
   const handleSelectCollection = React.useCallback(
@@ -242,15 +285,13 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
   );
 
   const handleRunSql = React.useCallback(async () => {
-    const target = connectedTarget ?? {
-      resource_arn: resourceArn.trim(),
-      secret_arn: secretArn.trim(),
-    };
-    if (!target.resource_arn || !target.secret_arn || !sql.trim()) return;
-    const session = targetSessionRef.current;
+    const active = confirmedConnectionRef.current;
+    if (!active || treeLoading || !sql.trim()) return;
+    const { session, target } = active;
+    const targetKey = targetCacheKey(target);
     const token = sqlReq.begin();
     setSqlRunning(true);
-    setSqlError(null);
+    setSqlErrorEntry(null);
     try {
       const res = await runRdbSqlQuery(
         {
@@ -261,18 +302,44 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
         },
         csrfToken,
       );
-      if (!sqlReq.isCurrent(token) || targetSessionRef.current !== session) return;
-      setSqlResult(res);
+      const current = confirmedConnectionRef.current;
+      if (
+        !sqlReq.isCurrent(token) ||
+        !current ||
+        current.session !== session ||
+        targetCacheKey(current.target) !== targetKey
+      ) {
+        return;
+      }
+      setSqlResultEntry({ session, targetKey, result: res });
     } catch (err) {
-      if (!sqlReq.isCurrent(token) || targetSessionRef.current !== session) return;
-      setSqlResult(null);
-      setSqlError(err instanceof Error ? err : new Error(String(err)));
+      const current = confirmedConnectionRef.current;
+      if (
+        !sqlReq.isCurrent(token) ||
+        !current ||
+        current.session !== session ||
+        targetCacheKey(current.target) !== targetKey
+      ) {
+        return;
+      }
+      setSqlResultEntry(null);
+      setSqlErrorEntry({
+        session,
+        targetKey,
+        error: err instanceof Error ? err : new Error(String(err)),
+      });
     } finally {
-      if (sqlReq.isCurrent(token) && targetSessionRef.current === session) {
+      const current = confirmedConnectionRef.current;
+      if (
+        sqlReq.isCurrent(token) &&
+        current &&
+        current.session === session &&
+        targetCacheKey(current.target) === targetKey
+      ) {
         setSqlRunning(false);
       }
     }
-  }, [connectedTarget, csrfToken, resourceArn, secretArn, selectedDb, sql, sqlReq]);
+  }, [csrfToken, selectedDb, sql, sqlReq, treeLoading]);
 
   return (
     <div className="space-y-4">
@@ -378,8 +445,9 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
               database={selectedDb}
               sql={sql}
               running={sqlRunning}
-              result={sqlResult}
-              error={sqlError}
+              disabled={!confirmedConnection || treeLoading}
+              result={activeSqlResult}
+              error={activeSqlError}
               onChangeSql={setSql}
               onRun={() => void handleRunSql()}
             />

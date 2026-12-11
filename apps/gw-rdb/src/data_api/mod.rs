@@ -16,7 +16,7 @@ pub mod types;
 pub use http_server::serve_data_api;
 pub use tx_token::{StatelessTxToken, TX_TOKEN_DOMAIN, TxCallerIdentity};
 
-use crate::auth::RdsDataVerifier;
+use crate::auth::{RdsDataVerifier, rds_data_sigv4::RdsDataAuthzOutcome};
 use auth::sigv4::SigV4Request;
 use bytes::{Buf, Bytes};
 use contracts::{
@@ -478,9 +478,9 @@ impl RdsDataApiApp {
             .filter(|s| !s.trim().is_empty())
             .map(|s| validate_secret_arn(Some(s)))
             .transpose()?;
-        let id = self
+        let outcome = self
             .verifier
-            .verify_and_authorize_with_freshness(
+            .verify_and_authorize_outcome(
                 sig_req,
                 iam::ROLLBACK_TRANSACTION,
                 &resource_arn,
@@ -489,27 +489,58 @@ impl RdsDataApiApp {
                 freshness_for_data_api_path("/RollbackTransaction"),
             )
             .await?;
-        let _plane = preauth
-            .handoff(classify_data_api_plane("/RollbackTransaction"))
-            .map_err(data_api_plane_error)?;
+        let plane_class = classify_data_api_plane("/RollbackTransaction");
+        match outcome {
+            RdsDataAuthzOutcome::Allowed(id) => {
+                let _plane = preauth.handoff(plane_class).map_err(data_api_plane_error)?;
+                let caller = TxCallerIdentity {
+                    principal: &id.principal,
+                    namespace: &id.namespace,
+                };
+                let tx_token =
+                    decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster, caller)?;
+                let session = build_session(cluster, None, None, None, Some(&tx_token));
+                tokio::time::timeout(
+                    self.request_timeout,
+                    self.backend.rollback_tx(&session, tx_token.tx_id),
+                )
+                .await
+                .map_err(|_| DataApiError::timeout("RollbackTransaction timed out"))?
+                .map_err(DataApiError::from_rdb_error)?;
 
-        let caller = TxCallerIdentity {
-            principal: &id.principal,
-            namespace: &id.namespace,
-        };
-        let tx_token = decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster, caller)?;
-        let session = build_session(cluster, None, None, None, Some(&tx_token));
-        tokio::time::timeout(
-            self.request_timeout,
-            self.backend.rollback_tx(&session, tx_token.tx_id),
-        )
-        .await
-        .map_err(|_| DataApiError::timeout("RollbackTransaction timed out"))?
-        .map_err(DataApiError::from_rdb_error)?;
-
-        to_json_vec(&RollbackTransactionResponse {
-            transaction_status: "Rollback Complete".to_owned(),
-        })
+                to_json_vec(&RollbackTransactionResponse {
+                    transaction_status: "Rollback Complete".to_owned(),
+                })
+            }
+            RdsDataAuthzOutcome::Denied {
+                principal,
+                namespace,
+                error,
+            } => {
+                // IAM denied `RollbackTransaction` (denial already recorded above). Only when
+                // the authenticated transaction token's begin principal and namespace match this
+                // verified caller on the target cluster, abort it through the same `rollback_tx`
+                // path used by normal rollback and idle reaping so denied callers cannot pin
+                // bounded active transaction slots. Cleanup requires a control-plane permit
+                // and the original IAM denial is returned even when admission is saturated.
+                let caller = TxCallerIdentity {
+                    principal: &principal,
+                    namespace: &namespace,
+                };
+                if let Ok(tx_token) =
+                    decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster, caller)
+                    && let Ok(_plane) = preauth.handoff(plane_class)
+                {
+                    let session = build_session(cluster, None, None, None, Some(&tx_token));
+                    let _ = tokio::time::timeout(
+                        self.request_timeout,
+                        self.backend.rollback_tx(&session, tx_token.tx_id),
+                    )
+                    .await;
+                }
+                Err(error)
+            }
+        }
     }
 }
 

@@ -202,7 +202,7 @@ describe('UserRdbView (Phase D5 Console RDB browser)', () => {
   it('surfaces read-only DELETE error, access denied with Request ID, cookie error, and truncation notice', async () => {
     const user = userEvent.setup();
     let queryMode: 'delete' | 'truncated' = 'delete';
-    let connectMode: 'denied' | 'cookie' = 'denied';
+    let connectMode: 'denied' | 'cookie' | 'ok' = 'denied';
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
       const url = String(input);
@@ -218,13 +218,18 @@ describe('UserRdbView (Phase D5 Console RDB browser)', () => {
             { 'x-amzn-requestid': 'req-denied-42' },
           );
         }
-        return jsonResponse(
-          {
-            error: 'sign-in method not supported for RDB',
-            code: 'UnsupportedAuthMethod',
-          },
-          403,
-        );
+        if (connectMode === 'cookie') {
+          return jsonResponse(
+            {
+              error: 'sign-in method not supported for RDB',
+              code: 'UnsupportedAuthMethod',
+            },
+            403,
+          );
+        }
+        return jsonResponse({
+          containers: [{ id: 'appdb', name: 'appdb', kind: 'database' }],
+        });
       }
       if (url === '/console/api/user/rdb/query') {
         if (queryMode === 'delete') {
@@ -259,13 +264,20 @@ describe('UserRdbView (Phase D5 Console RDB browser)', () => {
     await screen.findByText('Request ID: req-denied-42');
     expect(screen.getByText(/rds-data:ExecuteStatement/)).toBeInTheDocument();
 
-    // 2. Cookie session surfaces typed error.
+    // 2. Cookie session surfaces typed error and keeps SQL runner disabled without a confirmed connection.
     connectMode = 'cookie';
     await user.click(screen.getByRole('button', { name: 'Connect' }));
     await screen.findByText('sign-in method not supported for RDB');
+    await user.click(screen.getByRole('button', { name: 'SQL runner' }));
+    expect(screen.getByRole('button', { name: 'Run query' })).toBeDisabled();
+
+    // Establish a confirmed connection before running SQL queries.
+    connectMode = 'ok';
+    await user.click(screen.getByRole('button', { name: 'Connect' }));
+    await screen.findByRole('button', { name: 'appdb' });
+    expect(screen.getByRole('button', { name: 'Run query' })).toBeEnabled();
 
     // 3. DELETE in SQL runner fails read-only.
-    await user.click(screen.getByRole('button', { name: 'SQL runner' }));
     const editor = screen.getByLabelText('SQL query');
     await user.clear(editor);
     await user.type(editor, 'DELETE FROM public.items');
@@ -521,5 +533,119 @@ describe('UserRdbView (Phase D5 Console RDB browser)', () => {
     await user.click(screen.getByRole('button', { name: 'Run query' }));
     await screen.findByText(idA);
     expect(screen.getByText(idB)).toBeInTheDocument();
+  });
+
+  it('blocks SQL submission during pending reconnect, ignores draft ARN edits, and keys results to confirmed connection', async () => {
+    const user = userEvent.setup();
+    let resolveBetaConnect: ((res: Response) => void) | null = null;
+    let resolveAlphaSql: ((res: Response) => void) | null = null;
+    const queryTargets: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+      const arn = String(body.resource_arn ?? '');
+
+      if (url === '/console/api/user/rdb/containers') {
+        if (arn.includes(':cluster:alpha')) {
+          return jsonResponse({
+            containers: [
+              { id: 'cluster:alpha', name: 'alpha', kind: 'cluster' },
+              { id: 'appdb', name: 'appdb', kind: 'database', parent_id: 'cluster:alpha' },
+            ],
+          });
+        }
+        if (arn.includes(':cluster:beta')) {
+          return new Promise<Response>((resolve) => {
+            resolveBetaConnect = resolve;
+          });
+        }
+        return jsonResponse({ error: `unexpected connect target ${arn}` }, 400);
+      }
+
+      if (url === '/console/api/user/rdb/query') {
+        queryTargets.push(arn);
+        if (arn.includes(':cluster:alpha')) {
+          return new Promise<Response>((resolve) => {
+            resolveAlphaSql = resolve;
+          });
+        }
+        return jsonResponse({
+          columns: [{ name: 'cluster', data_type: 'text', nullable: false }],
+          rows: [[{ type: 'string', value: `sql-from-${arn.split(':cluster:')[1]}` }]],
+          row_count: 1,
+          truncated: false,
+        });
+      }
+
+      return jsonResponse({}, 404);
+    });
+
+    render(<UserRdbView csrfToken="csrf-1" locale="en" />);
+    const resInput = screen.getByLabelText('Cluster Resource ARN');
+    const secInput = screen.getByLabelText('Secret ARN');
+
+    // Before any confirmed connection, SQL runner refuses submissions even when draft fields are populated.
+    await user.clear(resInput);
+    await user.type(resInput, 'arn:gamja:rdb:us-east-1:root:cluster:alpha');
+    await user.type(secInput, 'arn:aws:secretsmanager:us-east-1:000000000000:secret:alpha');
+    await user.click(screen.getByRole('button', { name: 'SQL runner' }));
+    expect(screen.getByRole('button', { name: 'Run query' })).toBeDisabled();
+    expect(queryTargets).toEqual([]);
+
+    // Confirm connection to alpha and start a deferred SQL query on alpha.
+    await user.click(screen.getByRole('button', { name: 'Connect' }));
+    await screen.findByText('alpha');
+    const runButton = screen.getByRole('button', { name: 'Run query' });
+    expect(runButton).toBeEnabled();
+    await user.click(runButton);
+    expect(resolveAlphaSql).not.toBeNull();
+    expect(queryTargets).toEqual(['arn:gamja:rdb:us-east-1:root:cluster:alpha']);
+
+    // Begin reconnect to beta (stays pending with deferred response).
+    await user.clear(resInput);
+    await user.type(resInput, 'arn:gamja:rdb:us-east-1:root:cluster:beta');
+    await user.click(screen.getByRole('button', { name: 'Connect' }));
+    expect(resolveBetaConnect).not.toBeNull();
+
+    // While Connect to beta is pending, edit draft ARN to gamma and attempt to submit SQL.
+    await user.clear(resInput);
+    await user.type(resInput, 'arn:gamja:rdb:us-east-1:root:cluster:gamma');
+    expect(screen.getByRole('button', { name: 'Run query' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Run query' }));
+    expect(queryTargets).toEqual(['arn:gamja:rdb:us-east-1:root:cluster:alpha']);
+
+    // Settle the deferred SQL response from alpha while beta reconnect is pending.
+    resolveAlphaSql!(
+      jsonResponse({
+        columns: [{ name: 'cluster', data_type: 'text', nullable: false }],
+        rows: [[{ type: 'string', value: 'stale-alpha-result' }]],
+        row_count: 1,
+        truncated: false,
+      }),
+    );
+
+    // Now confirm beta connection; stale alpha result must not appear and draft gamma must not be queried.
+    resolveBetaConnect!(
+      jsonResponse({
+        containers: [
+          { id: 'cluster:beta', name: 'beta', kind: 'cluster' },
+          { id: 'betadb', name: 'betadb', kind: 'database', parent_id: 'cluster:beta' },
+        ],
+      }),
+    );
+    await screen.findByText('beta');
+    expect(screen.queryByText('stale-alpha-result')).not.toBeInTheDocument();
+
+    // Submitting SQL now must target the confirmed beta connection, NOT the draft gamma input field.
+    const confirmedRun = screen.getByRole('button', { name: 'Run query' });
+    expect(confirmedRun).toBeEnabled();
+    await user.click(confirmedRun);
+    await screen.findByText('sql-from-beta');
+    expect(queryTargets).toEqual([
+      'arn:gamja:rdb:us-east-1:root:cluster:alpha',
+      'arn:gamja:rdb:us-east-1:root:cluster:beta',
+    ]);
+    expect(screen.queryByText('sql-from-gamma')).not.toBeInTheDocument();
   });
 });

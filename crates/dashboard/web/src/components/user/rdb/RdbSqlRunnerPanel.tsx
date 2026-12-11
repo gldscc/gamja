@@ -9,6 +9,7 @@ export interface RdbSqlRunnerPanelProps {
   database: string;
   sql: string;
   running: boolean;
+  disabled?: boolean;
   result: RdbSqlRunnerResult | null;
   error: Error | null;
   onChangeSql: (sql: string) => void;
@@ -19,6 +20,7 @@ export function RdbSqlRunnerPanel({
   database,
   sql,
   running,
+  disabled = false,
   result,
   error,
   onChangeSql,
@@ -54,7 +56,7 @@ export function RdbSqlRunnerPanel({
             variant="primary"
             icon={Play}
             loading={running}
-            disabled={running || !sql.trim()}
+            disabled={disabled || running || !sql.trim()}
             onClick={onRun}
           >
             Run query
