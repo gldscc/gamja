@@ -3,13 +3,11 @@
 use contracts::{
     BlobPort, NamespacePort,
     branch::{BRANCH_RECEIPT_MAGIC, BranchSelector},
-    shard::ReadBody,
     validation::validate_object_key_len,
 };
 use model::{
     ChunkId, DatasetId, Error, MAX_META_BYTES, ObjectInfo, ObjectReference, PreparedReceipt, Result,
 };
-use std::{io::Write, sync::Arc};
 
 const BRANCH_OBJ_PREFIX: &[u8] = b"\x82obj/";
 const BRANCH_OBJ_RECORD_MAGIC: &[u8; 8] = &model::binary::Magic::BranchObjectRecord.as_8();
@@ -214,26 +212,14 @@ pub(crate) fn entry_to_object_info(
     }
 }
 
-pub(crate) struct ReceiptReadBody {
-    pub(crate) blob: Arc<dyn SyncBlobPort>,
-    pub(crate) receipt: PreparedReceipt,
-}
-
-impl ReadBody for ReceiptReadBody {
-    fn copy(self: Box<Self>, offset: u64, length: u64, output: &mut dyn Write) -> Result<()> {
-        offset
-            .checked_add(length)
-            .filter(|&end| end <= self.receipt.logical_bytes)
-            .ok_or_else(|| Error::InvalidArgument("read exceeds object size".into()))?;
-        self.blob.read_range(&self.receipt, offset, length, output)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use model::{OperationDecision, OperationId};
-    use std::io::Read;
+    use std::{
+        io::{Read, Write},
+        sync::Arc,
+    };
 
     struct MemoryBlob(Vec<u8>);
 
@@ -325,10 +311,12 @@ mod tests {
         assert_eq!(info.size, payload.len() as u64);
         assert_eq!(info.application_metadata, b"meta-v1");
 
+        let ObjectReference::Blob(decoded_receipt) = info.reference else {
+            panic!("decoded branch entry must preserve the Blob receipt");
+        };
+        assert_eq!(decoded_receipt, receipt);
         let mut out = Vec::new();
-        Box::new(ReceiptReadBody { blob, receipt })
-            .copy(8, 6, &mut out)
-            .unwrap();
+        blob.read_range(&decoded_receipt, 8, 6, &mut out).unwrap();
         assert_eq!(out, &payload[8..14]);
     }
 }

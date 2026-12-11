@@ -231,20 +231,22 @@ pub(in crate::runtime) fn build_user_object_router(
             Ok((files.dataset_id(), svc))
         })
         .transpose()?;
+    // Object COW history encodes native Blob receipts. Filesystem-backed shares have
+    // a separate namespace owner and must not enter that history path.
+    let branched: Arc<dyn ObjectService> =
+        Arc::new(crate::catalog::BranchObjectRouter::with_microstore(
+            local_objects,
+            Arc::clone(microstore_router),
+        ));
     let user_router: Arc<dyn ObjectService> = Arc::new(UserObjectRouter {
-        ordinary: local_objects,
+        ordinary: branched,
         shared: shared_root,
     });
     let admitted_user: Arc<dyn ObjectService> = Arc::new(AdmittedObjects {
         catalog: catalog.clone(),
         inner: user_router,
     });
-    let branched: Arc<dyn ObjectService> =
-        Arc::new(crate::catalog::BranchObjectRouter::with_microstore(
-            admitted_user,
-            Arc::clone(microstore_router),
-        ));
-    Ok(quota.wrap_objects(branched))
+    Ok(quota.wrap_objects(admitted_user))
 }
 
 struct OpenedTableServices {
