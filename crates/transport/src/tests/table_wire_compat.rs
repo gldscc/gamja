@@ -279,7 +279,8 @@ fn v3_cdc_client_receives_legacy_payload_from_v4_server() -> Result<()> {
         view_type: Some(StreamViewType::KeysOnly),
         label_ms,
     });
-    let backend = Arc::new(InMemoryTableBackend::new(vec![schema]));
+    let without_stream = sample_schema(TableId(12), "plain_orders", 1);
+    let backend = Arc::new(InMemoryTableBackend::new(vec![schema, without_stream]));
     let server = start_multiplex(
         ServerConfig::loopback(0, TEST_TOKEN),
         MultiplexServices::default().with_table(
@@ -306,7 +307,8 @@ fn v3_cdc_client_receives_legacy_payload_from_v4_server() -> Result<()> {
     expected.extend(0u64.to_be_bytes());
     assert_eq!(bytes, expected);
 
-    let v4 = TableClient::with_config(config)?.poll_cdc(&req)?;
+    let client = TableClient::with_config(config)?;
+    let v4 = client.poll_cdc(&req)?;
     assert_eq!(
         v4.stream_generations,
         vec![StreamGeneration {
@@ -317,6 +319,11 @@ fn v3_cdc_client_receives_legacy_payload_from_v4_server() -> Result<()> {
             closure_seq: None,
         }]
     );
+    let empty = client.poll_cdc(&PollCdcReq {
+        table_id: TableId(12),
+        ..req
+    })?;
+    assert!(empty.stream_generations.is_empty());
     server.shutdown()?;
     Ok(())
 }
@@ -454,7 +461,7 @@ fn send_mux_frame(
     let _ = w.flush();
 }
 
-struct MockOldV1Server {
+struct MockLegacyTableServer {
     addr: SocketAddr,
     seen_tags: Arc<Mutex<Vec<u8>>>,
     schemas: Arc<Mutex<BTreeMap<TableId, TableSchema>>>,
@@ -468,7 +475,9 @@ struct MockOldV1Server {
 ///   exact pre-upgrade `Error::Corruption("unknown table RPC request tag")`,
 /// - handles `GetTableSchema` (14), `GetTableSchemaByName` (15), `ListTables` (24), and
 ///   `GetItem` (1) over the `schemas` seeded by the test, replying with v1 tags `13` / `20`.
-fn spawn_mock_old_v1_mux_server() -> MockOldV1Server {
+/// In V3 mode an enabled stream is visible in the schema, but PollCdc only returns
+/// records and the high watermark. The base node negotiates every version >= 3 down to V3.
+fn spawn_mock_legacy_mux_server(version: TableWireVersion) -> MockLegacyTableServer {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -495,7 +504,7 @@ fn spawn_mock_old_v1_mux_server() -> MockOldV1Server {
                 Arc::clone(&stop_c),
             );
             thread::spawn(move || {
-                let mut pending: BTreeMap<u32, (String, u8, Vec<u8>)> = BTreeMap::new();
+                let mut pending: BTreeMap<u32, (RequestHead, u8, Vec<u8>)> = BTreeMap::new();
                 while !stop_conn.load(Ordering::Acquire) {
                     let mut rh = [0u8; HEADER_BYTES];
                     if r.read_exact(&mut rh).is_err() {
@@ -521,17 +530,19 @@ fn spawn_mock_old_v1_mux_server() -> MockOldV1Server {
                         body.extend_from_slice(&payload[body_offset..]);
                         pending
                             .entry(hdr.stream_id)
-                            .or_insert((rq.path, hdr.opcode, body));
+                            .or_insert((rq, hdr.opcode, body));
                     }
                     if hdr.flags & FLAG_FIN == 0 {
                         continue;
                     }
-                    let (path, opcode, body) = pending.remove(&hdr.stream_id).unwrap();
-                    let is_platform = path == wire::table::PATH_PLATFORM_RPC;
+                    let (head, opcode, body) = pending.remove(&hdr.stream_id).unwrap();
+                    let is_platform = head.path == wire::table::PATH_PLATFORM_RPC;
                     let req_tag = body.get(7).copied().unwrap_or(255);
                     seen_conn.lock().unwrap().push(req_tag);
 
-                    let (status, resp_body) = if matches!(req_tag, 27 | 29..=31) {
+                    let (status, resp_body) = if version == TableWireVersion::V1
+                        && matches!(req_tag, 27 | 29..=31)
+                    {
                         let err = Error::corruption("unknown table RPC request tag");
                         (err.kind().rpc_status(), wire::error_response(&err))
                     } else {
@@ -562,13 +573,28 @@ fn spawn_mock_old_v1_mux_server() -> MockOldV1Server {
                             TableRpcRequest::GetItem(_) => {
                                 TableRpcResponse::GetItem(GetItemResp { item: None })
                             }
-                            other => panic!("unexpected mock v1 request: {other:?}"),
+                            TableRpcRequest::PollCdc(req) if version == TableWireVersion::V3 => {
+                                assert!(head.headers.iter().any(|(name, value)| {
+                                    name == TABLE_WIRE_VERSION && value == b"4"
+                                }));
+                                assert!(
+                                    schemas_conn.lock().unwrap()[&req.table_id]
+                                        .stream_specification
+                                        .as_ref()
+                                        .is_some_and(|spec| spec.enabled)
+                                );
+                                TableRpcResponse::PollCdc(PollCdcResp {
+                                    records: vec![],
+                                    high_watermark: 0,
+                                    stream_generations: vec![],
+                                })
+                            }
+                            other => panic!("unexpected legacy fixture request: {other:?}"),
                         };
                         let encoded = if is_platform {
-                            encode_platform_rpc_response_versioned(&resp, TableWireVersion::V1)
-                                .unwrap()
+                            encode_platform_rpc_response_versioned(&resp, version).unwrap()
                         } else {
-                            encode_rpc_response_versioned(&resp, TableWireVersion::V1).unwrap()
+                            encode_rpc_response_versioned(&resp, version).unwrap()
                         };
                         (200, encoded)
                     };
@@ -593,7 +619,7 @@ fn spawn_mock_old_v1_mux_server() -> MockOldV1Server {
         }
     });
 
-    MockOldV1Server {
+    MockLegacyTableServer {
         addr,
         seen_tags,
         schemas,
@@ -603,14 +629,58 @@ fn spawn_mock_old_v1_mux_server() -> MockOldV1Server {
 }
 
 #[test]
+fn v4_gateway_client_rejects_legacy_cdc_from_base_v3_node() -> Result<()> {
+    let MockLegacyTableServer {
+        addr,
+        schemas,
+        stop,
+        handle,
+        ..
+    } = spawn_mock_legacy_mux_server(TableWireVersion::V3);
+    let mut schema = sample_schema(TableId(11), "stream_orders", 1);
+    schema.stream_specification = Some(StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::KeysOnly),
+        label_ms: 1_700_000_000_000,
+    });
+    schemas.lock().unwrap().insert(schema.id, schema.clone());
+
+    let mut config = ClientConfig::new(addr, TEST_TOKEN);
+    config.timeout = Duration::from_secs(3);
+    let client = TableClient::with_config(config)?;
+    let schema_result = client.get_table_schema(schema.id);
+    let request = PollCdcReq {
+        table_id: schema.id,
+        partition_id: PartitionId(1),
+        after_sequence: u64::MAX,
+        limit: 1,
+    };
+    let regular_result = client.poll_cdc(&request);
+    let platform_result = client.with_platform().poll_cdc(&request);
+    stop.store(true, Ordering::Release);
+    handle.join().unwrap();
+
+    assert_eq!(schema_result?, schema);
+    for result in [regular_result, platform_result] {
+        let err = result.expect_err("a base-node poll must fail closed");
+        assert_eq!(err.kind(), ErrorKind::Backend);
+        assert!(
+            err.to_string()
+                .contains("CDC generation metadata unavailable")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn new_client_to_old_server_fails_closed_on_create_and_fenced_ops() -> Result<()> {
-    let MockOldV1Server {
+    let MockLegacyTableServer {
         addr,
         seen_tags,
         schemas,
         stop,
         handle: server_thread,
-    } = spawn_mock_old_v1_mux_server();
+    } = spawn_mock_legacy_mux_server(TableWireVersion::V1);
     let mut cfg = ClientConfig::new(addr, TEST_TOKEN);
     cfg.timeout = Duration::from_secs(3);
     let client = TableClient::with_config(cfg.clone())?;

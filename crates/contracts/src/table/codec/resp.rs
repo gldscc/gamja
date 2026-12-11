@@ -1,6 +1,8 @@
 //! Binary wire encoder and decoder for `TableRpcResponse`.
 
-use super::{FrameKind, Reader, TableRpcResponse, TableWireVersion, Writer, encode_framed};
+use super::{
+    FrameKind, Reader, TableRpcResponse, TableWireVersion, Writer, decode_framed, encode_framed,
+};
 use crate::table::{
     dto::{
         BatchGetResp, BatchGetTableItems, BatchWriteResp, CompactVectorsResp, MAX_BATCH_GET_ITEMS,
@@ -73,8 +75,8 @@ impl RespTag {
             },
             TableRpcResponse::DirectorySnapshot(_) => Self::DirectorySnapshot,
             TableRpcResponse::PartitionRange(_) => Self::PartitionRange,
-            TableRpcResponse::PollCdc(r) => match version {
-                TableWireVersion::V4 if !r.stream_generations.is_empty() => Self::PollCdcV4,
+            TableRpcResponse::PollCdc(_) => match version {
+                TableWireVersion::V4 => Self::PollCdcV4,
                 _ => Self::PollCdc,
             },
             TableRpcResponse::Metrics(_) => Self::Metrics,
@@ -134,6 +136,20 @@ pub fn encode_rpc_response_versioned(
 ) -> Result<Vec<u8>> {
     encode_framed(FrameKind::RpcResponse, |w| {
         w.write_rpc_resp_versioned(resp, version)
+    })
+}
+
+pub fn decode_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
+    decode_framed(bytes, FrameKind::RpcResponse, |r| r.read_rpc_resp(None))
+}
+
+/// Decodes a response and requires generation metadata for a V4 CDC poll.
+pub fn decode_rpc_response_versioned(
+    bytes: &[u8],
+    version: TableWireVersion,
+) -> Result<TableRpcResponse> {
+    decode_framed(bytes, FrameKind::RpcResponse, |r| {
+        r.read_rpc_resp(Some(version))
     })
 }
 
@@ -343,7 +359,10 @@ impl Writer<'_> {
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn read_rpc_resp(&mut self) -> Result<TableRpcResponse> {
+    pub(crate) fn read_rpc_resp(
+        &mut self,
+        version: Option<TableWireVersion>,
+    ) -> Result<TableRpcResponse> {
         match RespTag::decode(self.u8()?)? {
             RespTag::PutItem => Ok(TableRpcResponse::PutItem(PutItemResp {
                 attributes: self.read_opt_item_resp()?,
@@ -405,6 +424,11 @@ impl<'a> Reader<'a> {
             RespTag::PartitionRange => Ok(TableRpcResponse::PartitionRange(
                 self.read_validated_partition_resp()?,
             )),
+            RespTag::PollCdc if version == Some(TableWireVersion::V4) => {
+                Err(Error::backend_message(
+                    "CDC generation metadata unavailable until the table node supports table wire V4",
+                ))
+            }
             RespTag::PollCdc => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_body(false)?)),
             RespTag::PollCdcV4 => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_body(true)?)),
             RespTag::Metrics => Ok(TableRpcResponse::Metrics(self.read_metrics_resp()?)),
@@ -728,13 +752,13 @@ mod tests {
         assert_eq!(encode_rpc_response(&cv).unwrap(), cv_bytes);
         assert_eq!(decode_rpc_response(&cv_bytes).unwrap(), cv);
 
-        // PollCdc(empty, hwm=42): tag 16, records_len=0u32, hwm=42u64
+        // V4 PollCdc(empty, hwm=42): tag 25, records_len=0u32, hwm=42u64, generations_len=0u32
         let cdc_empty = TableRpcResponse::PollCdc(PollCdcResp {
             records: vec![],
             high_watermark: 42,
             stream_generations: vec![],
         });
-        let cdc_bytes = frame(16, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42]);
+        let cdc_bytes = frame(25, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 0]);
         assert_eq!(encode_rpc_response(&cdc_empty).unwrap(), cdc_bytes);
         assert_eq!(decode_rpc_response(&cdc_bytes).unwrap(), cdc_empty);
 
@@ -894,7 +918,7 @@ mod tests {
             (14, TableRpcResponse::DirectorySnapshot(dir)),
             (15, TableRpcResponse::PartitionRange(part)),
             (
-                16,
+                25,
                 TableRpcResponse::PollCdc(PollCdcResp {
                     records: cdc_records,
                     high_watermark: 3,
@@ -963,7 +987,7 @@ mod tests {
             assert_eq!(encode_rpc_response(&decoded).unwrap(), encoded);
         }
 
-        // Cover every versioned schema/list wire tag (V1, V2, and V3) exhaustively.
+        // Cover every versioned schema/list and CDC wire tag.
         let versioned_cases: Vec<(TableWireVersion, u8, TableRpcResponse)> = vec![
             (
                 TableWireVersion::V1,
@@ -994,6 +1018,15 @@ mod tests {
                 TableWireVersion::V3,
                 24,
                 TableRpcResponse::TableList(vec![v3_schema]),
+            ),
+            (
+                TableWireVersion::V3,
+                16,
+                TableRpcResponse::PollCdc(PollCdcResp {
+                    records: vec![],
+                    high_watermark: 9,
+                    stream_generations: vec![],
+                }),
             ),
             (
                 TableWireVersion::V4,
