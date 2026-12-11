@@ -15,8 +15,13 @@ use contracts::{
         validate_policy_id,
     },
     branch_rpc::{
-        BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_resp,
-        encode_branch_rpc_req,
+        BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, PATH_BRANCH_STACK, StackBranchRpcReq,
+        StackBranchRpcResp, decode_branch_rpc_resp, decode_stack_branch_rpc_resp,
+        encode_branch_rpc_req, encode_stack_branch_rpc_req,
+    },
+    branch_stack::{
+        CreateStackReq, ListStackReq, Page, StackAuthContext, StackBranchError, StackBranchPort,
+        StackBranchResult, StackRef,
     },
     projection_rpc::{
         PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
@@ -113,6 +118,74 @@ impl BranchClient {
                     decode_branch_rpc_resp,
                 )
             }
+        }
+    }
+
+    pub fn stack_call(&self, req: &StackBranchRpcReq) -> Result<StackBranchRpcResp> {
+        binary_call(
+            &self.target,
+            PATH_BRANCH_STACK,
+            req,
+            encode_stack_branch_rpc_req,
+            decode_stack_branch_rpc_resp,
+        )
+    }
+}
+
+impl StackBranchPort for BranchClient {
+    fn create(&self, ctx: &StackAuthContext, req: CreateStackReq) -> StackBranchResult<StackRef> {
+        let wire = StackBranchRpcReq::Create {
+            ctx: ctx.clone(),
+            req,
+        };
+        match self.stack_call(&wire) {
+            Ok(StackBranchRpcResp::Stack(res)) => res,
+            Ok(_) => Err(StackBranchError::Internal(
+                "unexpected stack branch RPC reply variant".into(),
+            )),
+            Err(e) => Err(StackBranchError::Internal(e.to_string())),
+        }
+    }
+
+    fn get(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<StackRef> {
+        let wire = StackBranchRpcReq::Get {
+            ctx: ctx.clone(),
+            name: name.to_owned(),
+        };
+        match self.stack_call(&wire) {
+            Ok(StackBranchRpcResp::Stack(res)) => res,
+            Ok(_) => Err(StackBranchError::Internal(
+                "unexpected stack branch RPC reply variant".into(),
+            )),
+            Err(e) => Err(StackBranchError::Internal(e.to_string())),
+        }
+    }
+
+    fn list(&self, ctx: &StackAuthContext, req: ListStackReq) -> StackBranchResult<Page<StackRef>> {
+        let wire = StackBranchRpcReq::List {
+            ctx: ctx.clone(),
+            req,
+        };
+        match self.stack_call(&wire) {
+            Ok(StackBranchRpcResp::Page(res)) => res,
+            Ok(_) => Err(StackBranchError::Internal(
+                "unexpected stack branch RPC reply variant".into(),
+            )),
+            Err(e) => Err(StackBranchError::Internal(e.to_string())),
+        }
+    }
+
+    fn delete(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<()> {
+        let wire = StackBranchRpcReq::Delete {
+            ctx: ctx.clone(),
+            name: name.to_owned(),
+        };
+        match self.stack_call(&wire) {
+            Ok(StackBranchRpcResp::Unit(res)) => res,
+            Ok(_) => Err(StackBranchError::Internal(
+                "unexpected stack branch RPC reply variant".into(),
+            )),
+            Err(e) => Err(StackBranchError::Internal(e.to_string())),
         }
     }
 }

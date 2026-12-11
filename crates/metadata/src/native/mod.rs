@@ -46,11 +46,16 @@ impl MetadataStore {
 
     fn begin_native_or_overlay(&self, dataset: DatasetId) -> Result<kv::WriteTransaction<'_>> {
         let snapshot = self.database.raw_store().snapshot()?;
-        let has_branch_pins = snapshot.may_contain_prefix(b"\x82branch_pin/")
+        let has_branch_pins = (snapshot.may_contain_prefix(b"\x82branch_pin/")
             && !snapshot
                 .scan_prefix(b"\x82branch_pin/", None, 1)?
                 .entries
-                .is_empty();
+                .is_empty())
+            || (snapshot.may_contain_prefix(b"\x82branch_ts/")
+                && !snapshot
+                    .scan_prefix(b"\x82branch_ts/", None, 1)?
+                    .entries
+                    .is_empty());
         drop(snapshot);
         if has_branch_pins {
             self.database.begin_native_write()

@@ -5,21 +5,20 @@ use crate::{
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
-use contracts::authz::Arn;
-use contracts::branch::{
-    BranchDiffEntry, BranchId, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq,
-    DiffBranchReq, MergeBranchReq, MergeReport,
+use contracts::{
+    authz::Arn,
+    branch::{
+        BranchDiffEntry, BranchId, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq,
+        DiffBranchReq, MergeBranchReq, MergeReport,
+    },
+    branch_stack::stack_arn,
+    iam_actions::{branch as branch_act, s3},
 };
 
-fn branch_arn(branch_id: &BranchId) -> String {
-    format!("arn:gamja:storage:::branch/{}", branch_id.as_str())
-}
+const DEFAULT_BRANCH_REGION: &str = "us-east-1";
+const DEFAULT_BRANCH_ACCOUNT: &str = "root";
 
 impl UserOpsService {
-    async fn is_branch_admin(&self, auth: &UserHttpAuth) -> ApiResult<bool> {
-        self.authorize_authz(auth, "system:ConfigPut", "*").await
-    }
-
     pub(crate) async fn validate_user_branch_selector(
         &self,
         auth: &UserHttpAuth,
@@ -33,13 +32,6 @@ impl UserOpsService {
             return Ok(());
         }
         let branch = self.catalogs.branches.get_branch(&parsed)?;
-        let owners = self.catalogs.owners.load_branch_owners()?;
-        if let Some(owner) = owners.get(parsed.as_str())
-            && owner != &auth.principal
-            && !self.is_branch_admin(auth).await?
-        {
-            return Err(UserApiError::Forbidden("cross-tenant branch access denied"));
-        }
         self.authorize_branch_scope(auth, &branch.scope, false)
             .await
     }
@@ -55,7 +47,7 @@ impl UserOpsService {
             BranchScope::Bucket(bucket) => {
                 self.require_authz(
                     auth,
-                    "s3:ListBucket",
+                    s3::LIST_BUCKET,
                     &Arn::s3_bucket(bucket).to_gamja_arn(),
                     "bucket branch access denied",
                 )
@@ -64,14 +56,14 @@ impl UserOpsService {
                     let put_ok = self
                         .authorize_authz(
                             auth,
-                            "s3:PutObject",
+                            s3::PUT_OBJECT,
                             &Arn::s3_object(bucket, "*").to_gamja_arn(),
                         )
                         .await?;
                     let create_ok = self
                         .authorize_authz(
                             auth,
-                            "s3:CreateBucket",
+                            s3::CREATE_BUCKET,
                             &Arn::s3_bucket(bucket).to_gamja_arn(),
                         )
                         .await?;
@@ -100,8 +92,8 @@ impl UserOpsService {
             BranchScope::Namespace(ns) => {
                 self.require_authz(
                     auth,
-                    "storage:BranchManage",
-                    &format!("arn:gamja:storage:::namespace/{ns}"),
+                    branch_act::CREATE_BRANCH,
+                    &stack_arn(DEFAULT_BRANCH_REGION, DEFAULT_BRANCH_ACCOUNT, ns),
                     "cross-tenant namespace branch access denied",
                 )
                 .await
@@ -117,17 +109,9 @@ impl UserOpsService {
         if let Some(s) = scope {
             self.authorize_branch_scope(auth, s, false).await?;
         }
-        let is_admin = self.is_branch_admin(auth).await?;
         let branches = self.catalogs.branches.list_branches(scope)?;
-        let owners = self.catalogs.owners.load_branch_owners()?;
         let mut out = Vec::new();
         for branch in branches {
-            if !is_admin
-                && let Some(owner) = owners.get(branch.branch_id.as_str())
-                && owner != &auth.principal
-            {
-                continue;
-            }
             if self
                 .authorize_branch_scope(auth, &branch.scope, false)
                 .await
@@ -147,8 +131,12 @@ impl UserOpsService {
         req.validate()?;
         self.require_authz(
             auth,
-            "storage:BranchManage",
-            &branch_arn(&req.branch_id),
+            branch_act::CREATE_BRANCH,
+            &stack_arn(
+                DEFAULT_BRANCH_REGION,
+                DEFAULT_BRANCH_ACCOUNT,
+                req.branch_id.as_str(),
+            ),
             "branch creation denied by IAM policy",
         )
         .await?;
@@ -157,19 +145,10 @@ impl UserOpsService {
             && !parent.is_main()
         {
             let parent_ref = self.catalogs.branches.get_branch(parent)?;
-            let owners = self.catalogs.owners.load_branch_owners()?;
-            if let Some(owner) = owners.get(parent.as_str())
-                && owner != &auth.principal
-                && !self.is_branch_admin(auth).await?
-            {
-                return Err(UserApiError::Forbidden(
-                    "cross-tenant parent branch access denied",
-                ));
-            }
             self.authorize_branch_scope(auth, &parent_ref.scope, false)
                 .await?;
         }
-        Ok(self.catalogs.create_owned_branch(&req, &auth.principal)?)
+        Ok(self.catalogs.branches.create_branch(&req)?)
     }
 
     pub async fn user_diff_branches(
@@ -178,24 +157,16 @@ impl UserOpsService {
         req: &DiffBranchReq,
     ) -> ApiResult<Vec<BranchDiffEntry>> {
         req.validate()?;
-        let is_admin = self.is_branch_admin(auth).await?;
-        let owners = self.catalogs.owners.load_branch_owners()?;
         for id in [&req.source_branch, &req.target_branch] {
             if !id.is_main() {
                 self.require_authz(
                     auth,
-                    "storage:BranchManage",
-                    &branch_arn(id),
+                    branch_act::DIFF_BRANCH,
+                    &stack_arn(DEFAULT_BRANCH_REGION, DEFAULT_BRANCH_ACCOUNT, id.as_str()),
                     "branch diff denied by IAM policy",
                 )
                 .await?;
                 let branch = self.catalogs.branches.get_branch(id)?;
-                if !is_admin
-                    && let Some(owner) = owners.get(id.as_str())
-                    && owner != &auth.principal
-                {
-                    return Err(UserApiError::Forbidden("cross-tenant branch diff denied"));
-                }
                 self.authorize_branch_scope(auth, &branch.scope, false)
                     .await?;
             }
@@ -209,33 +180,21 @@ impl UserOpsService {
         req: MergeBranchReq,
     ) -> ApiResult<MergeReport> {
         req.validate()?;
-        let is_admin = self.is_branch_admin(auth).await?;
-        let owners = self.catalogs.owners.load_branch_owners()?;
         self.require_authz(
             auth,
-            "storage:BranchManage",
-            &branch_arn(&req.source_branch),
+            branch_act::MERGE_BRANCH,
+            &stack_arn(
+                DEFAULT_BRANCH_REGION,
+                DEFAULT_BRANCH_ACCOUNT,
+                req.source_branch.as_str(),
+            ),
             "branch merge denied by IAM policy",
         )
         .await?;
         let src = self.catalogs.branches.get_branch(&req.source_branch)?;
-        if !is_admin
-            && let Some(owner) = owners.get(req.source_branch.as_str())
-            && owner != &auth.principal
-        {
-            return Err(UserApiError::Forbidden("cross-tenant branch merge denied"));
-        }
         self.authorize_branch_scope(auth, &src.scope, true).await?;
         if !req.target_branch.is_main() {
             let dst = self.catalogs.branches.get_branch(&req.target_branch)?;
-            if !is_admin
-                && let Some(owner) = owners.get(req.target_branch.as_str())
-                && owner != &auth.principal
-            {
-                return Err(UserApiError::Forbidden(
-                    "cross-tenant target branch merge denied",
-                ));
-            }
             self.authorize_branch_scope(auth, &dst.scope, true).await?;
         }
         Ok(self.catalogs.branches.merge_branch(&req)?)
@@ -249,21 +208,18 @@ impl UserOpsService {
         req.validate()?;
         self.require_authz(
             auth,
-            "storage:BranchManage",
-            &branch_arn(&req.branch_id),
+            branch_act::DELETE_BRANCH,
+            &stack_arn(
+                DEFAULT_BRANCH_REGION,
+                DEFAULT_BRANCH_ACCOUNT,
+                req.branch_id.as_str(),
+            ),
             "branch delete denied by IAM policy",
         )
         .await?;
         let branch = self.catalogs.branches.get_branch(&req.branch_id)?;
-        let owners = self.catalogs.owners.load_branch_owners()?;
-        if let Some(owner) = owners.get(req.branch_id.as_str())
-            && owner != &auth.principal
-            && !self.is_branch_admin(auth).await?
-        {
-            return Err(UserApiError::Forbidden("cross-tenant branch delete denied"));
-        }
         self.authorize_branch_scope(auth, &branch.scope, true)
             .await?;
-        Ok(self.catalogs.delete_owned_branch(req)?)
+        Ok(self.catalogs.branches.delete_branch(req)?)
     }
 }

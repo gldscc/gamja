@@ -151,14 +151,12 @@ impl UserOpsService {
 
         if let ProjectionMode::CowBranchOverlay { branch_id } = &req.spec.mode
             && self.catalogs.branches.get_branch(branch_id).is_ok()
-            && let Some(owner) = self
-                .catalogs
-                .owners
-                .load_branch_owners()?
-                .get(branch_id.as_str())
-            && owner != &auth.principal
             && !self
-                .authorize_authz(auth, "storage:BranchManage", "*")
+                .authorize_authz(
+                    auth,
+                    contracts::iam_actions::branch::GET_BRANCH,
+                    &contracts::branch_stack::stack_arn("us-east-1", "root", branch_id.as_str()),
+                )
                 .await?
         {
             return Err(UserApiError::Forbidden(

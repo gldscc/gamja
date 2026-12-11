@@ -18,7 +18,7 @@ impl AdminRouterState {
         path: &str,
         query: &str,
         body_bytes: &[u8],
-        principal: &str,
+        _principal: &str,
     ) -> model::Result<serde_json::Value> {
         let branches = &self.catalogs.branches;
         match (is_get, is_post, path) {
@@ -30,7 +30,7 @@ impl AdminRouterState {
             }
             (false, true, "/console/api/admin/branches") => {
                 let req: CreateBranchReq = parse_json(body_bytes)?;
-                to_val(self.catalogs.create_owned_branch(&req, principal)?)
+                to_val(branches.create_branch(&req)?)
             }
             (true, false, "/console/api/admin/branches/diff") => {
                 let params = parse_query(query);
@@ -57,7 +57,7 @@ impl AdminRouterState {
             }
             (false, true, "/console/api/admin/branches/delete") => {
                 let req: DeleteBranchReq = parse_json(body_bytes)?;
-                self.catalogs.delete_owned_branch(&req)?;
+                branches.delete_branch(&req)?;
                 Ok(serde_json::json!({
                     "deleted": true,
                     "branch_id": req.branch_id,

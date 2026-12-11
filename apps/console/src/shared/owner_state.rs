@@ -23,7 +23,6 @@ use std::mem;
 
 #[cfg(feature = "user")]
 const KIND_TABLE_OWNER: &str = "table";
-const KIND_BRANCH_OWNER: &str = "branch";
 const KIND_AUTORAG_OWNER: &str = "autorag";
 #[cfg(feature = "user")]
 const KIND_VOLUME_OWNER: &str = "volume";
@@ -41,10 +40,6 @@ pub(crate) trait OwnerStateBackend: Send + Sync {
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()>;
     #[cfg(feature = "user")]
     fn remove_table_owner(&self, table: &str) -> Result<()>;
-    #[cfg(any(test, feature = "user"))]
-    fn load_branch_owners(&self) -> Result<BTreeMap<String, String>>;
-    fn save_branch_owner(&self, branch_id: &str, owner: &str) -> Result<()>;
-    fn remove_branch_owner(&self, branch_id: &str) -> Result<()>;
     #[cfg(any(test, feature = "user"))]
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>>;
     #[cfg(feature = "user")]
@@ -195,19 +190,6 @@ impl OwnerStateBackend for TableOwnerStateBackend {
     }
 
     #[cfg(any(test, feature = "user"))]
-    fn load_branch_owners(&self) -> Result<BTreeMap<String, String>> {
-        self.load_str_owners(KIND_BRANCH_OWNER)
-    }
-
-    fn save_branch_owner(&self, branch_id: &str, owner: &str) -> Result<()> {
-        self.put_record(KIND_BRANCH_OWNER, branch_id, owner.as_bytes())
-    }
-
-    fn remove_branch_owner(&self, branch_id: &str) -> Result<()> {
-        self.delete_record(KIND_BRANCH_OWNER, branch_id)
-    }
-
-    #[cfg(any(test, feature = "user"))]
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
         self.load_str_owners(KIND_AUTORAG_OWNER)
     }
@@ -285,19 +267,6 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
     }
 
     #[cfg(any(test, feature = "user"))]
-    fn load_branch_owners(&self) -> Result<BTreeMap<String, String>> {
-        Err(controller_unavailable())
-    }
-
-    fn save_branch_owner(&self, _branch_id: &str, _owner: &str) -> Result<()> {
-        Err(controller_unavailable())
-    }
-
-    fn remove_branch_owner(&self, _branch_id: &str) -> Result<()> {
-        Err(controller_unavailable())
-    }
-
-    #[cfg(any(test, feature = "user"))]
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
         Err(controller_unavailable())
     }
@@ -336,7 +305,6 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
 struct InMemoryOwnerState {
     #[cfg(feature = "user")]
     table_owners: BTreeMap<String, String>,
-    branch_owners: BTreeMap<String, String>,
     autorag_owners: BTreeMap<String, String>,
     #[cfg(feature = "user")]
     volume_meta: BTreeMap<String, VolumeOwnerMeta>,
@@ -368,24 +336,6 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
     #[cfg(feature = "user")]
     fn remove_table_owner(&self, table: &str) -> Result<()> {
         self.state.lock().table_owners.remove(table);
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "user"))]
-    fn load_branch_owners(&self) -> Result<BTreeMap<String, String>> {
-        Ok(self.state.lock().branch_owners.clone())
-    }
-
-    fn save_branch_owner(&self, branch_id: &str, owner: &str) -> Result<()> {
-        self.state
-            .lock()
-            .branch_owners
-            .insert(branch_id.to_owned(), owner.to_owned());
-        Ok(())
-    }
-
-    fn remove_branch_owner(&self, branch_id: &str) -> Result<()> {
-        self.state.lock().branch_owners.remove(branch_id);
         Ok(())
     }
 
@@ -541,7 +491,7 @@ pub(crate) mod tests {
         let (tables, queries) = test_paginated_owner_tables(MAX_OWNER_SCAN_PAGES, false);
         let backend = TableOwnerStateBackend::new(tables);
         let owners = backend
-            .load_branch_owners()
+            .load_autorag_owners()
             .expect("exact page cap succeeds");
         assert_eq!(owners.len(), MAX_OWNER_SCAN_PAGES);
         assert_eq!(queries.load(Ordering::SeqCst), MAX_OWNER_SCAN_PAGES);
@@ -558,11 +508,10 @@ pub(crate) mod tests {
     fn list_records_fails_closed_when_page_cap_leaves_continuation_key() {
         for (label, call) in [
             (
-                "branch",
-                (|b: &TableOwnerStateBackend| b.load_branch_owners().map(|_| ()))
+                "autorag",
+                (|b: &TableOwnerStateBackend| b.load_autorag_owners().map(|_| ()))
                     as fn(&TableOwnerStateBackend) -> Result<()>,
             ),
-            ("autorag", |b| b.load_autorag_owners().map(|_| ())),
             #[cfg(feature = "user")]
             ("table", |b| b.load_table_owners().map(|_| ())),
             #[cfg(feature = "user")]

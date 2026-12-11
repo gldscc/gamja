@@ -35,6 +35,7 @@ pub enum PlatformService {
     Console,
     Function,
     Kvstore,
+    Branch,
     System,
 }
 
@@ -57,6 +58,7 @@ impl PlatformService {
         Self::Console,
         Self::Function,
         Self::Kvstore,
+        Self::Branch,
         Self::System,
     ];
 
@@ -80,6 +82,7 @@ impl PlatformService {
             Self::Console => "console",
             Self::Function => "function",
             Self::Kvstore => "kvstore",
+            Self::Branch => "branch",
             Self::System => "system",
         }
     }
@@ -103,6 +106,7 @@ impl PlatformService {
             "console" => Ok(Self::Console),
             "function" => Ok(Self::Function),
             "kvstore" => Ok(Self::Kvstore),
+            "branch" => Ok(Self::Branch),
             "system" => Ok(Self::System),
             _ => Err(Error::InvalidArgument(
                 format!("unknown platform service '{raw}'").into(),
@@ -131,6 +135,7 @@ impl PlatformService {
             Self::Console => 14,
             Self::Function => 15,
             Self::Kvstore => 16,
+            Self::Branch => 17,
         }
     }
 
@@ -154,6 +159,7 @@ impl PlatformService {
             14 => Ok(Self::Console),
             15 => Ok(Self::Function),
             16 => Ok(Self::Kvstore),
+            17 => Ok(Self::Branch),
             _ => Err(Error::corruption("unknown platform service wire tag")),
         }
     }

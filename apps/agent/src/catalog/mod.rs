@@ -11,6 +11,7 @@ mod epoch_tests;
 mod kv_store;
 mod retire;
 mod routing;
+pub mod stack_branch;
 
 pub use active::AdmissionLease;
 pub use branch::BranchObjectRouter;
@@ -19,6 +20,7 @@ pub use branch_rpc::AgentBranchRpc;
 pub use contracts::files::LOCAL_INODE_MAX;
 pub use kv_store::TableUploadActivity;
 pub use routing::{AdmittedObjects, UserObjectRouter};
+pub use stack_branch::{StackBranchDeps, StackBranchService, TrustedPeerStackAuthorizer};
 
 use crate::{config::AgentConfig, runtime::microstore_routing::MicroStoreObjectRouter};
 use active::{

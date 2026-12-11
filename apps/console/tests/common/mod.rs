@@ -964,6 +964,16 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
     fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
         self.table.handle_table_branch(req)
     }
+    fn handle_stack_branch(
+        &self,
+        _req: contracts::branch_rpc::StackBranchRpcReq,
+    ) -> Result<contracts::branch_rpc::StackBranchRpcResp> {
+        Ok(contracts::branch_rpc::StackBranchRpcResp::Unit(Err(
+            contracts::branch_stack::StackBranchError::Internal(
+                "stack branch RPC not wired in console mock".into(),
+            ),
+        )))
+    }
 }
 
 pub fn new_platform_mem_table() -> Arc<MemTable> {

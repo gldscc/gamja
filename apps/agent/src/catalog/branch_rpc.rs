@@ -2,7 +2,7 @@
 //! Typed `:7000` `BranchRpcHandler` exposing shard-aware [`MicroStoreBranchRouter`],
 //! `pool::block`, and `TableRuntime` branch operations over `/v1/branch/call` and `/v1/branch/table`.
 
-use super::{Catalog, MicroStoreBranchRouter};
+use super::{MicroStoreBranchRouter, StackBranchService};
 use crate::{
     runtime::microstore_routing::{MicroStoreBlockRouter, MicroStoreTableRouter},
     table_runtime::{AgentAutoRagRpc, AutoRagBranchReader, BranchGeneration, TableRuntime},
@@ -11,7 +11,8 @@ use contracts::{
     auto_rag::GenerationRetirement,
     block::{BlockBranchCloneResp, VolumeId},
     branch::{AsOfPoint, BranchId, BranchRef, BranchStatus},
-    branch_rpc::{BranchRpcReq, BranchRpcResp},
+    branch_rpc::{BranchRpcReq, BranchRpcResp, StackBranchRpcReq, StackBranchRpcResp},
+    branch_stack::StackBranchPort,
     slab::SlabPort,
     table::{
         BranchRpcError, BranchTableRpcReq, BranchTableRpcResp, TableBranchContext, TableGeneration,
@@ -19,7 +20,6 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use pool::MicroStoreRouter;
 use std::sync::Arc;
 use transport::BranchRpcHandler;
 
@@ -31,28 +31,25 @@ pub struct AgentBranchRpc {
     table_router: Arc<MicroStoreTableRouter>,
     auto_rag_rpc: Arc<AgentAutoRagRpc>,
     block_router: Option<Arc<MicroStoreBlockRouter>>,
+    stack_service: Arc<StackBranchService>,
 }
 
 impl AgentBranchRpc {
     pub fn new(
-        router: Arc<MicroStoreRouter>,
-        catalog: Arc<Catalog>,
+        branch_router: Arc<MicroStoreBranchRouter>,
         slab: Arc<dyn SlabPort>,
         table_router: Arc<MicroStoreTableRouter>,
         auto_rag_rpc: Arc<AgentAutoRagRpc>,
         block_router: Option<Arc<MicroStoreBlockRouter>>,
+        stack_service: Arc<StackBranchService>,
     ) -> Self {
-        let branch_router = Arc::new(MicroStoreBranchRouter::new(
-            router,
-            catalog,
-            Arc::clone(&table_router),
-        ));
         Self {
             branch_router,
             slab,
             table_router,
             auto_rag_rpc,
             block_router,
+            stack_service,
         }
     }
 
@@ -429,6 +426,23 @@ impl BranchRpcHandler for AgentBranchRpc {
                     Ok(None) => self.branch_router.describe_table(&ctx, &table_name),
                     Err(err) => BranchTableRpcResp::Err(BranchRpcError::from_model(&err)),
                 }
+            }
+        })
+    }
+
+    fn handle_stack_branch(&self, req: StackBranchRpcReq) -> Result<StackBranchRpcResp> {
+        Ok(match req {
+            StackBranchRpcReq::Create { ctx, req } => {
+                StackBranchRpcResp::Stack(self.stack_service.create(&ctx, req))
+            }
+            StackBranchRpcReq::Get { ctx, name } => {
+                StackBranchRpcResp::Stack(self.stack_service.get(&ctx, &name))
+            }
+            StackBranchRpcReq::List { ctx, req } => {
+                StackBranchRpcResp::Page(self.stack_service.list(&ctx, req))
+            }
+            StackBranchRpcReq::Delete { ctx, name } => {
+                StackBranchRpcResp::Unit(self.stack_service.delete(&ctx, &name))
             }
         })
     }

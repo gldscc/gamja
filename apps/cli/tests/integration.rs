@@ -272,6 +272,13 @@ impl BranchRpcHandler for MockClusterRpc {
     fn handle_table_branch(&self, _req: BranchTableRpcReq) -> model::Result<BranchTableRpcResp> {
         Err(model::Error::InvalidArgument("unsupported".into()))
     }
+
+    fn handle_stack_branch(
+        &self,
+        _req: contracts::branch_rpc::StackBranchRpcReq,
+    ) -> model::Result<contracts::branch_rpc::StackBranchRpcResp> {
+        Err(model::Error::InvalidArgument("unsupported".into()))
+    }
 }
 
 impl ProjectionRpcHandler for MockClusterRpc {

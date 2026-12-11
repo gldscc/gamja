@@ -96,9 +96,6 @@ impl UserOpsService {
             branch_name: Some(branch_name),
             as_of_ms: None,
         })?;
-        self.catalogs
-            .owners
-            .save_branch_owner(&cloned.branch_id, &auth.principal)?;
         Ok(VolumeSnapshot {
             snap_id: cloned.branch_id,
             volume_id: vol.info.volume_id,

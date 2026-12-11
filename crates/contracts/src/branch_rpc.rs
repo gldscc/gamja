@@ -1,4 +1,4 @@
-//! Typed `:7000` RPC wire contract for `/v1/branch/call` (promoting `__gamja_branch`).
+//! Typed `:7000` RPC wire contract for `/v1/branch/call` and `/v1/branch/stack`.
 
 use crate::{
     block::{
@@ -9,6 +9,9 @@ use crate::{
         AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchScope, CreateBranchReq,
         DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
     },
+    branch_stack::{
+        CreateStackReq, ListStackReq, Page, StackAuthContext, StackBranchResult, StackRef,
+    },
     rpc_wire::{decode_rpc_wire, encode_rpc_wire},
 };
 use model::{Result, binary::Magic};
@@ -16,6 +19,9 @@ use serde::{Deserialize, Serialize};
 
 /// Canonical `:7000` multiplexed RPC path for store & block branch operations.
 pub const PATH_BRANCH_CALL: &str = "/v1/branch/call";
+
+/// Canonical `:7000` multiplexed RPC path for multi-resource stack branch operations.
+pub const PATH_BRANCH_STACK: &str = "/v1/branch/stack";
 
 /// Typed binary-framed request routed to `/v1/branch/call`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -65,9 +71,55 @@ pub fn decode_branch_rpc_resp(bytes: &[u8]) -> Result<BranchRpcResp> {
     decode_rpc_wire(Magic::BranchRpcWire, bytes)
 }
 
+/// Typed binary-framed request routed to `/v1/branch/stack`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StackBranchRpcReq {
+    Create {
+        ctx: StackAuthContext,
+        req: CreateStackReq,
+    },
+    Get {
+        ctx: StackAuthContext,
+        name: String,
+    },
+    List {
+        ctx: StackAuthContext,
+        req: ListStackReq,
+    },
+    Delete {
+        ctx: StackAuthContext,
+        name: String,
+    },
+}
+
+/// Typed binary-framed reply returned by `/v1/branch/stack`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StackBranchRpcResp {
+    Stack(StackBranchResult<StackRef>),
+    Page(StackBranchResult<Page<StackRef>>),
+    Unit(StackBranchResult<()>),
+}
+
+pub fn encode_stack_branch_rpc_req(req: &StackBranchRpcReq) -> Result<Vec<u8>> {
+    encode_rpc_wire(Magic::BranchStackRpcWire, req)
+}
+
+pub fn decode_stack_branch_rpc_req(bytes: &[u8]) -> Result<StackBranchRpcReq> {
+    decode_rpc_wire(Magic::BranchStackRpcWire, bytes)
+}
+
+pub fn encode_stack_branch_rpc_resp(resp: &StackBranchRpcResp) -> Result<Vec<u8>> {
+    encode_rpc_wire(Magic::BranchStackRpcWire, resp)
+}
+
+pub fn decode_stack_branch_rpc_resp(bytes: &[u8]) -> Result<StackBranchRpcResp> {
+    decode_rpc_wire(Magic::BranchStackRpcWire, bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::branch_stack::{MemberService, MemberSpec, StackBranchError, StackState};
     use model::binary::contract::assert_codec_contract;
 
     #[test]
@@ -76,5 +128,30 @@ mod tests {
         let resp = BranchRpcResp::ResolvedGen(42);
         assert_codec_contract(&req, encode_branch_rpc_req, decode_branch_rpc_req);
         assert_codec_contract(&resp, encode_branch_rpc_resp, decode_branch_rpc_resp);
+    }
+
+    #[test]
+    fn stack_branch_rpc_wire_codec_contract() {
+        let req = StackBranchRpcReq::Create {
+            ctx: StackAuthContext::new("alice", "root", "us-east-1"),
+            req: CreateStackReq {
+                name: "s1".into(),
+                members: vec![MemberSpec::new(MemberService::S3, "bucket-a")],
+                as_of: AsOfPoint::Latest,
+            },
+        };
+        let resp = StackBranchRpcResp::Stack(Err(StackBranchError::StackBusy {
+            state: StackState::Creating,
+        }));
+        assert_codec_contract(
+            &req,
+            encode_stack_branch_rpc_req,
+            decode_stack_branch_rpc_req,
+        );
+        assert_codec_contract(
+            &resp,
+            encode_stack_branch_rpc_resp,
+            decode_stack_branch_rpc_resp,
+        );
     }
 }

@@ -12,7 +12,7 @@ use model::{
 };
 use objects::{
     BranchedObjectService, ObjectBranchStore, ObjectBranchView, decode_branch_object_key,
-    encode_branch_object_key,
+    encode_branch_object_key, encode_branch_object_key_bytes, encode_object_preimage,
 };
 use parking_lot::Mutex;
 use pool::{
@@ -154,6 +154,44 @@ impl BranchObjectRouter {
         }
         decode_branch_object_key(key)
     }
+
+    fn capture_main_preimage(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+    ) -> Result<Option<ObjectPreimage>> {
+        let shard = self.backend.router.shard_for_dataset_healthy(dataset)?;
+        if !shard.branch_store().has_active_pins_or_ts()? {
+            return Ok(None);
+        }
+        let existing = match self.inner.head_object(dataset, key) {
+            Ok(info) => Some(info),
+            Err(Error::NotFound) => None,
+            Err(err) => return Err(err),
+        };
+        let key_bytes = encode_branch_object_key_bytes(dataset, key)?;
+        let payload = encode_object_preimage(existing.as_ref())?;
+        Ok(Some(ObjectPreimage {
+            shard,
+            key_bytes,
+            payload,
+        }))
+    }
+
+    fn commit_main_preimage(pre: Option<ObjectPreimage>) -> Result<()> {
+        if let Some(pre) = pre {
+            pre.shard
+                .branch_store()
+                .record_main_preimage_bytes(&pre.key_bytes, &pre.payload)?;
+        }
+        Ok(())
+    }
+}
+
+struct ObjectPreimage {
+    shard: Arc<MicroStoreShard>,
+    key_bytes: Vec<u8>,
+    payload: Vec<u8>,
 }
 
 impl ObjectService for BranchObjectRouter {
@@ -226,9 +264,16 @@ impl ObjectService for BranchObjectRouter {
                     Ok(info)
                 })
             }
-            None => self
-                .inner
-                .put_object(dataset, key, input, condition, metadata),
+            None => {
+                let pre = self.capture_main_preimage(dataset, key)?;
+                let outcome = self
+                    .inner
+                    .put_object(dataset, key, input, condition, metadata)?;
+                if matches!(outcome, model::PutOutcome::Committed { .. }) {
+                    Self::commit_main_preimage(pre)?;
+                }
+                Ok(outcome)
+            }
         }
     }
 
@@ -241,9 +286,14 @@ impl ObjectService for BranchObjectRouter {
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
         if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
-            return self
+            let pre = self.capture_main_preimage(dataset, key)?;
+            let outcome = self
                 .inner
-                .put_object_bytes(dataset, key, input, condition, metadata);
+                .put_object_bytes(dataset, key, input, condition, metadata)?;
+            if matches!(outcome, model::PutOutcome::Committed { .. }) {
+                Self::commit_main_preimage(pre)?;
+            }
+            return Ok(outcome);
         }
         let mut slice = input;
         self.put_object(dataset, key, &mut slice, condition, metadata)
@@ -258,9 +308,14 @@ impl ObjectService for BranchObjectRouter {
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
         if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
-            return self
+            let pre = self.capture_main_preimage(dataset, key)?;
+            let outcome = self
                 .inner
-                .put_verified_buffered(dataset, key, input, condition, metadata);
+                .put_verified_buffered(dataset, key, input, condition, metadata)?;
+            if matches!(outcome, model::PutOutcome::Committed { .. }) {
+                Self::commit_main_preimage(pre)?;
+            }
+            return Ok(outcome);
         }
         let mut slice = input.as_slice();
         self.put_object(dataset, key, &mut slice, condition, metadata)
@@ -302,7 +357,12 @@ impl ObjectService for BranchObjectRouter {
                 condition,
                 Some(&sel),
             ),
-            None => self.inner.delete_object(dataset, key, condition),
+            None => {
+                let pre = self.capture_main_preimage(dataset, key)?;
+                self.inner.delete_object(dataset, key, condition)?;
+                Self::commit_main_preimage(pre)?;
+                Ok(())
+            }
         }
     }
 
@@ -341,7 +401,14 @@ impl ObjectService for BranchObjectRouter {
 
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
         match (Self::split_key(source)?, Self::split_key(destination)?) {
-            (None, None) => self.inner.rename_object(dataset, source, destination),
+            (None, None) => {
+                let pre_src = self.capture_main_preimage(dataset, source)?;
+                let pre_dst = self.capture_main_preimage(dataset, destination)?;
+                self.inner.rename_object(dataset, source, destination)?;
+                Self::commit_main_preimage(pre_src)?;
+                Self::commit_main_preimage(pre_dst)?;
+                Ok(())
+            }
             (Some((src_sel, inner_src)), Some((dst_sel, inner_dst))) if src_sel == dst_sel => self
                 .backend
                 .resolve(dataset)?

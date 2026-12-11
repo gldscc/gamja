@@ -107,14 +107,14 @@ fn tenant_template_policy(volume_actions: serde_json::Value) -> String {
             {
                 "Effect": "Allow",
                 "Action": [
-                    "storage:BranchManage",
+                    "branch:*",
                     "storage:ProjectionList",
                     "storage:ProjectionManage",
                     "storage:AutoRagList",
                     "storage:AutoRagManage"
                 ],
                 "Resource": [
-                    "arn:gamja:storage:::branch/*",
+                    "arn:gamja:branch:*:*:stack/*",
                     "arn:gamja:storage:::projection/*",
                     "arn:gamja:storage:::autorag/*"
                 ]

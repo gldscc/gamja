@@ -6,7 +6,9 @@ use contracts::{
     shard::ReadBody,
     validation::validate_object_key_len,
 };
-use model::{ChunkId, DatasetId, Error, MAX_META_BYTES, ObjectInfo, PreparedReceipt, Result};
+use model::{
+    ChunkId, DatasetId, Error, MAX_META_BYTES, ObjectInfo, ObjectReference, PreparedReceipt, Result,
+};
 use std::{io::Write, sync::Arc};
 
 const BRANCH_OBJ_PREFIX: &[u8] = b"\x82obj/";
@@ -64,6 +66,34 @@ pub(crate) fn encode_deleted_entry() -> Vec<u8> {
     out.extend_from_slice(BRANCH_OBJ_RECORD_MAGIC);
     out.push(TAG_DELETED);
     out
+}
+
+/// Encode the internal KV branch key (`\x82obj/<dataset_be8>/<key>`) for an object.
+pub fn encode_branch_object_key_bytes(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
+    dataset_obj_key(dataset, key)
+}
+
+/// Encode an object's pre-mutation state for `\x82branch_hist/` COW history:
+/// - `None` (object did not exist before the `main` write) -> [`BranchObjectEntry::Deleted`]
+/// - `Some(info)` (existing blob object overwritten/deleted on `main`) -> receipt + metadata header
+pub fn encode_object_preimage(info: Option<&ObjectInfo>) -> Result<Vec<u8>> {
+    let Some(info) = info else {
+        return Ok(encode_deleted_entry());
+    };
+    let ObjectReference::Blob(receipt) = &info.reference else {
+        return Err(Error::InvalidArgument(
+            "COW branch pre-image requires a native blob object".into(),
+        ));
+    };
+    let meta = encode_receipt_entry_meta(None, &info.application_metadata)?;
+    let mut out = Vec::with_capacity(BRANCH_RECEIPT_MAGIC.len() + 8 + 16 + 32 + 8 + meta.len());
+    out.extend_from_slice(BRANCH_RECEIPT_MAGIC);
+    out.extend_from_slice(&receipt.dataset_id.0.to_be_bytes());
+    out.extend_from_slice(&receipt.operation_id.0.to_be_bytes());
+    out.extend_from_slice(&receipt.content_hash.0);
+    out.extend_from_slice(&receipt.logical_bytes.to_be_bytes());
+    out.extend_from_slice(&meta);
+    Ok(out)
 }
 
 pub(crate) fn encode_receipt_entry_meta(

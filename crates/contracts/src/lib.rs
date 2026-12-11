@@ -22,6 +22,8 @@ pub mod block;
 pub mod branch;
 #[cfg(all(feature = "object", feature = "block"))]
 pub mod branch_rpc;
+#[cfg(feature = "object")]
+pub mod branch_stack;
 pub mod console;
 pub mod containers;
 #[cfg(feature = "control")]
@@ -104,6 +106,15 @@ pub use branch::{
     AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchPort, BranchRef, BranchScope,
     BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH,
     MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
+};
+#[cfg(feature = "object")]
+pub use branch_stack::{
+    CreateStackReq, DenyAllStackAuthorizer, ListStackReq, MAX_STACK_MEMBERS, MAX_STACK_NAME_LEN,
+    MemberService, MemberSpec, Page, PageReq, RequiredPermission, STACK_SAGA_LEASE_MS,
+    StackAuthContext, StackBranchAuthorizer, StackBranchError, StackBranchPort, StackBranchResult,
+    StackMember, StackRef, StackState, authorize_all, generate_stack_ulid, member_read_permission,
+    required_create_permissions, required_delete_permission, required_get_permission,
+    required_list_permission, stack_arn, stack_member_branch_id, validate_stack_name,
 };
 #[cfg(feature = "control")]
 pub use quarantine::QuarantineSet;

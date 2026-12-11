@@ -333,34 +333,20 @@ pub(crate) mod tests {
     async fn branch_and_autorag_ownership_checks_fail_closed_when_owner_scan_exceeds_page_cap() {
         use crate::{
             autorag_ops::{AutoRagCatalogService, InMemoryAutoRagBackend},
-            branch_ops::{BranchCatalogService, InMemoryBranchBackend},
             router::user::UserHttpAuth,
         };
         use contracts::{
             authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
             auto_rag::CreateAutoRagPolicyReq,
-            branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
         };
         use std::collections::BTreeMap;
 
         let (truncated_tables, _) =
             crate::shared::owner_state::tests::test_paginated_owner_tables(32, true);
         let mut ops = test_user_ops(Some(truncated_tables)).await;
-        ops.catalogs.branches =
-            BranchCatalogService::with_backend(Arc::new(InMemoryBranchBackend::default()));
         ops.catalogs.autorag =
             AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default()));
 
-        let branch_id = BranchId::parse("tenant-a/secret-branch").unwrap();
-        ops.catalogs
-            .branches
-            .create_branch(&CreateBranchReq {
-                branch_id: branch_id.clone(),
-                parent_branch: None,
-                scope: BranchScope::Namespace("shared".into()),
-                as_of: None,
-            })
-            .unwrap();
         let policy_req: CreateAutoRagPolicyReq = serde_json::from_slice(
             br#"{"policy_id":"tenant-a-rag","source_bucket":"bucket-a","target_table":"docs_tbl"}"#,
         )
@@ -394,7 +380,7 @@ pub(crate) mod tests {
                 description: None,
                 trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
                 attached_policies: vec![],
-                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["storage:BranchManage","storage:AutoRagList","storage:AutoRagManage","s3:ListBucket","s3:GetObject","dynamodb:*"],"Resource":"*"}]}"#.into()),
+                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["branch:*","storage:AutoRagList","storage:AutoRagManage","s3:ListBucket","s3:GetObject","dynamodb:*"],"Resource":"*"}]}"#.into()),
                 permission_boundary: None,
                 max_session_secs: 3600,
                 allow_console_admin: false,
@@ -441,22 +427,6 @@ pub(crate) mod tests {
         };
 
         assert_page_cap_err(
-            "user_list_branches",
-            ops.user_list_branches(&tenant_b, None).await.unwrap_err(),
-        );
-        assert_page_cap_err(
-            "validate_user_branch_selector",
-            ops.validate_user_branch_selector(&tenant_b, Some(branch_id.as_str()))
-                .await
-                .unwrap_err(),
-        );
-        assert_page_cap_err(
-            "user_delete_branch",
-            ops.user_delete_branch(&tenant_b, &DeleteBranchReq { branch_id })
-                .await
-                .unwrap_err(),
-        );
-        assert_page_cap_err(
             "user_list_autorag",
             ops.user_list_autorag(&tenant_b, None).await.unwrap_err(),
         );
@@ -472,5 +442,170 @@ pub(crate) mod tests {
                 .await
                 .unwrap_err(),
         );
+    }
+
+    #[tokio::test]
+    async fn stack_branch_iam_authorizer_enforces_branch_and_member_read_permissions() {
+        use contracts::{
+            authz::{AuthMethod, AuthenticatedPrincipalSpec, Decision, Principal, PrincipalKind},
+            branch::AsOfPoint,
+            branch_stack::{
+                CreateStackReq, MemberService, MemberSpec, StackAuthContext, StackBranchAuthorizer,
+                StackBranchError, authorize_all, required_create_permissions,
+            },
+        };
+        use std::collections::BTreeMap;
+
+        struct AuthzStackAdapter {
+            authorizer: Arc<auth::authz::Authorizer>,
+            principal: Principal,
+        }
+
+        impl StackBranchAuthorizer for AuthzStackAdapter {
+            fn authorize(&self, _ctx: &StackAuthContext, action: &str, resource_arn: &str) -> bool {
+                let req = auth::authz::AuthzRequest::new(action, resource_arn);
+                self.authorizer
+                    .authorize(&self.principal, &req)
+                    .is_ok_and(|d| matches!(d, Decision::Allow))
+            }
+        }
+
+        let ops = test_user_ops(None).await;
+        let actor = auth::authz::ActorAuthority::root();
+        ops.authority
+            .authorizer()
+            .store()
+            .upsert_namespace(
+                &actor,
+                auth::authz::UpsertNamespaceInput {
+                    namespace: "root".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+
+        let make_role = |name: &str, policy: &str| {
+            ops.authority
+                .authorizer()
+                .store()
+                .upsert_role(
+                    &actor,
+                    auth::authz::UpsertRoleInput {
+                        namespace: "root".into(),
+                        name: name.into(),
+                        description: None,
+                        trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                        attached_policies: vec![],
+                        inline_policy_json: Some(policy.into()),
+                        permission_boundary: None,
+                        max_session_secs: 3600,
+                        allow_console_admin: false,
+                        enabled: true,
+                    },
+                )
+        };
+
+        // Legacy action must fail policy validation (AC #5).
+        let legacy_action = format!("{}:{}", "storage", "BranchManage");
+        let legacy_policy = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"{legacy_action}","Resource":"*"}}]}}"#
+        );
+        assert!(
+            make_role("legacy-rejected", &legacy_policy).is_err(),
+            "legacy {legacy_action} must be rejected by IAM compiler"
+        );
+
+        make_role(
+            "full-stack-role",
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":["branch:CreateBranch","branch:GetBranch","branch:ListBranches","branch:DeleteBranch"],"Resource":"arn:gamja:branch:us-east-1:root:stack/*"},
+                {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:gamja:s3:::photos/*"},
+                {"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"arn:gamja:table:us-east-1:root:table/orders"},
+                {"Effect":"Allow","Action":"gamjavector:Query","Resource":"arn:gamja:table:us-east-1:root:table/embeddings"}
+            ]}"#,
+        )
+        .unwrap();
+        make_role(
+            "no-branch-create",
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:gamja:s3:::photos/*"},
+                {"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"arn:gamja:table:us-east-1:root:table/orders"},
+                {"Effect":"Allow","Action":"gamjavector:Query","Resource":"arn:gamja:table:us-east-1:root:table/embeddings"}
+            ]}"#,
+        )
+        .unwrap();
+        make_role(
+            "no-s3-read",
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"branch:CreateBranch","Resource":"arn:gamja:branch:us-east-1:root:stack/*"},
+                {"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"arn:gamja:table:us-east-1:root:table/orders"},
+                {"Effect":"Allow","Action":"gamjavector:Query","Resource":"arn:gamja:table:us-east-1:root:table/embeddings"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let mk_principal = |role: &str| {
+            Principal::authenticated(AuthenticatedPrincipalSpec {
+                kind: PrincipalKind::RoleSession,
+                arn: format!("arn:gamja:iam::root:role/{role}"),
+                namespace: "root".into(),
+                userid: role.into(),
+                role_name: Some(role.into()),
+                role_session_name: Some(role.into()),
+                source_identity: None,
+                issuer: Some("https://idp".into()),
+                sub: Some(role.into()),
+                aud: Vec::new(),
+                tags: BTreeMap::new(),
+                transitive_tag_keys: Vec::new(),
+                claims: BTreeMap::new(),
+                auth_method: AuthMethod::OidcCookie,
+                expires_at: None,
+                revocation_epoch: None,
+                scim_active: true,
+                access_key_id: None,
+                service_account_id: None,
+                peer_node_id: None,
+            })
+            .unwrap()
+        };
+
+        let ctx = StackAuthContext::new("alice", "root", "us-east-1");
+        let req = CreateStackReq {
+            name: "release-1".into(),
+            members: vec![
+                MemberSpec::new(MemberService::S3, "photos"),
+                MemberSpec::new(MemberService::Table, "orders"),
+                MemberSpec::new(MemberService::Vector, "embeddings"),
+            ],
+            as_of: AsOfPoint::Latest,
+        };
+        let perms = required_create_permissions(&ctx, &req);
+
+        let full = AuthzStackAdapter {
+            authorizer: ops.authority.authorizer().clone(),
+            principal: mk_principal("full-stack-role"),
+        };
+        authorize_all(&full, &ctx, &perms).expect("full role must be allowed");
+
+        let no_branch = AuthzStackAdapter {
+            authorizer: ops.authority.authorizer().clone(),
+            principal: mk_principal("no-branch-create"),
+        };
+        assert!(matches!(
+            authorize_all(&no_branch, &ctx, &perms),
+            Err(StackBranchError::Unauthorized(_))
+        ));
+
+        let no_s3 = AuthzStackAdapter {
+            authorizer: ops.authority.authorizer().clone(),
+            principal: mk_principal("no-s3-read"),
+        };
+        assert!(matches!(
+            authorize_all(&no_s3, &ctx, &perms),
+            Err(StackBranchError::Unauthorized(_))
+        ));
     }
 }

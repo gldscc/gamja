@@ -31,7 +31,7 @@ impl BranchStore {
     pub fn record_timestamp(&self, timestamp_ms: u64) -> Result<u64> {
         let _catalog_guard = lock_catalog();
         let snap = self.store.snapshot()?;
-        let gen_num = snap.generation();
+        let gen_num = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
         let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
         drop(snap);
         let mut ops = Vec::with_capacity(2);
@@ -47,6 +47,56 @@ impl BranchStore {
         }
         commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
         Ok(gen_num)
+    }
+
+    /// Returns `true` when any active branch pin or `as_of` timestamp anchor exists on this shard.
+    pub fn has_active_pins_or_ts(&self) -> Result<bool> {
+        let snap = self.store.snapshot()?;
+        let has_pins = snap.may_contain_prefix(keys::PIN)
+            && !snap.scan_prefix(keys::PIN, None, 1)?.entries.is_empty();
+        if has_pins {
+            return Ok(true);
+        }
+        let has_ts = snap.may_contain_prefix(keys::TS)
+            && !snap.scan_prefix(keys::TS, None, 1)?.entries.is_empty();
+        Ok(has_ts)
+    }
+
+    /// Record an explicit COW pre-image in `\x82branch_hist/` for a non-KV-backed `main` mutation
+    /// (e.g. an S3 object write/delete on `main` whose live value lives in `MetadataStore`).
+    pub fn record_main_preimage_bytes(
+        &self,
+        user_key: &[u8],
+        preimage_value: &[u8],
+    ) -> Result<u64> {
+        if keys::is_internal_branch_key(user_key) {
+            return Err(Error::InvalidArgument(
+                "cannot record history for internal branch keyspace".into(),
+            ));
+        }
+        let now_ms = self.now_ms();
+        let _catalog_guard = lock_catalog();
+        let snap = self.store.snapshot()?;
+        let write_gen = snap
+            .generation()
+            .max(read_main_last_write_gen_snap(&snap)?)
+            .saturating_add(1);
+        let hist_key = keys::branch_hist_key(user_key, write_gen)?;
+        let encoded = keys::encode_live_value(preimage_value)?;
+        let ops = [
+            OwnedKvOp::Put(hist_key, encoded),
+            OwnedKvOp::Put(
+                keys::MAIN_LAST_GEN.to_vec(),
+                write_gen.to_be_bytes().to_vec(),
+            ),
+            OwnedKvOp::Put(
+                keys::branch_ts_key(now_ms, write_gen).to_vec(),
+                write_gen.to_be_bytes().to_vec(),
+            ),
+        ];
+        drop(snap);
+        commit_branch_ops(&self.store, self.bridge(), &ops, true)?;
+        Ok(write_gen)
     }
 
     /// Write a key on `main`, saving a COW pre-image in `\x82branch_hist/` and a generation-ordered
@@ -131,7 +181,7 @@ impl BranchStore {
         }
         let (parent_base_gen, base_target_overlay_gen) =
             validate_parent_chain_in_snap(&snap, req.parent_branch.as_ref())?;
-        let current_gen = snap.generation();
+        let current_gen = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
         let base_generation = match resolved_as_of_gen {
             Some(g) => g,
             None => parent_base_gen.unwrap_or(current_gen),

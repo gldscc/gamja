@@ -1,0 +1,191 @@
+#![forbid(unsafe_code)]
+//! Stack Branch Registry (`_gamja.branch.stacks`), point-in-time create/delete saga,
+//! and periodic lease-expiry reconciliation.
+
+mod registry;
+mod saga;
+#[cfg(test)]
+mod tests;
+
+use super::{Catalog, MicroStoreBranchRouter};
+use crate::runtime::microstore_routing::MicroStoreTableRouter;
+use contracts::{
+    branch_stack::{
+        CreateStackReq, DenyAllStackAuthorizer, ListStackReq, Page, STACK_SAGA_LEASE_MS,
+        StackAuthContext, StackBranchAuthorizer, StackBranchPort, StackBranchResult, StackRef,
+        StackState, authorize_all, required_delete_permission, required_get_permission,
+        required_list_permission, validate_stack_name,
+    },
+    table::{PlatformTableEnsurePort, TablePort},
+};
+use model::time::{Clock, SystemClock};
+use registry::StackRegistry;
+use std::sync::Arc;
+
+/// Dependencies required to construct a [`StackBranchService`].
+pub struct StackBranchDeps {
+    pub branch_router: Arc<MicroStoreBranchRouter>,
+    pub catalog: Arc<Catalog>,
+    pub table_router: Arc<MicroStoreTableRouter>,
+    pub table_port: Arc<dyn TablePort>,
+    pub ensure_port: Arc<dyn PlatformTableEnsurePort>,
+}
+
+/// Summary of one `reconcile_once` sweep over expired `Creating` / `Deleting` stack rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub resumed_creating: usize,
+    pub resumed_deleting: usize,
+    pub errors: usize,
+}
+
+/// Authorizer for internal `:7000` SPIFFE mTLS peers that have already enforced end-user IAM
+/// at the gateway/console front door. Still fails closed on empty principal/account via
+/// `StackAuthContext::validate()`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TrustedPeerStackAuthorizer;
+
+impl StackBranchAuthorizer for TrustedPeerStackAuthorizer {
+    fn authorize(&self, ctx: &StackAuthContext, _action: &str, _resource_arn: &str) -> bool {
+        ctx.validate().is_ok()
+    }
+}
+
+/// Deterministic fault-injection action used by unit/integration tests for step-failure
+/// compensation and mid-saga process-crash recovery.
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SagaFaultAction {
+    Continue,
+    FailMember(String),
+    SimulateCrash,
+}
+
+#[cfg(test)]
+pub(crate) type SagaFaultHook =
+    Arc<dyn Fn(usize, &contracts::branch_stack::StackMember) -> SagaFaultAction + Send + Sync>;
+
+/// Canonical multi-resource stack branch coordinator implementing [`StackBranchPort`].
+///
+/// Defaults to [`DenyAllStackAuthorizer`] (fail-closed) until an explicit authorizer is
+/// installed via [`Self::with_authorizer`].
+pub struct StackBranchService {
+    pub(super) branch_router: Arc<MicroStoreBranchRouter>,
+    pub(super) catalog: Arc<Catalog>,
+    pub(super) table_router: Arc<MicroStoreTableRouter>,
+    registry: StackRegistry,
+    pub(super) authorizer: Arc<dyn StackBranchAuthorizer>,
+    pub(super) clock: Arc<dyn Clock>,
+    #[cfg(test)]
+    pub(super) fault_hook: Option<SagaFaultHook>,
+}
+
+impl StackBranchService {
+    pub fn new(deps: StackBranchDeps) -> Self {
+        Self {
+            branch_router: deps.branch_router,
+            catalog: deps.catalog,
+            table_router: deps.table_router,
+            registry: StackRegistry::new(deps.table_port, deps.ensure_port),
+            authorizer: Arc::new(DenyAllStackAuthorizer),
+            clock: Arc::new(SystemClock),
+            #[cfg(test)]
+            fault_hook: None,
+        }
+    }
+
+    /// Install an IAM authorizer evaluated fail-closed before every operation.
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn StackBranchAuthorizer>) -> Self {
+        self.authorizer = authorizer;
+        self
+    }
+
+    /// Override the wall clock (for deterministic lease-expiry and `as_of` tests).
+    #[cfg(test)]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fault_hook(mut self, hook: SagaFaultHook) -> Self {
+        self.fault_hook = Some(hook);
+        self
+    }
+
+    #[inline]
+    pub(super) fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    /// Reconcile expired `Creating` and `Deleting` stack rows whose 15s saga lease elapsed.
+    pub fn reconcile_once(&self) -> StackBranchResult<ReconcileReport> {
+        const BATCH_LIMIT: usize = 64;
+        let cutoff = self.now_ms().saturating_sub(STACK_SAGA_LEASE_MS);
+        let mut report = ReconcileReport::default();
+
+        for row in
+            self.registry
+                .query_expired_in_state(StackState::Creating, cutoff, BATCH_LIMIT)?
+        {
+            match self.resume_creating_row(row) {
+                Ok(_) => report.resumed_creating += 1,
+                Err(_) => report.errors += 1,
+            }
+        }
+        for row in
+            self.registry
+                .query_expired_in_state(StackState::Deleting, cutoff, BATCH_LIMIT)?
+        {
+            match self.resume_deleting_row(row) {
+                Ok(()) => report.resumed_deleting += 1,
+                Err(_) => report.errors += 1,
+            }
+        }
+        Ok(report)
+    }
+}
+
+impl StackBranchPort for StackBranchService {
+    fn create(&self, ctx: &StackAuthContext, req: CreateStackReq) -> StackBranchResult<StackRef> {
+        self.execute_create(ctx, req)
+    }
+
+    fn get(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<StackRef> {
+        validate_stack_name(name)?;
+        let perm = required_get_permission(ctx, name);
+        authorize_all(self.authorizer.as_ref(), ctx, &[perm])?;
+
+        let Some(row) = self.registry.get(&ctx.account, name)? else {
+            return Err(contracts::branch_stack::StackBranchError::StackNotFound(
+                name.to_owned(),
+            ));
+        };
+        let now = self.now_ms();
+        let lease_expired = now >= row.stack.updated_at_ms.saturating_add(STACK_SAGA_LEASE_MS);
+        match row.stack.state {
+            StackState::Creating if lease_expired => self.resume_creating_row(row),
+            StackState::Deleting if lease_expired => {
+                self.resume_deleting_row(row)?;
+                Err(contracts::branch_stack::StackBranchError::StackNotFound(
+                    name.to_owned(),
+                ))
+            }
+            _ => Ok(row.stack),
+        }
+    }
+
+    fn list(&self, ctx: &StackAuthContext, req: ListStackReq) -> StackBranchResult<Page<StackRef>> {
+        let perm = required_list_permission(ctx);
+        authorize_all(self.authorizer.as_ref(), ctx, &[perm])?;
+        self.registry
+            .list_by_account(&ctx.account, req.prefix.as_deref(), &req.page)
+    }
+
+    fn delete(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<()> {
+        validate_stack_name(name)?;
+        let perm = required_delete_permission(ctx, name);
+        authorize_all(self.authorizer.as_ref(), ctx, &[perm])?;
+        self.execute_delete(&ctx.account, name)
+    }
+}
