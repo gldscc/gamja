@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 arc-swap.workspace = true
+auth = { path = "../../crates/auth" }
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control", "sqs", "rdb"] }
 erasure = { path = "../../crates/erasure" }
 filesystem = { path = "../../crates/filesystem" }
@@ -24,6 +25,8 @@ table = { path = "../../crates/table" }
 transport = { path = "../../crates/transport" }
 volume = { path = "../../crates/volume" }
 blake3.workspace = true
+bytes.workspace = true
+http.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

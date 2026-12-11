@@ -37,10 +37,18 @@ impl MetadataStore {
             operations: 6,
             bytes: 3 * (obj_reg_key + op_reg_key) + 4 * reg_val,
         };
+        let extra_s3_evt = if self.has_s3_event_subscribers(object.dataset_id) {
+            volume::budget::WriteCost {
+                operations: 1,
+                bytes: 64 + object.key.len() + 256,
+            }
+        } else {
+            volume::budget::WriteCost::default()
+        };
         let row_cost = volume::budget::WriteCost {
             operations: 6,
             bytes: 3 * (obj_key_len + op_key_len) + 2 * value,
-        };
+        } + extra_s3_evt;
         Ok((reg_cost, row_cost))
     }
 
@@ -218,6 +226,12 @@ impl MetadataStore {
             let delta =
                 contracts::ops::signed_usage_delta(object.receipt.logical_bytes, post_prev_size);
             self.stage_dataset_bytes_delta(&tx, request.dataset_id, delta)?;
+            let _s3_event_guard = self.stage_s3_created_event_in(
+                &tx,
+                object,
+                &request.application_metadata,
+                contracts::s3_events::ObjectCreatedKind::CompleteMultipartUpload,
+            )?;
             tx.commit()?;
         }
         Ok(result)
@@ -251,10 +265,18 @@ impl MetadataStore {
         let (previous, prev_size) = target.previous_state(&tx, &encoded)?;
         let receipt = prepare(&tx)?;
         let dataset = target.dataset;
+        let metadata_bytes = target.metadata;
         let result = target.publish_in(&tx, &encoded, previous, receipt, None)?;
         if let NativeCommit::Published(ref object) = result {
             let delta = contracts::ops::signed_usage_delta(object.receipt.logical_bytes, prev_size);
             self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
+            let kind = if source.is_some() {
+                contracts::s3_events::ObjectCreatedKind::Copy
+            } else {
+                contracts::s3_events::ObjectCreatedKind::Put
+            };
+            let _s3_event_guard =
+                self.stage_s3_created_event_in(&tx, object, metadata_bytes, kind)?;
             tx.commit()?;
         }
         Ok(result)
@@ -310,6 +332,9 @@ impl MetadataStore {
                 return Err(Error::Corruption(
                     "checkpoint has an occupied operation identity".into(),
                 ));
+            }
+            if let ObjectReference::Blob(ref obj_receipt) = object.reference {
+                self.stage_checkpoint_s3_put_event_in(tx, object, obj_receipt)?;
             }
             let delta = contracts::ops::signed_usage_delta(object.size, prev_size);
             if delta != 0 {

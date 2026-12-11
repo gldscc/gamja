@@ -31,13 +31,6 @@ struct Identity {
     is_anonymous: bool,
 }
 
-pub(crate) fn principal_id<T>(request: &S3Request<T>) -> Option<&str> {
-    request
-        .extensions
-        .get::<Identity>()
-        .map(|i| i.principal.as_str())
-}
-
 pub(crate) struct Access(pub Arc<State>);
 
 #[async_trait::async_trait]

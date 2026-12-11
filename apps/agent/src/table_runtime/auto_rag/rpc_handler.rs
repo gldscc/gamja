@@ -220,6 +220,7 @@ pub struct AgentAutoRagRpc {
     matcher: ArcSwapOption<PolicyMatcherSnapshot>,
     matcher_refreshes: AtomicU64,
     short_circuits: AtomicU64,
+    on_policy_change: ArcSwapOption<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     after_policy_read: parking_lot::Mutex<Option<AfterPolicyRead>>,
 }
@@ -236,6 +237,7 @@ impl AgentAutoRagRpc {
             matcher: ArcSwapOption::empty(),
             matcher_refreshes: AtomicU64::new(0),
             short_circuits: AtomicU64::new(0),
+            on_policy_change: ArcSwapOption::empty(),
             #[cfg(test)]
             after_policy_read: parking_lot::Mutex::new(None),
         }
@@ -244,6 +246,11 @@ impl AgentAutoRagRpc {
     #[cfg(test)]
     pub(super) fn set_after_policy_read_hook(&self, hook: AfterPolicyRead) {
         *self.after_policy_read.lock() = Some(hook);
+    }
+
+    /// Attach a callback fired whenever an Auto-RAG policy is upserted or deleted.
+    pub fn attach_policy_change_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.on_policy_change.store(Some(Arc::new(hook)));
     }
 
     /// Number of times the in-memory bucket-prefix matcher was refreshed from the authority shard.
@@ -305,12 +312,30 @@ impl AgentAutoRagRpc {
         self.refresh_matcher(authority)
     }
 
-    fn handle_event(&self, event: CloudEvent) -> Result<()> {
+    fn notify_policy_change(&self) {
+        if let Some(hook) = self.on_policy_change.load_full() {
+            hook();
+        }
+    }
+
+    /// Return a snapshot of enabled Auto-RAG `prefix_filter`s grouped by `source_bucket`.
+    pub fn enabled_policy_prefixes(&self) -> Result<HashMap<String, Vec<String>>> {
+        let authority = match self.authority_engine() {
+            Ok(engine) => engine,
+            Err(_) => return Ok(HashMap::new()),
+        };
+        let matcher = self.load_or_refresh_matcher(&authority)?;
+        Ok(matcher.by_bucket.clone())
+    }
+
+    /// Enqueue a durable S3 outbox event into Auto-RAG, returning `Ok(false)` on queue-full
+    /// backpressure so the per-shard outbox dispatcher keeps its durable cursor unadvanced.
+    pub fn enqueue_outbox_event(&self, event: CloudEvent) -> Result<bool> {
         let authority = self.authority_engine()?;
         let matcher = self.load_or_refresh_matcher(&authority)?;
         if matcher.by_bucket.is_empty() {
             self.short_circuits.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            return Ok(true);
         }
         let Some((bucket, object_key)) = extract_event_bucket_key(&event) else {
             return Err(Error::InvalidArgument(
@@ -319,11 +344,18 @@ impl AgentAutoRagRpc {
         };
         if !matcher.matches(bucket, object_key) {
             self.short_circuits.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            return Ok(true);
         }
         if authority.auto_rag().enqueue_cloud_event(event, None)? {
             self.table_router.wake_auto_rag();
+            Ok(true)
+        } else {
+            Ok(false)
         }
+    }
+
+    fn handle_event(&self, event: CloudEvent) -> Result<()> {
+        let _ = self.enqueue_outbox_event(event)?;
         Ok(())
     }
 }
@@ -467,6 +499,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }
                 authority.auto_rag().upsert_policy(&policy, precondition)?;
                 self.refresh_matcher(&authority)?;
+                self.notify_policy_change();
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::EnsureTableAndUpsertPolicy { table_id, policy } => {
@@ -485,6 +518,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                     .auto_rag()
                     .upsert_policy(&policy, UpsertPrecondition::Any)?;
                 self.refresh_matcher(&authority)?;
+                self.notify_policy_change();
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::DeletePolicy { policy_id } => {
@@ -495,6 +529,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }
                 authority.auto_rag().delete_policy(&policy_id)?;
                 self.refresh_matcher(&authority)?;
+                self.notify_policy_change();
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::EnqueueEvent {

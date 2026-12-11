@@ -7,6 +7,10 @@ use super::super::{
         MicroStoreObjectRouter, MicroStoreTableRouter,
     },
     quota::AgentQuotaRuntime,
+    s3_events::{
+        HttpFunctionEventInvoker, LazyReadonlyAuthority, S3EventDispatcherRuntime,
+        S3EventSubscriberRegistry,
+    },
     shield::AgentShieldRuntime,
     telemetry::AgentTelemetryEngine,
 };
@@ -58,12 +62,16 @@ pub(super) struct DataServices {
     pub(super) telemetry_engine: Arc<AgentTelemetryEngine>,
     pub(super) rdb_engine: Arc<rdb::RdbEngine>,
     pub(super) live_events_ring: Arc<contracts::events::LiveEventRing>,
+    pub(super) platform_tables: contracts::table::PlatformTableClient,
+    pub(super) autorag_rpc: Arc<AgentAutoRagRpc>,
+    pub(super) s3_event_registry: Arc<S3EventSubscriberRegistry>,
 }
 
 pub(super) struct ReplicationAndShield {
     pub(super) replication: Option<Arc<ReplicationCluster>>,
     pub(super) shield: Arc<AgentShieldRuntime>,
     pub(super) admin: Arc<AgentAdminService>,
+    pub(super) s3_event_dispatcher: Arc<S3EventDispatcherRuntime>,
 }
 
 pub(super) fn init_data_services(
@@ -85,6 +93,35 @@ pub(super) fn init_data_services(
         storage.root_files.clone(),
         uploads.clone(),
     )?;
+
+    let platform_tables =
+        contracts::table::PlatformTableClient::from_unified(Arc::clone(&table_router));
+    let autorag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
+    let s3_event_registry = Arc::new(S3EventSubscriberRegistry::new(
+        catalog.clone(),
+        platform_tables.clone(),
+        Arc::clone(&autorag_rpc),
+    ));
+    let _ = s3_event_registry.refresh();
+    let subscriber_lookup = s3_event_registry.lookup_view();
+    for shard in router.shards().iter() {
+        shard.attach_s3_event_subscribers(Arc::clone(&subscriber_lookup));
+    }
+    let reg_on_notif = Arc::downgrade(&s3_event_registry);
+    table_router.attach_s3_notifications_hook(Arc::new(move || {
+        if let Some(reg) = reg_on_notif.upgrade() {
+            let _ = reg.refresh();
+        }
+    }));
+    let reg_on_policy = Arc::downgrade(&s3_event_registry);
+    autorag_rpc.attach_policy_change_hook(Arc::new(move || {
+        if let Some(reg) = reg_on_policy.upgrade() {
+            let _ = reg.refresh();
+        }
+    }));
+    // Release deferred approval checkpoints only after every shard's MetadataStore has the
+    // hydrated subscriber registry attached, so replayed journal entries emit outbox events.
+    storage.approval_workers.enable_checkpoints();
 
     let quota = Arc::new(AgentQuotaRuntime::new(Arc::clone(router), catalog.clone())?);
 
@@ -188,6 +225,9 @@ pub(super) fn init_data_services(
             telemetry_engine: housekeeping.telemetry_engine,
             rdb_engine,
             live_events_ring,
+            platform_tables,
+            autorag_rpc,
+            s3_event_registry,
         },
         services,
     ))
@@ -492,7 +532,7 @@ pub(super) fn init_replication_and_shield(
 
     data.table_router
         .attach_auto_rag_objects(data.catalog.clone(), user_objects);
-    let auto_rag_rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&data.table_router)));
+    let auto_rag_rpc = Arc::clone(&data.autorag_rpc);
     let branch_rpc = Arc::new(AgentBranchRpc::new(
         Arc::clone(&storage.microstore_router),
         Arc::clone(&data.catalog),
@@ -508,6 +548,27 @@ pub(super) fn init_replication_and_shield(
             .auto_rag()
             .attach_branch_reader(Arc::downgrade(&branch_reader));
     }
+    let lazy_authority = Arc::new(LazyReadonlyAuthority::new(data.platform_tables.clone()));
+    let http_invoker = config
+        .network
+        .s3_function_endpoint
+        .as_deref()
+        .map(|endpoint| {
+            HttpFunctionEventInvoker::new(
+                endpoint,
+                Arc::clone(&lazy_authority),
+                storage.cluster_tls.clone(),
+            )
+            .map(Arc::new)
+        })
+        .transpose()?;
+    let s3_event_dispatcher = Arc::new(S3EventDispatcherRuntime::new(
+        Arc::clone(&storage.microstore_router),
+        Arc::clone(&data.s3_event_registry),
+        Arc::clone(&auto_rag_rpc),
+        lazy_authority,
+        http_invoker,
+    ));
     let shield_rpc = Arc::new(AgentShieldRpc::new(Arc::clone(&shield)));
 
     let admin = Arc::new(AgentAdminService {
@@ -552,6 +613,7 @@ pub(super) fn init_replication_and_shield(
             replication,
             shield,
             admin,
+            s3_event_dispatcher,
         },
         services,
     ))

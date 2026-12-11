@@ -118,6 +118,8 @@ define_magics! {
     BranchRef => b"GJBR01",
     /// Branch object record header (`crates/objects/src/branch_codec.rs`).
     BranchObjectRecord => b"\x82BROBJ1\0",
+    /// Durable commit-time S3 object-event outbox record (`crates/contracts/src/s3_events/codec.rs`).
+    S3ObjectEvent => b"GJS3EV01",
 
     // --- Vector indexes (crates/vector) ---
     /// Sparse BM25 block-max WAND posting block (`crates/vector/src/sparse/codec.rs`).

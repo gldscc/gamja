@@ -151,6 +151,10 @@ impl Runtime {
         let result = io::with_class(Class::Background, || {
             Ok(self.bound.checkpoint(maximum)?.count())
         });
+        self.bound
+            .pool
+            .metadata
+            .release_checkpoint_s3_event_guards();
         if result
             .as_ref()
             .is_err_and(ApprovalJournal::is_checkpoint_busy)
