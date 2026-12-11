@@ -1183,11 +1183,12 @@ class ExecutionTests(unittest.TestCase):
         scope = pipeline.affected.ci_scope(["apps/gw-sqs/src/main.rs"], pipeline.workspace_metadata())
         rc, calls, report, root, _ = self._build_archive(scope=scope)
         self.assertEqual(rc, 0, report)
-        self.assertEqual(report["build_packages"], ["gamja-gw-sqs"])
+        expected_build = ["gamja-gw-sqs", pipeline.affected.WORKSPACE_HACK_PACKAGE]
+        self.assertEqual(report["build_packages"], expected_build)
         self.assertEqual(sorted(p.name for p in (root / pipeline.CI_BINS_DIR).iterdir()), ["gamja-gw-sqs"])
         self.assertEqual(sorted(p.name for p in (root / pipeline.CI_TARGET_DIR).iterdir()), ["deps", "gamja-gw-sqs"])
         for _, cmd in calls:
-            self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-p"], ["gamja-gw-sqs"])
+            self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-p"], expected_build)
             if "-E" in cmd:
                 self.assertNotIn(f"(({pipeline.METRICS_TEST_FILTER}))", cmd[cmd.index("-E") + 1])
 

@@ -2,9 +2,11 @@
 """Deterministic unit & invariant tests for scripts/ci/workspace_hack.py."""
 from __future__ import annotations
 
+import os
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import workspace_hack as wh  # noqa: E402
@@ -74,7 +76,8 @@ class WorkspaceHackUnitTest(unittest.TestCase):
         self.assertNotIn('[target.\'cfg(target_os = "linux")\'.build-dependencies]', manifest)
 
     def test_workspace_hack_check_and_dashboard_unification_invariant(self) -> None:
-        self.assertEqual(wh.main(["--check"]), 0)
+        with mock.patch.dict(os.environ, {"CARGO_TERM_COLOR": "always"}):
+            self.assertEqual(wh.main(["--check"]), 0)
         real_members, _ = wh.load_real_workspace_members()
         all_ws = set(real_members) | {wh.WORKSPACE_HACK_PACKAGE}
         ws_t, ws_h = wh.query_tree(["--workspace"], wh.LINUX_TARGET, all_ws)

@@ -259,9 +259,10 @@ class RealWorkspaceScopeTest(unittest.TestCase):
     def assert_exact_closure_and_build(self, path: str, package: str) -> dict:
         scope = affected.ci_scope([path], self.metadata)
         closure = self.cargo_closure(package)
+        expected_clippy = closure | {affected.WORKSPACE_HACK_PACKAGE}
         self.assertFalse(scope["full"])
         self.assertEqual(set(scope["packages"]), closure)
-        self.assertEqual(set(scope["clippy_packages"]), closure)
+        self.assertEqual(set(scope["clippy_packages"]), expected_clippy)
         binaries = sorted(b for b, owner in affected.BINARY_PACKAGES.items() if owner in closure)
         self.assertEqual(scope["deploy_binaries"], binaries)
         self.assertEqual(scope["metrics_binaries"], binaries)
@@ -271,17 +272,18 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             affected.BINARY_PACKAGES[binary]
             for consumer in selected for binary in affected.SPAWN_BINARIES.get(consumer, ())
         }
-        self.assertEqual(set(scope["build_packages"]), selected | extra)
+        self.assertEqual(set(scope["build_packages"]), selected | extra | {affected.WORKSPACE_HACK_PACKAGE})
         self.assertIn(
-            "clippy_scope=" + " ".join(f"-p {name}" for name in sorted(closure)),
+            "clippy_scope=" + " ".join(f"-p {name}" for name in sorted(expected_clippy)),
             affected.format_ci_scope(scope),
         )
         return scope
 
     def test_leaf_sqs_gateway_neither_spawns_cli_nor_builds_bench(self) -> None:
         scope = self.assert_exact_closure_and_build("apps/gw-sqs/src/main.rs", "gamja-gw-sqs")
-        for key in ("packages", "test_packages", "build_packages", "deploy_binaries", "metrics_binaries"):
+        for key in ("packages", "test_packages", "deploy_binaries", "metrics_binaries"):
             self.assertEqual(scope[key], ["gamja-gw-sqs"], key)
+        self.assertEqual(scope["build_packages"], ["gamja-gw-sqs", affected.WORKSPACE_HACK_PACKAGE])
         self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
         self.assertFalse(scope["metrics_hotpath"])
 
@@ -304,9 +306,11 @@ class RealWorkspaceScopeTest(unittest.TestCase):
 
     def test_main_keeps_full_scope(self) -> None:
         scope = affected.ci_scope([], self.metadata, full=True)
-        packages = sorted(p["name"] for p in self.metadata["packages"])
-        for key in ("packages", "clippy_packages", "test_packages", "build_packages"):
-            self.assertEqual(scope[key], packages, key)
+        all_packages = sorted(p["name"] for p in self.metadata["packages"])
+        testable_packages = [p for p in all_packages if p != affected.WORKSPACE_HACK_PACKAGE]
+        for key in ("packages", "clippy_packages", "test_packages"):
+            self.assertEqual(scope[key], testable_packages, key)
+        self.assertEqual(scope["build_packages"], all_packages, "build_packages")
         self.assertEqual(scope["deploy_binaries"], sorted(affected.REQUIRED_BINARIES))
         self.assertEqual(scope["metrics_binaries"], sorted(affected.REQUIRED_BINARIES))
         self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])

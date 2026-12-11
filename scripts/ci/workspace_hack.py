@@ -47,7 +47,8 @@ FeatureMap = dict[tuple[str, str], frozenset[str]]
 
 
 def run_cargo(args: list[str], *, cwd: Path = ROOT) -> str:
-    res = subprocess.run(["cargo", *args], cwd=cwd, text=True, capture_output=True)
+    env = {**os.environ, "CARGO_TERM_COLOR": "never"}
+    res = subprocess.run(["cargo", *args], cwd=cwd, env=env, text=True, capture_output=True)
     if res.returncode != 0:
         detail = res.stderr.strip() or res.stdout.strip() or f"cargo {' '.join(args)} failed"
         raise SystemExit(detail)
@@ -137,6 +138,7 @@ def query_tree(
     out = run_cargo(
         [
             "tree",
+            "--color=never",
             "--locked",
             "--offline",
             f"--target={target}",
