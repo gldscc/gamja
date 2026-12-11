@@ -145,7 +145,7 @@ impl TableRuntime {
     {
         let slab_port: Arc<dyn contracts::slab::SlabPort> =
             Arc::clone(runtime.pool().blob().slab());
-        Self::open_inner(
+        Self::open_with_slab_and_maintenance(
             store,
             runtime,
             config,
@@ -166,17 +166,20 @@ impl TableRuntime {
     where
         F: FnOnce(TableEngine) -> Arc<dyn GsiRecordSink>,
     {
-        Self::open_inner(
+        let table_runtime = Self::prepare(
             store,
             runtime,
             config,
             slab_port,
             make_gsi_sink,
             maintenance,
-        )
+        )?;
+        table_runtime.activate_owner_vector_format()?;
+        Ok(table_runtime)
     }
 
-    fn open_inner<F>(
+    /// Compose the runtime for startup checks before activating the owner's vector format.
+    pub(crate) fn prepare<F>(
         store: Arc<Store>,
         runtime: Arc<Runtime>,
         config: TableRuntimeConfig,
@@ -225,7 +228,6 @@ impl TableRuntime {
         });
         view.runtime
             .install_table_kv_project_observer(observer, || view.engine.reload_cold_index_bytes());
-        view.activate_owner_vector_format()?;
         view.metrics.refresh_inventory(&view.engine);
         Ok(view)
     }
