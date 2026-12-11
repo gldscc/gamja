@@ -8,6 +8,7 @@ mod apply;
 mod commands;
 mod queries;
 mod queries_ops;
+mod queries_topology;
 mod replica_term_policy;
 mod replication;
 mod snapshot;

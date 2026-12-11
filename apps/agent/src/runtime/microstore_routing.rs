@@ -8,6 +8,7 @@ mod table;
 mod table_batch;
 mod table_data_ports;
 mod table_ops;
+mod table_split;
 
 #[cfg(test)]
 mod pinning_tests;

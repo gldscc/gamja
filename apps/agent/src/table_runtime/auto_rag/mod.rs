@@ -7,6 +7,7 @@ mod backfill;
 mod bucket_tests;
 mod bucket_toggle;
 mod catalog_port;
+mod event_queue;
 mod reader;
 mod reconcile;
 mod rpc_handler;

@@ -208,7 +208,10 @@ impl SingleNodeFixture {
     fn run_gc(&self) -> Result<()> {
         let batch = self.owner.runtime().checkpoint_batch_limit().max(64);
         while self.owner.runtime().checkpoint(batch)? > 0 {}
-        let _ = self.gc.run_once(OnlineGcRequest::default())?;
+        let _ = self.gc.run_once(OnlineGcRequest {
+            mark_timeout_ms: 60_000,
+            dry_run: false,
+        })?;
         Ok(())
     }
 }

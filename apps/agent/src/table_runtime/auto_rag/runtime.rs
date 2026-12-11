@@ -1,7 +1,4 @@
-use super::{
-    DEFAULT_AUTO_RAG_BATCH_LIMIT, backfill::DEFAULT_BACKFILL_PAGE_LIMIT,
-    catalog_port::AutoRagCatalogPort, reader::AutoRagObjectReader,
-};
+use super::{catalog_port::AutoRagCatalogPort, reader::AutoRagObjectReader};
 use crate::table_runtime::embedder::HttpChunkEmbedder;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
@@ -11,7 +8,6 @@ use contracts::{
         DEFAULT_GENERATION_DRAIN_MS, DEFAULT_RECONCILE_INTERVAL_MS, EmbedEndpointConfig,
         is_bucket_auto_index_policy_id,
     },
-    events::CloudEvent,
     table::{TableId, TableSchema},
 };
 use gateway_kit::ShutdownSignal;
@@ -31,14 +27,14 @@ pub type AutoRagEmbedderFactory =
     Arc<dyn Fn(&AutoRagPolicy) -> Result<Arc<dyn ChunkEmbedder>> + Send + Sync>;
 use table::{
     auto_rag::{
-        AutoRagProcessOutcome, AutoRagTableTarget, AutoRagWorker, ChunkEmbedder,
-        PolicyRevisionSuperseded, ReplayDlqReport, ensure_rag_table,
+        AutoRagTableTarget, AutoRagWorker, ChunkEmbedder, PolicyRevisionSuperseded,
+        ReplayDlqReport, ensure_rag_table,
     },
     engine::TableEngine,
 };
 
 /// Maximum retries when a concurrent policy mutation supersedes an in-flight dispatch revision.
-const MAX_POLICY_REVISION_RETRIES: usize = 3;
+pub(super) const MAX_POLICY_REVISION_RETRIES: usize = 3;
 
 /// Revision-fenced [`ChunkEmbedder`] wrapper that serializes outbound embedding dispatch
 /// with policy mutations via [`AutoRagRuntime::policy_gate`].
@@ -73,16 +69,16 @@ pub struct AutoRagQueueStats {
     pub queue_len: usize,
 }
 
-struct QueuedAutoRagItem {
-    event: AutoRagObjectEvent,
-    dataset_hint: Option<DatasetId>,
-    pending: Option<PendingPolicies>,
+pub(super) struct QueuedAutoRagItem {
+    pub(super) event: AutoRagObjectEvent,
+    pub(super) dataset_hint: Option<DatasetId>,
+    pub(super) pending: Option<PendingPolicies>,
 }
 
 #[derive(Default)]
-struct PendingPolicies {
-    ids: VecDeque<String>,
-    max_object_bytes: u64,
+pub(super) struct PendingPolicies {
+    pub(super) ids: VecDeque<String>,
+    pub(super) max_object_bytes: u64,
 }
 
 pub(crate) enum UpsertPrecondition {
@@ -93,8 +89,8 @@ pub(crate) enum UpsertPrecondition {
 /// Agent-hosted P2 Auto-RAG coordinator wrapping `table::auto_rag::AutoRagWorker`.
 pub struct AutoRagRuntime {
     engine: TableEngine,
-    queue_capacity: usize,
-    queue: Mutex<VecDeque<Arc<Mutex<QueuedAutoRagItem>>>>,
+    pub(super) queue_capacity: usize,
+    pub(super) queue: Mutex<VecDeque<Arc<Mutex<QueuedAutoRagItem>>>>,
     pub(super) wake_signal: ShutdownSignal,
     pub(super) reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
     table_target: ArcSwapOption<Arc<dyn AutoRagTableTarget>>,
@@ -110,10 +106,10 @@ pub struct AutoRagRuntime {
     backfill_concurrency: AtomicUsize,
     generation_drain_ms: AtomicU64,
     reconcile_interval_ms: AtomicU64,
-    enqueued_total: AtomicU64,
-    dropped_full_total: AtomicU64,
-    processed_events_total: AtomicU64,
-    failed_events_total: AtomicU64,
+    pub(super) enqueued_total: AtomicU64,
+    pub(super) dropped_full_total: AtomicU64,
+    pub(super) processed_events_total: AtomicU64,
+    pub(super) failed_events_total: AtomicU64,
 }
 
 impl AutoRagRuntime {
@@ -328,7 +324,7 @@ impl AutoRagRuntime {
         ))
     }
 
-    fn worker_for_policy_event(
+    pub(super) fn worker_for_policy_event(
         &self,
         policy: &AutoRagPolicy,
         kind: AutoRagEventKind,
@@ -487,215 +483,5 @@ impl AutoRagRuntime {
             after_policy = Some(policy_id);
         }
         Ok(total)
-    }
-
-    /// Non-blocking enqueue onto the bounded P2 Auto-RAG queue (`Ok(false)` when full).
-    pub fn enqueue_cloud_event(&self, event: CloudEvent, payload: Option<Vec<u8>>) -> Result<bool> {
-        let dataset_hint = event
-            .data
-            .get("dataset_id")
-            .and_then(|v| v.as_u64())
-            .filter(|&id| id != 0)
-            .map(DatasetId);
-        let mut event = AutoRagObjectEvent::from_cloud_event(&event, payload)?;
-        if event.kind == AutoRagEventKind::Delete {
-            event.payload = None;
-        }
-        let item = QueuedAutoRagItem {
-            event,
-            dataset_hint,
-            pending: None,
-        };
-        let enqueued = self.try_push_queue(item);
-        if enqueued {
-            self.enqueued_total.fetch_add(1, Ordering::Relaxed);
-            self.wake_signal.wake();
-        } else {
-            self.dropped_full_total.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(enqueued)
-    }
-
-    fn try_push_queue(&self, item: QueuedAutoRagItem) -> bool {
-        let mut guard = self.queue.lock();
-        if guard.len() >= self.queue_capacity {
-            return false;
-        }
-        guard.push_back(Arc::new(Mutex::new(item)));
-        true
-    }
-
-    /// Drain up to `limit` queued events under `io::Class::Background` (P2).
-    pub fn step_once(&self, limit: usize) -> Result<usize> {
-        let _guard = self.process_lock.lock();
-        let count = self.queue.lock().len().min(limit.max(1));
-        let mut processed = 0;
-        while processed < count {
-            // Keep the head in the queue until it completes, including in the capacity
-            // check. Producers can append while the worker performs I/O.
-            let Some(item) = self.queue.lock().front().cloned() else {
-                break;
-            };
-            if let Err(err) = self.process_item_locked(&mut item.lock()) {
-                self.failed_events_total.fetch_add(1, Ordering::Relaxed);
-                return Err(err);
-            }
-            self.queue.lock().pop_front();
-            self.processed_events_total.fetch_add(1, Ordering::Relaxed);
-            processed += 1;
-        }
-        let job_work = self.step_bucket_jobs_locked(DEFAULT_BACKFILL_PAGE_LIMIT)?;
-        Ok(processed.saturating_add(job_work))
-    }
-
-    /// Drain all currently queued Auto-RAG events (useful for deterministic test verification).
-    pub fn drain_pending(&self) -> Result<usize> {
-        let mut total = 0usize;
-        loop {
-            let n = self.step_once(DEFAULT_AUTO_RAG_BATCH_LIMIT)?;
-            total = total.saturating_add(n);
-            if n == 0 {
-                return Ok(total);
-            }
-        }
-    }
-
-    pub fn queue_stats(&self) -> AutoRagQueueStats {
-        let queue_len = self.queue.lock().len();
-        AutoRagQueueStats {
-            enqueued_total: self.enqueued_total.load(Ordering::Relaxed),
-            dropped_full_total: self.dropped_full_total.load(Ordering::Relaxed),
-            processed_events_total: self.processed_events_total.load(Ordering::Relaxed),
-            failed_events_total: self.failed_events_total.load(Ordering::Relaxed),
-            queue_len,
-        }
-    }
-
-    fn process_item_locked(&self, item: &mut QueuedAutoRagItem) -> Result<()> {
-        io::with_class(io::Class::Background, || {
-            let event = &mut item.event;
-            let pending = match &mut item.pending {
-                Some(pending) => pending,
-                slot @ None => {
-                    let mut pending = PendingPolicies::default();
-                    for policy in self.zero_egress_worker().list_policies()? {
-                        if policy.matches_object(&event.bucket, &event.object_key) {
-                            pending.max_object_bytes =
-                                pending.max_object_bytes.max(policy.max_object_bytes);
-                            pending.ids.push_back(policy.policy_id);
-                        }
-                    }
-                    slot.insert(pending)
-                }
-            };
-            if event.kind == AutoRagEventKind::Put
-                && event.payload.is_none()
-                && !pending.ids.is_empty()
-                && let Some(reader) = self.reader.load().as_deref()
-            {
-                event.payload = reader
-                    .read_object(
-                        &event.bucket,
-                        &event.object_key,
-                        item.dataset_hint,
-                        pending.max_object_bytes,
-                    )
-                    .ok();
-            }
-
-            while let Some(policy_id) = pending.ids.front() {
-                if let Some(outcome) = self.process_policy_event_locked(policy_id, event)?
-                    && !outcome.succeeded
-                {
-                    self.failed_events_total.fetch_add(1, Ordering::Relaxed);
-                }
-                // A retry only visits unfinished policies. Failed outcomes are durably in DLQ.
-                pending.ids.pop_front();
-            }
-            Ok(())
-        })
-    }
-
-    fn process_policy_event_locked(
-        &self,
-        policy_id: &str,
-        full_evt: &AutoRagObjectEvent,
-    ) -> Result<Option<AutoRagProcessOutcome>> {
-        if self.enrolled && is_bucket_auto_index_policy_id(policy_id) {
-            return Ok(None);
-        }
-
-        for _ in 0..MAX_POLICY_REVISION_RETRIES {
-            let expected_epoch = *self.policy_gate.read();
-            let Some(policy) = self.get_policy(policy_id)? else {
-                return Ok(None);
-            };
-            if !policy.matches_object(&full_evt.bucket, &full_evt.object_key) {
-                return Ok(None);
-            }
-            let worker = match self.worker_for_policy_event(&policy, full_evt.kind, expected_epoch)
-            {
-                Ok(worker) => worker,
-                Err(err) => {
-                    if self.policy_epoch.load(Ordering::Acquire) != expected_epoch {
-                        continue;
-                    }
-                    return self
-                        .zero_egress_worker()
-                        .record_policy_failure(&policy, full_evt, &err)
-                        .map(Some);
-                }
-            };
-            let dispatch = if is_bucket_auto_index_policy_id(policy_id) {
-                let Some(mut job) = self
-                    .zero_egress_worker()
-                    .get_bucket_job(&policy.source_bucket)?
-                else {
-                    return Ok(None);
-                };
-                self.recover_bucket_binding(&policy, &mut job)?;
-                let mut outcome = None;
-                let same_provider =
-                    job.active_provider_fingerprint == policy.provider_fingerprint();
-                if same_provider || full_evt.kind == AutoRagEventKind::Delete {
-                    outcome = Some(worker.process_event_for_generation(
-                        &policy,
-                        full_evt,
-                        Some(job.active_table_id),
-                        job.active_generation,
-                        true,
-                    )?);
-                }
-                if let Some(pending) = &job.pending_generation
-                    && pending.provider_fingerprint == policy.provider_fingerprint()
-                {
-                    outcome = Some(worker.process_event_for_generation(
-                        &policy,
-                        full_evt,
-                        Some(pending.table_id),
-                        pending.generation,
-                        true,
-                    )?);
-                }
-                Ok(outcome)
-            } else {
-                worker.process_event_for_policy(&policy, full_evt)
-            };
-            match dispatch {
-                Ok(outcome) => return Ok(outcome),
-                Err(err) if PolicyRevisionSuperseded::is_err(&err) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        let Some(policy) = self.get_policy(policy_id)? else {
-            return Ok(None);
-        };
-        if !policy.matches_object(&full_evt.bucket, &full_evt.object_key) {
-            return Ok(None);
-        }
-        let err = Error::conflict("auto-rag policy changed concurrently during dispatch");
-        self.zero_egress_worker()
-            .record_policy_failure(&policy, full_evt, &err)
-            .map(Some)
     }
 }
