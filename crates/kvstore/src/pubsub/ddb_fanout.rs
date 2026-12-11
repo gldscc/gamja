@@ -162,7 +162,7 @@ pub fn poll_pubsub_stripe(
     pk: &str,
     after_sk: &str,
     limit: usize,
-) -> Result<Vec<DdbPubSubEvent>, String> {
+) -> model::Result<Vec<DdbPubSubEvent>> {
     let bounded_limit = limit.clamp(1, PUBSUB_QUERY_LIMIT);
     let mut expr_attr_values = BTreeMap::new();
     expr_attr_values.insert(":pk".to_owned(), AttributeValue::S(pk.to_owned()));
@@ -184,7 +184,7 @@ pub fn poll_pubsub_stripe(
         limit: bounded_limit,
         exclusive_start_key: None,
     };
-    let resp = table.query(&req).map_err(|e| e.to_string())?;
+    let resp = table.query(&req)?;
     let mut events = Vec::with_capacity(resp.items.len());
     for item in resp.items {
         let Some(AttributeValue::S(sk)) = item.get(ATTR_SK) else {

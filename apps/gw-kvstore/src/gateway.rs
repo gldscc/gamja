@@ -409,6 +409,11 @@ fn pubsub_metrics(pubsub: Arc<PubSubBroker>) -> ExtraMetricsProvider {
                 "Subscribers disconnected for overflowing their outbound queue caps.",
                 c.slow_consumer_evictions,
             ),
+            (
+                "gamja_kvstore_pubsub_activation_backpressure_retries_total",
+                "Baseline query retries performed during stripe activation due to backend back-pressure.",
+                c.activation_backpressure_retries,
+            ),
         ] {
             let _ = write!(
                 out,

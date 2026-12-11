@@ -28,6 +28,15 @@ use super::ddb_fanout::{DdbPubSubEvent, PUBSUB_QUERY_LIMIT, poll_pubsub_stripe, 
 use super::state::PubSubScope;
 use crate::resp::RespValue;
 
+/// Initial base delay for jittered exponential backoff on activation back-pressure.
+const ACTIVATION_BACKOFF_INITIAL: Duration = Duration::from_millis(5);
+/// Maximum base delay for jittered exponential backoff on activation back-pressure.
+const ACTIVATION_BACKOFF_MAX: Duration = Duration::from_millis(200);
+
+/// Canonical RESP error returned when subscription activation exceeds `activation_timeout`.
+pub(crate) const ACTIVATION_TIMED_OUT_ERR: &str =
+    "ERR pubsub subscription activation timed out; retry";
+
 /// Activation state of one stripe poller, observed by subscribing connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Activation {
@@ -40,6 +49,7 @@ pub(crate) enum Activation {
 pub(crate) enum ActivationError {
     WindowOverflow,
     QueryFailed,
+    TimedOut,
 }
 
 impl ActivationError {
@@ -49,6 +59,7 @@ impl ActivationError {
                 "ERR pubsub stripe window overflow during subscription activation; retry"
             }
             Self::QueryFailed => "ERR pubsub subscription activation failed; retry",
+            Self::TimedOut => ACTIVATION_TIMED_OUT_ERR,
         })
     }
 }
@@ -94,12 +105,14 @@ pub(crate) struct StripePollerSpec {
     pub pod_id: String,
     pub poll_interval: Duration,
     pub jitter_bps: u16,
+    pub activation_timeout: Duration,
     pub poll_counter: Arc<AtomicU64>,
     pub query_permits: Arc<Semaphore>,
 }
 
 enum PageOutcome {
     Page(Vec<DdbPubSubEvent>),
+    Backpressure,
     Failed,
     Stopped,
 }
@@ -112,6 +125,7 @@ enum BaselineOutcome {
 
 enum CycleOutcome {
     Complete,
+    Backpressure,
     Failed,
     Fault(WindowFault),
     Stopped,
@@ -168,7 +182,7 @@ async fn run_poller(mut run: PollerRun, activation_tx: watch::Sender<Activation>
             _ = tokio::time::sleep(delay) => {}
         }
         match run.cycle().await {
-            CycleOutcome::Complete | CycleOutcome::Failed => {}
+            CycleOutcome::Complete | CycleOutcome::Backpressure | CycleOutcome::Failed => {}
             CycleOutcome::Stopped => return,
             CycleOutcome::Fault(fault) => {
                 if let Some(broker) = run.spec.broker.upgrade() {
@@ -186,12 +200,46 @@ async fn run_poller(mut run: PollerRun, activation_tx: watch::Sender<Activation>
 impl PollerRun {
     /// Prime the cursor with one paginated pass, suppressing every observed row.
     /// Publications racing activation may be seen here or delivered in a later cycle.
+    ///
+    /// Transient backend back-pressure is absorbed with jittered exponential backoff
+    /// bounded by `activation_timeout`; any non-back-pressure error fails at once.
     async fn baseline(&mut self) -> BaselineOutcome {
-        match self.cycle().await {
-            CycleOutcome::Complete => BaselineOutcome::Ready,
-            CycleOutcome::Failed => BaselineOutcome::Failed(ActivationError::QueryFailed),
-            CycleOutcome::Fault(_) => BaselineOutcome::Failed(ActivationError::WindowOverflow),
-            CycleOutcome::Stopped => BaselineOutcome::Stopped,
+        let deadline = tokio::time::Instant::now() + self.spec.activation_timeout;
+        let mut backoff = ACTIVATION_BACKOFF_INITIAL;
+        loop {
+            match self.cycle().await {
+                CycleOutcome::Complete => return BaselineOutcome::Ready,
+                CycleOutcome::Failed => {
+                    return BaselineOutcome::Failed(ActivationError::QueryFailed);
+                }
+                CycleOutcome::Fault(_) => {
+                    return BaselineOutcome::Failed(ActivationError::WindowOverflow);
+                }
+                CycleOutcome::Stopped => return BaselineOutcome::Stopped,
+                CycleOutcome::Backpressure => {
+                    let now = tokio::time::Instant::now();
+                    let Some(remaining) = deadline.checked_duration_since(now) else {
+                        return BaselineOutcome::Failed(ActivationError::TimedOut);
+                    };
+                    if remaining.is_zero() {
+                        return BaselineOutcome::Failed(ActivationError::TimedOut);
+                    }
+                    let Some(broker) = self.spec.broker.upgrade() else {
+                        return BaselineOutcome::Stopped;
+                    };
+                    broker.record_activation_backpressure_retry();
+                    drop(broker);
+                    let delay = JitterSchedule::new_random(backoff, self.spec.jitter_bps)
+                        .next_bounded_interval()
+                        .min(remaining);
+                    backoff = backoff.saturating_mul(2).min(ACTIVATION_BACKOFF_MAX);
+                    tokio::select! {
+                        biased;
+                        _ = self.stop_rx.changed() => return BaselineOutcome::Stopped,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
         }
     }
 
@@ -212,6 +260,7 @@ impl PollerRun {
             .await
             {
                 PageOutcome::Page(events) => events,
+                PageOutcome::Backpressure => return CycleOutcome::Backpressure,
                 PageOutcome::Failed => return CycleOutcome::Failed,
                 PageOutcome::Stopped => return CycleOutcome::Stopped,
             };
@@ -284,6 +333,7 @@ async fn query_page(
     match res {
         Ok(Some(Ok(events))) => PageOutcome::Page(events),
         Ok(None) => PageOutcome::Stopped,
+        Ok(Some(Err(err))) if err.is_backpressure() => PageOutcome::Backpressure,
         Ok(Some(Err(_))) | Err(_) => PageOutcome::Failed,
     }
 }

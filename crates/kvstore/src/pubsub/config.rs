@@ -91,6 +91,8 @@ pub struct PubSubCounters {
     pub window_gaps: u64,
     /// Subscribers disconnected for overflowing their outbound queue caps.
     pub slow_consumer_evictions: u64,
+    /// Baseline query retries performed during stripe activation due to back-pressure.
+    pub activation_backpressure_retries: u64,
 }
 
 #[derive(Default)]
@@ -99,4 +101,5 @@ pub(crate) struct AtomicCounters {
     pub(crate) window_overflows: AtomicU64,
     pub(crate) window_gaps: AtomicU64,
     pub(crate) slow_consumer_evictions: AtomicU64,
+    pub(crate) activation_backpressure_retries: AtomicU64,
 }

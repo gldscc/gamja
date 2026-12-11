@@ -147,6 +147,12 @@ impl Error {
     pub const fn http_status(&self) -> u16 {
         self.kind().gateway_status()
     }
+
+    /// Whether this error represents transient server/transport back-pressure
+    /// (see [`ErrorKind::is_backpressure`]).
+    pub const fn is_backpressure(&self) -> bool {
+        self.kind().is_backpressure()
+    }
 }
 
 /// Fieldless classification of [`Error`].
@@ -256,6 +262,12 @@ impl ErrorKind {
             Self::Corruption | Self::Io | Self::Backend => 500,
         }
     }
+
+    /// Whether this error kind represents transient server/transport back-pressure
+    /// that callers may absorb by retrying with backoff inside their own deadline.
+    pub const fn is_backpressure(self) -> bool {
+        matches!(self, Self::ResourceExhausted)
+    }
 }
 
 impl fmt::Display for Error {
@@ -358,5 +370,18 @@ mod tests {
         assert_eq!(Error::InvalidArgument("bad".into()).message(), Some("bad"));
         assert_eq!(Error::NotFound.message(), None);
         assert!(Error::segment_reserve_exhausted().is_reserve_exhausted());
+    }
+
+    #[test]
+    fn is_backpressure_matches_only_resource_exhausted() {
+        for kind in ErrorKind::ALL {
+            let expected = kind == ErrorKind::ResourceExhausted;
+            assert_eq!(kind.is_backpressure(), expected, "{kind:?}");
+            assert_eq!(
+                Error::from_kind(kind, "msg").is_backpressure(),
+                expected,
+                "{kind:?}"
+            );
+        }
     }
 }

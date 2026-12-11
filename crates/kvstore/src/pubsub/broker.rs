@@ -17,7 +17,9 @@ use super::config::{
 };
 use super::cursor::WindowFault;
 use super::ddb_fanout::PubSubRow;
-use super::poller::{Activation, ActivationError, StripePollerSpec, spawn_stripe_poller};
+use super::poller::{
+    ACTIVATION_TIMED_OUT_ERR, Activation, ActivationError, StripePollerSpec, spawn_stripe_poller,
+};
 use super::state::{
     BrokerState, DisconnectReason, PubSubScope, SubKind, SubscriberHandle, SubscriberSlot,
 };
@@ -85,6 +87,9 @@ impl PubSubBroker {
             window_overflows: c.window_overflows.load(Ordering::Relaxed),
             window_gaps: c.window_gaps.load(Ordering::Relaxed),
             slow_consumer_evictions: c.slow_consumer_evictions.load(Ordering::Relaxed),
+            activation_backpressure_retries: c
+                .activation_backpressure_retries
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -321,11 +326,7 @@ impl PubSubBroker {
         };
         tokio::time::timeout(self.config.activation_timeout, wait)
             .await
-            .unwrap_or_else(|_| {
-                Err(RespValue::error(
-                    "ERR pubsub subscription activation timed out; retry",
-                ))
-            })
+            .unwrap_or_else(|_| Err(RespValue::error(ACTIVATION_TIMED_OUT_ERR)))
     }
 
     /// Publish a message: validate the complete fan-out row first, then deliver locally
@@ -375,6 +376,12 @@ impl PubSubBroker {
 
     pub(crate) fn record_skew_drop(&self) {
         self.counters.skew_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_activation_backpressure_retry(&self) {
+        self.counters
+            .activation_backpressure_retries
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_activation_failure(&self, err: ActivationError) {
@@ -530,6 +537,7 @@ impl PubSubBroker {
             pod_id: self.config.pod_id.clone(),
             poll_interval: self.config.poll_interval,
             jitter_bps: self.config.poll_jitter_bps,
+            activation_timeout: self.config.activation_timeout,
             poll_counter: Arc::clone(&self.ddb_polls),
             query_permits: Arc::clone(&self.query_permits),
         });
