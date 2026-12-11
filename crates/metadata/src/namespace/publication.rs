@@ -170,12 +170,14 @@ impl NamespacePublication for MetadataStore {
             record.check_request(upload)?;
             match self.commit_object_record_in(
                 &tx,
-                upload,
-                receipt,
-                request.condition,
-                &request.application_metadata,
-                crate::operation::PreconditionRejectionPolicy::AbortPending,
-                capture_cow,
+                crate::operation::CommitRecordParams {
+                    request: upload,
+                    receipt,
+                    condition: request.condition,
+                    metadata: &request.application_metadata,
+                    policy: crate::operation::PreconditionRejectionPolicy::AbortPending,
+                    capture_cow,
+                },
             )? {
                 crate::operation::CommitRecordOutcome::Committed(committed) => {
                     if tx.commit_checked()? {

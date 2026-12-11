@@ -110,6 +110,15 @@ pub(crate) enum CommitRecordOutcome {
     Rejected(Error),
 }
 
+pub(crate) struct CommitRecordParams<'a> {
+    pub(crate) request: &'a UploadRequest,
+    pub(crate) receipt: &'a PreparedReceipt,
+    pub(crate) condition: ObjectCondition,
+    pub(crate) metadata: &'a [u8],
+    pub(crate) policy: PreconditionRejectionPolicy,
+    pub(crate) capture_cow: bool,
+}
+
 fn check_namespace_precondition(
     current: Option<&CommittedObject>,
     condition: ObjectCondition,
@@ -150,12 +159,14 @@ impl MetadataStore {
             let (transaction, capture_cow) = self.begin_object_mutation_tx(request.dataset_id)?;
             let CommitRecordOutcome::Committed(committed) = self.commit_object_record_in(
                 &transaction,
-                request,
-                receipt,
-                condition,
-                metadata,
-                PreconditionRejectionPolicy::KeepPending,
-                capture_cow,
+                CommitRecordParams {
+                    request,
+                    receipt,
+                    condition,
+                    metadata,
+                    policy: PreconditionRejectionPolicy::KeepPending,
+                    capture_cow,
+                },
             )?
             else {
                 unreachable!("KeepPending returns precondition rejections directly as Err");
@@ -177,17 +188,19 @@ impl MetadataStore {
     /// and enqueues the terminal decision inside `transaction`, returning
     /// [`CommitRecordOutcome::Rejected`] so the caller commits that terminal transition before
     /// surfacing the conflict.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn commit_object_record_in(
         &self,
         transaction: &kv::WriteTransaction<'_>,
-        request: &UploadRequest,
-        receipt: &PreparedReceipt,
-        condition: ObjectCondition,
-        metadata: &[u8],
-        policy: PreconditionRejectionPolicy,
-        capture_cow: bool,
+        params: CommitRecordParams<'_>,
     ) -> Result<CommitRecordOutcome> {
+        let CommitRecordParams {
+            request,
+            receipt,
+            condition,
+            metadata,
+            policy,
+            capture_cow,
+        } = params;
         request.validate()?;
         validate_meta(metadata)?;
         if receipt.dataset_id != request.dataset_id || receipt.operation_id != request.operation_id
