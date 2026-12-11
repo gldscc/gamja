@@ -2257,7 +2257,7 @@ fn round2_finding5_purge_preserves_user_managed_credentials_and_never_follows_sy
             pending_direct_tls_files: BTreeSet::new(),
             node_ids: BTreeMap::new(),
             pending_owner_override_sha256: None,
-            staging_dir: None,
+            staged_file: None,
         };
         saved.save(&sym_state_dir).unwrap();
 
@@ -2899,30 +2899,35 @@ fn round4_finding2_docker_runner_pins_single_target_for_lock_inventory_and_teard
 
     const CHILD_CASE: &str = "GAMJA_TEST_DOCKER_TARGET_CHILD";
     if std::env::var_os(CHILD_CASE).is_none() {
-        let tmp = TempDir::new().unwrap();
-        let caller_cwd = tmp.path().join("caller");
-        let caller_cfg = caller_cwd.join("rel-docker-cfg");
-        fs::create_dir_all(&caller_cfg).unwrap();
-        model::fs::atomic_write(&caller_cfg.join("active-context"), b"ctx-a\n", None).unwrap();
+        for host in [None, Some("unix://relative/docker.sock")] {
+            let tmp = TempDir::new().unwrap();
+            let caller_cwd = tmp.path().join("caller");
+            let caller_cfg = caller_cwd.join("rel-docker-cfg");
+            fs::create_dir_all(&caller_cfg).unwrap();
+            model::fs::atomic_write(&caller_cfg.join("active-context"), b"ctx-a\n", None).unwrap();
 
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "up::tests::round4_finding2_docker_runner_pins_single_target_for_lock_inventory_and_teardown",
-            ])
-            .current_dir(&caller_cwd)
-            .env(CHILD_CASE, tmp.path())
-            .env("DOCKER_CONFIG", "rel-docker-cfg")
-            .env_remove("DOCKER_HOST")
-            .env_remove("DOCKER_CONTEXT")
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "stdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "up::tests::round4_finding2_docker_runner_pins_single_target_for_lock_inventory_and_teardown",
+                ])
+                .current_dir(&caller_cwd)
+                .env(CHILD_CASE, tmp.path())
+                .env("DOCKER_CONFIG", "rel-docker-cfg")
+                .env_remove("DOCKER_HOST")
+                .env_remove("DOCKER_CONTEXT");
+            if let Some(host) = host {
+                child.env("DOCKER_HOST", host);
+            }
+            let out = child.output().unwrap();
+            assert!(
+                out.status.success(),
+                "host={host:?}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         return;
     }
 
@@ -2939,7 +2944,7 @@ fn round4_finding2_docker_runner_pins_single_target_for_lock_inventory_and_teard
     let script = format!(
         r#"#!/bin/sh
 set -eu
-printf '%s|%s|%s\n' "${{DOCKER_CONFIG:-}}" "${{DOCKER_CONTEXT:-}}" "$*" >> "{log}"
+printf '%s|%s|%s|%s\n' "${{DOCKER_CONFIG:-}}" "${{DOCKER_CONTEXT:-}}" "${{DOCKER_HOST:-}}" "$*" >> "{log}"
 case "$1" in
   context)
     if [ "${{2:-}}" = "show" ]; then
@@ -2990,7 +2995,7 @@ exit 0
         pending_direct_tls_files: BTreeSet::new(),
         node_ids: BTreeMap::new(),
         pending_owner_override_sha256: None,
-        staging_dir: None,
+        staged_file: None,
     };
     saved.save(&state_dir).unwrap();
 
@@ -3000,7 +3005,7 @@ exit 0
         compose_dir: None,
         state_dir: Some(state_dir),
         project: None,
-        volumes: false,
+        volumes: true,
         purge: false,
     };
     execute_down(&runner, &down_args).unwrap();
@@ -3009,25 +3014,41 @@ exit 0
     let lines: Vec<&str> = log.lines().collect();
     assert!(lines.len() >= 5, "expected docker calls, got:\n{log}");
     let expected_cfg = caller_cfg.to_string_lossy();
+    let (expected_context, expected_host) = if std::env::var_os("DOCKER_HOST").is_some() {
+        let caller = caller_cfg.parent().unwrap();
+        (
+            "",
+            format!("unix://{}", caller.join("relative/docker.sock").display()),
+        )
+    } else {
+        ("ctx-a", String::new())
+    };
+    let mut saw_context = false;
     let mut saw_info_id = false;
     let mut saw_volume_ls = false;
     let mut saw_ps = false;
     let mut saw_compose_down = false;
     for line in lines {
-        let mut parts = line.splitn(3, '|');
+        let mut parts = line.splitn(4, '|');
         let cfg = parts.next().unwrap();
         let ctx = parts.next().unwrap();
+        let host = parts.next().unwrap();
         let cmd = parts.next().unwrap();
         assert_eq!(
             cfg, expected_cfg,
             "every docker call must use caller's absolutized DOCKER_CONFIG: {line}"
         );
         if cmd == "context show" {
+            saw_context = true;
             continue;
         }
         assert_eq!(
-            ctx, "ctx-a",
-            "every docker call after target resolution must pin DOCKER_CONTEXT=ctx-a: {line}"
+            ctx, expected_context,
+            "every docker call after target resolution must use the pinned context: {line}"
+        );
+        assert_eq!(
+            host, expected_host,
+            "every call must use the pinned host: {line}"
         );
         if cmd.starts_with("info --format {{.ID}}") {
             saw_info_id = true;
@@ -3036,9 +3057,14 @@ exit 0
         } else if cmd.starts_with("ps -a") {
             saw_ps = true;
         } else if cmd.starts_with("compose ") && cmd.contains(" down ") {
+            assert!(
+                cmd.contains(" down --volumes "),
+                "expected volume teardown: {line}"
+            );
             saw_compose_down = true;
         }
     }
+    assert_eq!(saw_context, expected_host.is_empty(), "{log}");
     assert!(
         saw_info_id && saw_volume_ls && saw_ps && saw_compose_down,
         "log:\n{log}"
@@ -3213,7 +3239,7 @@ fn round4_finding4_first_override_publish_is_create_only_with_proof() {
         pending_direct_tls_files: BTreeSet::new(),
         node_ids: BTreeMap::new(),
         pending_owner_override_sha256: None,
-        staging_dir: None,
+        staged_file: None,
     };
     let yaml = "services:\n  gamja-agent:\n    labels:\n      io.gamja.bootstrap.owner: \"0123456789abcdef0123456789abcdef\"\n";
 
@@ -3278,10 +3304,61 @@ fn round4_finding4_first_override_publish_is_create_only_with_proof() {
 }
 
 #[test]
+fn owned_files_preserves_preexisting_staging_directory_on_up_and_purge() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let staging_dir = state_dir.join(".gamja-staging");
+    fs::create_dir_all(&staging_dir).unwrap();
+    let user_file = staging_dir.join(".owner-override.123.0.tmp");
+    let contents = b"user bytes in the old staging directory";
+    model::fs::atomic_write(&user_file, contents, None).unwrap();
+
+    let runner = FakeComposeRunner::new();
+    let mut args = default_up_args(&state_dir, &repo_docker_dir());
+    args.profile = Some(StackProfile::Direct);
+    execute_up(&runner, &args).unwrap();
+    assert_eq!(model::fs::read_bounded(&user_file, 1024).unwrap(), contents);
+
+    // The previous format could mark a pre-existing directory as owned. That field alone
+    // cannot prove ownership, even for an interrupted run using the previous format.
+    let mut stack = StackState::load(&state_dir).unwrap().unwrap();
+    let staged = state::stage_owned_file(
+        &state_dir,
+        &mut stack,
+        &state_dir.join(OWNER_OVERRIDE_FILE_NAME),
+        b"interrupted Compose override update",
+        state::ENV_FILE_MODE,
+    )
+    .unwrap();
+    let state_path = state_dir.join(state::STATE_FILE_NAME);
+    let mut saved: serde_json::Value = serde_json::from_slice(
+        &model::fs::read_bounded(&state_path, contracts::validation::MAX_CONFIG_BYTES).unwrap(),
+    )
+    .unwrap();
+    saved["staging_dir"] = serde_json::json!(".gamja-staging");
+    model::fs::atomic_write(&state_path, &serde_json::to_vec(&saved).unwrap(), None).unwrap();
+
+    let loaded = StackState::load(&state_dir).unwrap().unwrap();
+    state::purge_state_dir(&state_dir, &loaded).unwrap();
+    assert_eq!(model::fs::read_bounded(&user_file, 1024).unwrap(), contents);
+    assert!(!staged.exists());
+    assert!(!state_path.exists());
+}
+
+#[test]
 fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up() {
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("direct-state");
-    fs::create_dir_all(&state_dir).unwrap();
+    // Treat the pre-existing secrets directory as a separate mount for the rename adapter.
+    let mount = state_dir.join("secrets");
+    fs::create_dir_all(&mount).unwrap();
+    let mut rename_on_same_device = |source: &Path, target: &Path| {
+        if source.starts_with(&mount) != target.starts_with(&mount) {
+            return Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices).into());
+        }
+        assert_eq!(source.parent(), target.parent());
+        model::fs::atomic_rename(source, target)
+    };
 
     let workloads = enabled_workloads(StackProfile::Direct, &[]);
     let effective_ids: BTreeMap<String, String> = workloads
@@ -3299,7 +3376,7 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
         pending_direct_tls_files: BTreeSet::new(),
         node_ids: effective_ids.clone(),
         pending_owner_override_sha256: None,
-        staging_dir: None,
+        staged_file: None,
     };
 
     // Interrupt right after staging `tls.key` and BEFORE renaming it into `secrets/direct-tls/`.
@@ -3316,32 +3393,41 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
                 staged_seen = Some(staged.to_path_buf());
                 return Err(Error::backend_message("simulated kill before leaf rename"));
             }
-            Ok(())
+            rename_on_same_device(staged, target)
         },
     );
     assert!(interrupted.is_err());
     let staged_path = staged_seen.expect("expected staged file before rename");
     assert!(
         staged_path.is_file(),
-        "interrupted staged file should remain in bootstrap staging dir"
+        "interrupted staged file should remain beside its destination"
     );
-    assert!(
-        staged_path.starts_with(state_dir.join(state::STAGING_DIR_NAME)),
-        "staged file must live under recorded bootstrap staging dir, not inside secrets/direct-tls"
-    );
+    assert_eq!(staged_path.parent().unwrap(), mount.join("direct-tls"));
 
-    // Retry completes all leaves and cleans up the orphaned staged file.
+    // Retry completes all leaves and cleans up the recorded staged file.
     let mut retry_stack = StackState::load(&state_dir).unwrap().unwrap();
-    direct_tls::reconcile_direct_tls_material(
+    assert_eq!(
+        state_dir.join(retry_stack.staged_file.as_deref().unwrap()),
+        staged_path
+    );
+    direct_tls::reconcile_direct_tls_with_hooks(
         &state_dir,
         &mut retry_stack,
         &env_file,
         &workloads,
         &effective_ids,
+        &mut |_| Ok(()),
+        &mut rename_on_same_device,
     )
     .unwrap();
     assert!(!staged_path.exists());
-    assert!(!state_dir.join(state::STAGING_DIR_NAME).exists());
+    assert!(
+        StackState::load(&state_dir)
+            .unwrap()
+            .unwrap()
+            .staged_file
+            .is_none()
+    );
 
     // Purge removes all bootstrap-owned TLS files, leaving `secrets/direct-tls` completely absent.
     state::purge_state_dir(&state_dir, &retry_stack).unwrap();

@@ -5,8 +5,8 @@ use super::{
     pki_check::{PkiVerification, verify_pki_identity},
     spec::ServiceSpec,
     state::{
-        ENV_FILE_MODE, EnvFile, SECRETS_DIR_NAME, STAGING_DIR_NAME, StackState,
-        cleanup_staging_dir, ensure_private_dir, ensure_staging_dir, stage_file_in_dir,
+        ENV_FILE_MODE, EnvFile, SECRETS_DIR_NAME, StackState, discard_staged_file,
+        ensure_private_dir, stage_owned_file,
     },
 };
 use contracts::{
@@ -110,7 +110,7 @@ pub(crate) fn reconcile_direct_tls_with_hook(
         workloads,
         effective_node_ids,
         after_service_leaf,
-        &mut |_, _| Ok(()),
+        &mut model::fs::atomic_rename,
     )
 }
 
@@ -121,7 +121,7 @@ pub(crate) fn reconcile_direct_tls_with_hooks(
     workloads: &[ServiceSpec],
     effective_node_ids: &BTreeMap<String, String>,
     after_service_leaf: &mut dyn FnMut(&str) -> Result<()>,
-    before_leaf_rename: &mut dyn FnMut(&Path, &Path) -> Result<()>,
+    rename_leaf_file: &mut dyn FnMut(&Path, &Path) -> Result<()>,
 ) -> Result<PathBuf> {
     let secrets_dir = state_dir.join(SECRETS_DIR_NAME);
     let managed_root = secrets_dir.join(DIRECT_TLS_DIR_NAME);
@@ -251,27 +251,26 @@ pub(crate) fn reconcile_direct_tls_with_hooks(
             Error::ResourceExhausted("direct CA certificate serial space exhausted".into())
         })?;
 
-    // Reserve ownership, staging location, and serials durably before publishing any credential
+    // Reserve ownership and serials durably before publishing any credential
     // file. A retry validates complete leaves and can replace an incomplete triplet only if it was
     // reserved here.
     if fresh {
         stack.owned_files.insert(seed_relative);
     }
-    stack.staging_dir = Some(STAGING_DIR_NAME.to_owned());
     for (service, _) in &to_issue {
         stack
             .pending_direct_tls_files
             .extend(leaf_paths(service.map(|svc| svc.service)));
     }
     stack.save(state_dir)?;
-    let staging_dir = ensure_staging_dir(state_dir, stack)?;
     ensure_private_dir(&secrets_dir)?;
     seed.save(&ca_seed_path)?;
     fs::create_dir_all(&managed_root)?;
 
-    let publication = DirectLeafPublication {
+    let mut publication = DirectLeafPublication {
         tls_root: &managed_root,
-        staging_dir: &staging_dir,
+        state_dir,
+        stack,
         ca: &ca_auth,
         ca_pem: &seed.cert_pem,
         now,
@@ -279,10 +278,10 @@ pub(crate) fn reconcile_direct_tls_with_hooks(
     for (idx, (service, node_id)) in to_issue.into_iter().enumerate() {
         let serial = start_serial + idx as u64;
         if let Some(svc) = service {
-            write_direct_service_leaf(&publication, serial, svc, node_id, before_leaf_rename)?;
+            write_direct_service_leaf(&mut publication, serial, svc, node_id, rename_leaf_file)?;
             after_service_leaf(svc.service)?;
         } else {
-            write_direct_agent_root_leaf(&publication, serial, node_id, before_leaf_rename)?;
+            write_direct_agent_root_leaf(&mut publication, serial, node_id, rename_leaf_file)?;
         }
     }
     finish_leaf_publication(state_dir, stack)?;
@@ -290,10 +289,8 @@ pub(crate) fn reconcile_direct_tls_with_hooks(
 }
 
 fn finish_leaf_publication(state_dir: &Path, stack: &mut StackState) -> Result<()> {
-    if let Some(staging_rel) = stack.staging_dir.as_deref() {
-        cleanup_staging_dir(state_dir, staging_rel)?;
-    }
-    if !stack.pending_direct_tls_files.is_empty() {
+    if stack.staged_file.is_some() || !stack.pending_direct_tls_files.is_empty() {
+        discard_staged_file(state_dir, stack)?;
         stack
             .owned_files
             .append(&mut stack.pending_direct_tls_files);
@@ -438,17 +435,18 @@ fn validate_direct_leaf_dir(
 
 struct DirectLeafPublication<'a> {
     tls_root: &'a Path,
-    staging_dir: &'a Path,
+    state_dir: &'a Path,
+    stack: &'a mut StackState,
     ca: &'a CaAuthority,
     ca_pem: &'a str,
     now: u64,
 }
 
 fn write_direct_agent_root_leaf(
-    publication: &DirectLeafPublication<'_>,
+    publication: &mut DirectLeafPublication<'_>,
     serial: u64,
     agent_node_id: &str,
-    before_rename: &mut dyn FnMut(&Path, &Path) -> Result<()>,
+    rename_leaf_file: &mut dyn FnMut(&Path, &Path) -> Result<()>,
 ) -> Result<()> {
     let agent_ips = vec![
         IpAddr::V4(Ipv4Addr::new(172, 30, 95, 10)),
@@ -471,16 +469,16 @@ fn write_direct_agent_root_leaf(
             dns_names: &agent_dns,
             ip_addrs: &agent_ips,
         },
-        before_rename,
+        rename_leaf_file,
     )
 }
 
 fn write_direct_service_leaf(
-    publication: &DirectLeafPublication<'_>,
+    publication: &mut DirectLeafPublication<'_>,
     serial: u64,
     svc: &ServiceSpec,
     node_id: &str,
-    before_rename: &mut dyn FnMut(&Path, &Path) -> Result<()>,
+    rename_leaf_file: &mut dyn FnMut(&Path, &Path) -> Result<()>,
 ) -> Result<()> {
     let svc_dir = publication.tls_root.join(svc.service);
     fs::create_dir_all(&svc_dir)?;
@@ -495,7 +493,7 @@ fn write_direct_service_leaf(
             dns_names: &dns,
             ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
         },
-        before_rename,
+        rename_leaf_file,
     )
 }
 
@@ -508,10 +506,10 @@ struct DirectLeafParams<'a> {
 }
 
 fn write_direct_leaf(
-    publication: &DirectLeafPublication<'_>,
+    publication: &mut DirectLeafPublication<'_>,
     dir: &Path,
     params: &DirectLeafParams<'_>,
-    before_rename: &mut dyn FnMut(&Path, &Path) -> Result<()>,
+    rename_leaf_file: &mut dyn FnMut(&Path, &Path) -> Result<()>,
 ) -> Result<()> {
     let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
     let leaf = publication.ca.sign_leaf(&LeafCertSpec {
@@ -524,38 +522,20 @@ fn write_direct_leaf(
         ttl_secs: LEAF_CERT_TTL_SECS,
         now_unix_secs: publication.now,
     })?;
-    publish_staged_tls_file(
-        publication.staging_dir,
-        &dir.join("ca.crt"),
-        "ca.crt",
-        publication.ca_pem.as_bytes(),
-        before_rename,
-    )?;
-    publish_staged_tls_file(
-        publication.staging_dir,
-        &dir.join("tls.crt"),
-        "tls.crt",
-        leaf.cert_pem.as_bytes(),
-        before_rename,
-    )?;
-    publish_staged_tls_file(
-        publication.staging_dir,
-        &dir.join("tls.key"),
-        "tls.key",
-        kp.key_pem.as_bytes(),
-        before_rename,
-    )?;
+    for (name, bytes) in [
+        ("ca.crt", publication.ca_pem.as_bytes()),
+        ("tls.crt", leaf.cert_pem.as_bytes()),
+        ("tls.key", kp.key_pem.as_bytes()),
+    ] {
+        let target = dir.join(name);
+        let staged = stage_owned_file(
+            publication.state_dir,
+            publication.stack,
+            &target,
+            bytes,
+            DIRECT_TLS_FILE_MODE,
+        )?;
+        rename_leaf_file(&staged, &target)?;
+    }
     Ok(())
-}
-
-fn publish_staged_tls_file(
-    staging_dir: &Path,
-    target: &Path,
-    label: &str,
-    bytes: &[u8],
-    before_rename: &mut dyn FnMut(&Path, &Path) -> Result<()>,
-) -> Result<()> {
-    let staged = stage_file_in_dir(staging_dir, label, bytes, DIRECT_TLS_FILE_MODE)?;
-    before_rename(&staged, target)?;
-    model::fs::atomic_rename(&staged, target)
 }

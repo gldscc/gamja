@@ -11,8 +11,8 @@ pub(crate) use dotenv::interpolate_env_str;
 pub use endpoints::{StackEndpoints, derive_endpoints};
 pub use owned_files::purge_state_dir;
 pub(crate) use owned_files::{
-    OWNER_OVERRIDE_FILE_NAME, STAGING_DIR_NAME, cleanup_staging_dir, ensure_staging_dir,
-    owned_override_path, publish_owner_override, stage_file_in_dir, validate_owner_override_path,
+    OWNER_OVERRIDE_FILE_NAME, discard_staged_file, owned_override_path, publish_owner_override,
+    stage_owned_file, validate_owner_override_path,
 };
 #[cfg(test)]
 pub(crate) use owned_files::{publish_owner_override_with_hook, write_owner_override};
@@ -66,9 +66,9 @@ pub struct StackState {
     /// SHA-256 hex digest of the first `compose.owner.yaml` reserved for create-only publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_owner_override_sha256: Option<String>,
-    /// Bootstrap-owned staging directory beneath `<state-dir>` for atomic leaf/override staging.
+    /// Exact relative path reserved for the in-flight TLS or Compose override write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub staging_dir: Option<String>,
+    pub staged_file: Option<String>,
 }
 
 impl StackState {

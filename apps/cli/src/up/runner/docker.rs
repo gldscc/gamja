@@ -86,7 +86,10 @@ impl DockerComposeRunner {
         let docker_cert_path = env::var_os("DOCKER_CERT_PATH")
             .filter(|v| !v.is_empty())
             .map(|v| absolutize_path(Path::new(&v)));
-        let docker_host = env::var_os("DOCKER_HOST").filter(|v| !v.is_empty());
+        let docker_host = env::var_os("DOCKER_HOST")
+            .filter(|v| !v.is_empty())
+            .map(resolve_docker_host)
+            .transpose()?;
 
         let docker_context = if docker_host.is_some() {
             None
@@ -183,6 +186,40 @@ impl DockerComposeRunner {
         }
         args
     }
+}
+
+fn resolve_docker_host(host: OsString) -> Result<OsString> {
+    #[cfg(unix)]
+    let socket = {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let endpoint = host.to_str().map_or_else(
+            || host.as_bytes().trim_ascii(),
+            |text| text.trim().as_bytes(),
+        );
+        endpoint.strip_prefix(b"unix://").map(OsStr::from_bytes)
+    };
+    #[cfg(not(unix))]
+    let socket = host
+        .to_str()
+        .and_then(|endpoint| endpoint.trim().strip_prefix("unix://"))
+        .map(std::ffi::OsStr::new);
+    let Some(socket) = socket else {
+        return Ok(host);
+    };
+    #[cfg(target_os = "linux")]
+    if socket.as_encoded_bytes().starts_with(b"@") {
+        // Linux abstract Unix sockets do not have filesystem paths.
+        return Ok(host);
+    }
+    let path = Path::new(socket);
+    if socket.is_empty() || path.is_absolute() {
+        return Ok(host);
+    }
+
+    // Resolve relative Unix sockets from the caller's directory, before Compose changes it.
+    let mut endpoint = OsString::from("unix://");
+    endpoint.push(env::current_dir()?.join(path));
+    Ok(endpoint)
 }
 
 pub(crate) fn lock_project_file(directory: &Path, daemon: &str, project: &str) -> Result<File> {
