@@ -192,12 +192,19 @@ impl Mutation {
             Err(error) => return Err(error),
         };
         check_condition(target.condition, current.as_ref())?;
+        let prev_size = current.as_ref().map_or(0, |object| object.size);
         let generation = current
             .as_ref()
             .map_or(0, |object| object.generation)
             .checked_add(1)
             .ok_or_else(|| Error::Conflict("namespace generation exhausted".into()))?;
         drop(current);
+        let delta = contracts::ops::signed_usage_delta(self.logical_bytes, prev_size);
+        kv::check_guarded_u64_delta_preflight(
+            &pool.store,
+            &contracts::ops::quota_dataset_bytes_key(target.dataset),
+            delta,
+        )?;
         let epoch = validate_epoch()?;
         let receipt = PreparedReceipt {
             dataset_id: target.dataset,
@@ -262,8 +269,8 @@ fn checkpoint_cost(
         + journal::checkpoint_cost(receipt, ptr_count)
         + journal::checkpoint_counter_cost(object.dataset_id)
         + WriteCost {
-            operations: 3,
-            bytes: 256,
+            operations: 4,
+            bytes: 320,
         })
 }
 

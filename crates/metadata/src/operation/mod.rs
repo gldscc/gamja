@@ -146,20 +146,26 @@ impl MetadataStore {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectCommit> {
-        let transaction = self.database.begin_write_for(request.dataset_id.0)?;
-        let CommitRecordOutcome::Committed(committed) = self.commit_object_record_in(
-            &transaction,
-            request,
-            receipt,
-            condition,
-            metadata,
-            PreconditionRejectionPolicy::KeepPending,
-        )?
-        else {
-            unreachable!("KeepPending returns precondition rejections directly as Err");
-        };
-        transaction.commit()?;
-        Ok(committed)
+        for _ in 0..crate::database::COUNTER_CAS_RETRIES {
+            let transaction = self.database.begin_write_for(request.dataset_id.0)?;
+            let CommitRecordOutcome::Committed(committed) = self.commit_object_record_in(
+                &transaction,
+                request,
+                receipt,
+                condition,
+                metadata,
+                PreconditionRejectionPolicy::KeepPending,
+            )?
+            else {
+                unreachable!("KeepPending returns precondition rejections directly as Err");
+            };
+            if transaction.commit_checked()? {
+                return Ok(committed);
+            }
+        }
+        Err(Error::conflict(
+            "dataset quota counter contention exhausted retries",
+        ))
     }
 
     /// Commit `request` inside `transaction`, reporting this call's own outcome: an operation
@@ -235,6 +241,7 @@ impl MetadataStore {
             }
             Err(error) => return Err(error),
         };
+        let prev_size = current.as_ref().map_or(0, |o| o.receipt.logical_bytes);
         record.outcome = Outcome::Committed {
             generation,
             receipt: receipt.clone(),
@@ -244,6 +251,9 @@ impl MetadataStore {
         let bytes = record.encode()?;
         objects.insert(namespace_key.as_slice(), bytes.as_slice())?;
         operations.insert(key.as_slice(), bytes.as_slice())?;
+        drop((objects, operations));
+        let delta = contracts::ops::signed_usage_delta(receipt.logical_bytes, prev_size);
+        self.stage_dataset_bytes_delta(transaction, request.dataset_id, delta)?;
         record
             .committed_object()
             .map(ObjectCommit::applied)

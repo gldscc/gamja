@@ -71,7 +71,7 @@ pub(super) fn fixture(name: &str, tenant_id: &str) -> Result<Fixture> {
         mode: None,
         creation_token: None,
     })?;
-    let quota = Arc::new(AgentQuotaRuntime::new(router, catalog));
+    let quota = Arc::new(AgentQuotaRuntime::new(router, catalog)?);
     quota.sync_from_quotas(&[TenantQuota {
         tenant_id: tenant_id.into(),
         limits: QuotaRule {

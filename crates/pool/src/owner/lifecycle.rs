@@ -51,7 +51,9 @@ impl PoolMetadataStores {
         let mut attach = |role: MetadataRole| -> Result<Arc<MetadataStore>> {
             let db = kv::Database::raw(Arc::clone(store), role.namespace())?;
             Ok(Arc::new(
-                open_store(db)?.with_operation_allocator(Arc::clone(&allocator)),
+                open_store(db)?
+                    .with_operation_allocator(Arc::clone(&allocator))
+                    .with_dataset_byte_accounting(role == MetadataRole::User),
             ))
         };
         Ok(Self {

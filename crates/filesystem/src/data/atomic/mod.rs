@@ -207,7 +207,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let writer_ns = ready.map(|_| trace::monotonic_ns());
         let receipts = plan.publish(&transaction)?;
         verify_atomic_receipts(self.dataset, numbers.len(), hashes, &receipts)?;
-        apply_atomic_blocks(
+        let (old_size, new_size, live_file) = apply_atomic_blocks(
             &transaction,
             target.inode,
             target.generation,
@@ -215,6 +215,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             numbers,
             &receipts,
         )?;
+        if !target.stage && live_file && new_size != old_size {
+            self.stage_dataset_bytes_delta(
+                &transaction,
+                contracts::ops::signed_usage_delta(new_size, old_size),
+            )?;
+        }
         let budget = ready.and_then(|_| {
             transaction
                 .native_commit_budget()
@@ -273,7 +279,7 @@ fn apply_atomic_blocks(
     end: u64,
     numbers: &[u64],
     receipts: &[PreparedReceipt],
-) -> Result<()> {
+) -> Result<(u64, u64, bool)> {
     {
         let mut table = transaction.open_table(BLOCKS).map_err(backend)?;
         for (number, receipt) in numbers.iter().zip(receipts) {
@@ -287,9 +293,12 @@ fn apply_atomic_blocks(
     }
     let mut node = node_in(transaction, inode)?;
     crate::data::write::check_write_target(&node.attrs, generation)?;
+    let old_size = node.attrs.size;
     node.attrs.size = node.attrs.size.max(end);
     node.touch(true)?;
-    save_node(transaction, &node)
+    save_node(transaction, &node)?;
+    let live_file = node.attrs.kind == contracts::files::FileKind::File && node.attrs.nlink > 0;
+    Ok((old_size, node.attrs.size, live_file))
 }
 
 fn emit_nfs_cow_probe(

@@ -151,11 +151,19 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         )?;
         // Reload in the authoritative writer: namespace operations need not hold this inode stripe.
         let mut node = node_in(&transaction, inode)?;
+        let old_size = node.attrs.size;
         node.attrs.size = node.attrs.size.max(end);
         for _ in offsets {
             node.touch(true)?;
         }
         save_node(&transaction, &node)?;
+        if node.attrs.kind == FileKind::File && node.attrs.nlink > 0 && node.attrs.size != old_size
+        {
+            self.stage_dataset_bytes_delta(
+                &transaction,
+                contracts::ops::signed_usage_delta(node.attrs.size, old_size),
+            )?;
+        }
         transaction.commit().map_err(uncertain)?;
         Ok(())
     }

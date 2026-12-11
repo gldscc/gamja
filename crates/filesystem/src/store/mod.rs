@@ -124,6 +124,7 @@ pub(crate) struct FsAdapters<B> {
     pub(crate) atomic_writer: Option<Arc<dyn crate::AtomicBlockWriter>>,
     pub(crate) native_reads: Option<crate::object::NativeReads<B>>,
     pub(crate) approval: Option<Arc<dyn crate::FilesApproval>>,
+    pub(crate) track_dataset_bytes: bool,
 }
 
 impl<B> Default for FsAdapters<B> {
@@ -132,6 +133,7 @@ impl<B> Default for FsAdapters<B> {
             atomic_writer: None,
             native_reads: None,
             approval: None,
+            track_dataset_bytes: false,
         }
     }
 }
@@ -154,6 +156,26 @@ impl<M, B> FileSystem<M, B> {
 
     pub(crate) fn begin_native_write(&self) -> Result<kv::WriteTransaction<'_>> {
         self.database.begin_native_write().map_err(backend)
+    }
+
+    /// Enable atomic per-dataset logical byte counter updates (`QUOTA_DATASET_BYTES_PREFIX`)
+    /// inside every filesystem mutation transaction.
+    pub fn with_dataset_byte_accounting(mut self, enabled: bool) -> Self {
+        self.adapters.track_dataset_bytes = enabled;
+        self
+    }
+
+    pub(crate) fn stage_dataset_bytes_delta(
+        &self,
+        tx: &kv::WriteTransaction<'_>,
+        delta: i64,
+    ) -> Result<()> {
+        if !self.adapters.track_dataset_bytes || self.dataset == DatasetId::SYSTEM || delta == 0 {
+            return Ok(());
+        }
+        let key = contracts::ops::quota_dataset_bytes_key(self.dataset);
+        tx.with_raw_kv(|raw| kv::stage_guarded_u64_delta(raw, &key, delta).map(drop))
+            .map_err(backend)
     }
 
     /// Configure a stricter ceiling on concurrently open distinct inodes (capped by [`MAX_OPEN_INODES`]).

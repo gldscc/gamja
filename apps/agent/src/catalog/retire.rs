@@ -6,6 +6,7 @@ use super::{
     active::{RetireKind, RetirePhase, RetiredRecord, decode, encode, retire_key},
     kv_store::{KvCondition, KvMutation, put_kv},
 };
+use contracts::ops::quota_dataset_bytes_key;
 use model::{DatasetId, Error, Result};
 use std::sync::Arc;
 
@@ -17,6 +18,18 @@ impl Catalog {
     /// records never enter `active`, so this replica's cache observes its own commit.
     fn commit_retire(&self, changes: Vec<KvMutation>) -> Result<()> {
         let committed = self.records.commit(|_| Ok(changes))?;
+        self.observe_commit(&committed);
+        Ok(())
+    }
+
+    fn commit_retire_with_raw_deletes(
+        &self,
+        changes: Vec<KvMutation>,
+        raw_deletes: &[&[u8]],
+    ) -> Result<()> {
+        let committed = self
+            .records
+            .commit_with_raw_deletes(|_| Ok(changes), raw_deletes)?;
         self.observe_commit(&committed);
         Ok(())
     }
@@ -61,12 +74,18 @@ impl Catalog {
 
     /// Execute one bounded retirement step; returns `true` if a pending retirement record was advanced.
     pub fn retire_step_once(&self) -> Result<bool> {
+        Ok(self.retire_step_with_finalized()?.0)
+    }
+
+    /// Execute one bounded retirement step; returns `(advanced, finalized_dataset)` where
+    /// `finalized_dataset` is `Some(ds)` when `ds` completed `RetirePhase::Finalize`.
+    pub fn retire_step_with_finalized(&self) -> Result<(bool, Option<DatasetId>)> {
         let (keys, _) = self.records.list("retire/", None, 1)?;
         let Some(key) = keys.first() else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let Some(bytes) = self.records.load(key)? else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let mut retired: RetiredRecord = decode(&bytes)?;
         let ds = DatasetId(retired.dataset);
@@ -78,7 +97,7 @@ impl Catalog {
                 let outbox_purged = pool.purge_dataset_outbox_batch(ds, RETIRE_KV_BATCH)?;
                 if outbox_purged > 0 {
                     self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                    return Ok(true);
+                    return Ok((true, None));
                 }
                 if retired.kind == RetireKind::Share {
                     if pool.contains_filesystem(ds)? {
@@ -95,13 +114,13 @@ impl Catalog {
                         if next_orphan.is_some() {
                             retired.after = next_orphan;
                             self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                            return Ok(true);
+                            return Ok((true, None));
                         }
                         let drained = fs.drain_for_retirement_batch(RETIRE_PAYLOAD_BATCH)?;
                         if drained > 0 {
                             retired.after = None;
                             self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                            return Ok(true);
+                            return Ok((true, None));
                         }
                     }
                     retired.after = None;
@@ -120,7 +139,7 @@ impl Catalog {
                 let outbox_deleted = pool.purge_dataset_outbox_batch(ds, RETIRE_KV_BATCH)?;
                 if outbox_deleted > 0 {
                     self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                    return Ok(true);
+                    return Ok((true, None));
                 }
                 let blob_deleted = pool.purge_dataset_blobs_batch(ds, RETIRE_KV_BATCH)?;
                 let meta_deleted = pool.purge_dataset_metadata_batch(ds, RETIRE_KV_BATCH)?;
@@ -145,15 +164,25 @@ impl Catalog {
             RetirePhase::Finalize => {
                 self.remove_file_entry(ds.0);
                 pool.evict_dataset_caches(ds);
-                if let Some(hook) = self.on_dataset_retired.load().as_deref() {
-                    hook(ds);
-                }
                 let residuals = pool.dataset_residual_counts(ds)?;
-                if !residuals.is_zero() {
+                if !residuals.storage_is_zero() {
                     retired.phase = RetirePhase::DrainPayload;
                     retired.after = None;
                     self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                    return Ok(true);
+                    return Ok((true, None));
+                }
+                let quota_key = quota_dataset_bytes_key(ds);
+                let colocated_on_catalog_shard = Arc::ptr_eq(&owner, &self.pool);
+                if !colocated_on_catalog_shard {
+                    if residuals.quota_counter_present {
+                        owner.runtime().delete_dataset_quota_counter(ds)?;
+                    }
+                    if !pool.dataset_residual_counts(ds)?.is_zero() {
+                        retired.phase = RetirePhase::DrainPayload;
+                        retired.after = None;
+                        self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
+                        return Ok((true, None));
+                    }
                 }
                 let mut changes = vec![KvMutation {
                     key: key.clone(),
@@ -168,16 +197,35 @@ impl Catalog {
                     });
                 }
                 self.microstore_router.unpin_dataset(ds)?;
-                self.commit_retire(changes)?;
+                if colocated_on_catalog_shard {
+                    self.commit_retire_with_raw_deletes(changes, &[&quota_key])?;
+                } else {
+                    self.commit_retire(changes)?;
+                }
+                return Ok((true, Some(ds)));
             }
         }
-        Ok(true)
+        Ok((true, None))
     }
 
     /// Drain all pending `retire/*` entries up to `max_steps` bounded transitions.
     pub fn retire_all_until_done(&self, max_steps: usize) -> Result<usize> {
+        Ok(self.retire_all_with_finalized(max_steps)?.0)
+    }
+
+    /// Drain all pending `retire/*` entries up to `max_steps` bounded transitions, returning
+    /// `(steps, finalized_datasets)`.
+    pub fn retire_all_with_finalized(&self, max_steps: usize) -> Result<(usize, Vec<DatasetId>)> {
         let mut steps = 0usize;
-        while steps < max_steps && self.retire_step_once()? {
+        let mut finalized = Vec::new();
+        while steps < max_steps {
+            let (advanced, maybe_ds) = self.retire_step_with_finalized()?;
+            if !advanced {
+                break;
+            }
+            if let Some(ds) = maybe_ds {
+                finalized.push(ds);
+            }
             steps += 1;
         }
         if steps == max_steps && !self.records.list("retire/", None, 1)?.0.is_empty() {
@@ -185,7 +233,7 @@ impl Catalog {
                 "dataset retirement exceeded step budget".into(),
             ));
         }
-        Ok(steps)
+        Ok((steps, finalized))
     }
 }
 

@@ -88,6 +88,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 }
                 rows
             };
+            let mut freed_bytes = 0u64;
             for (name, id, cookie) in rows {
                 let mut node = node_in(&tx, id)?;
                 erase_entry(&tx, root, &name, cookie)?;
@@ -100,6 +101,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                         .nlink
                         .checked_sub(1)
                         .ok_or_else(|| corrupt("retired link underflow"))?;
+                    if node.attrs.kind == FileKind::File && node.attrs.nlink == 0 {
+                        freed_bytes = freed_bytes.saturating_add(node.attrs.size);
+                    }
                     garbage.push(id);
                 }
                 save_node(&tx, &node)?;
@@ -110,6 +114,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     .remove(root)
                     .map_err(backend)?;
                 garbage.push(root);
+            }
+            if freed_bytes > 0 {
+                self.stage_dataset_bytes_delta(
+                    &tx,
+                    contracts::ops::signed_usage_delta(0, freed_bytes),
+                )?;
             }
             tx.commit().map_err(uncertain)?;
         }

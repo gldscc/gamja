@@ -25,7 +25,7 @@ use active::{
     ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, capacity_error,
     container_key, decode, encode,
 };
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use contracts::{
     ObjectService,
     containers::{Container, Kind, UploadActivity},
@@ -119,7 +119,6 @@ pub struct Catalog {
     pub(in crate::catalog) root_nfs_dataset: Option<u64>,
     pub(in crate::catalog) buckets_enabled: bool,
     pub(in crate::catalog) shares_enabled: bool,
-    pub(in crate::catalog) on_dataset_retired: ArcSwapOption<Arc<dyn Fn(DatasetId) + Send + Sync>>,
 }
 
 impl Catalog {
@@ -155,7 +154,6 @@ impl Catalog {
             root_nfs_dataset: config.nfs_root.as_ref().map(|n| n.dataset),
             buckets_enabled: config.datasets.buckets_enabled,
             shares_enabled: config.datasets.shares_enabled,
-            on_dataset_retired: ArcSwapOption::empty(),
         });
         this.register_root_nfs_files(root_nfs_files)?;
         this.seed_configured_containers(config)?;
@@ -188,12 +186,6 @@ impl Catalog {
             Some(err) => Err(err),
             None => Ok(()),
         }
-    }
-
-    /// Register a callback invoked whenever a dataset finishes retirement so dependent runtimes
-    /// (e.g. `AgentQuotaRuntime`) can evict per-dataset caches and durable byte counters.
-    pub fn set_on_dataset_retired(&self, hook: Arc<dyn Fn(DatasetId) + Send + Sync>) {
-        self.on_dataset_retired.store(Some(Arc::new(hook)));
     }
 
     fn register_root_nfs_files(&self, root_nfs_files: Option<Arc<pool::Files>>) -> Result<()> {

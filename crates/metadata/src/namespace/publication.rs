@@ -164,25 +164,32 @@ impl NamespacePublication for MetadataStore {
         receipt: &PreparedReceipt,
     ) -> Result<ObjectCommit> {
         let fingerprint = request.fingerprint()?;
-        let tx = self.database.begin_write_for(request.dataset_id.0)?;
-        let record = pending_in(&tx, request, fingerprint)?.ok_or(Error::NotFound)?;
-        record.check_request(upload)?;
-        match self.commit_object_record_in(
-            &tx,
-            upload,
-            receipt,
-            request.condition,
-            &request.application_metadata,
-            crate::operation::PreconditionRejectionPolicy::AbortPending,
-        )? {
-            crate::operation::CommitRecordOutcome::Committed(committed) => {
-                tx.commit()?;
-                Ok(committed)
-            }
-            crate::operation::CommitRecordOutcome::Rejected(rejection) => {
-                tx.commit()?;
-                Err(rejection)
+        for _ in 0..crate::database::COUNTER_CAS_RETRIES {
+            let tx = self.database.begin_write_for(request.dataset_id.0)?;
+            let record = pending_in(&tx, request, fingerprint)?.ok_or(Error::NotFound)?;
+            record.check_request(upload)?;
+            match self.commit_object_record_in(
+                &tx,
+                upload,
+                receipt,
+                request.condition,
+                &request.application_metadata,
+                crate::operation::PreconditionRejectionPolicy::AbortPending,
+            )? {
+                crate::operation::CommitRecordOutcome::Committed(committed) => {
+                    if tx.commit_checked()? {
+                        return Ok(committed);
+                    }
+                }
+                crate::operation::CommitRecordOutcome::Rejected(rejection) => {
+                    if tx.commit_checked()? {
+                        return Err(rejection);
+                    }
+                }
             }
         }
+        Err(Error::conflict(
+            "dataset quota counter contention exhausted retries",
+        ))
     }
 }

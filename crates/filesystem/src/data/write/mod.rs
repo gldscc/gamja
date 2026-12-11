@@ -17,63 +17,81 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         attributes: Option<&FileSetAttributes>,
         truncate: Option<u64>,
     ) -> Result<()> {
-        let tx = self.begin_write()?;
-        let mut node = node_in(&tx, inode)?;
-        let old_size = node.attrs.size;
-        if let Some(size) = size {
-            if size < node.attrs.size {
-                node.base_visible = node.base_visible.min(size);
+        let mut committed = false;
+        for _ in 0..16 {
+            let tx = self.begin_write()?;
+            let mut node = node_in(&tx, inode)?;
+            let old_size = node.attrs.size;
+            if let Some(size) = size {
+                if size < node.attrs.size {
+                    node.base_visible = node.base_visible.min(size);
+                }
+                node.attrs.size = size;
             }
-            node.attrs.size = size;
-        }
-        if let Some(a) = attributes {
-            if let Some(v) = a.mode {
-                node.attrs.mode = v & 0o7777;
+            if let Some(a) = attributes {
+                if let Some(v) = a.mode {
+                    node.attrs.mode = v & 0o7777;
+                }
+                if let Some(v) = a.uid {
+                    node.attrs.uid = v;
+                }
+                if let Some(v) = a.gid {
+                    node.attrs.gid = v;
+                }
             }
-            if let Some(v) = a.uid {
-                node.attrs.uid = v;
+            node.touch(size.is_some_and(|size| size != old_size) || !prepared.is_empty())?;
+            if let Some(a) = attributes {
+                if a.atime_now {
+                    node.attrs.atime = FileTime::now();
+                } else if let Some(v) = a.atime {
+                    node.attrs.atime = v;
+                }
+                if a.mtime_now {
+                    node.attrs.mtime = FileTime::now();
+                } else if let Some(v) = a.mtime {
+                    node.attrs.mtime = v;
+                }
             }
-            if let Some(v) = a.gid {
-                node.attrs.gid = v;
+            {
+                let mut blocks = tx.open_table(BLOCKS).map_err(backend)?;
+                let mut decisions = tx.open_table(DECISIONS).map_err(backend)?;
+                let mut pending = tx.open_table(PREPARING).map_err(backend)?;
+                for (block, receipt) in prepared {
+                    let bytes = encode_receipt(receipt);
+                    blocks
+                        .insert(block_key(inode, *block).as_slice(), bytes.as_slice())
+                        .map_err(backend)?;
+                    let key = operation_key(receipt.dataset_id, receipt.operation_id);
+                    decisions
+                        .insert(key.as_slice(), bytes.as_slice())
+                        .map_err(backend)?;
+                    pending.remove(key.as_slice()).map_err(backend)?;
+                }
             }
-        }
-        node.touch(size.is_some_and(|size| size != old_size) || !prepared.is_empty())?;
-        if let Some(a) = attributes {
-            if a.atime_now {
-                node.attrs.atime = FileTime::now();
-            } else if let Some(v) = a.atime {
-                node.attrs.atime = v;
-            }
-            if a.mtime_now {
-                node.attrs.mtime = FileTime::now();
-            } else if let Some(v) = a.mtime {
-                node.attrs.mtime = v;
-            }
-        }
-        {
-            let mut blocks = tx.open_table(BLOCKS).map_err(backend)?;
-            let mut decisions = tx.open_table(DECISIONS).map_err(backend)?;
-            let mut pending = tx.open_table(PREPARING).map_err(backend)?;
-            for (block, receipt) in prepared {
-                let bytes = encode_receipt(receipt);
-                blocks
-                    .insert(block_key(inode, *block).as_slice(), bytes.as_slice())
+            if let Some(boundary) = truncate {
+                tx.open_table(TRUNCATES)
+                    .map_err(backend)?
+                    .insert(inode, boundary)
                     .map_err(backend)?;
-                let key = operation_key(receipt.dataset_id, receipt.operation_id);
-                decisions
-                    .insert(key.as_slice(), bytes.as_slice())
-                    .map_err(backend)?;
-                pending.remove(key.as_slice()).map_err(backend)?;
+            }
+            save_node(&tx, &node)?;
+            if node.attrs.kind == FileKind::File
+                && node.attrs.nlink > 0
+                && node.attrs.size != old_size
+            {
+                self.stage_dataset_bytes_delta(
+                    &tx,
+                    contracts::ops::signed_usage_delta(node.attrs.size, old_size),
+                )?;
+            }
+            if tx.commit_checked().map_err(uncertain)? {
+                committed = true;
+                break;
             }
         }
-        if let Some(boundary) = truncate {
-            tx.open_table(TRUNCATES)
-                .map_err(backend)?
-                .insert(inode, boundary)
-                .map_err(backend)?;
+        if !committed {
+            return Err(Error::Conflict);
         }
-        save_node(&tx, &node)?;
-        tx.commit().map_err(uncertain)?;
         for (_, receipt) in prepared {
             let _ = self.finalize(receipt);
         }

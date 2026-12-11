@@ -3,7 +3,7 @@ mod role;
 
 use crate::{
     config::{EcSettings, ReplicationConfig, ReplicationPeer, ReplicationRole},
-    runtime::ActiveMaintenanceTracker,
+    runtime::{ActiveMaintenanceTracker, AgentQuotaRuntime},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
@@ -93,6 +93,7 @@ pub(super) struct ClusterControlState {
     pub(super) bearer: Option<Zeroizing<String>>,
     pub(super) heartbeat_wake: ShutdownSignal,
     pub(super) maintenance: ArcSwapOption<ActiveMaintenanceTracker>,
+    pub(super) quota: ArcSwapOption<AgentQuotaRuntime>,
 }
 
 /// Serialization locks guarding promotion, reconciliation, sealing, and orphan GC.
@@ -180,6 +181,10 @@ impl ReplicationCluster {
 
     pub fn set_maintenance_tracker(&self, tracker: Arc<ActiveMaintenanceTracker>) {
         self.control.maintenance.store(Some(tracker));
+    }
+
+    pub fn set_quota_runtime(&self, quota: Arc<AgentQuotaRuntime>) {
+        self.control.quota.store(Some(quota));
     }
 
     pub(super) fn enter_maintenance(

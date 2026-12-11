@@ -115,12 +115,12 @@ impl PreparingPut for QuotaPreparingPut {
                 fed_bytes.saturating_sub(prev_size),
             )?;
             let info = inner.publish(put, worker).await?;
-            quota.record_delta(
+            quota.refresh_after_commit(
                 dataset,
                 &scopes,
                 signed_delta(info.info().size, prev_size),
                 reservation,
-            );
+            )?;
             Ok(info)
         })
     }
@@ -174,12 +174,12 @@ impl QuotaObjectService {
             .quota
             .admit_known_write(dataset, &scopes, net_add, new_bytes)?;
         let info = commit()?;
-        self.quota.record_delta(
+        self.quota.refresh_after_commit(
             dataset,
             &scopes,
             signed_delta(info.as_ref().size, prev_size),
             reservation,
-        );
+        )?;
         Ok(info)
     }
 
@@ -198,12 +198,12 @@ impl QuotaObjectService {
         match result {
             Ok(info) => {
                 if !matches!(info, model::PutOutcome::Replayed { .. }) {
-                    self.quota.record_delta(
+                    self.quota.refresh_after_commit(
                         dataset,
                         scopes,
                         signed_delta(info.info().size, prev_size),
                         reservation,
-                    );
+                    )?;
                 }
                 Ok(info)
             }
@@ -240,7 +240,7 @@ impl ObjectService for QuotaObjectService {
                 .inner
                 .put_object(dataset, key, input, condition, metadata)?;
             self.quota
-                .record_dataset_delta(dataset, signed_delta(info.info().size, prev_size));
+                .refresh_dataset_cache(dataset, signed_delta(info.info().size, prev_size))?;
             return Ok(info);
         }
         let mut reservation = self.quota.admit_known_write(dataset, &scopes, 0, 0)?;
@@ -339,14 +339,12 @@ impl ObjectService for QuotaObjectService {
         let scopes = self.quota.resolve_scopes(dataset, false);
         let prev_size = self.existing_size(dataset, key, ObjectCondition::Any, !scopes.is_empty());
         self.inner.delete_object(dataset, key, condition)?;
-        if prev_size > 0 {
-            self.quota.record_delta(
-                dataset,
-                &scopes,
-                signed_delta(0, prev_size),
-                QuotaReservation::default(),
-            );
-        }
+        self.quota.refresh_after_commit(
+            dataset,
+            &scopes,
+            signed_delta(0, prev_size),
+            QuotaReservation::default(),
+        )?;
         Ok(())
     }
 
@@ -367,13 +365,13 @@ impl ObjectService for QuotaObjectService {
             )
         };
         self.inner.rename_object(dataset, source, destination)?;
-        if prev_dest > 0 {
-            self.quota.record_delta(
+        if source != destination {
+            self.quota.refresh_after_commit(
                 dataset,
                 &scopes,
                 signed_delta(0, prev_dest),
                 QuotaReservation::default(),
-            );
+            )?;
         }
         Ok(())
     }
@@ -494,7 +492,7 @@ impl ObjectPublication for QuotaObjectService {
             let info = pub_svc.put_object_once(request, input)?;
             if !matches!(info, model::PutOutcome::Replayed { .. }) {
                 self.quota
-                    .record_dataset_delta(dataset, signed_delta(info.info().size, prev_size));
+                    .refresh_dataset_cache(dataset, signed_delta(info.info().size, prev_size))?;
             }
             return Ok(info);
         }

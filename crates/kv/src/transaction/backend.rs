@@ -14,6 +14,8 @@ pub trait RawKv {
     fn store_id(&self) -> [u8; 16];
     fn store_generation(&self) -> u64;
     fn get(&mut self, key: &[u8]) -> Result<Option<volume::Value>>;
+    fn assert_absent(&mut self, key: &[u8]) -> Result<()>;
+    fn assert_eq(&mut self, key: &[u8], expected: &[u8]) -> Result<()>;
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
     fn delete(&mut self, key: &[u8]) -> Result<()>;
     /// Return a bounded, lease-retaining page. Borrow its entries while the
@@ -33,6 +35,14 @@ impl RawKv for OverlayWriter<'_> {
 
     fn get(&mut self, key: &[u8]) -> Result<Option<volume::Value>> {
         OverlayWriter::get(self, key)
+    }
+
+    fn assert_absent(&mut self, key: &[u8]) -> Result<()> {
+        OverlayWriter::assert_absent(self, key)
+    }
+
+    fn assert_eq(&mut self, key: &[u8], expected: &[u8]) -> Result<()> {
+        OverlayWriter::assert_eq(self, key, expected)
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -63,6 +73,20 @@ impl RawKv for volume::Transaction<'_> {
 
     fn get(&mut self, key: &[u8]) -> Result<Option<volume::Value>> {
         volume::Transaction::get(self, key)
+    }
+
+    fn assert_absent(&mut self, key: &[u8]) -> Result<()> {
+        if volume::Transaction::get(self, key)?.is_some() {
+            return Err(Error::Conflict("kv transaction precondition failed".into()));
+        }
+        Ok(())
+    }
+
+    fn assert_eq(&mut self, key: &[u8], expected: &[u8]) -> Result<()> {
+        if volume::Transaction::get(self, key)?.as_deref() != Some(expected) {
+            return Err(Error::Conflict("kv transaction precondition failed".into()));
+        }
+        Ok(())
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -235,10 +259,10 @@ impl WriterBackend<'_> {
         Err(Error::Conflict("native facade transaction failed".into()))
     }
 
-    pub(super) fn commit_backend(self) -> Result<()> {
+    pub(super) fn commit_backend_checked(self) -> Result<bool> {
         match self {
-            Self::Overlay(overlay) => overlay.commit().map(drop),
-            Self::Native(transaction) => transaction.commit().map(drop),
+            Self::Overlay(overlay) => overlay.commit_checked(),
+            Self::Native(transaction) => transaction.commit().map(|_| true),
         }
     }
 }

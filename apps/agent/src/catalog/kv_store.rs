@@ -143,11 +143,14 @@ impl CatalogKv {
         {
             return Ok(());
         }
-        self.apply_locked(&[KvMutation {
-            key: CONTROL_KEY.into(),
-            condition: KvCondition::Missing,
-            value: Some(encode(initial)?),
-        }])
+        self.apply_locked(
+            &[KvMutation {
+                key: CONTROL_KEY.into(),
+                condition: KvCondition::Missing,
+                value: Some(encode(initial)?),
+            }],
+            &[],
+        )
     }
 
     /// The single catalog write path: `build` edits the current `control` row and returns the
@@ -158,6 +161,16 @@ impl CatalogKv {
     pub(super) fn commit(
         &self,
         build: impl FnOnce(&mut ControlRecord) -> Result<Vec<KvMutation>>,
+    ) -> Result<ControlRecord> {
+        self.commit_with_raw_deletes(build, &[])
+    }
+
+    /// Like [`Self::commit`], appending raw key deletions (such as a colocated dataset quota
+    /// counter) into the exact same replicated `TKV1` batch.
+    pub(super) fn commit_with_raw_deletes(
+        &self,
+        build: impl FnOnce(&mut ControlRecord) -> Result<Vec<KvMutation>>,
+        raw_deletes: &[&[u8]],
     ) -> Result<ControlRecord> {
         let _guard = self.write_lock.lock();
         let raw = self
@@ -177,11 +190,11 @@ impl CatalogKv {
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("catalog revisions exhausted".into()))?;
         changes.push(put_kv(CONTROL_KEY.into(), encode(&control)?));
-        self.apply_locked(&changes)?;
+        self.apply_locked(&changes, raw_deletes)?;
         Ok(control)
     }
 
-    fn apply_locked(&self, changes: &[KvMutation]) -> Result<()> {
+    fn apply_locked(&self, changes: &[KvMutation], raw_deletes: &[&[u8]]) -> Result<()> {
         self.durability.before_write(DatasetId::SYSTEM.0)?;
         let mut encoded = Vec::with_capacity(changes.len());
         let snapshot = self.reads.snapshot()?;
@@ -199,13 +212,16 @@ impl CatalogKv {
                 .transpose()?;
             encoded.push((full, val));
         }
-        let ops: Vec<KvBatchOp<'_>> = encoded
-            .iter()
-            .map(|(k, v)| match v {
+        let mut ops: Vec<KvBatchOp<'_>> = Vec::with_capacity(encoded.len() + raw_deletes.len());
+        for (k, v) in &encoded {
+            ops.push(match v {
                 Some(bytes) => KvBatchOp::Put(k.as_slice(), bytes.as_slice()),
                 None => KvBatchOp::Delete(k.as_slice()),
-            })
-            .collect();
+            });
+        }
+        for raw_key in raw_deletes {
+            ops.push(KvBatchOp::Delete(raw_key));
+        }
         self.durability
             .commit_replicated_batch(DatasetId::SYSTEM.0, &ops, 128)?;
         self.durability

@@ -28,6 +28,21 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         timestamp: FileTime,
         check: impl FnOnce(&FileAttributes) -> Result<()>,
     ) -> Result<Option<ApprovedWrite>> {
+        Ok(self
+            .describe_approved_write_with_size(snapshot, pending, inode, range, timestamp, check)?
+            .map(|(edit, _)| edit))
+    }
+
+    /// Like [`Self::describe_approved_write`], also returning the projected pre-write file size.
+    pub fn describe_approved_write_with_size(
+        &self,
+        snapshot: kv::Snapshot,
+        pending: Option<ApprovedView>,
+        inode: u64,
+        range: Range<u64>,
+        timestamp: FileTime,
+        check: impl FnOnce(&FileAttributes) -> Result<()>,
+    ) -> Result<Option<(ApprovedWrite, u64)>> {
         let bytes = range
             .end
             .checked_sub(range.start)
@@ -59,6 +74,25 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             timestamp,
         };
         edit.validate(&node)?;
-        Ok(Some(edit))
+        Ok(Some((edit, node.attrs.size)))
+    }
+
+    /// Return the committed size of `inode` at `snapshot` if it is a live regular file
+    /// (`FileKind::File` with `nlink > 0`), or `0` otherwise.
+    pub fn live_file_size_at(&self, snapshot: &kv::Snapshot, inode: u64) -> Result<u64> {
+        let tx = self
+            .database
+            .begin_read_at(snapshot.try_clone().map_err(backend)?)
+            .map_err(backend)?;
+        let node = match self.projected_node_at(&tx, inode, None) {
+            Ok((node, _)) => node,
+            Err(Error::NotFound) => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        if node.attrs.kind == FileKind::File && node.attrs.nlink > 0 {
+            Ok(node.attrs.size)
+        } else {
+            Ok(0)
+        }
     }
 }

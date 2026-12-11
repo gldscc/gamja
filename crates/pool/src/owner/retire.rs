@@ -7,21 +7,29 @@ use std::time::Duration;
 
 const RETIRE_COMMIT_WAIT: Duration = Duration::from_secs(5);
 
-/// Exact residual key counts for a dataset across metadata, blob, filesystem, and catalogue layers.
+/// Exact residual key counts for a dataset across metadata, blob, filesystem, catalogue,
+/// and quota counter layers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DatasetResidualCounts {
     pub metadata_keys: usize,
     pub blob_keys: usize,
     pub filesystem_keys: usize,
     pub catalogue_present: bool,
+    pub quota_counter_present: bool,
 }
 
 impl DatasetResidualCounts {
-    pub fn is_zero(&self) -> bool {
+    /// Returns `true` when all dataset payload/metadata/filesystem/catalogue keys are gone
+    /// (excluding the durable quota counter, which is deleted atomically in the finalization batch).
+    pub fn storage_is_zero(&self) -> bool {
         self.metadata_keys == 0
             && self.blob_keys == 0
             && self.filesystem_keys == 0
             && !self.catalogue_present
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.storage_is_zero() && !self.quota_counter_present
     }
 }
 
@@ -139,11 +147,14 @@ impl Pool {
         }
         let cat_key = crate::filesystem::catalogue_key(dataset);
         let catalogue_present = snap.get(&cat_key)?.is_some();
+        let quota_key = contracts::ops::quota_dataset_bytes_key(dataset);
+        let quota_counter_present = snap.get(&quota_key)?.is_some();
         Ok(DatasetResidualCounts {
             metadata_keys,
             blob_keys,
             filesystem_keys,
             catalogue_present,
+            quota_counter_present,
         })
     }
 }

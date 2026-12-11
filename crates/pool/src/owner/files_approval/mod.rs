@@ -213,7 +213,7 @@ impl Mutation {
         let (snapshot, pending) = view.capture(request.dataset, request.inode)?;
         Pool::check_files_move_with(request.dataset, |key| snapshot.get(key))?;
         let range = request.offset..request.offset + request.bytes as u64;
-        let edit = match files.describe_approved_write(
+        let (edit, prev_size) = match files.describe_approved_write_with_size(
             snapshot,
             pending,
             request.inode,
@@ -221,12 +221,19 @@ impl Mutation {
             now,
             &check,
         )? {
-            Some(edit) => edit,
+            Some(pair) => pair,
             None if allow_fallback => {
                 return Err(Error::backend(ApprovedWriteFallback));
             }
             None => return Err(filesystem::model::Error::Conflict.into()),
         };
+        let new_size = prev_size.max(edit.offset + u64::from(edit.bytes));
+        let delta = contracts::ops::signed_usage_delta(new_size, prev_size);
+        kv::check_guarded_u64_delta_preflight(
+            &pool.store,
+            &contracts::ops::quota_dataset_bytes_key(request.dataset),
+            delta,
+        )?;
         let fragments = range::count(request.offset, request.bytes);
         let cost = range::checkpoint_cost(files, edit)?;
         if !cost.fits(pool.store.limits().write_limit()) {

@@ -14,7 +14,13 @@ use model::{
     DatasetId, Error, MAX_META_BYTES, MAX_OBJECT_KEY_BYTES, ObjectInfo, ObjectPage,
     ObjectReference, Result,
 };
-use std::{cmp::Ordering, io::Write, ops::Range, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    ops::Range,
+    sync::Arc,
+};
 use volume::{
     Snapshot, Store,
     budget::MemoryLease,
@@ -86,6 +92,87 @@ impl View {
     pub fn has_pending_key(&self, dataset: DatasetId, key: &str) -> Result<bool> {
         self.slots
             .any(|row| row.object.dataset_id == dataset && row.object.key == key)
+    }
+
+    /// Snapshot-atomic pending logical byte deltas per dataset for all uncheckpointed
+    /// approval-journal entries (optionally filtered to `only_dataset`).
+    pub(crate) fn capture_pending_dataset_deltas(
+        &self,
+        pool: &Pool,
+        only_dataset: Option<DatasetId>,
+    ) -> Result<(Snapshot, BTreeMap<DatasetId, i64>, BTreeSet<DatasetId>)> {
+        if !self.belongs_to(pool) {
+            return Err(Error::Conflict("S3 view belongs to another Store".into()));
+        }
+        let (snapshot, (mut candidates, _memory)) = self.slots.snapshot_and_read(
+            || (Vec::new(), None),
+            |slots| {
+                let matching = || {
+                    slots.iter().enumerate().filter_map(|(slot, row)| {
+                        row.as_ref()
+                            .filter(|row| only_dataset.is_none_or(|ds| row.object.dataset_id == ds))
+                            .map(|row| (lane_of(slot), row))
+                    })
+                };
+                let count = matching().count();
+                if count == 0 {
+                    return Ok((Vec::new(), None));
+                }
+                let memory = self
+                    .store
+                    .reserve_memory(count * size_of::<(usize, Arc<Installed>)>() + 128)?;
+                let mut candidates = Vec::new();
+                candidates.try_reserve_exact(count).map_err(|_| {
+                    Error::ResourceExhausted("S3 quota projection allocation failed".into())
+                })?;
+                for (lane, row) in matching() {
+                    candidates.push((lane, row.clone()));
+                }
+                Ok((candidates, Some(memory)))
+            },
+        )?;
+        if candidates.is_empty() {
+            return Ok((snapshot, BTreeMap::new(), BTreeSet::new()));
+        }
+        let mut readers = [None; LANES];
+        for &(lane, ref row) in &candidates {
+            record_lane_reader(&mut readers, lane, row.reader, "S3")?;
+        }
+        let cuts = resolve_lane_cuts(&self.store, &snapshot, readers)?;
+        candidates.retain(|(lane, row)| row.sequence > cuts[*lane]);
+        if candidates.is_empty() {
+            return Ok((snapshot, BTreeMap::new(), BTreeSet::new()));
+        }
+        candidates.sort_by(|(_, a), (_, b)| {
+            a.object
+                .dataset_id
+                .cmp(&b.object.dataset_id)
+                .then_with(|| a.object.key.cmp(&b.object.key))
+                .then_with(|| b.order.cmp(&a.order))
+        });
+        candidates.dedup_by(|(_, later), (_, earlier)| {
+            earlier.object.dataset_id == later.object.dataset_id
+                && earlier.object.key == later.object.key
+        });
+        let mut deltas = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for (_, row) in candidates {
+            let dataset = row.object.dataset_id;
+            seen.insert(dataset);
+            let base_size =
+                match pool
+                    .metadata
+                    .describe_at(snapshot.try_clone()?, dataset, &row.object.key)
+                {
+                    Ok((obj, _, _)) => obj.receipt.logical_bytes,
+                    Err(Error::NotFound) => 0,
+                    Err(err) => return Err(err),
+                };
+            let delta = contracts::ops::signed_usage_delta(row.object.size, base_size);
+            let entry = deltas.entry(dataset).or_insert(0i64);
+            *entry = entry.saturating_add(delta);
+        }
+        Ok((snapshot, deltas, seen))
     }
 
     pub fn is_pending_reference(&self, object: &ObjectInfo) -> Result<bool> {

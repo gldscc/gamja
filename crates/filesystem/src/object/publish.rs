@@ -144,12 +144,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 } else {
                     ObjectMutation::Created
                 };
+                let mut freed_bytes = 0u64;
                 if let Some((_, cookie, mut old_node)) = existing {
                     old_node.attrs.nlink = old_node
                         .attrs
                         .nlink
                         .checked_sub(1)
                         .ok_or_else(|| corrupt("link count underflow"))?;
+                    if old_node.attrs.kind == FileKind::File && old_node.attrs.nlink == 0 {
+                        freed_bytes = old_node.attrs.size;
+                    }
                     old_node.touch(false)?;
                     save_node(&tx, &old_node)?;
                     erase_entry(&tx, parent, name, cookie)?;
@@ -175,6 +179,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     .insert(inode, meta_bytes.as_slice())
                     .map_err(backend)?;
                 let attributes = node.attrs;
+                let added_bytes = if attributes.kind == FileKind::File {
+                    attributes.size
+                } else {
+                    0
+                };
+                self.stage_dataset_bytes_delta(
+                    &tx,
+                    contracts::ops::signed_usage_delta(added_bytes, freed_bytes),
+                )?;
                 let result = if let Some(request) = publication {
                     super::StageOutcome::Published {
                         info: super::ledger::commit_in(

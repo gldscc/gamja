@@ -1,12 +1,15 @@
 //! Bounded Files read projection and snapshot-relative checkpoint visibility.
-use super::{Files, corrupt, dataset, range};
+use super::{Files, Pool, corrupt, dataset, range};
 use crate::approval::slot_window::{
     LANES, SlotEntry, SlotWindow, WINDOW, lane_of, record_lane_reader, resolve_lane_cuts,
 };
 use contracts::files::FileAttributes;
 use filesystem::{ApprovedBatch, ApprovedEdit, ApprovedView};
 use model::{DatasetId, Error, Result};
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use volume::{
     Snapshot, Store,
     budget::MemoryLease,
@@ -19,6 +22,7 @@ use volume::{
 struct Installed {
     dataset: DatasetId,
     inode: u64,
+    end: u64,
     order: u64,
     sequence: u64,
     incarnation: [u8; 16],
@@ -71,10 +75,12 @@ impl View {
         let (edit, hashes) = range::decode(record, decision.mutation, decision.epoch)?;
         let body = range::RangeBody::new(edit, &payload, hashes, memory)?;
         let inode = edit.inode;
+        let end = edit.offset + u64::from(edit.bytes);
         let edit = ApprovedEdit::write(edit, Arc::new(body))?;
         let installed = Installed {
             dataset,
             inode,
+            end,
             order: decision.order,
             sequence: record.sequence(),
             incarnation: payload.incarnation(),
@@ -156,6 +162,78 @@ impl View {
             .filter(|&&(lane, sequence)| sequence > cuts[lane])
             .count() as u64;
         Ok((snapshot, count))
+    }
+
+    /// Snapshot-atomic pending file-size growth deltas per dataset for all uncheckpointed
+    /// Files approval-journal entries (optionally filtered to `only_dataset`).
+    pub(crate) fn capture_pending_dataset_deltas(
+        &self,
+        pool: &Pool,
+        only_dataset: Option<DatasetId>,
+    ) -> Result<(Snapshot, BTreeMap<DatasetId, i64>, BTreeSet<DatasetId>)> {
+        if !Arc::ptr_eq(&self.store, &pool.store) {
+            return Err(Error::Conflict(
+                "Files view belongs to another Store".into(),
+            ));
+        }
+        type Row = (usize, u64, DatasetId, u64, u64);
+        let (snapshot, (readers, entries, len)) = self.slots.snapshot_and_read(
+            || {
+                (
+                    [None; LANES],
+                    [(0usize, 0u64, DatasetId(0), 0u64, 0u64); WINDOW],
+                    0usize,
+                )
+            },
+            |slots| {
+                let mut readers = [None; LANES];
+                let mut entries: [Row; WINDOW] = [(0, 0, DatasetId(0), 0, 0); WINDOW];
+                let mut len = 0usize;
+                for (slot, row) in slots.iter().enumerate() {
+                    let Some(row) = row
+                        .as_ref()
+                        .filter(|row| only_dataset.is_none_or(|ds| row.dataset == ds))
+                    else {
+                        continue;
+                    };
+                    let lane = lane_of(slot);
+                    record_lane_reader(&mut readers, lane, row.reader, "Files")?;
+                    entries[len] = (lane, row.sequence, row.dataset, row.inode, row.end);
+                    len += 1;
+                }
+                Ok((readers, entries, len))
+            },
+        )?;
+        if len == 0 {
+            return Ok((snapshot, BTreeMap::new(), BTreeSet::new()));
+        }
+        let cuts = resolve_lane_cuts(&self.store, &snapshot, readers)?;
+        let mut max_end = BTreeMap::<(DatasetId, u64), u64>::new();
+        let mut seen = BTreeSet::new();
+        for &(lane, sequence, dataset, inode, end) in &entries[..len] {
+            if sequence <= cuts[lane] {
+                continue;
+            }
+            seen.insert(dataset);
+            max_end
+                .entry((dataset, inode))
+                .and_modify(|cur| *cur = (*cur).max(end))
+                .or_insert(end);
+        }
+        let mut deltas = BTreeMap::new();
+        for ((dataset, inode), end) in max_end {
+            let base_size = match pool.filesystem_for_checkpoint(dataset) {
+                Ok(files) => files
+                    .live_file_size_at(&snapshot, inode)
+                    .map_err(Error::from)?,
+                Err(Error::NotFound) => 0,
+                Err(err) => return Err(err),
+            };
+            let delta = contracts::ops::signed_usage_delta(base_size.max(end), base_size);
+            let entry = deltas.entry(dataset).or_insert(0i64);
+            *entry = entry.saturating_add(delta);
+        }
+        Ok((snapshot, deltas, seen))
     }
 
     fn capture_matching(

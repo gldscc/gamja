@@ -5,6 +5,8 @@
 //! tracks per-dataset byte usage with lock-free reads, and enforces hard capacity and rate limits
 //! across object (`QuotaObjectService`) and file (`QuotaFilesPort`) write paths.
 
+#[cfg(test)]
+mod durability_tests;
 mod files_port;
 mod ledger;
 mod object_service;
@@ -24,7 +26,7 @@ pub use files_port::QuotaFilesPort;
 pub use object_service::QuotaObjectService;
 pub use policy::parse_quota_scope;
 
-use ledger::{seed_durable_dataset_bytes, signed_delta};
+use ledger::seed_durable_dataset_bytes;
 use policy::QuotaCountingReader;
 use targets::ObjectTargets;
 
@@ -34,11 +36,12 @@ use contracts::{
     ObjectService,
     containers::{Directory, Kind as ContainerKind},
     files::FilesPort,
+    ops::signed_usage_delta as signed_delta,
     puts::PutFuture,
     upload::UploadControl,
 };
 use model::{
-    DatasetId,
+    DatasetId, Result,
     time::{Clock, SystemClock},
 };
 use parking_lot::Mutex;
@@ -86,6 +89,7 @@ pub struct AgentQuotaRuntime {
     pub(super) cache_write: Mutex<()>,
     pub(super) dataset_bytes: ArcSwap<BTreeMap<DatasetId, Arc<AtomicU64>>>,
     pub(super) dataset_bytes_write: Mutex<()>,
+    pub(super) dataset_refresh_locks: [Mutex<()>; 16],
     /// Serializes size sampling, publication, and settlement per object target.
     object_targets: Arc<ObjectTargets>,
     pub(super) soft_warnings_total: AtomicU64,
@@ -94,7 +98,7 @@ pub struct AgentQuotaRuntime {
 }
 
 impl AgentQuotaRuntime {
-    pub fn new(router: Arc<MicroStoreRouter>, catalog: Arc<Catalog>) -> Self {
+    pub fn new(router: Arc<MicroStoreRouter>, catalog: Arc<Catalog>) -> Result<Self> {
         Self::with_clock(router, catalog, Arc::new(SystemClock))
     }
 
@@ -102,21 +106,17 @@ impl AgentQuotaRuntime {
         router: Arc<MicroStoreRouter>,
         catalog: Arc<Catalog>,
         clock: Arc<dyn PacingClock>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut initial_buckets = BTreeMap::new();
-        if let Ok(entries) = catalog.containers(ContainerKind::Bucket) {
-            for entry in entries {
-                initial_buckets.insert(DatasetId(entry.dataset), entry.name);
-            }
+        for entry in catalog.containers(ContainerKind::Bucket)? {
+            initial_buckets.insert(DatasetId(entry.dataset), entry.name);
         }
         let mut initial_shares = BTreeMap::new();
-        if let Ok(entries) = catalog.containers(ContainerKind::Share) {
-            for entry in entries {
-                initial_shares.insert(DatasetId(entry.dataset), entry.name);
-            }
+        for entry in catalog.containers(ContainerKind::Share)? {
+            initial_shares.insert(DatasetId(entry.dataset), entry.name);
         }
-        let seeded_bytes = seed_durable_dataset_bytes(&router, &initial_buckets);
-        Self {
+        let seeded_bytes = seed_durable_dataset_bytes(&router, &initial_buckets, &initial_shares)?;
+        Ok(Self {
             enforcer: Arc::new(QuotaEnforcer::new()),
             router,
             catalog,
@@ -126,11 +126,12 @@ impl AgentQuotaRuntime {
             cache_write: Mutex::new(()),
             dataset_bytes: ArcSwap::from_pointee(seeded_bytes),
             dataset_bytes_write: Mutex::new(()),
+            dataset_refresh_locks: std::array::from_fn(|_| Mutex::new(())),
             object_targets: Arc::default(),
             soft_warnings_total: AtomicU64::new(0),
             hard_rejections_total: AtomicU64::new(0),
             last_sync_ok_ms: AtomicU64::new(0),
-        }
+        })
     }
 
     #[inline]

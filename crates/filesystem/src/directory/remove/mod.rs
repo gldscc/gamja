@@ -74,7 +74,20 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 parent_node.touch(true)?;
                 save_node(&tx, &node)?;
                 save_node(&tx, &parent_node)?;
-                tx.commit().map_err(uncertain)?;
+                if node.attrs.kind == FileKind::File && node.attrs.nlink == 0 && node.attrs.size > 0
+                {
+                    self.stage_dataset_bytes_delta(
+                        &tx,
+                        contracts::ops::signed_usage_delta(0, node.attrs.size),
+                    )?;
+                }
+                if !tx.commit_checked().map_err(uncertain)? {
+                    attempt += 1;
+                    if attempt >= 16 {
+                        return Err(Error::Conflict);
+                    }
+                    continue;
+                }
                 return self.reclaim_unlinked(inode);
             }
         })

@@ -11,6 +11,7 @@ use std::{
 
 const OP_BATCH_SHARDS: usize = 16;
 const OP_BATCH_CAPACITY: usize = 1024;
+pub(crate) const COUNTER_CAS_RETRIES: usize = 16;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OpBatch {
@@ -23,6 +24,7 @@ pub struct MetadataStore {
     pub(crate) allocator: Option<Arc<dyn contracts::OperationAllocator>>,
     pub(crate) outbox_len: Arc<AtomicU64>,
     pub(crate) op_batches: Arc<ShardedCache<u64, OpBatch>>,
+    pub(crate) track_dataset_bytes: bool,
 }
 
 fn collect_prefix_keys(
@@ -97,6 +99,7 @@ impl MetadataStore {
                 OP_BATCH_CAPACITY,
                 OP_BATCH_SHARDS,
             )),
+            track_dataset_bytes: false,
         })
     }
 
@@ -109,6 +112,7 @@ impl MetadataStore {
                 OP_BATCH_CAPACITY,
                 OP_BATCH_SHARDS,
             )),
+            track_dataset_bytes: false,
         };
         if store.schema_version()? != SCHEMA_VERSION {
             return Err(Error::corruption("unsupported metadata schema"));
@@ -141,6 +145,26 @@ impl MetadataStore {
     ) -> Self {
         self.allocator = Some(allocator);
         self
+    }
+
+    /// Enable atomic per-dataset logical byte counter updates (`QUOTA_DATASET_BYTES_PREFIX`)
+    /// inside every user namespace mutation transaction.
+    pub fn with_dataset_byte_accounting(mut self, enabled: bool) -> Self {
+        self.track_dataset_bytes = enabled;
+        self
+    }
+
+    pub(crate) fn stage_dataset_bytes_delta(
+        &self,
+        tx: &kv::WriteTransaction<'_>,
+        dataset: DatasetId,
+        delta: i64,
+    ) -> Result<()> {
+        if !self.track_dataset_bytes || dataset == DatasetId::SYSTEM || delta == 0 {
+            return Ok(());
+        }
+        let key = contracts::ops::quota_dataset_bytes_key(dataset);
+        tx.with_raw_kv(|raw| kv::stage_guarded_u64_delta(raw, &key, delta).map(drop))
     }
 
     /// Evict cached per-dataset operation batch state during dataset retirement.

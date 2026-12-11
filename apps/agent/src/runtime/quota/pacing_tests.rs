@@ -133,7 +133,7 @@ fn fixture(bucket_name: &str, quotas: &[TenantQuota]) -> Result<PacingFixture> {
         router,
         catalog,
         Arc::clone(&clock) as Arc<dyn PacingClock>,
-    ));
+    )?);
     quota.sync_from_quotas(quotas)?;
     Ok(PacingFixture {
         clock,

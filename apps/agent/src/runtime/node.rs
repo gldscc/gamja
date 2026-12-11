@@ -148,7 +148,11 @@ impl AgentNode {
         let Some(catalog) = &self.data.catalog else {
             return Ok(0);
         };
-        catalog.retire_all_until_done(max_steps)
+        let (steps, finalized) = catalog.retire_all_with_finalized(max_steps)?;
+        for ds in finalized {
+            self.data.quota.evict_dataset(ds);
+        }
+        Ok(steps)
     }
 
     pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {

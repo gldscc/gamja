@@ -1,4 +1,5 @@
 mod backend;
+mod counter;
 mod overlay_tx;
 
 use crate::{
@@ -12,6 +13,10 @@ pub(crate) use backend::Source;
 #[cfg(test)]
 pub(crate) use backend::source_scan_calls;
 use backend::{CallbackGuard, KvWriteOps, WriterBackend};
+pub use counter::{
+    check_guarded_u64_delta_preflight, clear_guarded_counter_failures,
+    inject_next_guarded_counter_failure, stage_guarded_u64_delta,
+};
 use overlay_tx::OverlayWriter;
 pub(crate) use overlay_tx::ScanBatch;
 use std::{
@@ -296,6 +301,10 @@ impl<'db> WriteTransaction<'db> {
         Ok(Table::raw(&self.writer, index))
     }
 
+    pub fn commit_checked(self) -> Result<bool> {
+        self.writer.commit_checked()
+    }
+
     pub fn commit(self) -> Result<()> {
         self.writer.commit()
     }
@@ -384,7 +393,7 @@ impl<'db> RawWriter<'db> {
         Ok(())
     }
 
-    fn commit(self) -> Result<()> {
+    fn commit_checked(self) -> Result<bool> {
         let Self {
             backend,
             tables,
@@ -398,18 +407,26 @@ impl<'db> RawWriter<'db> {
         let mut backend = backend.into_inner();
         let tables = tables.into_inner();
         if failed.get() {
-            return backend.abort_failed();
+            return backend.abort_failed().map(|()| false);
         }
         if let Some(shard_idx) = shard_idx {
             Self::stage_sharded_row_deltas(&mut *backend, &tables, shard_idx)?;
         } else {
             Self::stage_dirty_registries(&mut *backend, &tables)?;
         }
-        backend.commit_backend()?;
+        let committed = backend.commit_backend_checked()?;
         drop(_shard_guard);
         drop(_shared_guard);
         drop(_exclusive_guard);
-        Ok(())
+        Ok(committed)
+    }
+
+    fn commit(self) -> Result<()> {
+        if self.commit_checked()? {
+            Ok(())
+        } else {
+            Err(Error::Conflict("kv transaction precondition failed".into()))
+        }
     }
 
     fn into_staged_native(self) -> Result<volume::Transaction<'db>> {
