@@ -12,20 +12,41 @@ pub(super) fn segment_text(text: &str, format: ContentFormat) -> Vec<(usize, usi
     }
 }
 
-fn parse_fence_run(trimmed: &str) -> Option<(u8, usize, &str)> {
-    let first = *trimmed.as_bytes().first()?;
+const MAX_FENCE_INDENT_COLS: usize = 3;
+
+/// Strip up to three CommonMark leading indentation columns (`' '` = 1, `'\t'` = tab stop 4).
+/// Returns `None` when the line is indented four or more columns (an indented code line),
+/// which can neither open nor close a fenced code block.
+fn strip_fence_indent(line: &str) -> Option<&str> {
+    let mut cols = 0usize;
+    for (idx, byte) in line.bytes().enumerate() {
+        match byte {
+            b' ' => cols += 1,
+            b'\t' => cols += 4 - (cols % 4),
+            _ => return Some(&line[idx..]),
+        }
+        if cols > MAX_FENCE_INDENT_COLS {
+            return None;
+        }
+    }
+    Some("")
+}
+
+fn parse_fence_run(line: &str) -> Option<(u8, usize, &str)> {
+    let rest = strip_fence_indent(line)?;
+    let first = *rest.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
     }
-    let len = trimmed.bytes().take_while(|&b| b == first).count();
+    let len = rest.bytes().take_while(|&b| b == first).count();
     if len < 3 {
         return None;
     }
-    Some((first, len, &trimmed[len..]))
+    Some((first, len, &rest[len..]))
 }
 
-fn update_fence_state(active_fence: &mut Option<(u8, usize)>, trimmed: &str) {
-    let Some((marker, len, rest)) = parse_fence_run(trimmed) else {
+fn update_fence_state(active_fence: &mut Option<(u8, usize)>, line: &str) {
+    let Some((marker, len, rest)) = parse_fence_run(line) else {
         return;
     };
     match *active_fence {
@@ -35,7 +56,10 @@ fn update_fence_state(active_fence: &mut Option<(u8, usize)>, trimmed: &str) {
             }
         }
         Some((open_marker, open_len)) => {
-            if marker == open_marker && len >= open_len && rest.trim().is_empty() {
+            if marker == open_marker
+                && len >= open_len
+                && rest.bytes().all(|b| b == b' ' || b == b'\t')
+            {
                 *active_fence = None;
             }
         }
@@ -63,7 +87,7 @@ fn segment_markdown(text: &str) -> Vec<(usize, usize)> {
             spans.push((seg_start, offset));
             seg_start = offset + raw_line.len();
         }
-        update_fence_state(&mut active_fence, trimmed);
+        update_fence_state(&mut active_fence, line);
         offset += raw_line.len();
     }
     if seg_start < text.len() {
@@ -373,5 +397,84 @@ mod tests {
         assert_eq!(chunks[0].byte_start, 0);
         assert_eq!(chunks[0].byte_end, doc.len());
         assert_eq!(chunks[0].text, doc.trim());
+    }
+
+    #[test]
+    fn indented_code_fence_literals_do_not_open_fence_and_resume_at_heading() {
+        let doc = concat!(
+            "# Markdown Guide\n\n",
+            "    ```python\n",
+            "    ~~~python\n\n",
+            "# Next section\n",
+            "First paragraph.\n\n",
+            "Second paragraph.\n",
+        );
+
+        let spans = segment_markdown(doc);
+        let slices: Vec<&str> = spans.iter().map(|&(s, e)| &doc[s..e]).collect();
+
+        assert_eq!(
+            slices,
+            vec![
+                "# Markdown Guide\n",
+                "    ```python\n    ~~~python\n",
+                "# Next section\nFirst paragraph.\n",
+                "Second paragraph.\n",
+            ]
+        );
+
+        let tab_doc = concat!(
+            "# Tab Guide\n\n",
+            "\t```python\n",
+            " \t~~~python\n\n",
+            "# After tab examples\n",
+            "Resumed paragraph.\n",
+        );
+
+        let tab_spans = segment_markdown(tab_doc);
+        let tab_slices: Vec<&str> = tab_spans.iter().map(|&(s, e)| &tab_doc[s..e]).collect();
+
+        assert_eq!(
+            tab_slices,
+            vec![
+                "# Tab Guide\n",
+                "\t```python\n \t~~~python\n",
+                "# After tab examples\nResumed paragraph.\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn indented_closing_fence_requires_fewer_than_four_columns() {
+        let doc = concat!(
+            "# Intro\n\n",
+            "   ```rust\n",
+            "   # Not a heading\n\n",
+            "    ```\n",
+            "\t```\n",
+            "   # Still inside fence\n",
+            "  ```\n\n",
+            "# After\n",
+            "Body text.\n",
+        );
+
+        let spans = segment_markdown(doc);
+        let slices: Vec<&str> = spans.iter().map(|&(s, e)| &doc[s..e]).collect();
+
+        assert_eq!(
+            slices,
+            vec![
+                "# Intro\n",
+                concat!(
+                    "   ```rust\n",
+                    "   # Not a heading\n\n",
+                    "    ```\n",
+                    "\t```\n",
+                    "   # Still inside fence\n",
+                    "  ```\n",
+                ),
+                "# After\nBody text.\n",
+            ]
+        );
     }
 }
