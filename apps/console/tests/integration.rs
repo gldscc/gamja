@@ -1105,6 +1105,103 @@ POST /console/api/user/volumes/{VOL_A_ID}/snapshots/{sid}/restore | 200 | {{}} |
 }
 
 #[tokio::test]
+async fn stack_branch_intake_denial_leaves_agent_members_untouched() -> Result<()> {
+    use contracts::{
+        branch::AsOfPoint,
+        branch_rpc::{BranchRpcReq, BranchRpcResp},
+        branch_stack::{CreateStackReq, MemberService, MemberSpec, stack_arn},
+        iam_actions::{branch, s3},
+    };
+
+    let fx = TenantClusterFixture::start().await?;
+    let req = CreateStackReq {
+        name: "iam-stack".into(),
+        as_of: AsOfPoint::Latest,
+        members: vec![
+            MemberSpec::new(MemberService::S3, "bucket-a"),
+            MemberSpec::new(MemberService::S3, "bucket-b"),
+        ],
+    };
+    let body = serde_json::to_string(&req).unwrap();
+    let path = "/console/api/user/stack-branches";
+
+    for (role, can_create, can_read_second, status, call_count) in [
+        ("stack-no-create", false, true, 403, 0),
+        ("stack-no-second-read", true, false, 403, 0),
+        ("stack-full", true, true, 200, 1),
+    ] {
+        let mut grants = vec![serde_json::json!({
+            "Effect": "Allow", "Action": s3::GET_OBJECT, "Resource": "arn:gamja:s3:::bucket-a/*"
+        })];
+        if can_create {
+            grants.push(serde_json::json!({
+                "Effect": "Allow", "Action": branch::CREATE_BRANCH,
+                "Resource": stack_arn("", "root", &req.name)
+            }));
+        }
+        if can_read_second {
+            grants.push(serde_json::json!({
+                "Effect": "Allow", "Action": s3::GET_OBJECT, "Resource": "arn:gamja:s3:::bucket-b/*"
+            }));
+        }
+        let policy = serde_json::json!({ "Version": "2012-10-17", "Statement": grants });
+        fx.adm
+            .run_cases(&format!(
+                "POST /auth/v1/authz/roles | 200 | {}",
+                serde_json::json!({
+                    "namespace": "root",
+                    "name": role,
+                    "trust_policy_json": trust_oidc_tags_policy(),
+                    "inline_policy_json": policy.to_string(),
+                    "max_session_secs": 3600,
+                    "enabled": true
+                })
+            ))
+            .await;
+        let jwt = sign_tenant_jwt(&fx.iss, role, "root", "a");
+        let session = Session::login_web_identity_role(
+            &fx.h,
+            &format!("arn:gamja:iam::root:role/{role}"),
+            &jwt,
+            role,
+        )
+        .await;
+
+        let response = session.post(path, &body).await;
+        assert_eq!(
+            response.status,
+            status,
+            "{role}: {}",
+            response.text().unwrap()
+        );
+        assert_eq!(
+            fx.h.branch_state.stack_calls.load(Ordering::SeqCst),
+            call_count
+        );
+        let BranchRpcResp::Branches(members) =
+            fx.h.branch_state
+                .handle_branch(BranchRpcReq::ListBranches { scope: None })?
+        else {
+            panic!("expected member branches from mock agent");
+        };
+        assert_eq!(members.len(), call_count as usize * req.members.len());
+        if can_create && can_read_second {
+            let created: contracts::branch_stack::StackRef = response.json().unwrap();
+            assert_eq!(created.owner_principal, role);
+            assert_eq!(
+                created
+                    .members
+                    .iter()
+                    .map(|m| m.resource.as_str())
+                    .collect::<Vec<_>>(),
+                ["bucket-a", "bucket-b"]
+            );
+        }
+    }
+    fx.shutdown().await
+}
+
+#[tokio::test]
 async fn console_user_space_branches_projections_and_autorag_isolation() -> Result<()> {
     let fx = TenantClusterFixture::start().await?;
     fx.a.run_cases(

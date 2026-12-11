@@ -84,7 +84,7 @@ pub trait BranchRpcHandler: Send + Sync + 'static {
     fn handle_stack_branch(&self, req: StackBranchRpcReq) -> Result<StackBranchRpcResp>;
 }
 
-/// `:7000` extension mounting `/v1/branch/call` and `/v1/branch/table`.
+/// `:7000` extension mounting `/v1/branch/call`, `/v1/branch/table`, and `/v1/branch/stack`.
 pub struct BranchRpcExtension {
     handler: Arc<dyn BranchRpcHandler>,
 }
@@ -140,14 +140,7 @@ impl RpcServiceExtension for BranchRpcExtension {
             PATH_BRANCH_STACK,
             QosTier::P0,
             Class::Control,
-            ExtensionRbacPolicy::roles([
-                PeerRole::Agent,
-                PeerRole::Controller,
-                PeerRole::Console,
-                PeerRole::CliAdmin,
-                PeerRole::GatewayS3,
-                PeerRole::GatewayTable,
-            ]),
+            ExtensionRbacPolicy::roles([PeerRole::Console, PeerRole::CliAdmin]),
             decode_stack_branch_rpc_req,
             encode_stack_branch_rpc_resp,
             move |req| hs.handle_stack_branch(req),

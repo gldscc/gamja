@@ -8,8 +8,7 @@ use contracts::{
     branch_stack::{
         CreateStackReq, MemberService, MemberSpec, STACK_SAGA_LEASE_MS, StackAuthContext,
         StackBranchError, StackBranchResult, StackMember, StackRef, StackShardCut, StackState,
-        authorize_all, generate_stack_ulid, required_create_permissions, stack_arn,
-        stack_member_branch_id,
+        generate_stack_ulid, stack_arn, stack_member_branch_id,
     },
     containers::Directory,
     table::TableName,
@@ -31,8 +30,6 @@ impl StackBranchService {
         req: CreateStackReq,
     ) -> StackBranchResult<StackRef> {
         req.validate()?;
-        let perms = required_create_permissions(ctx, &req);
-        authorize_all(self.authorizer.as_ref(), ctx, &perms)?;
 
         // Canonicalize member ordering so steps and branch IDs are deterministic.
         let mut sorted_specs = req.members;

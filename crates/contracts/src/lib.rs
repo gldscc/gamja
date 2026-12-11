@@ -111,12 +111,12 @@ pub use branch::{
 };
 #[cfg(feature = "object")]
 pub use branch_stack::{
-    CreateStackReq, DenyAllStackAuthorizer, ListStackReq, MAX_STACK_MEMBERS, MAX_STACK_NAME_LEN,
-    MemberService, MemberSpec, Page, PageReq, RequiredPermission, STACK_SAGA_LEASE_MS,
-    StackAuthContext, StackBranchAuthorizer, StackBranchError, StackBranchPort, StackBranchResult,
-    StackMember, StackRef, StackState, authorize_all, generate_stack_ulid, member_read_permission,
-    required_create_permissions, required_delete_permission, required_get_permission,
-    required_list_permission, stack_arn, stack_member_branch_id, validate_stack_name,
+    CreateStackReq, ListStackReq, MAX_STACK_MEMBERS, MAX_STACK_NAME_LEN, MemberService, MemberSpec,
+    Page, PageReq, RequiredPermission, STACK_SAGA_LEASE_MS, StackAuthContext,
+    StackBranchAuthorizer, StackBranchError, StackBranchPort, StackBranchResult, StackMember,
+    StackRef, StackState, generate_stack_ulid, member_read_permission, required_create_permissions,
+    required_delete_permission, required_get_permission, required_list_permission, stack_arn,
+    stack_member_branch_id, validate_stack_name,
 };
 #[cfg(feature = "control")]
 pub use quarantine::QuarantineSet;

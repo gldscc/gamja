@@ -18,7 +18,10 @@ use contracts::{
 impl UserOpsService {
     /// Derive `(region, account)` for branch IAM evaluation from the authenticated
     /// caller identity (never falling back to hardcoded `"us-east-1"` / `"root"`).
-    async fn resolve_branch_auth_scope(&self, auth: &UserHttpAuth) -> ApiResult<(String, String)> {
+    pub(super) async fn resolve_branch_auth_scope(
+        &self,
+        auth: &UserHttpAuth,
+    ) -> ApiResult<(String, String)> {
         if let Some(principal) = &auth.authz_principal {
             let region = principal
                 .tags()

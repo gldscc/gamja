@@ -139,13 +139,6 @@ fn create_req_validation_and_permissions() {
         dup.validate(),
         Err(StackBranchError::InvalidArgument(_))
     ));
-
-    // Fail-closed authorizer denies everything.
-    let deny = DenyAllStackAuthorizer;
-    assert!(matches!(
-        authorize_all(&deny, &ctx, &perms),
-        Err(StackBranchError::Unauthorized(_))
-    ));
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {

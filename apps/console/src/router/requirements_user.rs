@@ -186,6 +186,30 @@ pub(super) const USER_ROUTES: &[RouteRule] = &[
         B::BodyScoped,
     ),
     exact_r(
+        M::Post,
+        "/console/api/user/stack-branches",
+        contracts::iam_actions::branch::CREATE_BRANCH,
+        B::BodyScoped,
+    ),
+    exact_r(
+        M::Get,
+        "/console/api/user/stack-branches",
+        contracts::iam_actions::branch::LIST_BRANCHES,
+        B::BodyScoped,
+    ),
+    exact_r(
+        M::Get,
+        "/console/api/user/stack-branches/get",
+        contracts::iam_actions::branch::GET_BRANCH,
+        B::BodyScoped,
+    ),
+    exact_r(
+        M::Post,
+        "/console/api/user/stack-branches/delete",
+        contracts::iam_actions::branch::DELETE_BRANCH,
+        B::BodyScoped,
+    ),
+    exact_r(
         M::Get,
         "/console/api/user/projections",
         "storage:ProjectionList",

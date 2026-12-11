@@ -13,8 +13,8 @@ use super::super::{
 use super::storage::StoragePlane;
 use crate::{
     catalog::{
-        AdmittedObjects, AgentBranchRpc, Catalog, IamStackAuthorizer, MicroStoreBranchRouter,
-        StackBranchDeps, StackBranchService, TableUploadActivity, UserObjectRouter,
+        AdmittedObjects, AgentBranchRpc, Catalog, MicroStoreBranchRouter, StackBranchDeps,
+        StackBranchService, TableUploadActivity, UserObjectRouter,
     },
     config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
@@ -177,20 +177,13 @@ pub(super) fn init_data_services(
         catalog.clone(),
         Arc::clone(&table_router),
     ));
-    let stack_authorizer = Arc::new(IamStackAuthorizer::from_table_ports(
-        Arc::clone(&opened_tables.table_port),
-        Arc::clone(&opened_tables.ensure_port),
-    )?);
-    let stack_branch = Arc::new(
-        StackBranchService::new(StackBranchDeps {
-            branch_router: Arc::clone(&branch_router),
-            catalog: catalog.clone(),
-            table_router: Arc::clone(&table_router),
-            table_port: opened_tables.table_port,
-            ensure_port: opened_tables.ensure_port,
-        })
-        .with_authorizer(stack_authorizer),
-    );
+    let stack_branch = Arc::new(StackBranchService::new(StackBranchDeps {
+        branch_router: Arc::clone(&branch_router),
+        catalog: catalog.clone(),
+        table_router: Arc::clone(&table_router),
+        table_port: opened_tables.table_port,
+        ensure_port: opened_tables.ensure_port,
+    }));
 
     Ok((
         DataServices {

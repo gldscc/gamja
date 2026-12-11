@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 arc-swap.workspace = true
-auth = { path = "../../crates/auth" }
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control", "sqs", "rdb"] }
 erasure = { path = "../../crates/erasure" }
 filesystem = { path = "../../crates/filesystem" }

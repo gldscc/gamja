@@ -1,6 +1,5 @@
 use super::{
-    IamStackAuthorizer, ReconcileReport, SagaFaultAction, SagaFaultPoint, StackBranchDeps,
-    StackBranchService,
+    ReconcileReport, SagaFaultAction, SagaFaultPoint, StackBranchDeps, StackBranchService,
 };
 use crate::{
     catalog::{AgentBranchRpc, BranchObjectRouter, Catalog, MicroStoreBranchRouter},
@@ -13,10 +12,9 @@ use contracts::{
     branch_rpc::{StackBranchRpcReq, StackBranchRpcResp},
     branch_stack::{
         CreateStackReq, ListStackReq, MemberService, MemberSpec, PageReq, STACK_SAGA_LEASE_MS,
-        StackAuthContext, StackBranchAuthorizer, StackBranchError, StackBranchPort, StackState,
+        StackAuthContext, StackBranchError, StackBranchPort, StackState,
     },
     containers::{Create as CreateContainer, Directory, Kind as ContainerKind, UploadActivity},
-    iam_actions::{branch as branch_act, dynamodb, gamjavector, s3},
     slab::SlabPort,
     table::{
         AttributeType, AttributeValue, DistanceMetric, GetItemReq, Item, KeyAttribute, KeyScalar,
@@ -61,35 +59,6 @@ impl Clock for FakeClock {
     }
     fn now_secs(&self) -> u64 {
         self.now_ms() / 1000
-    }
-}
-
-struct AllowAllTestAuthorizer;
-impl StackBranchAuthorizer for AllowAllTestAuthorizer {
-    fn authorize(&self, _ctx: &StackAuthContext, _action: &str, _resource_arn: &str) -> bool {
-        true
-    }
-}
-
-struct AllowSetAuthorizer {
-    allowed: BTreeSet<(String, String)>,
-}
-
-impl AllowSetAuthorizer {
-    fn new(pairs: &[(&str, &str)]) -> Arc<Self> {
-        Arc::new(Self {
-            allowed: pairs
-                .iter()
-                .map(|(a, r)| ((*a).to_owned(), (*r).to_owned()))
-                .collect(),
-        })
-    }
-}
-
-impl StackBranchAuthorizer for AllowSetAuthorizer {
-    fn authorize(&self, _ctx: &StackAuthContext, action: &str, resource_arn: &str) -> bool {
-        self.allowed
-            .contains(&(action.to_owned(), resource_arn.to_owned()))
     }
 }
 
@@ -212,7 +181,6 @@ impl K4Fixture {
             table_port,
             ensure_port,
         })
-        .with_authorizer(Arc::new(AllowAllTestAuthorizer))
         .with_clock(clock as Arc<dyn Clock>);
         if let Some(hook) = fault_hook {
             svc = svc.with_fault_hook(hook);
@@ -722,7 +690,6 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
         table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
         ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
     })
-    .with_authorizer(Arc::new(AllowAllTestAuthorizer))
     .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
     .with_fault_hook(Arc::new(|point| match point {
         SagaFaultPoint::CreateMember(2, _) => {
@@ -768,7 +735,6 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
         table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
         ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
     })
-    .with_authorizer(Arc::new(AllowAllTestAuthorizer))
     .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
     .with_fault_hook(Arc::new(|point| match point {
         SagaFaultPoint::CreateMember(1, _) => SagaFaultAction::SimulateCrash,
@@ -852,7 +818,6 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
         table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
         ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
     })
-    .with_authorizer(Arc::new(AllowAllTestAuthorizer))
     .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
     .with_fault_hook(Arc::new(|point| match point {
         SagaFaultPoint::CreateMember(1, _) => SagaFaultAction::SimulateCrash,
@@ -924,97 +889,6 @@ fn ac3_concurrent_creates_same_name_exactly_one_succeeds() {
         exists_count, 1,
         "expected exactly 1 StackExists loser, got {results:?}"
     );
-}
-
-#[test]
-fn ac4_iam_denial_creates_nothing() {
-    let fx = K4Fixture::open_new(1_700_000_030_000);
-    fx.create_bucket("photos");
-    fx.create_kv_table("orders");
-    fx.create_vector_table("embeddings");
-
-    let ctx = alice_ctx();
-    let req = CreateStackReq {
-        name: "denied-stack".into(),
-        members: vec![
-            MemberSpec::new(MemberService::S3, "photos"),
-            MemberSpec::new(MemberService::Table, "orders"),
-            MemberSpec::new(MemberService::Vector, "embeddings"),
-        ],
-        as_of: AsOfPoint::Latest,
-    };
-
-    let make_svc = |authz: Arc<dyn StackBranchAuthorizer>| {
-        StackBranchService::new(StackBranchDeps {
-            branch_router: Arc::clone(&fx.branch_router),
-            catalog: Arc::clone(&fx.catalog),
-            table_router: Arc::clone(&fx.table_router),
-            table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
-            ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
-        })
-        .with_authorizer(authz)
-        .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
-    };
-
-    // Case 1: missing `branch:CreateBranch`, even with read access on all members.
-    let no_branch_create = make_svc(AllowSetAuthorizer::new(&[
-        (s3::GET_OBJECT, "arn:gamja:s3:::photos/*"),
-        (
-            dynamodb::GET_ITEM,
-            "arn:gamja:table:us-east-1:root:table/orders",
-        ),
-        (
-            gamjavector::QUERY,
-            "arn:gamja:table:us-east-1:root:table/embeddings",
-        ),
-    ]));
-    assert!(matches!(
-        no_branch_create.create(&ctx, req.clone()),
-        Err(StackBranchError::Unauthorized(_))
-    ));
-
-    // Case 2: has `branch:CreateBranch` + table/vector read, but missing `s3:GetObject`.
-    let no_s3_read = make_svc(AllowSetAuthorizer::new(&[
-        (
-            branch_act::CREATE_BRANCH,
-            "arn:gamja:branch:us-east-1:root:stack/denied-stack",
-        ),
-        (
-            dynamodb::GET_ITEM,
-            "arn:gamja:table:us-east-1:root:table/orders",
-        ),
-        (
-            gamjavector::QUERY,
-            "arn:gamja:table:us-east-1:root:table/embeddings",
-        ),
-    ]));
-    assert!(matches!(
-        no_s3_read.create(&ctx, req.clone()),
-        Err(StackBranchError::Unauthorized(_))
-    ));
-
-    // Case 3: default fail-closed authorizer (no `.with_authorizer(...)`).
-    let default_deny = StackBranchService::new(StackBranchDeps {
-        branch_router: Arc::clone(&fx.branch_router),
-        catalog: Arc::clone(&fx.catalog),
-        table_router: Arc::clone(&fx.table_router),
-        table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
-        ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
-    });
-    assert!(matches!(
-        default_deny.create(&ctx, req),
-        Err(StackBranchError::Unauthorized(_))
-    ));
-
-    // Verify NOTHING was created: 0 registry rows and 0 member branches.
-    assert!(
-        fx.stack
-            .list(&ctx, ListStackReq::default())
-            .unwrap()
-            .items
-            .is_empty()
-    );
-    assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
 }
 
 #[test]
@@ -1315,7 +1189,6 @@ fn finding3_partial_anchor_crash_and_concurrent_main_writes_preserve_immutable_c
         table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
         ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
     })
-    .with_authorizer(Arc::new(AllowAllTestAuthorizer))
     .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
     .with_fault_hook(Arc::new(move |point| match point {
         SagaFaultPoint::AnchorShard(_) => {
@@ -1444,7 +1317,6 @@ fn finding4_lease_takeover_fences_stale_worker_and_recreate_fences_incarnation()
             table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
             ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
         })
-        .with_authorizer(Arc::new(AllowAllTestAuthorizer))
         .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
         .with_fault_hook(Arc::new(move |point| {
             if matches!(point, SagaFaultPoint::CreateMember(1, _)) {
@@ -1562,7 +1434,6 @@ fn finding5_failed_compensation_deletion_persists_compensating_and_retries_after
         table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
         ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
     })
-    .with_authorizer(Arc::new(AllowAllTestAuthorizer))
     .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
     .with_fault_hook(Arc::new(|point| match point {
         SagaFaultPoint::CreateMember(2, _) => SagaFaultAction::Fail("step-2 write error".into()),
@@ -1639,175 +1510,6 @@ fn finding5_failed_compensation_deletion_persists_compensating_and_retries_after
 }
 
 #[test]
-fn finding6_deployed_agent_branch_rpc_enforces_production_iam_authorizer() {
-    let fx = K4Fixture::open_new(1_700_000_090_000);
-    fx.create_bucket("iam-photos");
-    fx.create_kv_table("iam-orders");
-    fx.create_vector_table("iam-vecs");
-
-    let table_port = Arc::clone(&fx.table_router) as Arc<dyn TablePort>;
-    let ensure_port = Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>;
-    let prod_authz = Arc::new(
-        IamStackAuthorizer::from_table_ports(Arc::clone(&table_port), Arc::clone(&ensure_port))
-            .unwrap(),
-    );
-
-    // Seed IAM namespace & roles directly into the cluster's real `_gamja.auth.policies` table.
-    let actor = auth::authz::ActorAuthority::root();
-    let store = prod_authz.authorizer().store();
-    store
-        .upsert_namespace(
-            &actor,
-            auth::authz::UpsertNamespaceInput {
-                namespace: "root".into(),
-                display_name: None,
-                description: None,
-                boundary_policy_json: None,
-            },
-        )
-        .unwrap();
-    let upsert = |name: &str, policy: &str| {
-        store
-            .upsert_role(
-                &actor,
-                auth::authz::UpsertRoleInput {
-                    namespace: "root".into(),
-                    name: name.into(),
-                    description: None,
-                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
-                    attached_policies: vec![],
-                    inline_policy_json: Some(policy.into()),
-                    permission_boundary: None,
-                    max_session_secs: 3600,
-                    allow_console_admin: false,
-                    enabled: true,
-                },
-            )
-            .unwrap();
-    };
-    upsert(
-        "no-branch-create",
-        r#"{"Version":"2012-10-17","Statement":[
-            {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:gamja:s3:::iam-photos/*"},
-            {"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"arn:gamja:table:us-east-1:root:table/iam-orders"},
-            {"Effect":"Allow","Action":"gamjavector:Query","Resource":"arn:gamja:table:us-east-1:root:table/iam-vecs"}
-        ]}"#,
-    );
-    upsert(
-        "no-s3-read",
-        r#"{"Version":"2012-10-17","Statement":[
-            {"Effect":"Allow","Action":"branch:CreateBranch","Resource":"arn:gamja:branch:us-east-1:root:stack/*"},
-            {"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"arn:gamja:table:us-east-1:root:table/iam-orders"},
-            {"Effect":"Allow","Action":"gamjavector:Query","Resource":"arn:gamja:table:us-east-1:root:table/iam-vecs"}
-        ]}"#,
-    );
-    upsert(
-        "full-stack",
-        r#"{"Version":"2012-10-17","Statement":[
-            {"Effect":"Allow","Action":"branch:*","Resource":"arn:gamja:branch:us-east-1:root:stack/*"},
-            {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:gamja:s3:::iam-photos/*"},
-            {"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"arn:gamja:table:us-east-1:root:table/iam-orders"},
-            {"Effect":"Allow","Action":"gamjavector:Query","Resource":"arn:gamja:table:us-east-1:root:table/iam-vecs"}
-        ]}"#,
-    );
-
-    let prod_stack = Arc::new(
-        StackBranchService::new(StackBranchDeps {
-            branch_router: Arc::clone(&fx.branch_router),
-            catalog: Arc::clone(&fx.catalog),
-            table_router: Arc::clone(&fx.table_router),
-            table_port,
-            ensure_port,
-        })
-        .with_authorizer(prod_authz)
-        .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>),
-    );
-    let rpc = AgentBranchRpc::new(
-        Arc::clone(&fx.branch_router),
-        Arc::clone(&fx.slab),
-        Arc::clone(&fx.table_router),
-        None,
-        prod_stack,
-    );
-
-    let req = CreateStackReq {
-        name: "rpc-guarded".into(),
-        members: vec![
-            MemberSpec::new(MemberService::S3, "iam-photos"),
-            MemberSpec::new(MemberService::Table, "iam-orders"),
-            MemberSpec::new(MemberService::Vector, "iam-vecs"),
-        ],
-        as_of: AsOfPoint::Latest,
-    };
-
-    // 1. Missing roles -> denied, zero side effects.
-    let mut no_roles_ctx = StackAuthContext::new("alice", "root", "us-east-1");
-    no_roles_ctx.roles.clear();
-    let resp = rpc
-        .handle_stack_branch(StackBranchRpcReq::Create {
-            ctx: no_roles_ctx,
-            req: req.clone(),
-        })
-        .unwrap();
-    assert!(matches!(
-        resp,
-        StackBranchRpcResp::Stack(Err(StackBranchError::Unauthorized(_)))
-    ));
-
-    // 2. Role without `branch:CreateBranch` -> denied.
-    let mut no_branch_ctx = StackAuthContext::new("alice", "root", "us-east-1");
-    no_branch_ctx.roles = vec!["no-branch-create".into()];
-    let resp = rpc
-        .handle_stack_branch(StackBranchRpcReq::Create {
-            ctx: no_branch_ctx,
-            req: req.clone(),
-        })
-        .unwrap();
-    assert!(matches!(
-        resp,
-        StackBranchRpcResp::Stack(Err(StackBranchError::Unauthorized(_)))
-    ));
-
-    // 3. Role without `s3:GetObject` -> denied.
-    let mut no_s3_ctx = StackAuthContext::new("alice", "root", "us-east-1");
-    no_s3_ctx.roles = vec!["no-s3-read".into()];
-    let resp = rpc
-        .handle_stack_branch(StackBranchRpcReq::Create {
-            ctx: no_s3_ctx,
-            req: req.clone(),
-        })
-        .unwrap();
-    assert!(matches!(
-        resp,
-        StackBranchRpcResp::Stack(Err(StackBranchError::Unauthorized(_)))
-    ));
-
-    // Prove ZERO registry rows and ZERO member branches were mutated by all 3 denied RPCs.
-    assert!(
-        fx.stack
-            .list(&alice_ctx(), ListStackReq::default())
-            .unwrap()
-            .items
-            .is_empty()
-    );
-    assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
-
-    // 4. Full role succeeds end-to-end through deployed `AgentBranchRpc`.
-    let mut full_ctx = StackAuthContext::new("alice", "root", "us-east-1");
-    full_ctx.roles = vec!["full-stack".into()];
-    let resp = rpc
-        .handle_stack_branch(StackBranchRpcReq::Create { ctx: full_ctx, req })
-        .unwrap();
-    match resp {
-        StackBranchRpcResp::Stack(Ok(s)) => {
-            assert_eq!(s.state, StackState::Ready);
-            assert_eq!(s.members.len(), 3);
-        }
-        other => panic!("expected authorized RPC create to succeed, got {other:?}"),
-    }
-}
-
-#[test]
 fn finding8_member_identity_persisted_and_verified_across_recovery() {
     let mut fx = K4Fixture::open_new(1_700_000_100_000);
     fx.create_bucket("id-photos");
@@ -1821,7 +1523,6 @@ fn finding8_member_identity_persisted_and_verified_across_recovery() {
         table_port: Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
         ensure_port: Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
     })
-    .with_authorizer(Arc::new(AllowAllTestAuthorizer))
     .with_clock(Arc::clone(&fx.clock) as Arc<dyn Clock>)
     .with_fault_hook(Arc::new(|point| match point {
         SagaFaultPoint::CreateMember(1, _) => SagaFaultAction::SimulateCrash,

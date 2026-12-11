@@ -1,23 +1,18 @@
 #![forbid(unsafe_code)]
 //! Stack Branch Registry (`_gamja.branch.stacks`), point-in-time create/delete saga,
-//! fail-closed production IAM authorizer, and periodic lease-expiry reconciliation.
+//! and periodic lease-expiry reconciliation for requests admitted by trusted peers.
 
-mod authz;
 mod registry;
 mod saga;
 #[cfg(test)]
 mod tests;
 
-pub use authz::IamStackAuthorizer;
-
 use super::{Catalog, MicroStoreBranchRouter};
 use crate::runtime::microstore_routing::MicroStoreTableRouter;
 use contracts::{
     branch_stack::{
-        CreateStackReq, DenyAllStackAuthorizer, ListStackReq, Page, STACK_SAGA_LEASE_MS,
-        StackAuthContext, StackBranchAuthorizer, StackBranchPort, StackBranchResult, StackRef,
-        StackState, authorize_all, required_delete_permission, required_get_permission,
-        required_list_permission, validate_stack_name,
+        CreateStackReq, ListStackReq, Page, STACK_SAGA_LEASE_MS, StackAuthContext, StackBranchPort,
+        StackBranchResult, StackRef, StackState, validate_stack_name,
     },
     table::{PlatformTableEnsurePort, TablePort},
 };
@@ -67,15 +62,11 @@ pub(crate) enum SagaFaultAction {
 pub(crate) type SagaFaultHook = Arc<dyn Fn(SagaFaultPoint<'_>) -> SagaFaultAction + Send + Sync>;
 
 /// Canonical multi-resource stack branch coordinator implementing [`StackBranchPort`].
-///
-/// Defaults to [`DenyAllStackAuthorizer`] (fail-closed) until an explicit authorizer is
-/// installed via [`Self::with_authorizer`].
 pub struct StackBranchService {
     pub(super) branch_router: Arc<MicroStoreBranchRouter>,
     pub(super) catalog: Arc<Catalog>,
     pub(super) table_router: Arc<MicroStoreTableRouter>,
     registry: StackRegistry,
-    pub(super) authorizer: Arc<dyn StackBranchAuthorizer>,
     pub(super) clock: Arc<dyn Clock>,
     #[cfg(test)]
     pub(super) fault_hook: Option<SagaFaultHook>,
@@ -92,17 +83,10 @@ impl StackBranchService {
                 deps.table_router.clone(),
             ),
             table_router: deps.table_router,
-            authorizer: Arc::new(DenyAllStackAuthorizer),
             clock: Arc::new(SystemClock),
             #[cfg(test)]
             fault_hook: None,
         }
-    }
-
-    /// Install an IAM authorizer evaluated fail-closed before every operation.
-    pub fn with_authorizer(mut self, authorizer: Arc<dyn StackBranchAuthorizer>) -> Self {
-        self.authorizer = authorizer;
-        self
     }
 
     /// Override the wall clock (for deterministic lease-expiry and `as_of` tests).
@@ -171,13 +155,13 @@ impl StackBranchService {
 
 impl StackBranchPort for StackBranchService {
     fn create(&self, ctx: &StackAuthContext, req: CreateStackReq) -> StackBranchResult<StackRef> {
+        ctx.validate()?;
         self.execute_create(ctx, req)
     }
 
     fn get(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<StackRef> {
+        ctx.validate()?;
         validate_stack_name(name)?;
-        let perm = required_get_permission(ctx, name);
-        authorize_all(self.authorizer.as_ref(), ctx, &[perm])?;
 
         let Some(row) = self.registry.get(&ctx.account, name)? else {
             return Err(contracts::branch_stack::StackBranchError::StackNotFound(
@@ -200,16 +184,14 @@ impl StackBranchPort for StackBranchService {
     }
 
     fn list(&self, ctx: &StackAuthContext, req: ListStackReq) -> StackBranchResult<Page<StackRef>> {
-        let perm = required_list_permission(ctx);
-        authorize_all(self.authorizer.as_ref(), ctx, &[perm])?;
+        ctx.validate()?;
         self.registry
             .list_by_account(&ctx.account, req.prefix.as_deref(), &req.page)
     }
 
     fn delete(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<()> {
+        ctx.validate()?;
         validate_stack_name(name)?;
-        let perm = required_delete_permission(ctx, name);
-        authorize_all(self.authorizer.as_ref(), ctx, &[perm])?;
         self.execute_delete(&ctx.account, name)
     }
 }

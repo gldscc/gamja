@@ -9,7 +9,7 @@ use crate::{
 };
 use model::Error;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, future::Future};
 
 /// Maximum byte length for a user-supplied stack branch name.
 pub const MAX_STACK_NAME_LEN: usize = 128;
@@ -202,13 +202,12 @@ pub struct StackRef {
     pub error: Option<String>,
 }
 
-/// Caller identity & scoping context for stack branch IAM checks and registry scoping.
+/// Caller identity for audit metadata and account and region for IAM and registry scoping.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackAuthContext {
     pub principal: String,
     pub account: String,
     pub region: String,
-    pub roles: Vec<String>,
 }
 
 impl StackAuthContext {
@@ -221,13 +220,7 @@ impl StackAuthContext {
             principal: principal.into(),
             account: account.into(),
             region: region.into(),
-            roles: Vec::new(),
         }
-    }
-
-    pub fn with_roles(mut self, roles: Vec<String>) -> Self {
-        self.roles = roles;
-        self
     }
 
     pub fn validate(&self) -> StackBranchResult<()> {
@@ -482,37 +475,14 @@ pub fn required_delete_permission(ctx: &StackAuthContext, name: &str) -> Require
     }
 }
 
-/// DIP authorization port evaluated fail-closed before any stack registry or member mutation.
+/// Authorizes a stack operation for the authenticated caller before dispatching it.
 pub trait StackBranchAuthorizer: Send + Sync {
-    fn authorize(&self, ctx: &StackAuthContext, action: &str, resource_arn: &str) -> bool;
-}
+    type Error;
 
-/// Fail-closed default authorizer denying every stack branch request.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DenyAllStackAuthorizer;
-
-impl StackBranchAuthorizer for DenyAllStackAuthorizer {
-    fn authorize(&self, _ctx: &StackAuthContext, _action: &str, _resource_arn: &str) -> bool {
-        false
-    }
-}
-
-/// Evaluates every required permission fail-closed; returns `Unauthorized` on the first denial.
-pub fn authorize_all(
-    authz: &dyn StackBranchAuthorizer,
-    ctx: &StackAuthContext,
-    perms: &[RequiredPermission],
-) -> StackBranchResult<()> {
-    ctx.validate()?;
-    for perm in perms {
-        if !authz.authorize(ctx, perm.action, &perm.resource_arn) {
-            return Err(StackBranchError::Unauthorized(format!(
-                "principal '{}' lacks '{}' on '{}'",
-                ctx.principal, perm.action, perm.resource_arn
-            )));
-        }
-    }
-    Ok(())
+    fn authorize(
+        &self,
+        permissions: &[RequiredPermission],
+    ) -> impl Future<Output = std::result::Result<(), Self::Error>> + Send;
 }
 
 /// Validates a stack name (`1..=128` ASCII `[A-Za-z0-9._-]`, excluding `.`, `..`, and `main`).
