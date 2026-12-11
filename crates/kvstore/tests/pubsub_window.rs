@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{InMemoryTablePort, MockClock};
+use common::{InMemoryTablePort, MockClock, publish_on_test_worker};
 use contracts::table::{AttributeValue, TableId};
 use kvstore::pubsub::{
     Admission, DdbPubSubEvent, DisconnectReason, LookbackCursor, MAX_POLL_INTERVAL,
@@ -129,7 +129,9 @@ async fn history_visible_before_activation_is_never_delivered() {
     let mut sub = subscribe(&reader, "orders").await.unwrap();
     assert_quiet(&reader, &mut sub).await;
 
-    writer.publish(&scope(), b"orders", b"fresh").await.unwrap();
+    publish_on_test_worker(&writer, &scope(), b"orders", b"fresh")
+        .await
+        .unwrap();
     assert_eq!(
         collect(&mut sub, 1).await,
         vec![Bytes::from_static(b"fresh")]
@@ -248,12 +250,10 @@ async fn steady_state_overflow_disconnects_only_that_stripe() {
 
     // The publisher and the other stripe are unaffected.
     assert!(!cold.is_disconnected());
-    writer
-        .publish(&scope(), b"orders", b"still-accepted")
+    publish_on_test_worker(&writer, &scope(), b"orders", b"still-accepted")
         .await
         .unwrap();
-    writer
-        .publish(&scope(), other.as_bytes(), b"cold-ok")
+    publish_on_test_worker(&writer, &scope(), other.as_bytes(), b"cold-ok")
         .await
         .unwrap();
     assert_eq!(

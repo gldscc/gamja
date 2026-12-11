@@ -7,7 +7,9 @@ use super::{
     commands::{handle_auth, handle_hello, handle_publish, handle_subscribe, handle_unsubscribe},
     session::{ConnState, SessionAction},
 };
+use crate::plane::{classify_resp_plane, resp_rejection_value};
 use bytes::Bytes;
+use gateway_kit::plane::{PlaneClass, PlanePermit};
 use kvstore::{RespValue, RespVersion, encoded_len, engine::ERR_NOAUTH};
 use std::sync::Arc;
 use tokio::time::timeout_at;
@@ -66,13 +68,16 @@ fn runs_on_engine(conn: &ConnState, entry: &PipelineEntry) -> bool {
         && !resp2_subscribed(conn)
 }
 
-/// Execute the next pipeline step: one maximal engine chunk or one non-engine entry.
+/// Execute the next pipeline step: one maximal same-plane engine chunk or one non-engine entry.
 pub(super) async fn run_step(conn: &mut ConnState) -> SessionAction {
     let Some(front) = conn.pending.front() else {
         return SessionAction::Continue;
     };
-    if runs_on_engine(conn, front) {
-        return run_engine_chunk(conn).await;
+    if let PipelineEntry::Command(args) = front
+        && runs_on_engine(conn, front)
+    {
+        let class = classify_resp_plane(args);
+        return run_engine_chunk(conn, class).await;
     }
     let Some(entry) = conn.pending.pop_front() else {
         return SessionAction::Continue;
@@ -85,10 +90,22 @@ pub(super) async fn run_step(conn: &mut ConnState) -> SessionAction {
     }
 }
 
-async fn run_engine_chunk(conn: &mut ConnState) -> SessionAction {
+async fn run_engine_chunk(conn: &mut ConnState, class: PlaneClass) -> SessionAction {
+    let first_permit = match conn.server.plane.try_acquire_post_auth(class) {
+        Ok(permit) => permit,
+        Err(rej) => {
+            let _ = conn.pending.pop_front();
+            conn.push_frame(&resp_rejection_value(rej));
+            return SessionAction::Continue;
+        }
+    };
     let mut batch: Vec<Vec<Bytes>> = Vec::new();
     while let Some(front) = conn.pending.front() {
-        if !runs_on_engine(conn, front) {
+        if !matches!(
+            front,
+            PipelineEntry::Command(args)
+                if runs_on_engine(conn, front) && classify_resp_plane(args) == class
+        ) {
             break;
         }
         if let Some(PipelineEntry::Command(args)) = conn.pending.pop_front() {
@@ -103,22 +120,34 @@ async fn run_engine_chunk(conn: &mut ConnState) -> SessionAction {
         .max(1);
     let version = conn.session.resp_version;
     let engine = Arc::clone(&conn.server.engine);
+    let plane = Arc::clone(&conn.server.plane);
     let mut session = conn.session.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let mut replies = Vec::new();
-        let mut reply_bytes = 0usize;
-        let mut cmds = batch.into_iter();
-        for cmd in cmds.by_ref() {
-            let reply = engine.execute(&mut session, &cmd);
-            reply_bytes = reply_bytes.saturating_add(encoded_len(&reply, version));
-            replies.push(reply);
-            if reply_bytes >= budget {
-                break;
+    let res = conn
+        .server
+        .executors
+        .run(class, move || {
+            let mut replies = Vec::new();
+            let mut reply_bytes = 0usize;
+            let mut cmds = batch.into_iter();
+            let mut initial_permit = Some(first_permit);
+            for cmd in cmds.by_ref() {
+                let permit = match initial_permit.take() {
+                    Some(p) => Ok(p),
+                    None => plane.try_acquire_post_auth(class),
+                };
+                let reply = match permit {
+                    Ok(_permit) => engine.execute(&mut session, &cmd),
+                    Err(rej) => resp_rejection_value(rej),
+                };
+                reply_bytes = reply_bytes.saturating_add(encoded_len(&reply, version));
+                replies.push(reply);
+                if reply_bytes >= budget {
+                    break;
+                }
             }
-        }
-        (session, replies, cmds.collect::<Vec<_>>())
-    })
-    .await;
+            (session, replies, cmds.collect::<Vec<_>>())
+        })
+        .await;
 
     let Ok((session, replies, rest)) = res else {
         conn.push_frame(&RespValue::error("ERR command worker failed"));
@@ -135,16 +164,46 @@ async fn run_engine_chunk(conn: &mut ConnState) -> SessionAction {
 }
 
 async fn dispatch_entry(conn: &mut ConnState, entry: PipelineEntry) -> SessionAction {
+    if let PipelineEntry::Fatal(err) = entry {
+        conn.push_frame(&err);
+        return SessionAction::Close;
+    }
+    if !conn.session.authenticated {
+        let _preauth = match conn.server.plane.try_acquire_preauth() {
+            Ok(permit) => permit,
+            Err(rej) => {
+                conn.push_frame(&resp_rejection_value(rej));
+                return SessionAction::Continue;
+            }
+        };
+        return match entry {
+            PipelineEntry::Invalid => {
+                conn.push_frame(&RespValue::error("ERR invalid command frame"));
+                SessionAction::Continue
+            }
+            PipelineEntry::Command(cmd) => dispatch_command(conn, &cmd, None).await,
+            PipelineEntry::Fatal(_) => SessionAction::Close,
+        };
+    }
+
+    let class = match &entry {
+        PipelineEntry::Command(cmd) => classify_resp_plane(cmd),
+        PipelineEntry::Invalid | PipelineEntry::Fatal(_) => PlaneClass::default_unclassified(),
+    };
+    let permit = match conn.server.plane.try_acquire_post_auth(class) {
+        Ok(permit) => permit,
+        Err(rej) => {
+            conn.push_frame(&resp_rejection_value(rej));
+            return SessionAction::Continue;
+        }
+    };
     match entry {
         PipelineEntry::Invalid => {
             conn.push_frame(&RespValue::error("ERR invalid command frame"));
             SessionAction::Continue
         }
-        PipelineEntry::Fatal(err) => {
-            conn.push_frame(&err);
-            SessionAction::Close
-        }
-        PipelineEntry::Command(cmd) => dispatch_command(conn, &cmd).await,
+        PipelineEntry::Command(cmd) => dispatch_command(conn, &cmd, Some(permit)).await,
+        PipelineEntry::Fatal(_) => SessionAction::Close,
     }
 }
 
@@ -162,7 +221,11 @@ fn ping_reply(conn: &ConnState, args: &[Bytes]) -> RespValue {
     }
 }
 
-async fn dispatch_command(conn: &mut ConnState, cmd: &[Bytes]) -> SessionAction {
+async fn dispatch_command(
+    conn: &mut ConnState,
+    cmd: &[Bytes],
+    permit: Option<PlanePermit>,
+) -> SessionAction {
     let args = cmd.get(1..).unwrap_or(&[]);
     match classify_command(cmd) {
         None => conn.push_frame(&RespValue::error("ERR empty or invalid command")),
@@ -193,8 +256,10 @@ async fn dispatch_command(conn: &mut ConnState, cmd: &[Bytes]) -> SessionAction 
         Some(_) if resp2_subscribed(conn) => {
             conn.push_frame(&RespValue::error(ERR_SUBSCRIBED_CONTEXT));
         }
-        Some(CommandKind::Publish) => handle_publish(conn, args).await,
-        Some(CommandKind::Engine) => {
+        Some(CommandKind::Publish) if let Some(permit) = permit => {
+            handle_publish(conn, args, permit).await;
+        }
+        Some(CommandKind::Publish | CommandKind::Engine) => {
             conn.push_frame(&RespValue::error("ERR unexpected engine command state"));
         }
     }

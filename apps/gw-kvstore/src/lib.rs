@@ -5,7 +5,9 @@
 pub mod auth;
 pub mod config;
 pub mod control_api;
+pub mod executor;
 pub mod gateway;
+pub mod plane;
 pub mod resp_server;
 pub mod tls;
 
@@ -14,7 +16,7 @@ pub use gateway::KvGatewayNode;
 pub use resp_server::{
     DEFAULT_MAX_OUTPUT_BUFFER_BYTES, DEFAULT_MAX_PIPELINE_BYTES, DEFAULT_MAX_PIPELINE_COMMANDS,
     DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES, PREAUTH_MAX_REQUEST_BYTES, PREAUTH_MIN_CONN_CHARGE,
-    PreAuthLease, PreAuthMemoryBudget, RespServer, RespServerLimits,
+    PreAuthLease, PreAuthMemoryBudget, RespServer, RespServerConfig, RespServerLimits,
 };
 
 use gateway_kit::{AsyncGateway, CliSpec, GatewayConfig, GatewayRuntime};

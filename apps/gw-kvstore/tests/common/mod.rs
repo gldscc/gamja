@@ -213,11 +213,20 @@ pub struct LiveKvStoreStack {
 
 impl LiveKvStoreStack {
     pub async fn start() -> Self {
-        Self::start_with(|_| {}).await
+        Box::pin(Self::start_with_options(false, |_| {})).await
+    }
+
+    /// Start the stack with a bootstrapped local admin password for credential revocation tests.
+    pub async fn start_with_admin() -> Self {
+        Box::pin(Self::start_with_options(true, |_| {})).await
     }
 
     /// Start the stack applying `tune` to both gateway pod configs before launch.
     pub async fn start_with(tune: impl Fn(&mut KvGatewayConfig)) -> Self {
+        Box::pin(Self::start_with_options(false, tune)).await
+    }
+
+    async fn start_with_options(enable_admin: bool, tune: impl Fn(&mut KvGatewayConfig)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let img = dir.path().join("agent-kv-k4.img");
         drop(pool::Pool::create_image(&img, 128 << 20, Limits::default()).unwrap());
@@ -268,6 +277,10 @@ impl LiveKvStoreStack {
         .to_auth_config()
         .unwrap();
         id_auth_cfg.providers.seed_workload_oidc_issuers = vec![oidc.workload_issuer_config()];
+        if enable_admin {
+            id_auth_cfg.providers.bootstrap_admin_password =
+                Some("kvstore-test-admin-pw".to_owned().into());
+        }
         let (id_authority, _) =
             gateway_kit::open_gateway_authority(&id_pool, 120, |tables| async move {
                 Authority::new(tables, id_auth_cfg).await

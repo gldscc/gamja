@@ -8,9 +8,10 @@
 //! DNS/IP and port, not their own listener or pod addresses.
 
 use gateway_kit::{
-    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RoleClaimAuthzSettings, RuntimeLimits,
-    default_agent_wait_secs, default_drain_secs, default_metrics_bind, load_env, loopback_addr,
-    read_config, resolve_relative_path,
+    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, PlaneIsolationLimits,
+    PlaneIsolationLimitsWire, RoleClaimAuthzSettings, RuntimeLimits, default_agent_wait_secs,
+    default_drain_secs, default_metrics_bind, load_env, loopback_addr, read_config,
+    resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -190,6 +191,58 @@ pub struct KvGatewayConfig {
     pub agent_wait_seconds: u64,
     #[serde(default = "default_clock_skew_secs")]
     pub max_clock_skew_seconds: u64,
+    /// Optional two-phase Pre-Auth / Control-Plane / Data-Plane isolation overrides.
+    /// Omitted fields resolve against the effective `max_connections` (after TOML and
+    /// environment overrides) via [`PlaneIsolationLimits::default_for_max_active`].
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_plane_isolation_opt"
+    )]
+    pub plane_isolation: Option<PlaneIsolationLimitsWire>,
+}
+
+#[derive(Serialize)]
+struct PlaneBudgetWireSer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_concurrent: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate_limit_rps: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    burst: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct PlaneIsolationWireSer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preauth: Option<PlaneBudgetWireSer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control: Option<PlaneBudgetWireSer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<PlaneBudgetWireSer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    concurrency_retry_after_secs: Option<u64>,
+}
+
+fn serialize_plane_isolation_opt<S>(
+    value: &Option<PlaneIsolationLimitsWire>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let map_budget = |b: gateway_kit::PlaneBudgetLimitsWire| PlaneBudgetWireSer {
+        max_concurrent: b.max_concurrent,
+        rate_limit_rps: b.rate_limit_rps,
+        burst: b.burst,
+    };
+    let ser = value.map(|w| PlaneIsolationWireSer {
+        preauth: w.preauth.map(map_budget),
+        control: w.control.map(map_budget),
+        data: w.data.map(map_budget),
+        concurrency_retry_after_secs: w.concurrency_retry_after_secs,
+    });
+    ser.serialize(serializer)
 }
 
 impl Default for KvGatewayConfig {
@@ -221,6 +274,7 @@ impl Default for KvGatewayConfig {
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
             max_clock_skew_seconds: default_clock_skew_secs(),
+            plane_isolation: None,
         }
     }
 }
@@ -337,6 +391,14 @@ impl KvGatewayConfig {
         kvstore::ClusterEndpoint::new(&self.public_endpoint_host, self.public_endpoint_port)
     }
 
+    /// Effective [`PlaneIsolationLimits`], resolving omitted fields against `max_connections`.
+    pub fn effective_plane_isolation(&self) -> PlaneIsolationLimits {
+        match self.plane_isolation {
+            Some(wire) => wire.into_limits(self.max_connections),
+            None => PlaneIsolationLimits::default_for_max_active(self.max_connections),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.public_endpoint()?;
         if self.region.is_empty() || self.region.len() > 64 {
@@ -389,6 +451,8 @@ impl KvGatewayConfig {
         }
         self.runtime_limits()
             .validate(128, BaseSpec::KVSTORE.invalid_limits_err)?;
+        self.effective_plane_isolation()
+            .validate(BaseSpec::KVSTORE.invalid_limits_err)?;
         self.base().validate(&BaseSpec::KVSTORE)
     }
 }
@@ -396,6 +460,79 @@ impl KvGatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plane_isolation_defaults_partial_toml_and_fail_closed_validation() {
+        let mut cfg = KvGatewayConfig {
+            public_endpoint_host: "edge.example.test".into(),
+            public_endpoint_port: 6379,
+            max_connections: 64,
+            ..Default::default()
+        };
+        let eff = cfg.effective_plane_isolation();
+        assert_eq!(eff, PlaneIsolationLimits::default_for_max_active(64));
+        assert!(cfg.validate().is_ok());
+
+        let parsed: KvGatewayConfig = toml::from_str(
+            r#"
+            public_endpoint_host = "edge.example.test"
+            public_endpoint_port = 6379
+            max_connections = 64
+            [plane_isolation.control]
+            max_concurrent = 4
+            "#,
+        )
+        .expect("partial plane_isolation TOML must deserialize");
+        let expected_64 = PlaneIsolationLimits::default_for_max_active(64);
+        let parsed_eff = parsed.effective_plane_isolation();
+        assert_eq!(parsed_eff.control.max_concurrent, 4);
+        assert_eq!(
+            parsed_eff.control.rate_limit_rps,
+            expected_64.control.rate_limit_rps
+        );
+        assert_eq!(parsed_eff.control.burst, expected_64.control.burst);
+        assert_eq!(parsed_eff.preauth, expected_64.preauth);
+        assert_eq!(parsed_eff.data, expected_64.data);
+        assert!(parsed.validate().is_ok());
+
+        // Environment override of max_connections must also re-resolve omitted plane budgets.
+        let mut with_env = parsed.clone();
+        with_env
+            .apply_env_with(|k| match k {
+                "GAMJA_KVSTORE_MAX_CONNECTIONS" => Some("32".into()),
+                _ => None,
+            })
+            .expect("env override must apply");
+        let expected_32 = PlaneIsolationLimits::default_for_max_active(32);
+        let env_eff = with_env.effective_plane_isolation();
+        assert_eq!(env_eff.control.max_concurrent, 4);
+        assert_eq!(env_eff.preauth, expected_32.preauth);
+        assert_eq!(env_eff.data, expected_32.data);
+        assert!(with_env.validate().is_ok());
+
+        cfg.plane_isolation = Some(PlaneIsolationLimitsWire {
+            control: Some(gateway_kit::PlaneBudgetLimitsWire {
+                max_concurrent: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(cfg.validate().is_err());
+
+        cfg.plane_isolation = Some(PlaneIsolationLimitsWire {
+            control: Some(gateway_kit::PlaneBudgetLimitsWire {
+                max_concurrent: Some(4),
+                ..Default::default()
+            }),
+            data: Some(gateway_kit::PlaneBudgetLimitsWire {
+                rate_limit_rps: Some(100),
+                burst: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(cfg.validate().is_err());
+    }
 
     #[test]
     fn public_endpoint_is_required_and_validated() {
