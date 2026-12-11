@@ -1,24 +1,4 @@
-import type { AdminPage } from '@/components/layout/consoleNav';
-
-export const ADMIN_PAGES: readonly AdminPage[] = [
-  'overview',
-  'topology',
-  'data',
-  'automation',
-  'security',
-];
-
-const ADMIN_PAGE_TITLES: Record<AdminPage, string> = {
-  overview: 'Overview',
-  topology: 'Topology',
-  data: 'Data',
-  automation: 'Automation',
-  security: 'Security',
-};
-
-export function getAdminPageTitle(page: AdminPage): string {
-  return ADMIN_PAGE_TITLES[page] ?? 'Gamja';
-}
+import { ADMIN_HOME_PAGE, ADMIN_PAGES, type AdminPage, findPage } from '@/components/layout/consoleNav';
 
 export function formatAdminHashRoute(page: AdminPage): string {
   return `#/admin/${page}`;
@@ -26,9 +6,10 @@ export function formatAdminHashRoute(page: AdminPage): string {
 
 /**
  * Parses an Admin Console hash route.
- * Returns `'overview'` for an empty hash, the matched `AdminPage` for `#/admin/<page>` or `#/<page>`,
- * or `null` when a non-empty hash does not belong to the Admin Console (e.g. a legacy deep link
- * intended for the User Portal).
+ * Returns the home page for an empty hash, the matched `AdminPage` for `#/admin/<page>` or `#/<page>`
+ * (an unknown `#/admin/<page>` falls back to the home page), or `null` when a non-empty hash does
+ * not belong to the Admin Console (e.g. a legacy deep link intended for the User Portal).
+ * Page membership derives from `ADMIN_PAGES`.
  */
 export function parseAdminHashRoute(
   hash: string = typeof window !== 'undefined' ? window.location.hash : '',
@@ -40,17 +21,10 @@ export function parseAdminHashRoute(
     .toLowerCase();
 
   if (!raw) {
-    return 'overview';
+    return ADMIN_HOME_PAGE;
   }
   if (raw.startsWith('admin/')) {
-    const sub = raw.slice(6) as AdminPage;
-    if (ADMIN_PAGES.includes(sub)) {
-      return sub;
-    }
-    return 'overview';
+    return findPage(ADMIN_PAGES, raw.slice(6))?.id ?? ADMIN_HOME_PAGE;
   }
-  if (ADMIN_PAGES.includes(raw as AdminPage)) {
-    return raw as AdminPage;
-  }
-  return null;
+  return findPage(ADMIN_PAGES, raw)?.id ?? null;
 }

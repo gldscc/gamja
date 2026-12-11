@@ -2,14 +2,20 @@ import * as React from 'react';
 import { LoginView } from '@/components/auth/LoginView';
 import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
 import { BootStatusCard } from '@/components/layout/BootStatusCard';
-import { ConsoleShell, type NavPage, type UserPage } from '@/components/layout/ConsoleShell';
-import { USER_NAV_ITEMS } from '@/components/layout/userNav';
+import { ConsoleShell } from '@/components/layout/ConsoleShell';
+import {
+  findPage,
+  type NavPage,
+  USER_HOME_PAGE,
+  USER_PAGES,
+  type UserPage,
+} from '@/components/layout/consoleNav';
 import { lazyView, ViewErrorBoundary, ViewLoadingFallback } from '@/components/layout/ViewBoundary';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useConsoleSession } from '@/hooks/useConsoleSession';
 import { type UserSelectionState, useUserInventory } from '@/hooks/useUserInventory';
-import { formatUserHashRoute, getUserPageTitle, parseUserHashRoute } from '@/lib/userRouting';
+import { formatUserHashRoute, parseUserHashRoute } from '@/lib/userRouting';
 
 const BucketsView = lazyView(() =>
   import('@/views/user/BucketsView').then((m) => ({ default: m.BucketsView })),
@@ -34,7 +40,7 @@ const CredentialsView = lazyView(() =>
 );
 
 function UserConsoleApp() {
-  const [activePage, setActivePage] = React.useState<UserPage>('buckets');
+  const [activePage, setActivePage] = React.useState<UserPage>(USER_HOME_PAGE);
   const [quickOpen, setQuickOpen] = React.useState(false);
   const [selection, setSelection] = React.useState<UserSelectionState>({
     bucket: null,
@@ -81,7 +87,7 @@ function UserConsoleApp() {
   }, [phase]);
 
   const navigate = React.useCallback((nextPage: NavPage) => {
-    const page = nextPage as UserPage;
+    const page = findPage(USER_PAGES, nextPage)?.id ?? USER_HOME_PAGE;
     setActivePage(page);
     window.location.hash = formatUserHashRoute(page);
   }, []);
@@ -107,17 +113,14 @@ function UserConsoleApp() {
     );
   }
 
-  const pageTitle = getUserPageTitle(activePage);
-
   return (
     <>
       <ConsoleShell
         session={session}
         workspace="user"
-        navItems={USER_NAV_ITEMS}
-        homePage="buckets"
+        navItems={USER_PAGES}
+        homePage={USER_HOME_PAGE}
         activePage={activePage}
-        pageTitle={pageTitle}
         locale={sessionState.locale}
         onNavigate={navigate}
         onOpenCredentials={() => navigate('credentials')}

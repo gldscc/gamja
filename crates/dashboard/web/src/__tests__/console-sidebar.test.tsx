@@ -1,16 +1,15 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { ADMIN_NAV_ITEMS } from '@/components/layout/adminNav';
 import { ConsoleSidebar, type ConsoleSidebarProps } from '@/components/layout/ConsoleSidebar';
-import { USER_NAV_ITEMS } from '@/components/layout/userNav';
+import { ADMIN_PAGES, USER_PAGES } from '@/components/layout/consoleNav';
 import { ADMIN_SESSION } from './fixtures';
 
 function renderSidebar(overrides: Partial<ConsoleSidebarProps> = {}) {
   const props: ConsoleSidebarProps = {
     session: ADMIN_SESSION,
     workspace: 'admin',
-    navItems: ADMIN_NAV_ITEMS,
+    navItems: ADMIN_PAGES,
     homePage: 'overview',
     activePage: 'overview',
     locale: 'en',
@@ -48,7 +47,7 @@ describe('ConsoleSidebar', () => {
     renderSidebar({
       session: { ...ADMIN_SESSION, is_admin: false },
       workspace: 'user',
-      navItems: USER_NAV_ITEMS,
+      navItems: USER_PAGES,
       homePage: 'buckets',
       activePage: 'buckets',
     });

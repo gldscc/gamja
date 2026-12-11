@@ -12,7 +12,7 @@ import {
 import { t } from '@/lib/i18n';
 import type { Locale, Session } from '@/lib/types';
 import { cn } from '@/lib/utils';
-import type { NavItemDef, NavPage, WorkspaceKind } from './consoleNav';
+import { type NavItemDef, type NavPage, pageLabel, type WorkspaceKind } from './consoleNav';
 
 export interface ConsoleSidebarProps {
   session: Session;
@@ -90,9 +90,7 @@ export function ConsoleSidebar({
                   )}
                 >
                   <Icon className="h-4 w-4 shrink-0" />
-                  <span className="truncate">
-                    {item.labelKey ? t(item.labelKey, item.label, locale) : item.label}
-                  </span>
+                  <span className="truncate">{pageLabel(item, locale)}</span>
                 </button>
               </li>
             );

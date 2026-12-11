@@ -1,0 +1,210 @@
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
+import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
+import { ConsoleShell } from '@/components/layout/ConsoleShell';
+import {
+  ADMIN_HOME_PAGE,
+  ADMIN_PAGES,
+  findPage,
+  pageLabel,
+  pageSearchValue,
+  USER_HOME_PAGE,
+  USER_PAGES,
+} from '@/components/layout/consoleNav';
+import { formatAdminHashRoute, parseAdminHashRoute } from '@/lib/adminRouting';
+import { DICT, setLocale } from '@/lib/i18n';
+import type { Locale } from '@/lib/types';
+import { formatUserHashRoute, parseUserHashRoute } from '@/lib/userRouting';
+import { ADMIN_SESSION } from './fixtures';
+
+const LOCALES: readonly Locale[] = ['en', 'ko'];
+
+afterEach(() => {
+  setLocale('en');
+});
+
+describe('console page metadata (single declaration per page)', () => {
+  it('declares unique ids, labels and icons with translations in every locale', () => {
+    const all = [...ADMIN_PAGES, ...USER_PAGES];
+    expect(new Set(all.map((page) => page.id)).size).toBe(all.length);
+    expect(new Set(all.map((page) => page.labelKey)).size).toBe(all.length);
+    for (const page of all) {
+      expect(page.icon).toBeTruthy();
+      expect(page.keywords.trim()).not.toBe('');
+      for (const locale of LOCALES) {
+        const label = DICT[locale][page.labelKey];
+        expect(label, `${locale}:${page.labelKey}`).toBeTruthy();
+        expect(pageLabel(page, locale)).toBe(label);
+      }
+      expect(pageLabel(page, 'ko')).not.toBe(pageLabel(page, 'en'));
+    }
+    expect(ADMIN_HOME_PAGE).toBe(ADMIN_PAGES[0].id);
+    expect(USER_HOME_PAGE).toBe(USER_PAGES[0].id);
+  });
+
+  it('resolves membership only from the declared pages', () => {
+    expect(findPage(ADMIN_PAGES, 'topology')?.id).toBe('topology');
+    expect(findPage(ADMIN_PAGES, 'buckets')).toBeNull();
+    expect(findPage(USER_PAGES, 'buckets')?.id).toBe('buckets');
+    expect(findPage(USER_PAGES, 'overview')).toBeNull();
+    expect(findPage(USER_PAGES, 'block_volumes')).toBeNull();
+    expect(findPage(USER_PAGES, '')).toBeNull();
+  });
+
+  it('builds Quick Open search text from both locale labels and keywords', () => {
+    const volumes = findPage(USER_PAGES, 'volumes')!;
+    const value = pageSearchValue('user', volumes, 'ko');
+    expect(value).toContain('Block volumes');
+    expect(value).toContain('블록 볼륨');
+    expect(value).toContain('csi pvc');
+    expect(value.startsWith('user ')).toBe(true);
+  });
+});
+
+describe('hash routes derive page membership from metadata', () => {
+  it('round-trips every admin page through format and parse, including aliases', () => {
+    for (const { id } of ADMIN_PAGES) {
+      const hash = formatAdminHashRoute(id);
+      expect(hash).toBe(`#/admin/${id}`);
+      expect(parseAdminHashRoute(hash)).toBe(id);
+      expect(parseAdminHashRoute(`${hash}/`)).toBe(id);
+      expect(parseAdminHashRoute(`${hash.toUpperCase()}?tab=x`)).toBe(id);
+      expect(parseAdminHashRoute(`#/${id}`)).toBe(id);
+      expect(parseAdminHashRoute(`#${id}`)).toBe(id);
+    }
+  });
+
+  it('keeps admin boundary semantics for empty, unknown and user hashes', () => {
+    expect(parseAdminHashRoute('')).toBe(ADMIN_HOME_PAGE);
+    expect(parseAdminHashRoute('#/')).toBe(ADMIN_HOME_PAGE);
+    expect(parseAdminHashRoute('#/admin/unknown')).toBe(ADMIN_HOME_PAGE);
+    expect(parseAdminHashRoute('#/admin/buckets')).toBe(ADMIN_HOME_PAGE);
+    expect(parseAdminHashRoute('#/unknown')).toBeNull();
+    for (const { id } of USER_PAGES) {
+      expect(parseAdminHashRoute(formatUserHashRoute(id))).toBeNull();
+    }
+  });
+
+  it('round-trips every user page through format and parse, including aliases', () => {
+    for (const { id } of USER_PAGES) {
+      const hash = formatUserHashRoute(id);
+      expect(hash).toBe(`#/${id}`);
+      expect(parseUserHashRoute(hash)).toBe(id);
+      expect(parseUserHashRoute(`#/user/${id}/`)).toBe(id);
+      expect(parseUserHashRoute(`${hash.toUpperCase()}?q=1`)).toBe(id);
+    }
+  });
+
+  it('keeps user boundary semantics for home, account aliases and unknown hashes', () => {
+    expect(parseUserHashRoute('')).toBe(USER_HOME_PAGE);
+    expect(parseUserHashRoute('#/user')).toBe(USER_HOME_PAGE);
+    expect(parseUserHashRoute('#/user/')).toBe(USER_HOME_PAGE);
+    expect(parseUserHashRoute('#/account')).toBe('credentials');
+    expect(parseUserHashRoute('#/user/account')).toBe('credentials');
+    expect(parseUserHashRoute('#/user/unknown')).toBe(USER_HOME_PAGE);
+    expect(parseUserHashRoute('#/overview')).toBe(USER_HOME_PAGE);
+    expect(parseUserHashRoute('#/admin/topology')).toBe(USER_HOME_PAGE);
+  });
+});
+
+function renderShell(locale: Locale, workspace: 'admin' | 'user') {
+  const pages = workspace === 'admin' ? ADMIN_PAGES : USER_PAGES;
+  const activePage = pages[1].id;
+  const { container } = render(
+    <ConsoleShell
+      session={ADMIN_SESSION}
+      workspace={workspace}
+      navItems={pages}
+      homePage={pages[0].id}
+      activePage={activePage}
+      locale={locale}
+      onNavigate={vi.fn()}
+      onLocaleChange={vi.fn()}
+      onSignOut={vi.fn()}
+      onOpenQuickOpen={vi.fn()}
+    >
+      <div />
+    </ConsoleShell>,
+  );
+  return { container, pages, activePage };
+}
+
+describe('header, sidebar and Quick Open render the same localized label', () => {
+  for (const locale of LOCALES) {
+    for (const workspace of ['admin', 'user'] as const) {
+      it(`${workspace} shell in ${locale}`, () => {
+        const { container, pages } = renderShell(locale, workspace);
+        const header = container.querySelector('header')!;
+        const expectedTitle = pageLabel(pages[1], locale);
+        expect(within(header).getByRole('heading', { level: 1 })).toHaveTextContent(expectedTitle);
+
+        const nav = within(container.querySelector('aside')!).getByRole('navigation');
+        const navLabels = within(nav)
+          .getAllByRole('button')
+          .map((button) => button.textContent);
+        expect(navLabels).toEqual(pages.map((page) => pageLabel(page, locale)));
+        expect(within(nav).getByRole('button', { current: 'page' })).toHaveTextContent(expectedTitle);
+      });
+    }
+  }
+
+  it('renders admin Quick Open page commands in Korean and still matches English search', async () => {
+    setLocale('ko');
+    const user = userEvent.setup();
+    const onSelectNav = vi.fn();
+    render(
+      <AdminQuickOpenDialog
+        open
+        onOpenChange={vi.fn()}
+        nodes={[]}
+        tables={[]}
+        onSelectNav={onSelectNav}
+        onSelectNode={vi.fn()}
+        onSelectTable={vi.fn()}
+        onOpenDoctor={vi.fn()}
+        onRefresh={vi.fn()}
+      />,
+    );
+    const dialog = await screen.findByRole('dialog');
+    for (const page of ADMIN_PAGES) {
+      expect(within(dialog).getByText(pageLabel(page, 'ko'))).toBeInTheDocument();
+    }
+    expect(within(dialog).queryByText('Topology')).toBeNull();
+
+    await user.type(within(dialog).getByRole('combobox'), 'Topology');
+    await user.click(within(dialog).getByText('토폴로지'));
+    expect(onSelectNav).toHaveBeenCalledWith('topology');
+  });
+
+  it('renders user Quick Open page commands in both locales and matches keywords', async () => {
+    for (const locale of LOCALES) {
+      setLocale(locale);
+      const user = userEvent.setup();
+      const onSelectNav = vi.fn();
+      const { unmount } = render(
+        <UserQuickOpenDialog
+          open
+          onOpenChange={vi.fn()}
+          buckets={[]}
+          shares={[]}
+          repos={[]}
+          onSelectNav={onSelectNav}
+          onSelectBucket={vi.fn()}
+          onSelectShare={vi.fn()}
+          onSelectRepo={vi.fn()}
+        />,
+      );
+      const dialog = await screen.findByRole('dialog');
+      for (const page of USER_PAGES) {
+        expect(within(dialog).getByText(pageLabel(page, locale))).toBeInTheDocument();
+      }
+      await user.type(within(dialog).getByRole('combobox'), 'pvc');
+      const volumes = findPage(USER_PAGES, 'volumes')!;
+      await user.click(within(dialog).getByText(pageLabel(volumes, locale)));
+      expect(onSelectNav).toHaveBeenCalledWith('volumes');
+      unmount();
+    }
+  });
+});

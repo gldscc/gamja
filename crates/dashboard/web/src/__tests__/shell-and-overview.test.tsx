@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildHeatmapSlots } from '@/components/admin/TelemetryCharts';
 import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
 import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
-import { ADMIN_NAV_ITEMS } from '@/components/layout/adminNav';
+import { ADMIN_PAGES } from '@/components/layout/consoleNav';
 import { lazyView, ViewErrorBoundary } from '@/components/layout/ViewBoundary';
 import { ConsoleShell } from '@/components/layout/ConsoleShell';
 import { DetailSheet, type DetailTarget } from '@/components/shared/DetailSheet';
@@ -42,10 +42,9 @@ describe('ConsoleShell & QuickOpenDialog', () => {
       <ConsoleShell
         session={ADMIN_SESSION}
         workspace="admin"
-        navItems={ADMIN_NAV_ITEMS}
+        navItems={ADMIN_PAGES}
         homePage="overview"
         activePage="overview"
-        pageTitle="Overview"
         locale="en"
         onNavigate={vi.fn()}
         onWorkspaceChange={vi.fn()}
