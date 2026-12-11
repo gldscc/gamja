@@ -49,7 +49,6 @@ struct RegistrySnapshot {
 }
 
 /// Commit-time lookup over live bucket identity and the hydrated subscriber configuration.
-
 pub struct S3EventSubscriberLookupView {
     catalog: Weak<Catalog>,
     controller_enabled: bool,
@@ -73,6 +72,10 @@ impl S3EventSubscriberLookup for S3EventSubscriberLookupView {
                     config.dataset == dataset && !config.function_rules.is_empty()
                 });
         Ok(subscribed.then_some(bucket))
+    }
+
+    fn current_principal(&self) -> Option<String> {
+        contracts::shield::current_caller_principal()
     }
 }
 

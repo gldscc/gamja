@@ -291,7 +291,7 @@ pub trait S3EventSubscriberLookup: Send + Sync {
 
     /// Return the authenticated caller principal bound on the current thread, if any.
     fn current_principal(&self) -> Option<String> {
-        crate::shield::current_caller_principal()
+        None
     }
 }
 

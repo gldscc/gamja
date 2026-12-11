@@ -224,19 +224,34 @@ impl S3EventDispatcherRuntime {
         // CRITICAL: sample `safe_upper_bound()` BEFORE `snapshot()` so no in-flight commit with
         // `seq < safe_upper` can become visible after a cursor advances past it.
         let safe_upper = shard.s3_event_sequencer().safe_upper_bound();
-        let snap = shard.read_snapshot().snapshot()?;
-        if !snap.may_contain_prefix(S3_EVENT_KEY_PREFIX) {
-            return Ok(ShardDispatchReport::default());
-        }
+        let cursors = {
+            let snap = shard.read_snapshot().snapshot()?;
+            if !snap.may_contain_prefix(S3_EVENT_KEY_PREFIX) {
+                return Ok(ShardDispatchReport::default());
+            }
+            S3_EVENT_SUBSCRIBERS
+                .iter()
+                .map(|subscriber| {
+                    read_cursor(&snap, subscriber).map(|cursor| (*subscriber, cursor))
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
 
         let now_ms = self.clock.load().now_ms();
-        let mut advances = Vec::with_capacity(S3_EVENT_SUBSCRIBERS.len());
-        let mut updates = Vec::with_capacity(S3_EVENT_SUBSCRIBERS.len());
-        for subscriber in S3_EVENT_SUBSCRIBERS {
-            let cursor = read_cursor(&snap, subscriber)?;
-            let advance = self.advance_subscriber(&snap, cursor, safe_upper, now_ms, subscriber)?;
+        let mut advances = Vec::with_capacity(cursors.len());
+        let mut updates = Vec::with_capacity(cursors.len());
+        for (subscriber, cursor) in cursors {
+            // Subscriber I/O can outlive a Store generation. Keep only the bounded event batch
+            // so the old CoW root can be reclaimed while the subscriber is processing it.
+            let entries = {
+                let snap = shard.read_snapshot().snapshot()?;
+                let after = (cursor > 0).then(|| encode_s3_event_key(cursor));
+                scan_s3_events_bounded(&snap, after.as_deref(), S3_EVENT_DISPATCH_BATCH_MAX)?
+            };
+            let advance =
+                self.advance_subscriber(&entries, cursor, safe_upper, now_ms, subscriber)?;
             if advance.new_cursor > cursor {
-                updates.push((*subscriber, advance.new_cursor));
+                updates.push((subscriber, advance.new_cursor));
             }
             advances.push(advance);
         }
@@ -245,7 +260,10 @@ impl S3EventDispatcherRuntime {
             .map(|advance| advance.new_cursor)
             .min()
             .unwrap_or(0);
-        let (prune_keys, more_to_prune) = collect_prunable_keys(&snap, min_cursor)?;
+        let (prune_keys, more_to_prune) = {
+            let snap = shard.read_snapshot().snapshot()?;
+            collect_prunable_keys(&snap, min_cursor)?
+        };
         commit_cursors_and_prunes(shard, &updates, &prune_keys)?;
         let fn_adv = &advances[0];
         let rag_adv = &advances[1];
@@ -288,15 +306,12 @@ impl S3EventDispatcherRuntime {
 
     fn advance_subscriber(
         &self,
-        snap: &Snapshot,
+        entries: &[(Vec<u8>, Vec<u8>)],
         cursor: u64,
         safe_upper: u64,
         now_ms: u64,
         subscriber: &str,
     ) -> Result<SubscriberAdvance> {
-        let after_key = (cursor > 0).then(|| encode_s3_event_key(cursor));
-        let entries =
-            scan_s3_events_bounded(snap, after_key.as_deref(), S3_EVENT_DISPATCH_BATCH_MAX)?;
         let hit_batch_cap = entries.len() >= S3_EVENT_DISPATCH_BATCH_MAX;
         let mut adv = SubscriberAdvance {
             new_cursor: cursor,
@@ -306,7 +321,7 @@ impl S3EventDispatcherRuntime {
         };
         let mut processed_all = true;
 
-        for (key, value) in &entries {
+        for (key, value) in entries {
             let seq = decode_s3_event_key(key)
                 .ok_or_else(|| Error::corruption("invalid S3 object-event outbox key"))?;
             if seq >= safe_upper {
@@ -314,6 +329,11 @@ impl S3EventDispatcherRuntime {
                 break;
             }
             let event = decode_s3_object_event(value.as_slice())?;
+            if event.seq != seq {
+                return Err(Error::corruption(
+                    "S3 outbox record sequence differs from its key",
+                ));
+            }
             if now_ms.saturating_sub(event.at_ms) >= S3_EVENT_RETENTION_MS {
                 adv.expired += 1;
                 adv.new_cursor = seq;

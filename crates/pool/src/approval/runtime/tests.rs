@@ -737,6 +737,10 @@ impl contracts::s3_events::S3EventSubscriberLookup for S3ApprovalSubscriber {
     fn subscribed_bucket_name(&self, dataset: DatasetId) -> Result<Option<Arc<str>>> {
         Ok((dataset == self.0).then(|| Arc::from("approval-replay")))
     }
+
+    fn current_principal(&self) -> Option<String> {
+        contracts::shield::current_caller_principal()
+    }
 }
 
 #[test]

@@ -61,24 +61,19 @@ impl S3EventOutboxState {
 
 fn recover_next_sequence(store: &volume::Store) -> Result<u64> {
     let snapshot = store.snapshot()?;
-    let mut max_seq = 0u64;
-    let mut after = None;
-    loop {
-        let page = snapshot.scan_prefix(
-            S3_EVENT_KEY_PREFIX,
-            after.as_deref(),
-            volume::tree::MAX_SCAN,
-        )?;
-        let Some((key, _)) = page.entries.last() else {
-            break;
-        };
-        max_seq = decode_s3_event_key(key)
-            .ok_or_else(|| Error::corruption("invalid S3 object-event outbox key"))?;
-        if page.entries.len() < volume::tree::MAX_SCAN {
-            break;
-        }
-        after = Some(key.clone());
-    }
+    // Sequence keys have a fixed-width decimal suffix, so a reverse seek reads the maximum.
+    let newest = snapshot.scan_prefix_bounded(
+        S3_EVENT_KEY_PREFIX,
+        None,
+        std::ops::Bound::Unbounded,
+        true,
+        1,
+    )?;
+    let mut max_seq = match newest.entries.first() {
+        Some((key, _)) => decode_s3_event_key(key)
+            .ok_or_else(|| Error::corruption("invalid S3 object-event outbox key"))?,
+        None => 0,
+    };
     for entry in snapshot.scan_prefix_iter(S3_EVENT_CURSOR_PREFIX, 64) {
         let (_, val) = entry?;
         max_seq = max_seq.max(decode_s3_event_cursor_value(val.as_slice())?);
