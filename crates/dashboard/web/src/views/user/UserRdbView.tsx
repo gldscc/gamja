@@ -30,11 +30,21 @@ export interface UserRdbViewProps {
 
 type RdbTab = 'grid' | 'sql';
 
+interface ConnectedTarget {
+  resource_arn: string;
+  secret_arn: string;
+}
+
+function targetCacheKey(target: ConnectedTarget | null): string {
+  return target ? `${target.resource_arn}\0${target.secret_arn}` : '';
+}
+
 export function UserRdbView({ csrfToken }: UserRdbViewProps) {
   const [resourceArn, setResourceArn] = React.useState(
     'arn:gamja:rdb:us-east-1:root:cluster:default',
   );
   const [secretArn, setSecretArn] = React.useState('');
+  const [connectedTarget, setConnectedTarget] = React.useState<ConnectedTarget | null>(null);
   const [activeTab, setActiveTab] = React.useState<RdbTab>('grid');
 
   const [containers, setContainers] = React.useState<DataSourceContainer[]>([]);
@@ -42,7 +52,7 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
   const [treeError, setTreeError] = React.useState<Error | null>(null);
 
   const [expandedDatabases, setExpandedDatabases] = React.useState<Record<string, boolean>>({});
-  const [collectionsByDb, setCollectionsByDb] = React.useState<
+  const [collectionsByTargetDb, setCollectionsByTargetDb] = React.useState<
     Record<string, DataSourceCollection[]>
   >({});
   const [loadingDb, setLoadingDb] = React.useState<string | null>(null);
@@ -66,64 +76,112 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
   const treeReq = useLatestRequest();
   const gridReq = useLatestRequest();
   const sqlReq = useLatestRequest();
+  const targetSessionRef = React.useRef(0);
+
+  const activeTargetKey = targetCacheKey(connectedTarget);
+  const collectionsByDb = React.useMemo(() => {
+    if (!activeTargetKey) return {};
+    const prefix = `${activeTargetKey}\0`;
+    const scoped: Record<string, DataSourceCollection[]> = {};
+    for (const [key, list] of Object.entries(collectionsByTargetDb)) {
+      if (key.startsWith(prefix)) {
+        scoped[key.slice(prefix.length)] = list;
+      }
+    }
+    return scoped;
+  }, [activeTargetKey, collectionsByTargetDb]);
 
   const loadContainers = React.useCallback(async () => {
     const resArn = resourceArn.trim();
     const secArn = secretArn.trim();
     if (!resArn || !secArn) return;
+
+    // Invalidate all in-flight requests and clear previous target state before connecting.
+    targetSessionRef.current += 1;
+    const session = targetSessionRef.current;
     const token = treeReq.begin();
+    gridReq.invalidate();
+    sqlReq.invalidate();
+
+    setConnectedTarget(null);
+    setContainers([]);
+    setExpandedDatabases({});
+    setCollectionsByTargetDb({});
+    setLoadingDb(null);
+    setSelectedDb('postgres');
+    setSelectedCollection(null);
+    setSchema(null);
+    setPage(null);
+    setPageNumber(1);
+    setGridLoading(false);
+    setGridError(null);
+    setSqlRunning(false);
+    setSqlResult(null);
+    setSqlError(null);
     setTreeLoading(true);
     setTreeError(null);
+
     try {
       const list = await listRdbContainers(
         { resource_arn: resArn, secret_arn: secArn },
         csrfToken,
       );
-      if (!treeReq.isCurrent(token)) return;
+      if (!treeReq.isCurrent(token) || targetSessionRef.current !== session) return;
+      setConnectedTarget({ resource_arn: resArn, secret_arn: secArn });
       setContainers(list);
       const firstDb = list.find((c) => c.kind === 'database');
-      if (firstDb) {
-        setSelectedDb(firstDb.id);
-      }
+      setSelectedDb(firstDb ? firstDb.id : 'postgres');
     } catch (err) {
-      if (!treeReq.isCurrent(token)) return;
+      if (!treeReq.isCurrent(token) || targetSessionRef.current !== session) return;
       setTreeError(err instanceof Error ? err : new Error(String(err)));
     } finally {
-      if (treeReq.isCurrent(token)) {
+      if (treeReq.isCurrent(token) && targetSessionRef.current === session) {
         setTreeLoading(false);
       }
     }
-  }, [csrfToken, resourceArn, secretArn, treeReq]);
+  }, [csrfToken, gridReq, resourceArn, secretArn, sqlReq, treeReq]);
 
   const handleToggleDatabase = React.useCallback(
     async (database: string) => {
+      if (!connectedTarget) return;
+      const target = connectedTarget;
+      const cacheKey = `${targetCacheKey(target)}\0${database}`;
       const nextOpen = !expandedDatabases[database];
       setExpandedDatabases((prev) => ({ ...prev, [database]: nextOpen }));
       setSelectedDb(database);
-      if (!nextOpen || collectionsByDb[database]) return;
+      if (!nextOpen || collectionsByTargetDb[cacheKey]) return;
+
+      const session = targetSessionRef.current;
       setLoadingDb(database);
       setTreeError(null);
       try {
         const list = await listRdbCollections(
           {
-            resource_arn: resourceArn.trim(),
-            secret_arn: secretArn.trim(),
+            resource_arn: target.resource_arn,
+            secret_arn: target.secret_arn,
             database,
           },
           csrfToken,
         );
-        setCollectionsByDb((prev) => ({ ...prev, [database]: list }));
+        if (targetSessionRef.current !== session) return;
+        setCollectionsByTargetDb((prev) => ({ ...prev, [cacheKey]: list }));
       } catch (err) {
+        if (targetSessionRef.current !== session) return;
         setTreeError(err instanceof Error ? err : new Error(String(err)));
       } finally {
-        setLoadingDb((cur) => (cur === database ? null : cur));
+        if (targetSessionRef.current === session) {
+          setLoadingDb((cur) => (cur === database ? null : cur));
+        }
       }
     },
-    [collectionsByDb, csrfToken, expandedDatabases, resourceArn, secretArn],
+    [collectionsByTargetDb, connectedTarget, csrfToken, expandedDatabases],
   );
 
   const loadTable = React.useCallback(
     async (collection: DataSourceCollection, cursor: string | null, limit: number, nextPageNum: number) => {
+      if (!connectedTarget) return;
+      const target = connectedTarget;
+      const session = targetSessionRef.current;
       const boundedLimit = Math.min(Math.max(1, limit), RDB_MAX_PAGE_LIMIT);
       const token = gridReq.begin();
       setGridLoading(true);
@@ -131,15 +189,15 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
       try {
         const described = await describeRdbTable(
           {
-            resource_arn: resourceArn.trim(),
-            secret_arn: secretArn.trim(),
+            resource_arn: target.resource_arn,
+            secret_arn: target.secret_arn,
             database: collection.container_id,
             schema: collection.namespace,
             table: collection.name,
           },
           csrfToken,
         );
-        if (!gridReq.isCurrent(token)) return;
+        if (!gridReq.isCurrent(token) || targetSessionRef.current !== session) return;
         setSchema(described);
         if (!described.paging_supported) {
           setPage(null);
@@ -148,8 +206,8 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
         }
         const paged = await pageRdbTable(
           {
-            resource_arn: resourceArn.trim(),
-            secret_arn: secretArn.trim(),
+            resource_arn: target.resource_arn,
+            secret_arn: target.secret_arn,
             database: collection.container_id,
             schema: collection.namespace,
             table: collection.name,
@@ -158,19 +216,19 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
           },
           csrfToken,
         );
-        if (!gridReq.isCurrent(token)) return;
+        if (!gridReq.isCurrent(token) || targetSessionRef.current !== session) return;
         setPage(paged);
         setPageNumber(nextPageNum);
       } catch (err) {
-        if (!gridReq.isCurrent(token)) return;
+        if (!gridReq.isCurrent(token) || targetSessionRef.current !== session) return;
         setGridError(err instanceof Error ? err : new Error(String(err)));
       } finally {
-        if (gridReq.isCurrent(token)) {
+        if (gridReq.isCurrent(token) && targetSessionRef.current === session) {
           setGridLoading(false);
         }
       }
     },
-    [csrfToken, gridReq, resourceArn, secretArn],
+    [connectedTarget, csrfToken, gridReq],
   );
 
   const handleSelectCollection = React.useCallback(
@@ -184,34 +242,37 @@ export function UserRdbView({ csrfToken }: UserRdbViewProps) {
   );
 
   const handleRunSql = React.useCallback(async () => {
-    const resArn = resourceArn.trim();
-    const secArn = secretArn.trim();
-    if (!resArn || !secArn || !sql.trim()) return;
+    const target = connectedTarget ?? {
+      resource_arn: resourceArn.trim(),
+      secret_arn: secretArn.trim(),
+    };
+    if (!target.resource_arn || !target.secret_arn || !sql.trim()) return;
+    const session = targetSessionRef.current;
     const token = sqlReq.begin();
     setSqlRunning(true);
     setSqlError(null);
     try {
       const res = await runRdbSqlQuery(
         {
-          resource_arn: resArn,
-          secret_arn: secArn,
+          resource_arn: target.resource_arn,
+          secret_arn: target.secret_arn,
           database: selectedDb,
           sql,
         },
         csrfToken,
       );
-      if (!sqlReq.isCurrent(token)) return;
+      if (!sqlReq.isCurrent(token) || targetSessionRef.current !== session) return;
       setSqlResult(res);
     } catch (err) {
-      if (!sqlReq.isCurrent(token)) return;
+      if (!sqlReq.isCurrent(token) || targetSessionRef.current !== session) return;
       setSqlResult(null);
       setSqlError(err instanceof Error ? err : new Error(String(err)));
     } finally {
-      if (sqlReq.isCurrent(token)) {
+      if (sqlReq.isCurrent(token) && targetSessionRef.current === session) {
         setSqlRunning(false);
       }
     }
-  }, [csrfToken, resourceArn, secretArn, selectedDb, sql, sqlReq]);
+  }, [connectedTarget, csrfToken, resourceArn, secretArn, selectedDb, sql, sqlReq]);
 
   return (
     <div className="space-y-4">

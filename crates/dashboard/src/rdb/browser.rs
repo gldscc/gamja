@@ -8,39 +8,27 @@ use super::{
         AwsField, DataApiBeginTxRequest, DataApiExecuteRequest, DataApiResultCap,
         DataApiRollbackTxRequest, DataApiSqlParameter, RdsDataApiTransport,
     },
-    sql::{build_keyset_predicate, decode_cursor, encode_cursor, quote_ident},
+    sql::{
+        attach_rollback_failure, build_keyset_predicate, decode_cursor, encode_cursor,
+        format_rollback_failure, quote_ident, resolve_key_columns, type_hint_for_sql_type,
+        typed_param_expr, validate_unique_item_key,
+    },
 };
 use crate::data_source::{
     Collection, CollectionSchema, Container, DataSource, DataSourceError, FieldSpec, ItemKey,
     PageRequest, PageResult, Value,
 };
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
-/// Column metadata returned by [`RdbBrowser::run_sql_readonly`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RdbSqlRunnerColumn {
-    pub name: String,
-    pub data_type: String,
-    pub nullable: bool,
-}
+pub use super::{RdbSqlRunnerColumn, RdbSqlRunnerResult};
 
-/// Bounded result returned by [`RdbBrowser::run_sql_readonly`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RdbSqlRunnerResult {
-    pub columns: Vec<RdbSqlRunnerColumn>,
-    pub rows: Vec<Vec<Value>>,
-    pub row_count: usize,
-    pub truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub truncation_notice: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub request_id: Option<String>,
-}
+const ROLLBACK_MAX_ATTEMPTS: usize = 3;
+const ROLLBACK_RETRY_BACKOFF: Duration = Duration::from_millis(10);
 
 /// Console RDB browser over the `gw-rdb` Data API.
 pub struct RdbBrowser {
@@ -100,19 +88,10 @@ impl RdbBrowser {
             .execute_readonly_in_tx(&tx_id, &db, &sch, trimmed)
             .await;
 
-        let rollback_result = self
-            .transport
-            .rollback_transaction(&DataApiRollbackTxRequest {
-                resource_arn: self.target.resource_arn.clone(),
-                secret_arn: Some(self.target.secret_arn.clone()),
-                transaction_id: tx_id,
-            })
-            .await;
+        let rollback_result = self.rollback_tx_reliable(&tx_id).await;
 
-        match exec_result {
-            Ok(resp) => {
-                // Always verify rollback completed cleanly when the query succeeded.
-                let _ = rollback_result;
+        match (exec_result, rollback_result) {
+            (Ok(resp), Ok(())) => {
                 let columns = resp
                     .column_metadata
                     .unwrap_or_default()
@@ -145,10 +124,58 @@ impl RdbBrowser {
                     request_id: resp.request_id,
                 })
             }
-            Err(err) => {
-                let _ = rollback_result;
-                Err(err)
+            (Ok(_), Err(rb_err)) => Err(format_rollback_failure(rb_err)),
+            (Err(exec_err), Ok(())) => Err(exec_err),
+            (Err(exec_err), Err(rb_err)) => Err(attach_rollback_failure(exec_err, rb_err)),
+        }
+    }
+
+    async fn rollback_tx_reliable(&self, tx_id: &str) -> Result<(), DataSourceError> {
+        let req = DataApiRollbackTxRequest {
+            resource_arn: self.target.resource_arn.clone(),
+            secret_arn: Some(self.target.secret_arn.clone()),
+            transaction_id: tx_id.to_owned(),
+        };
+        let mut last_err = None;
+        for attempt in 0..ROLLBACK_MAX_ATTEMPTS {
+            match self.transport.rollback_transaction(&req).await {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    let retryable = matches!(
+                        err,
+                        DataSourceError::Backend { .. } | DataSourceError::Timeout { .. }
+                    );
+                    last_err = Some(err);
+                    if !retryable || attempt + 1 == ROLLBACK_MAX_ATTEMPTS {
+                        break;
+                    }
+                    tokio::time::sleep(ROLLBACK_RETRY_BACKOFF).await;
+                }
             }
+        }
+        Err(last_err.unwrap_or_else(|| DataSourceError::Backend {
+            message: "read-only transaction rollback failed".into(),
+            request_id: None,
+        }))
+    }
+
+    fn query_request(
+        &self,
+        database: &str,
+        schema: &str,
+        sql: String,
+        parameters: Vec<DataApiSqlParameter>,
+    ) -> DataApiExecuteRequest {
+        DataApiExecuteRequest {
+            resource_arn: self.target.resource_arn.clone(),
+            secret_arn: self.target.secret_arn.clone(),
+            sql,
+            database: Some(database.to_owned()),
+            schema: Some(schema.to_owned()),
+            parameters,
+            transaction_id: None,
+            include_result_metadata: true,
+            result_cap: None,
         }
     }
 
@@ -159,50 +186,33 @@ impl RdbBrowser {
         schema: &str,
         sql: &str,
     ) -> Result<super::client::DataApiExecuteResponse, DataSourceError> {
-        self.transport
-            .execute_statement(&DataApiExecuteRequest {
-                resource_arn: self.target.resource_arn.clone(),
-                secret_arn: self.target.secret_arn.clone(),
-                sql: "SET TRANSACTION READ ONLY".to_owned(),
-                database: Some(database.to_owned()),
-                schema: Some(schema.to_owned()),
-                parameters: Vec::new(),
-                transaction_id: Some(tx_id.to_owned()),
-                include_result_metadata: false,
-                result_cap: None,
-            })
-            .await?;
+        let mut set_ro = self.query_request(
+            database,
+            schema,
+            "SET TRANSACTION READ ONLY".to_owned(),
+            Vec::new(),
+        );
+        set_ro.transaction_id = Some(tx_id.to_owned());
+        set_ro.include_result_metadata = false;
+        self.transport.execute_statement(&set_ro).await?;
 
-        self.transport
-            .execute_statement(&DataApiExecuteRequest {
-                resource_arn: self.target.resource_arn.clone(),
-                secret_arn: self.target.secret_arn.clone(),
-                sql: format!("SET LOCAL statement_timeout = '{SQL_RUNNER_TIMEOUT_SECS}s'"),
-                database: Some(database.to_owned()),
-                schema: Some(schema.to_owned()),
-                parameters: Vec::new(),
-                transaction_id: Some(tx_id.to_owned()),
-                include_result_metadata: false,
-                result_cap: None,
-            })
-            .await?;
+        let mut set_timeout = self.query_request(
+            database,
+            schema,
+            format!("SET LOCAL statement_timeout = '{SQL_RUNNER_TIMEOUT_SECS}s'"),
+            Vec::new(),
+        );
+        set_timeout.transaction_id = Some(tx_id.to_owned());
+        set_timeout.include_result_metadata = false;
+        self.transport.execute_statement(&set_timeout).await?;
 
-        self.transport
-            .execute_statement(&DataApiExecuteRequest {
-                resource_arn: self.target.resource_arn.clone(),
-                secret_arn: self.target.secret_arn.clone(),
-                sql: sql.to_owned(),
-                database: Some(database.to_owned()),
-                schema: Some(schema.to_owned()),
-                parameters: Vec::new(),
-                transaction_id: Some(tx_id.to_owned()),
-                include_result_metadata: true,
-                result_cap: Some(DataApiResultCap {
-                    max_rows: Some(SQL_RUNNER_MAX_ROWS),
-                    max_bytes: Some(SQL_RUNNER_MAX_BYTES),
-                }),
-            })
-            .await
+        let mut stmt = self.query_request(database, schema, sql.to_owned(), Vec::new());
+        stmt.transaction_id = Some(tx_id.to_owned());
+        stmt.result_cap = Some(DataApiResultCap {
+            max_rows: Some(SQL_RUNNER_MAX_ROWS),
+            max_bytes: Some(SQL_RUNNER_MAX_BYTES),
+        });
+        self.transport.execute_statement(&stmt).await
     }
 
     async fn execute_catalog_query(
@@ -211,20 +221,8 @@ impl RdbBrowser {
         sql: &str,
         parameters: Vec<DataApiSqlParameter>,
     ) -> Result<Vec<Vec<Value>>, DataSourceError> {
-        let resp = self
-            .transport
-            .execute_statement(&DataApiExecuteRequest {
-                resource_arn: self.target.resource_arn.clone(),
-                secret_arn: self.target.secret_arn.clone(),
-                sql: sql.to_owned(),
-                database: Some(database.to_owned()),
-                schema: Some(self.target.schema.clone()),
-                parameters,
-                transaction_id: None,
-                include_result_metadata: true,
-                result_cap: None,
-            })
-            .await?;
+        let req = self.query_request(database, &self.target.schema, sql.to_owned(), parameters);
+        let resp = self.transport.execute_statement(&req).await?;
         Ok(resp
             .records
             .unwrap_or_default()
@@ -452,18 +450,19 @@ impl DataSource for RdbBrowser {
             .collect::<Result<Vec<_>, DataSourceError>>()?
             .join(", ");
 
+        let pk_cols = resolve_key_columns(&schema)?;
         let mut parameters = Vec::new();
         let where_clause = if let Some(raw_cursor) = req.cursor.as_deref().filter(|s| !s.is_empty())
         {
-            let cursor_vals = decode_cursor(raw_cursor, schema.key_fields.len())?;
-            for (i, val) in cursor_vals.iter().enumerate() {
+            let cursor_vals = decode_cursor(raw_cursor, pk_cols.len())?;
+            for (i, (val, (_, data_type))) in cursor_vals.iter().zip(pk_cols.iter()).enumerate() {
                 parameters.push(DataApiSqlParameter {
                     name: format!("pk{i}"),
                     value: AwsField::from_value(val)?,
-                    type_hint: None,
+                    type_hint: type_hint_for_sql_type(data_type),
                 });
             }
-            build_keyset_predicate(&schema.key_fields)?
+            build_keyset_predicate(&pk_cols)?
         } else {
             String::new()
         };
@@ -473,20 +472,9 @@ impl DataSource for RdbBrowser {
             "SELECT {select_cols} FROM {quoted_table}{where_clause} ORDER BY {order_by} LIMIT {fetch_limit}"
         );
 
-        let resp = self
-            .transport
-            .execute_statement(&DataApiExecuteRequest {
-                resource_arn: self.target.resource_arn.clone(),
-                secret_arn: self.target.secret_arn.clone(),
-                sql,
-                database: Some(req.collection.container_id.clone()),
-                schema: Some(schema_name.to_owned()),
-                parameters,
-                transaction_id: None,
-                include_result_metadata: true,
-                result_cap: None,
-            })
-            .await?;
+        let exec_req =
+            self.query_request(&req.collection.container_id, schema_name, sql, parameters);
+        let resp = self.transport.execute_statement(&exec_req).await?;
 
         let mut rows: Vec<Vec<Value>> = resp
             .records
@@ -566,19 +554,20 @@ impl DataSource for RdbBrowser {
             .collect::<Result<Vec<_>, _>>()?
             .join(", ");
 
-        let mut predicates = Vec::with_capacity(key.values.len());
-        let mut parameters = Vec::with_capacity(key.values.len());
-        for (i, (col, val)) in key.values.iter().enumerate() {
-            if !schema.fields.iter().any(|f| f.name == *col) {
-                return Err(DataSourceError::InvalidArgument(format!(
-                    "unknown key column '{col}'"
-                )));
-            }
-            predicates.push(format!("{} = :k{i}", quote_ident(col)?));
+        let validated_key = validate_unique_item_key(&schema, key)?;
+        let mut predicates = Vec::with_capacity(validated_key.len());
+        let mut parameters = Vec::with_capacity(validated_key.len());
+        for (i, (col, data_type, val)) in validated_key.into_iter().enumerate() {
+            let param_name = format!("k{i}");
+            predicates.push(format!(
+                "{} = {}",
+                quote_ident(col)?,
+                typed_param_expr(&param_name, data_type)
+            ));
             parameters.push(DataApiSqlParameter {
-                name: format!("k{i}"),
+                name: param_name,
                 value: AwsField::from_value(val)?,
-                type_hint: None,
+                type_hint: type_hint_for_sql_type(data_type),
             });
         }
 
@@ -586,20 +575,8 @@ impl DataSource for RdbBrowser {
             "SELECT {select_cols} FROM {quoted_table} WHERE {} LIMIT 1",
             predicates.join(" AND ")
         );
-        let resp = self
-            .transport
-            .execute_statement(&DataApiExecuteRequest {
-                resource_arn: self.target.resource_arn.clone(),
-                secret_arn: self.target.secret_arn.clone(),
-                sql,
-                database: Some(collection.container_id.clone()),
-                schema: Some(schema_name.to_owned()),
-                parameters,
-                transaction_id: None,
-                include_result_metadata: true,
-                result_cap: None,
-            })
-            .await?;
+        let exec_req = self.query_request(&collection.container_id, schema_name, sql, parameters);
+        let resp = self.transport.execute_statement(&exec_req).await?;
 
         Ok(resp
             .records

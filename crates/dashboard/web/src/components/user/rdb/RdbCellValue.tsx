@@ -7,6 +7,7 @@ export function formatCellValue(cell: DataSourceValue): string {
     case 'bool':
       return cell.value ? 'true' : 'false';
     case 'int':
+      return cell.value;
     case 'float':
       return String(cell.value);
     case 'string':
@@ -27,7 +28,10 @@ export function RdbCellValue({ value }: { value: DataSourceValue }) {
   if (value.type === 'bool') {
     return <span className="font-code text-xs text-ink">{value.value ? 'true' : 'false'}</span>;
   }
-  if (value.type === 'int' || value.type === 'float') {
+  if (value.type === 'int') {
+    return <span className="font-code text-xs tabular-nums text-ink">{value.value}</span>;
+  }
+  if (value.type === 'float') {
     return <span className="font-code text-xs tabular-nums text-ink">{String(value.value)}</span>;
   }
   return <span className="font-code text-xs text-ink break-all">{formatCellValue(value)}</span>;

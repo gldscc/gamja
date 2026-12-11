@@ -33,7 +33,9 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "rdb", "sqs", "table", "control"] }
+dashboard = { path = "../../crates/dashboard" }
 gamja-agent = { path = "../agent" }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 pool = { path = "../../crates/pool" }

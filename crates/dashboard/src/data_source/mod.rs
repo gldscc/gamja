@@ -16,12 +16,47 @@ pub const MAX_PAGE_LIMIT: u32 = 200;
 pub enum Value {
     Null,
     Bool(bool),
-    Int(i64),
+    Int(#[serde(with = "i64_wire")] i64),
     Float(f64),
     String(String),
     Bytes(Vec<u8>),
     Array(Vec<Value>),
     Json(serde_json::Value),
+}
+
+mod i64_wire {
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S>(value: &i64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<i64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct I64StringVisitor;
+
+        impl de::Visitor<'_> for I64StringVisitor {
+            type Value = i64;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a base-10 64-bit integer string")
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                v.parse::<i64>().map_err(de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_str(I64StringVisitor)
+    }
 }
 
 impl Value {

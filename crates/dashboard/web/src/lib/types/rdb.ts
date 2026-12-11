@@ -2,7 +2,7 @@
 export type DataSourceValue =
   | { type: 'null' }
   | { type: 'bool'; value: boolean }
-  | { type: 'int'; value: number }
+  | { type: 'int'; value: string }
   | { type: 'float'; value: number }
   | { type: 'string'; value: string }
   | { type: 'bytes'; value: number[] }

@@ -1967,10 +1967,12 @@ dependencies = [
 name = "gamja-gw-rdb"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "auth",
  "base64 0.22.1",
  "bytes",
  "contracts",
+ "dashboard",
  "gamja-agent",
  "gateway-kit",
  "getrandom 0.4.3",

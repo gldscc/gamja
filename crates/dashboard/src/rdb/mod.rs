@@ -9,7 +9,7 @@ mod sql;
 #[cfg(test)]
 mod tests;
 
-pub use browser::{RdbBrowser, RdbSqlRunnerColumn, RdbSqlRunnerResult};
+pub use browser::RdbBrowser;
 pub use client::{
     AwsArrayValue, AwsField, DataApiBatchExecuteRequest, DataApiBatchExecuteResponse,
     DataApiBeginTxRequest, DataApiBeginTxResponse, DataApiColumnMetadata, DataApiExecuteRequest,
@@ -17,8 +17,30 @@ pub use client::{
     DataApiSqlParameter, HttpRdsDataApiClient, HttpRdsDataApiConfig, RdsDataApiTransport,
 };
 
+use crate::data_source::Value;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
+
+/// Column metadata returned by [`RdbBrowser::run_sql_readonly`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdbSqlRunnerColumn {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+}
+
+/// Bounded result returned by [`RdbBrowser::run_sql_readonly`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RdbSqlRunnerResult {
+    pub columns: Vec<RdbSqlRunnerColumn>,
+    pub rows: Vec<Vec<Value>>,
+    pub row_count: usize,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation_notice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
 
 /// Hard-cut notice shown when a table has no primary key (no `ctid` paging).
 pub const NO_PRIMARY_KEY_NOTICE: &str = "no primary key: use the SQL runner";
