@@ -40,7 +40,8 @@ export function BranchPanel({
   refreshSignal = 0,
 }: BranchPanelProps) {
   const {
-    branches,
+    branchResource,
+    metadataReady,
     busy,
     diffEntries,
     diffLoading,
@@ -64,20 +65,31 @@ export function BranchPanel({
   const mergeReq = useLatestRequest();
   const [deleteTarget, setDeleteTarget] = React.useState<BranchRef | null>(null);
 
+  const branches = branchResource.data ?? [];
   const filtered = React.useMemo(
-    () => branches.filter((b) => scopeFilter === 'all' || b.scope.kind === scopeFilter),
-    [branches, scopeFilter],
+    () => branchResource.data?.filter((b) => scopeFilter === 'all' || b.scope.kind === scopeFilter) ?? [],
+    [branchResource.data, scopeFilter],
   );
 
-  function closeMerge() {
+  const closeMerge = React.useCallback(() => {
     mergeReq.invalidate();
     setMergeSource(null);
     setMergeConflictReport(null);
-  }
+  }, [mergeReq]);
+
+  // A failed refresh must expose the retry notice, even if a metadata-dependent
+  // dialog was already open when the refresh started.
+  React.useEffect(() => {
+    if (branchResource.status !== 'error') return;
+    setCreateOpen(false);
+    setDiffSource(null);
+    closeMerge();
+    setDeleteTarget(null);
+  }, [branchResource.status, closeMerge]);
 
   async function handleMerge(event: React.FormEvent) {
     event.preventDefault();
-    if (!mergeSource || busy) return;
+    if (!mergeSource || busy || !metadataReady) return;
     const token = mergeReq.begin();
     setMergeConflictReport(null);
     const outcome = await mergeBranch(mergeSource.branch_id, mergeTarget, mergeStrategy);
@@ -87,7 +99,7 @@ export function BranchPanel({
   }
 
   async function handleDelete() {
-    if (!deleteTarget) return;
+    if (!deleteTarget || !metadataReady) return;
     const ok = await deleteBranch(deleteTarget.branch_id);
     if (ok) setDeleteTarget(null);
   }
@@ -118,7 +130,13 @@ export function BranchPanel({
               <SelectItem value="namespace">{t('branches.scope_namespace')}</SelectItem>
             </SelectContent>
           </Select>
-          <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)} icon={Plus}>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={!metadataReady}
+            onClick={() => setCreateOpen(true)}
+            icon={Plus}
+          >
             {t('branches.new')}
           </Button>
         </div>
@@ -126,6 +144,8 @@ export function BranchPanel({
 
       <BranchListTable
         branches={filtered}
+        resource={branchResource}
+        metadataReady={metadataReady}
         page={page}
         pageSize={pageSize}
         onPageChange={setPage}
@@ -150,7 +170,7 @@ export function BranchPanel({
         onOpenChange={setCreateOpen}
         defaultScopeKind={defaultScopeKind}
         branches={branches}
-        busy={busy}
+        busy={busy || !metadataReady}
         onSubmit={createBranch}
       />
 
@@ -161,6 +181,7 @@ export function BranchPanel({
         entries={diffEntries}
         loading={diffLoading}
         onTargetChange={(val) => {
+          if (!metadataReady) return;
           setDiffTarget(val);
           if (diffSource) void runDiff(diffSource.branch_id, val);
         }}
@@ -172,7 +193,7 @@ export function BranchPanel({
         target={mergeTarget}
         strategy={mergeStrategy}
         branches={branches}
-        busy={busy}
+        busy={busy || !metadataReady}
         conflictReport={mergeConflictReport}
         onTargetChange={(target) => {
           setMergeConflictReport(null);
@@ -193,7 +214,11 @@ export function BranchPanel({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t('op.cancel')}</AlertDialogCancel>
-            <AlertDialogAction variant="danger" onClick={() => void handleDelete()}>
+            <AlertDialogAction
+              variant="danger"
+              disabled={busy || !metadataReady}
+              onClick={() => void handleDelete()}
+            >
               {t('branches.delete')}
             </AlertDialogAction>
           </AlertDialogFooter>

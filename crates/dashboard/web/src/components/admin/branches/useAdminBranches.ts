@@ -3,6 +3,7 @@ import * as React from 'react';
 import { parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { useToast } from '@/components/shared/notifications';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import {
   ApiError,
   createAdminBranch,
@@ -13,7 +14,6 @@ import {
 } from '@/lib/api';
 import type {
   BranchDiffEntry,
-  BranchRef,
   BranchScopeKind,
   MergeReport,
   MergeStrategy,
@@ -34,28 +34,17 @@ type MergeOutcome =
 
 export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
   const { toast } = useToast();
-  const [branches, setBranches] = React.useState<BranchRef[]>([]);
+  const branchResource = useResource(listAdminBranches, [refreshSignal]);
+  const { reload: loadBranches } = branchResource;
+  const metadataReady = branchResource.status === 'ready' && !branchResource.refreshing;
   const [busy, setBusy] = React.useState(false);
   const [diffEntries, setDiffEntries] = React.useState<BranchDiffEntry[]>([]);
   const [diffLoading, setDiffLoading] = React.useState(false);
-  const branchesReq = useLatestRequest();
   const diffReq = useLatestRequest();
-
-  const loadBranches = React.useCallback(async () => {
-    await branchesReq.run(
-      () => listAdminBranches(),
-      (list) => setBranches(list),
-      () => setBranches([]),
-    );
-  }, [branchesReq]);
-
-  React.useEffect(() => {
-    void loadBranches();
-  }, [loadBranches, refreshSignal]);
 
   const createBranch = React.useCallback(
     async (input: CreateBranchInput): Promise<boolean> => {
-      if (!input.branchId.trim() || !input.scopeTarget.trim() || busy) return false;
+      if (!input.branchId.trim() || !input.scopeTarget.trim() || busy || !metadataReady) return false;
       setBusy(true);
       try {
         const asOfMs = parseAsOfMs(input.asOfRaw);
@@ -83,11 +72,12 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
         setBusy(false);
       }
     },
-    [busy, csrfToken, loadBranches, toast],
+    [busy, csrfToken, loadBranches, metadataReady, toast],
   );
 
   const runDiff = React.useCallback(
     async (source: string, target: string) => {
+      if (!metadataReady) return;
       setDiffLoading(true);
       await diffReq.run(
         () => diffAdminBranches({ source_branch: source, target_branch: target }, csrfToken),
@@ -104,7 +94,7 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
         () => setDiffLoading(false),
       );
     },
-    [csrfToken, diffReq, toast],
+    [csrfToken, diffReq, metadataReady, toast],
   );
 
   const mergeBranch = React.useCallback(
@@ -113,7 +103,7 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
       targetBranch: string,
       strategy: MergeStrategy,
     ): Promise<MergeOutcome> => {
-      if (busy) return { kind: 'failed' };
+      if (busy || !metadataReady) return { kind: 'failed' };
       setBusy(true);
       try {
         const report = await mergeAdminBranch(
@@ -146,12 +136,12 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
         setBusy(false);
       }
     },
-    [busy, csrfToken, loadBranches, toast],
+    [busy, csrfToken, loadBranches, metadataReady, toast],
   );
 
   const deleteBranch = React.useCallback(
     async (branchId: string): Promise<boolean> => {
-      if (busy) return false;
+      if (busy || !metadataReady) return false;
       setBusy(true);
       try {
         await deleteAdminBranch(branchId, csrfToken);
@@ -170,11 +160,12 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
         setBusy(false);
       }
     },
-    [busy, csrfToken, loadBranches, toast],
+    [busy, csrfToken, loadBranches, metadataReady, toast],
   );
 
   return {
-    branches,
+    branchResource,
+    metadataReady,
     busy,
     diffEntries,
     diffLoading,
