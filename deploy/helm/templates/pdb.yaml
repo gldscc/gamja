@@ -10,6 +10,7 @@
   (dict "name" "gw-sqs" "enabled" .Values.sqs.enabled "pdb" .Values.sqs.podDisruptionBudget)
   (dict "name" "gw-function" "enabled" .Values.function.enabled "pdb" .Values.function.podDisruptionBudget)
   (dict "name" "gw-rdb" "enabled" .Values.rdb.enabled "pdb" .Values.rdb.podDisruptionBudget)
+  (dict "name" "gw-kvstore" "enabled" .Values.kvstore.enabled "pdb" .Values.kvstore.podDisruptionBudget)
   (dict "name" "id-vault" "enabled" .Values.idVault.enabled "pdb" .Values.idVault.podDisruptionBudget)
   (dict "name" "gw-nfs" "enabled" .Values.nfs.enabled "pdb" .Values.nfs.podDisruptionBudget)
   (dict "name" "gw-registry" "enabled" .Values.registry.enabled "pdb" .Values.registry.podDisruptionBudget)

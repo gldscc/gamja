@@ -42,6 +42,7 @@
         "gwSqs": { "$ref": "#/definitions/image" },
         "gwFunction": { "$ref": "#/definitions/image" },
         "gwRdb": { "$ref": "#/definitions/image" },
+        "gwKvstore": { "$ref": "#/definitions/image" },
         "idVault": { "$ref": "#/definitions/image" },
         "edge": { "$ref": "#/definitions/image" },
         "cli": { "$ref": "#/definitions/image" }
@@ -528,6 +529,32 @@
         "autoscaling": { "$ref": "#/definitions/autoscaling" }
       }
     },
+    "kvstore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tlsMode"],
+      "properties": {
+        "tlsMode": { "type": "string", "enum": ["edge_mtls"] },
+        "tlsSecretName": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "apiPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "metricsPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "publicEndpointHost": { "type": "string", "maxLength": 253 },
+        "publicEndpointPort": { "type": "integer", "minimum": 0, "maximum": 65535 },
+        "region": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "cluster": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "maxConnections": { "type": "integer", "minimum": 1, "maximum": 512 },
+        "maxBlockingWorkers": { "type": "integer", "minimum": 1, "maximum": 128 },
+        "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
+        "resources": { "type": "object" },
+        "affinity": { "type": "object" },
+        "topologySpreadConstraints": { "$ref": "#/definitions/topologySpreadConstraints" },
+        "podDisruptionBudget": { "$ref": "#/definitions/podDisruptionBudget" },
+        "autoscaling": { "$ref": "#/definitions/autoscaling" }
+      }
+    },
     "idVault": {
       "type": "object",
       "additionalProperties": false,
@@ -589,6 +616,7 @@
         "httpPodSelector": { "type": ["object", "null"] },
         "nfsCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
         "rdbCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
+        "kvstoreCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
         "metricsCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
         "metricsNamespaceSelector": { "type": ["object", "null"] },
         "metricsPodSelector": { "type": ["object", "null"] },
@@ -611,6 +639,7 @@
         "sqsHost": { "type": "string" },
         "functionHost": { "type": "string", "maxLength": 253 },
         "rdbDataHost": { "type": "string" },
+        "kvstoreHost": { "type": "string", "maxLength": 253 },
         "idVaultHost": { "type": "string", "maxLength": 253 },
         "tlsSecretName": { "type": "string" },
         "trustedOuterCIDRs": { "type": "array", "maxItems": 256, "items": { "type": "string" } }

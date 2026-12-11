@@ -293,7 +293,6 @@ services:
       GAMJA_EDGE_PGWIRE_BIND: 0.0.0.0:5432
       GAMJA_EDGE_PGWIRE_UPSTREAM: gamja-gw-rdb:5432
       GAMJA_EDGE_KVSTORE_TCP_BIND: 0.0.0.0:6379
-      # The kvstore gateway is separately provisioned on gamja-internal (same DNS SAN).
       GAMJA_EDGE_KVSTORE_TCP_UPSTREAM: gamja-gw-kvstore:6379
       GAMJA_JOIN_TOKEN: ${GAMJA_EDGE_DATA_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
@@ -345,6 +344,7 @@ services:
       GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS: ${GAMJA_EDGE_ID_VAULT_ADMIN_CIDRS:-}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_EDGE_ADMIN_CONSOLE_HOST: ${GAMJA_ADMIN_HOST:-admin.localhost}
+      GAMJA_EDGE_KVSTORE_UPSTREAM: gamja-gw-kvstore:8088
       GAMJA_JOIN_TOKEN: ${GAMJA_EDGE_CONTROL_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
     ports:
@@ -368,7 +368,7 @@ services:
     restart: unless-stopped
 
   # ---------------------------------------------------------------------------
-  # Optional Protocol Gateways & IdP/Vault (`--profile nfs|registry|webdav|table|sqs|function|rdb|id-vault`)
+  # Optional Protocol Gateways & IdP/Vault (`--profile nfs|registry|webdav|table|sqs|function|rdb|kvstore|id-vault`)
   # ---------------------------------------------------------------------------
   gamja-gw-nfs:
     <<: *security
@@ -709,6 +709,52 @@ services:
     stop_grace_period: 45s
     restart: unless-stopped
 
+  gamja-gw-kvstore:
+    <<: *security
+    image: ${GAMJA_GW_KVSTORE_IMAGE:-gamja-gw-kvstore:local}
+    build:
+      context: ../..
+      dockerfile: deploy/docker/gw-kvstore/Dockerfile
+    profiles: [kvstore]
+    mem_limit: ${GAMJA_GATEWAY_MEMORY:-128m}
+    environment:
+      GAMJA_NODE_ID: ${GAMJA_GW_KVSTORE_NODE_ID:-gamja-gw-kvstore-1}
+      GAMJA_KVSTORE_BIND: 0.0.0.0:6379
+      GAMJA_KVSTORE_TLS_MODE: edge_mtls
+      GAMJA_KVSTORE_API_BIND: 0.0.0.0:8088
+      GAMJA_METRICS_BIND: 0.0.0.0:9090
+      GAMJA_KVSTORE_PUBLIC_ENDPOINT_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
+      GAMJA_KVSTORE_PUBLIC_ENDPOINT_PORT: ${GAMJA_EDGE_KVSTORE_TCP_PORT:-6379}
+      GAMJA_KVSTORE_REGION: ${GAMJA_KVSTORE_REGION:-us-east-1}
+      GAMJA_KVSTORE_CLUSTER: ${GAMJA_KVSTORE_CLUSTER:-default}
+      GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
+      # Edge-fronted (#701): only gamja-edge-data (:6379) and gamja-edge-control (:8088) reach this gateway (cluster mTLS).
+      GAMJA_KVSTORE_MAX_CONNECTIONS: ${GAMJA_KVSTORE_MAX_CONNECTIONS:-256}
+      GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
+      GAMJA_JOIN_TOKEN: ${GAMJA_GW_KVSTORE_JOIN_TOKEN:-}
+      GAMJA_CERT_DNS: gamja-gw-kvstore
+      GAMJA_PKI_DIR: /run/gamja/pki
+      GAMJA_DRAIN_TIMEOUT_SECS: ${GAMJA_DRAIN_TIMEOUT_SECS:-30}
+      GAMJA_SECURITY_MAX_STALENESS_SECS: ${GAMJA_SECURITY_MAX_STALENESS_SECS:-120}
+      GAMJA_AUTHZ_BOOTSTRAP_FILE: ${GAMJA_AUTHZ_BOOTSTRAP_FILE:-}
+    volumes:
+      - gw-kvstore-pki:/run/gamja/pki
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700
+    networks:
+      gamja-public:
+        ipv4_address: ${GAMJA_GW_KVSTORE_PUBLIC_IP:-172.30.94.23}
+      gamja-internal:
+        ipv4_address: ${GAMJA_GW_KVSTORE_INTERNAL_IP:-172.30.95.53}
+    healthcheck:
+      test: [CMD, /usr/local/bin/gamja-gw-kvstore, probe, "http://127.0.0.1:9090/readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 45s
+    restart: unless-stopped
+
 networks:
   gamja-public:
     driver: bridge
@@ -738,6 +784,7 @@ volumes:
   gw-sqs-pki:
   gw-function-pki:
   gw-rdb-pki:
+  gw-kvstore-pki:
   id-vault-pki:
   edge-data-pki:
   edge-control-pki:

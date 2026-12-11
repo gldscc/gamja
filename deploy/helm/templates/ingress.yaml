@@ -44,6 +44,9 @@ spec:
         {{- if and .Values.rdb.enabled .Values.ingress.rdbDataHost (ne .Values.ingress.rdbDataHost .Values.ingress.consoleHost) }}
         - {{ .Values.ingress.rdbDataHost | quote }}
         {{- end }}
+        {{- if and .Values.kvstore.enabled .Values.ingress.kvstoreHost (ne .Values.ingress.kvstoreHost .Values.ingress.consoleHost) }}
+        - {{ .Values.ingress.kvstoreHost | quote }}
+        {{- end }}
         {{- if and .Values.idVault.enabled .Values.ingress.idVaultHost (ne .Values.ingress.idVaultHost .Values.ingress.consoleHost) }}
         - {{ .Values.ingress.idVaultHost | quote }}
         {{- end }}
@@ -100,6 +103,17 @@ spec:
                 name: {{ $edgeData }}
                 port: {name: http}
     {{- end }}
+    {{- end }}
+    {{- if and .Values.kvstore.enabled .Values.ingress.kvstoreHost (ne .Values.ingress.kvstoreHost .Values.ingress.consoleHost) }}
+    - host: {{ .Values.ingress.kvstoreHost | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $edgeControl }}
+                port: {name: http}
     {{- end }}
     {{- if and .Values.idVault.enabled .Values.ingress.idVaultHost (ne .Values.ingress.idVaultHost .Values.ingress.consoleHost) }}
     - host: {{ .Values.ingress.idVaultHost | quote }}

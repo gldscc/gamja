@@ -70,7 +70,7 @@ DOC_FILES = frozenset({
 })
 SMOKE_PREFIXES = (
     "deploy/", "apps/edge/", "crates/gateway-kit/", "crates/pki/",
-    "apps/gw-table/", "apps/gw-sqs/", "apps/gw-function/", "apps/gw-rdb/",
+    "apps/gw-table/", "apps/gw-sqs/", "apps/gw-function/", "apps/gw-rdb/", "apps/gw-kvstore/",
     "apps/id-vault/", "crates/id-vault/", "apps/cli/",
 )
 

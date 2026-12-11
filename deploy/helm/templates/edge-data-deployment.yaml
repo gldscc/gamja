@@ -1,6 +1,6 @@
 {{- if include "gamja.edgeDataEnabled" . }}
 {{- if ne .Values.connection.mode "cluster" }}
-{{- fail "gamja-edge enrolls its PeerRole::Edge identity through the controller: ingress.enabled or rdb.enabled requires connection.mode=cluster" }}
+{{- fail "gamja-edge enrolls its PeerRole::Edge identity through the controller: ingress.enabled, rdb.enabled, or kvstore.enabled requires connection.mode=cluster" }}
 {{- end }}
 {{- if .Values.rdb.enabled }}
 {{- if empty (trim .Values.rdb.pgwireTlsSecretName) }}{{ fail "rdb.enabled requires existing rdb.pgwireTlsSecretName for the data Edge pgwire TLS listener" }}{{ end }}
@@ -10,6 +10,19 @@
 {{- $port := int .Values.rdb.port }}
 {{- if or (eq $port (int .Values.edgeData.port)) (eq $port (int .Values.edgeData.metricsPort)) (eq $port 9090) (eq $port 2049) (and (include "gamja.edgeControlEnabled" .) (eq $port (int .Values.edgeControl.port))) }}
 {{- fail "rdb.port must differ from Edge HTTP/metrics ports and must not be the NFS port 2049" }}
+{{- end }}
+{{- end }}
+{{- if .Values.kvstore.enabled }}
+{{- if empty (trim .Values.kvstore.tlsSecretName) }}{{ fail "kvstore.enabled requires existing kvstore.tlsSecretName for the data Edge kvstore TLS listener" }}{{ end }}
+{{- if and .Values.ingress.enabled (eq (trim .Values.kvstore.tlsSecretName) (trim .Values.ingress.tlsSecretName)) }}
+{{- fail "kvstore.tlsSecretName must differ from ingress.tlsSecretName when HTTP Ingress is enabled" }}
+{{- end }}
+{{- if and .Values.rdb.enabled (ne (trim .Values.kvstore.tlsSecretName) (trim .Values.rdb.pgwireTlsSecretName)) }}
+{{- fail "when both rdb.enabled and kvstore.enabled are true, rdb.pgwireTlsSecretName and kvstore.tlsSecretName must reference the same data-only TLS Secret" }}
+{{- end }}
+{{- $kvPort := int .Values.kvstore.port }}
+{{- if or (eq $kvPort (int .Values.edgeData.port)) (eq $kvPort (int .Values.edgeData.metricsPort)) (eq $kvPort 9090) (eq $kvPort 2049) (and (include "gamja.edgeControlEnabled" .) (eq $kvPort (int .Values.edgeControl.port))) (and .Values.rdb.enabled (eq $kvPort (int .Values.rdb.port))) }}
+{{- fail "kvstore.port must differ from Edge HTTP/metrics/pgwire ports and must not be the NFS port 2049" }}
 {{- end }}
 {{- end }}
 {{- $fullname := include "gamja.fullname" . }}
@@ -75,6 +88,11 @@ spec:
               containerPort: {{ int .Values.rdb.port }}
               protocol: TCP
             {{- end }}
+            {{- if .Values.kvstore.enabled }}
+            - name: kvstore
+              containerPort: {{ int .Values.kvstore.port }}
+              protocol: TCP
+            {{- end }}
             - name: metrics
               containerPort: {{ int .Values.edgeData.metricsPort }}
               protocol: TCP
@@ -117,6 +135,10 @@ spec:
             - name: pgwire-tls
               mountPath: /run/gamja/pgwire-tls
               readOnly: true
+            {{- else if .Values.kvstore.enabled }}
+            - name: kvstore-tls
+              mountPath: /run/gamja/kvstore-tls
+              readOnly: true
             {{- end }}
             {{- include "gamja.k8sEnrollVolumeMount" . | nindent 12 }}
       volumes:
@@ -134,6 +156,14 @@ spec:
         - name: pgwire-tls
           secret:
             secretName: {{ .Values.rdb.pgwireTlsSecretName | quote }}
+            defaultMode: 0440
+            items:
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
+        {{- else if .Values.kvstore.enabled }}
+        - name: kvstore-tls
+          secret:
+            secretName: {{ .Values.kvstore.tlsSecretName | quote }}
             defaultMode: 0440
             items:
               - {key: tls.crt, path: tls.crt}

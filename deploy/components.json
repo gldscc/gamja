@@ -273,6 +273,29 @@
       "exposePorts": [5432, 8086, 9090]
     },
     {
+      "id": "gw-kvstore",
+      "package": "gamja-gw-kvstore",
+      "binary": "gamja-gw-kvstore",
+      "image": "gamja-gw-kvstore",
+      "envVar": "GAMJA_GW_KVSTORE_IMAGE",
+      "dockerfile": "deploy/docker/gw-kvstore/Dockerfile",
+      "helmChart": "deploy/helm",
+      "helmValuesKey": "images.gwKvstore",
+      "helmPortSection": "kvstore",
+      "composeService": "gamja-gw-kvstore",
+      "composeBindVars": {
+        "GAMJA_KVSTORE_BIND": 6379,
+        "GAMJA_KVSTORE_API_BIND": 8088,
+        "GAMJA_METRICS_BIND": 9090
+      },
+      "ports": {
+        "resp": 6379,
+        "api": 8088,
+        "metrics": 9090
+      },
+      "exposePorts": [6379, 8088, 9090]
+    },
+    {
       "id": "id-vault",
       "package": "gamja-id",
       "binary": "gamja-id",

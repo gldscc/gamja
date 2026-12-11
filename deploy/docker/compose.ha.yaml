@@ -301,6 +301,9 @@ services:
   gamja-gw-rdb:
     environment:
       <<: *ha-seeds
+  gamja-gw-kvstore:
+    environment:
+      <<: *ha-seeds
   gamja-id:
     environment:
       <<: *ha-seeds

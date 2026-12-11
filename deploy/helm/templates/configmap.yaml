@@ -357,6 +357,31 @@ data:
     {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-rdb" $fullname)) | nindent 4 }}
   {{- end }}
 
+  {{- if and .Values.daemon.enabled .Values.kvstore.enabled }}
+  gw-kvstore.toml: |
+    bind = {{ printf "0.0.0.0:%d" (int .Values.kvstore.port) | quote }}
+    api_bind = {{ printf "0.0.0.0:%d" (int .Values.kvstore.apiPort) | quote }}
+    public_endpoint_host = {{ default (printf "%s-edge-data.%s.svc" $fullname .Release.Namespace) .Values.kvstore.publicEndpointHost | quote }}
+    public_endpoint_port = {{ ternary (int .Values.kvstore.publicEndpointPort) (int .Values.kvstore.port) (gt (int .Values.kvstore.publicEndpointPort) 0) }}
+    metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.kvstore.metricsPort) | quote }}
+    region = {{ .Values.kvstore.region | quote }}
+    cluster = {{ .Values.kvstore.cluster | quote }}
+    max_connections = {{ int .Values.kvstore.maxConnections }}
+    max_blocking_workers = {{ int .Values.kvstore.maxBlockingWorkers }}
+    drain_timeout_seconds = {{ int64 .Values.kvstore.drainTimeoutSeconds }}
+
+    [tls]
+    mode = {{ .Values.kvstore.tlsMode | quote }}
+
+    [auth]
+    public_origin = {{ .Values.auth.publicOrigin | quote }}
+    allow_insecure_loopback = {{ .Values.console.loopbackOnly }}
+
+    {{- include "gamja.authzToml" . | nindent 4 }}
+
+    {{- include "gamja.bootstrapToml" (list . (printf "%s-gw-kvstore" $fullname)) | nindent 4 }}
+  {{- end }}
+
   {{- if and .Values.daemon.enabled .Values.idVault.enabled }}
   id-vault.toml: |
     bind = {{ printf "0.0.0.0:%d" (int .Values.idVault.port) | quote }}

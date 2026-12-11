@@ -57,7 +57,7 @@ spec:
 {{- end }}
 {{- $clusterMtls := list }}
 {{- if .Values.console.enabled }}{{- $clusterMtls = concat $clusterMtls (list "console-user" "console-admin") }}{{- end }}
-{{- range $c := list (list .Values.s3.enabled "gw-s3") (list .Values.registry.enabled "gw-registry") (list .Values.webdav.enabled "gw-webdav") (list .Values.table.enabled "gw-table") (list .Values.sqs.enabled "gw-sqs") (list .Values.function.enabled "gw-function") (list .Values.rdb.enabled "gw-rdb") }}
+{{- range $c := list (list .Values.s3.enabled "gw-s3") (list .Values.registry.enabled "gw-registry") (list .Values.webdav.enabled "gw-webdav") (list .Values.table.enabled "gw-table") (list .Values.sqs.enabled "gw-sqs") (list .Values.function.enabled "gw-function") (list .Values.rdb.enabled "gw-rdb") (list .Values.kvstore.enabled "gw-kvstore") }}
 {{- if index $c 0 }}{{- $clusterMtls = append $clusterMtls (index $c 1) }}{{- end }}
 {{- end }}
 {{- if gt (len $clusterMtls) 0 }}
@@ -137,6 +137,14 @@ spec:
       ports:
         - {port: {{ int $.Values.rdb.port }}, protocol: TCP}
     {{- end }}
+    {{- if and (eq $role "edge-data") $.Values.kvstore.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "gamja.componentSelector" (list $ "gw-kvstore") | nindent 14 }}
+      ports:
+        - {port: {{ int $.Values.kvstore.port }}, protocol: TCP}
+    {{- end }}
     - to:
         - namespaceSelector:
             matchLabels:
@@ -189,5 +197,27 @@ spec:
               {{- include "gamja.componentSelector" (list . "edge-data") | nindent 14 }}
       ports:
         - {port: {{ int .Values.rdb.port }}, protocol: TCP}
+{{- end }}
+{{- if .Values.kvstore.enabled }}
+---
+# Private RESP upstream: only the enrolled data Edge reaches gw-kvstore's RESP listener.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-gw-kvstore-resp-from-edge-data
+  labels:
+    {{- include "gamja.componentLabels" (list . "gw-kvstore") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "gamja.componentSelector" (list . "gw-kvstore") | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "gamja.componentSelector" (list . "edge-data") | nindent 14 }}
+      ports:
+        - {port: {{ int .Values.kvstore.port }}, protocol: TCP}
 {{- end }}
 {{- end }}

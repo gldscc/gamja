@@ -402,6 +402,7 @@ API rejects an IPv4-mapped `except` under `::/0` because Go normalizes it to IPv
 {{- if eq (int .Values.autopilot.port) (int .Values.autopilot.metricsPort) }}{{ fail "autopilot.port and autopilot.metricsPort must differ" }}{{ end -}}
 {{- if eq (int .Values.idVault.port) (int .Values.idVault.metricsPort) }}{{ fail "idVault.port and idVault.metricsPort must differ" }}{{ end -}}
 {{- if or (eq (int .Values.rdb.port) (int .Values.rdb.dataApiPort)) (eq (int .Values.rdb.port) (int .Values.rdb.metricsPort)) (eq (int .Values.rdb.dataApiPort) (int .Values.rdb.metricsPort)) }}{{ fail "rdb.port, rdb.dataApiPort, and rdb.metricsPort must all differ" }}{{ end -}}
+{{- if or (eq (int .Values.kvstore.port) (int .Values.kvstore.apiPort)) (eq (int .Values.kvstore.port) (int .Values.kvstore.metricsPort)) (eq (int .Values.kvstore.apiPort) (int .Values.kvstore.metricsPort)) }}{{ fail "kvstore.port, kvstore.apiPort, and kvstore.metricsPort must all differ" }}{{ end -}}
 {{- include "gamja.validateFunction" . -}}
 {{- if ne (empty .Values.idVault.unsealKeySecret.name) (empty .Values.idVault.unsealKeySecret.key) }}{{ fail "idVault.unsealKeySecret requires both name and key when set" }}{{ end -}}
 {{- if ne (empty .Values.autopilot.aiApiKeySecret.name) (empty .Values.autopilot.aiApiKeySecret.key) }}{{ fail "autopilot.aiApiKeySecret requires both name and key when set" }}{{ end -}}
@@ -451,6 +452,7 @@ API rejects an IPv4-mapped `except` under `::/0` because Go normalizes it to IPv
   (dict "name" "sqs" "pdb" .Values.sqs.podDisruptionBudget)
   (dict "name" "function" "pdb" .Values.function.podDisruptionBudget)
   (dict "name" "rdb" "pdb" .Values.rdb.podDisruptionBudget)
+  (dict "name" "kvstore" "pdb" .Values.kvstore.podDisruptionBudget)
   (dict "name" "idVault" "pdb" .Values.idVault.podDisruptionBudget)
 -}}
 {{- range $item := $pdbChecks -}}
@@ -468,6 +470,7 @@ API rejects an IPv4-mapped `except` under `::/0` because Go normalizes it to IPv
   (dict "name" "sqs" "hpa" .Values.sqs.autoscaling)
   (dict "name" "function" "hpa" .Values.function.autoscaling)
   (dict "name" "rdb" "hpa" .Values.rdb.autoscaling)
+  (dict "name" "kvstore" "hpa" .Values.kvstore.autoscaling)
 -}}
 {{- range $item := $hpaChecks -}}
   {{- if and $item.hpa $item.hpa.enabled -}}

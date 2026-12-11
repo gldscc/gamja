@@ -32,21 +32,26 @@ is the dedicated-host router key, emitted only for a host distinct from the shar
 {{- end -}}
 
 {{- define "gamja.edgeDataEnabled" -}}
-{{- if or (and .Values.daemon.enabled .Values.rdb.enabled) (gt (len (include "gamja.edgeDataRoutes" . | fromJsonArray)) 0) }}true{{ end -}}
+{{- if or (and .Values.daemon.enabled .Values.rdb.enabled) (and .Values.daemon.enabled .Values.kvstore.enabled) (gt (len (include "gamja.edgeDataRoutes" . | fromJsonArray)) 0) }}true{{ end -}}
 {{- end -}}
 
 {{/*
 `gamja.edgeControlRoutes`: the `--role control` upstreams (`route_control` targets): the Admin
-Console and, for id-vault management, gamja-id. edge-control dials gamja-id only for clients inside
-`edgeControl.allowedCIDRs` (the restricted entry point; empty -> 403 fail-closed).
+Console, id-vault management (`gamja-id`), and KVStore control plane (`gamja-gw-kvstore`).
+edge-control dials gamja-id only for clients inside `edgeControl.idVaultAdminCIDRs` (empty -> 403 fail-closed).
 */}}
 {{- define "gamja.edgeControlRoutes" -}}
 {{- $v := .Values -}}
 {{- $routes := list -}}
-{{- if and $v.daemon.enabled $v.ingress.enabled $v.console.enabled -}}
+{{- if and $v.daemon.enabled $v.ingress.enabled -}}
+{{- if $v.console.enabled -}}
 {{- $routes = append $routes (dict "component" "console-admin" "port" (int $v.console.port) "upstreamKey" "admin_console") -}}
 {{- if $v.idVault.enabled -}}
 {{- $routes = append $routes (dict "component" "id-vault" "port" (int $v.idVault.port) "upstreamKey" "id_vault") -}}
+{{- end -}}
+{{- end -}}
+{{- if $v.kvstore.enabled -}}
+{{- $routes = append $routes (dict "component" "gw-kvstore" "port" (int $v.kvstore.apiPort) "upstreamKey" "gw_kvstore") -}}
 {{- end -}}
 {{- end -}}
 {{- toJson $routes -}}
@@ -92,12 +97,15 @@ from the real binary's output.
 {{/* Fail closed: the Admin Console host is the admin/user console SSOT and must be its own host. */}}
 {{- define "gamja.validateAdminConsoleHost" -}}
 {{- $i := .Values.ingress -}}
-{{- if include "gamja.edgeControlEnabled" . -}}
+{{- if and .Values.daemon.enabled $i.enabled .Values.console.enabled -}}
 {{- if empty $i.adminConsoleHost -}}
 {{- fail "ingress.adminConsoleHost is required: the Admin Console is served only on its own host through gamja-edge-control" -}}
 {{- end -}}
 {{- if eq (lower $i.adminConsoleHost) (lower $i.consoleHost) -}}
 {{- fail "ingress.adminConsoleHost must differ from ingress.consoleHost (the data host serves the User Portal)" -}}
+{{- end -}}
+{{- if and .Values.kvstore.enabled $i.kvstoreHost (eq (lower $i.kvstoreHost) (lower $i.adminConsoleHost)) -}}
+{{- fail "ingress.kvstoreHost must differ from ingress.adminConsoleHost" -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

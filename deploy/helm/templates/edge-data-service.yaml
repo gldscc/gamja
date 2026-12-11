@@ -24,6 +24,12 @@ spec:
       targetPort: pgwire
       protocol: TCP
     {{- end }}
+    {{- if .Values.kvstore.enabled }}
+    - name: kvstore
+      port: {{ int .Values.kvstore.port }}
+      targetPort: kvstore
+      protocol: TCP
+    {{- end }}
     - name: metrics
       port: {{ int .Values.edgeData.metricsPort }}
       targetPort: metrics

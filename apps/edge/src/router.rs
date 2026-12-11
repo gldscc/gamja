@@ -282,8 +282,12 @@ fn route_control(cfg: &RouterConfig, req: &RequestMeta<'_>) -> RouteTarget {
         };
     }
 
-    // 5. Unsigned `/` -> 302 /console/.
-    if req.path == "/" && is_unsigned(req) {
+    // 5. Unsigned `/` -> 302 /console/ (never on a disabled kvstore host or ElastiCache Action query).
+    if req.path == "/"
+        && is_unsigned(req)
+        && !host_matches(host, cfg.kvstore_host.as_deref())
+        && !query_has_cache_cluster_action(req.query)
+    {
         return RouteTarget::Redirect {
             status: 302,
             location: "/console/",

@@ -273,3 +273,33 @@ sni = "gamja-gw-kvstore"
     );
     assert!(kv.resolve_upstream(None).is_none());
 }
+
+#[test]
+fn kvstore_control_upstream_env_and_validation() {
+    let mut cfg = valid_tls_config(EdgeRole::Control);
+    cfg.router.kvstore_enabled = true;
+    assert!(cfg.validate().is_err());
+
+    let mut env_cfg = valid_tls_config(EdgeRole::Control);
+    env_cfg
+        .apply_env(|k| match k {
+            model::env::EDGE_KVSTORE_UPSTREAM => Some("gamja-gw-kvstore:8088".into()),
+            _ => None,
+        })
+        .expect("apply_env");
+    assert!(env_cfg.router.kvstore_enabled);
+    assert_eq!(
+        env_cfg.upstreams.gw_kvstore,
+        Some(UpstreamTarget::new(
+            "gamja-gw-kvstore:8088",
+            "gamja-gw-kvstore"
+        ))
+    );
+    env_cfg.router.kvstore_host = Some("kvstore.gamja.local".into());
+    env_cfg.validate().expect("valid kvstore control config");
+    assert!(
+        env_cfg
+            .configured_dns_sans()
+            .contains(&"kvstore.gamja.local".to_owned())
+    );
+}

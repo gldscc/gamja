@@ -28,7 +28,15 @@ data:
     mode = "plaintext"
 
     [router]
+    {{- if .Values.console.enabled }}
     admin_console_host = {{ .Values.ingress.adminConsoleHost | quote }}
+    {{- end }}
+    {{- if .Values.kvstore.enabled }}
+    kvstore_enabled = true
+    {{- if and .Values.ingress.kvstoreHost (ne .Values.ingress.kvstoreHost .Values.ingress.consoleHost) }}
+    kvstore_host = {{ .Values.ingress.kvstoreHost | quote }}
+    {{- end }}
+    {{- end }}
 
     [upstreams]
     {{- range $routes }}

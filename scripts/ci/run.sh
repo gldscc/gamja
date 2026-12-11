@@ -45,6 +45,7 @@ MSA Short Aliases (<component> -> Cargo package; any workspace crate name also w
   gw-sqs       -> gamja-gw-sqs       (AWS SQS dual-wire queue gateway)
   gw-function    -> gamja-gw-function    (AWS Lambda V8 gateway)
   gw-rdb       -> gamja-gw-rdb       (Aurora PostgreSQL v3 + RDS IAM + RDS Data API gateway)
+  gw-kvstore   -> gamja-gw-kvstore   (Valkey/Redis RESP2/RESP3 + ElastiCache control-plane gateway)
   id-vault     -> gamja-id           (OIDC IdP, Secrets Manager, KMS, STS, PKI/SSH Vault)
   csi          -> gamja-csi          (Block CSI controller & node)
   cli          -> gamja              (slim operator CLI & MSA E2E)
@@ -81,6 +82,7 @@ resolve_pkg() {
     gw-sqs)      echo "gamja-gw-sqs" ;;
     gw-function)   echo "gamja-gw-function" ;;
     gw-rdb)      echo "gamja-gw-rdb" ;;
+    gw-kvstore)  echo "gamja-gw-kvstore" ;;
     id-vault)    echo "gamja-id" ;;
     csi)         echo "gamja-csi" ;;
     cli)         echo "gamja" ;;

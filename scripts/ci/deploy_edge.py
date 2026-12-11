@@ -37,7 +37,7 @@ EDGE_DATA_GATEWAYS = {
 EDGE_FRONTED_SERVICES = {
     "gamja-console-user": "gamja-edge-data", "gamja-gw-s3": "gamja-edge-data",
     "gamja-gw-registry": "gamja-edge-data", "gamja-gw-webdav": "gamja-edge-data",
-    "gamja-console-admin": "gamja-edge-control",
+    "gamja-console-admin": "gamja-edge-control", "gamja-gw-kvstore": "gamja-edge-control",
 }
 
 
@@ -88,6 +88,10 @@ def check_edge_services(label: str, services: dict, published_ports=None,
                 raise SystemExit(f"Compose {label}: {name} must include {public_host} in the public TLS certificate")
         elif any(key in env for key in (*EDGE_TCP_ENV, "GAMJA_EDGE_PUBLIC_HOST")):
             raise SystemExit(f"Compose {label}: {name} must remain HTTPS-only")
+        if role == "control" and env.get("GAMJA_EDGE_KVSTORE_UPSTREAM") != "gamja-gw-kvstore:8088":
+            raise SystemExit(
+                f"Compose {label}: {name} must set GAMJA_EDGE_KVSTORE_UPSTREAM=gamja-gw-kvstore:8088"
+            )
     if admin_hosts != {admin_host}:
         raise SystemExit(f"Compose {label}: both Edge roles must share admin host {admin_host}, got {admin_hosts}")
     console_origin = services["gamja-console-admin"]["environment"].get("GAMJA_PUBLIC_ORIGIN")
@@ -102,6 +106,16 @@ def check_edge_services(label: str, services: dict, published_ports=None,
                 or "gamja-internal" not in (rdb.get("networks") or {})
                 or rdb.get("ports")):
             raise SystemExit(f"Compose {label}: pgwire upstream must be private, with the matching cluster TLS DNS SAN")
+    kvstore = services.get("gamja-gw-kvstore")
+    if kvstore is not None:
+        kv_env = kvstore.get("environment") or {}
+        if (kv_env.get("GAMJA_KVSTORE_BIND") != "0.0.0.0:6379"
+                or kv_env.get("GAMJA_KVSTORE_API_BIND") != "0.0.0.0:8088"
+                or kv_env.get("GAMJA_KVSTORE_TLS_MODE") != "edge_mtls"
+                or kv_env.get("GAMJA_CERT_DNS") != "gamja-gw-kvstore"
+                or "gamja-internal" not in (kvstore.get("networks") or {})
+                or kvstore.get("ports")):
+            raise SystemExit(f"Compose {label}: kvstore upstream must be private, with the matching cluster TLS DNS SAN")
     volumes = [tuple(sorted(str(v.get("source")) for v in services[n].get("volumes") or [])) for n in EDGE_ROLES]
     if volumes[0] == volumes[1]:
         raise SystemExit(f"Compose {label}: gamja-edge-data and gamja-edge-control must not share a PKI volume")
@@ -146,6 +160,9 @@ def check_helm_edge_data(render_helm_docs, bin_dir: Path, binaries: tuple[str, .
         "--set", "ingress.className=nginx",
         "--set", "ingress.tlsSecretName=gamja-tls",
         "--set", "rdb.pgwireTlsSecretName=gamja-pgwire-tls",
+        "--set", "kvstore.enabled=true",
+        "--set", "kvstore.tlsSecretName=gamja-pgwire-tls",
+        "--set", "ingress.kvstoreHost=kvstore.gamja.example.invalid",
         "--set", "ingress.adminConsoleHost=admin.gamja.example.invalid",
         "--set", "auth.publicOrigin=https://gamja.example.invalid",
         "--set", "ingress.trustedOuterCIDRs[0]=10.240.10.0/24",
@@ -162,19 +179,26 @@ def check_helm_edge_data(render_helm_docs, bin_dir: Path, binaries: tuple[str, .
         backends = {p["backend"]["service"]["name"] for p in rules[host]["http"]["paths"]}
         if backends != {"test-gamja-edge-data"}:
             raise SystemExit(f"Helm Ingress host {host} must route only to test-gamja-edge-data, got {backends}")
+    kv_backends = {p["backend"]["service"]["name"] for p in rules["kvstore.gamja.example.invalid"]["http"]["paths"]}
+    if kv_backends != {"test-gamja-edge-control"}:
+        raise SystemExit(f"Helm Ingress host kvstore.gamja.example.invalid must route only to test-gamja-edge-control, got {kv_backends}")
     ingress_json = json.dumps(by_id[("Ingress", "test-gamja")])
-    for _, _, svc in hosts.values():
+    for svc in [*(s for _, _, s in hosts.values()), "gw-kvstore"]:
         if f'"test-gamja-{svc}"' in ingress_json:
             raise SystemExit(f"Helm Ingress must NOT reference test-gamja-{svc} directly (cluster mTLS only)")
     edge_toml = by_id[("ConfigMap", "test-gamja-edge-data")]["data"]["edge-data.toml"]
-    for needle in ("upstream_tls = true", 'trusted_outer_cidrs = ["10.240.10.0/24"]'):
+    for needle in ("upstream_tls = true", 'trusted_outer_cidrs = ["10.240.10.0/24"]', "[tcp.kvstore]", 'addr = "test-gamja-gw-kvstore:6379"'):
         if needle not in edge_toml:
             raise SystemExit(f"Helm edge-data.toml missing `{needle}`")
     for _, _, svc in hosts.values():
         if f'addr = "test-gamja-{svc}:' not in edge_toml:
             raise SystemExit(f"Helm edge-data.toml missing mTLS upstream for test-gamja-{svc}")
+    ctrl_toml = by_id[("ConfigMap", "test-gamja-edge-control")]["data"]["edge-control.toml"]
+    for needle in ("kvstore_enabled = true", 'addr = "test-gamja-gw-kvstore:8088"'):
+        if needle not in ctrl_toml:
+            raise SystemExit(f"Helm edge-control.toml missing `{needle}`")
     gateway_cm = next(d["data"] for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "test-gamja-config")
-    for name in ("console.toml", "gw-s3.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml"):
+    for name in ("console.toml", "gw-s3.toml", "gw-registry.toml", "gw-webdav.toml", "gw-table.toml", "gw-sqs.toml", "gw-function.toml", "gw-rdb.toml", "gw-kvstore.toml"):
         if "trusted_proxy" in gateway_cm.get(name, ""):
             raise SystemExit(f"Helm {name} must not trust proxy CIDRs (forwarded headers come only from PeerRole::Edge)")
     check_helm_control_paths(rules, bin_dir, binaries)
@@ -194,14 +218,16 @@ def check_helm_edge_data(render_helm_docs, bin_dir: Path, binaries: tuple[str, .
         "--set", "function.internalGatewayAccess.enabled=false",
         "--set", "rdb.enabled=true",
         "--set", "rdb.pgwireTlsSecretName=gamja-pgwire-tls",
+        "--set", "kvstore.enabled=true",
+        "--set", "kvstore.tlsSecretName=gamja-pgwire-tls",
     )
     no_ing_by_id = {(d["kind"], d["metadata"]["name"]): d for d in no_ingress_docs}
     no_ing_mtls = no_ing_by_id.get(("NetworkPolicy", "test-gamja-cluster-mtls-gateways"))
     if no_ing_mtls is None:
         raise SystemExit("Helm must render cluster-mtls-gateways even without ingress or internalGatewayAccess")
     selected = set(no_ing_mtls["spec"]["podSelector"]["matchExpressions"][0]["values"])
-    if selected != {"console-user", "console-admin", "gw-s3", "gw-table", "gw-sqs", "gw-function", "gw-rdb"}:
-        raise SystemExit(f"Helm cluster-mtls-gateways must select both consoles and all 5 enabled gateways, got {selected}")
+    if selected != {"console-user", "console-admin", "gw-s3", "gw-table", "gw-sqs", "gw-function", "gw-rdb", "gw-kvstore"}:
+        raise SystemExit(f"Helm cluster-mtls-gateways must select both consoles and all 6 enabled gateways, got {selected}")
     expected_metrics = [{"from": [{"ipBlock": {"cidr": "10.240.99.0/24"}}], "ports": [{"port": 9090, "protocol": "TCP"}]}]
     if no_ing_mtls["spec"]["ingress"] != expected_metrics:
         raise SystemExit(f"Helm cluster-mtls-gateways with metricsCIDRs must allow only 9090, got {no_ing_mtls['spec']['ingress']}")

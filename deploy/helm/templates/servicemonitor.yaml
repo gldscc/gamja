@@ -63,6 +63,9 @@ spec:
           {{- if .Values.rdb.enabled }}
           - gw-rdb
           {{- end }}
+          {{- if .Values.kvstore.enabled }}
+          - gw-kvstore
+          {{- end }}
           {{- if .Values.idVault.enabled }}
           - id-vault
           {{- end }}

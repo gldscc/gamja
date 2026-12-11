@@ -8,6 +8,7 @@
   (dict "name" "gw-sqs" "enabled" .Values.sqs.enabled "hpa" .Values.sqs.autoscaling)
   (dict "name" "gw-function" "enabled" .Values.function.enabled "hpa" .Values.function.autoscaling)
   (dict "name" "gw-rdb" "enabled" .Values.rdb.enabled "hpa" .Values.rdb.autoscaling)
+  (dict "name" "gw-kvstore" "enabled" .Values.kvstore.enabled "hpa" .Values.kvstore.autoscaling)
   (dict "name" "gw-nfs" "enabled" .Values.nfs.enabled "hpa" .Values.nfs.autoscaling)
   (dict "name" "gw-registry" "enabled" .Values.registry.enabled "hpa" .Values.registry.autoscaling)
   (dict "name" "gw-webdav" "enabled" .Values.webdav.enabled "hpa" .Values.webdav.autoscaling)
