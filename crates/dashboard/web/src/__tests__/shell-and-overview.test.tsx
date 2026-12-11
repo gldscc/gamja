@@ -2,6 +2,7 @@ import * as React from 'react';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildHeatmapSlots } from '@/components/admin/TelemetryCharts';
 import { AdminQuickOpenDialog } from '@/components/command/AdminQuickOpenDialog';
 import { UserQuickOpenDialog } from '@/components/command/UserQuickOpenDialog';
 import { ADMIN_NAV_ITEMS } from '@/components/layout/adminNav';
@@ -11,6 +12,8 @@ import { DetailSheet, type DetailTarget } from '@/components/shared/DetailSheet'
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { OverviewView } from '@/views/admin/OverviewView';
+import { computeOverviewMetrics } from '@/views/admin/overview/overviewMetrics';
+import { OverviewChartsGrid } from '@/views/admin/overview/OverviewChartsGrid';
 import {
   ADMIN_SESSION,
   FULL_CLUSTER_SNAPSHOT,
@@ -186,7 +189,7 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
       );
     }
 
-    const { container } = render(<OverviewWithDetail />);
+    render(<OverviewWithDetail />);
 
     // 6 KPI cards
     expect(screen.getByText('Capacity used')).toBeInTheDocument();
@@ -210,7 +213,10 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     // 64-cell Micro-Store heatmap
     expect(screen.getByText('64 / 64 Micro-Stores active')).toBeInTheDocument();
     const firstCellBtn = screen.getByRole('button', { name: 'Inspect node-1:disk-0' });
-    expect(container.querySelectorAll('[aria-label^="Inspect node-1:disk-"]')).toHaveLength(64);
+    const heatmap = screen.getByRole('grid', { name: '64-cell Micro-Store heatmap' });
+    expect(within(heatmap).getAllByRole('button')).toHaveLength(64);
+    expect(within(heatmap).getAllByRole('button', { name: /^Inspect node-1:disk-/ })).toHaveLength(1);
+    expect(heatmap.querySelectorAll('[aria-disabled="true"]')).toHaveLength(63);
 
     // Capacity waterfall, 3 donut rings & workload mix (check before opening modal DetailSheet)
     expect(screen.getByText('Data Reduction Pipeline')).toBeInTheDocument();
@@ -226,6 +232,118 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     expect(dialog).toHaveClass('max-w-[452px]');
     expect(within(dialog).getByText('device-00')).toBeInTheDocument();
     expect(within(dialog).getByText('Ask Pilot')).toBeInTheDocument();
+  });
+
+  it('joins mixed node-only and reordered device telemetry by the full node/disk identity', async () => {
+    const device0 = SAMPLE_AGENT.devices[0];
+    const device7 = { ...device0, id: 7, uuid: 'node-1-disk-7' };
+    const otherDevice0 = { ...device0, uuid: 'node-2-disk-0' };
+    const snapshot = {
+      ...FULL_CLUSTER_SNAPSHOT,
+      agents: [
+        { ...SAMPLE_AGENT, node_id: 'node-empty', devices: [] },
+        { ...SAMPLE_AGENT, node_id: 'node-2', devices: [otherDevice0] },
+        { ...SAMPLE_AGENT, devices: [device7, device0] },
+      ],
+    };
+    const cells = [
+      'node-empty',
+      'node-1:disk-0',
+      'node-1:disk-7',
+      'node-2:disk-0',
+      'node-2:disk-9',
+    ].map((id, index) => ({
+      id,
+      latency_ms: index + 1,
+      pressure_pct: 90 - index * 10,
+      in_flight_maintenance: [],
+      memory_lease_bytes: 1024,
+    }));
+    const metrics = computeOverviewMetrics(
+      snapshot,
+      { ...FULL_TELEMETRY, micro_stores: cells },
+      null,
+    );
+    const onOpenDetail = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <TooltipProvider delayDuration={0}>
+        <OverviewChartsGrid metrics={metrics} quorumSize={3} onOpenDetail={onOpenDetail} />
+      </TooltipProvider>,
+    );
+
+    const heatmap = within(screen.getByRole('grid', { name: '64-cell Micro-Store heatmap' }));
+    expect(screen.getByText('5 / 64 Micro-Stores active')).toBeInTheDocument();
+    expect(metrics.heatmapSlots.slice(0, 5)).toEqual([
+      { slotIndex: 0, kind: 'telemetry-only', cell: cells[0] },
+      { slotIndex: 1, kind: 'device', cell: cells[1], device: device0, nodeId: 'node-1' },
+      { slotIndex: 2, kind: 'device', cell: cells[2], device: device7, nodeId: 'node-1' },
+      { slotIndex: 3, kind: 'device', cell: cells[3], device: otherDevice0, nodeId: 'node-2' },
+      { slotIndex: 4, kind: 'telemetry-only', cell: cells[4] },
+    ]);
+
+    for (const id of ['node-empty', 'node-2:disk-9']) {
+      const button = heatmap.getByRole('button', { name: id });
+      expect(button).toHaveAttribute('aria-disabled', 'true');
+      await user.hover(button);
+      expect(within(await screen.findByRole('tooltip')).getByText(id)).toBeInTheDocument();
+      fireEvent.click(button);
+      await user.unhover(button);
+      await waitFor(() => expect(screen.queryByRole('tooltip')).not.toBeInTheDocument());
+    }
+    expect(onOpenDetail).not.toHaveBeenCalled();
+
+    for (const id of ['node-1:disk-0', 'node-1:disk-7', 'node-2:disk-0']) {
+      const button = heatmap.getByRole('button', { name: `Inspect ${id}` });
+      await user.hover(button);
+      expect(within(await screen.findByRole('tooltip')).getByText(id)).toBeInTheDocument();
+      await user.click(button);
+      await user.unhover(button);
+      await waitFor(() => expect(screen.queryByRole('tooltip')).not.toBeInTheDocument());
+    }
+    expect(onOpenDetail.mock.calls).toEqual([
+      [{ kind: 'micro_store', device: device0, nodeId: 'node-1' }],
+      [{ kind: 'micro_store', device: device7, nodeId: 'node-1' }],
+      [{ kind: 'micro_store', device: otherDevice0, nodeId: 'node-2' }],
+    ]);
+  });
+
+  it('caps slots at 64 and never manufactures a cell or resolves an ambiguous device', () => {
+    const devices = Array.from({ length: 65 }, (_, id) => ({
+      ...SAMPLE_AGENT.devices[0],
+      id,
+      uuid: `device-${id}`,
+    }));
+    const cells = devices.map((device) => ({
+      id: `node-1:disk-${device.id}`,
+      latency_ms: 1,
+      pressure_pct: 10,
+      in_flight_maintenance: [],
+      memory_lease_bytes: 1024,
+    }));
+    const agent = { ...SAMPLE_AGENT, devices: [...devices].reverse() };
+    const slots = buildHeatmapSlots(cells, [agent]);
+
+    expect(slots).toHaveLength(64);
+    expect(slots).toEqual(
+      cells.slice(0, 64).map((cell, slotIndex) => ({
+        slotIndex,
+        kind: 'device',
+        cell,
+        device: devices[slotIndex],
+        nodeId: 'node-1',
+      })),
+    );
+    expect(buildHeatmapSlots([], [agent])).toEqual(
+      Array.from({ length: 64 }, (_, slotIndex) => ({ slotIndex, kind: 'empty' })),
+    );
+    const ambiguousAgent = {
+      ...agent,
+      devices: [devices[0], { ...devices[0], uuid: 'ambiguous' }],
+    };
+    const telemetryOnly = { slotIndex: 0, kind: 'telemetry-only', cell: cells[0] };
+    expect(buildHeatmapSlots([cells[0]], [ambiguousAgent])[0]).toEqual(telemetryOnly);
+    expect(buildHeatmapSlots([cells[0]], [])[0]).toEqual(telemetryOnly);
   });
 
   it('falls back to latest read_write_series point for Throughput when node throughput is 0', () => {

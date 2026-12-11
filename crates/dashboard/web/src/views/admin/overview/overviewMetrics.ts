@@ -313,11 +313,7 @@ export function computeOverviewMetrics(
   const histogram = bandHistogram && bandHistogram.some((v) => v > 0) ? bandHistogram : null;
 
   const bandMicroStores = ext?.micro_stores ?? snapshot.micro_stores;
-  const heatmapSlots = buildHeatmapSlots(
-    bandMicroStores ?? [],
-    snapshot.agents,
-    nodeSnap?.devices ?? [],
-  );
+  const heatmapSlots = buildHeatmapSlots(bandMicroStores ?? [], snapshot.agents);
 
   return {
     ...capacity,
