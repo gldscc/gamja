@@ -540,6 +540,7 @@ mod tests {
         PeerRole::GatewaySqs,
         PeerRole::GatewayRdb,
         PeerRole::GatewayFunction,
+        PeerRole::GatewayKvstore,
         PeerRole::CsiController,
         PeerRole::CliAdmin,
     ];
@@ -563,7 +564,7 @@ mod tests {
         }
     }
 
-    const ALL_ROLES: [PeerRole; 16] = [
+    const ALL_ROLES: [PeerRole; 17] = [
         PeerRole::Agent,
         PeerRole::Controller,
         PeerRole::Console,
@@ -577,6 +578,7 @@ mod tests {
         PeerRole::GatewaySqs,
         PeerRole::GatewayRdb,
         PeerRole::GatewayFunction,
+        PeerRole::GatewayKvstore,
         PeerRole::CsiNode,
         PeerRole::CsiController,
         PeerRole::CliAdmin,

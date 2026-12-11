@@ -479,4 +479,14 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(ecr::INITIATE_LAYER_UPLOAD, "repository", false, &[]),
     spec(ecr::UPLOAD_LAYER_PART, "repository", false, &[]),
     spec(ecr::COMPLETE_LAYER_UPLOAD, "repository", false, &[]),
+    // kvstore (AWS elasticache alias normalized via arn::canonical_service)
+    spec(kvstore::CONNECT, "cluster", false, &[]),
+    spec(kvstore::CREATE_CLUSTER, "cluster", false, TAG_REQ_KEYS),
+    spec(kvstore::DESCRIBE_CLUSTERS, "cluster", true, &[]),
+    spec(kvstore::DELETE_CLUSTER, "cluster", false, &[]),
+    spec(kvstore::MODIFY_CLUSTER, "cluster", false, &[]),
+    spec(kvstore::LIST_CLUSTERS, "account", true, &[]),
+    spec(kvstore::TAG_RESOURCE, "cluster", false, TAG_REQ_KEYS),
+    spec(kvstore::UNTAG_RESOURCE, "cluster", false, TAG_REQ_KEYS),
+    spec(kvstore::LIST_TAGS, "cluster", true, &[]),
 ];

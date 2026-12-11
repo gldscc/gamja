@@ -416,7 +416,7 @@ mod tests {
     use contracts::containers::Kind as ContainerKind;
     use hyper::header::HeaderValue;
 
-    const ALL_ROLES: [PeerRole; 16] = [
+    const ALL_ROLES: [PeerRole; 17] = [
         PeerRole::Agent,
         PeerRole::Controller,
         PeerRole::Console,
@@ -430,6 +430,7 @@ mod tests {
         PeerRole::GatewaySqs,
         PeerRole::GatewayRdb,
         PeerRole::GatewayFunction,
+        PeerRole::GatewayKvstore,
         PeerRole::CsiNode,
         PeerRole::CsiController,
         PeerRole::CliAdmin,
@@ -550,14 +551,14 @@ mod tests {
     /// least-privilege grant so the console runs the canonical shield quarantine sync).
     #[test]
     fn platform_table_effective_sets_match_golden_snapshot() {
-        let golden: [(PeerRole, &str); 16] = [
+        let golden: [(PeerRole, &str); 17] = [
             (
                 PeerRole::Agent,
-                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,autorag/_gamja.autorag.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
+                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,autorag/_gamja.autorag.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,kvstore/_gamja.kvstore.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
             ),
             (
                 PeerRole::Controller,
-                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,autorag/_gamja.autorag.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
+                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,autorag/_gamja.autorag.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,kvstore/_gamja.kvstore.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
             ),
             (
                 PeerRole::Console,
@@ -599,6 +600,10 @@ mod tests {
             (
                 PeerRole::GatewayFunction,
                 "auth/_gamja.auth.probe:r,shield/_gamja.shield.probe:r,function/_gamja.function.probe:rw,shield/_gamja.shield.quarantine:r,shield/_gamja.shield.events:r",
+            ),
+            (
+                PeerRole::GatewayKvstore,
+                "auth/_gamja.auth.probe:r,shield/_gamja.shield.probe:r,kvstore/_gamja.kvstore.probe:rw,shield/_gamja.shield.quarantine:r,shield/_gamja.shield.events:r",
             ),
             (PeerRole::CsiNode, ""),
             (PeerRole::CsiController, "csi/_gamja.csi.probe:rw"),
@@ -663,6 +668,7 @@ mod tests {
             PlatformService::Rdb,
             PlatformService::Csi,
             PlatformService::Function,
+            PlatformService::Kvstore,
             PlatformService::System,
         ] {
             let table = format!("_gamja.{}.shield.quarantine", svc.as_str());

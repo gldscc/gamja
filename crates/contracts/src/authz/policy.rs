@@ -128,7 +128,7 @@ pub enum CompiledActionPattern {
 
 impl CompiledActionPattern {
     pub fn compile(action: &str) -> Self {
-        let lower = action.to_ascii_lowercase();
+        let lower = crate::iam_actions::normalize_action_service(action).to_ascii_lowercase();
         if lower == "*" {
             Self::Any
         } else if let Some(svc) = lower.strip_suffix(":*")

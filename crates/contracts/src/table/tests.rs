@@ -1160,11 +1160,39 @@ fn a63_tkv1_codec_contract_and_limits() {
 fn platform_service_wire_tags_are_unique_and_stable() {
     assert_eq!(PlatformService::Console.to_tag(), 14);
     assert_eq!(PlatformService::Function.to_tag(), 15);
+    assert_eq!(PlatformService::Kvstore.to_tag(), 16);
     for &service in PlatformService::ALL {
         assert_eq!(
             PlatformService::from_tag(service.to_tag()).unwrap(),
             service
         );
+    }
+}
+
+#[test]
+fn kvstore_platform_table_specs_validate_cleanly() {
+    let specs = crate::table::platform_specs::kvstore_platform_table_specs();
+    assert_eq!(specs.len(), 3);
+    assert_eq!(specs[0].name, "_gamja.kvstore.data");
+    assert_eq!(
+        specs[0].ttl.as_ref().map(|t| t.attr_name.as_str()),
+        Some("ttl_secs")
+    );
+    assert_eq!(specs[1].name, "_gamja.kvstore.pubsub");
+    assert_eq!(
+        specs[1].ttl.as_ref().map(|t| t.attr_name.as_str()),
+        Some("ttl_secs")
+    );
+    assert_eq!(specs[2].name, "_gamja.kvstore.clusters");
+    assert!(specs[2].ttl.is_none());
+    for spec in &specs {
+        assert_eq!(spec.service, PlatformService::Kvstore);
+        assert_eq!(spec.key_schema.partition_key.name, "pk");
+        assert_eq!(spec.key_schema.partition_key.kind, AttributeType::String);
+        let sk = spec.key_schema.sort_key.as_ref().expect("sk required");
+        assert_eq!(sk.name, "sk");
+        assert_eq!(sk.kind, AttributeType::String);
+        spec.validate().expect("kvstore spec must validate");
     }
 }
 

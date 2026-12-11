@@ -13,6 +13,7 @@ const SERVICE_ALIASES: &[(&str, &str)] = &[
     ("dynamodb", "table"),
     ("rds", "rdb"),
     ("gamjavector", "vector"),
+    ("elasticache", "kvstore"),
 ];
 
 /// Map an AWS or Gamja ARN service identifier to its canonical Gamja service name.
@@ -22,6 +23,7 @@ const SERVICE_ALIASES: &[(&str, &str)] = &[
 /// - `"dynamodb"` -> `"table"`
 /// - `"rds"` -> `"rdb"`
 /// - `"gamjavector"` -> `"vector"`
+/// - `"elasticache"` -> `"kvstore"`
 /// - All other services (`"s3"`, `"sqs"`, `"iam"`, `"sts"`, `"kms"`, `"secretsmanager"`, `"rds-db"`, etc.) -> unchanged.
 pub fn canonical_service(raw: &str) -> &str {
     for &(aws, gamja) in SERVICE_ALIASES {
@@ -39,6 +41,7 @@ pub fn canonical_service(raw: &str) -> &str {
 /// - `"table"` -> `"dynamodb"`
 /// - `"rdb"` -> `"rds"`
 /// - `"vector"` -> `"gamjavector"`
+/// - `"kvstore"` -> `"elasticache"`
 /// - All other services -> unchanged.
 pub fn aws_wire_service(canonical: &str) -> &str {
     for &(aws, gamja) in SERVICE_ALIASES {
@@ -208,6 +211,31 @@ impl Arn {
     /// Construct a canonical RDB/RDS IAM DB user ARN (`arn:gamja:rds-db:<region>:<ns>:dbuser:<cluster>/<dbuser>`).
     pub fn rdb_dbuser(region: &str, ns: &str, cluster: &str, dbuser: &str) -> Self {
         Self::gamja("rds-db", region, ns, format!("dbuser:{cluster}/{dbuser}"))
+    }
+
+    /// Construct a canonical KVStore/ElastiCache cluster ARN (`arn:gamja:kvstore:<region>:<ns>:cluster:<name>`).
+    pub fn kvstore_cluster(region: &str, ns: &str, cluster: &str) -> Self {
+        Self::gamja("kvstore", region, ns, format!("cluster:{cluster}"))
+    }
+
+    /// Construct a canonical KVStore/ElastiCache user ARN (`arn:gamja:kvstore:<region>:<ns>:user:<cluster>/<user>`).
+    pub fn kvstore_user(region: &str, ns: &str, cluster: &str, user: &str) -> Self {
+        Self::gamja("kvstore", region, ns, format!("user:{cluster}/{user}"))
+    }
+
+    /// Construct a canonical KVStore/ElastiCache user group ARN (`arn:gamja:kvstore:<region>:<ns>:usergroup:<name>`).
+    pub fn kvstore_usergroup(region: &str, ns: &str, group: &str) -> Self {
+        Self::gamja("kvstore", region, ns, format!("usergroup:{group}"))
+    }
+
+    /// Construct a canonical KVStore/ElastiCache replication group ARN (`arn:gamja:kvstore:<region>:<ns>:replicationgroup:<name>`).
+    pub fn kvstore_replication_group(region: &str, ns: &str, group: &str) -> Self {
+        Self::gamja("kvstore", region, ns, format!("replicationgroup:{group}"))
+    }
+
+    /// Construct a canonical KVStore/ElastiCache snapshot ARN (`arn:gamja:kvstore:<region>:<ns>:snapshot:<name>`).
+    pub fn kvstore_snapshot(region: &str, ns: &str, snapshot: &str) -> Self {
+        Self::gamja("kvstore", region, ns, format!("snapshot:{snapshot}"))
     }
 
     /// Construct a canonical IAM role ARN (`arn:gamja:iam::<ns>:role/<role>`).

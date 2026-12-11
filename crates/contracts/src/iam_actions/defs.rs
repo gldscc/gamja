@@ -284,3 +284,17 @@ pub mod iam {
     pub const SIMULATE_PRINCIPAL_POLICY: &str = "iam:SimulatePrincipalPolicy";
     pub const PASS_ROLE: &str = "iam:PassRole";
 }
+
+/// Canonical Gamja KVStore (AWS ElastiCache alias) IAM action identifiers.
+pub mod kvstore {
+    pub const ALL: &str = "kvstore:*";
+    pub const CONNECT: &str = "kvstore:Connect";
+    pub const CREATE_CLUSTER: &str = "kvstore:CreateCluster";
+    pub const DESCRIBE_CLUSTERS: &str = "kvstore:DescribeClusters";
+    pub const DELETE_CLUSTER: &str = "kvstore:DeleteCluster";
+    pub const MODIFY_CLUSTER: &str = "kvstore:ModifyCluster";
+    pub const LIST_CLUSTERS: &str = "kvstore:ListClusters";
+    pub const TAG_RESOURCE: &str = "kvstore:TagResource";
+    pub const UNTAG_RESOURCE: &str = "kvstore:UntagResource";
+    pub const LIST_TAGS: &str = "kvstore:ListTags";
+}

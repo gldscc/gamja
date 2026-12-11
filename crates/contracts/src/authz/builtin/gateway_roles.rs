@@ -332,3 +332,37 @@ pub(super) const GATEWAY_FUNCTION_POLICY_JSON: &str = r#"{
     }
   ]
 }"#;
+
+pub(super) const GATEWAY_KVSTORE_POLICY_JSON: &str = r#"{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "GatewayKvstoreRpcRoutes",
+      "Effect": "Allow",
+      "Action": "peer:RpcInvoke",
+      "Resource": [
+        "arn:gamja:rpc:::/v1/platform-table/rpc",
+        "arn:gamja:rpc:::/v1/platform-table/ensure",
+        "arn:gamja:rpc:::/v1/shield/read",
+        "arn:gamja:rpc:::/v1/shield/event"
+      ]
+    },
+    {
+      "Sid": "GatewayKvstorePlatformTableReadWrite",
+      "Effect": "Allow",
+      "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
+      "Resource": "arn:gamja:platform-table:::service/kvstore/*"
+    },
+    {
+      "Sid": "GatewayKvstorePlatformTableReadOnly",
+      "Effect": "Allow",
+      "Action": "peer:PlatformTableRead",
+      "Resource": [
+        "arn:gamja:platform-table:::service/auth/*",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.oidc",
+        "arn:gamja:platform-table:::service/shield/*"
+      ]
+    }
+  ]
+}"#;

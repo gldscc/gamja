@@ -2284,3 +2284,219 @@ fn stateless_gateways_never_write_auth_sessions_and_only_gateway_table_reaches_u
         );
     }
 }
+
+#[test]
+fn elasticache_kvstore_arn_normalization_and_validation() {
+    let parsed =
+        parse_arn("arn:aws:elasticache:us-east-1:123456789012:cluster:prod").expect("valid arn");
+    assert_eq!(parsed.canonical_service(), "kvstore");
+    assert_eq!(parsed.aws_wire_service(), "elasticache");
+    assert_eq!(
+        parsed.to_gamja_arn(),
+        "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod"
+    );
+    assert_eq!(
+        parsed.to_aws_arn(),
+        "arn:aws:elasticache:us-east-1:123456789012:cluster:prod"
+    );
+
+    // Typed constructors roundtrip cleanly across both partitions.
+    let cluster = Arn::kvstore_cluster("us-east-1", "root", "prod");
+    assert_eq!(
+        cluster.to_gamja_arn(),
+        "arn:gamja:kvstore:us-east-1:root:cluster:prod"
+    );
+    assert_eq!(
+        cluster.to_aws_arn(),
+        "arn:aws:elasticache:us-east-1:000000000000:cluster:prod"
+    );
+    let user = Arn::kvstore_user("us-east-1", "acme", "prod", "app");
+    assert_eq!(
+        user.to_gamja_arn(),
+        "arn:gamja:kvstore:us-east-1:acme:user:prod/app"
+    );
+    assert_eq!(
+        user.to_aws_arn(),
+        "arn:aws:elasticache:us-east-1:acme:user:prod/app"
+    );
+    assert_eq!(
+        Arn::kvstore_usergroup("us-east-1", "acme", "devs").to_aws_arn(),
+        "arn:aws:elasticache:us-east-1:acme:usergroup:devs"
+    );
+    assert_eq!(
+        Arn::kvstore_replication_group("us-east-1", "acme", "rg-1").to_aws_arn(),
+        "arn:aws:elasticache:us-east-1:acme:replicationgroup:rg-1"
+    );
+    assert_eq!(
+        Arn::kvstore_snapshot("us-east-1", "acme", "snap-1").to_aws_arn(),
+        "arn:aws:elasticache:us-east-1:acme:snapshot:snap-1"
+    );
+
+    for valid in [
+        "arn:gamja:kvstore:us-east-1:acme:cluster:prod",
+        "arn:aws:elasticache:us-east-1:acme:user:prod/app",
+        "arn:gamja:kvstore:us-east-1:acme:usergroup:devs",
+        "arn:aws:elasticache:us-east-1:acme:replicationgroup:rg-1",
+        "arn:gamja:kvstore:us-east-1:acme:snapshot:snap-1",
+    ] {
+        parse_arn(valid).unwrap_or_else(|e| panic!("expected valid kvstore ARN {valid}: {e}"));
+    }
+
+    for invalid in [
+        "arn:gamja:kvstore:us-east-1:acme:cluster:",
+        "arn:gamja:kvstore:us-east-1:acme:cluster:prod/sub",
+        "arn:gamja:kvstore:us-east-1:acme:cluster:..",
+        "arn:aws:elasticache:us-east-1:acme:user:prod",
+        "arn:aws:elasticache:us-east-1:acme:user:prod/",
+        "arn:aws:elasticache:us-east-1:acme:user:/app",
+        "arn:aws:elasticache:us-east-1:acme:user:prod/a/b",
+        "arn:gamja:kvstore:us-east-1:acme:usergroup:",
+        "arn:gamja:kvstore:us-east-1:acme:replicationgroup:../escape",
+        "arn:gamja:kvstore:us-east-1:acme:snapshot:",
+        "arn:gamja:kvstore:us-east-1:acme:unknown:foo",
+    ] {
+        assert!(
+            parse_arn(invalid).is_err(),
+            "expected invalid kvstore ARN to fail closed: {invalid}"
+        );
+    }
+}
+
+#[test]
+fn elasticache_and_kvstore_iam_policies_evaluate_bidirectionally() {
+    let caller = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: "arn:gamja:sts::123456789012:assumed-role/app/s1".into(),
+        namespace: "123456789012".into(),
+        userid: "app:s1".into(),
+        role_name: Some("app".into()),
+        role_session_name: Some("s1".into()),
+        source_identity: None,
+        issuer: None,
+        sub: None,
+        aud: Vec::new(),
+        tags: BTreeMap::new(),
+        transitive_tag_keys: Vec::new(),
+        claims: BTreeMap::new(),
+        auth_method: AuthMethod::SigV4,
+        expires_at: None,
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })
+    .unwrap();
+
+    let aws_policy_json = r#"{
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": ["elasticache:Connect", "elasticache:Describe*"],
+                "Resource": "arn:aws:elasticache:us-east-1:123456789012:cluster:prod"
+            }
+        ]
+    }"#;
+    let gamja_policy_json = r#"{
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Effect": "Allow",
+                "Action": ["kvstore:Connect", "kvstore:DescribeClusters"],
+                "Resource": "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod"
+            },
+            {
+                "Effect": "Deny",
+                "Action": "elasticache:DeleteCluster",
+                "Resource": "arn:aws:elasticache:us-east-1:123456789012:cluster:prod"
+            }
+        ]
+    }"#;
+
+    let build_set = |id: &str, json: &str| {
+        EffectiveSet::build(EffectiveSetInput {
+            identity_docs: vec![AuthzDoc {
+                doc_id: id.into(),
+                authoring_namespace: "123456789012".into(),
+                kind: PolicyKind::Managed,
+                policy: Arc::new(compile_policy(json, PolicyKind::Managed).unwrap()),
+            }],
+            ..Default::default()
+        })
+        .unwrap()
+    };
+
+    let aws_set = build_set("aws-pol", aws_policy_json);
+    let gamja_set = build_set("gamja-pol", gamja_policy_json);
+
+    // AWS elasticache policy authorizes canonical kvstore requests.
+    assert_eq!(
+        evaluate(
+            &aws_set,
+            &RequestContext::new(
+                &caller,
+                "kvstore:Connect",
+                "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
+                1_700_000_000,
+            ),
+            &mut NoTrace,
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate(
+            &aws_set,
+            &RequestContext::new(
+                &caller,
+                "kvstore:DescribeClusters",
+                "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
+                1_700_000_000,
+            ),
+            &mut NoTrace,
+        ),
+        Decision::Allow
+    );
+    // Unrelated cluster or action is still implicitly denied.
+    assert_eq!(
+        evaluate(
+            &aws_set,
+            &RequestContext::new(
+                &caller,
+                "kvstore:DeleteCluster",
+                "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
+                1_700_000_000,
+            ),
+            &mut NoTrace,
+        ),
+        Decision::Deny(DenyReason::ImplicitDeny)
+    );
+
+    // Canonical kvstore policy authorizes AWS elasticache requests, and explicit deny applies cross-alias.
+    assert_eq!(
+        evaluate(
+            &gamja_set,
+            &RequestContext::new(
+                &caller,
+                "elasticache:Connect",
+                "arn:aws:elasticache:us-east-1:123456789012:cluster:prod",
+                1_700_000_000,
+            ),
+            &mut NoTrace,
+        ),
+        Decision::Allow
+    );
+    assert_eq!(
+        evaluate(
+            &gamja_set,
+            &RequestContext::new(
+                &caller,
+                "kvstore:DeleteCluster",
+                "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
+                1_700_000_000,
+            ),
+            &mut NoTrace,
+        ),
+        Decision::Deny(DenyReason::ExplicitDeny)
+    );
+}

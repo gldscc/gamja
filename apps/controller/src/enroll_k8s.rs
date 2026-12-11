@@ -305,6 +305,7 @@ const SA_COMPONENT_ROLES: &[(&str, PeerRole)] = &[
     ("gw-sqs", PeerRole::GatewaySqs),
     ("gw-rdb", PeerRole::GatewayRdb),
     ("gw-function", PeerRole::GatewayFunction),
+    ("gw-kvstore", PeerRole::GatewayKvstore),
     ("id-vault", PeerRole::IdVault),
     ("id", PeerRole::IdVault),
     ("autopilot", PeerRole::Autopilot),
@@ -335,6 +336,7 @@ fn role_service_suffixes(role: PeerRole) -> &'static [&'static str] {
         PeerRole::GatewaySqs => &["gw-sqs"],
         PeerRole::GatewayRdb => &["gw-rdb"],
         PeerRole::GatewayFunction => &["gw-function"],
+        PeerRole::GatewayKvstore => &["gw-kvstore"],
         PeerRole::IdVault => &["id-vault"],
         PeerRole::GatewayNfs
         | PeerRole::CsiNode

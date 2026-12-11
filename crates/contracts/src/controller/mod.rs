@@ -143,6 +143,7 @@ pub enum PeerRole {
     GatewaySqs,
     GatewayRdb,
     GatewayFunction,
+    GatewayKvstore,
     IdVault,
     Autopilot,
     CsiNode,
@@ -166,6 +167,7 @@ impl PeerRole {
             Self::GatewaySqs => "gateway-sqs",
             Self::GatewayRdb => "gateway-rdb",
             Self::GatewayFunction => "gateway-function",
+            Self::GatewayKvstore => "gateway-kvstore",
             Self::IdVault => "id-vault",
             Self::Autopilot => "autopilot",
             Self::CsiNode => "csi-node",
@@ -189,6 +191,7 @@ impl PeerRole {
             "gateway-sqs" => Some(Self::GatewaySqs),
             "gateway-rdb" => Some(Self::GatewayRdb),
             "gateway-function" => Some(Self::GatewayFunction),
+            "gateway-kvstore" => Some(Self::GatewayKvstore),
             "id-vault" => Some(Self::IdVault),
             "autopilot" => Some(Self::Autopilot),
             "csi-node" => Some(Self::CsiNode),
@@ -223,6 +226,7 @@ impl PeerRole {
                 | Self::GatewaySqs
                 | Self::GatewayRdb
                 | Self::GatewayFunction
+                | Self::GatewayKvstore
                 | Self::IdVault
         )
     }

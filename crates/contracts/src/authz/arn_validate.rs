@@ -234,6 +234,39 @@ pub(super) fn validate_resource_by_service(
                 return Err(Error::InvalidArgument("invalid RDB/RDS ARN".into()));
             }
         }
+        "kvstore" => {
+            if let Some(tail) = resource.strip_prefix("user:") {
+                let Some((cluster, user)) = tail.split_once('/') else {
+                    return Err(Error::InvalidArgument(
+                        "KVStore/ElastiCache user ARN requires user:<cluster>/<user>".into(),
+                    ));
+                };
+                if cluster.is_empty()
+                    || user.is_empty()
+                    || user.contains('/')
+                    || has_unsafe_path_segments(tail)
+                {
+                    return Err(Error::InvalidArgument(
+                        "invalid KVStore/ElastiCache user ARN".into(),
+                    ));
+                }
+            } else if let Some(name) = resource
+                .strip_prefix("cluster:")
+                .or_else(|| resource.strip_prefix("usergroup:"))
+                .or_else(|| resource.strip_prefix("replicationgroup:"))
+                .or_else(|| resource.strip_prefix("snapshot:"))
+            {
+                if name.is_empty() || name.contains('/') || has_unsafe_path_segments(name) {
+                    return Err(Error::InvalidArgument(
+                        "invalid KVStore/ElastiCache ARN".into(),
+                    ));
+                }
+            } else {
+                return Err(Error::InvalidArgument(
+                    "KVStore/ElastiCache ARN requires cluster:<name>, user:<cluster>/<user>, usergroup:<name>, replicationgroup:<name>, or snapshot:<name>".into(),
+                ));
+            }
+        }
         "function" => {
             let Some(tail) = resource.strip_prefix("function:") else {
                 return Err(Error::InvalidArgument(

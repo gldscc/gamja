@@ -307,7 +307,7 @@ impl ShieldRpcExtension {
     }
 }
 
-const ALL_GATEWAY_AND_CONTROL_ROLES: [PeerRole; 11] = [
+const ALL_GATEWAY_AND_CONTROL_ROLES: [PeerRole; 12] = [
     PeerRole::Agent,
     PeerRole::Controller,
     PeerRole::Console,
@@ -319,6 +319,7 @@ const ALL_GATEWAY_AND_CONTROL_ROLES: [PeerRole; 11] = [
     PeerRole::GatewaySqs,
     PeerRole::GatewayRdb,
     PeerRole::GatewayFunction,
+    PeerRole::GatewayKvstore,
 ];
 
 impl RpcServiceExtension for ShieldRpcExtension {

@@ -38,6 +38,7 @@ const OPS_EVENT_INGEST_ROLES: &[PeerRole] = &[
     PeerRole::GatewayWebdav,
     PeerRole::GatewaySqs,
     PeerRole::GatewayRdb,
+    PeerRole::GatewayKvstore,
     PeerRole::CsiController,
 ];
 
