@@ -2,6 +2,7 @@
 
 use crate::sparse::{
     BLOCK_SIZE, BlockMaxWandIndex, Bm25Params, LinearNorm, SparseScoreMode, WandSearchScratch,
+    coalesce_sparse_terms, coalesce_sparse_terms_in_place, coalesce_sparse_terms_into,
     codec::{
         SPARSE_INDEX_MAGIC, decode_posting_block, decode_posting_list, decode_wand_index,
         encode_posting_block, encode_posting_list, encode_wand_index,
@@ -338,4 +339,107 @@ fn sparse_index_codec_roundtrip_empty_single_and_mixed_corpora() {
     assert!(mixed.remove_doc(5) && mixed_decoded.remove_doc(5));
     assert!(mixed.remove_doc(3) && mixed_decoded.remove_doc(3));
     assert_eq!(mixed_decoded, mixed);
+}
+
+#[test]
+fn sparse_term_coalescer_validation_determinism_and_scratch_reuse() {
+    // Empty and zero/-0.0 weights drop cleanly.
+    assert_eq!(coalesce_sparse_terms([]).unwrap(), Vec::new());
+    assert_eq!(
+        coalesce_sparse_terms([(1, 0.0), (2, -0.0), (1, 0.0)]).unwrap(),
+        Vec::new()
+    );
+
+    // Shuffled inputs with order-sensitive floating-point weights must produce bit-identical
+    // sorted unique results across all entrypoints (owned, scratch-into, in-place).
+    let perm_a = [
+        (30, 0.0),
+        (10, 1.0f32),
+        (10, 5e-8),
+        (2, 0.25),
+        (10, 5e-8),
+        (2, 0.75),
+        (7, -0.0),
+    ];
+    let perm_b = [
+        (2, 0.75),
+        (10, 5e-8),
+        (10, 1.0f32),
+        (30, -0.0),
+        (2, 0.25),
+        (10, 5e-8),
+    ];
+    let perm_c = [(10, 5e-8), (10, 5e-8), (10, 1.0f32), (2, 0.25), (2, 0.75)];
+    let res_a = coalesce_sparse_terms(perm_a).unwrap();
+    let res_b = coalesce_sparse_terms(perm_b).unwrap();
+    let res_c = coalesce_sparse_terms(perm_c).unwrap();
+    assert_eq!(res_a.len(), 2);
+    assert_eq!(res_a[0].0, 2);
+    assert_eq!(res_a[1].0, 10);
+    assert_eq!(res_a[0].1.to_bits(), 1.0f32.to_bits());
+    // Ascending accumulation: (5e-8 + 5e-8) + 1.0 = 1.0000001 (deterministic across all permutations).
+    assert_eq!(res_a[1].1.to_bits(), res_b[1].1.to_bits());
+    assert_eq!(res_a[1].1.to_bits(), res_c[1].1.to_bits());
+    assert!(res_a[1].1 > 1.0);
+
+    // Scratch reuse: capacity is retained across calls and cleared on error.
+    let mut scratch = Vec::with_capacity(16);
+    let init_cap = scratch.capacity();
+    coalesce_sparse_terms_into(perm_a, &mut scratch).unwrap();
+    assert_eq!(scratch, res_a);
+    assert_eq!(scratch.capacity(), init_cap);
+
+    let mut in_place = perm_b.to_vec();
+    coalesce_sparse_terms_in_place(&mut in_place).unwrap();
+    assert_eq!(in_place, res_a);
+
+    for bad in [
+        &[(1, -0.001)][..],
+        &[(1, 1.0), (2, f32::NAN)][..],
+        &[(1, f32::INFINITY)][..],
+        &[(1, f32::NEG_INFINITY)][..],
+        &[(5, f32::MAX), (5, f32::MAX)][..],
+    ] {
+        scratch.clear();
+        scratch.push((99, 1.0));
+        assert!(matches!(
+            coalesce_sparse_terms_into(bad.iter().copied(), &mut scratch),
+            Err(crate::Error::InvalidArgument(_))
+        ));
+        assert!(scratch.is_empty(), "scratch must be cleared on error");
+
+        let mut buf = bad.to_vec();
+        assert!(matches!(
+            coalesce_sparse_terms_in_place(&mut buf),
+            Err(crate::Error::InvalidArgument(_))
+        ));
+        assert!(buf.is_empty(), "in-place buffer must be cleared on error");
+    }
+
+    // WAND upsert + query parity across shuffled/repeated/zero-weight inputs and overflow guard.
+    let mut idx_a = BlockMaxWandIndex::with_default_bm25();
+    let mut idx_b = BlockMaxWandIndex::with_default_bm25();
+    idx_a.upsert_doc(1, &perm_a, 4).unwrap();
+    idx_b.upsert_doc(1, &perm_b, 4).unwrap();
+    assert_eq!(idx_a, idx_b);
+    assert!(matches!(
+        idx_a.upsert_doc(2, &[(10, f32::MAX), (10, f32::MAX)], 2),
+        Err(crate::Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        idx_a.search_sparse_dot(&[(10, f32::MAX), (10, f32::MAX)], 5, |_| true),
+        Err(crate::Error::InvalidArgument(_))
+    ));
+    let mut wand_sc = WandSearchScratch::new();
+    let hits_a = idx_a
+        .search_sparse_dot_with_scratch(&perm_a, 5, |_| true, &mut wand_sc)
+        .unwrap();
+    let hits_b = idx_b
+        .search_sparse_dot_with_scratch(&perm_b, 5, |_| true, &mut wand_sc)
+        .unwrap();
+    let brute = idx_a.brute_force_sparse_dot(&perm_c, 5, |_| true).unwrap();
+    assert_eq!(hits_a.len(), 1);
+    assert_eq!(hits_a[0].0, hits_b[0].0);
+    assert_eq!(hits_a[0].1.to_bits(), hits_b[0].1.to_bits());
+    assert_eq!(hits_a[0].1.to_bits(), brute[0].1.to_bits());
 }

@@ -21,8 +21,8 @@ pub use tokenizer::{
     is_cjk, term_id, tokenize_for_bm25, tokenize_unicode_cjk, tokenize_unicode_cjk_tokens,
 };
 pub use wand::{
-    BlockMaxWandIndex, SearchStats, SparseScoreMode, WandSearchScratch,
-    wand_search_lists_with_scratch,
+    BlockMaxWandIndex, SearchStats, SparseScoreMode, WandSearchScratch, coalesce_sparse_terms,
+    coalesce_sparse_terms_in_place, coalesce_sparse_terms_into, wand_search_lists_with_scratch,
 };
 
 /// Normalization strategy for [`weighted_linear_fuse_with_norm`].

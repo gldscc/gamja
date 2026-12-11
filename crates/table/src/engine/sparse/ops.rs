@@ -1,7 +1,6 @@
 //! Sparse `PostingList` block mutation and Block-Max WAND query execution re-exports.
 
 use model::{Error, Result};
-use std::collections::BTreeMap;
 use vector::sparse::{BLOCK_SIZE, Bm25Params, PostingBlock, PostingList, bm25_tf};
 
 pub use vector::sparse::{SparseScoreMode, WandSearchScratch, wand_search_lists_with_scratch};
@@ -173,20 +172,4 @@ pub fn wand_search_lists<F: FnMut(u64) -> bool>(
 ) -> Vec<(u64, f32)> {
     let mut scratch = WandSearchScratch::new();
     wand_search_lists_with_scratch(query_lists, mode, top_k, filter, &mut scratch)
-}
-
-/// Merges duplicate query term weights into strictly positive ascending `(term_id, weight)` pairs.
-pub fn merge_query_weights(raw: impl IntoIterator<Item = (u32, f32)>) -> Result<Vec<(u32, f32)>> {
-    let mut merged: BTreeMap<u32, f32> = BTreeMap::new();
-    for (tid, w) in raw {
-        if !w.is_finite() || w < 0.0 {
-            return Err(Error::InvalidArgument(
-                "sparse query weight must be finite and non-negative".into(),
-            ));
-        }
-        if w > 0.0 {
-            *merged.entry(tid).or_insert(0.0) += w;
-        }
-    }
-    Ok(merged.into_iter().collect())
 }

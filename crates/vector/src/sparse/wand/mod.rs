@@ -286,7 +286,7 @@ impl BlockMaxWandIndex {
         mut filter: F,
     ) -> Result<Vec<(u64, f32)>> {
         let mut merged = Vec::new();
-        merge_dot_terms(query_sv, &mut merged)?;
+        coalesce_sparse_terms_into(query_sv.iter().copied(), &mut merged)?;
         if top_k == 0 || self.doc_lens.is_empty() {
             return Ok(Vec::new());
         }
@@ -327,26 +327,6 @@ pub(super) fn merge_bm25_terms(query_terms: &[(u32, u32)], out: &mut Vec<(u32, u
             out.push((tid, qtf));
         }
     }
-    coalesce_sorted_terms(out, u32::saturating_add);
-}
-
-pub(super) fn merge_dot_terms(query_sv: &[(u32, f32)], out: &mut Vec<(u32, f32)>) -> Result<()> {
-    out.clear();
-    for &(tid, qw) in query_sv {
-        if !qw.is_finite() || qw < 0.0 {
-            return Err(Error::InvalidArgument(
-                "sparse query weight must be finite and non-negative".into(),
-            ));
-        }
-        if qw > 0.0 {
-            out.push((tid, qw));
-        }
-    }
-    coalesce_sorted_terms(out, |a, b| a + b);
-    Ok(())
-}
-
-fn coalesce_sorted_terms<W: Copy>(out: &mut Vec<(u32, W)>, combine: fn(W, W) -> W) {
     if out.len() <= 1 {
         return;
     }
@@ -354,11 +334,104 @@ fn coalesce_sorted_terms<W: Copy>(out: &mut Vec<(u32, W)>, combine: fn(W, W) -> 
     let mut write = 0usize;
     for read in 1..out.len() {
         if out[read].0 == out[write].0 {
-            out[write].1 = combine(out[write].1, out[read].1);
+            out[write].1 = out[write].1.saturating_add(out[read].1);
         } else {
             write += 1;
             out[write] = out[read];
         }
     }
     out.truncate(write + 1);
+}
+
+#[inline]
+fn validate_sparse_weight(w: f32) -> Result<bool> {
+    if !w.is_finite() || w < 0.0 {
+        return Err(Error::InvalidArgument(
+            "sparse term weight must be finite and non-negative".into(),
+        ));
+    }
+    Ok(w > 0.0)
+}
+
+fn sort_and_coalesce_positive_terms(terms: &mut Vec<(u32, f32)>) -> Result<()> {
+    if terms.len() <= 1 {
+        return Ok(());
+    }
+    // Sort by (term_id, weight) so duplicate-term summation is deterministic and
+    // permutation-invariant across input orderings.
+    terms.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let mut write = 0usize;
+    for read in 1..terms.len() {
+        if terms[read].0 == terms[write].0 {
+            let sum = terms[write].1 + terms[read].1;
+            if !sum.is_finite() {
+                terms.clear();
+                return Err(Error::InvalidArgument(
+                    "sparse term weight must be finite and non-negative".into(),
+                ));
+            }
+            terms[write].1 = sum;
+        } else {
+            write += 1;
+            terms[write] = terms[read];
+        }
+    }
+    terms.truncate(write + 1);
+    Ok(())
+}
+
+/// Validates and coalesces `(term_id, weight)` pairs in place into strictly positive,
+/// finite, ascending unique `(term_id, weight)` entries using deterministic accumulation order.
+///
+/// Clears `terms` if any entry has a non-finite or negative weight, or if a coalesced sum overflows.
+pub fn coalesce_sparse_terms_in_place(terms: &mut Vec<(u32, f32)>) -> Result<()> {
+    let mut keep = 0usize;
+    for read in 0..terms.len() {
+        let (tid, w) = terms[read];
+        match validate_sparse_weight(w) {
+            Ok(true) => {
+                terms[keep] = (tid, w);
+                keep += 1;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                terms.clear();
+                return Err(err);
+            }
+        }
+    }
+    terms.truncate(keep);
+    sort_and_coalesce_positive_terms(terms)
+}
+
+/// Validates and coalesces `raw` `(term_id, weight)` pairs into `out` (reusing its capacity)
+/// as strictly positive, finite, ascending unique `(term_id, weight)` entries.
+///
+/// Clears `out` if any entry has a non-finite or negative weight, or if a coalesced sum overflows.
+pub fn coalesce_sparse_terms_into(
+    raw: impl IntoIterator<Item = (u32, f32)>,
+    out: &mut Vec<(u32, f32)>,
+) -> Result<()> {
+    let iter = raw.into_iter();
+    out.clear();
+    out.reserve(iter.size_hint().0);
+    for (tid, w) in iter {
+        match validate_sparse_weight(w) {
+            Ok(true) => out.push((tid, w)),
+            Ok(false) => {}
+            Err(err) => {
+                out.clear();
+                return Err(err);
+            }
+        }
+    }
+    sort_and_coalesce_positive_terms(out)
+}
+
+/// Validates and coalesces `raw` `(term_id, weight)` pairs into strictly positive,
+/// finite, ascending unique `(term_id, weight)` entries.
+pub fn coalesce_sparse_terms(raw: impl IntoIterator<Item = (u32, f32)>) -> Result<Vec<(u32, f32)>> {
+    let mut out = Vec::new();
+    coalesce_sparse_terms_into(raw, &mut out)?;
+    Ok(out)
 }
