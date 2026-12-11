@@ -12,6 +12,7 @@ export type ObjectRow =
 
 export interface ObjectBrowserRowsProps {
   rows: ObjectRow[];
+  emptyMessage: string;
   selectedBucket: string;
   loadingObjects: boolean;
   objectsError: Error | null;
@@ -25,6 +26,7 @@ export interface ObjectBrowserRowsProps {
 
 export function ObjectBrowserRows({
   rows,
+  emptyMessage,
   selectedBucket,
   loadingObjects,
   objectsError,
@@ -42,7 +44,7 @@ export function ObjectBrowserRows({
         subject={t('user.objects', undefined, locale)}
         loading={loadingObjects}
         error={objectsError}
-        emptyMessage={t('empty.objects', undefined, locale)}
+        emptyMessage={emptyMessage}
         onRetry={onRetry}
       />
     );

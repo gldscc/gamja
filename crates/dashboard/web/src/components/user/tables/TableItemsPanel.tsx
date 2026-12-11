@@ -2,7 +2,8 @@ import { RowActions } from '@/components/shared/RowActions';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import { FileJson, Play, Plus, Trash2 } from 'lucide-react';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
+import type { CursorNavigation } from '@/hooks/useCursorPage';
 import { Button } from '@/components/ui/button';
 import { t } from '@/lib/i18n';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -42,8 +43,7 @@ export interface TableItemsPanelProps {
   onQueryPkChange: (pk: string) => void;
   querySk: string;
   onQuerySkChange: (sk: string) => void;
-  itemPage: number;
-  onItemPageChange: (page: number) => void;
+  itemNavigation: CursorNavigation;
   onRunQuery: () => void;
   onRefresh: () => Promise<void>;
   onItemsMutated: () => Promise<void>;
@@ -64,20 +64,16 @@ export function TableItemsPanel({
   onQueryPkChange,
   querySk,
   onQuerySkChange,
-  itemPage,
-  onItemPageChange,
+  itemNavigation,
   onRunQuery,
   onRefresh,
   onItemsMutated,
 }: TableItemsPanelProps) {
-  const [itemPageSize, setItemPageSize] = React.useState(10);
   const [itemEditorOpen, setItemEditorOpen] = React.useState(false);
   const [itemEditorMode, setItemEditorMode] = React.useState<'put' | 'update'>('put');
   const [editingKey, setEditingKey] = React.useState<Record<string, unknown> | null>(null);
   const [itemJson, setItemJson] = React.useState('');
   const [deleteItemTarget, setDeleteItemTarget] = React.useState<TableItemRecord | null>(null);
-
-  const pagedItems = paginateSlice(items, itemPage, itemPageSize);
 
   return (
     <>
@@ -176,20 +172,24 @@ export function TableItemsPanel({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {pagedItems.rows.length === 0 ? (
+            {items.length === 0 ? (
               <TableStateRow
                 colSpan={3}
                 subject={t('tables.tab_items', undefined, locale)}
-                emptyMessage={t('empty.items', undefined, locale)}
+                emptyMessage={cursorEmptyMessage(
+                  itemNavigation,
+                  t('empty.items', undefined, locale),
+                  locale,
+                )}
                 loading={itemsLoading}
                 error={items.length === 0 ? itemsError : null}
                 onRetry={() => void onRefresh()}
               />
             ) : (
-              pagedItems.rows.map((item, idx) => {
+              items.map((item, idx) => {
                 const keyLabel = formatTableItemKey(item, activeTable);
                 return (
-                  <TableRow key={`${pagedItems.window.start + idx}`}>
+                  <TableRow key={idx}>
                     <TableCell className="whitespace-pre-wrap font-code text-xs font-medium">
                       {keyLabel}
                     </TableCell>
@@ -228,12 +228,9 @@ export function TableItemsPanel({
           </TableBody>
         </Table>
 
-        <PaginationBar
-          total={items.length}
-          page={pagedItems.window.page}
-          pageSize={itemPageSize}
-          onPageChange={onItemPageChange}
-          onPageSizeChange={setItemPageSize}
+        <CursorPaginationBar
+          navigation={itemNavigation}
+          locale={locale}
           ariaLabel={t('tables.items_pagination', undefined, locale)}
         />
       </Card>

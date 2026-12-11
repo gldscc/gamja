@@ -42,6 +42,8 @@ export const getShares = (options?: RequestOptions) =>
 export const getUserUsage = (options?: RequestOptions) =>
   fetchJson<UserUsageResponse>('/console/api/user/usage', options);
 
+export const FILE_LIST_PAGE_SIZE = 20;
+
 export const listFiles = (
   query: { share: string; path?: string; after?: string | null; limit?: number },
   options: RequestOptions = {},
@@ -49,7 +51,7 @@ export const listFiles = (
   const { csrf, ...rest } = options;
   return jsonPost<FileListResponse>(
     '/console/api/user/files/list',
-    { limit: 20, ...query },
+    { limit: FILE_LIST_PAGE_SIZE, ...query },
     csrf || '',
     rest,
   );

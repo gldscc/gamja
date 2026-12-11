@@ -115,16 +115,13 @@ export function BucketsView({
             loadingObjects={state.loadingObjects}
             objectsError={state.objectsError}
             objectsUpdatedAt={state.objectsUpdatedAt}
-            objectPage={state.objectPage}
-            onObjectPageChange={state.setObjectPage}
+            objectNavigation={state.objectNavigation}
             uploadBusy={state.uploadBusy}
             uploadProgress={state.uploadProgress}
             uploadStatusText={state.uploadStatusText}
             onUploadFile={state.performUpload}
             onCancelUpload={state.cancelUpload}
-            pendingUploads={state.pendingUploads}
-            pendingUploadsError={state.pendingUploadsError}
-            pendingUploadsUpdatedAt={state.pendingUploadsUpdatedAt}
+            pendingUploadsResource={state.pendingUploadsResource}
             onDiscardUpload={state.handleDiscardUpload}
             s3Endpoint={state.s3Endpoint}
             locale={locale}
@@ -178,7 +175,7 @@ export function BucketsView({
         onCopyTargetChange={state.setCopyTarget}
         presignTarget={state.presignTarget}
         onPresignTargetChange={state.setPresignTarget}
-        onReloadObjects={state.loadObjects}
+        onReloadObjects={state.restartObjects}
       />
     </div>
   );

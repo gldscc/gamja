@@ -4,10 +4,11 @@ import { ShareDirectoryPanel } from '@/components/user/files/ShareDirectoryPanel
 import { ShareListPanel } from '@/components/user/files/ShareListPanel';
 import { ShareMountCards } from '@/components/user/files/ShareMountCards';
 import { useLatestRequest, useRequestScope, type RequestScope } from '@/hooks/useLatestRequest';
-import { useResource } from '@/hooks/useResource';
+import { useCursorPage } from '@/hooks/useCursorPage';
 import { useStorageUpload } from '@/hooks/useStorageUpload';
 import {
   ApiError,
+  FILE_LIST_PAGE_SIZE,
   containerCommand,
   getShares,
   getUserUsage,
@@ -192,20 +193,19 @@ function DirectoryContents({
 }: DirectoryContentsProps) {
   const selectedShareId = share.id;
   const [pathInput, setPathInput] = React.useState(dirPath);
-  const [entryPage, setEntryPage] = React.useState(1);
 
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [renameTarget, setRenameTarget] = React.useState<FileEntry | null>(null);
   const [deleteEntryTarget, setDeleteEntryTarget] = React.useState<FileEntry | null>(null);
 
-  const dirResource = useResource<FileListResponse>(
-    () =>
+  const dirResource = useCursorPage<FileListResponse>(
+    scope.key,
+    (after, signal) =>
       listFiles(
-        { share: selectedShareId, path: dirPath, after: null, limit: 200 },
-        { csrf: csrfToken },
+        { share: selectedShareId, path: dirPath, after, limit: FILE_LIST_PAGE_SIZE },
+        { csrf: csrfToken, signal },
       ),
-    [selectedShareId, dirPath, csrfToken],
-    { key: scope.key },
+    [csrfToken],
   );
 
   const fileList = dirResource.data ?? null;
@@ -216,7 +216,7 @@ function DirectoryContents({
 
   const uploads = useStorageUpload({
     canDispatch: scope.isCurrent,
-    onReload: loadDirectory,
+    onReload: dirResource.restart,
     locale,
   });
 
@@ -254,8 +254,7 @@ function DirectoryContents({
         loadingEntries={loadingEntries}
         entriesError={entriesError}
         entriesUpdatedAt={entriesUpdatedAt}
-        entryPage={entryPage}
-        onEntryPageChange={setEntryPage}
+        entryNavigation={dirResource.navigation}
         uploadProgress={uploads.uploadProgress}
         uploadStatusText={uploads.uploadStatusText}
         onUploadFile={handleUploadFile}
@@ -279,7 +278,7 @@ function DirectoryContents({
         onRenameTargetChange={setRenameTarget}
         deleteEntryTarget={deleteEntryTarget}
         onDeleteEntryTargetChange={setDeleteEntryTarget}
-        onReloadDirectory={loadDirectory}
+        onReloadDirectory={dirResource.restart}
       />
     </>
   );

@@ -83,8 +83,15 @@ function browser(
       loadingEntries={state.loading}
       entriesError={null}
       entriesUpdatedAt={null}
-      entryPage={1}
-      onEntryPageChange={vi.fn()}
+      entryNavigation={{
+        page: 1,
+        hasNext: false,
+        hasPrevious: false,
+        canAdvance: false,
+        first: vi.fn(),
+        previous: vi.fn(),
+        next: vi.fn(),
+      }}
       locale="en"
       onBackToShares={vi.fn()}
       onRenameEntry={vi.fn()}

@@ -47,8 +47,15 @@ function renderPanel(table: TableOverviewView, items: TableItemRecord[]) {
       onQueryPkChange={vi.fn()}
       querySk=""
       onQuerySkChange={vi.fn()}
-      itemPage={1}
-      onItemPageChange={vi.fn()}
+      itemNavigation={{
+        page: 1,
+        hasNext: false,
+        hasPrevious: false,
+        canAdvance: false,
+        first: vi.fn(),
+        previous: vi.fn(),
+        next: vi.fn(),
+      }}
       onRunQuery={onRunQuery}
       onRefresh={onRefresh}
       onItemsMutated={onItemsMutated}

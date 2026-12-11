@@ -32,6 +32,8 @@ export function RegistryView({
         loadingRepos={state.loadingRepos}
         reposError={state.reposError}
         reposUpdatedAt={state.reposUpdatedAt}
+        reposNavigation={state.reposNavigation}
+        onRefreshRepos={state.refreshRepos}
         usageError={state.usageError}
         createRepoOpen={state.createRepoOpen}
         newRepoName={state.newRepoName}

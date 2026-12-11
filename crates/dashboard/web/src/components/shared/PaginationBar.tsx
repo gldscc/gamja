@@ -9,6 +9,8 @@ import {
 } from '@/components/ui/select';
 import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
+import type { CursorNavigation } from '@/hooks/useCursorPage';
+import type { Locale } from '@/lib/types';
 
 const DEFAULT_PAGE_SIZE_OPTIONS = [5, 10, 25, 50] as const;
 
@@ -143,4 +145,59 @@ export function PaginationBar({
       </div>
     </nav>
   );
+}
+
+/** No synthesized totals or last-page jump for opaque server continuations. */
+export function CursorPaginationBar({
+  navigation,
+  ariaLabel,
+  locale,
+}: {
+  navigation: CursorNavigation;
+  ariaLabel: string;
+  locale: Locale;
+}) {
+  if (!navigation.hasPrevious && !navigation.hasNext) return null;
+  return (
+    <nav
+      aria-label={ariaLabel}
+      className="flex flex-wrap items-center justify-end gap-1.5 border-t border-line-soft bg-canvas px-4 py-2.5 text-xs text-muted"
+    >
+      <IconButton
+        icon={ChevronsLeft}
+        label={t('pagination.first', undefined, locale)}
+        variant="secondary"
+        disabled={!navigation.hasPrevious}
+        onClick={navigation.first}
+      />
+      <IconButton
+        icon={ChevronLeft}
+        label={t('pagination.prev', undefined, locale)}
+        variant="secondary"
+        disabled={!navigation.hasPrevious}
+        onClick={navigation.previous}
+      />
+      <span className="px-2 tabular-nums text-ink">
+        {t('pagination.page', { page: navigation.page }, locale)}
+      </span>
+      <IconButton
+        icon={ChevronRight}
+        label={t('pagination.next', undefined, locale)}
+        variant="secondary"
+        disabled={!navigation.canAdvance}
+        onClick={navigation.next}
+      />
+    </nav>
+  );
+}
+
+/** A zero-row continuation page is not an empty collection. */
+export function cursorEmptyMessage(
+  navigation: CursorNavigation,
+  collectionEmptyMessage: string,
+  locale: Locale,
+): string {
+  if (navigation.hasNext) return t('pagination.empty_more', undefined, locale);
+  if (navigation.hasPrevious) return t('pagination.empty_page', undefined, locale);
+  return collectionEmptyMessage;
 }

@@ -140,6 +140,11 @@ export interface UploadSession {
   source: UploadSource;
 }
 
+export interface UploadListResponse {
+  sessions: UploadSession[];
+  next_cursor?: string | null;
+}
+
 export interface UploadPart {
   number: number;
   size: number;

@@ -1,20 +1,9 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/notifications';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useCursorPage } from '@/hooks/useCursorPage';
 import { useResource } from '@/hooks/useResource';
-import {
-  createUserRepository,
-  getRegistry,
-  getUserUsage,
-  registryCommand,
-  settle,
-  toError,
-} from '@/lib/api';
-import type {
-  RegistryImage,
-  RegistryQueryResponse,
-  UserUsageResponse,
-} from '@/lib/types';
+import { createUserRepository, getRegistry, getUserUsage, registryCommand } from '@/lib/api';
+import type { RegistryImage, RegistryQueryResponse, UserUsageResponse } from '@/lib/types';
 import { t } from '@/lib/i18n';
 
 export function useRegistryState({
@@ -28,13 +17,8 @@ export function useRegistryState({
 }) {
   const { toast } = useToast();
 
-  const [repoData, setRepoData] = React.useState<RegistryQueryResponse | null>(null);
-  const [usage, setUsage] = React.useState<UserUsageResponse | null>(null);
   const [prefixInput, setPrefixInput] = React.useState('');
-  const [loadingRepos, setLoadingRepos] = React.useState(true);
-  const [reposError, setReposError] = React.useState<Error | null>(null);
-  const [reposUpdatedAt, setReposUpdatedAt] = React.useState<number | null>(null);
-  const [usageError, setUsageError] = React.useState<Error | null>(null);
+  const [submittedPrefix, setSubmittedPrefix] = React.useState('');
 
   const [createRepoOpen, setCreateRepoOpen] = React.useState(false);
   const [newRepoName, setNewRepoName] = React.useState('');
@@ -51,8 +35,6 @@ export function useRegistryState({
   const [mountOpen, setMountOpen] = React.useState(false);
   const [mountTargetRepo, setMountTargetRepo] = React.useState<string | null>(null);
   const [mountTargetRef, setMountTargetRef] = React.useState<string>('latest');
-
-  const reposReq = useLatestRequest();
 
   const activeSelection =
     selectedManifestScope &&
@@ -76,43 +58,53 @@ export function useRegistryState({
     [selectedRepo, mode],
   );
 
-  const loadRepos = React.useCallback(
-    async (prefix = '') => {
-      setLoadingRepos(true);
-      await reposReq.run(
-        () =>
-          Promise.all([
-            getRegistry({ prefix }, { csrf: csrfToken }),
-            settle(getUserUsage()),
-          ]),
-        ([res, usageRes]) => {
-          setRepoData(res);
-          setReposError(null);
-          setReposUpdatedAt(Date.now());
-          if (usageRes.ok) setUsage(usageRes.value);
-          setUsageError(usageRes.ok ? null : usageRes.error);
-          const repos = (res.items ?? []).filter((x): x is string => typeof x === 'string');
-          onReposLoaded?.(repos);
-        },
-        (err) => setReposError(toError(err)),
-        () => setLoadingRepos(false),
-      );
-    },
-    [csrfToken, onReposLoaded, reposReq],
+  const reposResource = useCursorPage<RegistryQueryResponse>(
+    JSON.stringify([submittedPrefix]),
+    (after, signal) =>
+      getRegistry(
+        { prefix: submittedPrefix, ...(after === null ? {} : { after }) },
+        { csrf: csrfToken, signal },
+      ),
+    [csrfToken],
   );
+  const usageResource = useResource<UserUsageResponse>(() => getUserUsage(), [csrfToken]);
+  const repoData = reposResource.data ?? null;
+
+  React.useEffect(() => {
+    if (repoData && submittedPrefix === '' && reposResource.navigation.page === 1) {
+      onReposLoaded?.((repoData.items ?? []).filter((x): x is string => typeof x === 'string'));
+    }
+  }, [repoData, submittedPrefix, reposResource.navigation.page, onReposLoaded]);
+
+  async function refreshRepos() {
+    await Promise.all([reposResource.reload(), usageResource.reload()]);
+  }
+
+  async function loadRepos(prefix: string) {
+    if (prefix === submittedPrefix) {
+      await Promise.all([reposResource.restart(), usageResource.reload()]);
+    } else {
+      setSubmittedPrefix(prefix);
+      await usageResource.reload();
+    }
+  }
 
   const repositoryScopePrefix = selectedRepo ? `${selectedRepo}\0` : '';
   const imagesKey = selectedRepo ? `${repositoryScopePrefix}${mode}` : '';
-  const imagesResource = useResource<RegistryQueryResponse | null>(
-    async () => {
+  const imagesResource = useCursorPage<RegistryQueryResponse>(
+    imagesKey,
+    async (after, signal) => {
       if (!selectedRepo) return null;
       return getRegistry(
-        { repository: selectedRepo, manifests: mode === 'manifests' },
-        { csrf: csrfToken },
+        {
+          repository: selectedRepo,
+          manifests: mode === 'manifests',
+          ...(after === null ? {} : { after }),
+        },
+        { csrf: csrfToken, signal },
       );
     },
     [csrfToken],
-    { key: imagesKey },
   );
 
   const manifestKey = selectedRepo && selectedRef ? `${repositoryScopePrefix}${selectedRef}` : '';
@@ -128,10 +120,6 @@ export function useRegistryState({
     { key: manifestKey },
   );
 
-  React.useEffect(() => {
-    void loadRepos('');
-  }, [loadRepos]);
-
   async function handleCreateRepo(event: React.FormEvent) {
     event.preventDefault();
     const trimmed = newRepoName.trim();
@@ -142,7 +130,7 @@ export function useRegistryState({
       setCreateRepoOpen(false);
       setNewRepoName('');
       toast(t('registry.repo_created', { name: trimmed }), 'success');
-      await loadRepos(prefixInput);
+      await Promise.all([reposResource.scope.invalidate(() => true), usageResource.reload()]);
     } catch {
       toast(t('registry.repo_create_failed'), 'error');
     } finally {
@@ -186,13 +174,15 @@ export function useRegistryState({
 
   return {
     repoData,
-    usage,
-    usageError,
-    reposError,
-    reposUpdatedAt,
+    usage: usageResource.data ?? null,
+    usageError: usageResource.error,
+    reposError: reposResource.error,
+    reposUpdatedAt: reposResource.updatedAt,
+    reposNavigation: reposResource.navigation,
+    refreshRepos,
     prefixInput,
     setPrefixInput,
-    loadingRepos,
+    loadingRepos: reposResource.refreshing,
     createRepoOpen,
     setCreateRepoOpen,
     newRepoName,
