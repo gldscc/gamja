@@ -7,6 +7,8 @@
 
 pub mod batch;
 pub mod cascade;
+#[cfg(test)]
+mod centroid_tests;
 pub mod codec;
 pub mod lire;
 pub mod list;
@@ -27,6 +29,8 @@ pub use search::{
     SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh,
     search_spfresh_cascade, search_spfresh_with_cascade, search_spfresh_with_rerank,
 };
+
+use std::cmp::Ordering;
 
 use crate::{
     DistanceMetric, DistanceMetricExt, Error, FwhtRotator, QuantizerKind, RawEncoding, Result,
@@ -140,58 +144,52 @@ impl CentroidDirectory {
         self.entries.iter_mut().find(|e| e.list_id == list_id)
     }
 
+    /// Scores valid centroids using the same metric and dimension checks for routing and probing.
+    fn centroid_distances(&self, query: &[f32]) -> impl Iterator<Item = (f32, PostingListId)> {
+        let entries = if query.len() == self.config.dim {
+            self.entries.as_slice()
+        } else {
+            &[]
+        };
+        entries
+            .iter()
+            .filter(|entry| entry.centroid.len() == self.config.dim)
+            .map(move |entry| {
+                (
+                    self.config.metric.distance(query, &entry.centroid),
+                    entry.list_id,
+                )
+            })
+    }
+
     /// Returns the nearest [`PostingListId`] for `vec`, or `None` if the directory is empty.
     pub fn assign_nearest(&self, vec: &[f32]) -> Option<PostingListId> {
-        if self.entries.is_empty() || vec.len() != self.config.dim {
-            return None;
-        }
-        let mut best: Option<(f32, PostingListId)> = None;
-        for entry in &self.entries {
-            if entry.centroid.len() != self.config.dim {
-                continue;
-            }
-            let dist = self.config.metric.distance(vec, &entry.centroid);
-            let replace = match best {
-                None => true,
-                Some((best_dist, best_id)) => {
-                    matches!(
-                        dist.total_cmp(&best_dist),
-                        std::cmp::Ordering::Less
-                            | std::cmp::Ordering::Equal if entry.list_id < best_id
-                    )
-                }
-            };
-            if replace {
-                best = Some((dist, entry.list_id));
-            }
-        }
-        best.map(|(_, id)| id)
+        self.centroid_distances(vec)
+            .min_by(compare_centroid_candidates)
+            .map(|(_, id)| id)
     }
 
     /// Populates `out` with up to `nprobe` nearest `(distance, list_id)` pairs sorted ascending.
     pub fn top_nprobe(&self, query: &[f32], nprobe: usize, out: &mut Vec<(f32, PostingListId)>) {
         out.clear();
         let probe = nprobe.min(self.entries.len());
-        if probe == 0 || query.len() != self.config.dim {
+        if probe == 0 {
             return;
         }
-        for entry in &self.entries {
-            if entry.centroid.len() != self.config.dim {
-                continue;
-            }
-            let dist = self.config.metric.distance(query, &entry.centroid);
-            out.push((dist, entry.list_id));
-        }
+        out.extend(self.centroid_distances(query));
         let actual_probe = probe.min(out.len());
         if actual_probe == 0 {
             return;
         }
         if actual_probe < out.len() {
-            out.select_nth_unstable_by(actual_probe - 1, |a, b| {
-                a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
-            });
+            out.select_nth_unstable_by(actual_probe - 1, compare_centroid_candidates);
             out.truncate(actual_probe);
         }
-        out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        out.sort_by(compare_centroid_candidates);
     }
+}
+
+// Distance is the primary key; the stable list ID breaks only equal-distance ties.
+fn compare_centroid_candidates(a: &(f32, PostingListId), b: &(f32, PostingListId)) -> Ordering {
+    a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
 }
