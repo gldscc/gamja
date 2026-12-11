@@ -449,7 +449,7 @@ mod tests {
         f_local.register_container(follower_id, f_router.primary_shard().block_container());
         let f_target = placement::replication::ReplicaTarget {
             replica: follower_id,
-            pool: "pool".into(),
+            pool: format!("{:032x}", 3u128),
             node: "follower".into(),
             zone: None,
             rack: Some("r1".into()),

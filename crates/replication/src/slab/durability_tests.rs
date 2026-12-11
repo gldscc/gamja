@@ -385,7 +385,7 @@ fn b3_two_phase_checkpoint_replay_handles_delta_before_base_with_exact_refcounts
     let dir_idx = StripeDir::new();
     let cas = CasIndex::new();
     let pending = Mutex::new(HashMap::new());
-    let (_wal, _) = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending)?;
+    let _wal = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending)?;
 
     // Exact refcounts: delta=2 (not dropped!), base=3 (not double-counted to 4!).
     assert_eq!(cas.refcount_of(delta.content_id), Some(2));
@@ -522,7 +522,7 @@ fn b3_ring_fallback_checkpoint_does_not_merge_stale_store_checkpoint() -> Result
         let dir_idx = StripeDir::new();
         let cas = CasIndex::new();
         let pending = Mutex::new(HashMap::new());
-        let (wal, _) = MetaWal::open_and_replay_ring(ring, Some(&store), &dir_idx, &cas, &pending)?;
+        let wal = MetaWal::open_and_replay_ring(ring, Some(&store), &dir_idx, &cas, &pending)?;
 
         // Commit A(rc=2) and B(rc=1), then checkpoint into volume::Store.
         wal.apply_committed_stripes(
@@ -568,7 +568,7 @@ fn b3_ring_fallback_checkpoint_does_not_merge_stale_store_checkpoint() -> Result
     let dir_reopen = StripeDir::new();
     let cas_reopen = CasIndex::new();
     let pending_reopen = Mutex::new(HashMap::new());
-    let (_wal, _) = MetaWal::open_and_replay_ring(
+    let _wal = MetaWal::open_and_replay_ring(
         ring,
         Some(&store),
         &dir_reopen,

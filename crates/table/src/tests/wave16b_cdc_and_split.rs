@@ -205,6 +205,7 @@ fn open_cluster_block_transport(
 fn open_cluster_slab_fabric(
     root: &std::path::Path,
     meta_sub: &str,
+    local_id: u8,
     shard_tx: &Arc<replication::slab::BlockTransport>,
 ) -> Result<Arc<replication::slab::SlabFabric>> {
     let make_target = |id: u8| placement::replication::ReplicaTarget {
@@ -228,14 +229,17 @@ fn open_cluster_slab_fabric(
         root.join(format!("{meta_sub}.img")),
         volume::block_container::MIN_CONTAINER_CAPACITY,
         volume::block_container::BlockContainerFormat {
-            pool_id: [1; 16],
-            replica_id: [1; 16],
+            pool_id: u128::from(local_id).to_be_bytes(),
+            replica_id: [local_id; 16],
             disk_id: meta_sub.to_owned(),
             slab_slot_bytes: None,
         },
     )?;
     let mut cfg =
         replication::slab::SlabConfig::new(vec![make_target(1), make_target(2), make_target(3)]);
+    // Each independent MetaWal owns a distinct replica SlabId namespace. Startup
+    // reconciliation must not classify another active fabric's shards as abandoned.
+    cfg.primary_hint = Some(contracts::replication::ReplicaId([local_id; 16]));
     cfg.meta_ring = Some(Arc::clone(
         meta_container.ring_wal(volume::block_container::RingLane::MetaWal),
     ));
@@ -251,7 +255,7 @@ fn wave16b_zero_cdc_on_non_gsi_user_and_platform_tables_including_sync_gsi() -> 
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("cdc-zero.img"));
     let shard_tx = open_cluster_block_transport(dir.path(), "slabs")?;
-    let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", &shard_tx)?);
+    let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", 1, &shard_tx)?);
     let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>);
 
     // 1. User table with TTL (no GSI, stream disabled) across every write path.
@@ -387,7 +391,7 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("cdc-dual-wm.img"));
     let shard_tx = open_cluster_block_transport(dir.path(), "slabs-wm")?;
-    let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", &shard_tx)?);
+    let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", 1, &shard_tx)?);
     let clock_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
     let clock_ref = Arc::clone(&clock_ms);
     let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>)
@@ -534,8 +538,8 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
 fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let shard_tx = open_cluster_block_transport(dir.path(), "split-sec-slabs")?;
-    let src_fabric = open_cluster_slab_fabric(dir.path(), "src-meta", &shard_tx)?;
-    let dst_fabric = open_cluster_slab_fabric(dir.path(), "dst-meta", &shard_tx)?;
+    let src_fabric = open_cluster_slab_fabric(dir.path(), "src-meta", 1, &shard_tx)?;
+    let dst_fabric = open_cluster_slab_fabric(dir.path(), "dst-meta", 2, &shard_tx)?;
     let src_spy = RefCountSpySlab::wrap(src_fabric);
     let dst_spy = RefCountSpySlab::wrap(dst_fabric);
 
@@ -685,6 +689,59 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
         );
     }
 
+    // Simulate a KV commit failure while the snapshot extents are still owned by
+    // the source and destination: a stale snapshot after their deletion is not
+    // a valid rollback fixture.
+    struct FailImportBridge {
+        fail_commits: AtomicBool,
+    }
+    impl KvDurabilityPort for FailImportBridge {
+        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
+            if self.fail_commits.load(Ordering::SeqCst) {
+                return Err(Error::Io(std::io::Error::other(
+                    "injected split import KV commit failure",
+                )));
+            }
+            Ok(false)
+        }
+    }
+
+    let fail_bridge = Arc::new(FailImportBridge {
+        fail_commits: AtomicBool::new(false),
+    });
+    let dst2_fabric = open_cluster_slab_fabric(dir.path(), "dst2-meta", 3, &shard_tx)?;
+    let dst2_spy = RefCountSpySlab::wrap(Arc::clone(&dst2_fabric) as Arc<dyn SlabPort>);
+    let dst2 = TableEngine::with_bridge(
+        open_store(&dir.path().join("split-fail-dst.img")),
+        fail_bridge.clone(),
+        Arc::clone(&dst2_spy) as Arc<dyn SlabPort>,
+    );
+    // Create table + fence first, then inject commit failure for the row import tx!
+    dst2.create_table(&schema)?;
+    let table_prefix = keys::table_prefix(tid)?;
+    let keys_before = count_prefix(&dst2.store().snapshot()?, &table_prefix)?;
+    fail_bridge.fail_commits.store(true, Ordering::SeqCst);
+    let err = dst2.import_range_snapshot(&page).unwrap_err();
+    assert!(
+        matches!(&err, Error::Io(e) if e.to_string() == "injected split import KV commit failure"),
+        "unexpected import error: {err:?}"
+    );
+    assert!(
+        dst2_spy.pin_calls() > 0,
+        "commit failure must follow row pinning"
+    );
+    // Every single pin acquired during the failed import tx MUST be rolled back (`0` leaked refs)!
+    assert_eq!(
+        dst2_spy.total_live_refs(),
+        0,
+        "failed split import commit must unpin all ScopedSlabPin/StagedExtents pins cleanly"
+    );
+    assert_eq!(dst2_fabric.cas_index().live_bytes(), 0);
+    assert_eq!(
+        count_prefix(&dst2.store().snapshot()?, &table_prefix)?,
+        keys_before
+    );
+
     // Seal + purge on `src`: source releases all 3 upper-half row pins immediately!
     src.seal_split_range(&contracts::table::SplitSealReq::unconditional(
         tid,
@@ -708,41 +765,5 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
         "deleting split destination table must leave 0 leaked Slab refcounts"
     );
 
-    // Part 2: Simulated KV commit failure during `import_range_snapshot` must unpin cleanly!
-    struct FailImportBridge {
-        fail_commits: AtomicBool,
-    }
-    impl KvDurabilityPort for FailImportBridge {
-        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
-            if self.fail_commits.load(Ordering::SeqCst) {
-                return Err(Error::Io(std::io::Error::other(
-                    "injected split import KV commit failure",
-                )));
-            }
-            Ok(false)
-        }
-    }
-
-    let fail_bridge = Arc::new(FailImportBridge {
-        fail_commits: AtomicBool::new(false),
-    });
-    let dst2_fabric = open_cluster_slab_fabric(dir.path(), "dst2-meta", &shard_tx)?;
-    let dst2_spy = RefCountSpySlab::wrap(dst2_fabric);
-    let dst2 = TableEngine::with_bridge(
-        open_store(&dir.path().join("split-fail-dst.img")),
-        fail_bridge.clone(),
-        Arc::clone(&dst2_spy) as Arc<dyn SlabPort>,
-    );
-    // Create table + fence first, then inject commit failure for the row import tx!
-    dst2.create_table(&schema)?;
-    fail_bridge.fail_commits.store(true, Ordering::SeqCst);
-    let err = dst2.import_range_snapshot(&page).unwrap_err();
-    assert!(matches!(err, Error::Io(_)));
-    // Every single pin acquired during the failed import tx MUST be rolled back (`0` leaked refs)!
-    assert_eq!(
-        dst2_spy.total_live_refs(),
-        0,
-        "failed split import commit must unpin all ScopedSlabPin/StagedExtents pins cleanly"
-    );
     Ok(())
 }

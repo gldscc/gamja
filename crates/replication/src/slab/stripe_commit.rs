@@ -5,15 +5,16 @@
 
 use super::{
     cas_pins::SlabWritePinGuard,
+    degrade::query_volume_capacity,
     packer::PackedStripe,
     store::SlabFabric,
     topology::PlacementPlan,
     writer::{StripeRecord, write_packed_stripes_batch},
 };
-use contracts::slab::{Codec, ContentId, ExtentPtr};
-use model::Result;
+use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId, SlabLoc};
+use model::{Error, Result};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
 };
 
@@ -27,14 +28,17 @@ impl SlabFabric {
     ) -> Result<Vec<ExtentPtr>> {
         let mut resolved = Vec::new();
         let mut committed_ptrs = Vec::new();
-        self.commit_packed_stripes_batch(
+        let res = self.commit_packed_stripes_batch(
             vec![packed],
             &[],
             epoch,
             max_slab_bytes,
             (&mut resolved, &mut committed_ptrs),
             &mut slab_pins,
-        )?;
+        );
+        drop(slab_pins);
+        self.reclaim_abandoned_slabs();
+        res?;
         Ok(committed_ptrs.into_iter().map(|(ptr, _)| ptr).collect())
     }
 
@@ -77,25 +81,52 @@ impl SlabFabric {
         }
 
         type ReadyStripe = (Arc<StripeRecord>, Vec<ExtentPtr>, Vec<(u32, u32)>);
+        self.reserve_slab_layouts(direct_batch.iter().map(|(_, plan)| plan))?;
         let outcome = write_packed_stripes_batch(direct_batch, epoch, &self.transport);
         let mut ready: Vec<ReadyStripe> = Vec::with_capacity(
             outcome.committed.len() + outcome.failures.len() + remap_stripes.len(),
         );
         ready.extend(outcome.committed);
-        for failure in outcome.failures {
-            ready.push(self.degrade_write_failure(failure, epoch, slab_pins)?);
+        let mut remaining_failures = outcome.failures.into_iter();
+        while let Some(failure) = remaining_failures.next() {
+            match self.degrade_write_failure(failure, epoch, slab_pins) {
+                Ok(staged) => ready.push(staged),
+                Err(err) => {
+                    for rest in remaining_failures {
+                        self.record_abandoned_failure(&rest);
+                    }
+                    self.record_abandoned_records(ready.iter().map(|(r, _, _)| r.as_ref()));
+                    return Err(err);
+                }
+            }
         }
         for packed in remap_stripes {
-            ready.push(self.remap_to_fresh_slab(packed, epoch, slab_pins)?);
+            match self.remap_to_fresh_slab(packed, epoch, slab_pins) {
+                Ok(staged) => ready.push(staged),
+                Err(err) => {
+                    self.record_abandoned_records(ready.iter().map(|(r, _, _)| r.as_ref()));
+                    return Err(err);
+                }
+            }
         }
 
+        let ready_slabs: Vec<(SlabId, Arc<SlabLoc>)> = {
+            let mut seen = HashSet::with_capacity(ready.len());
+            ready
+                .iter()
+                .filter(|(r, _, _)| seen.insert(r.header.slab_id))
+                .map(|(r, _, _)| (r.header.slab_id, Arc::clone(&r.location)))
+                .collect()
+        };
         let mut acc = StripeCommitAcc {
             epoch,
             resolved,
             committed_ptrs,
         };
+        #[cfg(test)]
+        fire_before_wal_commit_hook();
         if let Some(wal) = &self.wal {
-            wal.apply_committed_stripes(
+            if let Err(err) = wal.apply_committed_stripes(
                 || {
                     let mut batch_seen = HashMap::new();
                     let mut records = Vec::with_capacity(ready.len());
@@ -115,11 +146,21 @@ impl SlabFabric {
                     }
                     Ok(())
                 },
-            )?;
+            ) {
+                for (slab_id, loc) in ready_slabs {
+                    self.record_abandoned_slab(slab_id, loc);
+                }
+                return Err(err);
+            }
             self.checkpoint_wal_if_needed()?;
         } else {
             for (record, extents, meta) in ready {
-                self.record_committed_stripe(record, extents, meta, &mut acc)?;
+                if let Err(err) = self.record_committed_stripe(record, extents, meta, &mut acc) {
+                    for (slab_id, loc) in ready_slabs {
+                        self.record_abandoned_slab(slab_id, loc);
+                    }
+                    return Err(err);
+                }
             }
         }
         Ok(())
@@ -161,10 +202,95 @@ impl SlabFabric {
         }
         Ok(())
     }
+
+    /// Refresh cached backing-store capacity (must run outside active `volume::Transaction` locks).
+    pub fn refresh_volume_capacity(&self) {
+        let store = self.config.read().volume_store.clone();
+        let cap = query_volume_capacity(store.as_ref());
+        self.cached_volume_capacity.store(cap, Ordering::Release);
+    }
+
+    pub(super) fn effective_max_slab_bytes(&self) -> Option<u64> {
+        let explicit = self.config.read().max_slab_bytes;
+        match explicit {
+            Some(0) => None,
+            Some(limit) => Some(limit),
+            None => match self.cached_volume_capacity.load(Ordering::Acquire) {
+                0 => None,
+                cap => Some(cap),
+            },
+        }
+    }
+
+    pub(super) fn enforce_slab_capacity(
+        &self,
+        max_slab_bytes: Option<u64>,
+        pending_bytes: u64,
+    ) -> Result<()> {
+        let Some(mut limit) = max_slab_bytes else {
+            return Ok(());
+        };
+        let needed = self.cas.total_bytes().saturating_add(pending_bytes);
+        if needed <= limit {
+            return Ok(());
+        }
+        if self.config.read().max_slab_bytes.is_none() {
+            self.refresh_volume_capacity();
+            if let Some(refreshed) = self.effective_max_slab_bytes() {
+                limit = refreshed;
+                if needed <= limit {
+                    return Ok(());
+                }
+            } else {
+                return Ok(());
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "slab fabric capacity limit exceeded".into(),
+        ))
+    }
 }
 
 struct StripeCommitAcc<'a> {
     epoch: u64,
     resolved: &'a mut [Option<ExtentPtr>],
     committed_ptrs: &'a mut Vec<(ExtentPtr, u64)>,
+}
+
+#[cfg(test)]
+type BeforeWalCommitHook = Box<dyn FnMut() + 'static>;
+
+#[cfg(test)]
+std::thread_local! {
+    static BEFORE_WAL_COMMIT_HOOK: std::cell::RefCell<Option<BeforeWalCommitHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_before_wal_commit_hook() {
+    BEFORE_WAL_COMMIT_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn with_before_wal_commit_hook<R>(
+    hook: impl FnMut() + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            BEFORE_WAL_COMMIT_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+    BEFORE_WAL_COMMIT_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _guard = ResetGuard;
+    f()
 }

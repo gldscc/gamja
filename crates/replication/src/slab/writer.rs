@@ -11,7 +11,7 @@ use super::{
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
-    slab::{ExtentPtr, SlabId},
+    slab::{ExtentPtr, SlabId, SlabLoc},
 };
 use erasure::{LocalReconstructionCode, ReedSolomon};
 use model::{ChunkId, Error, Result, exec::global_fanout_pool};
@@ -25,6 +25,10 @@ pub use super::dir::{StripeDir, StripeRecord};
 pub(super) struct StripeWriteFailure {
     pub(super) error: Error,
     pub(super) failed_replicas: Vec<ReplicaId>,
+    /// Target slab layout whenever transport fan-out was attempted (including partial batch
+    /// persistence, ambiguous/unknown responses, or fan-out errors). `None` if failure occurred
+    /// locally during stripe preparation before any transport call.
+    pub(super) location: Option<Arc<SlabLoc>>,
     pub(super) packed: Box<PackedStripe>,
 }
 
@@ -107,6 +111,7 @@ pub(super) fn write_packed_stripes_batch(
                         failures: vec![StripeWriteFailure {
                             error,
                             failed_replicas: Vec::new(),
+                            location: None,
                             packed: Box::new(PackedStripe {
                                 header: StripeHeader {
                                     version: StripeHeader::VERSION,
@@ -239,9 +244,8 @@ pub(super) fn write_packed_stripes_batch(
             }
         }
         Err(err) => {
-            for (si, prep) in prepared.into_iter().enumerate() {
+            for prep in prepared {
                 failures.push(rebuild_failure(prep, err.duplicate(), Vec::new()));
-                let _ = si;
             }
             return StripeBatchOutcome {
                 committed: Vec::new(),
@@ -336,6 +340,7 @@ fn prepare_stripe(
                 "PlacementPlan target count disagrees with erasure profile".into(),
             ),
             failed_replicas: Vec::new(),
+            location: None,
             packed: Box::new(packed),
         });
     }
@@ -348,6 +353,7 @@ fn prepare_stripe(
         return Err(StripeWriteFailure {
             error,
             failed_replicas: Vec::new(),
+            location: None,
             packed: Box::new(packed),
         });
     }
@@ -376,6 +382,7 @@ fn prepare_stripe(
             return Err(StripeWriteFailure {
                 error,
                 failed_replicas: Vec::new(),
+                location: None,
                 packed: Box::new(packed),
             });
         }
@@ -418,6 +425,7 @@ fn prepare_stripe(
                 return Err(StripeWriteFailure {
                     error,
                     failed_replicas: Vec::new(),
+                    location: None,
                     packed: Box::new(PackedStripe {
                         header,
                         stripe_bytes: rebuilt,
@@ -452,9 +460,11 @@ fn rebuild_failure(
     for shard in prep.shard_payloads.iter().take(k) {
         stripe_bytes.extend_from_slice(shard);
     }
+    let location = Some(Arc::clone(&prep.plan.location));
     StripeWriteFailure {
         error,
         failed_replicas,
+        location,
         packed: Box::new(PackedStripe {
             header: prep.header,
             stripe_bytes,

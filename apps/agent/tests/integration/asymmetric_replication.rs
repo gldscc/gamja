@@ -30,7 +30,7 @@ use replication::{
     slab::{ErasureProfile, SlabDescribePayload},
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     net::{Ipv4Addr, SocketAddr},
@@ -814,7 +814,9 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
         cfg.fault_tolerance = 1;
         cfg.cache_budget_bytes = 0;
         cfg.placement_policy.store(Arc::new(PlacementPolicy {
-            preferred_labels: BTreeMap::from([("erasure_policy".into(), "lrc_12_2_2".into())]),
+            erasure_policy: contracts::replication::ErasurePolicy::Manual(
+                contracts::replication::ErasureScheme::LRC_12_2_2,
+            ),
             ..PlacementPolicy::default()
         }));
         let fabric = SlabFabric::new(cfg, transport)?;

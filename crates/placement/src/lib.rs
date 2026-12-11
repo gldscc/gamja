@@ -7,9 +7,11 @@ mod publication;
 mod rank;
 pub mod replication;
 mod scope;
-pub use hierarchy::{ClusterMap, HierarchicalTree, MAX_TREE_RETRIES};
+pub use hierarchy::{
+    ClusterMap, EligibleNodeCounts, HierarchicalTree, MAX_TREE_RETRIES, PrimarySeededRequest,
+};
 use model::{ChunkId, Error, Result};
-pub use policy::{MediaClass, PlacementPolicy, TierRole, default_primary_affinity};
+pub use policy::{FailureDomain, MediaClass, PlacementPolicy, TierRole, default_primary_affinity};
 pub use publication::PublishedOwner;
 pub use rank::{MAX_WEIGHT, block_key, score};
 use serde::{Deserialize, Serialize};

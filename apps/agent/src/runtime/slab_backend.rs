@@ -384,4 +384,18 @@ impl ShardTransport for PeerTransport {
             None => true,
         }
     }
+
+    fn list_local_shards(&self) -> Result<Vec<LocalSlabShard>> {
+        self.local.list_local_shards()
+    }
+
+    fn read_local_segment_header(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+    ) -> Result<SegmentHeader> {
+        self.local
+            .read_local_segment_header(replica, slab_id, shard_index)
+    }
 }

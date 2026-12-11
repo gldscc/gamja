@@ -1,9 +1,71 @@
 //! Placement policies, storage media classes, and tier roles.
 
 use crate::valid_id;
+use contracts::replication::ErasurePolicy;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Preferred failure-domain spread granularity for multi-member placement.
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum FailureDomain {
+    Zone,
+    #[default]
+    Rack,
+    Node,
+    Device,
+}
+
+impl FailureDomain {
+    /// Canonical lowercase wire representation (`"zone"`, `"rack"`, `"node"`, `"device"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zone => "zone",
+            Self::Rack => "rack",
+            Self::Node => "node",
+            Self::Device => "device",
+        }
+    }
+
+    /// Parse a failure domain case-insensitively (`"zone"`, `"rack"`, `"node"`, `"host"`, `"device"`).
+    ///
+    /// Fails closed on unknown or empty values.
+    pub fn parse_str(value: &str) -> Result<Self> {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("zone") {
+            Ok(Self::Zone)
+        } else if trimmed.eq_ignore_ascii_case("rack") {
+            Ok(Self::Rack)
+        } else if trimmed.eq_ignore_ascii_case("node") || trimmed.eq_ignore_ascii_case("host") {
+            Ok(Self::Node)
+        } else if trimmed.eq_ignore_ascii_case("device") {
+            Ok(Self::Device)
+        } else {
+            Err(Error::InvalidArgument(
+                format!(
+                    "unsupported placement policy failure_domain '{value}' (expected zone, rack, node, host, or device)"
+                )
+                .into(),
+            ))
+        }
+    }
+}
+
+impl std::str::FromStr for FailureDomain {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_str(s)
+    }
+}
+
+fn is_auto_erasure_policy(policy: &ErasurePolicy) -> bool {
+    matches!(policy, ErasurePolicy::Auto)
+}
 
 /// Physical storage medium class for tier-aware placement.
 #[derive(
@@ -122,6 +184,14 @@ pub struct PlacementPolicy {
     pub strict_tier: bool,
     #[serde(default)]
     pub target_tier: TierRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_zone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_domain: Option<FailureDomain>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_media_class: Option<MediaClass>,
+    #[serde(default, skip_serializing_if = "is_auto_erasure_policy")]
+    pub erasure_policy: ErasurePolicy,
 }
 
 impl PlacementPolicy {
@@ -154,6 +224,16 @@ impl PlacementPolicy {
                 ));
             }
         }
+        if let Some(zone) = &self.required_zone
+            && !valid_id(zone)
+        {
+            return Err(Error::InvalidArgument(
+                "invalid placement policy required_zone".into(),
+            ));
+        }
+        if let ErasurePolicy::Manual(scheme) = self.erasure_policy {
+            scheme.validate()?;
+        }
         Ok(())
     }
 }
@@ -178,6 +258,18 @@ pub(crate) fn matches_required_labels(
         .required_labels
         .iter()
         .all(|(k, v)| target.labels.get(k) == Some(v))
+}
+
+#[inline]
+pub(crate) fn matches_required_attributes(
+    target: &crate::replication::ReplicaTarget,
+    policy: &PlacementPolicy,
+) -> bool {
+    policy
+        .required_zone
+        .as_deref()
+        .is_none_or(|zone| target.zone.as_deref() == Some(zone))
+        && matches_required_labels(target, policy)
 }
 
 #[inline]
@@ -215,7 +307,35 @@ pub(crate) const fn tier_priority_rank(
     media: MediaClass,
     role: TierRole,
     target_tier: TierRole,
+    preferred_media: Option<MediaClass>,
 ) -> u8 {
+    if let Some(pref_media) = preferred_media {
+        let rr = match (target_tier, role) {
+            (TierRole::Hot, TierRole::Hot)
+            | (TierRole::Hybrid, TierRole::Hybrid)
+            | (TierRole::Cold, TierRole::Cold) => 0,
+            (TierRole::Hot, TierRole::Hybrid)
+            | (TierRole::Cold, TierRole::Hybrid)
+            | (TierRole::Hybrid, TierRole::Hot) => 3,
+            _ => 6,
+        };
+        let mr = if matches!(
+            (pref_media, media),
+            (MediaClass::Nvme, MediaClass::Nvme)
+                | (MediaClass::Ssd, MediaClass::Ssd)
+                | (MediaClass::Hdd, MediaClass::Hdd)
+        ) {
+            0
+        } else {
+            match (pref_media, media) {
+                (MediaClass::Nvme, MediaClass::Ssd)
+                | (MediaClass::Hdd, MediaClass::Ssd)
+                | (MediaClass::Ssd, MediaClass::Nvme) => 1,
+                _ => 2,
+            }
+        };
+        return rr + mr;
+    }
     match target_tier {
         TierRole::Hybrid => 0,
         TierRole::Hot => {
@@ -252,8 +372,8 @@ pub(crate) fn build_tier_passes(
     root_tier_mask: u16,
 ) -> ([u16; 9], usize) {
     // Group eligible inventory bits by the same priority used by fallback.
-    // Hybrid has rank zero for every media class, so its eligible bits share
-    // one pass without introducing a media preference.
+    // Hybrid without an explicit media preference has rank zero for every media
+    // class, so its eligible bits share one pass without introducing media bias.
     let mut passes = [0u16; 9];
     for role in [TierRole::Hot, TierRole::Hybrid, TierRole::Cold] {
         if !policy.allows_tier(role) {
@@ -261,7 +381,12 @@ pub(crate) fn build_tier_passes(
         }
         for media in [MediaClass::Nvme, MediaClass::Ssd, MediaClass::Hdd] {
             let mask = tier_bit(media, role) & root_tier_mask;
-            let rank = tier_priority_rank(media, role, policy.target_tier);
+            let rank = tier_priority_rank(
+                media,
+                role,
+                policy.target_tier,
+                policy.preferred_media_class,
+            );
             passes[usize::from(rank)] |= mask;
         }
     }

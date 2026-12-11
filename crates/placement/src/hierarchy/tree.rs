@@ -62,6 +62,7 @@ pub struct HierarchicalTree {
     pub(super) total_racks: usize,
     replica_to_leaf: Vec<(ReplicaId, u32)>,
     pub(super) node_to_id: BTreeMap<String, u32>,
+    pub(super) zone_name_to_idx: BTreeMap<String, usize>,
 }
 
 type LeafList = Vec<(ReplicaId, u32)>;
@@ -72,6 +73,7 @@ type GroupedTargets<'a> = BTreeMap<&'a str, RackMap<'a>>;
 
 struct DomainTables<'a> {
     zone_to_id: BTreeMap<&'a str, u32>,
+    explicit_zones: BTreeSet<&'a str>,
     rack_to_id: BTreeMap<(&'a str, &'a str), u32>,
     node_to_id: BTreeMap<String, u32>,
     dev_to_id: BTreeMap<&'a str, u32>,
@@ -82,12 +84,16 @@ struct DomainTables<'a> {
 
 fn group_targets(targets: &[ReplicaTarget]) -> DomainTables<'_> {
     let mut zone_names = BTreeSet::<&str>::new();
+    let mut explicit_zones = BTreeSet::<&str>::new();
     let mut rack_keys = BTreeSet::<(&str, &str)>::new();
     let mut node_names = BTreeSet::<&str>::new();
     let mut device_names = BTreeSet::<&str>::new();
     let mut grouped: GroupedTargets<'_> = BTreeMap::new();
 
     for (idx, t) in targets.iter().enumerate() {
+        if let Some(explicit) = t.zone.as_deref() {
+            explicit_zones.insert(explicit);
+        }
         let z = t.zone.as_deref().unwrap_or(DEFAULT_DOMAIN);
         let r = t.rack.as_deref().unwrap_or(DEFAULT_DOMAIN);
         zone_names.insert(z);
@@ -131,6 +137,7 @@ fn group_targets(targets: &[ReplicaTarget]) -> DomainTables<'_> {
 
     DomainTables {
         zone_to_id,
+        explicit_zones,
         rack_to_id,
         node_to_id,
         dev_to_id,
@@ -143,10 +150,12 @@ fn group_targets(targets: &[ReplicaTarget]) -> DomainTables<'_> {
 struct TreeBuilder<'a> {
     targets: &'a [ReplicaTarget],
     zone_to_id: BTreeMap<&'a str, u32>,
+    explicit_zones: BTreeSet<&'a str>,
     rack_to_id: BTreeMap<(&'a str, &'a str), u32>,
     node_to_id: BTreeMap<String, u32>,
     dev_to_id: BTreeMap<&'a str, u32>,
     zones: Vec<DomainNode>,
+    zone_name_to_idx: BTreeMap<String, usize>,
     racks: Vec<DomainNode>,
     buckets: Vec<DomainNode>,
     nodes: Vec<DomainNode>,
@@ -172,10 +181,12 @@ impl<'a> TreeBuilder<'a> {
         Self {
             targets,
             zone_to_id: tables.zone_to_id.clone(),
+            explicit_zones: tables.explicit_zones.clone(),
             rack_to_id: tables.rack_to_id.clone(),
             node_to_id: tables.node_to_id.clone(),
             dev_to_id: tables.dev_to_id.clone(),
             zones: Vec::with_capacity(tables.total_zones),
+            zone_name_to_idx: BTreeMap::new(),
             racks: Vec::with_capacity(tables.total_racks),
             buckets: Vec::new(),
             nodes: Vec::new(),
@@ -208,6 +219,10 @@ impl<'a> TreeBuilder<'a> {
             MAX_RACK_VNODES,
         );
         self.root_meta.absorb(&zone_meta);
+        if self.explicit_zones.contains(zone_name) {
+            self.zone_name_to_idx
+                .insert(zone_name.to_owned(), self.zones.len());
+        }
         self.zones.push(DomainNode {
             id: zone_id,
             meta: zone_meta,
@@ -428,6 +443,7 @@ impl<'a> TreeBuilder<'a> {
             total_racks,
             replica_to_leaf: self.replica_to_leaf,
             node_to_id: self.node_to_id,
+            zone_name_to_idx: self.zone_name_to_idx,
         }
     }
 }

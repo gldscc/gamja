@@ -154,6 +154,8 @@ impl SlabFabric {
         ) {
             Ok(staged) => staged,
             Err(err) => {
+                drop(slab_pins);
+                self.reclaim_abandoned_slabs();
                 if !committed_hit_rollback.is_empty() {
                     let _ = self.release_batch(&committed_hit_rollback);
                 }
@@ -181,6 +183,8 @@ impl SlabFabric {
                 ) {
                     Ok(restaged) => (restaged, None),
                     Err(err) => {
+                        drop(slab_pins);
+                        self.reclaim_abandoned_slabs();
                         if !committed_hit_rollback.is_empty() {
                             let _ = self.release_batch(&committed_hit_rollback);
                         }
@@ -207,6 +211,7 @@ impl SlabFabric {
         // CAS hit rollback can never wait on its own staged delta base pin.
         drop(base_pin_guard);
         drop(slab_pins);
+        self.reclaim_abandoned_slabs();
         if let Err(err) = commit_res {
             if !committed_hit_rollback.is_empty() {
                 let _ = contracts::slab::SlabPort::release_batch(self, &committed_hit_rollback);
@@ -294,6 +299,7 @@ impl SlabFabric {
         staged: &mut StagedBatch,
     ) -> Result<()> {
         let mut packer = self.packer.lock();
+        self.ensure_open_packer_slab(&mut packer);
         let result = (|| -> Result<()> {
             for item in encoded {
                 let unique = &unique_items[item.unique_idx];
@@ -329,7 +335,7 @@ impl SlabFabric {
                         };
                         let plan = self.ensure_plan_for_slab(packer.active_slab_id())?;
                         if let Some(packed) = packer.push_chunk(chunk, plan.profile)? {
-                            slab_pins.pin(packed.header.slab_id);
+                            slab_pins.pin(packed.header.slab_id)?;
                             staged.stripes.push(packed);
                         }
                     }

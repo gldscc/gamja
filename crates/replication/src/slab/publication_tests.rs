@@ -8,6 +8,7 @@ use super::{
     block_transport::BlockTransport,
     format::SlabDescribePayload,
     store::{SlabConfig, SlabFabric},
+    stripe_commit::with_before_wal_commit_hook,
     transport::{ShardAppendItem, ShardTransport},
     wal::MetaWal,
 };
@@ -82,6 +83,23 @@ fn fill_wal_leaving_slack(wal: &MetaWal, target_free_bytes: u64) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Leave only `24 KiB` of `MetaWal` slack right before publication, i.e. after the pre-I/O
+/// `OP_RESERVE_SLAB` allocation fence, so the publication append itself is what fails.
+fn exhaust_wal_before_publish(fabric: &Arc<SlabFabric>) -> impl FnMut() + 'static {
+    let fabric = Arc::clone(fabric);
+    move || {
+        let wal = fabric.wal.as_ref().expect("MetaWal attached");
+        wal.force_checkpoint(
+            &fabric.directory,
+            &fabric.cas,
+            &fabric.pending_deletes,
+            None,
+        )
+        .expect("pre-publication checkpoint");
+        fill_wal_leaving_slack(wal, 24 * 1024).expect("fill MetaWal ring");
+    }
 }
 
 struct FailReplicaAppendTransport {
@@ -179,8 +197,8 @@ fn real_write_path_wal_append_failure_hides_normal_and_remapped_stripes_across_c
 
     let baseline = vec![0x42u8; 4096];
     let baseline_cid = ContentId::from_bytes(&baseline);
-    let normal_chunks = make_distinct_chunks(0xA1, 96, 1024);
-    let remapped_chunks = make_distinct_chunks(0xB2, 96, 1024);
+    let normal_chunks = make_distinct_chunks(0xA1, 512, 256);
+    let remapped_chunks = make_distinct_chunks(0xB2, 512, 256);
     let normal_cids: Vec<ContentId> = normal_chunks
         .iter()
         .map(|c| ContentId::from_bytes(c))
@@ -197,23 +215,26 @@ fn real_write_path_wal_append_failure_hides_normal_and_remapped_stripes_across_c
         let mut cfg = SlabConfig::new(vec![target.clone()]);
         cfg.meta_ring = Some(ring);
         cfg.cache_budget_bytes = 0;
-        let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn ShardTransport>)?;
+        let fabric = Arc::new(SlabFabric::new(
+            cfg,
+            Arc::clone(&transport) as Arc<dyn ShardTransport>,
+        )?);
 
         baseline_ptr = fabric.put(&baseline)?;
         fabric.seal_active_slab()?;
         assert_eq!(fabric.directory.snapshot_all_stripes().len(), 1);
 
         let wal = fabric.wal.as_ref().expect("MetaWal attached");
-        fill_wal_leaving_slack(wal, 4096)?;
 
         // 1. Real normal write path fails WAL append: stripe must NOT enter live directory or CAS.
         let normal_refs: Vec<(&[u8], _)> = normal_chunks
             .iter()
             .map(|c| (c.as_slice(), GearTable::DEFAULT.sketch(c)))
             .collect();
-        let err = fabric
-            .put_batch(&normal_refs)
-            .expect_err("normal write must fail on full MetaWal");
+        let err = with_before_wal_commit_hook(exhaust_wal_before_publish(&fabric), || {
+            fabric.put_batch(&normal_refs)
+        })
+        .expect_err("normal write must fail on full MetaWal");
         assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
         let live_after_normal = fabric.directory.snapshot_all_stripes();
         assert_eq!(live_after_normal.len(), 1);
@@ -230,9 +251,10 @@ fn real_write_path_wal_append_failure_hides_normal_and_remapped_stripes_across_c
             .iter()
             .map(|c| (c.as_slice(), GearTable::DEFAULT.sketch(c)))
             .collect();
-        let err = fabric
-            .put_batch(&remapped_refs)
-            .expect_err("remapped write must fail on full MetaWal");
+        let err = with_before_wal_commit_hook(exhaust_wal_before_publish(&fabric), || {
+            fabric.put_batch(&remapped_refs)
+        })
+        .expect_err("remapped write must fail on full MetaWal");
         assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
         let live_after_remap = fabric.directory.snapshot_all_stripes();
         assert_eq!(live_after_remap.len(), 1);
@@ -288,7 +310,7 @@ fn real_write_path_wal_append_failure_hides_degraded_stripe_across_checkpoint_an
 
     let baseline = vec![0x55u8; 4096];
     let baseline_cid = ContentId::from_bytes(&baseline);
-    let degraded_chunks = make_distinct_chunks(0xC3, 96, 1024);
+    let degraded_chunks = make_distinct_chunks(0xC3, 512, 256);
     let degraded_cids: Vec<ContentId> = degraded_chunks
         .iter()
         .map(|c| ContentId::from_bytes(c))
@@ -311,14 +333,16 @@ fn real_write_path_wal_append_failure_hides_degraded_stripe_across_checkpoint_an
         cfg.primary_hint = Some(t1.replica);
         cfg.meta_ring = Some(ring);
         cfg.cache_budget_bytes = 0;
-        let fabric = SlabFabric::new(cfg, Arc::clone(&fault) as Arc<dyn ShardTransport>)?;
+        let fabric = Arc::new(SlabFabric::new(
+            cfg,
+            Arc::clone(&fault) as Arc<dyn ShardTransport>,
+        )?);
 
         baseline_ptr = fabric.put(&baseline)?;
         fabric.seal_active_slab()?;
         assert_eq!(fabric.directory.snapshot_all_stripes().len(), 1);
 
         let wal = fabric.wal.as_ref().expect("MetaWal attached");
-        fill_wal_leaving_slack(wal, 4096)?;
 
         // Ensure the active slab places its shard on `t1` (or fail whichever replica it selects)
         // so `commit_packed_stripes_batch` deterministically takes `degrade_write_failure` and
@@ -331,9 +355,10 @@ fn real_write_path_wal_append_failure_hides_degraded_stripe_across_checkpoint_an
             .iter()
             .map(|c| (c.as_slice(), GearTable::DEFAULT.sketch(c)))
             .collect();
-        let err = fabric
-            .put_batch(&degraded_refs)
-            .expect_err("degraded write must fail on full MetaWal");
+        let err = with_before_wal_commit_hook(exhaust_wal_before_publish(&fabric), || {
+            fabric.put_batch(&degraded_refs)
+        })
+        .expect_err("degraded write must fail on full MetaWal");
         assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
         assert!(
             fabric.unhealthy_replicas.read().contains(&t1.replica),
