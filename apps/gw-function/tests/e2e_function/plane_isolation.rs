@@ -17,6 +17,14 @@ use std::{
 };
 use transport::http_client::{HttpClient, HttpRequest};
 
+struct FixedClock(u64);
+
+impl model::time::Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+}
+
 async fn fetch_metrics(addr: SocketAddr) -> String {
     let client = HttpClient::new(Default::default()).unwrap();
     let resp = client
@@ -36,7 +44,7 @@ async fn fetch_metrics(addr: SocketAddr) -> String {
 
 fn config_with_plane(wire: PlaneIsolationLimitsWire) -> FunctionGatewayConfig {
     let mut cfg = FunctionGatewayConfig::default();
-    cfg.base.metrics_bind = Some("127.0.0.1:0".parse().unwrap());
+    cfg.base.metrics_bind = None;
     cfg.base.plane_isolation = Some(wire);
     cfg
 }
@@ -83,9 +91,6 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     });
 
     let fixture = Fixture::start_with_config(cfg).await;
-    let metrics_addr = fixture
-        .metrics_addr()
-        .expect("production metrics listener must be bound");
     let create = fixture
         .create(
             "echo",
@@ -152,34 +157,13 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     assert_eq!(flood_reject.headers[header::RETRY_AFTER], "2");
     drop(preauth_permit);
 
-    // 4. Scrape production gateway metrics listener for exact gamja_gateway_plane_* counters.
-    let body = fetch_metrics(metrics_addr).await;
-    assert!(
-        body.contains("gamja_gateway_plane_admitted_total{plane=\"control\"} 3"),
-        "missing/wrong CP admitted counter:\n{body}"
-    );
-    assert!(
-        body.contains("gamja_gateway_plane_admitted_total{plane=\"data\"} 5"),
-        "missing/wrong DP admitted counter:\n{body}"
-    );
-    assert!(
-        body.contains(
-            "gamja_gateway_plane_rejected_total{plane=\"preauth\",reason=\"concurrency\"} 1"
-        ),
-        "missing/wrong preauth rejected counter:\n{body}"
-    );
-    assert!(
-        body.contains(
-            "gamja_gateway_plane_rejected_total{plane=\"control\",reason=\"concurrency\"} 1"
-        ),
-        "missing/wrong CP rejected counter:\n{body}"
-    );
-    assert!(
-        body.contains(
-            "gamja_gateway_plane_rejected_total{plane=\"data\",reason=\"concurrency\"} 4"
-        ),
-        "missing/wrong DP rejected counter:\n{body}"
-    );
+    // 4. Verify exact plane counters on the controller snapshot.
+    let snap = plane.snapshot();
+    assert_eq!(snap.control.admitted_total, 3);
+    assert_eq!(snap.data.admitted_total, 5);
+    assert_eq!(snap.preauth.rejected_concurrency_total, 1);
+    assert_eq!(snap.control.rejected_concurrency_total, 1);
+    assert_eq!(snap.data.rejected_concurrency_total, 4);
 
     // 5. Graceful drain seals all planes at zero inflight.
     plane.drain().await;
@@ -191,28 +175,231 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
 }
 
 #[tokio::test]
+async fn startup_metrics_listener_exports_plane_counters() {
+    use contracts::sqs::{
+        CreateQueueResp, ReceiveMessageResp, SqsRpcResponse, encode_rpc_response,
+    };
+    use contracts::table::{PartitionDirectoryPort, PlatformTableEnsurePort, TablePort};
+    use contracts::test_support::MemTable;
+    use gateway_kit::http::PeerRole;
+    use gateway_kit::http::test_support::{ClusterTestPki, SignedCall, h2_send, signed_h2_request};
+    use transport::{
+        CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy,
+        ExtensionRoute, MultiplexRouter, QosTier, RpcServiceExtension,
+    };
+
+    struct StaticSqsHandler(bytes::Bytes);
+
+    impl CustomRouteHandler for StaticSqsHandler {
+        fn handle(&self, _ctx: ExtensionContext) -> CustomRouteFuture {
+            let bytes = self.0.clone();
+            Box::pin(async move { Ok(bytes) })
+        }
+    }
+
+    struct StartupSqsExtension;
+
+    impl RpcServiceExtension for StartupSqsExtension {
+        fn name(&self) -> &str {
+            "startup-function-sqs-metrics-test"
+        }
+
+        fn register(&self, router: &mut MultiplexRouter) -> model::Result<()> {
+            let create_bytes =
+                encode_rpc_response(&SqsRpcResponse::CreateQueue(CreateQueueResp {
+                    queue_url: "http://127.0.0.1:8085/_gamja/function-async".into(),
+                    queue_arn: "arn:aws:sqs:us-east-1:_gamja:function-async".into(),
+                }))?;
+            let recv_bytes =
+                encode_rpc_response(&SqsRpcResponse::ReceiveMessage(ReceiveMessageResp {
+                    messages: vec![],
+                }))?;
+            for (path, bytes) in [
+                ("/v1/sqs/create_queue", create_bytes),
+                ("/v1/sqs/receive_message", recv_bytes),
+            ] {
+                router.register(
+                    ExtensionRoute::new(
+                        path,
+                        ExtensionRbacPolicy::AnyAuthenticatedPeer,
+                        Arc::new(StaticSqsHandler(bytes::Bytes::from(bytes))),
+                    )
+                    .with_qos(QosTier::P0),
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    let mem = Arc::new(MemTable::new());
+    let mut auth_cfg = Config::new("http://127.0.0.1:8087").unwrap();
+    auth_cfg.network.allow_insecure_loopback = true;
+    auth_cfg.providers.bootstrap_admin_password =
+        Some("GwFunction-Metrics-Admin-1234!".to_owned().into());
+    let admin = Authority::new(
+        PlatformTableClient::from_unified(Arc::clone(&mem)),
+        auth_cfg,
+    )
+    .await
+    .unwrap();
+    let sess = admin
+        .local_login(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "admin",
+            "GwFunction-Metrics-Admin-1234!".to_owned().into(),
+        )
+        .await
+        .unwrap();
+    let created = admin
+        .create_static_key(
+            &sess.cookie,
+            &sess.csrf_token,
+            auth::static_key::CreateStaticKeyRequest {
+                name: "gw-fn-metrics-key".into(),
+                description: "startup metrics test".into(),
+                namespace: None,
+                role_arn: None,
+                policy_json: Some(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["lambda:*"],"Resource":"*"}]}"#
+                        .into(),
+                ),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    let ak = created.access_key;
+    let sk = created.secret_access_key.expose_secret().to_owned();
+
+    let pki = ClusterTestPki::new();
+    let (agent_cert, agent_key) = pki.leaf(PeerRole::Agent, "agent-fn-metrics");
+    let (gw_cert, gw_key) = pki.leaf(PeerRole::GatewayFunction, "gw-fn-metrics");
+    let edge = pki.slot(PeerRole::Edge, "edge-fn-metrics");
+    let tls_dir = tempfile::tempdir().unwrap();
+    let client_tls_dir = tls_dir.path().join("client-tls");
+    transport::bootstrap::write_pki_files_atomic(
+        &client_tls_dir,
+        pki.ca_pem().as_bytes(),
+        gw_cert.as_bytes(),
+        gw_key.as_bytes(),
+    )
+    .unwrap();
+
+    let mut table_svc = transport::TableServices::new(Arc::clone(&mem) as Arc<dyn TablePort>);
+    table_svc.directory = Some(Arc::clone(&mem) as Arc<dyn PartitionDirectoryPort>);
+    table_svc.platform_ensure = Some(Arc::clone(&mem) as Arc<dyn PlatformTableEnsurePort>);
+    let svcs = transport::MultiplexServices::default()
+        .with_table(table_svc)
+        .with_extension(&StartupSqsExtension)
+        .unwrap();
+    let agent = transport::start_multiplex_tls(
+        transport::ServerConfig::mtls("127.0.0.1:0".parse().unwrap()),
+        svcs,
+        agent_cert.as_bytes(),
+        agent_key.as_bytes(),
+        pki.ca_pem().as_bytes(),
+    )
+    .unwrap();
+
+    let mut cfg = FunctionGatewayConfig::default();
+    cfg.base.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.base.metrics_bind = Some("127.0.0.1:0".parse().unwrap());
+    cfg.base.bootstrap = Some(transport::BootstrapSettings {
+        controller_seeds: vec![],
+        join_token: None,
+        pki_dir: None,
+        node_id: None,
+        agent_addr: Some(agent.address().to_string()),
+        tls_dir: Some(client_tls_dir),
+        cert_dns: Vec::new(),
+        cert_ips: Vec::new(),
+    });
+    cfg.auth.public_origin = "http://127.0.0.1:8087".into();
+    cfg.auth.allow_insecure_loopback = true;
+    cfg.runtime.max_isolates = 1;
+    cfg.runtime.max_async_workers = 1;
+
+    let gw = gamja_gw_function::gateway::FunctionGatewayNode::start(cfg)
+        .await
+        .unwrap();
+    let metrics_addr = gw
+        .metrics_addr()
+        .expect("FunctionGatewayNode::start must bind configured metrics listener");
+
+    let cp_req = signed_h2_request(
+        gw.http_addr().port(),
+        &ak,
+        &sk,
+        &SignedCall {
+            method: Method::GET,
+            path: FUNCTIONS,
+            service: "lambda",
+            region: "us-east-1",
+            headers: &[],
+            body: b"",
+        },
+    );
+    let cp_resp = h2_send(&edge, gw.http_addr(), cp_req).await;
+    assert_eq!(cp_resp.status(), StatusCode::OK);
+
+    let dp_req = signed_h2_request(
+        gw.http_addr().port(),
+        &ak,
+        &sk,
+        &SignedCall {
+            method: Method::POST,
+            path: "/2015-03-31/functions/nonexistent/invocations",
+            service: "lambda",
+            region: "us-east-1",
+            headers: &[("content-type", "application/json")],
+            body: b"{}",
+        },
+    );
+    let _dp_resp = h2_send(&edge, gw.http_addr(), dp_req).await;
+
+    let body = fetch_metrics(metrics_addr).await;
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"preauth\"} 2"),
+        "missing/wrong preauth admitted counter:\n{body}"
+    );
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"control\"} 1"),
+        "missing/wrong CP admitted counter:\n{body}"
+    );
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"data\"} 1"),
+        "missing/wrong DP admitted counter:\n{body}"
+    );
+
+    gw.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
-    // Case A: Exhaust DP rate bucket (burst = 1) -> next DP gets 429 rate_limit while CP admits.
-    let dp_fixture = Fixture::start_with_config(config_with_plane(PlaneIsolationLimitsWire {
-        preauth: Some(PlaneBudgetLimitsWire {
-            max_concurrent: Some(4),
-            rate_limit_rps: Some(1_000),
-            burst: Some(1_000),
+    // Case A: Exhaust DP rate bucket (burst = 1) with a frozen clock -> second DP gets
+    // 429 rate_limit deterministically while CP still admits.
+    let dp_fixture = Fixture::start_with_config_and_clock(
+        config_with_plane(PlaneIsolationLimitsWire {
+            preauth: Some(PlaneBudgetLimitsWire {
+                max_concurrent: Some(4),
+                rate_limit_rps: Some(1_000),
+                burst: Some(1_000),
+            }),
+            control: Some(PlaneBudgetLimitsWire {
+                max_concurrent: Some(4),
+                rate_limit_rps: Some(1_000),
+                burst: Some(1_000),
+            }),
+            data: Some(PlaneBudgetLimitsWire {
+                max_concurrent: Some(4),
+                rate_limit_rps: Some(1),
+                burst: Some(1),
+            }),
+            concurrency_retry_after_secs: Some(3),
         }),
-        control: Some(PlaneBudgetLimitsWire {
-            max_concurrent: Some(4),
-            rate_limit_rps: Some(1_000),
-            burst: Some(1_000),
-        }),
-        data: Some(PlaneBudgetLimitsWire {
-            max_concurrent: Some(4),
-            rate_limit_rps: Some(1),
-            burst: Some(1),
-        }),
-        concurrency_retry_after_secs: Some(3),
-    }))
+        Arc::new(FixedClock(1_000)),
+    )
     .await;
-    let dp_metrics_addr = dp_fixture.metrics_addr().expect("metrics bound");
     assert_status(
         &dp_fixture
             .create(
@@ -225,54 +412,53 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
         StatusCode::CREATED,
     );
     let dp_invoke = format!("{FUNCTIONS}/rate-dp/invocations");
-    let (dp_a, dp_b) = tokio::join!(
-        dp_fixture.request(Method::POST, &dp_invoke, Some(json!({})), &[]),
-        dp_fixture.request(Method::POST, &dp_invoke, Some(json!({})), &[]),
-    );
-    let dp_statuses = [dp_a.status, dp_b.status];
-    assert_eq!(
-        dp_statuses.iter().filter(|&&s| s == StatusCode::OK).count(),
-        1,
-        "expected exactly one DP request to succeed: {dp_statuses:?}"
-    );
-    let dp_rate_limited = [&dp_a, &dp_b]
-        .into_iter()
-        .find(|r| r.status == StatusCode::TOO_MANY_REQUESTS)
-        .expect("expected one DP request to be rate-limited");
-    assert!(dp_rate_limited.headers.contains_key(header::RETRY_AFTER));
+    let dp_a = dp_fixture
+        .request(Method::POST, &dp_invoke, Some(json!({})), &[])
+        .await;
+    assert_status(&dp_a, StatusCode::OK);
+    let dp_b = dp_fixture
+        .request(Method::POST, &dp_invoke, Some(json!({})), &[])
+        .await;
+    assert_status(&dp_b, StatusCode::TOO_MANY_REQUESTS);
+    assert!(dp_b.headers.contains_key(header::RETRY_AFTER));
     assert_status(
         &dp_fixture.request(Method::GET, FUNCTIONS, None, &[]).await,
         StatusCode::OK,
     );
-    let dp_metrics = fetch_metrics(dp_metrics_addr).await;
-    assert!(
-        dp_metrics
-            .contains("gamja_gateway_plane_rejected_total{plane=\"data\",reason=\"rate_limit\"} 1"),
-        "missing DP rate_limit rejection in production /metrics:\n{dp_metrics}"
+    assert_eq!(
+        dp_fixture
+            .app
+            .plane()
+            .snapshot()
+            .data
+            .rejected_rate_limit_total,
+        1
     );
 
-    // Case B: Exhaust CP rate bucket (burst = 2) -> excess CP gets 429 rate_limit while DP
-    // Invoke still admits.
-    let cp_fixture = Fixture::start_with_config(config_with_plane(PlaneIsolationLimitsWire {
-        preauth: Some(PlaneBudgetLimitsWire {
-            max_concurrent: Some(4),
-            rate_limit_rps: Some(1_000),
-            burst: Some(1_000),
+    // Case B: Exhaust CP rate bucket (burst = 2: create + 1 list) with a frozen clock -> next CP
+    // gets 429 rate_limit deterministically while DP Invoke still admits.
+    let cp_fixture = Fixture::start_with_config_and_clock(
+        config_with_plane(PlaneIsolationLimitsWire {
+            preauth: Some(PlaneBudgetLimitsWire {
+                max_concurrent: Some(4),
+                rate_limit_rps: Some(1_000),
+                burst: Some(1_000),
+            }),
+            control: Some(PlaneBudgetLimitsWire {
+                max_concurrent: Some(4),
+                rate_limit_rps: Some(1),
+                burst: Some(2),
+            }),
+            data: Some(PlaneBudgetLimitsWire {
+                max_concurrent: Some(4),
+                rate_limit_rps: Some(1_000),
+                burst: Some(1_000),
+            }),
+            concurrency_retry_after_secs: Some(3),
         }),
-        control: Some(PlaneBudgetLimitsWire {
-            max_concurrent: Some(4),
-            rate_limit_rps: Some(1),
-            burst: Some(2),
-        }),
-        data: Some(PlaneBudgetLimitsWire {
-            max_concurrent: Some(4),
-            rate_limit_rps: Some(1_000),
-            burst: Some(1_000),
-        }),
-        concurrency_retry_after_secs: Some(3),
-    }))
+        Arc::new(FixedClock(1_000)),
+    )
     .await;
-    let cp_metrics_addr = cp_fixture.metrics_addr().expect("metrics bound");
     assert_status(
         &cp_fixture
             .create(
@@ -284,29 +470,11 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
             .await,
         StatusCode::CREATED,
     );
-    let (cp_a, cp_b, cp_c) = tokio::join!(
-        cp_fixture.request(Method::GET, FUNCTIONS, None, &[]),
-        cp_fixture.request(Method::GET, FUNCTIONS, None, &[]),
-        cp_fixture.request(Method::GET, FUNCTIONS, None, &[]),
-    );
-    let cp_resps = [&cp_a, &cp_b, &cp_c];
-    let cp_ok = cp_resps
-        .iter()
-        .filter(|r| r.status == StatusCode::OK)
-        .count();
-    let cp_rejected: Vec<_> = cp_resps
-        .iter()
-        .filter(|r| r.status == StatusCode::TOO_MANY_REQUESTS)
-        .collect();
-    assert!(cp_ok >= 1, "expected at least one CP request to succeed");
-    assert!(
-        !cp_rejected.is_empty(),
-        "expected at least one CP request to be rate-limited"
-    );
-    assert_eq!(cp_ok + cp_rejected.len(), cp_resps.len());
-    for resp in &cp_rejected {
-        assert!(resp.headers.contains_key(header::RETRY_AFTER));
-    }
+    let cp_a = cp_fixture.request(Method::GET, FUNCTIONS, None, &[]).await;
+    assert_status(&cp_a, StatusCode::OK);
+    let cp_b = cp_fixture.request(Method::GET, FUNCTIONS, None, &[]).await;
+    assert_status(&cp_b, StatusCode::TOO_MANY_REQUESTS);
+    assert!(cp_b.headers.contains_key(header::RETRY_AFTER));
     assert_status(
         &cp_fixture
             .request(
@@ -318,14 +486,14 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
             .await,
         StatusCode::OK,
     );
-    let cp_metrics = fetch_metrics(cp_metrics_addr).await;
-    let expected_cp = format!(
-        "gamja_gateway_plane_rejected_total{{plane=\"control\",reason=\"rate_limit\"}} {}",
-        cp_rejected.len()
-    );
-    assert!(
-        cp_metrics.contains(&expected_cp),
-        "missing {expected_cp} in production /metrics:\n{cp_metrics}"
+    assert_eq!(
+        cp_fixture
+            .app
+            .plane()
+            .snapshot()
+            .control
+            .rejected_rate_limit_total,
+        1
     );
 }
 

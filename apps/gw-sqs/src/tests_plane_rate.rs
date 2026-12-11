@@ -2,6 +2,14 @@
 
 use super::*;
 
+struct FixedClock(u64);
+
+impl model::time::Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+}
+
 #[tokio::test]
 async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
     let backend: Arc<dyn SqsPort> = Arc::new(StubSqsBackend::default());
@@ -27,24 +35,27 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
     {
         let verifier =
             Arc::new(SigV4Verifier::new("us-east-1", 300, Some(Arc::clone(&gw_auth))).unwrap());
-        let plane = PlaneIsolation::new(PlaneIsolationLimits {
-            preauth: PlaneBudgetLimits {
-                max_concurrent: 4,
-                rate_limit_rps: 1_000,
-                burst: 1_000,
+        let plane = PlaneIsolation::with_clock(
+            PlaneIsolationLimits {
+                preauth: PlaneBudgetLimits {
+                    max_concurrent: 4,
+                    rate_limit_rps: 1_000,
+                    burst: 1_000,
+                },
+                control: PlaneBudgetLimits {
+                    max_concurrent: 4,
+                    rate_limit_rps: cp_rps,
+                    burst: cp_burst,
+                },
+                data: PlaneBudgetLimits {
+                    max_concurrent: 4,
+                    rate_limit_rps: dp_rps,
+                    burst: dp_burst,
+                },
+                concurrency_retry_after_secs: 3,
             },
-            control: PlaneBudgetLimits {
-                max_concurrent: 4,
-                rate_limit_rps: cp_rps,
-                burst: cp_burst,
-            },
-            data: PlaneBudgetLimits {
-                max_concurrent: 4,
-                rate_limit_rps: dp_rps,
-                burst: dp_burst,
-            },
-            concurrency_retry_after_secs: 3,
-        })
+            Arc::new(FixedClock(1_000)),
+        )
         .unwrap();
         let app = SqsGatewayApp::new(
             Arc::clone(&backend),
@@ -58,22 +69,13 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
                 request_timeout: Duration::from_secs(5),
             },
         );
-        let (_metrics, metrics_addr) = crate::gateway::start_metrics_listener(
-            Some("127.0.0.1:0".parse().unwrap()),
-            Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            None,
-            Arc::clone(&plane),
-        )
-        .unwrap();
-        let metrics_addr = metrics_addr.unwrap();
 
-        let (exhaust_op, exhaust_body, opp_op, opp_body, label) = if exhaust_dp {
+        let (exhaust_op, exhaust_body, opp_op, opp_body) = if exhaust_dp {
             (
                 "SendMessage",
                 send_body.as_slice(),
                 "ListQueues",
                 &b"{}"[..],
-                "data",
             )
         } else {
             (
@@ -81,7 +83,6 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
                 &b"{}"[..],
                 "SendMessage",
                 send_body.as_slice(),
-                "control",
             )
         };
 
@@ -100,10 +101,13 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
             .await;
         assert_eq!(opp.status(), StatusCode::OK);
 
-        let body = fetch_metrics(metrics_addr).await;
-        let expected = format!(
-            "gamja_gateway_plane_rejected_total{{plane=\"{label}\",reason=\"rate_limit\"}} 1"
-        );
-        assert!(body.contains(&expected), "missing {expected} in:\n{body}");
+        let snap = plane.snapshot();
+        if exhaust_dp {
+            assert_eq!(snap.data.rejected_rate_limit_total, 1);
+            assert_eq!(snap.control.admitted_total, 1);
+        } else {
+            assert_eq!(snap.control.rejected_rate_limit_total, 1);
+            assert_eq!(snap.data.admitted_total, 1);
+        }
     }
 }

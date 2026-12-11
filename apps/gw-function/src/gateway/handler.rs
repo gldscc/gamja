@@ -49,12 +49,21 @@ impl FunctionGatewayApp {
         verifier: GatewaySigV4Authorizer,
         config: &FunctionGatewayConfig,
     ) -> Result<Arc<Self>> {
-        let request_timeout = Duration::from_secs(config.request_timeout_seconds);
         let plane = PlaneIsolation::new(
             config
                 .base
                 .effective_plane_isolation(config.max_active_requests),
         )?;
+        Self::with_plane(service, verifier, config, plane)
+    }
+
+    pub fn with_plane(
+        service: Arc<GatewayService>,
+        verifier: GatewaySigV4Authorizer,
+        config: &FunctionGatewayConfig,
+        plane: Arc<PlaneIsolation>,
+    ) -> Result<Arc<Self>> {
+        let request_timeout = Duration::from_secs(config.request_timeout_seconds);
         let body_budget = Arc::new(Semaphore::new(
             config
                 .max_body_bytes

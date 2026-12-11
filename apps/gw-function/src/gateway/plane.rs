@@ -168,11 +168,28 @@ mod tests {
             );
         }
 
-        // Unknown route fails closed into Data plane.
-        assert_eq!(
-            classify_function_plane(&Method::POST, "/unknown/path", &empty),
-            PlaneClass::Data
-        );
+        // Unknown routes — including bare event-invoke-functions and tags prefixes —
+        // fail closed into Data plane and stay on the cached verification path.
+        for (method, path) in [
+            (Method::POST, "/unknown/path"),
+            (Method::POST, "/2019-09-25/functions"),
+            (Method::PUT, "/2019-09-25/functions"),
+            (Method::DELETE, "/2019-09-25/functions"),
+            (Method::POST, "/2017-03-31/tags"),
+            (Method::PUT, "/2017-03-31/tags"),
+            (Method::DELETE, "/2017-03-31/tags"),
+        ] {
+            assert_eq!(
+                classify_function_plane(&method, path, &empty),
+                PlaneClass::Data,
+                "{method} {path}"
+            );
+            assert_eq!(
+                freshness_for_function_route(&method, path, &empty),
+                VerificationFreshness::CachedDataPlane,
+                "{method} {path}"
+            );
+        }
     }
 
     #[test]

@@ -2,10 +2,14 @@
 
 pub use super::plane_classify::{RoutePlaneKind, classify_route_plane};
 use super::{
-    dlq_router::parse_gamja_target_route,
+    dlq_router::{parse_list_dead_letters, parse_redrive_dead_letters},
     error::{FunctionError, FunctionResult},
-    esm_router::{EVENT_SOURCE_MAPPINGS_PREFIX, EsmRoute, parse_esm_route},
-    policy_router::{PolicyRoute, parse_policy_route},
+    esm_router::{
+        EsmRoute, parse_create_esm, parse_delete_esm, parse_get_esm, parse_list_esm,
+        parse_update_esm,
+    },
+    plane_classify::{RouteMatch, match_route},
+    policy_router::{PolicyRoute, parse_add_permission, parse_get_policy, parse_remove_permission},
     types::{
         CreateAliasRequest, CreateFunctionRequest, InvocationType, LogType, PublishVersionRequest,
         PutFunctionEventInvokeConfigRequest, TagResourceRequest, UpdateAliasRequest,
@@ -24,7 +28,7 @@ use super::{
 };
 use crate::{record::VersionRef, service::InvokeInput};
 use contracts::{authz::Arn, iam_actions::lambda as action};
-use http::Method;
+use http::{HeaderMap, Method};
 use model::encoding::percent_decode_utf8;
 
 pub(super) const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
@@ -171,13 +175,9 @@ pub(super) fn normalize_path(path: &str) -> &str {
 
 /// Maximum HTTP body bytes allowed for the method and path before request parsing.
 pub fn request_body_limit(method: &Method, path: &str, code: usize, invoke: usize) -> usize {
-    let path = normalize_path(path);
-    match (method.as_str(), decode_segments(path, FUNCTIONS_PREFIX)) {
-        ("POST", Ok(Some(segments))) if segments.is_empty() => code,
-        ("PUT", Ok(Some(segments))) if segments.len() == 2 && segments[1] == "code" => code,
-        ("POST", Ok(Some(segments))) if segments.len() == 2 && segments[1] == "invocations" => {
-            invoke
-        }
+    match match_route(method, path, &HeaderMap::new()) {
+        Ok(RouteMatch::CreateFunction | RouteMatch::UpdateFunctionCode(_)) => code,
+        Ok(RouteMatch::Invoke(_)) => invoke,
         _ => 262_144,
     }
 }
@@ -188,7 +188,7 @@ pub fn classify_request(
     region: &str,
     namespace: &str,
 ) -> FunctionResult<ClassifiedLambdaRequest> {
-    let path = normalize_path(&req.path);
+    let matched = match_route(&req.method, &req.path, &req.headers)?;
     let query = Query::parse(&req.query)?;
     let parser = RouteParser {
         req,
@@ -196,20 +196,7 @@ pub fn classify_request(
         region,
         namespace,
     };
-    let (authorization, route) =
-        if let Some(parsed) = parse_gamja_target_route(req, region, namespace)? {
-            parsed
-        } else if let Some(segments) = decode_segments(path, FUNCTIONS_PREFIX)? {
-            parser.function_route(&segments)?
-        } else if let Some(segments) = decode_segments(path, EVENT_INVOKE_FUNCTIONS_PREFIX)? {
-            parser.event_invoke_config_route(&segments)?
-        } else if let Some(segments) = decode_segments(path, EVENT_SOURCE_MAPPINGS_PREFIX)? {
-            parse_esm_route(req, &query, region, namespace, &segments)?
-        } else if let Some(segments) = decode_segments(path, TAGS_PREFIX)? {
-            parser.tag_route(&segments)?
-        } else {
-            return Err(unknown_operation());
-        };
+    let (authorization, route) = parser.parse_matched(matched)?;
     Ok(ClassifiedLambdaRequest {
         request_id: req.request_id.clone(),
         namespace: namespace.to_owned(),
@@ -228,7 +215,7 @@ fn s3_code_arn(source: &CodeSource) -> Option<String> {
     }
 }
 
-fn unknown_operation() -> FunctionError {
+pub(super) fn unknown_operation() -> FunctionError {
     FunctionError::ResourceNotFound("Unknown Lambda API operation".into())
 }
 
@@ -258,11 +245,16 @@ struct RouteParser<'a> {
 }
 
 impl RouteParser<'_> {
-    fn function_route(&self, segments: &[String]) -> FunctionResult<ParsedRoute> {
-        let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
-        match (self.req.method.as_str(), segments.as_slice()) {
-            ("POST", []) => self.create_function(),
-            ("GET", []) => {
+    fn parse_matched(&self, matched: RouteMatch) -> FunctionResult<ParsedRoute> {
+        match matched {
+            RouteMatch::ListDeadLetters => {
+                parse_list_dead_letters(self.req, self.region, self.namespace)
+            }
+            RouteMatch::RedriveDeadLetters => {
+                parse_redrive_dead_letters(self.req, self.region, self.namespace)
+            }
+            RouteMatch::CreateFunction => self.create_function(),
+            RouteMatch::ListFunctions => {
                 if self.query.get("FunctionVersion")?.is_some() {
                     return Err(FunctionError::invalid(
                         "Listing all versions with 'FunctionVersion' is not supported; use ListVersionsByFunction",
@@ -274,23 +266,25 @@ impl RouteParser<'_> {
                     LambdaRoute::ListFunctions(page),
                 ))
             }
-            ("GET", [name]) => self.qualified(action::GET_FUNCTION, name, LambdaRoute::GetFunction),
-            ("DELETE", [name]) => {
-                self.qualified(action::DELETE_FUNCTION, name, LambdaRoute::DeleteFunction)
+            RouteMatch::GetFunction(name) => {
+                self.qualified(action::GET_FUNCTION, &name, LambdaRoute::GetFunction)
             }
-            ("GET", [name, "configuration"]) => self.qualified(
+            RouteMatch::DeleteFunction(name) => {
+                self.qualified(action::DELETE_FUNCTION, &name, LambdaRoute::DeleteFunction)
+            }
+            RouteMatch::GetFunctionConfiguration(name) => self.qualified(
                 action::GET_FUNCTION_CONFIGURATION,
-                name,
+                &name,
                 LambdaRoute::GetFunctionConfiguration,
             ),
-            ("PUT", [name, "configuration"]) => {
+            RouteMatch::UpdateFunctionConfiguration(name) => {
                 let request: UpdateFunctionConfigurationRequest = parse_body(&self.req.body)?;
                 if let Some(role) = &request.role {
                     validate_role_arn(role, self.namespace)?;
                 }
                 let role = request.role.clone();
                 let (mut authz, route) =
-                    self.unqualified(action::UPDATE_FUNCTION_CONFIGURATION, name, |name| {
+                    self.unqualified(action::UPDATE_FUNCTION_CONFIGURATION, &name, |name| {
                         LambdaRoute::UpdateFunctionConfiguration {
                             name,
                             request: Box::new(request),
@@ -299,149 +293,155 @@ impl RouteParser<'_> {
                 authz.pass_role_arn = role;
                 Ok((authz, route))
             }
-            ("PUT", [name, "code"]) => self.update_function_code(name),
-            ("POST", [name, "versions"]) => {
+            RouteMatch::UpdateFunctionCode(name) => self.update_function_code(&name),
+            RouteMatch::PublishVersion(name) => {
                 let request = parse_body(&self.req.body)?;
-                self.unqualified(action::PUBLISH_VERSION, name, |name| {
+                self.unqualified(action::PUBLISH_VERSION, &name, |name| {
                     LambdaRoute::PublishVersion { name, request }
                 })
             }
-            ("GET", [name, "versions"]) => {
+            RouteMatch::ListVersionsByFunction(name) => {
                 let page = self.page(str::parse)?;
-                self.unqualified(action::LIST_VERSIONS_BY_FUNCTION, name, |name| {
+                self.unqualified(action::LIST_VERSIONS_BY_FUNCTION, &name, |name| {
                     LambdaRoute::ListVersionsByFunction { name, page }
                 })
             }
-            ("POST", [name, "invocations"]) => {
+            RouteMatch::Invoke(name) => {
                 let input = self.invoke_input()?;
-                self.qualified(action::INVOKE_FUNCTION, name, |target| {
+                self.qualified(action::INVOKE_FUNCTION, &name, |target| {
                     LambdaRoute::Invoke { target, input }
                 })
             }
-            (_, [name, "aliases", rest @ ..]) => self.alias_route(name, rest),
-            (_, [name, "policy", rest @ ..]) => parse_policy_route(
-                self.req,
-                self.query,
-                self.region,
-                self.namespace,
-                name,
-                rest,
-            ),
-            _ => Err(unknown_operation()),
-        }
-    }
-
-    fn alias_route(&self, name: &str, rest: &[&str]) -> FunctionResult<ParsedRoute> {
-        match (self.req.method.as_str(), rest) {
-            ("POST", []) => {
+            RouteMatch::CreateAlias(name) => {
                 let request = parse_body(&self.req.body)?;
-                self.unqualified(action::CREATE_ALIAS, name, |name| {
+                self.unqualified(action::CREATE_ALIAS, &name, |name| {
                     LambdaRoute::CreateAlias { name, request }
                 })
             }
-            ("GET", []) => {
+            RouteMatch::ListAliases(name) => {
                 let target = self
                     .query
                     .get("FunctionVersion")?
                     .map(str::parse)
                     .transpose()?;
                 let page = self.page(|m| validate_alias_name(m).map(|()| m.to_owned()))?;
-                self.unqualified(action::LIST_ALIASES, name, |name| {
+                self.unqualified(action::LIST_ALIASES, &name, |name| {
                     LambdaRoute::ListAliases { name, target, page }
                 })
             }
-            (method @ ("GET" | "PUT" | "DELETE"), [alias]) => {
-                validate_alias_name(alias)?;
-                let alias = (*alias).to_owned();
-                match method {
-                    "GET" => self.unqualified(action::GET_ALIAS, name, |name| {
-                        LambdaRoute::GetAlias { name, alias }
-                    }),
-                    "PUT" => {
-                        let request = parse_body(&self.req.body)?;
-                        self.unqualified(action::UPDATE_ALIAS, name, |name| {
-                            LambdaRoute::UpdateAlias {
-                                name,
-                                alias,
-                                request,
-                            }
-                        })
-                    }
-                    _ => self.unqualified(action::DELETE_ALIAS, name, |name| {
-                        LambdaRoute::DeleteAlias { name, alias }
-                    }),
-                }
+            RouteMatch::GetAlias { name, alias } => {
+                validate_alias_name(&alias)?;
+                self.unqualified(action::GET_ALIAS, &name, |name| LambdaRoute::GetAlias {
+                    name,
+                    alias,
+                })
             }
-            _ => Err(unknown_operation()),
-        }
-    }
-
-    fn event_invoke_config_route(&self, segments: &[String]) -> FunctionResult<ParsedRoute> {
-        let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
-        match (self.req.method.as_str(), segments.as_slice()) {
-            ("PUT", [name, "event-invoke-config"]) => {
+            RouteMatch::UpdateAlias { name, alias } => {
+                validate_alias_name(&alias)?;
                 let request = parse_body(&self.req.body)?;
-                self.qualified(action::PUT_FUNCTION_EVENT_INVOKE_CONFIG, name, |target| {
+                self.unqualified(action::UPDATE_ALIAS, &name, |name| {
+                    LambdaRoute::UpdateAlias {
+                        name,
+                        alias,
+                        request,
+                    }
+                })
+            }
+            RouteMatch::DeleteAlias { name, alias } => {
+                validate_alias_name(&alias)?;
+                self.unqualified(action::DELETE_ALIAS, &name, |name| {
+                    LambdaRoute::DeleteAlias { name, alias }
+                })
+            }
+            RouteMatch::AddPermission(name) => {
+                parse_add_permission(self.req, self.query, self.region, self.namespace, &name)
+            }
+            RouteMatch::GetPolicy(name) => {
+                parse_get_policy(self.query, self.region, self.namespace, &name)
+            }
+            RouteMatch::RemovePermission { name, statement_id } => parse_remove_permission(
+                self.query,
+                self.region,
+                self.namespace,
+                &name,
+                statement_id,
+            ),
+            RouteMatch::PutFunctionEventInvokeConfig(name) => {
+                let request = parse_body(&self.req.body)?;
+                self.qualified(action::PUT_FUNCTION_EVENT_INVOKE_CONFIG, &name, |target| {
                     LambdaRoute::PutFunctionEventInvokeConfig { target, request }
                 })
             }
-            ("GET", [name, "event-invoke-config"]) => self.qualified(
+            RouteMatch::GetFunctionEventInvokeConfig(name) => self.qualified(
                 action::GET_FUNCTION_EVENT_INVOKE_CONFIG,
-                name,
+                &name,
                 LambdaRoute::GetFunctionEventInvokeConfig,
             ),
-            ("POST", [name, "event-invoke-config"]) => {
+            RouteMatch::UpdateFunctionEventInvokeConfig(name) => {
                 let request = parse_body(&self.req.body)?;
                 self.qualified(
                     action::UPDATE_FUNCTION_EVENT_INVOKE_CONFIG,
-                    name,
+                    &name,
                     |target| LambdaRoute::UpdateFunctionEventInvokeConfig { target, request },
                 )
             }
-            ("DELETE", [name, "event-invoke-config"]) => self.qualified(
+            RouteMatch::DeleteFunctionEventInvokeConfig(name) => self.qualified(
                 action::DELETE_FUNCTION_EVENT_INVOKE_CONFIG,
-                name,
+                &name,
                 LambdaRoute::DeleteFunctionEventInvokeConfig,
             ),
-            ("GET", [name, "event-invoke-config", "list"]) => {
+            RouteMatch::ListFunctionEventInvokeConfigs(name) => {
                 let page = self.page(|m| Qualifier::parse(m).map(|q| q.to_string()))?;
-                self.unqualified(action::LIST_FUNCTION_EVENT_INVOKE_CONFIGS, name, |name| {
+                self.unqualified(action::LIST_FUNCTION_EVENT_INVOKE_CONFIGS, &name, |name| {
                     LambdaRoute::ListFunctionEventInvokeConfigs { name, page }
                 })
             }
-            _ => Err(unknown_operation()),
-        }
-    }
-
-    fn tag_route(&self, segments: &[String]) -> FunctionResult<ParsedRoute> {
-        let [arn] = segments else {
-            return Err(unknown_operation());
-        };
-        if !arn.starts_with("arn:") {
-            return Err(FunctionError::invalid("Expected a Lambda function ARN"));
-        }
-        match self.req.method {
-            Method::POST => {
+            RouteMatch::CreateEventSourceMapping => {
+                parse_create_esm(self.req, self.region, self.namespace)
+            }
+            RouteMatch::ListEventSourceMappings => {
+                parse_list_esm(self.query, self.region, self.namespace)
+            }
+            RouteMatch::GetEventSourceMapping(uuid) => {
+                parse_get_esm(self.region, self.namespace, uuid)
+            }
+            RouteMatch::UpdateEventSourceMapping(uuid) => {
+                parse_update_esm(self.req, self.region, self.namespace, uuid)
+            }
+            RouteMatch::DeleteEventSourceMapping(uuid) => {
+                parse_delete_esm(self.region, self.namespace, uuid)
+            }
+            RouteMatch::TagResource(arn) => {
+                Self::require_tag_arn(&arn)?;
                 let request = parse_body(&self.req.body)?;
-                self.unqualified(action::TAG_RESOURCE, arn, |name| LambdaRoute::TagResource {
-                    name,
-                    request,
+                self.unqualified(action::TAG_RESOURCE, &arn, |name| {
+                    LambdaRoute::TagResource { name, request }
                 })
             }
-            Method::DELETE => {
+            RouteMatch::UntagResource(arn) => {
+                Self::require_tag_arn(&arn)?;
                 let tag_keys: Vec<String> = self.query.all("tagKeys").map(str::to_owned).collect();
                 if tag_keys.is_empty() {
                     return Err(FunctionError::invalid("'tagKeys' must not be empty"));
                 }
-                self.unqualified(action::UNTAG_RESOURCE, arn, |name| {
+                self.unqualified(action::UNTAG_RESOURCE, &arn, |name| {
                     LambdaRoute::UntagResource { name, tag_keys }
                 })
             }
-            Method::GET => self.unqualified(action::LIST_TAGS, arn, |name| LambdaRoute::ListTags {
-                name,
-            }),
-            _ => Err(unknown_operation()),
+            RouteMatch::ListTags(arn) => {
+                Self::require_tag_arn(&arn)?;
+                self.unqualified(action::LIST_TAGS, &arn, |name| LambdaRoute::ListTags {
+                    name,
+                })
+            }
         }
+    }
+
+    fn require_tag_arn(arn: &str) -> FunctionResult<()> {
+        if !arn.starts_with("arn:") {
+            return Err(FunctionError::invalid("Expected a Lambda function ARN"));
+        }
+        Ok(())
     }
 
     fn create_function(&self) -> FunctionResult<ParsedRoute> {

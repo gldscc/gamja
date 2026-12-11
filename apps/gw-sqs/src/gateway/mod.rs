@@ -191,7 +191,7 @@ impl SqsGatewayNode {
 }
 
 /// Start the production `:9090` probes/metrics listener exporting plane isolation OpenMetrics.
-pub(crate) fn start_metrics_listener(
+fn start_metrics_listener(
     metrics_bind: Option<SocketAddr>,
     ready: Arc<AtomicBool>,
     pool: Option<transport::AgentPool>,

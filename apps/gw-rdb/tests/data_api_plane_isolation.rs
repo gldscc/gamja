@@ -45,6 +45,14 @@ use std::{
 use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
+struct FixedClock(u64);
+
+impl model::time::Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+}
+
 struct StubRdbPort {
     next_tx: AtomicU64,
 }
@@ -322,15 +330,6 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
         },
     );
 
-    let (metrics_handle, metrics_addr) = gamja_gw_rdb::gateway::start_metrics_listener(
-        Some("127.0.0.1:0".parse().unwrap()),
-        Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        None,
-        Arc::clone(&plane),
-    )
-    .unwrap();
-    let metrics_addr = metrics_addr.unwrap();
-
     let exec_body = json!({
         "resourceArn": RESOURCE_ARN,
         "secretArn": SECRET_ARN,
@@ -410,34 +409,13 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     );
     drop(preauth_permit);
 
-    // 4. Verify :9090 /metrics exports exact gamja_gateway_plane_* counters.
-    let body = fetch_metrics(metrics_addr).await;
-    assert!(
-        body.contains("gamja_gateway_plane_admitted_total{plane=\"control\"} 2"),
-        "missing/wrong CP admitted counter:\n{body}"
-    );
-    assert!(
-        body.contains("gamja_gateway_plane_admitted_total{plane=\"data\"} 2"),
-        "missing/wrong DP admitted counter:\n{body}"
-    );
-    assert!(
-        body.contains(
-            "gamja_gateway_plane_rejected_total{plane=\"preauth\",reason=\"concurrency\"} 1"
-        ),
-        "missing/wrong preauth rejected counter:\n{body}"
-    );
-    assert!(
-        body.contains(
-            "gamja_gateway_plane_rejected_total{plane=\"control\",reason=\"concurrency\"} 1"
-        ),
-        "missing/wrong CP rejected counter:\n{body}"
-    );
-    assert!(
-        body.contains(
-            "gamja_gateway_plane_rejected_total{plane=\"data\",reason=\"concurrency\"} 1"
-        ),
-        "missing/wrong DP rejected counter:\n{body}"
-    );
+    // 4. Verify exact plane counters on the controller snapshot.
+    let snap = plane.snapshot();
+    assert_eq!(snap.control.admitted_total, 2);
+    assert_eq!(snap.data.admitted_total, 2);
+    assert_eq!(snap.preauth.rejected_concurrency_total, 1);
+    assert_eq!(snap.control.rejected_concurrency_total, 1);
+    assert_eq!(snap.data.rejected_concurrency_total, 1);
 
     // 5. Graceful drain seals all planes at zero inflight.
     plane.drain().await;
@@ -446,7 +424,166 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     assert_eq!(final_snap.preauth.inflight, 0);
     assert_eq!(final_snap.control.inflight, 0);
     assert_eq!(final_snap.data.inflight, 0);
-    drop(metrics_handle);
+}
+
+#[tokio::test]
+async fn startup_metrics_listener_exports_plane_counters() {
+    use contracts::table::{PartitionDirectoryPort, PlatformTableEnsurePort, TablePort};
+    use gateway_kit::http::PeerRole;
+    use gateway_kit::http::test_support::{ClusterTestPki, SignedCall, h2_send, signed_h2_request};
+
+    let mem = Arc::new(MemTable::new());
+    let mut auth_cfg = Config::new("http://127.0.0.1:8086").unwrap();
+    auth_cfg.network.allow_insecure_loopback = true;
+    auth_cfg.providers.bootstrap_admin_password =
+        Some("GwRdb-Metrics-Admin-1234!".to_owned().into());
+    let admin = Authority::new(
+        PlatformTableClient::from_unified(Arc::clone(&mem)),
+        auth_cfg,
+    )
+    .await
+    .unwrap();
+    let sess = admin
+        .local_login(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "admin",
+            "GwRdb-Metrics-Admin-1234!".to_owned().into(),
+        )
+        .await
+        .unwrap();
+    let created = admin
+        .create_static_key(
+            &sess.cookie,
+            &sess.csrf_token,
+            CreateStaticKeyRequest {
+                name: "gw-rdb-metrics-key".into(),
+                description: "startup metrics test".into(),
+                namespace: None,
+                role_arn: None,
+                policy_json: Some(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#
+                        .into(),
+                ),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    let ak = created.access_key;
+    let sk = created.secret_access_key.expose_secret().to_owned();
+
+    let pki = ClusterTestPki::new();
+    let (agent_cert, agent_key) = pki.leaf(PeerRole::Agent, "agent-rdb-metrics");
+    let (gw_cert, gw_key) = pki.leaf(PeerRole::GatewayRdb, "gw-rdb-metrics");
+    let edge = pki.slot(PeerRole::Edge, "edge-rdb-metrics");
+    let tls_dir = tempfile::tempdir().unwrap();
+    let client_tls_dir = tls_dir.path().join("client-tls");
+    transport::bootstrap::write_pki_files_atomic(
+        &client_tls_dir,
+        pki.ca_pem().as_bytes(),
+        gw_cert.as_bytes(),
+        gw_key.as_bytes(),
+    )
+    .unwrap();
+
+    let mut table_svc = transport::TableServices::new(Arc::clone(&mem) as Arc<dyn TablePort>);
+    table_svc.directory = Some(Arc::clone(&mem) as Arc<dyn PartitionDirectoryPort>);
+    table_svc.platform_ensure = Some(Arc::clone(&mem) as Arc<dyn PlatformTableEnsurePort>);
+    let svcs = transport::MultiplexServices::default()
+        .with_table(table_svc)
+        .with_extension(&transport::RdbRpcExtension::new(Arc::new(
+            StubRdbPort::new(),
+        )))
+        .unwrap();
+    let agent = transport::start_multiplex_tls(
+        transport::ServerConfig::mtls("127.0.0.1:0".parse().unwrap()),
+        svcs,
+        agent_cert.as_bytes(),
+        agent_key.as_bytes(),
+        pki.ca_pem().as_bytes(),
+    )
+    .unwrap();
+
+    let mut cfg = gamja_gw_rdb::RdbGatewayConfig::default();
+    cfg.base.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.data_api_bind = "127.0.0.1:0".parse().unwrap();
+    cfg.base.metrics_bind = Some("127.0.0.1:0".parse().unwrap());
+    cfg.base.bootstrap = Some(transport::BootstrapSettings {
+        controller_seeds: vec![],
+        join_token: None,
+        pki_dir: None,
+        node_id: None,
+        agent_addr: Some(agent.address().to_string()),
+        tls_dir: Some(client_tls_dir),
+        cert_dns: Vec::new(),
+        cert_ips: Vec::new(),
+    });
+    cfg.auth.public_origin = "http://127.0.0.1:8086".into();
+    cfg.auth.allow_insecure_loopback = true;
+
+    let gw = gamja_gw_rdb::RdbGatewayNode::start(cfg).await.unwrap();
+    let metrics_addr = gw
+        .metrics_addr()
+        .expect("RdbGatewayNode::start must bind configured metrics listener");
+
+    let begin_body = serde_json::to_vec(&json!({
+        "resourceArn": RESOURCE_ARN,
+        "secretArn": SECRET_ARN,
+        "database": "postgres"
+    }))
+    .unwrap();
+    let cp_req = signed_h2_request(
+        gw.data_api_addr().port(),
+        &ak,
+        &sk,
+        &SignedCall {
+            method: Method::POST,
+            path: "/BeginTransaction",
+            service: "rds-data",
+            region: "us-east-1",
+            headers: &[("content-type", "application/json")],
+            body: &begin_body,
+        },
+    );
+    let _cp_resp = h2_send(&edge, gw.data_api_addr(), cp_req).await;
+
+    let exec_body = serde_json::to_vec(&json!({
+        "resourceArn": RESOURCE_ARN,
+        "secretArn": SECRET_ARN,
+        "database": "postgres",
+        "sql": "SELECT 1"
+    }))
+    .unwrap();
+    let dp_req = signed_h2_request(
+        gw.data_api_addr().port(),
+        &ak,
+        &sk,
+        &SignedCall {
+            method: Method::POST,
+            path: "/Execute",
+            service: "rds-data",
+            region: "us-east-1",
+            headers: &[("content-type", "application/json")],
+            body: &exec_body,
+        },
+    );
+    let _dp_resp = h2_send(&edge, gw.data_api_addr(), dp_req).await;
+
+    let body = fetch_metrics(metrics_addr).await;
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"preauth\"} 2"),
+        "missing/wrong preauth admitted counter:\n{body}"
+    );
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"control\"} 1"),
+        "missing/wrong CP admitted counter:\n{body}"
+    );
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"data\"} 1"),
+        "missing/wrong DP admitted counter:\n{body}"
+    );
+
+    gw.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -467,24 +604,27 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
     for (dp_rps, dp_burst, cp_rps, cp_burst, exhaust_dp) in
         [(1, 1, 1_000, 1_000, true), (1_000, 1_000, 1, 1, false)]
     {
-        let plane = PlaneIsolation::new(PlaneIsolationLimits {
-            preauth: PlaneBudgetLimits {
-                max_concurrent: 4,
-                rate_limit_rps: 1_000,
-                burst: 1_000,
+        let plane = PlaneIsolation::with_clock(
+            PlaneIsolationLimits {
+                preauth: PlaneBudgetLimits {
+                    max_concurrent: 4,
+                    rate_limit_rps: 1_000,
+                    burst: 1_000,
+                },
+                control: PlaneBudgetLimits {
+                    max_concurrent: 4,
+                    rate_limit_rps: cp_rps,
+                    burst: cp_burst,
+                },
+                data: PlaneBudgetLimits {
+                    max_concurrent: 4,
+                    rate_limit_rps: dp_rps,
+                    burst: dp_burst,
+                },
+                concurrency_retry_after_secs: 3,
             },
-            control: PlaneBudgetLimits {
-                max_concurrent: 4,
-                rate_limit_rps: cp_rps,
-                burst: cp_burst,
-            },
-            data: PlaneBudgetLimits {
-                max_concurrent: 4,
-                rate_limit_rps: dp_rps,
-                burst: dp_burst,
-            },
-            concurrency_retry_after_secs: 3,
-        })
+            Arc::new(FixedClock(1_000)),
+        )
         .unwrap();
         let app = RdsDataApiApp::new(
             Arc::new(StubRdbPort::new()),
@@ -504,31 +644,11 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
                 request_timeout: Duration::from_secs(5),
             },
         );
-        let (_metrics, metrics_addr) = gamja_gw_rdb::gateway::start_metrics_listener(
-            Some("127.0.0.1:0".parse().unwrap()),
-            Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            None,
-            Arc::clone(&plane),
-        )
-        .unwrap();
-        let metrics_addr = metrics_addr.unwrap();
 
-        let (exhaust_path, exhaust_body, opp_path, opp_body, label) = if exhaust_dp {
-            (
-                "/Execute",
-                &exec_body,
-                "/BeginTransaction",
-                &begin_body,
-                "data",
-            )
+        let (exhaust_path, exhaust_body, opp_path, opp_body) = if exhaust_dp {
+            ("/Execute", &exec_body, "/BeginTransaction", &begin_body)
         } else {
-            (
-                "/BeginTransaction",
-                &begin_body,
-                "/Execute",
-                &exec_body,
-                "control",
-            )
+            ("/BeginTransaction", &begin_body, "/Execute", &exec_body)
         };
 
         let r1 = Arc::clone(&app)
@@ -546,11 +666,14 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
             .await;
         assert_eq!(opp.status(), StatusCode::OK);
 
-        let body = fetch_metrics(metrics_addr).await;
-        let expected = format!(
-            "gamja_gateway_plane_rejected_total{{plane=\"{label}\",reason=\"rate_limit\"}} 1"
-        );
-        assert!(body.contains(&expected), "missing {expected} in:\n{body}");
+        let snap = plane.snapshot();
+        if exhaust_dp {
+            assert_eq!(snap.data.rejected_rate_limit_total, 1);
+            assert_eq!(snap.control.admitted_total, 1);
+        } else {
+            assert_eq!(snap.control.rejected_rate_limit_total, 1);
+            assert_eq!(snap.data.admitted_total, 1);
+        }
     }
 }
 

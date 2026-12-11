@@ -276,7 +276,7 @@ impl FunctionGatewayNode {
 }
 
 /// Start the production `:9090` probes/metrics listener exporting Function + plane isolation metrics.
-pub fn start_metrics_listener(
+fn start_metrics_listener(
     metrics_bind: Option<SocketAddr>,
     ready: Arc<AtomicBool>,
     pool: Option<transport::AgentPool>,

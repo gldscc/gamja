@@ -395,15 +395,6 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
         },
     );
 
-    let (metrics_handle, metrics_addr) = crate::gateway::start_metrics_listener(
-        Some("127.0.0.1:0".parse().unwrap()),
-        Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        None,
-        Arc::clone(&plane),
-    )
-    .unwrap();
-    let metrics_addr = metrics_addr.unwrap();
-
     let send_body = serde_json::to_vec(&serde_json::json!({
         "QueueUrl": created_q.queue_url,
         "MessageBody": "hello",
@@ -497,34 +488,13 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     let _ = flood_task.await;
     drop(tx);
 
-    // 4. Verify :9090 /metrics exports exact gamja_gateway_plane_* counters.
-    let body = fetch_metrics(metrics_addr).await;
-    assert!(
-        body.contains("gamja_gateway_plane_admitted_total{plane=\"control\"} 2"),
-        "missing/wrong CP admitted counter:\n{body}"
-    );
-    assert!(
-        body.contains("gamja_gateway_plane_admitted_total{plane=\"data\"} 2"),
-        "missing/wrong DP admitted counter:\n{body}"
-    );
-    assert!(
-        body.contains(
-            "gamja_gateway_plane_rejected_total{plane=\"preauth\",reason=\"concurrency\"} 1"
-        ),
-        "missing/wrong preauth rejected counter:\n{body}"
-    );
-    assert!(
-        body.contains(
-            "gamja_gateway_plane_rejected_total{plane=\"control\",reason=\"concurrency\"} 1"
-        ),
-        "missing/wrong CP rejected counter:\n{body}"
-    );
-    assert!(
-        body.contains(
-            "gamja_gateway_plane_rejected_total{plane=\"data\",reason=\"concurrency\"} 1"
-        ),
-        "missing/wrong DP rejected counter:\n{body}"
-    );
+    // 4. Verify exact plane counters on the controller snapshot.
+    let snap = plane.snapshot();
+    assert_eq!(snap.control.admitted_total, 2);
+    assert_eq!(snap.data.admitted_total, 2);
+    assert_eq!(snap.preauth.rejected_concurrency_total, 1);
+    assert_eq!(snap.control.rejected_concurrency_total, 1);
+    assert_eq!(snap.data.rejected_concurrency_total, 1);
 
     // 5. Graceful drain seals all planes at zero inflight.
     plane.drain().await;
@@ -533,7 +503,223 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     assert_eq!(final_snap.preauth.inflight, 0);
     assert_eq!(final_snap.control.inflight, 0);
     assert_eq!(final_snap.data.inflight, 0);
-    drop(metrics_handle);
+}
+
+#[tokio::test]
+async fn startup_metrics_listener_exports_plane_counters() {
+    use contracts::sqs::{SqsRpcResponse, encode_rpc_response};
+    use contracts::table::{
+        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
+    };
+    use contracts::test_support::MemTable;
+    use gateway_kit::http::PeerRole;
+    use gateway_kit::http::test_support::{ClusterTestPki, SignedCall, h2_send, signed_h2_request};
+    use transport::{
+        CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy,
+        ExtensionRoute, MultiplexRouter, QosTier, RpcServiceExtension,
+    };
+
+    struct StaticSqsHandler(Bytes);
+
+    impl CustomRouteHandler for StaticSqsHandler {
+        fn handle(&self, _ctx: ExtensionContext) -> CustomRouteFuture {
+            let bytes = self.0.clone();
+            Box::pin(async move { Ok(bytes) })
+        }
+    }
+
+    struct StartupSqsExtension;
+
+    impl RpcServiceExtension for StartupSqsExtension {
+        fn name(&self) -> &str {
+            "startup-sqs-metrics-test"
+        }
+
+        fn register(&self, router: &mut MultiplexRouter) -> model::Result<()> {
+            let list_bytes = encode_rpc_response(&SqsRpcResponse::ListQueues(ListQueuesResp {
+                queue_urls: vec![],
+                next_token: None,
+            }))?;
+            let authz_bytes =
+                encode_rpc_response(&SqsRpcResponse::GetQueueAuthzInfo(QueueAuthzInfo {
+                    queue_arn: "arn:aws:sqs:us-east-1:root:orders".into(),
+                    namespace: "root".into(),
+                    policy_json: None,
+                }))?;
+            let send_bytes = encode_rpc_response(&SqsRpcResponse::SendMessage(SendMessageResp {
+                message_id: "msg-1".into(),
+                md5_of_message_body: "5d41402abc4b2a76b9719d911017c592".into(),
+                md5_of_message_attributes: None,
+                md5_of_message_system_attributes: None,
+                sequence_number: None,
+            }))?;
+            for (path, bytes) in [
+                ("/v1/sqs/list_queues", list_bytes),
+                ("/v1/sqs/authz_info", authz_bytes),
+                ("/v1/sqs/send_message", send_bytes),
+            ] {
+                router.register(
+                    ExtensionRoute::new(
+                        path,
+                        ExtensionRbacPolicy::AnyAuthenticatedPeer,
+                        Arc::new(StaticSqsHandler(Bytes::from(bytes))),
+                    )
+                    .with_qos(QosTier::P0),
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    let mem = Arc::new(MemTable::new());
+    let mut auth_cfg = auth::Config::new("http://127.0.0.1:8085").unwrap();
+    auth_cfg.network.allow_insecure_loopback = true;
+    auth_cfg.providers.bootstrap_admin_password =
+        Some("GwSqs-Metrics-Admin-1234!".to_owned().into());
+    let admin = auth::Authority::new(
+        PlatformTableClient::from_unified(Arc::clone(&mem)),
+        auth_cfg,
+    )
+    .await
+    .unwrap();
+    let sess = admin
+        .local_login(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            "admin",
+            "GwSqs-Metrics-Admin-1234!".to_owned().into(),
+        )
+        .await
+        .unwrap();
+    let created = admin
+        .create_static_key(
+            &sess.cookie,
+            &sess.csrf_token,
+            auth::static_key::CreateStaticKeyRequest {
+                name: "gw-sqs-metrics-key".into(),
+                description: "startup metrics test".into(),
+                namespace: None,
+                role_arn: None,
+                policy_json: Some(
+                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sqs:*"],"Resource":"*"}]}"#
+                        .into(),
+                ),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    let ak = created.access_key;
+    let sk = created.secret_access_key.expose_secret().to_owned();
+
+    let pki = ClusterTestPki::new();
+    let (agent_cert, agent_key) = pki.leaf(PeerRole::Agent, "agent-sqs-metrics");
+    let (gw_cert, gw_key) = pki.leaf(PeerRole::GatewaySqs, "gw-sqs-metrics");
+    let edge = pki.slot(PeerRole::Edge, "edge-sqs-metrics");
+    let tls_dir = tempfile::tempdir().unwrap();
+    let client_tls_dir = tls_dir.path().join("client-tls");
+    transport::bootstrap::write_pki_files_atomic(
+        &client_tls_dir,
+        pki.ca_pem().as_bytes(),
+        gw_cert.as_bytes(),
+        gw_key.as_bytes(),
+    )
+    .unwrap();
+
+    let mut table_svc = transport::TableServices::new(Arc::clone(&mem) as Arc<dyn TablePort>);
+    table_svc.directory = Some(Arc::clone(&mem) as Arc<dyn PartitionDirectoryPort>);
+    table_svc.platform_ensure = Some(Arc::clone(&mem) as Arc<dyn PlatformTableEnsurePort>);
+    let svcs = transport::MultiplexServices::default()
+        .with_table(table_svc)
+        .with_extension(&StartupSqsExtension)
+        .unwrap();
+    let agent = transport::start_multiplex_tls(
+        transport::ServerConfig::mtls("127.0.0.1:0".parse().unwrap()),
+        svcs,
+        agent_cert.as_bytes(),
+        agent_key.as_bytes(),
+        pki.ca_pem().as_bytes(),
+    )
+    .unwrap();
+
+    let mut cfg = crate::config::SqsGatewayConfig::default();
+    cfg.base.bind = "127.0.0.1:0".parse().unwrap();
+    cfg.base.metrics_bind = Some("127.0.0.1:0".parse().unwrap());
+    cfg.base.bootstrap = Some(transport::BootstrapSettings {
+        controller_seeds: vec![],
+        join_token: None,
+        pki_dir: None,
+        node_id: None,
+        agent_addr: Some(agent.address().to_string()),
+        tls_dir: Some(client_tls_dir),
+        cert_dns: Vec::new(),
+        cert_ips: Vec::new(),
+    });
+    cfg.auth.public_origin = "http://127.0.0.1:8085".into();
+    cfg.auth.allow_insecure_loopback = true;
+
+    let gw = crate::SqsGatewayNode::start(cfg).await.unwrap();
+    let metrics_addr = gw
+        .metrics_addr()
+        .expect("SqsGatewayNode::start must bind configured metrics listener");
+
+    let cp_req = signed_h2_request(
+        gw.http_addr().port(),
+        &ak,
+        &sk,
+        &SignedCall {
+            method: Method::POST,
+            path: "/",
+            service: "sqs",
+            region: "us-east-1",
+            headers: &[
+                ("x-amz-target", "AmazonSQS.ListQueues"),
+                ("content-type", SQS_JSON_CONTENT_TYPE),
+            ],
+            body: b"{}",
+        },
+    );
+    let cp_resp = h2_send(&edge, gw.http_addr(), cp_req).await;
+    assert_eq!(cp_resp.status(), StatusCode::OK);
+
+    let send_body = serde_json::to_vec(&serde_json::json!({
+        "QueueUrl": "http://127.0.0.1:8085/root/orders",
+        "MessageBody": "hello",
+    }))
+    .unwrap();
+    let dp_req = signed_h2_request(
+        gw.http_addr().port(),
+        &ak,
+        &sk,
+        &SignedCall {
+            method: Method::POST,
+            path: "/",
+            service: "sqs",
+            region: "us-east-1",
+            headers: &[
+                ("x-amz-target", "AmazonSQS.SendMessage"),
+                ("content-type", SQS_JSON_CONTENT_TYPE),
+            ],
+            body: &send_body,
+        },
+    );
+    let dp_resp = h2_send(&edge, gw.http_addr(), dp_req).await;
+    assert_eq!(dp_resp.status(), StatusCode::OK);
+
+    let body = fetch_metrics(metrics_addr).await;
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"preauth\"} 2"),
+        "missing/wrong preauth admitted counter:\n{body}"
+    );
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"control\"} 1"),
+        "missing/wrong CP admitted counter:\n{body}"
+    );
+    assert!(
+        body.contains("gamja_gateway_plane_admitted_total{plane=\"data\"} 1"),
+        "missing/wrong DP admitted counter:\n{body}"
+    );
+
+    gw.shutdown().await.unwrap();
 }
 
 #[tokio::test]

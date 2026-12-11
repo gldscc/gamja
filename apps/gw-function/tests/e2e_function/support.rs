@@ -110,8 +110,6 @@ pub struct MockS3State {
 
 pub struct Fixture {
     gateway: Server,
-    _metrics: Option<transport::MetricsServerHandle>,
-    metrics_addr: Option<SocketAddr>,
     _s3: Server,
     _sqs: Server,
     /// Mock `gamja-id` that mints and revokes every execution-role session over cluster mTLS.
@@ -164,19 +162,45 @@ impl Fixture {
             s3_resources,
             Self::default_test_config(),
             None,
+            None,
         )
         .await
     }
 
     pub async fn start_with_config(config: FunctionGatewayConfig) -> Self {
-        Self::start_with_caller(PassRole::Lambda, "root", None, &[], config, None).await
+        Self::start_with_caller(PassRole::Lambda, "root", None, &[], config, None, None).await
+    }
+
+    pub async fn start_with_config_and_clock(
+        config: FunctionGatewayConfig,
+        plane_clock: Arc<dyn model::time::Clock>,
+    ) -> Self {
+        Self::start_with_caller(
+            PassRole::Lambda,
+            "root",
+            None,
+            &[],
+            config,
+            None,
+            Some(plane_clock),
+        )
+        .await
     }
 
     pub async fn start_with_custom_s3_endpoint(s3_resources: &[&str], s3_endpoint: String) -> Self {
         let mut config = Self::default_test_config();
         config.internal_gateways.s3_endpoint = Some(s3_endpoint);
         config.max_body_bytes = 128 * 1024 * 1024;
-        Self::start_with_caller(PassRole::Lambda, "root", None, s3_resources, config, None).await
+        Self::start_with_caller(
+            PassRole::Lambda,
+            "root",
+            None,
+            s3_resources,
+            config,
+            None,
+            None,
+        )
+        .await
     }
 
     pub async fn start_in_namespace(
@@ -190,6 +214,7 @@ impl Fixture {
             boundary_policy,
             s3_resources,
             Self::default_test_config(),
+            None,
             None,
         )
         .await
@@ -206,6 +231,7 @@ impl Fixture {
             &[],
             Self::default_test_config(),
             Some(pki),
+            None,
         )
         .await
     }
@@ -217,6 +243,7 @@ impl Fixture {
         s3_resources: &[&str],
         mut config: FunctionGatewayConfig,
         cluster: Option<Arc<ClusterTestPki>>,
+        plane_clock: Option<Arc<dyn model::time::Clock>>,
     ) -> Self {
         let fn_slot = cluster
             .as_ref()
@@ -309,15 +336,20 @@ impl Fixture {
         );
         let verifier =
             GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(authority.clone()));
-        let app = FunctionGatewayApp::new(Arc::clone(&service), verifier, &config).unwrap();
-        let (metrics, metrics_addr) = gamja_gw_function::gateway::start_metrics_listener(
-            config.base.metrics_bind,
-            Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            None,
-            Arc::clone(service.metrics()),
-            Arc::clone(app.plane()),
-        )
-        .unwrap();
+        let app = match plane_clock {
+            Some(clock) => {
+                let plane = gateway_kit::PlaneIsolation::with_clock(
+                    config
+                        .base
+                        .effective_plane_isolation(config.max_active_requests),
+                    clock,
+                )
+                .unwrap();
+                FunctionGatewayApp::with_plane(Arc::clone(&service), verifier, &config, plane)
+                    .unwrap()
+            }
+            None => FunctionGatewayApp::new(Arc::clone(&service), verifier, &config).unwrap(),
+        };
         let (stop, stopping) = watch::channel(false);
         let task = tokio::spawn(serve_http(
             listener,
@@ -330,8 +362,6 @@ impl Fixture {
         ));
         Self {
             gateway: Server { addr, stop, task },
-            _metrics: metrics,
-            metrics_addr,
             _s3: s3,
             _sqs: sqs_srv,
             id_vault,
@@ -365,10 +395,6 @@ impl Fixture {
 
     pub fn authority(&self) -> &Arc<Authority> {
         &self.authority
-    }
-
-    pub fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_addr
     }
 
     pub fn table(&self) -> &Arc<MemTable> {
