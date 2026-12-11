@@ -63,6 +63,7 @@ function browser(
         canMkdir={state.canMkdir}
         canUpload={state.canUpload}
         loadingObjects={state.loading}
+        uploadBusy={state.uploadProgress !== null}
         locale="en"
         onNavigatePrefix={onNavigate}
         {...controls}

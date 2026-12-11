@@ -1,12 +1,14 @@
 import * as React from 'react';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
-import type { BucketQuotaIlmSummary } from '@/lib/types';
+import type { BucketQuotaIlmSummary, UploadSession } from '@/lib/types';
+import { resumableUpload } from '@/lib/upload';
 import { BucketsView } from '@/views/user/BucketsView';
+import { useBucketUploads } from '@/views/user/useBucketUploads';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -23,6 +25,32 @@ vi.mock('@/lib/api', async (importOriginal) => {
     uploadFile: vi.fn(),
   };
 });
+
+vi.mock('@/lib/upload', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/upload')>()),
+  resumableUpload: vi.fn(),
+}));
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function pendingSession(id: string, path: string): UploadSession {
+  return {
+    id,
+    path,
+    status: 'active',
+    part_bytes: 1024,
+    expires_at: 1_900_000_000,
+    source: { name: path, size: 4, modified: 0, fingerprint: 'abc', content_type: 'text/plain' },
+  };
+}
 
 function wrap(ui: React.ReactNode) {
   return render(
@@ -329,6 +357,7 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
         max_upload_bytes: 100,
       };
     });
+    const discard = deferred<Awaited<ReturnType<typeof api.uploadCommand>>>();
     vi.mocked(api.uploadCommand)
       .mockResolvedValueOnce({
         sessions: [
@@ -342,7 +371,7 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
           },
         ],
       } as unknown as Awaited<ReturnType<typeof api.uploadCommand>>)
-      .mockResolvedValueOnce({ ok: true } as unknown as Awaited<ReturnType<typeof api.uploadCommand>>)
+      .mockReturnValueOnce(discard.promise)
       .mockResolvedValueOnce({ sessions: [] } as unknown as Awaited<ReturnType<typeof api.uploadCommand>>);
 
     const { container } = wrap(
@@ -366,7 +395,13 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
         { id: 'up-pending-1' },
       ),
     );
+    expect(screen.getByRole('button', { name: 'Upload' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Resume upload big-model.bin' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Discard upload big-model.bin' })).toBeDisabled();
+    expect(screen.queryByRole('progressbar', { name: 'Upload' })).not.toBeInTheDocument();
+    await act(async () => discard.resolve({ ok: true } as unknown as Awaited<ReturnType<typeof api.uploadCommand>>));
     expect(await screen.findByText('Discarded unfinished upload.')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Upload' })).toBeEnabled());
 
     // Attempt uploading file larger than max_upload_bytes (100 B)
     const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
@@ -375,6 +410,152 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
 
     expect(await screen.findByText(/huge\.bin exceeds max upload size/)).toBeInTheDocument();
     expect(api.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('disables all pending actions during transfers and preserves progress and cancel ownership', async () => {
+    const first = deferred<unknown>();
+    const second = deferred<UploadSession>();
+    const sessions = [pendingSession('up-1', 'first.txt'), pendingSession('up-2', 'second.txt')];
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
+    vi.mocked(api.getCatalog).mockResolvedValue({
+      buckets: ['ml-data'], prefixes: [], objects: [], resumable: true, can_upload: true,
+    });
+    vi.mocked(api.uploadCommand).mockResolvedValue({ sessions } as unknown as Awaited<ReturnType<typeof api.uploadCommand>>);
+    vi.mocked(api.uploadFile).mockReturnValueOnce(first.promise);
+    vi.mocked(resumableUpload).mockReturnValueOnce(second.promise);
+
+    const { container } = wrap(
+      <BucketsView csrfToken="csrf-user" locale="en" selectedBucket="ml-data" onSelectBucket={vi.fn()} />,
+    );
+    await screen.findByText('Unfinished Uploads');
+    const upload = screen.getByRole('button', { name: 'Upload' });
+    const resume = (path: string) => screen.getByRole('button', { name: `Resume upload ${path}` });
+    const discard = (path: string) => screen.getByRole('button', { name: `Discard upload ${path}` });
+    const progress = () => screen.getByRole('progressbar', { name: 'Upload' });
+    const [normalInput, resumeInput] = container.querySelectorAll<HTMLInputElement>('input[type="file"]');
+    const file = new File(['data'], 'sample.txt');
+    const busy = () => {
+      expect(upload).toBeDisabled();
+      for (const session of sessions) {
+        expect(resume(session.path)).toBeDisabled();
+        expect(discard(session.path)).toBeDisabled();
+      }
+    };
+
+    // Simulate a chooser already open before a different upload starts.
+    fireEvent.click(resume('first.txt'));
+    fireEvent.change(normalInput, { target: { files: [file] } });
+    const normalOptions = vi.mocked(api.uploadFile).mock.calls[0][4]!;
+    busy();
+    expect(progress()).toHaveAttribute('value', '0');
+    fireEvent.change(resumeInput, { target: { files: [file] } });
+    fireEvent.change(normalInput, { target: { files: [file] } });
+    fireEvent.click(discard('first.txt'));
+    expect(api.uploadFile).toHaveBeenCalledTimes(1);
+    expect(resumableUpload).not.toHaveBeenCalled();
+    act(() => normalOptions.onProgress!(0.25));
+    expect(progress()).toHaveAttribute('value', '25');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(normalOptions.signal?.aborted).toBe(true);
+    busy(); // Cancellation is not settlement.
+    await act(async () => first.reject(new DOMException('Canceled', 'AbortError')));
+    expect(upload).toBeEnabled();
+    expect(resume('second.txt')).toBeEnabled();
+    expect(discard('first.txt')).toBeEnabled();
+    expect(screen.queryByRole('progressbar', { name: 'Upload' })).not.toBeInTheDocument();
+
+    fireEvent.click(resume('second.txt'));
+    fireEvent.change(resumeInput, { target: { files: [file] } });
+    expect(resumableUpload).toHaveBeenCalledWith(
+      { csrf: 'csrf-user', kind: 'objects', share: 'ml-data', path: 'second.txt' },
+      file,
+      expect.objectContaining({ session: sessions[1] }),
+    );
+    const resumeOptions = vi.mocked(resumableUpload).mock.calls[0][2]!;
+    busy();
+    act(() => resumeOptions.onProgress!(0.5, 'Part saved'));
+    act(() => normalOptions.onProgress!(1)); // A stale callback cannot overwrite the new owner.
+    expect(progress()).toHaveAttribute('value', '50');
+    expect(screen.getByText('Part saved')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(resumeOptions.signal?.aborted).toBe(true);
+    // Publication may already have succeeded; local cancellation does not abort a durable session.
+    await act(async () => second.resolve(sessions[1]));
+    expect(upload).toBeEnabled();
+    expect(screen.queryByRole('progressbar', { name: 'Upload' })).not.toBeInTheDocument();
+    act(() => resumeOptions.onProgress!(1, 'Late completion'));
+    expect(screen.queryByRole('progressbar', { name: 'Upload' })).not.toBeInTheDocument();
+    expect(vi.mocked(api.uploadCommand).mock.calls.every(([, command]) => command === 'list')).toBe(true);
+  });
+
+  it('admits only one operation even before rerender and retains ownership through reload', async () => {
+    const transfer = deferred<UploadSession>();
+    const reload = deferred<void>();
+    const session = pendingSession('up-1', 'first.txt');
+    const file = new File(['data'], 'first.txt');
+    vi.mocked(resumableUpload).mockReturnValueOnce(transfer.promise);
+    const onReloadObjects = vi.fn().mockReturnValue(reload.promise);
+    const { result } = renderHook(() => useBucketUploads({
+      csrfToken: 'csrf-user',
+      selectedBucket: 'ml-data',
+      prefix: '',
+      catalogPage: { buckets: ['ml-data'], prefixes: [], objects: [], resumable: true },
+      onReloadObjects,
+      canDispatch: () => true,
+    }), { wrapper: NotificationProvider });
+
+    const idle = result.current;
+    let owner!: Promise<void>;
+    act(() => {
+      owner = idle.performUpload(file, session);
+      void idle.performUpload(file);
+      void idle.performUpload(file, pendingSession('up-2', 'second.txt'));
+      void idle.handleDiscardUpload(session);
+      idle.cancelUpload();
+    });
+    expect(resumableUpload).toHaveBeenCalledTimes(1);
+    expect(api.uploadFile).not.toHaveBeenCalled();
+    expect(api.uploadCommand).not.toHaveBeenCalled();
+    expect(vi.mocked(resumableUpload).mock.calls[0][2]?.signal?.aborted).toBe(true);
+    expect(result.current.uploadBusy).toBe(true);
+    await act(async () => transfer.resolve(session));
+    expect(onReloadObjects).toHaveBeenCalledTimes(1);
+    expect(result.current.uploadBusy).toBe(true);
+    await act(async () => {
+      await idle.performUpload(file);
+      await idle.handleDiscardUpload(session);
+    });
+    expect(api.uploadFile).not.toHaveBeenCalled();
+    expect(api.uploadCommand).not.toHaveBeenCalled();
+    await act(async () => {
+      reload.resolve(undefined);
+      await owner;
+    });
+    expect(result.current.uploadBusy).toBe(false);
+    expect(result.current.uploadProgress).toBeNull();
+
+    const discard = deferred<Awaited<ReturnType<typeof api.uploadCommand>>>();
+    vi.mocked(api.uploadCommand).mockReturnValueOnce(discard.promise);
+    act(() => {
+      owner = idle.handleDiscardUpload(session);
+      void idle.handleDiscardUpload(session);
+      void idle.performUpload(file, session);
+      void idle.performUpload(file);
+    });
+    expect(api.uploadCommand).toHaveBeenCalledTimes(1);
+    expect(resumableUpload).toHaveBeenCalledTimes(1);
+    expect(api.uploadFile).not.toHaveBeenCalled();
+    expect(result.current.uploadBusy).toBe(true);
+    expect(result.current.uploadProgress).toBeNull();
+    await act(async () => {
+      discard.reject(new Error('Discard failed'));
+      await owner;
+    });
+    expect(result.current.uploadBusy).toBe(false);
+    vi.mocked(api.uploadFile).mockResolvedValueOnce(undefined);
+    await act(async () => idle.performUpload(file));
+    expect(api.uploadFile).toHaveBeenCalledTimes(1);
+    expect(result.current.uploadBusy).toBe(false);
   });
 
   it('ignores slow Bucket A quota/ILM summary when fast bucket switch selects Bucket B', async () => {

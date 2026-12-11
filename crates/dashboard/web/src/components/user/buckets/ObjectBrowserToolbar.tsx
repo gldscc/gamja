@@ -8,6 +8,7 @@ export interface ObjectBrowserToolbarProps {
   canMkdir: boolean;
   canUpload: boolean;
   loadingObjects: boolean;
+  uploadBusy: boolean;
   uploadProgress: number | null;
   uploadStatusText: string;
   locale: Locale;
@@ -24,6 +25,7 @@ export function ObjectBrowserToolbar({
   canMkdir,
   canUpload,
   loadingObjects,
+  uploadBusy,
   uploadProgress,
   uploadStatusText,
   locale,
@@ -40,6 +42,7 @@ export function ObjectBrowserToolbar({
       canMkdir={canMkdir}
       canUpload={canUpload}
       loading={loadingObjects}
+      uploadBusy={uploadBusy}
       uploadProgress={uploadProgress}
       uploadStatusText={uploadStatusText}
       locale={locale}

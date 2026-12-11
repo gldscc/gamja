@@ -16,16 +16,18 @@ import type { UploadSession } from '@/lib/types';
 
 export interface PendingUploadsCardProps {
   pendingUploads: UploadSession[];
+  uploadBusy: boolean;
   onUploadFile: (file: File, resumeSession?: UploadSession) => Promise<void>;
   onDiscardUpload: (session: UploadSession) => Promise<void>;
 }
 
 export function PendingUploadsCard({
   pendingUploads,
+  uploadBusy,
   onUploadFile,
   onDiscardUpload,
 }: PendingUploadsCardProps) {
-  const [resumeSessionTarget, setResumeSessionTarget] = React.useState<UploadSession | null>(null);
+  const resumeTargetRef = React.useRef<string | null>(null);
   const resumeInputRef = React.useRef<HTMLInputElement>(null);
 
   if (pendingUploads.length === 0) return null;
@@ -39,14 +41,15 @@ export function PendingUploadsCard({
         ref={resumeInputRef}
         type="file"
         className="hidden"
+        disabled={uploadBusy}
         onChange={(e) => {
           const file = e.target.files?.[0];
           e.target.value = '';
-          if (file && resumeSessionTarget) {
-            void onUploadFile(file, resumeSessionTarget).finally(() =>
-              setResumeSessionTarget(null),
-            );
-          }
+          const targetId = resumeTargetRef.current;
+          resumeTargetRef.current = null;
+          if (uploadBusy || !file || !targetId) return;
+          const session = pendingUploads.find((sess) => sess.id === targetId);
+          if (session) void onUploadFile(file, session);
         }}
       />
       <Table>
@@ -72,8 +75,9 @@ export function PendingUploadsCard({
                       label: t('op.resume'),
                       ariaLabel: t('buckets.resume_upload_aria', { path: sess.path }),
                       icon: UploadCloud,
+                      disabled: uploadBusy,
                       onClick: () => {
-                        setResumeSessionTarget(sess);
+                        resumeTargetRef.current = sess.id;
                         resumeInputRef.current?.click();
                       },
                     },
@@ -81,6 +85,7 @@ export function PendingUploadsCard({
                       label: t('op.discard'),
                       ariaLabel: t('buckets.discard_upload_aria', { path: sess.path }),
                       icon: Trash2,
+                      disabled: uploadBusy,
                       danger: true,
                       onClick: () => void onDiscardUpload(sess),
                     },

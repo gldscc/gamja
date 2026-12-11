@@ -24,6 +24,7 @@ export interface ObjectBrowserPanelProps {
   loadingObjects: boolean;
   objectPage: number;
   onObjectPageChange: (page: number) => void;
+  uploadBusy: boolean;
   uploadProgress: number | null;
   uploadStatusText: string;
   onUploadFile: (file: File, resumeSession?: UploadSession) => Promise<void>;
@@ -50,6 +51,7 @@ export function ObjectBrowserPanel({
   loadingObjects,
   objectPage,
   onObjectPageChange,
+  uploadBusy,
   uploadProgress,
   uploadStatusText,
   onUploadFile,
@@ -92,6 +94,7 @@ export function ObjectBrowserPanel({
         canMkdir={Boolean(catalogPage?.can_mkdir)}
         canUpload={Boolean(catalogPage?.can_upload)}
         loadingObjects={loadingObjects}
+        uploadBusy={uploadBusy}
         uploadProgress={uploadProgress}
         uploadStatusText={uploadStatusText}
         locale={locale}
@@ -161,6 +164,7 @@ export function ObjectBrowserPanel({
       <PendingUploadsCard
         key={'pending:' + scopeKey}
         pendingUploads={pendingUploads}
+        uploadBusy={uploadBusy}
         onUploadFile={onUploadFile}
         onDiscardUpload={onDiscardUpload}
       />

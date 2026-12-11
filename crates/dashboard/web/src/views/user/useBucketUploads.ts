@@ -15,6 +15,18 @@ export interface UseBucketUploadsParams {
   canDispatch: () => boolean;
 }
 
+interface Transfer {
+  kind: 'transfer';
+  controller: AbortController;
+}
+
+type UploadOperation = Transfer | { kind: 'discard' };
+
+interface UploadDisplay {
+  progress: number | null;
+  statusText: string;
+}
+
 export function useBucketUploads({
   csrfToken,
   selectedBucket,
@@ -24,25 +36,42 @@ export function useBucketUploads({
   canDispatch,
 }: UseBucketUploadsParams) {
   const { toast } = useToast();
-  const [uploadProgress, setUploadProgress] = React.useState<number | null>(null);
-  const [uploadStatusText, setUploadStatusText] = React.useState('');
-  const uploadAbortRef = React.useRef<AbortController | null>(null);
+  // The ref owns admission and cancellation synchronously, before React renders.
+  // State is its render projection (including the owning transfer's progress).
+  const activeRef = React.useRef<UploadOperation | null>(null);
+  const [display, setDisplay] = React.useState<UploadDisplay | null>(null);
+
+  function begin(operation: UploadOperation, statusText = '') {
+    if (activeRef.current !== null) return false;
+    activeRef.current = operation;
+    setDisplay({ progress: operation.kind === 'transfer' ? 0 : null, statusText });
+    return true;
+  }
+
+  function finish(operation: UploadOperation) {
+    if (activeRef.current !== operation) return;
+    activeRef.current = null;
+    setDisplay(null);
+  }
+
+  function reportProgress(transfer: Transfer, ratio: number, statusText: string) {
+    if (activeRef.current !== transfer) return;
+    setDisplay({ progress: Math.round(ratio * 100), statusText });
+  }
 
   async function performUpload(file: File, resumeSession?: UploadSession) {
     if (!canDispatch() || !selectedBucket || !catalogPage) return;
-    const maxBytes = catalogPage.max_upload_bytes ?? 0;
-    if (maxBytes > 0 && file.size > maxBytes) {
-      toast(t('user.upload_too_large', { name: file.name, max: byteText(maxBytes) }), 'error');
-      return;
-    }
-
     const targetKey = resumeSession?.path ?? `${prefix}${file.name}`;
     const controller = new AbortController();
-    uploadAbortRef.current = controller;
-    setUploadProgress(0);
-    setUploadStatusText(t('user.upload_preparing', { name: file.name }));
+    const transfer: Transfer = { kind: 'transfer', controller };
+    if (!begin(transfer, t('user.upload_preparing', { name: file.name }))) return;
 
     try {
+      const maxBytes = catalogPage.max_upload_bytes ?? 0;
+      if (maxBytes > 0 && file.size > maxBytes) {
+        toast(t('user.upload_too_large', { name: file.name, max: byteText(maxBytes) }), 'error');
+        return;
+      }
       const useResumable =
         Boolean(resumeSession) || (catalogPage.resumable && file.size > 8 * 1024 * 1024);
       if (useResumable) {
@@ -52,20 +81,15 @@ export function useBucketUploads({
           {
             session: resumeSession,
             signal: controller.signal,
-            onProgress: (ratio, text) => {
-              setUploadProgress(Math.round(ratio * 100));
-              setUploadStatusText(text);
-            },
+            onProgress: (ratio, text) => reportProgress(transfer, ratio, text),
           },
         );
       } else {
         await uploadFile(selectedBucket, targetKey, file, csrfToken, {
           kind: 'objects',
           signal: controller.signal,
-          onProgress: (ratio) => {
-            setUploadProgress(Math.round(ratio * 100));
-            setUploadStatusText(t('user.upload_uploading', { name: file.name }));
-          },
+          onProgress: (ratio) =>
+            reportProgress(transfer, ratio, t('user.upload_uploading', { name: file.name })),
         });
       }
       toast(t('user.upload_done', { name: file.name }), 'success');
@@ -79,14 +103,15 @@ export function useBucketUploads({
         toast(t('user.upload_failed', { name: file.name }), 'error');
       }
     } finally {
-      uploadAbortRef.current = null;
-      setUploadProgress(null);
-      setUploadStatusText('');
+      finish(transfer);
     }
   }
 
   async function handleDiscardUpload(session: UploadSession) {
     if (!canDispatch() || !selectedBucket || !catalogPage) return;
+    // A discard and a resume of the same pending session must never overlap.
+    const discard: UploadOperation = { kind: 'discard' };
+    if (!begin(discard)) return;
     try {
       await uploadCommand(
         { csrf: csrfToken, kind: 'objects', share: selectedBucket, path: session.path },
@@ -97,16 +122,20 @@ export function useBucketUploads({
       await onReloadObjects();
     } catch {
       toast(t('user.upload_discard_failed'), 'error');
+    } finally {
+      finish(discard);
     }
   }
 
   function cancelUpload() {
-    uploadAbortRef.current?.abort();
+    const operation = activeRef.current;
+    if (operation?.kind === 'transfer') operation.controller.abort();
   }
 
   return {
-    uploadProgress,
-    uploadStatusText,
+    uploadBusy: display !== null,
+    uploadProgress: display?.progress ?? null,
+    uploadStatusText: display?.statusText ?? '',
     performUpload,
     handleDiscardUpload,
     cancelUpload,

@@ -85,6 +85,7 @@ export function ShareDirectoryPanel({
         canMkdir={Boolean(fileList?.can_mkdir)}
         canUpload={Boolean(fileList?.can_upload)}
         loading={loadingEntries}
+        uploadBusy={uploadProgress !== null}
         uploadProgress={uploadProgress}
         uploadStatusText={uploadStatusText}
         locale={locale}
