@@ -2,10 +2,17 @@
 //! `BTreeIndexRange`, `VectorTopK`, `StreamingSeqScan`) with inline `WHERE` filtering,
 //! `OFFSET`/`LIMIT` early termination, and `OutOfMemory` byte-budget enforcement.
 
-use super::{RdbAccessPlan, scan::TxScanTarget};
+use super::{
+    RdbAccessPlan,
+    cap::{CappedProjection, StreamCapConfig},
+    scan::TxScanTarget,
+};
 use crate::{
     catalog::{DatabaseMeta, TableMeta},
-    exec::{RdbEngine, ScannedRow, table_eval_columns, transaction::StatementSession},
+    exec::{
+        RdbEngine, ScannedRow, projection::PlainProjection, table_eval_columns,
+        transaction::StatementSession,
+    },
     expr::{EvalContext, EvalRow, eval_expr, is_truthy},
     sql::ast::Expr,
     storage::{
@@ -16,9 +23,15 @@ use crate::{
 };
 use contracts::{
     branch::AsOfPoint,
-    rdb::{RdbColumnType, RdbError, RdbOutboxMessage, RdbResult, RdbTxId, RdbValue},
+    rdb::{
+        RdbColumnType, RdbError, RdbOutboxMessage, RdbQueryResult, RdbResult, RdbTxId, RdbValue,
+    },
 };
-use std::{collections::BTreeSet, ops::ControlFlow};
+use std::{
+    collections::BTreeSet,
+    ops::ControlFlow,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// Execution parameters for [`RdbEngine::execute_access_plan`].
 pub(crate) struct PlanExecSpec<'a> {
@@ -31,6 +44,7 @@ pub(crate) struct PlanExecSpec<'a> {
     pub(crate) filter: Option<&'a Expr>,
     pub(crate) skip_offset: usize,
     pub(crate) take_limit: Option<usize>,
+    pub(crate) stream_cap: Option<StreamCapConfig<'a>>,
     pub(crate) session: &'a StatementSession<'a>,
     pub(crate) params: &'a [RdbValue],
 }
@@ -70,8 +84,11 @@ struct RowAccumulator<'a> {
     col_types: Vec<RdbColumnType>,
     max_bytes: usize,
     used_bytes: usize,
+    projected: Option<CappedProjection<'a>>,
     skipped: usize,
+    truncated: bool,
     rows: Vec<ScannedRow>,
+    rows_scanned: &'a AtomicU64,
     spec: &'a PlanExecSpec<'a>,
     region: &'a str,
     outbox: &'a mut Vec<RdbOutboxMessage>,
@@ -82,32 +99,57 @@ impl<'a> RowAccumulator<'a> {
         spec: &'a PlanExecSpec<'a>,
         region: &'a str,
         max_bytes: usize,
+        rows_scanned: &'a AtomicU64,
         outbox: &'a mut Vec<RdbOutboxMessage>,
     ) -> Self {
-        let col_types = spec
+        let col_types: Vec<_> = spec
             .tbl
             .columns
             .iter()
             .map(|c| c.col_type.clone())
             .collect();
         let eval_cols = table_eval_columns(spec.tbl, spec.alias);
+        let projected = spec.stream_cap.as_ref().map(|cfg| {
+            CappedProjection::new(
+                PlainProjection::for_stream(cfg.projection, &eval_cols, &col_types),
+                cfg.cap,
+                spec.tx_id,
+            )
+        });
         Self {
             eval_cols,
             col_types,
             max_bytes,
             used_bytes: 0,
+            projected,
             skipped: 0,
+            truncated: false,
             rows: Vec::new(),
+            rows_scanned,
             spec,
             region,
             outbox,
         }
     }
 
+    fn row_count(&self) -> usize {
+        self.projected
+            .as_ref()
+            .map_or(self.rows.len(), |p| p.rows.len())
+    }
+
     fn reached_limit(&self) -> bool {
-        self.spec
-            .take_limit
-            .is_some_and(|lim| self.rows.len() >= lim)
+        let Some(lim) = self.spec.take_limit else {
+            return false;
+        };
+        if self.row_count() < lim {
+            return false;
+        }
+        !self
+            .spec
+            .stream_cap
+            .as_ref()
+            .is_some_and(|c| c.cap_rows.is_some())
     }
 
     fn accept_raw(
@@ -120,6 +162,7 @@ impl<'a> RowAccumulator<'a> {
         if self.reached_limit() {
             return Ok(ControlFlow::Break(()));
         }
+        self.rows_scanned.fetch_add(1, Ordering::Relaxed);
         if self.spec.filter.is_none() && self.skipped < self.spec.skip_offset {
             self.skipped += 1;
             return Ok(ControlFlow::Continue(()));
@@ -147,7 +190,34 @@ impl<'a> RowAccumulator<'a> {
             return Ok(ControlFlow::Continue(()));
         }
 
-        let row_bytes = estimate_row_bytes(Some(rk), &vals).saturating_add(raw.len());
+        if let Some(cap) = &self.spec.stream_cap
+            && cap.cap_rows.is_some_and(|lim| self.row_count() >= lim)
+        {
+            self.truncated = true;
+            return Ok(ControlFlow::Break(()));
+        }
+        let row_bytes = if let Some(projected) = &mut self.projected {
+            let row = EvalRow {
+                columns: &self.eval_cols,
+                values: &vals,
+            };
+            let mut ctx = EvalContext {
+                session: self.spec.session,
+                params: self.spec.params,
+                region: self.region,
+                outbox: self.outbox,
+            };
+            let values = projected.projection.eval_row(&row, &mut ctx)?;
+            let bytes = estimate_row_bytes(None, &values);
+            let within_query_mem = self.used_bytes.saturating_add(bytes) <= self.max_bytes;
+            if !projected.push_candidate(values, within_query_mem) {
+                self.truncated = true;
+                return Ok(ControlFlow::Break(()));
+            }
+            bytes
+        } else {
+            estimate_row_bytes(Some(rk), &vals).saturating_add(raw.len())
+        };
         self.used_bytes = self.used_bytes.saturating_add(row_bytes);
         if self.used_bytes > self.max_bytes {
             return Err(RdbError::out_of_memory(format!(
@@ -155,7 +225,9 @@ impl<'a> RowAccumulator<'a> {
                 self.max_bytes
             )));
         }
-        self.rows.push((rk.to_vec(), raw.to_vec(), vals));
+        if self.projected.is_none() {
+            self.rows.push((rk.to_vec(), raw.to_vec(), vals));
+        }
         if self.reached_limit() {
             Ok(ControlFlow::Break(()))
         } else {
@@ -166,28 +238,36 @@ impl<'a> RowAccumulator<'a> {
 
 impl RdbEngine {
     /// Execute a planned [`RdbAccessPlan`] against `spec`, hydrating TOAST blobs only for
-    /// candidate rows selected by the plan and enforcing `max_query_bytes` + `OFFSET`/`LIMIT`.
+    /// candidate rows selected by the plan and enforcing `max_query_bytes`, `OFFSET`/`LIMIT`,
+    /// and any streaming [`StreamCapConfig`]. Returns source rows or a projected capped result.
     pub(crate) fn execute_access_plan(
         &self,
         plan: &RdbAccessPlan,
         spec: &PlanExecSpec<'_>,
         outbox: &mut Vec<RdbOutboxMessage>,
-    ) -> RdbResult<Vec<ScannedRow>> {
+    ) -> RdbResult<(Vec<ScannedRow>, Option<RdbQueryResult>)> {
         spec.session.check_timeout()?;
         if spec.take_limit == Some(0) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let mut acc = RowAccumulator::new(
             spec,
             &self.config.region,
             self.config.max_query_bytes,
+            &self.rows_scanned,
             outbox,
+        );
+        let probe_extra = usize::from(
+            spec.stream_cap
+                .as_ref()
+                .is_some_and(|c| c.cap_rows.is_some()),
         );
         let page_size = spec
             .take_limit
             .map(|l| {
                 spec.skip_offset
                     .saturating_add(l)
+                    .saturating_add(probe_extra)
                     .clamp(16, volume::tree::MAX_SCAN)
             })
             .unwrap_or(volume::tree::MAX_SCAN);
@@ -366,6 +446,7 @@ impl RdbEngine {
                 })?;
             }
         }
-        Ok(acc.rows)
+        let result = acc.projected.map(|p| p.finish(acc.truncated)).transpose()?;
+        Ok((acc.rows, result))
     }
 }

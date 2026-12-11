@@ -9,8 +9,10 @@ pub mod types;
 pub mod vector_text;
 
 pub use codec::{
-    MAX_RDB_WIRE_FRAME_BYTES, RDB_WIRE_MAGIC, decode_rdb_request, decode_rdb_response,
-    encode_rdb_request, encode_rdb_response,
+    MAX_RDB_WIRE_FRAME_BYTES, RDB_WIRE_MAGIC, apply_rdb_result_cap, decode_rdb_request,
+    decode_rdb_response, encode_rdb_request, encode_rdb_response, rdb_query_result_envelope_bytes,
+    rdb_query_result_frame_bytes, rdb_query_result_prefix_frame_bytes, rdb_row_encoded_bytes,
+    rdb_row_values_iter_encoded_bytes,
 };
 pub use error::{RdbError, RdbErrorCode, RdbResult};
 pub use ports::{RdbFuture, RdbPort};
@@ -19,9 +21,10 @@ pub use scram::{
     hash_scram_sha256_with_salt,
 };
 pub use types::{
-    RdbBatchExecuteResp, RdbBeginTxResp, RdbBranchSpec, RdbColumnMeta, RdbColumnType,
-    RdbCommandTag, RdbCopyOutResp, RdbIsolationLevel, RdbOutboxMessage, RdbQueryResult, RdbRequest,
-    RdbResponse, RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+    MAX_RDB_RESULT_CAP_BYTES, MAX_RDB_RESULT_CAP_ROWS, RdbBatchExecuteResp, RdbBeginTxResp,
+    RdbBranchSpec, RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbCopyOutResp, RdbIsolationLevel,
+    RdbOutboxMessage, RdbQueryResult, RdbRequest, RdbResponse, RdbResultCap, RdbRoleAuthInfo,
+    RdbRow, RdbSessionContext, RdbTxId, RdbValue,
 };
 pub use vector_text::parse_vector_text;
 

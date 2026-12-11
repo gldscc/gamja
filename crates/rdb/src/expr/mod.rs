@@ -28,26 +28,34 @@ impl<'a> EvalRow<'a> {
     }
 
     pub fn lookup(&self, table: Option<&str>, col: &str) -> RdbResult<RdbValue> {
-        for ((tbl, name), val) in self.columns.iter().zip(self.values.iter()) {
-            if !name.eq_ignore_ascii_case(col) {
-                continue;
-            }
-            match (table, tbl) {
-                (Some(req), Some(actual)) if req.eq_ignore_ascii_case(actual) => {
-                    return Ok(val.clone());
-                }
-                (None, _) => return Ok(val.clone()),
-                _ => {}
-            }
-        }
-        Err(RdbError::undefined_column(format!(
-            "column \"{}\" does not exist",
-            match table {
-                Some(t) => format!("{t}.{col}"),
-                None => col.to_owned(),
-            }
-        )))
+        resolve_column_index(self.columns, table, col)
+            .and_then(|idx| self.values.get(idx))
+            .cloned()
+            .ok_or_else(|| {
+                RdbError::undefined_column(format!(
+                    "column \"{}\" does not exist",
+                    match table {
+                        Some(t) => format!("{t}.{col}"),
+                        None => col.to_owned(),
+                    }
+                ))
+            })
     }
+}
+
+pub(crate) fn resolve_column_index(
+    columns: &[(Option<String>, String)],
+    table: Option<&str>,
+    col: &str,
+) -> Option<usize> {
+    columns.iter().position(|(qualifier, name)| {
+        name.eq_ignore_ascii_case(col)
+            && table.is_none_or(|table| {
+                qualifier
+                    .as_deref()
+                    .is_some_and(|q| q.eq_ignore_ascii_case(table))
+            })
+    })
 }
 
 /// Evaluation context carrying bound `$N` parameters, session metadata, region, and outbox collector.
@@ -175,6 +183,9 @@ pub fn eval_expr(expr: &Expr, row: &EvalRow<'_>, ctx: &mut EvalContext<'_>) -> R
             }
             Ok(RdbValue::Array(out))
         }
+        Expr::Row(_) => Err(RdbError::feature_not_supported(
+            "row-value constructors are only supported in comparisons",
+        )),
         Expr::Binary { left, op, right } => eval_binary(*op, left, right, row, ctx),
         Expr::Function {
             schema, name, args, ..
@@ -216,6 +227,17 @@ fn eval_binary(
             _ => unreachable!(),
         };
         return Ok(res.map_or(RdbValue::Null, RdbValue::Bool));
+    }
+
+    if let (Expr::Row(l_elems), Expr::Row(r_elems)) = (left, right) {
+        return eval_row_comparison(op, l_elems, r_elems, |left, right| {
+            Ok((eval_expr(left, row, ctx)?, eval_expr(right, row, ctx)?))
+        });
+    }
+    if matches!(left, Expr::Row(_)) || matches!(right, Expr::Row(_)) {
+        return Err(RdbError::datatype_mismatch(
+            "row-value comparison requires row-value expressions on both sides",
+        ));
     }
 
     let lv = eval_expr(left, row, ctx)?;
@@ -274,6 +296,63 @@ fn eval_binary(
         }
         _ => unreachable!(),
     }
+}
+
+pub(crate) fn eval_row_comparison(
+    op: BinaryOp,
+    l_elems: &[Expr],
+    r_elems: &[Expr],
+    mut eval_pair: impl FnMut(&Expr, &Expr) -> RdbResult<(RdbValue, RdbValue)>,
+) -> RdbResult<RdbValue> {
+    if l_elems.len() != r_elems.len() {
+        return Err(RdbError::datatype_mismatch(format!(
+            "cannot compare rows of different lengths ({} vs {})",
+            l_elems.len(),
+            r_elems.len()
+        )));
+    }
+    if !matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+    ) {
+        return Err(RdbError::datatype_mismatch(
+            "row-value expressions only support comparison operators",
+        ));
+    }
+    let mut saw_null = false;
+    for (le, re) in l_elems.iter().zip(r_elems.iter()) {
+        let (lv, rv) = eval_pair(le, re)?;
+        if lv.is_null() || rv.is_null() {
+            if matches!(op, BinaryOp::Eq | BinaryOp::NotEq) {
+                saw_null = true;
+                continue;
+            }
+            return Ok(RdbValue::Null);
+        }
+        let ord = compare_values(&lv, &rv);
+        if ord != Ordering::Equal {
+            let matched = match op {
+                BinaryOp::Eq => false,
+                BinaryOp::NotEq => true,
+                BinaryOp::Lt | BinaryOp::LtEq => ord == Ordering::Less,
+                BinaryOp::Gt | BinaryOp::GtEq => ord == Ordering::Greater,
+                _ => unreachable!(),
+            };
+            return Ok(RdbValue::Bool(matched));
+        }
+    }
+    if saw_null {
+        return Ok(RdbValue::Null);
+    }
+    Ok(RdbValue::Bool(matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::LtEq | BinaryOp::GtEq
+    )))
 }
 
 fn eval_arithmetic(op: BinaryOp, lv: &RdbValue, rv: &RdbValue) -> RdbResult<RdbValue> {

@@ -48,11 +48,12 @@ use zeroize::Zeroizing;
 struct NoopRdbPort;
 
 impl RdbPort for NoopRdbPort {
-    fn execute_statement<'a>(
+    fn execute_statement_capped<'a>(
         &'a self,
         _session: &'a RdbSessionContext,
         _sql: &'a str,
         _params: &'a [RdbValue],
+        _result_cap: Option<contracts::rdb::RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
         Box::pin(async { Err(RdbError::internal("unexpected backend call")) })
     }
