@@ -1,13 +1,17 @@
-//! Compose YAML inspection, directory discovery, and env-interpolation resolution (SSOT).
+//! Compose YAML inspection, directory discovery, owner-label override rendering, and
+//! Compose-compatible env-interpolation resolution (SSOT).
 
 use super::{
+    paths_match,
+    runner::BOOTSTRAP_OWNER_LABEL,
     spec::{DEFAULT_PROJECT_NAME, OptionalService, ServiceSpec, StackProfile},
     state::EnvFile,
 };
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -30,13 +34,15 @@ pub fn resolve_service_token_env_keys(
 }
 
 /// Resolve each workload's effective `GAMJA_NODE_ID` directly from the active Compose YAML files
-/// evaluated against the authoritative `<state-dir>/.env` file (SSOT), validating every node ID.
+/// evaluated against the Compose-compatible resolved `<state-dir>/.env` values (SSOT), validating
+/// every node ID before any state or Docker mutation.
 pub fn resolve_service_node_ids(
     compose_dir: &Path,
     profile: StackProfile,
     workloads: &[ServiceSpec],
     env_file: &EnvFile,
 ) -> Result<BTreeMap<String, String>> {
+    let resolved_env = env_file.resolve_all()?;
     let mut raw_exprs = BTreeMap::new();
     for file in profile.compose_files() {
         let raw = model::fs::read_text(&compose_dir.join(file), MAX_CONFIG_BYTES)?;
@@ -47,7 +53,7 @@ pub fn resolve_service_node_ids(
     let mut resolved = BTreeMap::new();
     for svc in workloads {
         let node_id = match raw_exprs.get(svc.service) {
-            Some(expr) => eval_compose_env_expr(expr, env_file),
+            Some(expr) => eval_compose_env_expr(expr, &resolved_env),
             None => svc.node_id.to_owned(),
         };
         pki::validate_node_id(&node_id).map_err(|_| {
@@ -62,6 +68,40 @@ pub fn resolve_service_node_ids(
         resolved.insert(svc.service.to_owned(), node_id);
     }
     Ok(resolved)
+}
+
+/// Render a Compose override YAML file that binds every service container and named volume
+/// defined in `profile.compose_files()` to `io.gamja.bootstrap.owner=<owner_id>`.
+pub fn render_owner_override_yaml(
+    compose_dir: &Path,
+    profile: StackProfile,
+    owner_id: &str,
+) -> Result<String> {
+    let mut services = BTreeSet::new();
+    let mut volumes = BTreeSet::new();
+    for file in profile.compose_files() {
+        let raw = model::fs::read_text(&compose_dir.join(file), MAX_CONFIG_BYTES)?;
+        collect_top_level_mapping_keys(&raw, "services:", &mut services);
+        collect_top_level_mapping_keys(&raw, "volumes:", &mut volumes);
+    }
+    let mut out = String::new();
+    if !services.is_empty() {
+        out.push_str("services:\n");
+        for svc in &services {
+            let _ = writeln!(out, "  {svc}:");
+            out.push_str("    labels:\n");
+            let _ = writeln!(out, "      {BOOTSTRAP_OWNER_LABEL}: \"{owner_id}\"");
+        }
+    }
+    if !volumes.is_empty() {
+        out.push_str("volumes:\n");
+        for vol in &volumes {
+            let _ = writeln!(out, "  {vol}:");
+            out.push_str("    labels:\n");
+            let _ = writeln!(out, "      {BOOTSTRAP_OWNER_LABEL}: \"{owner_id}\"");
+        }
+    }
+    Ok(out)
 }
 
 /// Verify that every `--with` service is actually defined in `<compose_dir>/compose.yaml`.
@@ -94,26 +134,9 @@ pub fn validate_with_services(compose_dir: &Path, with: &[OptionalService]) -> R
 
 /// Return true if `compose.yaml` defines `service` under its top-level `services:` mapping.
 pub fn compose_yaml_defines_service(yaml: &str, service: &str) -> bool {
-    let mut in_services = false;
-    let target = format!("{service}:");
-    for line in yaml.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            in_services = trimmed == "services:";
-            continue;
-        }
-        if in_services
-            && let Some(after_indent) = line.strip_prefix("  ")
-            && !after_indent.starts_with(' ')
-            && after_indent.trim_end() == target
-        {
-            return true;
-        }
-    }
-    false
+    let mut services = BTreeSet::new();
+    collect_top_level_mapping_keys(yaml, "services:", &mut services);
+    services.contains(service)
 }
 
 /// Parse the top-level `name:` field from `compose.yaml`, falling back to `gamja-msa`.
@@ -133,21 +156,21 @@ pub fn compose_project_name(compose_dir: &Path) -> String {
     DEFAULT_PROJECT_NAME.to_owned()
 }
 
-/// Locate the `deploy/docker` directory containing `compose.yaml`.
-pub fn discover_compose_dir(explicit: Option<&Path>, saved: Option<&Path>) -> Result<PathBuf> {
+/// Locate the `deploy/docker` directory containing `compose.yaml` for a newly initialized stack.
+pub fn discover_compose_dir(explicit: Option<&Path>) -> Result<PathBuf> {
+    let env_dir = read_env_compose_dir();
+    discover_compose_dir_with_env(explicit, env_dir.as_deref())
+}
+
+pub(crate) fn discover_compose_dir_with_env(
+    explicit: Option<&Path>,
+    env_dir: Option<&Path>,
+) -> Result<PathBuf> {
     if let Some(dir) = explicit {
         return validate_compose_dir(dir);
     }
-    if let Ok(env_dir) = std::env::var("GAMJA_COMPOSE_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            return validate_compose_dir(Path::new(trimmed));
-        }
-    }
-    if let Some(dir) = saved
-        && dir.join("compose.yaml").is_file()
-    {
-        return Ok(dir.to_path_buf());
+    if let Some(dir) = env_dir {
+        return validate_compose_dir(dir);
     }
     if let Ok(cwd) = std::env::current_dir()
         && let Some(found) = search_ancestors_for_compose(&cwd)
@@ -164,6 +187,102 @@ pub fn discover_compose_dir(explicit: Option<&Path>, saved: Option<&Path>) -> Re
         "could not locate deploy/docker/compose.yaml (run inside the gamja repository or pass --compose-dir <dir>)"
             .into(),
     ))
+}
+
+/// Resolve and enforce the saved compose-directory binding for an existing managed stack.
+///
+/// Rejects ANY mismatch whether supplied via `--compose-dir` or ambient `GAMJA_COMPOSE_DIR`,
+/// and never falls back to cwd/exe discovery to silently rebind an existing stack.
+pub fn resolve_existing_compose_dir(
+    explicit: Option<&Path>,
+    saved_compose_dir: &Path,
+    state_dir: &Path,
+) -> Result<PathBuf> {
+    let env_dir = read_env_compose_dir();
+    resolve_existing_compose_dir_with_env(
+        explicit,
+        env_dir.as_deref(),
+        saved_compose_dir,
+        state_dir,
+    )
+}
+
+pub(crate) fn resolve_existing_compose_dir_with_env(
+    explicit: Option<&Path>,
+    env_dir: Option<&Path>,
+    saved_compose_dir: &Path,
+    state_dir: &Path,
+) -> Result<PathBuf> {
+    if let Some(requested) = explicit {
+        let resolved = validate_compose_dir(requested)?;
+        if !paths_match(&resolved, saved_compose_dir) {
+            return Err(Error::Conflict(
+                format!(
+                    "state directory `{}` is bound to compose directory `{}` and cannot switch to `{}`",
+                    state_dir.display(),
+                    saved_compose_dir.display(),
+                    resolved.display(),
+                )
+                .into(),
+            ));
+        }
+        return Ok(resolved);
+    }
+    if let Some(env_requested) = env_dir {
+        let resolved = validate_compose_dir(env_requested)?;
+        if !paths_match(&resolved, saved_compose_dir) {
+            return Err(Error::Conflict(
+                format!(
+                    "state directory `{}` is bound to compose directory `{}` and conflicts with `GAMJA_COMPOSE_DIR={}`",
+                    state_dir.display(),
+                    saved_compose_dir.display(),
+                    resolved.display(),
+                )
+                .into(),
+            ));
+        }
+        return Ok(resolved);
+    }
+    validate_compose_dir(saved_compose_dir).map_err(|_| {
+        Error::Conflict(
+            format!(
+                "state directory `{}` is bound to compose directory `{}`, which no longer contains compose.yaml; restore it or pass a separate `--dir`",
+                state_dir.display(),
+                saved_compose_dir.display(),
+            )
+            .into(),
+        )
+    })
+}
+
+fn read_env_compose_dir() -> Option<PathBuf> {
+    std::env::var("GAMJA_COMPOSE_DIR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn collect_top_level_mapping_keys(yaml: &str, section_header: &str, out: &mut BTreeSet<String>) {
+    let mut in_section = false;
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            in_section = trimmed == section_header;
+            continue;
+        }
+        if in_section
+            && let Some(after_indent) = line.strip_prefix("  ")
+            && !after_indent.starts_with(' ')
+            && let Some(key) = after_indent.trim_end().strip_suffix(':')
+            && !key.is_empty()
+        {
+            out.insert(key.to_owned());
+        }
+    }
 }
 
 fn extract_compose_service_env(yaml: &str, env_prefix: &str, on_match: &mut dyn FnMut(&str, &str)) {
@@ -197,33 +316,23 @@ fn extract_compose_service_env(yaml: &str, env_prefix: &str, on_match: &mut dyn 
     }
 }
 
-fn eval_compose_env_expr(expr: &str, env_file: &EnvFile) -> String {
-    let unquoted = expr.trim().trim_matches('"').trim_matches('\'');
-    let Some(inner) = unquoted
-        .strip_prefix("${")
-        .and_then(|s| s.strip_suffix('}'))
-    else {
-        return unquoted.to_owned();
-    };
-    if let Some((var, default)) = inner.split_once(":-") {
-        match env_file.get(var.trim()) {
-            Some(v) if !v.is_empty() => v.to_owned(),
-            _ => default.to_owned(),
-        }
-    } else if let Some((var, default)) = inner.split_once('-') {
-        match env_file.get(var.trim()) {
-            Some(v) => v.to_owned(),
-            None => default.to_owned(),
-        }
+pub(crate) fn eval_compose_env_expr(expr: &str, resolved_env: &BTreeMap<String, String>) -> String {
+    let unquoted = strip_matching_quotes(expr.trim());
+    super::state::interpolate_env_str(unquoted, resolved_env)
+}
+
+fn strip_matching_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
     } else {
-        env_file.get(inner.trim()).unwrap_or_default().to_owned()
+        s
     }
 }
 
 fn extract_compose_env_var(expr: &str) -> Option<&str> {
-    let inner = expr
-        .trim_matches('"')
-        .trim_matches('\'')
+    let inner = strip_matching_quotes(expr.trim())
         .strip_prefix("${")?
         .strip_suffix('}')?;
     let name = inner

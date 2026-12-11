@@ -2,7 +2,7 @@
 //!
 //! Wraps the canonical `deploy/docker/compose*.yaml` definitions with automatic join-token
 //! issuance (`gamja-controller join-token issue`, TTL 900s, single use), idempotent restarts,
-//! and strict token secrecy.
+//! ownership-bound resource labels, and strict secret redaction.
 
 mod args;
 mod bootstrap;
@@ -16,33 +16,45 @@ mod spec;
 mod state;
 #[cfg(test)]
 mod tests;
+mod volume_probe;
 
 use crate::output::OutputFormat;
 use args::{DOWN_USAGE, STATUS_USAGE, UP_USAGE, parse_down_args, parse_status_args, parse_up_args};
 pub use args::{DownArgs, StatusArgs, UpArgs};
-use bootstrap::{EnrollmentState, check_workload_enrollment, ensure_initialized_targets};
+use bootstrap::{
+    EnrollmentState, check_workload_enrollment, ensure_initialized_targets, index_project_volumes,
+};
 pub use down_status::{execute_down, execute_status};
 use model::{Error, Result};
 use pki::cert_pem_sha256_pin;
 use runner::{
-    ComposeContext, ComposeRunner, ContainerStatus, DEFAULT_CLI_IMAGE, DEFAULT_CONTROLLER_IMAGE,
-    DockerComposeRunner, JoinTokenIssueParams,
+    ComposeContext, ComposeRunner, ContainerStatus, DEFAULT_CLI_IMAGE, DockerComposeRunner,
+    JoinTokenIssueParams, ProjectContainer, ProjectVolume,
 };
 use serde::Serialize;
 use spec::{
     CONTROLLER_PKI_DIR_IN_CONTAINER, JOIN_TOKEN_MAX_USES, JOIN_TOKEN_TTL_SECS, OptionalService,
     ServiceSpec, StackProfile, compose_project_name, discover_compose_dir, enabled_workloads,
-    resolve_service_token_env_keys, validate_with_services,
+    render_owner_override_yaml, resolve_existing_compose_dir, resolve_service_token_env_keys,
+    validate_with_services,
 };
 use state::{
-    ENV_FILE_NAME, EnvFile, StackEndpoints, StackState, default_state_dir, derive_endpoints,
-    has_local_state_dir, prepare_state_env,
+    EnvFile, OWNER_OVERRIDE_FILE_NAME, StackEndpoints, StackState, default_state_dir,
+    derive_endpoints, generate_owner_id, has_local_state_dir, prepare_state_env,
+    write_owner_override,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     path::{Path, PathBuf},
 };
+
+/// Verified inventory of Docker volumes and containers belonging to a Compose project.
+pub(crate) struct ProjectInventory {
+    pub volumes: Vec<ProjectVolume>,
+    #[allow(dead_code)]
+    pub containers: Vec<ProjectContainer>,
+}
 
 /// Output summary printed by `gamja up` (zero tokens or secret passwords).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -103,6 +115,9 @@ pub fn has_default_local_state() -> bool {
 }
 
 pub fn run_up(args: &[OsString], format: OutputFormat) -> Result<()> {
+    if args.first().and_then(|s| s.to_str()) == Some("--internal-probe") {
+        return volume_probe::run_internal_probe(&args[1..]);
+    }
     let Some(parsed) = parse_up_args(args)? else {
         println!("{UP_USAGE}");
         return Ok(());
@@ -129,6 +144,68 @@ pub fn run_status(args: &[OsString], format: OutputFormat) -> Result<()> {
     format.present(&summary)
 }
 
+/// Verify that every Docker container and volume currently present for `project` is owned by
+/// `expected_owner_id` (or that NO resources exist when `expected_owner_id` is `None`).
+///
+/// Fails closed with `Error::Conflict` before any state write, Docker mutation, or status report
+/// if another state directory or Docker context owns the project.
+pub(crate) fn verify_project_ownership(
+    runner: &dyn ComposeRunner,
+    project: &str,
+    expected_owner_id: Option<&str>,
+    state_dir: &Path,
+) -> Result<ProjectInventory> {
+    let volumes = runner.list_project_volumes(project)?;
+    let containers = runner.list_project_containers(project)?;
+
+    match expected_owner_id {
+        None => {
+            if !volumes.is_empty() || !containers.is_empty() {
+                return Err(Error::Conflict(
+                    format!(
+                        "Docker Compose project `{project}` already has existing containers or volumes, but state directory `{}` has no `state.json` claiming ownership; pass the owning `--dir`, select a distinct `--project`, or remove the existing project first",
+                        state_dir.display(),
+                    )
+                    .into(),
+                ));
+            }
+        }
+        Some(owner_id) => {
+            for vol in &volumes {
+                if vol.owner_id.as_deref() != Some(owner_id) {
+                    return Err(Error::Conflict(
+                        format!(
+                            "Docker volume `{}` in project `{project}` is not owned by state directory `{}` (expected owner `{owner_id}`, found `{}`); refusing to access or mutate a project owned by another state directory or Docker context",
+                            vol.docker_name,
+                            state_dir.display(),
+                            vol.owner_id.as_deref().unwrap_or("<unlabeled>"),
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            for ctr in &containers {
+                if ctr.owner_id.as_deref() != Some(owner_id) {
+                    return Err(Error::Conflict(
+                        format!(
+                            "Docker container `{}` in project `{project}` is not owned by state directory `{}` (expected owner `{owner_id}`, found `{}`); refusing to access or mutate a project owned by another state directory or Docker context",
+                            ctr.name,
+                            state_dir.display(),
+                            ctr.owner_id.as_deref().unwrap_or("<unlabeled>"),
+                        )
+                        .into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(ProjectInventory {
+        volumes,
+        containers,
+    })
+}
+
 pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary> {
     // 1. Check Docker Engine and Compose v2.
     runner.check_docker()?;
@@ -136,95 +213,81 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
     let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
     let saved = StackState::load(&state_dir)?;
 
-    // Reject incompatible profile/project/compose-dir transitions BEFORE mutating any state file.
-    let (profile, compose_dir, project) = if let Some(existing) = saved.as_ref() {
-        if let Some(requested_profile) = args.profile
-            && requested_profile != existing.profile
-        {
-            return Err(Error::Conflict(
-                format!(
-                    "state directory `{}` is already initialized for profile `{}` and cannot be switched to `{}`; use a separate `--dir` or run `gamja down --volumes --purge` first",
-                    state_dir.display(),
-                    existing.profile.as_str(),
-                    requested_profile.as_str(),
-                )
-                .into(),
-            ));
-        }
-        if let Some(requested_project) = args.project.as_deref()
-            && requested_project != existing.project
-        {
-            return Err(Error::Conflict(
-                format!(
-                    "state directory `{}` owns Compose project `{}` and cannot target `{}`; pass matching `--project` or use a separate `--dir`",
-                    state_dir.display(),
-                    existing.project,
-                    requested_project,
-                )
-                .into(),
-            ));
-        }
-        let compose_dir = discover_compose_dir(
-            args.compose_dir.as_deref(),
-            Some(existing.compose_dir.as_path()),
-        )?;
-        if args.compose_dir.is_some() && !paths_match(&compose_dir, &existing.compose_dir) {
-            return Err(Error::Conflict(
-                format!(
-                    "state directory `{}` is bound to compose directory `{}` and cannot switch to `{}`",
-                    state_dir.display(),
-                    existing.compose_dir.display(),
-                    compose_dir.display(),
-                )
-                .into(),
-            ));
-        }
-        (existing.profile, compose_dir, existing.project.clone())
-    } else {
-        let profile = args.profile.unwrap_or(StackProfile::Default);
-        let compose_dir = discover_compose_dir(args.compose_dir.as_deref(), None)?;
-        let project = args
-            .project
-            .clone()
-            .unwrap_or_else(|| compose_project_name(&compose_dir));
-
-        // Refuse to adopt pre-existing Docker Compose resources from an unowned state directory.
-        let existing_volumes = runner.list_project_volumes(&project)?;
-        let env_path = state_dir.join(ENV_FILE_NAME);
-        let probe_env = if env_path.is_file() {
-            env_path
+    // Reject incompatible profile/project/compose-dir transitions AND verify live Docker resource
+    // ownership BEFORE mutating any state file or Docker resource.
+    let (owner_id, profile, compose_dir, project, prior_owned_files, initial_inventory) =
+        if let Some(existing) = saved.as_ref() {
+            if let Some(requested_profile) = args.profile
+                && requested_profile != existing.profile
+            {
+                return Err(Error::Conflict(
+                    format!(
+                        "state directory `{}` is already initialized for profile `{}` and cannot be switched to `{}`; use a separate `--dir` or run `gamja down --volumes --purge` first",
+                        state_dir.display(),
+                        existing.profile.as_str(),
+                        requested_profile.as_str(),
+                    )
+                    .into(),
+                ));
+            }
+            if let Some(requested_project) = args.project.as_deref()
+                && requested_project != existing.project
+            {
+                return Err(Error::Conflict(
+                    format!(
+                        "state directory `{}` owns Compose project `{}` and cannot target `{}`; pass matching `--project` or use a separate `--dir`",
+                        state_dir.display(),
+                        existing.project,
+                        requested_project,
+                    )
+                    .into(),
+                ));
+            }
+            let compose_dir = resolve_existing_compose_dir(
+                args.compose_dir.as_deref(),
+                &existing.compose_dir,
+                &state_dir,
+            )?;
+            let inventory = verify_project_ownership(
+                runner,
+                &existing.project,
+                Some(&existing.owner_id),
+                &state_dir,
+            )?;
+            (
+                existing.owner_id.clone(),
+                existing.profile,
+                compose_dir,
+                existing.project.clone(),
+                existing.owned_files.clone(),
+                inventory,
+            )
         } else {
-            compose_dir.join(".env.example")
+            let profile = args.profile.unwrap_or(StackProfile::Default);
+            let compose_dir = discover_compose_dir(args.compose_dir.as_deref())?;
+            let project = args
+                .project
+                .clone()
+                .unwrap_or_else(|| compose_project_name(&compose_dir));
+            let inventory = verify_project_ownership(runner, &project, None, &state_dir)?;
+            let owner_id = generate_owner_id()?;
+            (
+                owner_id,
+                profile,
+                compose_dir,
+                project,
+                BTreeSet::new(),
+                inventory,
+            )
         };
-        let probe_ctx = ComposeContext {
-            compose_dir: compose_dir.clone(),
-            env_file: probe_env,
-            project: project.clone(),
-            profile,
-            with: args.with.clone(),
-            cli_image: DEFAULT_CLI_IMAGE.to_owned(),
-            controller_image: DEFAULT_CONTROLLER_IMAGE.to_owned(),
-        };
-        let existing_containers = runner.compose_ps(&probe_ctx)?;
-        if !existing_volumes.is_empty() || !existing_containers.is_empty() {
-            return Err(Error::Conflict(
-                format!(
-                    "Docker Compose project `{project}` already has existing containers or volumes, but state directory `{}` has no `state.json` claiming ownership; pass the owning `--dir`, select a distinct `--project`, or remove the existing project first",
-                    state_dir.display(),
-                )
-                .into(),
-            ));
-        }
-        (profile, compose_dir, project)
-    };
 
     let with = merge_with_services(saved.as_ref().map(|s| s.with.as_slice()), &args.with);
     validate_with_services(&compose_dir, &with)?;
 
     let workloads = enabled_workloads(profile, &with);
 
-    // 2. Validate node IDs + direct TLS tree, then write or reuse <state-dir>/.env (0600) +
-    //    admin credentials + .gitignore in git trees.
+    // 2. Validate `.env` syntax + node IDs + direct TLS tree, then write or reuse
+    //    <state-dir>/.env (0600) + admin credentials + .gitignore in git trees.
     let mut prepared = prepare_state_env(&state_dir, &compose_dir, profile, &with, &workloads)?;
     let abs_state_dir = prepared
         .env_path
@@ -232,11 +295,20 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         .map(Path::to_path_buf)
         .unwrap_or(state_dir);
 
+    let owner_override_yaml = render_owner_override_yaml(&compose_dir, profile, &owner_id)?;
+    let owner_override_path = write_owner_override(&abs_state_dir, &owner_override_yaml)?;
+
+    let mut owned_files = prior_owned_files;
+    owned_files.extend(prepared.owned_files.iter().cloned());
+    owned_files.insert(OWNER_OVERRIDE_FILE_NAME.to_owned());
+
     let stack_state = StackState {
+        owner_id,
         profile,
         with: with.clone(),
         compose_dir: compose_dir.clone(),
         project: project.clone(),
+        owned_files,
     };
     stack_state.save(&abs_state_dir)?;
 
@@ -247,14 +319,14 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         profile,
         with,
         cli_image: resolve_cli_image(&prepared.env_file),
-        controller_image: resolve_controller_image(&prepared.env_file),
+        owner_override_file: Some(owner_override_path),
     };
 
     let mut started_services = Vec::new();
     let mut tokens_issued_count = 0usize;
 
     let ps_by_service = index_ps(runner.compose_ps(&ctx)?);
-    let mut existing_volumes = runner.list_project_volumes(&project)?;
+    let mut existing_volumes = index_project_volumes(&initial_inventory.volumes);
 
     // Verify initialized state across every required init target (including all 3 HA controller
     // volumes), safely recovering genuinely empty/uninitialized targets and refusing to overwrite
@@ -298,7 +370,7 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
                 Error::backend_message("controller profile missing seeds URL".to_owned())
             })?;
 
-            existing_volumes = runner.list_project_volumes(&project)?;
+            existing_volumes = index_project_volumes(&runner.list_project_volumes(&project)?);
             let controller_ca_pem = runner.read_controller_ca_pem(
                 &ctx,
                 controller_svc,
@@ -381,16 +453,7 @@ pub(crate) fn resolve_cli_image(env_file: &EnvFile) -> String {
     env_file
         .get("GAMJA_CLI_IMAGE")
         .filter(|v| !v.is_empty())
-        .unwrap_or(DEFAULT_CLI_IMAGE)
-        .to_owned()
-}
-
-pub(crate) fn resolve_controller_image(env_file: &EnvFile) -> String {
-    env_file
-        .get("GAMJA_CONTROLLER_IMAGE")
-        .filter(|v| !v.is_empty())
-        .unwrap_or(DEFAULT_CONTROLLER_IMAGE)
-        .to_owned()
+        .unwrap_or_else(|| DEFAULT_CLI_IMAGE.to_owned())
 }
 
 pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {

@@ -406,25 +406,9 @@ impl ServiceSpec {
 
 pub use super::compose_yaml::{
     compose_project_name, compose_yaml_defines_service, discover_compose_dir,
-    resolve_service_node_ids, resolve_service_token_env_keys, validate_with_services,
+    render_owner_override_yaml, resolve_existing_compose_dir, resolve_service_node_ids,
+    resolve_service_token_env_keys, validate_with_services,
 };
-
-/// Every service name that can own a `<state-dir>/secrets/direct-tls/<service>` leaf directory.
-pub fn all_direct_leaf_service_names() -> Vec<&'static str> {
-    let mut names = Vec::new();
-    for svc in StackProfile::Direct.base_workloads() {
-        if !svc.direct_uses_root_tls && !names.contains(&svc.service) {
-            names.push(svc.service);
-        }
-    }
-    for &opt in OptionalService::ALL {
-        let svc = opt.service_spec();
-        if !svc.direct_uses_root_tls && !names.contains(&svc.service) {
-            names.push(svc.service);
-        }
-    }
-    names
-}
 
 /// Compute all non-controller workloads enabled for `(profile, with)`.
 pub fn enabled_workloads(profile: StackProfile, with: &[OptionalService]) -> Vec<ServiceSpec> {

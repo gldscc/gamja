@@ -1,19 +1,19 @@
 //! Pure parsers and subprocess environment sanitization helpers for [`super::runner`].
 
-use super::{pki_check::CommittedPkiBundle, runner::ContainerStatus, state::redact_join_tokens};
+use super::{
+    pki_check::PkiVerification,
+    runner::{ContainerStatus, ProjectContainer, ProjectVolume, VolumeInitState},
+    state::redact_sensitive_output,
+    volume_probe::VolumeProbeReport,
+};
 use contracts::controller::IssuedJoinToken;
 use model::{Error, Result};
 use std::{
-    collections::BTreeMap,
     env,
     ffi::OsStr,
     process::{Command, Output},
 };
 use zeroize::Zeroizing;
-
-pub(crate) const PKI_PROBE_SEP: &str = "---GAMJA-PKI-SEP---";
-const GENERATION_PREFIX: &str = "gen-";
-const GENERATION_DIGITS: usize = 20;
 
 /// Return true if a parent environment variable must be stripped before spawning `docker` so
 /// `<state-dir>/.env` remains the single authoritative source for Compose interpolation.
@@ -48,7 +48,7 @@ pub fn parse_issued_join_token(raw: &str) -> Result<Zeroizing<String>> {
     let issued: IssuedJoinToken = serde_json::from_str(raw).map_err(|err| {
         Error::backend_message(format!(
             "invalid JSON from gamja-controller join-token issue: {}",
-            redact_join_tokens(&err.to_string())
+            redact_sensitive_output(&err.to_string())
         ))
     })?;
     let token = Zeroizing::new(issued.token);
@@ -100,51 +100,79 @@ pub fn parse_compose_ps_json(raw: &str) -> Result<Vec<ContainerStatus>> {
     Ok(statuses)
 }
 
-pub(crate) fn parse_volume_ls_output(raw: &str) -> BTreeMap<String, String> {
-    let mut volumes = BTreeMap::new();
+pub(crate) fn parse_volume_ls_output(raw: &str) -> Vec<ProjectVolume> {
+    let mut volumes = Vec::new();
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.trim().is_empty() {
             continue;
         }
-        if let Some((logical, docker_name)) = trimmed.split_once('\t') {
-            let logical = logical.trim();
-            let docker_name = docker_name.trim();
-            if !logical.is_empty() && !docker_name.is_empty() {
-                volumes.insert(logical.to_owned(), docker_name.to_owned());
-            }
+        let mut parts = trimmed.split('\t');
+        let logical = parts.next().unwrap_or_default().trim();
+        let docker_name = parts.next().unwrap_or_default().trim();
+        let owner_raw = parts.next().unwrap_or_default().trim();
+        if docker_name.is_empty() {
+            continue;
         }
+        let owner_id = if owner_raw.is_empty() || owner_raw == "<no value>" {
+            None
+        } else {
+            Some(owner_raw.to_owned())
+        };
+        volumes.push(ProjectVolume {
+            logical: logical.to_owned(),
+            docker_name: docker_name.to_owned(),
+            owner_id,
+        });
     }
     volumes
 }
 
-pub(crate) fn parse_pki_bundle_probe_output(raw: &str) -> Option<CommittedPkiBundle> {
-    let mut parts = raw.split(PKI_PROBE_SEP);
-    let gen_part = parts.next()?.trim();
-    let ca_part = parts.next()?.trim();
-    let cert_part = parts.next()?.trim();
-    let key_part = parts.next()?.trim();
-    if parts.next().is_some() {
-        return None;
+pub(crate) fn parse_container_ls_output(raw: &str) -> Vec<ProjectContainer> {
+    let mut containers = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split('\t');
+        let name = parts.next().unwrap_or_default().trim();
+        let service = parts.next().unwrap_or_default().trim();
+        let owner_raw = parts.next().unwrap_or_default().trim();
+        if name.is_empty() {
+            continue;
+        }
+        let owner_id = if owner_raw.is_empty() || owner_raw == "<no value>" {
+            None
+        } else {
+            Some(owner_raw.to_owned())
+        };
+        containers.push(ProjectContainer {
+            name: name.to_owned(),
+            service: service.to_owned(),
+            owner_id,
+        });
     }
-    let generation = parse_generation_name(gen_part)?;
-    if ca_part.is_empty() || cert_part.is_empty() || key_part.is_empty() {
-        return None;
-    }
-    Some(CommittedPkiBundle {
-        generation,
-        ca_pem: format!("{ca_part}\n").into_bytes(),
-        cert_pem: format!("{cert_part}\n").into_bytes(),
-        key_pem: Zeroizing::new(format!("{key_part}\n").into_bytes()),
-    })
+    containers
 }
 
-fn parse_generation_name(name: &str) -> Option<u64> {
-    let digits = name.strip_prefix(GENERATION_PREFIX)?;
-    if digits.len() != GENERATION_DIGITS || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok().filter(|g| *g != 0)
+pub(crate) fn parse_volume_probe_report(raw: &str) -> Result<VolumeInitState> {
+    let report: VolumeProbeReport = serde_json::from_str(raw.trim()).map_err(|err| {
+        Error::backend_message(format!(
+            "invalid volume probe JSON output: {}",
+            redact_sensitive_output(&err.to_string())
+        ))
+    })?;
+    report.into_state()
+}
+
+pub(crate) fn parse_pki_verification_output(raw: &str) -> Result<PkiVerification> {
+    serde_json::from_str(raw.trim()).map_err(|err| {
+        Error::backend_message(format!(
+            "invalid PKI probe JSON output: {}",
+            redact_sensitive_output(&err.to_string())
+        ))
+    })
 }
 
 pub(crate) fn is_compose_v2_version(raw: &str) -> bool {
@@ -164,12 +192,12 @@ pub(crate) fn summarize_failure(out: &Output) -> String {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stderr_trimmed = stderr.trim();
     if !stderr_trimmed.is_empty() {
-        return redact_join_tokens(stderr_trimmed);
+        return redact_sensitive_output(stderr_trimmed);
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stdout_trimmed = stdout.trim();
     if !stdout_trimmed.is_empty() {
-        return redact_join_tokens(stdout_trimmed);
+        return redact_sensitive_output(stdout_trimmed);
     }
     format!("exit status {}", out.status)
 }

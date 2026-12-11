@@ -1,8 +1,8 @@
 //! Init-volume readiness verification and workload PKI enrollment checks for `gamja up`.
 
 use super::{
-    pki_check::{PkiVerification, verify_pki_identity},
-    runner::{ComposeContext, ComposeRunner, VolumeInitState},
+    pki_check::PkiVerification,
+    runner::{ComposeContext, ComposeRunner, ProjectVolume, VolumeInitState},
     spec::{InitSpec, InitTargetKind, ServiceSpec, StackProfile},
 };
 use model::{Error, Result, crypto::ct_eq_32};
@@ -12,6 +12,16 @@ use std::collections::BTreeMap;
 pub(crate) enum EnrollmentState {
     Enrolled,
     NeedsEnrollment,
+}
+
+pub(crate) fn index_project_volumes(volumes: &[ProjectVolume]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for v in volumes {
+        if !v.logical.is_empty() && !v.docker_name.is_empty() {
+            map.insert(v.logical.clone(), v.docker_name.clone());
+        }
+    }
+    map
 }
 
 pub(crate) fn check_workload_enrollment(
@@ -25,20 +35,8 @@ pub(crate) fn check_workload_enrollment(
     let Some(docker_vol) = existing_volumes.get(svc.pki_volume) else {
         return Ok(EnrollmentState::NeedsEnrollment);
     };
-    let Some(bundle) = runner.read_committed_pki(ctx, docker_vol)? else {
-        return Ok(EnrollmentState::NeedsEnrollment);
-    };
-    if bundle.generation == 0 {
-        return Ok(EnrollmentState::NeedsEnrollment);
-    }
-    match verify_pki_identity(
-        &bundle.ca_pem,
-        &bundle.cert_pem,
-        &bundle.key_pem,
-        cluster_ca_pin,
-        svc.role,
-        effective_node_id,
-    ) {
+    match runner.verify_workload_pki(ctx, docker_vol, cluster_ca_pin, svc.role, effective_node_id)?
+    {
         PkiVerification::Valid => Ok(EnrollmentState::Enrolled),
         PkiVerification::Unusable(_) => Ok(EnrollmentState::NeedsEnrollment),
         PkiVerification::Mismatched(reason) => Err(Error::Conflict(
@@ -99,7 +97,7 @@ fn ensure_single_init_target(
             }
         }
         runner.compose_run_init(ctx, init.service)?;
-        *existing_volumes = runner.list_project_volumes(&ctx.project)?;
+        *existing_volumes = index_project_volumes(&runner.list_project_volumes(&ctx.project)?);
 
         let post = inspect_init_volumes(runner, ctx, init, existing_volumes)?;
         let post_ok = post

@@ -1,16 +1,18 @@
 //! `gamja down` and local `gamja status` lifecycle executors.
 
 use super::{
-    DownArgs, DownSummary, LocalStatusSummary, ServiceHealthRow, StatusArgs, index_ps, paths_match,
-    resolve_cli_image, resolve_controller_image,
+    DownArgs, DownSummary, LocalStatusSummary, ServiceHealthRow, StatusArgs, index_ps,
+    resolve_cli_image,
     runner::{ComposeContext, ComposeRunner},
     spec::{
-        OptionalService, compose_yaml_defines_service, discover_compose_dir, enabled_workloads,
+        OptionalService, compose_yaml_defines_service, enabled_workloads,
+        resolve_existing_compose_dir,
     },
     state::{
-        ENV_FILE_NAME, EnvFile, StackState, default_state_dir, derive_endpoints,
-        has_id_vault_recovery_risk, purge_state_dir, resolve_admin_password_path,
+        ENV_FILE_NAME, EnvFile, OWNER_OVERRIDE_FILE_NAME, StackState, default_state_dir,
+        derive_endpoints, purge_state_dir, resolve_admin_password_path,
     },
+    verify_project_ownership,
 };
 use model::{Error, Result};
 use std::path::Path;
@@ -58,17 +60,39 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
             .into(),
         ));
     }
-    let compose_dir = discover_compose_dir(
+    let compose_dir = resolve_existing_compose_dir(
         args.compose_dir.as_deref(),
-        Some(saved.compose_dir.as_path()),
+        &saved.compose_dir,
+        &abs_state_dir,
     )?;
-    if args.compose_dir.is_some() && !paths_match(&compose_dir, &saved.compose_dir) {
+
+    // Verify live Docker resource ownership BEFORE any mutation or purge.
+    let inventory = verify_project_ownership(
+        runner,
+        &saved.project,
+        Some(&saved.owner_id),
+        &abs_state_dir,
+    )?;
+
+    // Refuse `down --purge` without `--volumes` whenever ANY persistent volume is retained:
+    // deleting `state.json` and `.env` would strand ordinary volumes (breaking future `up`/`down`
+    // ownership checks) as well as destroy `GAMJA_ID_VAULT_UNSEAL_KEY` for `id-vault`.
+    if args.purge && !args.volumes && !inventory.volumes.is_empty() {
+        let vol_names: Vec<&str> = inventory
+            .volumes
+            .iter()
+            .map(|v| {
+                if v.logical.is_empty() {
+                    v.docker_name.as_str()
+                } else {
+                    v.logical.as_str()
+                }
+            })
+            .collect();
         return Err(Error::Conflict(
             format!(
-                "state directory `{}` is bound to compose directory `{}` and cannot target `{}`",
-                abs_state_dir.display(),
-                saved.compose_dir.display(),
-                compose_dir.display(),
+                "refusing `gamja down --purge` without `--volumes` while persistent project volumes [{}] are still retained: purging `state.json` and `.env` would strand those volumes and any recovery credentials (such as `GAMJA_ID_VAULT_UNSEAL_KEY`); omit `--purge` to keep ownership state alongside retained volumes, or pass `--volumes --purge` to remove both",
+                vol_names.join(", "),
             )
             .into(),
         ));
@@ -76,24 +100,13 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
 
     let env_path = abs_state_dir.join(ENV_FILE_NAME);
     let env_file = EnvFile::load(&env_path)?.unwrap_or_default();
-
-    // Refuse `down --purge` without `--volumes` when retaining volumes would orphan encrypted
-    // `id-vault` data by deleting `GAMJA_ID_VAULT_UNSEAL_KEY` from `.env`.
-    if args.purge && !args.volumes {
-        let existing_volumes = runner.list_project_volumes(&saved.project)?;
-        if has_id_vault_recovery_risk(&saved, &env_file, &existing_volumes) {
-            return Err(Error::Conflict(
-                "refusing `gamja down --purge` without `--volumes` because deleting `.env` would destroy `GAMJA_ID_VAULT_UNSEAL_KEY` needed to unseal retained `id-vault` data; omit `--purge` to preserve `.env` alongside retained volumes, or pass `--volumes --purge` to remove both"
-                    .into(),
-            ));
-        }
-    }
-
     let env_for_compose = if env_path.is_file() {
         env_path.clone()
     } else {
         compose_dir.join(".env.example")
     };
+    let owner_override = abs_state_dir.join(OWNER_OVERRIDE_FILE_NAME);
+    let owner_override_file = owner_override.is_file().then_some(owner_override);
 
     let ctx = ComposeContext {
         compose_dir: compose_dir.clone(),
@@ -102,14 +115,14 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
         profile: saved.profile,
         with: saved.with.clone(),
         cli_image: resolve_cli_image(&env_file),
-        controller_image: resolve_controller_image(&env_file),
+        owner_override_file,
     };
 
     let down_profiles = all_defined_down_profiles(&compose_dir);
     runner.compose_down(&ctx, &down_profiles, args.volumes)?;
 
     let state_purged = if args.purge {
-        purge_state_dir(&abs_state_dir)?;
+        purge_state_dir(&abs_state_dir, &saved)?;
         true
     } else {
         false
@@ -156,21 +169,19 @@ pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<L
             .into(),
         ));
     }
-    let compose_dir = discover_compose_dir(
+    let compose_dir = resolve_existing_compose_dir(
         args.compose_dir.as_deref(),
-        Some(saved.compose_dir.as_path()),
+        &saved.compose_dir,
+        &abs_state_dir,
     )?;
-    if args.compose_dir.is_some() && !paths_match(&compose_dir, &saved.compose_dir) {
-        return Err(Error::Conflict(
-            format!(
-                "state directory `{}` is bound to compose directory `{}` and cannot query `{}`",
-                abs_state_dir.display(),
-                saved.compose_dir.display(),
-                compose_dir.display(),
-            )
-            .into(),
-        ));
-    }
+
+    // Verify live Docker resource ownership BEFORE reporting status.
+    verify_project_ownership(
+        runner,
+        &saved.project,
+        Some(&saved.owner_id),
+        &abs_state_dir,
+    )?;
 
     let profile = saved.profile;
     let with = saved.with;
@@ -183,6 +194,8 @@ pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<L
     } else {
         compose_dir.join(".env.example")
     };
+    let owner_override = abs_state_dir.join(OWNER_OVERRIDE_FILE_NAME);
+    let owner_override_file = owner_override.is_file().then_some(owner_override);
 
     let ctx = ComposeContext {
         compose_dir: compose_dir.clone(),
@@ -191,7 +204,7 @@ pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<L
         profile,
         with: with.clone(),
         cli_image: resolve_cli_image(&env_file),
-        controller_image: resolve_controller_image(&env_file),
+        owner_override_file,
     };
 
     let ps_by_service = index_ps(runner.compose_ps(&ctx)?);

@@ -1,4 +1,5 @@
-//! Direct-mode static mTLS certificate tree validation and single-CA reconciliation.
+//! Direct-mode static mTLS certificate tree validation, ownership tracking, and crash-safe
+//! single-CA reconciliation.
 
 use super::{
     pki_check::{PkiVerification, verify_pki_identity},
@@ -15,7 +16,7 @@ use pki::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
@@ -26,6 +27,14 @@ pub(crate) const DIRECT_TLS_DIR_NAME: &str = "direct-tls";
 pub(crate) const DIRECT_CA_SEED_FILE_NAME: &str = "direct-ca-seed.json";
 /// Mode `0444` so non-root containers (`10001:10001`) can read bind-mounted direct-tls certs.
 const DIRECT_TLS_FILE_MODE: u32 = 0o444;
+
+/// Output of direct-mode TLS reconciliation, including the exact set of relative file paths
+/// inside `<state-dir>` that bootstrap generated (so `--purge` never deletes user-managed files).
+#[derive(Debug)]
+pub(crate) struct ReconciledDirectTls {
+    pub tls_dir: PathBuf,
+    pub owned_files: BTreeSet<String>,
+}
 
 /// Persisted CA signing material for `--profile direct` stored outside `secrets/direct-tls/`
 /// (`0600`) so newly enabled `--with` services can be issued under the exact same CA without
@@ -60,6 +69,16 @@ impl DirectCaSeed {
             model::hex::decode_vec(&self.key_pkcs8_hex)
                 .map_err(|_| Error::InvalidArgument("corrupt direct CA key hex".into()))?,
         );
+        // Verify the persisted CA private key cryptographically matches `cert_pem` before
+        // signing any leaf certificate.
+        pki::tls::verify_cert_matches_pkcs8_key(self.cert_pem.as_bytes(), &key_der).map_err(
+            |_| {
+                Error::Conflict(
+                    "direct-ca-seed.json CA private key does not match its certificate; refusing to issue invalid leaves"
+                        .into(),
+                )
+            },
+        )?;
         CaAuthority::from_parts(self.cluster_id.clone(), &self.cert_pem, &key_der)
     }
 }
@@ -70,7 +89,25 @@ pub(crate) fn reconcile_direct_tls_material(
     env_file: &EnvFile,
     workloads: &[ServiceSpec],
     effective_node_ids: &BTreeMap<String, String>,
-) -> Result<PathBuf> {
+) -> Result<ReconciledDirectTls> {
+    reconcile_direct_tls_with_hook(
+        state_dir,
+        compose_dir,
+        env_file,
+        workloads,
+        effective_node_ids,
+        &mut |_| Ok(()),
+    )
+}
+
+pub(crate) fn reconcile_direct_tls_with_hook(
+    state_dir: &Path,
+    compose_dir: &Path,
+    env_file: &EnvFile,
+    workloads: &[ServiceSpec],
+    effective_node_ids: &BTreeMap<String, String>,
+    after_service_leaf: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<ReconciledDirectTls> {
     let secrets_dir = state_dir.join(SECRETS_DIR_NAME);
     let managed_root = secrets_dir.join(DIRECT_TLS_DIR_NAME);
     let agent_node_id = effective_node_ids
@@ -79,13 +116,14 @@ pub(crate) fn reconcile_direct_tls_material(
         .unwrap_or("gamja-agent-1");
 
     // If the user configured a custom external `GAMJA_DIRECT_TLS_DIR`, validate its complete
-    // certificate tree read-only under a single CA without mutating user-managed files.
+    // certificate tree read-only under a single CA without mutating or claiming ownership of any
+    // user-managed files.
     if let Some(configured) = env_file
         .get("GAMJA_DIRECT_TLS_DIR")
-        .filter(|v| !v.is_empty() && *v != "./secrets/direct-tls")
+        .filter(|v| !v.is_empty() && v != "./secrets/direct-tls")
     {
         let configured_path = {
-            let p = PathBuf::from(configured);
+            let p = PathBuf::from(&configured);
             if p.is_absolute() {
                 p
             } else {
@@ -105,34 +143,56 @@ pub(crate) fn reconcile_direct_tls_material(
                 agent_node_id,
                 effective_node_ids,
             )?;
-            return Ok(configured_path);
+            return Ok(ReconciledDirectTls {
+                tls_dir: configured_path,
+                owned_files: BTreeSet::new(),
+            });
         }
     }
 
+    let mut owned_files = BTreeSet::new();
     let ca_seed_path = secrets_dir.join(DIRECT_CA_SEED_FILE_NAME);
-    if !managed_root.exists() && !ca_seed_path.exists() {
+    let managed_exists = fs::symlink_metadata(&managed_root).is_ok();
+    let seed_exists = fs::symlink_metadata(&ca_seed_path).is_ok();
+
+    if !managed_exists && !seed_exists {
+        reject_symlink_path(&secrets_dir, "secrets directory")?;
         ensure_private_dir(state_dir)?;
         ensure_private_dir(&secrets_dir)?;
         fs::create_dir_all(&managed_root)?;
         let now = model::time::now_secs();
         let (ca_mat, ca_auth) = CaAuthority::generate("gamja-direct-local", now)?;
-        let mut serial: u64 = 2;
+
+        let non_root_workloads: Vec<&ServiceSpec> = workloads
+            .iter()
+            .filter(|svc| !svc.direct_uses_root_tls)
+            .collect();
+        let start_serial: u64 = 2;
+        let total_leaves = 1u64 + non_root_workloads.len() as u64;
+        let seed = DirectCaSeed {
+            cluster_id: ca_mat.cluster_id,
+            cert_pem: ca_mat.cert_pem.clone(),
+            key_pkcs8_hex: model::hex::encode(&ca_mat.key_pkcs8_der),
+            next_serial: start_serial + total_leaves,
+        };
+        // Persist serial reservation BEFORE publishing any leaf certificate so a crash mid-issue
+        // can never reuse an already-published serial number.
+        seed.save(&ca_seed_path)?;
+        owned_files.insert(format!("{SECRETS_DIR_NAME}/{DIRECT_CA_SEED_FILE_NAME}"));
 
         // Root directory holds the gamja-agent leaf (shared by gamja-gw-nfs in compose.direct.yaml).
         write_direct_agent_root_leaf(
             &managed_root,
             &ca_auth,
-            &ca_mat.cert_pem,
-            serial,
+            &seed.cert_pem,
+            start_serial,
             agent_node_id,
             now,
         )?;
-        serial += 1;
+        record_leaf_owned_files(&mut owned_files, None);
 
-        for svc in workloads {
-            if svc.direct_uses_root_tls {
-                continue;
-            }
+        for (idx, svc) in non_root_workloads.iter().enumerate() {
+            let serial = start_serial + 1 + idx as u64;
             let node_id = effective_node_ids
                 .get(svc.service)
                 .map(String::as_str)
@@ -140,23 +200,20 @@ pub(crate) fn reconcile_direct_tls_material(
             write_direct_service_leaf(
                 &managed_root,
                 &ca_auth,
-                &ca_mat.cert_pem,
+                &seed.cert_pem,
                 serial,
                 svc,
                 node_id,
                 now,
             )?;
-            serial += 1;
+            record_leaf_owned_files(&mut owned_files, Some(svc.service));
+            after_service_leaf(svc.service)?;
         }
 
-        let seed = DirectCaSeed {
-            cluster_id: ca_mat.cluster_id,
-            cert_pem: ca_mat.cert_pem,
-            key_pkcs8_hex: model::hex::encode(&ca_mat.key_pkcs8_der),
-            next_serial: serial,
-        };
-        seed.save(&ca_seed_path)?;
-        return Ok(managed_root);
+        return Ok(ReconciledDirectTls {
+            tls_dir: managed_root,
+            owned_files,
+        });
     }
 
     // Existing direct-tls tree: validate root identity and every existing service directory
@@ -188,6 +245,8 @@ pub(crate) fn reconcile_direct_tls_material(
     }
 
     if !missing_services.is_empty() {
+        reject_symlink_path(&secrets_dir, "secrets directory")?;
+        reject_symlink_path(&managed_root, "direct-tls directory")?;
         let mut seed = DirectCaSeed::load(&ca_seed_path)?.ok_or_else(|| {
             Error::InvalidArgument(
                 format!(
@@ -213,23 +272,61 @@ pub(crate) fn reconcile_direct_tls_material(
             ));
         }
         let ca_auth = seed.authority()?;
+        let start_serial = seed.next_serial;
+        let count = missing_services.len() as u64;
+        seed.next_serial = start_serial.checked_add(count).ok_or_else(|| {
+            Error::ResourceExhausted("direct CA certificate serial space exhausted".into())
+        })?;
+        // Persist the incremented `next_serial` BEFORE writing any leaf triplet so an interruption
+        // after leaf 1 is published can never cause a subsequent run to reuse leaf 1's serial.
+        seed.save(&ca_seed_path)?;
+
         let now = model::time::now_secs();
-        for (svc, node_id) in missing_services {
+        for (idx, (svc, node_id)) in missing_services.into_iter().enumerate() {
+            let serial = start_serial + idx as u64;
             write_direct_service_leaf(
                 &managed_root,
                 &ca_auth,
                 &seed.cert_pem,
-                seed.next_serial,
+                serial,
                 svc,
                 node_id,
                 now,
             )?;
-            seed.next_serial = seed.next_serial.saturating_add(1);
+            record_leaf_owned_files(&mut owned_files, Some(svc.service));
+            after_service_leaf(svc.service)?;
         }
-        seed.save(&ca_seed_path)?;
     }
 
-    Ok(managed_root)
+    Ok(ReconciledDirectTls {
+        tls_dir: managed_root,
+        owned_files,
+    })
+}
+
+fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(Error::Conflict(
+            format!(
+                "refusing to write bootstrap TLS material through symlinked {label} `{}`",
+                path.display()
+            )
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn record_leaf_owned_files(owned: &mut BTreeSet<String>, service: Option<&str>) {
+    for file in ["ca.crt", "tls.crt", "tls.key"] {
+        let rel = match service {
+            Some(svc) => format!("{SECRETS_DIR_NAME}/{DIRECT_TLS_DIR_NAME}/{svc}/{file}"),
+            None => format!("{SECRETS_DIR_NAME}/{DIRECT_TLS_DIR_NAME}/{file}"),
+        };
+        owned.insert(rel);
+    }
 }
 
 fn validate_external_direct_tls_tree(

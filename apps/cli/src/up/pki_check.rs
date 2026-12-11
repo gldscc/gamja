@@ -1,34 +1,34 @@
 //! Cryptographic validation of committed mTLS PKI triplets against a cluster CA pin, role,
-//! and effective `node_id`.
+//! and effective `node_id`, aligned with `transport::bootstrap::load_committed_pki`.
 
+use super::runner::VolumeInitState;
 use contracts::controller::PeerRole;
-use model::crypto::ct_eq_32;
-use pki::{cert_expiry_secs, cert_pem_sha256_pin, parse_cert_chain, peer_principal};
-use zeroize::Zeroizing;
-
-/// Committed generational PKI bundle read from a workload PKI volume (`current -> gen-<20d>`).
-#[derive(Clone, Debug)]
-pub struct CommittedPkiBundle {
-    pub generation: u64,
-    pub ca_pem: Vec<u8>,
-    pub cert_pem: Vec<u8>,
-    pub key_pem: Zeroizing<Vec<u8>>,
-}
+use model::{Error, Result, crypto::ct_eq_32};
+use pki::{cert_not_after_unix_secs, cert_pem_sha256_pin, parse_cert_chain, peer_principal};
+use serde::{Deserialize, Serialize};
+use std::{fs, path::Path};
 
 /// Result of validating a PKI triplet against an expected cluster CA pin, role, and `node_id`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", content = "detail", rename_all = "snake_case")]
 pub enum PkiVerification {
-    /// Complete, unexpired, cryptographically consistent identity bound to the expected CA and node.
+    /// Complete, cryptographically valid, unexpired identity bound to the expected CA and node.
     Valid,
-    /// Triplet is unreadable, corrupt, or cert/key do not match (`load_committed_pki` returns `None`).
+    /// Triplet does not satisfy `transport::bootstrap::load_committed_pki` (the runtime would
+    /// return `Ok(None)` and consume a fresh join token to enroll).
     Unusable(String),
-    /// Triplet forms a valid keypair (`load_committed_pki` would load it), but it is expired or
-    /// bound to a different CA, role, or `node_id`.
+    /// Triplet satisfies `transport::bootstrap::load_committed_pki` (the runtime would retain it
+    /// and never consume a fresh join token), but it fails cryptographic chain/validity validation,
+    /// lacks a valid SPIFFE principal, or is bound to a different CA, role, or `node_id`.
     Mismatched(String),
 }
 
 /// Validate a PKI triplet (`ca.crt`, `tls.crt`, `tls.key`) against an expected Root CA SHA-256
 /// pin, `PeerRole`, and `node_id`.
+///
+/// Matches `transport::bootstrap::load_committed_pki` exactly when classifying `Unusable` vs
+/// `Mismatched`, and enforces full WebPKI chain + validity verification via
+/// `pki::tls::verify_client_cert_chain` for `Valid`.
 pub fn verify_pki_identity(
     ca_pem: &[u8],
     cert_pem: &[u8],
@@ -37,36 +37,45 @@ pub fn verify_pki_identity(
     expected_role: PeerRole,
     expected_node_id: &str,
 ) -> PkiVerification {
+    // 1. Exact `transport::bootstrap::load_committed_pki` retention criteria.
+    //    If any of these fail, the runtime loader returns `Ok(None)` and will enroll via token.
+    let Ok(certs) = parse_cert_chain(cert_pem) else {
+        return PkiVerification::Unusable("leaf certificate chain PEM is invalid".to_owned());
+    };
+    let Some(leaf) = certs.first() else {
+        return PkiVerification::Unusable("leaf certificate chain is empty".to_owned());
+    };
+    if cert_not_after_unix_secs(leaf.as_ref()).is_err() {
+        return PkiVerification::Unusable("leaf certificate expiry could not be parsed".to_owned());
+    }
     if pki::tls::client(ca_pem, cert_pem, key_pem).is_err() {
         return PkiVerification::Unusable(
             "certificate, private key, or CA bundle cannot form a valid mTLS identity".to_owned(),
         );
     }
-    let Ok(ca_pin) = cert_pem_sha256_pin(ca_pem) else {
-        return PkiVerification::Unusable("CA certificate PEM is invalid".to_owned());
-    };
-    let Ok(expires_at) = cert_expiry_secs(cert_pem) else {
-        return PkiVerification::Unusable("leaf certificate expiry could not be parsed".to_owned());
-    };
-    let Ok(principal) = peer_principal(cert_pem) else {
-        return PkiVerification::Unusable(
-            "leaf certificate is missing a valid Gamja SPIFFE principal".to_owned(),
-        );
-    };
 
+    // 2. Past this point, `load_committed_pki` WILL return `Ok(Some(_))` and the service runtime
+    //    will retain these credentials without consuming a new join token. Any failure below MUST
+    //    be reported as `Mismatched` (fail closed) rather than `Unusable`.
+    let Ok(ca_pin) = cert_pem_sha256_pin(ca_pem) else {
+        return PkiVerification::Mismatched("committed CA certificate PEM is invalid".to_owned());
+    };
     if !ct_eq_32(&ca_pin, expected_ca_pin) {
         return PkiVerification::Mismatched(
             "committed CA certificate does not match the active cluster CA".to_owned(),
         );
     }
-    if !leaf_issued_by_ca(ca_pem, cert_pem) {
+    if let Err(err) = pki::tls::verify_client_cert_chain(ca_pem, cert_pem, model::time::now_secs())
+    {
+        return PkiVerification::Mismatched(format!(
+            "leaf certificate failed cryptographic chain or validity verification: {err}"
+        ));
+    }
+    let Ok(principal) = peer_principal(cert_pem) else {
         return PkiVerification::Mismatched(
-            "leaf certificate authority key identifier does not match the CA".to_owned(),
+            "leaf certificate is missing a valid Gamja SPIFFE principal".to_owned(),
         );
-    }
-    if expires_at <= model::time::now_secs() {
-        return PkiVerification::Mismatched("leaf certificate is expired".to_owned());
-    }
+    };
     if principal.role != expected_role || principal.node_id != expected_node_id {
         return PkiVerification::Mismatched(format!(
             "leaf certificate identity `{}:{}` does not match expected `{}:{}`",
@@ -79,113 +88,63 @@ pub fn verify_pki_identity(
     PkiVerification::Valid
 }
 
-/// Check that the leaf certificate's Authority Key Identifier (`2.5.29.35`) matches the CA
-/// certificate's Subject Key Identifier (`2.5.29.14`).
-pub(crate) fn leaf_issued_by_ca(ca_pem: &[u8], leaf_pem: &[u8]) -> bool {
-    let Ok(ca_certs) = parse_cert_chain(ca_pem) else {
-        return false;
+/// Validate a workload PKI volume directory directly on disk using the canonical runtime loader
+/// (`transport::bootstrap::load_committed_pki`), never exposing private key material.
+pub fn verify_committed_pki_dir(
+    pki_dir: &Path,
+    expected_ca_pin: &[u8; 32],
+    expected_role: PeerRole,
+    expected_node_id: &str,
+) -> Result<PkiVerification> {
+    let Some(material) = transport::bootstrap::load_committed_pki(pki_dir)? else {
+        return Ok(PkiVerification::Unusable(
+            "no committed usable PKI generation".to_owned(),
+        ));
     };
-    let Ok(leaf_certs) = parse_cert_chain(leaf_pem) else {
-        return false;
-    };
-    let (Some(ca_der), Some(leaf_der)) = (ca_certs.first(), leaf_certs.first()) else {
-        return false;
-    };
-    let Some(ca_ski) = extract_cert_ski(ca_der.as_ref()) else {
-        return false;
-    };
-    let Some(leaf_aki) = extract_cert_aki(leaf_der.as_ref()) else {
-        return false;
-    };
-    ca_ski == leaf_aki
+    Ok(verify_pki_identity(
+        &material.ca_pem,
+        &material.cert_pem,
+        &material.key_pem,
+        expected_ca_pin,
+        expected_role,
+        expected_node_id,
+    ))
 }
 
-const OID_EXT_SKI: &[u8] = &[0x55, 0x1d, 0x0e];
-const OID_EXT_AKI: &[u8] = &[0x55, 0x1d, 0x23];
-
-fn extract_cert_ski(cert_der: &[u8]) -> Option<Vec<u8>> {
-    let ext_val = find_x509_extension(cert_der, OID_EXT_SKI)?;
-    let (tag, inner, rest) = read_der_tlv(ext_val)?;
-    if tag != 0x04 || !rest.is_empty() || inner.is_empty() {
-        return None;
+/// Validate a controller state volume directory read-only on disk without emitting any private key
+/// material.
+pub fn verify_controller_volume_dir(dir: &Path) -> Result<VolumeInitState> {
+    let mut entries = fs::read_dir(dir)?;
+    if entries.next().is_none() {
+        return Ok(VolumeInitState::Empty);
     }
-    Some(inner.to_vec())
-}
-
-fn extract_cert_aki(cert_der: &[u8]) -> Option<Vec<u8>> {
-    let ext_val = find_x509_extension(cert_der, OID_EXT_AKI)?;
-    let (seq_tag, mut seq_body, rest) = read_der_tlv(ext_val)?;
-    if seq_tag != 0x30 || !rest.is_empty() {
-        return None;
+    let pki_dir = dir.join("pki");
+    let seed_path = pki_dir.join("ca-seed.json");
+    let seed_ok = fs::symlink_metadata(&seed_path)
+        .map(|m| m.file_type().is_file() && m.len() > 0)
+        .unwrap_or(false);
+    if !seed_ok {
+        return Ok(VolumeInitState::PartialOrCorrupt(
+            "controller volume is missing non-empty pki/ca-seed.json".to_owned(),
+        ));
     }
-    while !seq_body.is_empty() {
-        let (tag, inner, next) = read_der_tlv(seq_body)?;
-        seq_body = next;
-        if tag == 0x80 && !inner.is_empty() {
-            return Some(inner.to_vec());
-        }
-    }
-    None
-}
-
-fn find_x509_extension<'a>(cert_der: &'a [u8], oid: &[u8]) -> Option<&'a [u8]> {
-    let (cert_tag, cert_body, _) = read_der_tlv(cert_der)?;
-    if cert_tag != 0x30 {
-        return None;
-    }
-    let (tbs_tag, mut tbs, _) = read_der_tlv(cert_body)?;
-    if tbs_tag != 0x30 {
-        return None;
-    }
-    while !tbs.is_empty() {
-        let (tag, inner, next) = read_der_tlv(tbs)?;
-        tbs = next;
-        if tag == 0xa3 {
-            let (exts_tag, mut exts, _) = read_der_tlv(inner)?;
-            if exts_tag != 0x30 {
-                return None;
-            }
-            while !exts.is_empty() {
-                let (ext_tag, mut ext, next_ext) = read_der_tlv(exts)?;
-                exts = next_ext;
-                if ext_tag != 0x30 {
-                    continue;
-                }
-                let (oid_tag, ext_oid, rest) = read_der_tlv(ext)?;
-                if oid_tag != 0x06 || ext_oid != oid {
-                    continue;
-                }
-                ext = rest;
-                let (next_tag, val, rest) = read_der_tlv(ext)?;
-                if next_tag == 0x01 {
-                    let (oct_tag, oct_val, _) = read_der_tlv(rest)?;
-                    return (oct_tag == 0x04).then_some(oct_val);
-                }
-                return (next_tag == 0x04).then_some(val);
-            }
-        }
-    }
-    None
-}
-
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&tag, rest) = input.split_first()?;
-    let (&len_byte, rest) = rest.split_first()?;
-    let (len, rest) = if len_byte & 0x80 == 0 {
-        (usize::from(len_byte), rest)
-    } else {
-        let count = usize::from(len_byte & 0x7f);
-        if count == 0 || count > 4 || rest.len() < count {
-            return None;
-        }
-        let mut len = 0usize;
-        for &b in &rest[..count] {
-            len = (len << 8) | usize::from(b);
-        }
-        (len, &rest[count..])
+    let Some(material) = transport::bootstrap::load_committed_pki(&pki_dir)? else {
+        return Ok(VolumeInitState::PartialOrCorrupt(
+            "controller volume has incomplete or unusable committed PKI generation".to_owned(),
+        ));
     };
-    if rest.len() < len {
-        return None;
+    if let Err(err) = pki::tls::verify_client_cert_chain(
+        &material.ca_pem,
+        &material.cert_pem,
+        model::time::now_secs(),
+    ) {
+        return Ok(VolumeInitState::PartialOrCorrupt(format!(
+            "controller committed PKI failed chain/validity verification: {err}"
+        )));
     }
-    Some((tag, &rest[..len], &rest[len..]))
+    let ca_pin = cert_pem_sha256_pin(&material.ca_pem)
+        .map_err(|_| Error::InvalidArgument("controller ca.crt PEM is invalid".into()))?;
+    Ok(VolumeInitState::Initialized {
+        ca_pin: Some(ca_pin),
+    })
 }

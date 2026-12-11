@@ -2,17 +2,19 @@ use super::*;
 use contracts::controller::{IssuedJoinToken, JoinTokenSummary, PeerRole};
 use parking_lot::Mutex;
 use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
-use pki_check::CommittedPkiBundle;
+use pki_check::{PkiVerification, verify_pki_identity};
 use runner::{
-    ComposeContext, ComposeRunner, ContainerStatus, VolumeInitState, is_compose_v2_version,
-    is_stripped_docker_env_key, parse_compose_ps_json, parse_issued_join_token,
-    parse_pki_bundle_probe_output, parse_volume_ls_output, sanitize_docker_env_keys,
+    ComposeContext, ComposeRunner, ContainerStatus, DockerComposeRunner, ProjectContainer,
+    ProjectVolume, VolumeInitState, is_compose_v2_version, is_stripped_docker_env_key,
+    parse_compose_ps_json, parse_container_ls_output, parse_issued_join_token,
+    parse_pki_verification_output, parse_volume_ls_output, parse_volume_probe_report,
+    sanitize_docker_env_keys,
 };
 use spec::{
     InitTargetKind, OptionalService, StackProfile, compose_yaml_defines_service,
     discover_compose_dir, resolve_service_node_ids, validate_with_services,
 };
-use state::{EnvFile, redact_join_tokens};
+use state::{EnvFile, redact_join_tokens, redact_sensitive_output};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -23,15 +25,29 @@ use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 #[derive(Clone, Debug)]
+struct MockPkiBundle {
+    ca_pem: Vec<u8>,
+    cert_pem: Vec<u8>,
+    key_pem: Zeroizing<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
 struct MockVolume {
     docker_name: String,
+    owner_id: Option<String>,
     init_state: VolumeInitState,
-    committed_pki: Option<CommittedPkiBundle>,
+    committed_pki: Option<MockPkiBundle>,
+}
+
+#[derive(Clone, Debug)]
+struct MockContainer {
+    status: ContainerStatus,
+    owner_id: Option<String>,
 }
 
 struct MockProjectState {
     volumes: BTreeMap<String, MockVolume>,
-    containers: BTreeMap<String, ContainerStatus>,
+    containers: BTreeMap<String, MockContainer>,
     tokens: Vec<JoinTokenSummary>,
     ca_auth: Option<CaAuthority>,
     ca_cert_pem: Option<String>,
@@ -65,7 +81,7 @@ impl MockProjectState {
         (pin, pem)
     }
 
-    fn sign_workload_bundle(&mut self, role: PeerRole, node_id: &str) -> CommittedPkiBundle {
+    fn sign_workload_bundle(&mut self, role: PeerRole, node_id: &str) -> MockPkiBundle {
         let (_, ca_pem) = self.ensure_ca();
         let serial = self.next_cert_serial;
         self.next_cert_serial += 1;
@@ -83,8 +99,7 @@ impl MockProjectState {
                 now_unix_secs: model::time::now_secs(),
             })
             .unwrap();
-        CommittedPkiBundle {
-            generation: 1,
+        MockPkiBundle {
             ca_pem: ca_pem.into_bytes(),
             cert_pem: leaf.cert_pem.into_bytes(),
             key_pem: Zeroizing::new(kp.key_pem.as_bytes().to_vec()),
@@ -147,9 +162,9 @@ impl FakeComposeRunner {
         if let Some(proj) = st.projects.get_mut(project)
             && let Some(c) = proj.containers.get_mut(service)
         {
-            c.state = "exited".to_owned();
-            c.health = String::new();
-            c.status = "Exited (0) 2 seconds ago".to_owned();
+            c.status.state = "exited".to_owned();
+            c.status.health = String::new();
+            c.status.status = "Exited (0) 2 seconds ago".to_owned();
         }
     }
 
@@ -160,14 +175,16 @@ impl FakeComposeRunner {
         }
     }
 
-    fn set_volume_pki(&self, project: &str, logical_vol: &str, bundle: Option<CommittedPkiBundle>) {
+    fn set_volume_pki(&self, project: &str, logical_vol: &str, bundle: Option<MockPkiBundle>) {
         let mut st = self.state.lock();
         let proj = st.project_mut(project);
+        let owner_id = proj.volumes.values().find_map(|v| v.owner_id.clone());
         let entry = proj
             .volumes
             .entry(logical_vol.to_owned())
             .or_insert_with(|| MockVolume {
                 docker_name: format!("{project}_{logical_vol}"),
+                owner_id,
                 init_state: VolumeInitState::Empty,
                 committed_pki: None,
             });
@@ -177,10 +194,16 @@ impl FakeComposeRunner {
     fn set_volume_init_state(&self, project: &str, logical_vol: &str, init_state: VolumeInitState) {
         let mut st = self.state.lock();
         let proj = st.project_mut(project);
+        let existing_owner = proj
+            .volumes
+            .get(logical_vol)
+            .and_then(|v| v.owner_id.clone())
+            .or_else(|| proj.volumes.values().find_map(|v| v.owner_id.clone()));
         proj.volumes.insert(
             logical_vol.to_owned(),
             MockVolume {
                 docker_name: format!("{project}_{logical_vol}"),
+                owner_id: existing_owner,
                 init_state,
                 committed_pki: None,
             },
@@ -211,15 +234,35 @@ impl ComposeRunner for FakeComposeRunner {
         }
     }
 
-    fn list_project_volumes(&self, project: &str) -> Result<BTreeMap<String, String>> {
+    fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>> {
         let st = self.state.lock();
         let Some(proj) = st.projects.get(project) else {
-            return Ok(BTreeMap::new());
+            return Ok(Vec::new());
         };
         Ok(proj
             .volumes
             .iter()
-            .map(|(logical, v)| (logical.clone(), v.docker_name.clone()))
+            .map(|(logical, v)| ProjectVolume {
+                logical: logical.clone(),
+                docker_name: v.docker_name.clone(),
+                owner_id: v.owner_id.clone(),
+            })
+            .collect())
+    }
+
+    fn list_project_containers(&self, project: &str) -> Result<Vec<ProjectContainer>> {
+        let st = self.state.lock();
+        let Some(proj) = st.projects.get(project) else {
+            return Ok(Vec::new());
+        };
+        Ok(proj
+            .containers
+            .iter()
+            .map(|(svc, c)| ProjectContainer {
+                name: format!("{project}-{svc}-1"),
+                service: svc.clone(),
+                owner_id: c.owner_id.clone(),
+            })
             .collect())
     }
 
@@ -268,21 +311,34 @@ impl ComposeRunner for FakeComposeRunner {
         Ok(pem.into_bytes())
     }
 
-    fn read_committed_pki(
+    fn verify_workload_pki(
         &self,
         ctx: &ComposeContext,
         docker_volume: &str,
-    ) -> Result<Option<CommittedPkiBundle>> {
+        expected_ca_pin: &[u8; 32],
+        expected_role: PeerRole,
+        expected_node_id: &str,
+    ) -> Result<PkiVerification> {
         let st = self.state.lock();
         let Some(proj) = st.projects.get(&ctx.project) else {
-            return Ok(None);
+            return Ok(PkiVerification::Unusable("no project".to_owned()));
         };
         for vol in proj.volumes.values() {
             if vol.docker_name == docker_volume {
-                return Ok(vol.committed_pki.clone());
+                return Ok(match vol.committed_pki.as_ref() {
+                    Some(bundle) => verify_pki_identity(
+                        &bundle.ca_pem,
+                        &bundle.cert_pem,
+                        &bundle.key_pem,
+                        expected_ca_pin,
+                        expected_role,
+                        expected_node_id,
+                    ),
+                    None => PkiVerification::Unusable("no committed PKI".to_owned()),
+                });
             }
         }
-        Ok(None)
+        Ok(PkiVerification::Unusable("volume not found".to_owned()))
     }
 
     fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>> {
@@ -290,13 +346,14 @@ impl ComposeRunner for FakeComposeRunner {
         let Some(proj) = st.projects.get(&ctx.project) else {
             return Ok(Vec::new());
         };
-        Ok(proj.containers.values().cloned().collect())
+        Ok(proj.containers.values().map(|c| c.status.clone()).collect())
     }
 
     fn compose_run_init(&self, ctx: &ComposeContext, init_service: &str) -> Result<()> {
         let mut st = self.state.lock();
         st.init_calls.push(init_service.to_owned());
         let project = ctx.project.clone();
+        let owner_id = extract_owner_id_from_override(ctx.owner_override_file.as_deref());
 
         if let Some(partial_state) = st.fail_init_after_volume_create.remove(init_service) {
             let proj = st.project_mut(&project);
@@ -305,6 +362,7 @@ impl ComposeRunner for FakeComposeRunner {
                     (*vol).to_owned(),
                     MockVolume {
                         docker_name: format!("{project}_{vol}"),
+                        owner_id: owner_id.clone(),
                         init_state: partial_state.clone(),
                         committed_pki: None,
                     },
@@ -327,6 +385,7 @@ impl ComposeRunner for FakeComposeRunner {
                 (*vol).to_owned(),
                 MockVolume {
                     docker_name: format!("{project}_{vol}"),
+                    owner_id: owner_id.clone(),
                     init_state: VolumeInitState::Initialized { ca_pin },
                     committed_pki: None,
                 },
@@ -351,6 +410,7 @@ impl ComposeRunner for FakeComposeRunner {
         let fail_enroll = st.fail_enroll_for.clone();
         let fail_persist = st.fail_persist_pki_for.clone();
         let project = ctx.project.clone();
+        let owner_id = extract_owner_id_from_override(ctx.owner_override_file.as_deref());
         let proj = st.project_mut(&project);
 
         for &svc_name in services {
@@ -365,6 +425,7 @@ impl ComposeRunner for FakeComposeRunner {
                         .entry("id-vault-data".to_owned())
                         .or_insert_with(|| MockVolume {
                             docker_name: format!("{project}_id-vault-data"),
+                            owner_id: owner_id.clone(),
                             init_state: VolumeInitState::Initialized { ca_pin: None },
                             committed_pki: None,
                         });
@@ -385,6 +446,7 @@ impl ComposeRunner for FakeComposeRunner {
                         .entry(spec.pki_volume.to_owned())
                         .or_insert_with(|| MockVolume {
                             docker_name: format!("{project}_{}", spec.pki_volume),
+                            owner_id: owner_id.clone(),
                             init_state: VolumeInitState::Empty,
                             committed_pki: None,
                         });
@@ -409,6 +471,7 @@ impl ComposeRunner for FakeComposeRunner {
                                 spec.pki_volume.to_owned(),
                                 MockVolume {
                                     docker_name: format!("{project}_{}", spec.pki_volume),
+                                    owner_id: owner_id.clone(),
                                     init_state: VolumeInitState::Initialized { ca_pin: None },
                                     committed_pki: Some(bundle),
                                 },
@@ -423,16 +486,19 @@ impl ComposeRunner for FakeComposeRunner {
             }
             proj.containers.insert(
                 svc_name.to_owned(),
-                ContainerStatus {
-                    service: svc_name.to_owned(),
-                    state: if healthy { "running" } else { "exited" }.to_owned(),
-                    health: if healthy { "healthy" } else { "unhealthy" }.to_owned(),
-                    status: if healthy {
-                        "Up 3 seconds (healthy)"
-                    } else {
-                        "Exited (1) 1 second ago"
-                    }
-                    .to_owned(),
+                MockContainer {
+                    status: ContainerStatus {
+                        service: svc_name.to_owned(),
+                        state: if healthy { "running" } else { "exited" }.to_owned(),
+                        health: if healthy { "healthy" } else { "unhealthy" }.to_owned(),
+                        status: if healthy {
+                            "Up 3 seconds (healthy)"
+                        } else {
+                            "Exited (1) 1 second ago"
+                        }
+                        .to_owned(),
+                    },
+                    owner_id: owner_id.clone(),
                 },
             );
         }
@@ -502,6 +568,19 @@ impl ComposeRunner for FakeComposeRunner {
         }
         Ok(())
     }
+}
+
+fn extract_owner_id_from_override(path: Option<&Path>) -> Option<String> {
+    let raw = model::fs::read_text(path?, contracts::validation::MAX_CONFIG_BYTES).ok()?;
+    for line in raw.lines() {
+        if let Some((_, val)) = line.split_once("io.gamja.bootstrap.owner:") {
+            let id = val.trim().trim_matches('"').trim_matches('\'');
+            if !id.is_empty() {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn init_volumes_for_service(init_service: &str) -> &'static [&'static str] {
@@ -1007,7 +1086,7 @@ fn failure_paths_and_token_redaction_fail_closed() {
     assert!(parse_up_args(&os(&["--timeout", "0"])).is_err());
     assert!(parse_down_args(&os(&["--bogus"])).is_err());
     assert!(parse_status_args(&os(&["--bogus"])).is_err());
-    assert!(discover_compose_dir(Some(tmp.path()), None).is_err());
+    assert!(discover_compose_dir(Some(tmp.path())).is_err());
 }
 
 #[test]
@@ -1093,8 +1172,7 @@ fn finding1_gc_removed_tokens_with_valid_committed_pki_and_foreign_ca_rejection(
     runner.set_volume_pki(
         "gamja-test",
         "gw-s3-pki",
-        Some(CommittedPkiBundle {
-            generation: 1,
+        Some(MockPkiBundle {
             ca_pem: foreign_ca_mat.cert_pem.into_bytes(),
             cert_pem: foreign_leaf.cert_pem.into_bytes(),
             key_pem: Zeroizing::new(kp.key_pem.as_bytes().to_vec()),
@@ -1592,30 +1670,795 @@ fn finding8_customized_env_node_ids_endpoints_and_docker_env_isolation() {
         );
     }
 
-    // Verify volume ls and PKI bundle probe parsers.
+    // Verify volume ls, container ls, and non-secret JSON probe parsers.
     let vols = parse_volume_ls_output(
-        "agent-data\tproj_agent-data\ncontroller-state\tproj_controller-state\n",
+        "agent-data\tproj_agent-data\towner-abc\ncontroller-state\tproj_controller-state\t\n",
+    );
+    assert_eq!(vols.len(), 2);
+    assert_eq!(vols[0].logical, "agent-data");
+    assert_eq!(vols[0].docker_name, "proj_agent-data");
+    assert_eq!(vols[0].owner_id.as_deref(), Some("owner-abc"));
+    assert_eq!(vols[1].logical, "controller-state");
+    assert_eq!(vols[1].owner_id, None);
+
+    let ctrs = parse_container_ls_output(
+        "proj-gamja-agent-1\tgamja-agent\towner-abc\nproj-other-1\tother\t<no value>\n",
+    );
+    assert_eq!(ctrs.len(), 2);
+    assert_eq!(ctrs[0].owner_id.as_deref(), Some("owner-abc"));
+    assert_eq!(ctrs[1].owner_id, None);
+
+    let probe_json = r#"{"status":"initialized","ca_pin_hex":"0101010101010101010101010101010101010101010101010101010101010101"}"#;
+    assert_eq!(
+        parse_volume_probe_report(probe_json).unwrap(),
+        VolumeInitState::Initialized {
+            ca_pin: Some([0x01; 32])
+        }
     );
     assert_eq!(
-        vols.get("agent-data").map(String::as_str),
-        Some("proj_agent-data")
+        parse_pki_verification_output(r#"{"status":"valid"}"#).unwrap(),
+        PkiVerification::Valid
     );
+    assert!(matches!(
+        parse_pki_verification_output(r#"{"status":"mismatched","detail":"expired"}"#).unwrap(),
+        PkiVerification::Mismatched(_)
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Round 2 Review-Fix Regression Tests (Findings 1 through 9)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn round2_finding1_storage_probe_distinguishes_interrupted_init_from_usable_pool() {
+    use volume::block_container::{
+        BlockContainer, BlockContainerFormat, BlockSuperblock, compute_layout,
+    };
+
+    // 1. Real fully initialized pool -> Initialized.
+    let ok_dir = TempDir::new().unwrap();
+    let ok_img = ok_dir.path().join("pool.img");
+    let pool = pool::Pool::create_image(&ok_img, 16 << 20, volume::Limits::default()).unwrap();
+    drop(pool);
     assert_eq!(
-        vols.get("controller-state").map(String::as_str),
-        Some("proj_controller-state")
+        volume_probe::inspect_storage_dir(ok_dir.path()).unwrap(),
+        VolumeInitState::Initialized { ca_pin: None }
     );
 
-    let probe_ok = "gen-00000000000000000001\n---GAMJA-PKI-SEP---\nCA_PEM\n---GAMJA-PKI-SEP---\nCERT_PEM\n---GAMJA-PKI-SEP---\nKEY_PEM\n";
-    let parsed_pki = parse_pki_bundle_probe_output(probe_ok).unwrap();
-    assert_eq!(parsed_pki.generation, 1);
-    assert_eq!(parsed_pki.ca_pem, b"CA_PEM\n");
-    assert_eq!(parsed_pki.cert_pem, b"CERT_PEM\n");
-    assert_eq!(&*parsed_pki.key_pem, b"KEY_PEM\n");
-    assert!(parse_pki_bundle_probe_output("gen-00000000000000000000\n---GAMJA-PKI-SEP---\na\n---GAMJA-PKI-SEP---\nb\n---GAMJA-PKI-SEP---\nc").is_none());
+    // 2. Interrupted right after superblock sync (valid superblock, full capacity, zero WAL/slab/btree).
+    let sb_only_dir = TempDir::new().unwrap();
+    let sb_only_img = sb_only_dir.path().join("pool.img");
+    let capacity = 16 << 20;
+    let layout = compute_layout(capacity, None).unwrap();
+    let sb = BlockSuperblock {
+        generation: 1,
+        pool_id: [0x11; 16],
+        replica_id: [0x22; 16],
+        disk_id: "disk-00".into(),
+        capacity: layout.capacity,
+        slab_slot_bytes: layout.slab_slot_bytes,
+        wal_region: layout.wal_region,
+        btree_region: layout.btree_region,
+        slab_region: layout.slab_region,
+        slab_index_region: layout.slab_index_region,
+    };
+    let encoded_sb = sb.encode().unwrap();
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&sb_only_img).unwrap();
+        f.set_len(capacity).unwrap();
+        f.write_all(&encoded_sb).unwrap();
+        f.sync_all().unwrap();
+    }
+    let state = volume_probe::inspect_storage_dir(sb_only_dir.path()).unwrap();
     assert!(
-        parse_pki_bundle_probe_output(
-            "not-a-gen\n---GAMJA-PKI-SEP---\na\n---GAMJA-PKI-SEP---\nb\n---GAMJA-PKI-SEP---\nc"
+        matches!(state, VolumeInitState::PartialOrCorrupt(_)),
+        "superblock-only interrupted image must be PartialOrCorrupt, got {state:?}"
+    );
+
+    // 3. BlockContainer formatted (superblock + WAL + slab), but no Pool initialized yet.
+    let container_only_dir = TempDir::new().unwrap();
+    let container_only_img = container_only_dir.path().join("pool.img");
+    let container = BlockContainer::format_file(
+        &container_only_img,
+        capacity,
+        BlockContainerFormat {
+            pool_id: [0x33; 16],
+            replica_id: [0x44; 16],
+            disk_id: "disk-00".into(),
+            slab_slot_bytes: None,
+        },
+    )
+    .unwrap();
+    drop(container);
+    let state = volume_probe::inspect_storage_dir(container_only_dir.path()).unwrap();
+    assert!(
+        matches!(state, VolumeInitState::PartialOrCorrupt(_)),
+        "container-only image without Pool format/binding must be PartialOrCorrupt, got {state:?}"
+    );
+
+    // 4. Truncated image (observed length < declared superblock capacity).
+    let trunc_dir = TempDir::new().unwrap();
+    let trunc_img = trunc_dir.path().join("pool.img");
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&trunc_img).unwrap();
+        f.set_len(64 * 1024).unwrap();
+        f.write_all(&encoded_sb).unwrap();
+        f.sync_all().unwrap();
+    }
+    let state = volume_probe::inspect_storage_dir(trunc_dir.path()).unwrap();
+    assert!(
+        matches!(state, VolumeInitState::PartialOrCorrupt(ref msg) if msg.contains("smaller than declared capacity")),
+        "truncated image must report capacity mismatch, got {state:?}"
+    );
+}
+
+#[test]
+fn round2_finding2_stale_state_cannot_status_up_or_down_reused_project() {
+    let tmp = TempDir::new().unwrap();
+    let dir_a = tmp.path().join("state-a");
+    let dir_b = tmp.path().join("state-b");
+    let runner = FakeComposeRunner::new();
+
+    // 1. State dir A initializes project `shared-proj`.
+    let mut up_a = default_up_args(&dir_a, &repo_docker_dir());
+    up_a.project = Some("shared-proj".to_owned());
+    execute_up(&runner, &up_a).unwrap();
+
+    // 2. State dir A runs `down --volumes` (retaining A's state.json, releasing Docker resources).
+    execute_down(
+        &runner,
+        &DownArgs {
+            volumes: true,
+            purge: false,
+            state_dir: Some(dir_a.clone()),
+            profile: None,
+            compose_dir: None,
+            project: None,
+        },
+    )
+    .unwrap();
+    assert!(dir_a.join("state.json").is_file());
+
+    // 3. State dir B initializes the exact same project name `shared-proj`.
+    let mut up_b = default_up_args(&dir_b, &repo_docker_dir());
+    up_b.project = Some("shared-proj".to_owned());
+    execute_up(&runner, &up_b).unwrap();
+
+    let state_a = StackState::load(&dir_a).unwrap().unwrap();
+    let state_b = StackState::load(&dir_b).unwrap().unwrap();
+    assert_ne!(state_a.owner_id, state_b.owner_id);
+
+    // 4. Stale state dir A MUST be rejected by status, down, and up BEFORE mutating B's stack.
+    runner.clear_call_logs();
+    let err_status = execute_status(
+        &runner,
+        &StatusArgs {
+            state_dir: Some(dir_a.clone()),
+            compose_dir: None,
+            project: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_status, Error::Conflict(_)),
+        "stale state status must fail with Conflict, got {err_status:?}"
+    );
+
+    let err_down = execute_down(
+        &runner,
+        &DownArgs {
+            volumes: true,
+            purge: false,
+            state_dir: Some(dir_a.clone()),
+            profile: None,
+            compose_dir: None,
+            project: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_down, Error::Conflict(_)),
+        "stale state down must fail with Conflict, got {err_down:?}"
+    );
+    assert!(
+        runner.state.lock().down_calls.is_empty(),
+        "stale state down must not invoke docker compose down on B's project"
+    );
+
+    let err_up = execute_up(&runner, &up_a).unwrap_err();
+    assert!(
+        matches!(err_up, Error::Conflict(_)),
+        "stale state up must fail with Conflict, got {err_up:?}"
+    );
+    assert!(
+        runner.state.lock().up_calls.is_empty(),
+        "stale state up must not mutate B's project"
+    );
+
+    // 5. Confirm B's stack and volumes remain completely intact and manageable by B.
+    let status_b = execute_status(
+        &runner,
+        &StatusArgs {
+            state_dir: Some(dir_b),
+            compose_dir: None,
+            project: None,
+        },
+    )
+    .unwrap();
+    assert!(status_b.all_healthy);
+}
+
+#[test]
+fn round2_finding3_manifest_binding_enforced_for_explicit_ambient_and_missing_saved() {
+    let tmp = TempDir::new().unwrap();
+    let saved_dir = tmp.path().join("saved-compose");
+    let other_dir = tmp.path().join("other-compose");
+    fs::create_dir_all(&saved_dir).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+    model::fs::atomic_write(
+        &saved_dir.join("compose.yaml"),
+        b"name: a\nservices: {}\n",
+        None,
+    )
+    .unwrap();
+    model::fs::atomic_write(
+        &other_dir.join("compose.yaml"),
+        b"name: b\nservices: {}\n",
+        None,
+    )
+    .unwrap();
+    let state_dir = tmp.path().join("state");
+
+    // Matching explicit or ambient dir succeeds.
+    assert!(
+        compose_yaml::resolve_existing_compose_dir_with_env(
+            Some(&saved_dir),
+            None,
+            &saved_dir,
+            &state_dir,
         )
-        .is_none()
+        .is_ok()
+    );
+    assert!(
+        compose_yaml::resolve_existing_compose_dir_with_env(
+            None,
+            Some(&saved_dir),
+            &saved_dir,
+            &state_dir,
+        )
+        .is_ok()
+    );
+
+    // Mismatching explicit `--compose-dir` fails closed with Conflict.
+    let err_explicit = compose_yaml::resolve_existing_compose_dir_with_env(
+        Some(&other_dir),
+        None,
+        &saved_dir,
+        &state_dir,
+    )
+    .unwrap_err();
+    assert!(matches!(err_explicit, Error::Conflict(_)));
+
+    // Mismatching ambient `GAMJA_COMPOSE_DIR` ALSO fails closed with Conflict.
+    let err_ambient = compose_yaml::resolve_existing_compose_dir_with_env(
+        None,
+        Some(&other_dir),
+        &saved_dir,
+        &state_dir,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_ambient, Error::Conflict(_)),
+        "ambient GAMJA_COMPOSE_DIR mismatch must fail closed, got {err_ambient:?}"
+    );
+
+    // Missing saved compose.yaml must fail closed instead of silently falling back to cwd/exe.
+    fs::remove_file(saved_dir.join("compose.yaml")).unwrap();
+    let err_missing =
+        compose_yaml::resolve_existing_compose_dir_with_env(None, None, &saved_dir, &state_dir)
+            .unwrap_err();
+    assert!(matches!(err_missing, Error::Conflict(_)));
+}
+
+#[test]
+fn round2_finding4_default_stack_refuses_purge_while_ordinary_volumes_are_retained() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let runner = FakeComposeRunner::new();
+    let args = default_up_args(&state_dir, &repo_docker_dir());
+    execute_up(&runner, &args).unwrap();
+
+    // Normal default stack (no id-vault): `down --purge` without `--volumes` MUST fail closed so
+    // ordinary volumes are not stranded without `state.json`.
+    runner.clear_call_logs();
+    let err = execute_down(
+        &runner,
+        &DownArgs {
+            volumes: false,
+            purge: true,
+            state_dir: Some(state_dir.clone()),
+            profile: None,
+            compose_dir: None,
+            project: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(_)),
+        "down --purge without --volumes on default stack must fail with Conflict, got {err:?}"
+    );
+    assert!(state_dir.join("state.json").is_file());
+    assert!(state_dir.join(".env").is_file());
+    assert!(runner.state.lock().down_calls.is_empty());
+
+    // After `down --volumes` removes the persistent volumes, a subsequent `down --purge` succeeds.
+    execute_down(
+        &runner,
+        &DownArgs {
+            volumes: true,
+            purge: false,
+            state_dir: Some(state_dir.clone()),
+            profile: None,
+            compose_dir: None,
+            project: None,
+        },
+    )
+    .unwrap();
+    assert!(state_dir.join("state.json").is_file());
+
+    let purged = execute_down(
+        &runner,
+        &DownArgs {
+            volumes: false,
+            purge: true,
+            state_dir: Some(state_dir.clone()),
+            profile: None,
+            compose_dir: None,
+            project: None,
+        },
+    )
+    .unwrap();
+    assert!(purged.state_purged);
+    assert!(!state_dir.join("state.json").is_file());
+}
+
+#[test]
+fn round2_finding5_purge_preserves_user_managed_credentials_and_never_follows_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let secrets = state_dir.join("secrets");
+    let user_tls_dir = secrets.join("direct-tls");
+    fs::create_dir_all(&user_tls_dir).unwrap();
+
+    // User pre-places their own admin-password and direct-tls credential files on a default stack.
+    model::fs::atomic_write(
+        &secrets.join("admin-password"),
+        b"user-managed-password",
+        None,
+    )
+    .unwrap();
+    model::fs::atomic_write(&user_tls_dir.join("ca.crt"), b"USER-CA", None).unwrap();
+    model::fs::atomic_write(&user_tls_dir.join("tls.crt"), b"USER-CERT", None).unwrap();
+    model::fs::atomic_write(&user_tls_dir.join("tls.key"), b"USER-KEY", None).unwrap();
+
+    let runner = FakeComposeRunner::new();
+    let args = default_up_args(&state_dir, &repo_docker_dir());
+    execute_up(&runner, &args).unwrap();
+
+    execute_down(
+        &runner,
+        &DownArgs {
+            volumes: true,
+            purge: true,
+            state_dir: Some(state_dir.clone()),
+            profile: None,
+            compose_dir: None,
+            project: None,
+        },
+    )
+    .unwrap();
+
+    // Bootstrap-owned state.json and .env are removed, while user-managed credentials survive.
+    assert!(!state_dir.join("state.json").is_file());
+    assert!(!state_dir.join(".env").is_file());
+    assert_eq!(
+        model::fs::read_text(&secrets.join("admin-password"), 1024).unwrap(),
+        "user-managed-password"
+    );
+    assert_eq!(
+        model::fs::read_text(&user_tls_dir.join("ca.crt"), 1024).unwrap(),
+        "USER-CA"
+    );
+    assert_eq!(
+        model::fs::read_text(&user_tls_dir.join("tls.crt"), 1024).unwrap(),
+        "USER-CERT"
+    );
+    assert_eq!(
+        model::fs::read_text(&user_tls_dir.join("tls.key"), 1024).unwrap(),
+        "USER-KEY"
+    );
+
+    // Symlink indirection safety: if `secrets` is a symlink pointing outside `state_dir`,
+    // `purge_state_dir` MUST NOT follow it or delete external targets.
+    #[cfg(unix)]
+    {
+        let external_dir = tmp.path().join("external-secrets");
+        fs::create_dir_all(&external_dir).unwrap();
+        let external_secret = external_dir.join("admin-password");
+        model::fs::atomic_write(&external_secret, b"do-not-delete", None).unwrap();
+
+        let sym_state_dir = tmp.path().join("sym-state");
+        fs::create_dir_all(&sym_state_dir).unwrap();
+        std::os::unix::fs::symlink(&external_dir, sym_state_dir.join("secrets")).unwrap();
+
+        let mut owned = BTreeSet::new();
+        owned.insert("secrets/admin-password".to_owned());
+        let saved = StackState {
+            owner_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            profile: StackProfile::Default,
+            with: Vec::new(),
+            compose_dir: repo_docker_dir(),
+            project: "sym-proj".to_owned(),
+            owned_files: owned,
+        };
+        saved.save(&sym_state_dir).unwrap();
+
+        state::purge_state_dir(&sym_state_dir, &saved).unwrap();
+        assert!(
+            external_secret.is_file(),
+            "purge_state_dir must NEVER delete files through symlinked directories"
+        );
+    }
+}
+
+#[test]
+fn round2_finding6_pki_check_aligns_with_runtime_loader_and_validates_signature_chain() {
+    let now = model::time::now_secs();
+    let (ca_mat, ca_auth) = CaAuthority::generate("gamja-pki-r2", now).unwrap();
+    let ca_pin = ca_auth.sha256_pin();
+    let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+
+    // 1. Parseable, loadable cert+key (`load_committed_pki` returns `Some`), but WITHOUT a Gamja
+    //    SPIFFE principal (using the self-signed Root CA cert+key itself as a leaf).
+    //    Runtime `load_or_enroll_pki` WOULD retain it, so `verify_pki_identity` MUST return
+    //    `Mismatched` (fail closed), NOT `Unusable`!
+    let result = verify_pki_identity(
+        ca_mat.cert_pem.as_bytes(),
+        ca_mat.cert_pem.as_bytes(),
+        ca_mat.key_pem.as_bytes(),
+        &ca_pin,
+        PeerRole::GatewayS3,
+        "gamja-gw-s3-1",
+    );
+    assert!(
+        matches!(result, PkiVerification::Mismatched(_)),
+        "parseable identity retained by load_committed_pki must be Mismatched, got {result:?}"
+    );
+
+    // 2. Corrupted leaf certificate signature: flip a byte inside the DER signature while keeping
+    //    SKI/AKI and public key intact. Must be rejected by cryptographic chain verification!
+    let valid_leaf = ca_auth
+        .sign_leaf(&LeafCertSpec {
+            serial: 5,
+            role: PeerRole::GatewayS3,
+            node_id: "gamja-gw-s3-1",
+            dns_names: &["gamja-gw-s3".to_owned()],
+            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        })
+        .unwrap();
+    let mut tampered_der = valid_leaf.cert_der.clone();
+    let last = tampered_der.len() - 1;
+    tampered_der[last] ^= 0xff;
+    let tampered_pem = pem_encode_cert(&tampered_der);
+
+    let tampered_res = verify_pki_identity(
+        ca_mat.cert_pem.as_bytes(),
+        tampered_pem.as_bytes(),
+        kp.key_pem.as_bytes(),
+        &ca_pin,
+        PeerRole::GatewayS3,
+        "gamja-gw-s3-1",
+    );
+    assert!(
+        matches!(tampered_res, PkiVerification::Mismatched(_)),
+        "corrupted leaf signature must fail cryptographic chain validation, got {tampered_res:?}"
+    );
+
+    // 3. Valid leaf signed by CA passes.
+    assert_eq!(
+        verify_pki_identity(
+            ca_mat.cert_pem.as_bytes(),
+            valid_leaf.cert_pem.as_bytes(),
+            kp.key_pem.as_bytes(),
+            &ca_pin,
+            PeerRole::GatewayS3,
+            "gamja-gw-s3-1",
+        ),
+        PkiVerification::Valid
+    );
+}
+
+fn pem_encode_cert(der: &[u8]) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap());
+        out.push('\n');
+    }
+    out.push_str("-----END CERTIFICATE-----\n");
+    out
+}
+
+#[test]
+fn round2_finding7_probe_invocation_and_error_redaction_never_expose_private_keys() {
+    // 1. Probe container args use `--log-driver none` and invoke `/usr/local/bin/gamja` directly.
+    let args = DockerComposeRunner::build_internal_probe_args(
+        "gamja-cli:local",
+        "proj_gw-s3-pki",
+        &["workload-pki", "/mnt", "00", "gateway-s3", "gamja-gw-s3-1"],
+    );
+    assert!(args.windows(2).any(|w| w == ["--log-driver", "none"]));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--entrypoint", "/usr/local/bin/gamja"])
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.contains("tls.key") || a.contains("cat ")),
+        "probe command must never shell-cat private keys: {args:?}"
+    );
+
+    // 2. Error/output redactor scrubs both join tokens and PEM private key blocks.
+    let leaked = "err: token=gjt1.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\n-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgSECRETKEYBYTES==\n-----END PRIVATE KEY-----\ntrailer";
+    let redacted = redact_sensitive_output(leaked);
+    assert!(!redacted.contains("gjt1."));
+    assert!(!redacted.contains("SECRETKEYBYTES"));
+    assert!(redacted.contains("<redacted-join-token>"));
+    assert!(redacted.contains("<redacted-private-key>"));
+    assert!(redacted.contains("trailer"));
+
+    // Unterminated private key block is redacted fail-closed to end of string.
+    let truncated_key = "prefix\n-----BEGIN EC PRIVATE KEY-----\nMIGHSECRETTRUNCATED";
+    let redacted_trunc = redact_sensitive_output(truncated_key);
+    assert!(!redacted_trunc.contains("MIGHSECRETTRUNCATED"));
+    assert!(redacted_trunc.contains("<redacted-private-key>"));
+}
+
+#[test]
+fn round2_finding8_direct_tls_crash_safe_serial_reservation_and_ca_key_mismatch() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let compose_dir = repo_docker_dir();
+    let base_workloads = enabled_workloads(StackProfile::Direct, &[]);
+    let env_file = EnvFile::default();
+    let base_ids = resolve_service_node_ids(
+        &compose_dir,
+        StackProfile::Direct,
+        &base_workloads,
+        &env_file,
+    )
+    .unwrap();
+
+    // 1. Initial direct-tls creation.
+    direct_tls::reconcile_direct_tls_material(
+        &state_dir,
+        &compose_dir,
+        &env_file,
+        &base_workloads,
+        &base_ids,
+    )
+    .unwrap();
+
+    // 2. Incremental addition of TWO services (`table` and `sqs`), interrupted right after leaf 1.
+    let extra_with = [OptionalService::Table, OptionalService::Sqs];
+    let expanded_workloads = enabled_workloads(StackProfile::Direct, &extra_with);
+    let expanded_ids = resolve_service_node_ids(
+        &compose_dir,
+        StackProfile::Direct,
+        &expanded_workloads,
+        &env_file,
+    )
+    .unwrap();
+
+    let mut interrupted = false;
+    let err = direct_tls::reconcile_direct_tls_with_hook(
+        &state_dir,
+        &compose_dir,
+        &env_file,
+        &expanded_workloads,
+        &expanded_ids,
+        &mut |_svc| {
+            if !interrupted {
+                interrupted = true;
+                return Err(Error::backend_message("simulated crash after leaf 1"));
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        interrupted,
+        "hook must have fired after first incremental leaf: {err:?}"
+    );
+
+    // Retry reconciliation: leaf 1 is kept, leaf 2 is issued, and serials MUST be distinct!
+    direct_tls::reconcile_direct_tls_material(
+        &state_dir,
+        &compose_dir,
+        &env_file,
+        &expanded_workloads,
+        &expanded_ids,
+    )
+    .unwrap();
+
+    let tls_root = state_dir.join("secrets/direct-tls");
+    let cert1_pem = model::fs::read_bounded(
+        &tls_root.join("gamja-gw-table/tls.crt"),
+        contracts::validation::MAX_PEM_BYTES,
+    )
+    .unwrap();
+    let cert2_pem = model::fs::read_bounded(
+        &tls_root.join("gamja-gw-sqs/tls.crt"),
+        contracts::validation::MAX_PEM_BYTES,
+    )
+    .unwrap();
+    let serial1 = extract_x509_serial_bytes(&cert1_pem);
+    let serial2 = extract_x509_serial_bytes(&cert2_pem);
+    assert_ne!(
+        serial1, serial2,
+        "interrupted incremental leaf issuance must NEVER reuse a serial number"
+    );
+
+    // 3. Corrupt `direct-ca-seed.json` with a mismatched CA private key -> fail closed before
+    //    issuing another incremental service leaf (`rdb`).
+    let (other_ca, _) = CaAuthority::generate("other-ca", model::time::now_secs()).unwrap();
+    let seed_path = state_dir.join("secrets/direct-ca-seed.json");
+    let mut seed_json: serde_json::Value = serde_json::from_str(
+        &model::fs::read_text(&seed_path, contracts::validation::MAX_CONFIG_BYTES).unwrap(),
+    )
+    .unwrap();
+    seed_json["key_pkcs8_hex"] =
+        serde_json::Value::String(model::hex::encode(&other_ca.key_pkcs8_der));
+    model::fs::atomic_write(
+        &seed_path,
+        serde_json::to_string_pretty(&seed_json).unwrap().as_bytes(),
+        None,
+    )
+    .unwrap();
+
+    let rdb_workloads = enabled_workloads(
+        StackProfile::Direct,
+        &[
+            OptionalService::Table,
+            OptionalService::Sqs,
+            OptionalService::Rdb,
+        ],
+    );
+    let rdb_ids = resolve_service_node_ids(
+        &compose_dir,
+        StackProfile::Direct,
+        &rdb_workloads,
+        &env_file,
+    )
+    .unwrap();
+    let mismatch_err = direct_tls::reconcile_direct_tls_material(
+        &state_dir,
+        &compose_dir,
+        &env_file,
+        &rdb_workloads,
+        &rdb_ids,
+    )
+    .expect_err("mismatched CA signer key must fail closed");
+    assert!(
+        matches!(mismatch_err, Error::Conflict(_)),
+        "expected Conflict for mismatched CA private key, got {mismatch_err:?}"
+    );
+    assert!(
+        !tls_root.join("gamja-gw-rdb").exists(),
+        "no leaf directory should be created when CA signer verification fails"
+    );
+}
+
+fn extract_x509_serial_bytes(cert_pem: &[u8]) -> Vec<u8> {
+    let certs = pki::parse_cert_chain(cert_pem).unwrap();
+    let der = certs[0].as_ref();
+    // Certificate ::= SEQUENCE { tbsCertificate SEQUENCE { [0] version, serialNumber INTEGER, ... } }
+    fn tlv(input: &[u8]) -> (u8, &[u8], &[u8]) {
+        let tag = input[0];
+        let len_b = input[1];
+        let (len, rest) = if len_b & 0x80 == 0 {
+            (usize::from(len_b), &input[2..])
+        } else {
+            let n = usize::from(len_b & 0x7f);
+            let mut len = 0usize;
+            for &b in &input[2..2 + n] {
+                len = (len << 8) | usize::from(b);
+            }
+            (len, &input[2 + n..])
+        };
+        (tag, &rest[..len], &rest[len..])
+    }
+    let (_, cert_body, _) = tlv(der);
+    let (_, tbs_body, _) = tlv(cert_body);
+    let (first_tag, first_val, after_first) = tlv(tbs_body);
+    if first_tag == 0xa0 {
+        let (ser_tag, ser_val, _) = tlv(after_first);
+        assert_eq!(ser_tag, 0x02);
+        ser_val.to_vec()
+    } else {
+        assert_eq!(first_tag, 0x02);
+        first_val.to_vec()
+    }
+}
+
+#[test]
+fn round2_finding9_compose_compatible_dotenv_quotes_and_interpolation() {
+    let env_raw = concat!(
+        "CUSTOM_PREFIX=dev\n",
+        "export GAMJA_AGENT_NODE_ID=\"${CUSTOM_PREFIX}-agent-01\" # inline comment\n",
+        "GAMJA_GW_S3_NODE_ID='s3-literal-02'\n",
+        "SINGLE_NO_INTERP='${CUSTOM_PREFIX}'\n",
+        "UNQUOTED_COMMENT=bare-val # trailing comment\n",
+    );
+    let env = EnvFile::parse(env_raw);
+    let resolved = env.resolve_all().unwrap();
+    assert_eq!(
+        resolved.get("GAMJA_AGENT_NODE_ID").map(String::as_str),
+        Some("dev-agent-01")
+    );
+    assert_eq!(
+        resolved.get("GAMJA_GW_S3_NODE_ID").map(String::as_str),
+        Some("s3-literal-02")
+    );
+    assert_eq!(
+        resolved.get("SINGLE_NO_INTERP").map(String::as_str),
+        Some("${CUSTOM_PREFIX}")
+    );
+    assert_eq!(
+        resolved.get("UNQUOTED_COMMENT").map(String::as_str),
+        Some("bare-val")
+    );
+
+    // Unterminated quote must fail closed.
+    let bad_env = EnvFile::parse("GAMJA_AGENT_NODE_ID=\"unterminated\n");
+    assert!(bad_env.resolve_all().is_err());
+
+    // End-to-end `execute_up` with quoted & interpolated `GAMJA_AGENT_NODE_ID` issues the join
+    // token for the exact resolved node ID (no quotes, interpolation expanded).
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    model::fs::atomic_write(
+        &state_dir.join(".env"),
+        b"NODE_PREFIX=stage\nGAMJA_AGENT_NODE_ID=\"${NODE_PREFIX}-agent-99\"\nGAMJA_GW_S3_NODE_ID='custom-s3-77'\n",
+        None,
+    )
+    .unwrap();
+
+    let runner = FakeComposeRunner::new();
+    let args = default_up_args(&state_dir, &repo_docker_dir());
+    execute_up(&runner, &args).unwrap();
+
+    let st = runner.state.lock();
+    assert!(
+        st.issue_calls
+            .iter()
+            .any(|(role, id, _, _)| *role == PeerRole::Agent && id == "stage-agent-99"),
+        "expected Agent join token for interpolated node_id `stage-agent-99`, got {:?}",
+        st.issue_calls
+    );
+    assert!(
+        st.issue_calls
+            .iter()
+            .any(|(role, id, _, _)| *role == PeerRole::GatewayS3 && id == "custom-s3-77"),
+        "expected GatewayS3 join token for single-quoted node_id `custom-s3-77`, got {:?}",
+        st.issue_calls
     );
 }

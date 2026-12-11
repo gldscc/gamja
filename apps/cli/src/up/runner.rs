@@ -1,17 +1,18 @@
 //! Docker Engine and Compose v2 command adapter for `gamja up` / `gamja down` / `gamja status`.
 //!
 //! All subprocess stdout/stderr is captured (never inherited) and scrubbed via
-//! [`super::state::redact_join_tokens`] before surfacing any error so join tokens can never
-//! leak to stdout, stderr, or logs.
+//! [`super::state::redact_sensitive_output`] before surfacing any error so join tokens and
+//! private key material can never leak to stdout, stderr, or logs.
 
 pub(crate) use super::runner_parse::{
-    PKI_PROBE_SEP, is_compose_v2_version, parse_compose_ps_json, parse_issued_join_token,
-    parse_pki_bundle_probe_output, parse_volume_ls_output, sanitize_docker_env, summarize_failure,
+    is_compose_v2_version, parse_compose_ps_json, parse_container_ls_output,
+    parse_issued_join_token, parse_pki_verification_output, parse_volume_ls_output,
+    parse_volume_probe_report, sanitize_docker_env, summarize_failure,
 };
 #[cfg(test)]
 pub(crate) use super::runner_parse::{is_stripped_docker_env_key, sanitize_docker_env_keys};
 use super::{
-    pki_check::CommittedPkiBundle,
+    pki_check::PkiVerification,
     spec::{InitTargetKind, OptionalService, StackProfile},
 };
 use contracts::controller::PeerRole;
@@ -19,15 +20,15 @@ use model::{Error, Result};
 use pki::cert_pem_sha256_pin;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::PathBuf,
     process::{Command, Output},
 };
-use volume::{PAGE_BYTES, block_container::BlockSuperblock};
 use zeroize::Zeroizing;
 
 pub(crate) const DEFAULT_CLI_IMAGE: &str = "gamja-cli:local";
-pub(crate) const DEFAULT_CONTROLLER_IMAGE: &str = "gamja-controller:local";
+/// Docker label binding containers and named volumes to a specific bootstrap `StackState::owner_id`.
+pub(crate) const BOOTSTRAP_OWNER_LABEL: &str = "io.gamja.bootstrap.owner";
 
 /// Resolved Compose invocation parameters shared across runner calls.
 #[derive(Clone, Debug)]
@@ -38,7 +39,23 @@ pub struct ComposeContext {
     pub profile: StackProfile,
     pub with: Vec<OptionalService>,
     pub cli_image: String,
-    pub controller_image: String,
+    pub owner_override_file: Option<PathBuf>,
+}
+
+/// Docker named volume belonging to a Compose project along with its bootstrap ownership label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectVolume {
+    pub logical: String,
+    pub docker_name: String,
+    pub owner_id: Option<String>,
+}
+
+/// Docker container belonging to a Compose project along with its bootstrap ownership label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectContainer {
+    pub name: String,
+    pub service: String,
+    pub owner_id: Option<String>,
 }
 
 /// Inspected initialization state of a Docker named volume owned by a Compose project.
@@ -84,8 +101,10 @@ pub struct JoinTokenIssueParams<'a> {
 /// Dependency-inverted Compose execution port (mocked in deterministic unit tests).
 pub trait ComposeRunner {
     fn check_docker(&self) -> Result<()>;
-    /// Map Compose logical volume name (`com.docker.compose.volume`) to Docker volume name.
-    fn list_project_volumes(&self, project: &str) -> Result<BTreeMap<String, String>>;
+    /// List all Docker named volumes labeled for `project` along with their bootstrap owner label.
+    fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>>;
+    /// List all Docker containers labeled for `project` along with their bootstrap owner label.
+    fn list_project_containers(&self, project: &str) -> Result<Vec<ProjectContainer>>;
     /// Inspect an existing Docker volume to verify whether initialization completed cleanly.
     fn inspect_volume_init(
         &self,
@@ -102,13 +121,16 @@ pub trait ComposeRunner {
         controller_service: &str,
         pki_dir: &str,
     ) -> Result<Vec<u8>>;
-    /// Read the committed generational PKI bundle (`current -> gen-<20d>/{ca.crt,tls.crt,tls.key}`)
-    /// from an existing workload PKI volume, or `None` if no generation is committed.
-    fn read_committed_pki(
+    /// Validate the committed generational PKI bundle inside an existing workload PKI volume
+    /// without ever emitting private key material outside the probe container.
+    fn verify_workload_pki(
         &self,
         ctx: &ComposeContext,
         docker_volume: &str,
-    ) -> Result<Option<CommittedPkiBundle>>;
+        expected_ca_pin: &[u8; 32],
+        expected_role: PeerRole,
+        expected_node_id: &str,
+    ) -> Result<PkiVerification>;
     fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>>;
     fn compose_run_init(&self, ctx: &ComposeContext, init_service: &str) -> Result<()>;
     fn compose_up_wait(
@@ -153,7 +175,48 @@ impl DockerComposeRunner {
         })
     }
 
-    fn run_volume_probe(
+    pub(crate) fn build_internal_probe_args(
+        cli_image: &str,
+        docker_volume: &str,
+        probe_args: &[&str],
+    ) -> Vec<String> {
+        let mut args = vec![
+            "run".to_owned(),
+            "--rm".to_owned(),
+            "--log-driver".to_owned(),
+            "none".to_owned(),
+            "--user".to_owned(),
+            "10001:10001".to_owned(),
+            "--network".to_owned(),
+            "none".to_owned(),
+            "--read-only".to_owned(),
+            "--cap-drop".to_owned(),
+            "ALL".to_owned(),
+            "--security-opt".to_owned(),
+            "no-new-privileges:true".to_owned(),
+            "-v".to_owned(),
+            format!("{docker_volume}:/mnt:ro"),
+            "--entrypoint".to_owned(),
+            "/usr/local/bin/gamja".to_owned(),
+            cli_image.to_owned(),
+            "up".to_owned(),
+            "--internal-probe".to_owned(),
+        ];
+        args.extend(probe_args.iter().map(|s| (*s).to_owned()));
+        args
+    }
+
+    fn run_internal_probe(
+        &self,
+        cli_image: &str,
+        docker_volume: &str,
+        probe_args: &[&str],
+    ) -> Result<Output> {
+        let args = Self::build_internal_probe_args(cli_image, docker_volume, probe_args);
+        self.run_docker(&args, None)
+    }
+
+    fn run_volume_sh(
         &self,
         cli_image: &str,
         docker_volume: &str,
@@ -164,6 +227,8 @@ impl DockerComposeRunner {
         let args = vec![
             "run".to_owned(),
             "--rm".to_owned(),
+            "--log-driver".to_owned(),
+            "none".to_owned(),
             "--user".to_owned(),
             "10001:10001".to_owned(),
             "--network".to_owned(),
@@ -184,9 +249,11 @@ impl DockerComposeRunner {
         self.run_docker(&args, None)
     }
 
-    fn base_compose_args(ctx: &ComposeContext, extra_profiles: &[&str]) -> Vec<String> {
+    pub(crate) fn base_compose_args(ctx: &ComposeContext, extra_profiles: &[&str]) -> Vec<String> {
         let mut args = vec![
             "compose".to_owned(),
+            "--project-directory".to_owned(),
+            ctx.compose_dir.to_string_lossy().into_owned(),
             "-p".to_owned(),
             ctx.project.clone(),
             "--env-file".to_owned(),
@@ -195,6 +262,10 @@ impl DockerComposeRunner {
         for file in ctx.profile.compose_files() {
             args.push("-f".to_owned());
             args.push(ctx.compose_dir.join(file).to_string_lossy().into_owned());
+        }
+        if let Some(override_file) = ctx.owner_override_file.as_ref() {
+            args.push("-f".to_owned());
+            args.push(override_file.to_string_lossy().into_owned());
         }
         let mut seen = BTreeSet::new();
         for &opt in &ctx.with {
@@ -255,7 +326,10 @@ impl ComposeRunner for DockerComposeRunner {
         Ok(())
     }
 
-    fn list_project_volumes(&self, project: &str) -> Result<BTreeMap<String, String>> {
+    fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>> {
+        let format = format!(
+            "{{{{.Label \"com.docker.compose.volume\"}}}}\t{{{{.Name}}}}\t{{{{.Label \"{BOOTSTRAP_OWNER_LABEL}\"}}}}"
+        );
         let out = self.run_docker(
             &[
                 "volume".to_owned(),
@@ -263,7 +337,7 @@ impl ComposeRunner for DockerComposeRunner {
                 "--filter".to_owned(),
                 format!("label=com.docker.compose.project={project}"),
                 "--format".to_owned(),
-                "{{.Label \"com.docker.compose.volume\"}}\t{{.Name}}".to_owned(),
+                format,
             ],
             None,
         )?;
@@ -277,114 +351,55 @@ impl ComposeRunner for DockerComposeRunner {
         Ok(parse_volume_ls_output(&stdout))
     }
 
+    fn list_project_containers(&self, project: &str) -> Result<Vec<ProjectContainer>> {
+        let format = format!(
+            "{{{{.Names}}}}\t{{{{.Label \"com.docker.compose.service\"}}}}\t{{{{.Label \"{BOOTSTRAP_OWNER_LABEL}\"}}}}"
+        );
+        let out = self.run_docker(
+            &[
+                "ps".to_owned(),
+                "-a".to_owned(),
+                "--filter".to_owned(),
+                format!("label=com.docker.compose.project={project}"),
+                "--format".to_owned(),
+                format,
+            ],
+            None,
+        )?;
+        if !out.status.success() {
+            return Err(Error::backend_message(format!(
+                "failed to inspect Docker containers: {}",
+                summarize_failure(&out)
+            )));
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_container_ls_output(&stdout))
+    }
+
     fn inspect_volume_init(
         &self,
         ctx: &ComposeContext,
         docker_volume: &str,
         kind: InitTargetKind,
     ) -> Result<VolumeInitState> {
-        match kind {
-            InitTargetKind::Storage => {
-                const SCRIPT: &str = concat!(
-                    "set -eu; ",
-                    "entries=$(ls -A /mnt); ",
-                    "if [ -z \"$entries\" ]; then exit 10; fi; ",
-                    "if [ -L /mnt/pool.img ] || [ ! -f /mnt/pool.img ]; then exit 12; fi; ",
-                    "if [ ! -s /mnt/pool.img ] && [ \"$entries\" = \"pool.img\" ]; then exit 11; fi; ",
-                    "head -c 8192 /mnt/pool.img"
-                );
-                let out = self.run_volume_probe(&ctx.cli_image, docker_volume, true, SCRIPT)?;
-                match out.status.code() {
-                    Some(10) => Ok(VolumeInitState::Empty),
-                    Some(11) => Ok(VolumeInitState::EmptyStorageStub),
-                    Some(12) => Ok(VolumeInitState::PartialOrCorrupt(format!(
-                        "volume `{docker_volume}` is non-empty and does not contain a valid pool.img"
-                    ))),
-                    Some(0) => {
-                        if out.stdout.len() < 2 * PAGE_BYTES {
-                            return Ok(VolumeInitState::PartialOrCorrupt(format!(
-                                "volume `{docker_volume}` pool.img is truncated ({} bytes < {})",
-                                out.stdout.len(),
-                                2 * PAGE_BYTES,
-                            )));
-                        }
-                        match (
-                            BlockSuperblock::decode(&out.stdout[..PAGE_BYTES]),
-                            BlockSuperblock::decode(&out.stdout[PAGE_BYTES..2 * PAGE_BYTES]),
-                        ) {
-                            (Ok(_), _) | (_, Ok(_)) => {
-                                Ok(VolumeInitState::Initialized { ca_pin: None })
-                            }
-                            (Err(err), Err(_)) => Ok(VolumeInitState::PartialOrCorrupt(format!(
-                                "volume `{docker_volume}` pool.img superblock failed validation: {err}"
-                            ))),
-                        }
-                    }
-                    _ => Err(Error::backend_message(format!(
-                        "failed to inspect storage volume `{docker_volume}`: {}",
-                        summarize_failure(&out)
-                    ))),
-                }
-            }
-            InitTargetKind::Controller => {
-                let script = format!(
-                    "set -eu; \
-                     entries=$(ls -A /mnt); \
-                     if [ -z \"$entries\" ]; then exit 10; fi; \
-                     if [ ! -s /mnt/pki/ca-seed.json ] || [ ! -L /mnt/pki/current ]; then exit 12; fi; \
-                     target=$(readlink /mnt/pki/current); \
-                     dir=\"/mnt/pki/$target\"; \
-                     if [ ! -f \"$dir/ca.crt\" ] || [ ! -f \"$dir/tls.crt\" ] || [ ! -f \"$dir/tls.key\" ]; then exit 12; fi; \
-                     printf '%s\\n%s\\n' \"$target\" '{PKI_PROBE_SEP}'; \
-                     cat \"$dir/ca.crt\"; \
-                     printf '\\n%s\\n' '{PKI_PROBE_SEP}'; \
-                     cat \"$dir/tls.crt\"; \
-                     printf '\\n%s\\n' '{PKI_PROBE_SEP}'; \
-                     cat \"$dir/tls.key\""
-                );
-                let out =
-                    self.run_volume_probe(&ctx.controller_image, docker_volume, true, &script)?;
-                match out.status.code() {
-                    Some(10) => Ok(VolumeInitState::Empty),
-                    Some(12) => Ok(VolumeInitState::PartialOrCorrupt(format!(
-                        "controller volume `{docker_volume}` has incomplete PKI or ca-seed.json"
-                    ))),
-                    Some(0) => {
-                        let stdout =
-                            Zeroizing::new(String::from_utf8_lossy(&out.stdout).into_owned());
-                        let Some(bundle) = parse_pki_bundle_probe_output(&stdout) else {
-                            return Ok(VolumeInitState::PartialOrCorrupt(format!(
-                                "controller volume `{docker_volume}` has malformed committed PKI generation"
-                            )));
-                        };
-                        if pki::tls::client(&bundle.ca_pem, &bundle.cert_pem, &bundle.key_pem)
-                            .is_err()
-                        {
-                            return Ok(VolumeInitState::PartialOrCorrupt(format!(
-                                "controller volume `{docker_volume}` committed PKI failed TLS validation"
-                            )));
-                        }
-                        let Ok(ca_pin) = cert_pem_sha256_pin(&bundle.ca_pem) else {
-                            return Ok(VolumeInitState::PartialOrCorrupt(format!(
-                                "controller volume `{docker_volume}` ca.crt PEM is invalid"
-                            )));
-                        };
-                        Ok(VolumeInitState::Initialized {
-                            ca_pin: Some(ca_pin),
-                        })
-                    }
-                    _ => Err(Error::backend_message(format!(
-                        "failed to inspect controller volume `{docker_volume}`: {}",
-                        summarize_failure(&out)
-                    ))),
-                }
-            }
+        let probe_kind = match kind {
+            InitTargetKind::Storage => "storage",
+            InitTargetKind::Controller => "controller",
+        };
+        let out = self.run_internal_probe(&ctx.cli_image, docker_volume, &[probe_kind, "/mnt"])?;
+        if !out.status.success() {
+            return Err(Error::backend_message(format!(
+                "failed to inspect {probe_kind} volume `{docker_volume}`: {}",
+                summarize_failure(&out)
+            )));
         }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        parse_volume_probe_report(&stdout)
     }
 
     fn remove_empty_storage_stub(&self, ctx: &ComposeContext, docker_volume: &str) -> Result<()> {
         const SCRIPT: &str = "set -eu; if [ -f /mnt/pool.img ] && [ ! -L /mnt/pool.img ] && [ ! -s /mnt/pool.img ]; then rm /mnt/pool.img; fi";
-        let out = self.run_volume_probe(&ctx.cli_image, docker_volume, false, SCRIPT)?;
+        let out = self.run_volume_sh(&ctx.cli_image, docker_volume, false, SCRIPT)?;
         if !out.status.success() {
             return Err(Error::backend_message(format!(
                 "failed to clean zero-byte pool.img stub in `{docker_volume}`: {}",
@@ -424,36 +439,34 @@ impl ComposeRunner for DockerComposeRunner {
         Ok(out.stdout)
     }
 
-    fn read_committed_pki(
+    fn verify_workload_pki(
         &self,
         ctx: &ComposeContext,
         docker_volume: &str,
-    ) -> Result<Option<CommittedPkiBundle>> {
-        let script = format!(
-            "set -eu; \
-             if [ ! -L /mnt/current ]; then exit 10; fi; \
-             target=$(readlink /mnt/current); \
-             dir=\"/mnt/$target\"; \
-             if [ ! -f \"$dir/ca.crt\" ] || [ ! -f \"$dir/tls.crt\" ] || [ ! -f \"$dir/tls.key\" ]; then exit 10; fi; \
-             printf '%s\\n%s\\n' \"$target\" '{PKI_PROBE_SEP}'; \
-             cat \"$dir/ca.crt\"; \
-             printf '\\n%s\\n' '{PKI_PROBE_SEP}'; \
-             cat \"$dir/tls.crt\"; \
-             printf '\\n%s\\n' '{PKI_PROBE_SEP}'; \
-             cat \"$dir/tls.key\""
-        );
-        let out = self.run_volume_probe(&ctx.cli_image, docker_volume, true, &script)?;
-        match out.status.code() {
-            Some(10) => Ok(None),
-            Some(0) => {
-                let stdout = Zeroizing::new(String::from_utf8_lossy(&out.stdout).into_owned());
-                Ok(parse_pki_bundle_probe_output(&stdout))
-            }
-            _ => Err(Error::backend_message(format!(
+        expected_ca_pin: &[u8; 32],
+        expected_role: PeerRole,
+        expected_node_id: &str,
+    ) -> Result<PkiVerification> {
+        let pin_hex = model::hex::encode(expected_ca_pin);
+        let out = self.run_internal_probe(
+            &ctx.cli_image,
+            docker_volume,
+            &[
+                "workload-pki",
+                "/mnt",
+                &pin_hex,
+                expected_role.as_str(),
+                expected_node_id,
+            ],
+        )?;
+        if !out.status.success() {
+            return Err(Error::backend_message(format!(
                 "failed to inspect PKI volume `{docker_volume}`: {}",
                 summarize_failure(&out)
-            ))),
+            )));
         }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        parse_pki_verification_output(&stdout)
     }
 
     fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>> {
