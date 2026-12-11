@@ -9,7 +9,8 @@ use super::{
     denial::DenialEmitter,
     store::{AuthzEpochTracker, AuthzStore},
     types::{
-        AuthzRequest, CapabilityResult, MAX_CAPABILITIES_BATCH, extract_s3_bucket_from_resource,
+        AuthzRequest, CapabilityResult, LazyResourceContext, MAX_CAPABILITIES_BATCH,
+        extract_s3_bucket_from_resource,
     },
 };
 use crate::VerificationFreshness;
@@ -37,13 +38,17 @@ pub type ActiveIssuerCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Optional hook checking whether a credential has been explicitly revoked.
 pub type CredentialRevokedCheck = Arc<dyn Fn(&Principal) -> bool + Send + Sync>;
 
-/// Snapshot of authz epochs and wall-clock timestamp shared between a fast-path `NoTrace`
-/// evaluation and its deny-path `Recorder` re-run.
+/// Snapshot of authz epochs and wall-clock timestamp shared across a single authorization scope.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EvalSnapshot {
     pub(super) policy_epoch: u64,
     pub(super) resource_epoch: u64,
     pub(super) now_ms: u64,
+}
+
+enum PreparedEval {
+    PrePolicyDeny(EvalStage, &'static str, DenyReason),
+    Policy(Arc<EffectiveSet>, Option<LazyResourceContext>, u64),
 }
 
 /// Unified 4-stage IAM authorization evaluator with bounded `EffectiveSet` caching.
@@ -158,24 +163,29 @@ impl Authorizer {
         freshness: VerificationFreshness,
     ) -> Result<Decision> {
         let snapshot = self.eval_snapshot(freshness)?;
-        let decision = self.evaluate_inner(principal, req, freshness, snapshot, &mut NoTrace)?;
-        match decision {
-            Decision::Allow => Ok(Decision::Allow),
-            Decision::Deny(mut reason) => {
+        let (mut reason, trace) = match self.prepare_stage4(principal, req, freshness, snapshot)? {
+            PreparedEval::PrePolicyDeny(stage, detail, reason) => {
                 let mut tracer = Recorder::new();
-                let traced =
-                    self.evaluate_inner(principal, req, freshness, snapshot, &mut tracer)?;
-                let trace_decision = if traced.is_allow() {
-                    Decision::Deny(DenyReason::new(reason.kind))
-                } else {
-                    traced
-                };
-                reason = reason.with_trace(tracer.into_eval_trace(trace_decision));
-                self.denials
-                    .emit(principal, req.action, req.resource, &reason);
-                Ok(Decision::Deny(reason))
+                tracer.record_stage(stage, StageOutcome::Denied, detail);
+                let trace = tracer.into_eval_trace(Decision::Deny(DenyReason::new(reason.kind)));
+                (reason, trace)
             }
-        }
+            PreparedEval::Policy(effective, lazy, now_secs) => {
+                let ctx = build_request_context(principal, req, now_secs, lazy.as_ref());
+                match evaluate(&effective, &ctx, &mut NoTrace) {
+                    Decision::Allow => return Ok(Decision::Allow),
+                    Decision::Deny(reason) => {
+                        let mut tracer = Recorder::new();
+                        let traced = evaluate(&effective, &ctx, &mut tracer);
+                        (reason, tracer.into_eval_trace(traced))
+                    }
+                }
+            }
+        };
+        reason = reason.with_trace(trace);
+        self.denials
+            .emit(principal, req.action, req.resource, &reason);
+        Ok(Decision::Deny(reason))
     }
 
     /// Execute the 4-stage pipeline with bounded [`Recorder`] trace (`<= 2_000` statement entries).
@@ -249,14 +259,16 @@ impl Authorizer {
         })
     }
 
-    pub(super) fn evaluate_inner<T: Tracer>(
+    /// Run Stages 1-3 (`Credential`, `Quarantine`, `Staleness`) and, if all pass, load the
+    /// Stage 4 `EffectiveSet` and lazy resource context once so a deny-path `Recorder` re-run
+    /// reuses the exact same policy set and external context without duplicate loader/store calls.
+    fn prepare_stage4(
         &self,
         principal: &Principal,
         req: &AuthzRequest<'_>,
         freshness: VerificationFreshness,
         snapshot: EvalSnapshot,
-        tracer: &mut T,
-    ) -> Result<Decision> {
+    ) -> Result<PreparedEval> {
         // Keep the structured AuthzRequest ID separate from the ambient log span: both
         // are useful when diagnosing correlation across asynchronous gateway boundaries.
         if let Some(id) = req.request_id {
@@ -275,33 +287,30 @@ impl Authorizer {
 
         // Stage 1: Credential validity, revocation epoch, issuer status, SCIM active kill-switch.
         if let Some(reason) = self.check_credential_stage(principal, now_secs) {
-            tracer.record_stage(
+            return Ok(PreparedEval::PrePolicyDeny(
                 EvalStage::Credential,
-                StageOutcome::Denied,
                 "denied at stage Credential",
-            );
-            return Ok(Decision::Deny(reason));
+                reason,
+            ));
         }
 
         // Stage 2: Ransomware-shield Quarantine (local wait-free on CachedDataPlane;
         // `consistent_read: true` against `_gamja.shield.quarantine` on LiveControlPlane).
         if self.check_quarantine_stage(principal, req.action, freshness, now_secs)? {
-            tracer.record_stage(
+            return Ok(PreparedEval::PrePolicyDeny(
                 EvalStage::Quarantine,
-                StageOutcome::Denied,
                 "denied at stage Quarantine",
-            );
-            return Ok(Decision::Deny(DenyReason::QUARANTINE));
+                DenyReason::QUARANTINE,
+            ));
         }
 
         // Stage 3: Security sync staleness (> 120s default).
         if self.check_staleness_stage(now_ms) {
-            tracer.record_stage(
+            return Ok(PreparedEval::PrePolicyDeny(
                 EvalStage::Staleness,
-                StageOutcome::Denied,
                 "denied at stage Staleness",
-            );
-            return Ok(Decision::Deny(DenyReason::STALENESS));
+                DenyReason::STALENESS,
+            ));
         }
 
         // Stage 4: Policy evaluation (cached EffectiveSet on CachedDataPlane; live store read on
@@ -329,9 +338,27 @@ impl Authorizer {
         } else {
             None
         };
+        Ok(PreparedEval::Policy(effective, lazy, now_secs))
+    }
 
-        let ctx = build_request_context(principal, req, now_secs, lazy.as_ref());
-        Ok(evaluate(&effective, &ctx, tracer))
+    pub(super) fn evaluate_inner<T: Tracer>(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+        freshness: VerificationFreshness,
+        snapshot: EvalSnapshot,
+        tracer: &mut T,
+    ) -> Result<Decision> {
+        match self.prepare_stage4(principal, req, freshness, snapshot)? {
+            PreparedEval::PrePolicyDeny(stage, detail, reason) => {
+                tracer.record_stage(stage, StageOutcome::Denied, detail);
+                Ok(Decision::Deny(reason))
+            }
+            PreparedEval::Policy(effective, lazy, now_secs) => {
+                let ctx = build_request_context(principal, req, now_secs, lazy.as_ref());
+                Ok(evaluate(&effective, &ctx, tracer))
+            }
+        }
     }
 
     /// True when `principal` is allowed `action` across the entire `wildcard_arn` subtree

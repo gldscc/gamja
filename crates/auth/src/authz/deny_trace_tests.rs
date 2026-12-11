@@ -163,7 +163,7 @@ fn authorize_traces_only_on_deny_and_reports_condition_explicit_and_implicit_den
         .with_clock(clock.clone());
     let principal = role_principal("acme", "reader", BTreeMap::new())?;
 
-    // 1. Allow path: runs evaluate_inner ONCE (NoTrace), attaches NO trace.
+    // 1. Allow path: evaluates ONCE (NoTrace), attaches NO trace.
     let allow_loads = AtomicUsize::new(0);
     let allow_loader = |_: &ContextNeeds| -> Result<LazyResourceContext> {
         allow_loads.fetch_add(1, Ordering::AcqRel);
@@ -183,7 +183,7 @@ fn authorize_traces_only_on_deny_and_reports_condition_explicit_and_implicit_den
         "allow path must not re-run evaluator"
     );
 
-    // 2. Condition failure deny path: re-runs with Recorder and names statement, key, expected, actual.
+    // 2. Condition failure deny path: reuses prepared context for Recorder and names statement, key, expected, actual.
     let deny_loads = AtomicUsize::new(0);
     let deny_loader = |_: &ContextNeeds| -> Result<LazyResourceContext> {
         deny_loads.fetch_add(1, Ordering::AcqRel);
@@ -198,8 +198,8 @@ fn authorize_traces_only_on_deny_and_reports_condition_explicit_and_implicit_den
     assert_eq!(cond_deny.deny_kind(), Some(DenyKind::ImplicitDeny));
     assert_eq!(
         deny_loads.load(Ordering::Acquire),
-        2,
-        "deny path must run NoTrace then Recorder"
+        1,
+        "deny path must reuse prepared lazy context without invoking tag_loader twice"
     );
     let cond_trace = cond_deny.trace().expect("deny path must attach EvalTrace");
     assert_eq!(cond_trace.deciding_stage, EvalStage::FinalDecision);
