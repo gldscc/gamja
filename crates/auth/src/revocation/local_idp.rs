@@ -1,19 +1,19 @@
-//! Durable local IdP issuer registry and hard-cut invalidation of pre-change tenant-less
-//! local IdP user sessions.
+//! Durable local IdP issuer registry and hard-cut invalidation of ambiguous legacy local IdP
+//! identities.
 //!
 //! Pre-hard-cut local IdP STS sessions did not carry `identity.tenant`, preventing tenant-scoped
 //! suspension scans and non-root directory status gates from matching them. Registering a local
 //! IdP issuer durably persists it in `_gamja.auth.sessions` (`auth/local_idp_issuers`) so every
-//! node (including read-only stateless gateways) immediately rejects unscoped local IdP user
-//! sessions fail-closed, and runs an idempotent, crash-resumable CAS scan that marks pre-change
-//! unscoped local IdP user sessions `revoked = true` without touching tenant-scoped sessions,
-//! M2M client-credentials sessions, external OIDC issuers, or service identities.
+//! node (including read-only stateless gateways) immediately rejects ambiguous local IdP sessions,
+//! and runs an idempotent, crash-resumable CAS scan that marks them `revoked = true` without
+//! touching unambiguous tenant-scoped users, explicitly verified M2M clients, external OIDC
+//! issuers, or service identities.
 
 use super::{LocalInvalidation, append_epoch_bump};
 use crate::{
     Authority,
     cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
-    identity::{Identity, IdentityProvider},
+    identity::Identity,
     records,
     sts::{CREDENTIAL_PREFIX, Issued},
     table_store::{AuthRecordMutation, AuthTable, RecordCondition},
@@ -70,30 +70,24 @@ impl Authority {
         Ok(())
     }
 
-    /// True iff `identity` is a pre-change tenant-less local IdP user identity (not an M2M
-    /// `client_credentials` client) whose issuer is registered as a local IdP issuer.
-    pub(crate) fn is_unscoped_local_idp_user(&self, identity: &Identity) -> bool {
-        if identity.provider != IdentityProvider::Oidc
-            || identity.tenant.is_some()
-            || identity.is_local_idp_client()
-        {
+    /// True iff a registered local IdP identity lacks a verified user scope or collides with
+    /// the client namespace without an explicit verified client discriminator.
+    pub(crate) fn is_ambiguous_local_idp_identity(&self, identity: &Identity) -> bool {
+        if !identity.is_ambiguous_local_idp_identity() {
             return false;
         }
         let norm = identity.issuer.trim().trim_end_matches('/');
         !norm.is_empty() && self.trusted_local_issuers.read().contains(norm)
     }
 
-    /// Live `consistent_read: true` check for whether `identity` is a pre-change tenant-less
-    /// local IdP user identity, refreshing from `auth/local_idp_issuers` so stateless gateways
+    /// Live `consistent_read: true` check for ambiguous legacy local IdP identities,
+    /// refreshing from `auth/local_idp_issuers` so stateless gateways
     /// never miss a newly activated local IdP issuer even before background epoch sync.
-    pub(crate) async fn is_unscoped_local_idp_user_live(
+    pub(crate) async fn is_ambiguous_local_idp_identity_live(
         &self,
         identity: &Identity,
     ) -> Result<bool> {
-        if identity.provider != IdentityProvider::Oidc
-            || identity.tenant.is_some()
-            || identity.is_local_idp_client()
-        {
+        if !identity.is_ambiguous_local_idp_identity() {
             return Ok(false);
         }
         let norm = identity.issuer.trim().trim_end_matches('/');
@@ -119,14 +113,13 @@ impl Authority {
     }
 
     /// Durably register `issuer` as a local IdP issuer in `_gamja.auth.sessions` and complete
-    /// the crash-resumable hard-cut invalidation of any pre-change unscoped local IdP user STS
-    /// sessions (`identity.tenant.is_none()` and not an M2M client).
+    /// the crash-resumable hard-cut invalidation of ambiguous legacy local IdP STS sessions.
     ///
     /// Safe and idempotent on restart:
     /// 1. Persists `issuer` into `auth/local_idp_issuers` first (+ bumps revocation epoch) so
     ///    all gateways immediately enforce the fail-closed unscoped-session gate even on crash.
-    /// 2. Marks any pre-change unscoped local IdP user STS sessions `revoked = true` without
-    ///    affecting tenant-scoped sessions (`tenant.is_some()`), M2M clients, external issuers,
+    /// 2. Marks ambiguous legacy local IdP STS sessions `revoked = true`, without affecting
+    ///    unambiguous tenant-scoped users, explicitly verified M2M clients, external issuers,
     ///    or `Local` service identities.
     /// 3. Records `issuer` in `migrated_issuers` once the scan finishes.
     pub fn activate_local_idp_issuer(&self, issuer: &str) -> Result<usize> {
@@ -179,7 +172,7 @@ impl Authority {
             return Ok(0);
         }
 
-        let revoked = self.revoke_unscoped_local_idp_sessions(norm)?;
+        let revoked = self.revoke_ambiguous_local_idp_sessions(norm)?;
 
         cas_mutate(
             &self.records,
@@ -213,10 +206,10 @@ impl Authority {
         Ok(revoked)
     }
 
-    /// Synchronously revoke all pre-change unscoped (`identity.tenant.is_none()`) local IdP user
-    /// STS sessions minted by `issuer`, leaving tenant-scoped sessions (`tenant.is_some()`),
-    /// M2M client-credentials sessions, external issuers, and `Local` service identities intact.
-    pub fn revoke_unscoped_local_idp_sessions(&self, issuer: &str) -> Result<usize> {
+    /// Revoke ambiguous legacy local IdP STS sessions minted by `issuer`, leaving
+    /// unambiguous scoped users, explicitly verified M2M clients, external issuers, and
+    /// `Local` service identities intact.
+    pub fn revoke_ambiguous_local_idp_sessions(&self, issuer: &str) -> Result<usize> {
         let expected_issuer = issuer.trim().trim_end_matches('/');
         if expected_issuer.is_empty() {
             return Err(Error::InvalidArgument(
@@ -241,18 +234,16 @@ impl Authority {
                 let bumped = cas_mutate(
                     &self.records,
                     DEFAULT_CAS_RETRIES,
-                    "unscoped local IdP STS revocation CAS contention",
+                    "ambiguous local IdP STS revocation CAS contention",
                     || {
                         let Some(raw) = self.records.load(&key)? else {
                             return Ok(CasStep::Done(None));
                         };
                         let mut issued: Issued = records::decode(&raw)?;
-                        let is_unscoped_legacy_user = issued.identity.provider
-                            == IdentityProvider::Oidc
-                            && issued.identity.issuer.trim_end_matches('/') == expected_issuer
-                            && issued.identity.tenant.is_none()
-                            && !issued.identity.is_local_idp_client();
-                        if issued.revoked || !is_unscoped_legacy_user {
+                        let is_ambiguous_legacy_identity =
+                            issued.identity.is_ambiguous_local_idp_identity()
+                                && issued.identity.issuer.trim_end_matches('/') == expected_issuer;
+                        if issued.revoked || !is_ambiguous_legacy_identity {
                             return Ok(CasStep::Done(None));
                         }
                         issued.normalize_loaded_role()?;

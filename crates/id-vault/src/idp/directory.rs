@@ -15,8 +15,8 @@ use crate::{
 use auth::Authority;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::table::{
-    AttributeValue, ConditionExpr, MAX_PLATFORM_ITEM_BYTES, PutItemReq, ReturnValues,
-    TransactWriteAction, TransactWriteReq,
+    AttributeValue, MAX_PLATFORM_ITEM_BYTES, PutItemReq, ReturnValues, TransactWriteAction,
+    TransactWriteReq,
 };
 use model::{
     Error, Result,
@@ -170,9 +170,9 @@ impl DirectoryService {
     fn put_user_transact(
         &self,
         user: &UserRecord,
-        prev: Option<&UserRecord>,
-        condition: Option<ConditionExpr>,
+        prev: Option<(&UserRecord, &str)>,
     ) -> Result<()> {
+        let condition = Some(auth::scim::user_row_condition(prev.map(|(_, raw)| raw)));
         validate_principal_tags(&user.principal_tags)?;
         self.ensure_lookup_index_ready()?;
         let tid = self.store.ids.idp_directory;
@@ -185,10 +185,6 @@ impl DirectoryService {
             if let Some(email_pk) = gsi_email {
                 item.insert("gsi_email_pk".to_owned(), AttributeValue::S(email_pk));
             }
-            item.insert(
-                "updated_at_ms".to_owned(),
-                AttributeValue::N(user.updated_at_ms.to_string()),
-            );
         })?;
         let check_req = PutItemReq {
             table_id: tid,
@@ -199,7 +195,7 @@ impl DirectoryService {
         check_req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
 
         let old_pks = prev
-            .map(|p| {
+            .map(|(p, _)| {
                 auth::scim::scim_lookup_pks_for(
                     &p.tenant,
                     &p.user_id,
@@ -236,18 +232,16 @@ impl DirectoryService {
         Ok(())
     }
 
-    pub fn put_user_if_absent(&self, user: &UserRecord) -> Result<()> {
-        let cond = ConditionExpr {
-            expression: "attribute_not_exists(pk)".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::new(),
-        };
-        self.put_user_transact(user, None, Some(cond))
-    }
-
-    pub fn put_user(&self, user: &UserRecord) -> Result<()> {
-        let prev = self.get_user(&user.tenant, &user.user_id)?;
-        self.put_user_transact(user, prev.as_ref(), None)
+    fn put_user_if_absent(&self, user: &UserRecord) -> Result<()> {
+        if user
+            .user_id
+            .starts_with(auth::identity::LOCAL_IDP_CLIENT_SUBJECT_PREFIX)
+        {
+            return Err(Error::InvalidArgument(
+                "reserved local IdP client subject namespace".into(),
+            ));
+        }
+        self.put_user_transact(user, None)
     }
 
     pub fn get_user(&self, tenant: &str, user_id: &str) -> Result<Option<UserRecord>> {
@@ -294,8 +288,7 @@ impl DirectoryService {
         Ok(())
     }
 
-    /// Atomically read-modify-write a `UserRecord` using optimistic CAS on `updated_at_ms`
-    /// (with legacy fallback on `attribute_not_exists(updated_at_ms) AND payload = :prev_payload`).
+    /// Atomically read-modify-write a user against the exact previous payload shared with SCIM.
     pub fn update_user_cas<F>(&self, tenant: &str, user_id: &str, mut f: F) -> Result<UserRecord>
     where
         F: FnMut(&mut UserRecord) -> Result<()>,
@@ -307,10 +300,22 @@ impl DirectoryService {
                 .get_json_with_raw(self.store.ids.idp_directory, &pk, SK_META)?
                 .ok_or(Error::NotFound)?;
             let prev_snapshot = user.clone();
-            let prev_updated = user.updated_at_ms;
             f(&mut user)?;
-            user.updated_at_ms = now_ms().max(prev_updated.saturating_add(1));
-            match self.put_user_cas(&user, &prev_snapshot, prev_updated, &raw_prev) {
+            if user.tenant != prev_snapshot.tenant || user.user_id != prev_snapshot.user_id {
+                return Err(Error::InvalidArgument("user identity is immutable".into()));
+            }
+            user.revocation_gen = auth::scim::next_user_revocation_gen(
+                prev_snapshot.revocation_gen,
+                prev_snapshot.status == UserStatus::Active,
+                user.status == UserStatus::Active,
+            )?;
+            user.updated_at_ms = now_ms().max(
+                prev_snapshot
+                    .updated_at_ms
+                    .checked_add(1)
+                    .ok_or_else(|| Error::Corruption("user row version exhausted".into()))?,
+            );
+            match self.put_user_transact(&user, Some((&prev_snapshot, &raw_prev))) {
                 Ok(()) => return Ok(user),
                 Err(Error::Conflict(_)) => continue,
                 Err(e) => return Err(e),
@@ -319,33 +324,7 @@ impl DirectoryService {
         Err(Error::Conflict("concurrent user update conflict".into()))
     }
 
-    fn put_user_cas(
-        &self,
-        user: &UserRecord,
-        prev: &UserRecord,
-        prev_updated: u64,
-        prev_payload: &str,
-    ) -> Result<()> {
-        let mut expr_attr_values = BTreeMap::new();
-        expr_attr_values.insert(
-            ":prev".to_owned(),
-            AttributeValue::N(prev_updated.to_string()),
-        );
-        expr_attr_values.insert(
-            ":prev_payload".to_owned(),
-            AttributeValue::S(prev_payload.to_owned()),
-        );
-        let cond = ConditionExpr {
-            expression: "attribute_exists(pk) AND (updated_at_ms = :prev OR (attribute_not_exists(updated_at_ms) AND payload = :prev_payload))".to_owned(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values,
-        };
-        self.put_user_transact(user, Some(prev), Some(cond))
-    }
-
-    /// Conditionally advance a passkey's signature counter using optimistic concurrency
-    /// on `updated_at_ms` (and legacy payload fallback) so concurrent assertion replays
-    /// cannot regress `sign_count`.
+    /// Conditionally advance a passkey's signature counter using the shared user row CAS.
     pub fn advance_passkey_sign_count(
         &self,
         tenant: &str,
@@ -381,9 +360,6 @@ impl DirectoryService {
     ) -> Result<UserRecord> {
         let updated = self.update_user_cas(tenant, user_id, |user| {
             user.status = status;
-            if status == UserStatus::Suspended {
-                user.revocation_gen = user.revocation_gen.saturating_add(1);
-            }
             Ok(())
         })?;
         if status == UserStatus::Suspended || updated.revocation_gen > 0 {

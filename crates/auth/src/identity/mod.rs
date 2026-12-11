@@ -29,6 +29,14 @@ impl IdentityProvider {
     }
 }
 
+/// Identity kind set only from verified local IdP token purpose, never from a subject prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalIdpIdentityKind {
+    User,
+    Client,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
@@ -38,6 +46,8 @@ pub struct Identity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
     pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_idp_kind: Option<LocalIdpIdentityKind>,
     #[serde(default)]
     pub email: Option<String>,
     #[serde(default)]
@@ -59,11 +69,26 @@ pub struct Identity {
 }
 impl Identity {
     pub fn is_local_idp_client(&self) -> bool {
-        self.subject.starts_with(LOCAL_IDP_CLIENT_SUBJECT_PREFIX)
+        self.local_idp_kind == Some(LocalIdpIdentityKind::Client)
+    }
+
+    /// Historical local IdP identities with no verified user scope or a colliding
+    /// client namespace cannot be distinguished safely from M2M identities.
+    pub(crate) fn is_ambiguous_local_idp_identity(&self) -> bool {
+        self.provider == IdentityProvider::Oidc
+            && !self.is_local_idp_client()
+            && (self.tenant.is_none() || self.subject.starts_with(LOCAL_IDP_CLIENT_SUBJECT_PREFIX))
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.issuer.is_empty()
+        let reserved_subject = self.subject.starts_with(LOCAL_IDP_CLIENT_SUBJECT_PREFIX);
+        if self.local_idp_kind.is_some_and(|kind| {
+            self.provider != IdentityProvider::Oidc
+                || match kind {
+                    LocalIdpIdentityKind::User => self.tenant.is_none() || reserved_subject,
+                    LocalIdpIdentityKind::Client => self.tenant.is_some() || !reserved_subject,
+                }
+        }) || self.issuer.is_empty()
             || self.issuer.len() > 2048
             || self
                 .tenant

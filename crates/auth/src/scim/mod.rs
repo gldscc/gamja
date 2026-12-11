@@ -15,7 +15,8 @@ pub(crate) use cache::ScimDirectoryCache;
 pub(crate) use directory::matches_scim_user;
 pub(crate) use idp_store::IdpDirectoryStore;
 pub use idp_store::{
-    append_scim_lookup_actions, ensure_scim_lookup_index_ready, scim_lookup_pks_for,
+    append_scim_lookup_actions, ensure_scim_lookup_index_ready, next_user_revocation_gen,
+    scim_lookup_pks_for, user_row_condition,
 };
 pub use types::{
     DirectorySnapshot, ScimConfig, ScimEnrichment, ScimGroupMember, ScimGroupRecord,

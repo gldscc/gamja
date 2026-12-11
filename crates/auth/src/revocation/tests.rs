@@ -251,13 +251,34 @@ async fn multi_instance_scim_sa_and_sts_revocation_propagates_via_epoch() -> Res
     assert!(gateway.sync_revocation_epoch()?);
     assert!(gateway.signing_session(&sa2.access_key).await?.is_none());
 
-    // 5. Warm Gateway cache for STS session, then revoke via Console STS revoke().
-    assert!(gateway.signing_session(&sts_ak).await?.is_some());
+    // 5. A suspension permanently invalidates the old STS generation, even after
+    // reactivation. Issue and warm a fresh session, then test explicit revocation.
+    assert!(gateway.signing_session(&sts_ak).await?.is_none());
+    let (identity, token_exp) = console
+        .verify_external_workload_token(&idp.sign_jwt("alice", &["devs"]))
+        .await?;
+    let fresh_sts_ak = console
+        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+            identity,
+            token_exp,
+            email_verified: None,
+            role_arn: ROLE,
+            session_name: "sess-alice-reactivated",
+            duration_seconds: Some(900),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
+        .await?
+        .credentials
+        .access_key_id;
+    assert!(gateway.signing_session(&fresh_sts_ak).await?.is_some());
     console
-        .revoke(&admin.cookie, &admin.csrf_token, &sts_ak)
+        .revoke(&admin.cookie, &admin.csrf_token, &fresh_sts_ak)
         .await?;
     assert!(gateway.sync_revocation_epoch()?);
-    assert!(gateway.signing_session(&sts_ak).await?.is_none());
+    assert!(gateway.signing_session(&fresh_sts_ak).await?.is_none());
 
     // 6. SCIM user deletion and SCIM group deletion both bump the revocation epoch.
     let (identity, token_exp) = console
@@ -469,6 +490,7 @@ struct ToggleFailTable {
     inner: MemTable,
     fail_reads: std::sync::atomic::AtomicBool,
     fail_table_reads: parking_lot::Mutex<Option<TableId>>,
+    fail_registry_reads: std::sync::atomic::AtomicBool,
     fail_delete_transact: std::sync::atomic::AtomicBool,
     non_consistent_or_gsi_queries: AtomicUsize,
 }
@@ -479,6 +501,7 @@ impl ToggleFailTable {
             inner: MemTable::new(),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
             fail_table_reads: parking_lot::Mutex::new(None),
+            fail_registry_reads: std::sync::atomic::AtomicBool::new(false),
             fail_delete_transact: std::sync::atomic::AtomicBool::new(false),
             non_consistent_or_gsi_queries: AtomicUsize::new(0),
         }
@@ -515,7 +538,11 @@ impl TablePort for ToggleFailTable {
         self.inner.put_item(req)
     }
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        if self.should_fail_read(req.table_id) {
+        if self.should_fail_read(req.table_id)
+            || (self.fail_registry_reads.load(Ordering::Acquire)
+                && req.key.pk == KeyScalar::String("meta".into())
+                && req.key.sk == Some(KeyScalar::String("local_idp_issuers".into())))
+        {
             return Err(Error::backend_message("injected live read outage"));
         }
         if !req.consistent_read {
@@ -1043,7 +1070,7 @@ async fn live_scim_directory_check_is_strongly_consistent_and_fails_closed_indep
         .get_user(&scim_user_id)?
         .expect("scim user");
     rec.active = false;
-    console.idp_directory.update_user(&rec, rev.as_deref())?;
+    console.idp_directory.update_user(&rec, &rev)?;
 
     raw.reset_query_audit();
     assert!(
@@ -1663,9 +1690,7 @@ async fn live_scim_directory_lookup_enforces_completeness_backfill_and_repair() 
         .get_user("u-legacy-1")?
         .expect("legacy user");
     rec.active = false;
-    upgraded_console
-        .idp_directory
-        .update_user(&rec, rev.as_deref())?;
+    upgraded_console.idp_directory.update_user(&rec, &rev)?;
 
     raw.reset_query_audit();
     assert!(
@@ -1676,5 +1701,44 @@ async fn live_scim_directory_lookup_enforces_completeness_backfill_and_repair() 
         "updating a user with unchanged lookup keys must repair missing lookup index rows"
     );
     assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_sync_retries_registry_failure_at_the_same_epoch() -> Result<()> {
+    let table = Arc::new(ToggleFailTable::new());
+    let client = PlatformTableClient::from_unified(Arc::clone(&table));
+    let idp = MockOidcIdp::start().await;
+    let writer = build_authority(client.clone(), &idp).await;
+    let reader = build_authority(client, &idp).await;
+    let previous = reader.local_revocation_epoch();
+    let cache_epoch = reader.sts_cache.epoch();
+
+    let issuer = "https://local-idp.example.test";
+    writer.activate_local_idp_issuer(issuer)?;
+    let committed = writer.local_revocation_epoch();
+    assert!(committed > previous);
+
+    table.fail_registry_reads.store(true, Ordering::Release);
+    assert!(reader.sync_revocation_epoch().is_err());
+    assert_eq!(reader.local_revocation_epoch(), committed);
+    assert_eq!(
+        reader.applied_revocation_epoch.load(Ordering::Acquire),
+        previous
+    );
+    assert_eq!(reader.sts_cache.epoch(), cache_epoch);
+    assert!(!reader.trusted_local_issuers.read().contains(issuer));
+    assert!(reader.sync_revocation_epoch().is_err());
+
+    table.fail_registry_reads.store(false, Ordering::Release);
+    assert_eq!(load_remote_epoch(&reader.records)?, committed);
+    assert!(reader.sync_revocation_epoch()?);
+    assert_eq!(
+        reader.applied_revocation_epoch.load(Ordering::Acquire),
+        committed
+    );
+    assert!(reader.trusted_local_issuers.read().contains(issuer));
+    assert!(reader.sts_cache.epoch() > cache_epoch);
+    assert!(!reader.sync_revocation_epoch()?);
     Ok(())
 }

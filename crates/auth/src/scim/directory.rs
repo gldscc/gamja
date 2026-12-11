@@ -10,9 +10,10 @@ use model::{Error, Result};
 use std::sync::Arc;
 
 pub(crate) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> bool {
-    user.external_id.as_deref() == Some(identity.subject.as_str())
-        || user.user_name == identity.subject
-        || (identity.email.is_some() && user.email == identity.email)
+    !identity.is_local_idp_client()
+        && (user.external_id.as_deref() == Some(identity.subject.as_str())
+            || user.user_name == identity.subject
+            || (identity.email.is_some() && user.email == identity.email))
 }
 
 impl Authority {
@@ -73,6 +74,9 @@ impl Authority {
         &self,
         identity: &Identity,
     ) -> Result<Option<ScimEnrichment>> {
+        if identity.is_local_idp_client() {
+            return Ok(None);
+        }
         if identity.tenant.is_some() {
             return self.scim_enrichment_live(identity).await;
         }
@@ -92,6 +96,9 @@ impl Authority {
         &self,
         identity: &Identity,
     ) -> Result<Option<ScimEnrichment>> {
+        if identity.is_local_idp_client() {
+            return Ok(None);
+        }
         let store = Arc::clone(&self.idp_directory);
         let identity_owned = identity.clone();
         tokio::task::spawn_blocking(move || store.lookup_user_live(&identity_owned))
@@ -178,7 +185,7 @@ impl Authority {
             let (mut record, rev) = store.get_user(&id_owned)?.ok_or(Error::NotFound)?;
             record.active = active;
             record.updated_at = updated_at;
-            store.update_user(&record, rev.as_deref())
+            store.update_user(&record, &rev)
         })
         .await
         .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;

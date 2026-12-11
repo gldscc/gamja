@@ -357,7 +357,7 @@ impl Authority {
                 session_policy_json: validated.policy_json.map(str::to_owned),
                 chain_depth: next_depth,
                 revocation_epoch: None,
-                user_revocation_gen: None,
+                user_revocation_gen: caller.payload.user_revocation_gen,
                 email_verified: caller.email_verified(),
             })
             .await?;
@@ -1117,7 +1117,7 @@ mod tests {
             secret_key: contracts::SecretString::new(ssk), session_token: None, expires_at: None, principal: format!("static:{sak}"),
             payload: Arc::new(crate::sts::SigningSessionPayload {
                 inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#.into()),
-                session_policy_json: None, identity: None, authz_principal: None, chain_depth: 0, role_arn: String::new(),
+                session_policy_json: None, identity: None, authz_principal: None, user_revocation_gen: None, chain_depth: 0, role_arn: String::new(),
                 wire_caller_arn: None, account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None,
             }),
             cached_at: Instant::now(),

@@ -986,9 +986,9 @@ mod round2_tests {
                 namespace: "123456789012".into(),
                 name: "carol-role".into(),
                 description: None,
-                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":["sts:AssumeRoleWithWebIdentity","sts:AssumeRole"]}]}"#.into(),
                 attached_policies: vec![],
-                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#.into()),
+                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","sts:AssumeRole"],"Resource":"*"}]}"#.into()),
                 permission_boundary: None,
                 max_session_secs: 3600,
                 allow_console_admin: false,
@@ -1005,12 +1005,23 @@ mod round2_tests {
         let ak_existing =
             exchange_web_identity_for_access_key(svc, role_arn, "carol-existing", &tok_1).await?;
 
+        // Retain the actual authenticated parent signing session, including its cached generation.
+        let _ = svc
+            .authority
+            .signing_session(&ak_existing)
+            .await?
+            .expect("warm parent");
+        let old_parent = svc
+            .authority
+            .signing_session(&ak_existing)
+            .await?
+            .expect("cached parent");
+
         // Simulate partial suspension: user status AND durable per-user revocation_gen are
         // committed in `_gamja.idp.directory` BEFORE the multi-row credential revocation
         // completes (e.g. crash between update_user_cas and revoke_stale_sts_sessions_for_user).
         svc.dir.update_user_cas("acme", "carol", |u| {
             u.status = crate::idp::types::UserStatus::Suspended;
-            u.revocation_gen = u.revocation_gen.saturating_add(1);
             Ok(())
         })?;
 
@@ -1061,6 +1072,25 @@ mod round2_tests {
                 .await?
                 .is_none(),
             "reactivation must keep pre-suspension credentials permanently revoked on CachedDataPlane"
+        );
+        let chain_request = || auth::sts::assume::AssumeRoleRequest {
+            role_arn,
+            role_session_name: "carol-chained",
+            duration_seconds: Some(900),
+            policy_json: None,
+            external_id: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        };
+        assert!(
+            matches!(
+                svc.authority
+                    .assume_role_with_session(&ak_existing, &old_parent, chain_request())
+                    .await,
+                Err(Error::Unauthorized)
+            ),
+            "a previously authenticated parent must not adopt the reactivated user's generation"
         );
         let ak_after_reactivate =
             exchange_web_identity_for_access_key(svc, role_arn, "carol-reactivated", &tok_1)
@@ -1261,6 +1291,62 @@ mod round2_tests {
             "in-flight credential must never be valid after reactivation under CachedDataPlane"
         );
 
+        let fresh_ak =
+            exchange_web_identity_for_access_key(svc, role_arn, "carol-fresh-parent", &tok_1)
+                .await?;
+        let parent = racing_authority
+            .signing_session_with_freshness(
+                &fresh_ak,
+                auth::VerificationFreshness::LiveControlPlane,
+            )
+            .await?
+            .expect("current parent");
+        let dir_for_hook = svc.dir.clone();
+        *intercept.hook.lock() = Some(Box::new(move || {
+            dir_for_hook
+                .set_user_status("acme", "carol", crate::idp::types::UserStatus::Suspended)
+                .expect("chained in-flight suspend");
+            dir_for_hook
+                .set_user_status("acme", "carol", crate::idp::types::UserStatus::Active)
+                .expect("chained in-flight reactivate");
+        }));
+        *intercept.captured_ak.lock() = None;
+        intercept
+            .fired
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert!(
+            matches!(
+                racing_authority
+                    .assume_role_with_session(&fresh_ak, &parent, chain_request())
+                    .await,
+                Err(Error::Unauthorized)
+            ),
+            "chained issuance crossing a suspension must fail closed"
+        );
+        let chained_ak = intercept
+            .captured_ak
+            .lock()
+            .clone()
+            .expect("chained issuance reached persistence");
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &chained_ak,
+                    auth::VerificationFreshness::LiveControlPlane
+                )
+                .await?
+                .is_none()
+        );
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &chained_ak,
+                    auth::VerificationFreshness::CachedDataPlane
+                )
+                .await?
+                .is_none()
+        );
+
         // 5. Crash-before-post-check simulation: even if a stale-generation credential row stays
         //    `revoked = false` in `_gamja.auth.sessions` (e.g., process crash right after
         //    `create_counted` before rollback revocation), the durable per-user `revocation_gen`
@@ -1324,6 +1410,72 @@ mod round2_tests {
                 .is_none(),
             "stale-gen unrevoked credential must be rejected permanently under CachedDataPlane"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shared_directory_writers_preserve_committed_suspension_and_lookup_changes()
+    -> Result<()> {
+        let h = open_vault(None).await?;
+        let svc = &h.svc;
+        let user_id = "shared-writer";
+        svc.dir.create_user(&CreateUserReq {
+            tenant: "root".into(),
+            user_id: user_id.into(),
+            email: "before@example.test".into(),
+            password: None,
+            principal_tags: BTreeMap::new(),
+            transitive_tag_keys: Vec::new(),
+            email_verified: true,
+        })?;
+        let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
+        cfg.network.allow_insecure_loopback = true;
+        const TOKEN: &str = "test-static-scim-bearer";
+        cfg.providers.scim = auth::ScimConfig {
+            enabled: true,
+            static_bearer_token: Some(zeroize::Zeroizing::new(TOKEN.into())),
+            ..auth::ScimConfig::new()
+        };
+        let scim = auth::Authority::new(h.platform_tables.clone(), cfg).await?;
+        let dir = svc.dir.clone();
+        let handle = tokio::runtime::Handle::current();
+        let updated = tokio::task::spawn_blocking(move || {
+            let mut first = true;
+            dir.update_user_cas("root", user_id, |user| {
+                // SCIM commits suspension after the IdP reader takes its first snapshot.
+                if first {
+                    first = false;
+                    let request = hyper::Request::patch(format!("/scim/v2/Users/{user_id}"))
+                        .header("authorization", format!("Bearer {TOKEN}"))
+                        .header("content-type", "application/scim+json")
+                        .body(http_body_util::Full::new(Bytes::from_static(
+                            br#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"active","value":false}]}"#
+                        )))
+                        .expect("SCIM patch");
+                    let response = handle.block_on(scim.handle_buffered_http_request(
+                        request, auth::http::front_door::FrontDoorTransport::direct_plaintext(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    ));
+                    assert_eq!(response.status(), StatusCode::OK);
+                }
+                user.email = "after@example.test".into();
+                Ok(())
+            })
+        }).await.expect("directory writer")?;
+        assert_eq!(updated.status, crate::idp::types::UserStatus::Suspended);
+        assert_eq!(updated.revocation_gen, 1);
+        assert_eq!(updated.email, "after@example.test");
+        let table_id = svc.store.ids.idp_directory;
+        for (email, present) in [("before@example.test", false), ("after@example.test", true)] {
+            let row =
+                svc.store
+                    .get_item(table_id, &format!("SCIM_LOOKUP#EMAIL#{email}"), user_id)?;
+            assert_eq!(row.is_some(), present, "{email}");
+        }
+        let reactivated =
+            svc.dir
+                .set_user_status("root", user_id, crate::idp::types::UserStatus::Active)?;
+        assert_eq!(reactivated.revocation_gen, 1);
+        assert_eq!(reactivated.email, "after@example.test");
         Ok(())
     }
 
@@ -1582,12 +1734,12 @@ mod round2_tests {
         let sessions_tid = h
             .platform_tables
             .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())?;
-        let seed_legacy = |ak: &str| -> Result<()> {
-            let payload = serde_json::to_vec(&json!({
+        let seed_legacy = |ak: &str, subject: &str, tenant: Option<&str>| -> Result<()> {
+            let mut row = json!({
                 "identity": {
                     "provider": "oidc",
                     "issuer": "https://id.gamja.test",
-                    "subject": "bob",
+                    "subject": subject,
                     "email": "bob@acme.test"
                 },
                 "role_arn": "arn:gamja:iam::123456789012:role/legacy-role",
@@ -1595,8 +1747,11 @@ mod round2_tests {
                 "session_name": "legacy-bob",
                 "expires": now_secs() + 900,
                 "revoked": false
-            }))
-            .expect("legacy json");
+            });
+            if let Some(tenant) = tenant {
+                row["identity"]["tenant"] = json!(tenant);
+            }
+            let payload = serde_json::to_vec(&row).expect("legacy json");
             let rev = model::ChunkId::from_bytes(&payload).0.to_vec();
             h.platform_tables
                 .tables()
@@ -1619,7 +1774,25 @@ mod round2_tests {
             Ok(())
         };
         let legacy_ak = "ASIA2222222222222222";
-        seed_legacy(legacy_ak)?;
+        seed_legacy(legacy_ak, "bob", None)?;
+        let ambiguous_ak = "ASIA4444444444444444";
+        let ambiguous_subject =
+            format!("{}m2m-bot", auth::identity::LOCAL_IDP_CLIENT_SUBJECT_PREFIX);
+        seed_legacy(ambiguous_ak, &ambiguous_subject, None)?;
+        let scoped_ambiguous_ak = "ASIA5555555555555555";
+        seed_legacy(scoped_ambiguous_ak, &ambiguous_subject, Some("acme"))?;
+        assert!(matches!(
+            svc.dir.create_user(&CreateUserReq {
+                tenant: "acme".into(),
+                user_id: ambiguous_subject.clone(),
+                email: "ambiguous@acme.test".into(),
+                password: None,
+                principal_tags: BTreeMap::new(),
+                transitive_tag_keys: Vec::new(),
+                email_verified: false,
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
 
         // 1. Even on a read-only stateless gateway (`open_readonly`) that never called
         //    `register_local_issuer` in memory, persisted `auth/local_idp_issuers` ensures
@@ -1649,13 +1822,76 @@ mod round2_tests {
             "read-only gateway must reject pre-change tenant-less local IdP session on CachedDataPlane"
         );
 
-        // 2. Hard-cut transition `revoke_unscoped_local_idp_sessions` durably revokes ONLY the
-        //    legacy tenant-less user session, preserving acme/bob, beta/bob, M2M client, and
-        //    external issuer sessions.
+        for freshness in [
+            auth::VerificationFreshness::LiveControlPlane,
+            auth::VerificationFreshness::CachedDataPlane,
+        ] {
+            for access in [ambiguous_ak, scoped_ambiguous_ak] {
+                assert!(
+                    ro_gw
+                        .signing_session_with_freshness(access, freshness)
+                        .await?
+                        .is_none()
+                );
+            }
+            assert!(
+                ro_gw
+                    .signing_session_with_freshness(&m2m_ak, freshness)
+                    .await?
+                    .is_some()
+            );
+        }
+
+        // The hard-cut migration revokes legacy tenant-less identities and ambiguous
+        // client-shaped user identities, but preserves explicitly verified M2M clients.
         let revoked_count = svc
             .authority
-            .revoke_unscoped_local_idp_sessions(&svc.dir.issuer)?;
-        assert_eq!(revoked_count, 1);
+            .revoke_ambiguous_local_idp_sessions(&svc.dir.issuer)?;
+        assert_eq!(revoked_count, 3);
+        for access in [ambiguous_ak, scoped_ambiguous_ak] {
+            let ambiguous_row = h
+                .platform_tables
+                .tables()
+                .get_item(&contracts::table::GetItemReq {
+                    table_id: sessions_tid,
+                    key: contracts::table::TableKey {
+                        pk: contracts::table::KeyScalar::String("credential".into()),
+                        sk: Some(contracts::table::KeyScalar::String(access.into())),
+                    },
+                    consistent_read: true,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                })?
+                .item
+                .expect("ambiguous row");
+            let AttributeValue::B(raw) = ambiguous_row.get("val").expect("val") else {
+                panic!("expected binary payload")
+            };
+            assert_eq!(
+                serde_json::from_slice::<Value>(raw).expect("json")["revoked"],
+                Value::Bool(true)
+            );
+        }
+        let suspension_ambiguous_ak = "ASIA6666666666666666";
+        seed_legacy(suspension_ambiguous_ak, &ambiguous_subject, None)?;
+        assert_eq!(
+            svc.authority.revoke_stale_sts_sessions_for_user(
+                &svc.dir.issuer,
+                "acme",
+                &ambiguous_subject,
+                1
+            )?,
+            1
+        );
+        assert!(
+            ro_gw
+                .signing_session_with_freshness(
+                    &m2m_ak,
+                    auth::VerificationFreshness::LiveControlPlane
+                )
+                .await?
+                .is_some()
+        );
         for (label, ak) in [
             ("acme/bob", &acme_ak),
             ("beta/bob", &beta_ak),
@@ -1678,7 +1914,7 @@ mod round2_tests {
         //    session for subject "bob" alongside ("acme", "bob"), without revoking ("beta", "bob"),
         //    M2M client, or external issuer sessions.
         let legacy_ak_2 = "ASIA3333333333333333";
-        seed_legacy(legacy_ak_2)?;
+        seed_legacy(legacy_ak_2, "bob", None)?;
         svc.dir
             .set_user_status("acme", "bob", crate::idp::types::UserStatus::Suspended)?;
         assert!(

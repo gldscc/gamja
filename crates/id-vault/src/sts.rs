@@ -13,7 +13,7 @@ use crate::{
     sts_xml::{new_request_id, parse_sts_tags, req_param},
 };
 use auth::{
-    identity::{Identity, IdentityProvider},
+    identity::{Identity, IdentityProvider, LocalIdpIdentityKind},
     sts::{VerifiedWebIdentityInput, assume::AssumeRoleRequest},
 };
 use contracts::iam_actions::sts as sts_act;
@@ -270,12 +270,16 @@ impl StsService {
     async fn verify_web_identity_token(&self, token: &str) -> Result<VerifiedTokenIdentity> {
         // 1. Local gamja-id OIDC 1.0 IdP token.
         if let Ok(claims) = self.idp.verify_access_token(token) {
-            let verified_user_tenant = (claims.token_purpose.as_deref()
-                != Some(TOKEN_PURPOSE_CLIENT))
-            .then_some(claims.tenant);
+            let is_client = claims.token_purpose.as_deref() == Some(TOKEN_PURPOSE_CLIENT);
+            let verified_user_tenant = (!is_client).then_some(claims.tenant);
             return Ok(build_token_identity(TokenIdentityInput {
                 iss: claims.iss,
                 tenant: verified_user_tenant,
+                kind: if is_client {
+                    LocalIdpIdentityKind::Client
+                } else {
+                    LocalIdpIdentityKind::User
+                },
                 sub: claims.sub,
                 email: claims.email,
                 aud: vec![claims.aud],
@@ -314,6 +318,7 @@ struct VerifiedTokenIdentity {
 struct TokenIdentityInput {
     iss: String,
     tenant: Option<String>,
+    kind: LocalIdpIdentityKind,
     sub: String,
     email: Option<String>,
     aud: Vec<String>,
@@ -345,6 +350,7 @@ fn build_token_identity(input: TokenIdentityInput) -> VerifiedTokenIdentity {
         provider: IdentityProvider::Oidc,
         issuer: input.iss,
         tenant: input.tenant,
+        local_idp_kind: Some(input.kind),
         subject: input.sub,
         email: input.email,
         display_name: None,

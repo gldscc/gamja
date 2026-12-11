@@ -20,7 +20,8 @@ mod users;
 use self::rows::{IdpGroupRow, IdpUserRow};
 use self::rows::{absent_condition, decode_payload, extract_rev, rev_condition};
 pub use self::rows::{
-    append_scim_lookup_actions, ensure_scim_lookup_index_ready, scim_lookup_pks_for,
+    append_scim_lookup_actions, ensure_scim_lookup_index_ready, next_user_revocation_gen,
+    scim_lookup_pks_for, user_row_condition,
 };
 #[cfg(any(feature = "scim-admin", test))]
 use super::types::ScimGroupRecord;
@@ -254,6 +255,7 @@ impl IdpDirectoryStore {
         self.put_item(tid, item, condition)
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     fn get_row<R: serde::de::DeserializeOwned>(
         &self,
         kind: &str,

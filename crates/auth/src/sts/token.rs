@@ -222,7 +222,7 @@ impl Authority {
         let non_local = issued.identity.provider != crate::identity::IdentityProvider::Local;
         let issued_gen = if non_local {
             if self
-                .is_unscoped_local_idp_user_live(&issued.identity)
+                .is_ambiguous_local_idp_identity_live(&issued.identity)
                 .await?
             {
                 return Err(Error::Unauthorized);
@@ -232,6 +232,11 @@ impl Authority {
                 return Err(Error::Unauthorized);
             }
             let rev_gen = pre.as_ref().map_or(0, |s| s.revocation_gen);
+            // A chained session inherits its authenticated parent's generation. It may
+            // not adopt a new directory generation after the parent was authenticated.
+            if issued.chain_depth > 0 && issued.user_revocation_gen.unwrap_or(0) != rev_gen {
+                return Err(Error::Unauthorized);
+            }
             issued.user_revocation_gen = Some(rev_gen);
             rev_gen
         } else {
@@ -251,8 +256,10 @@ impl Authority {
             // reactivation), immediately revoke the just-persisted credential and fail closed.
             let post = self.scim_enrichment_live(&issued.identity).await;
             let invalid = match &post {
-                Ok(Some(enrichment)) => !enrichment.allows_sts_generation(Some(issued_gen)),
-                Ok(None) => false,
+                Ok(Some(enrichment)) => {
+                    !enrichment.active || enrichment.revocation_gen != issued_gen
+                }
+                Ok(None) => issued_gen != 0,
                 Err(_) => true,
             };
             if invalid {
@@ -307,7 +314,7 @@ impl Authority {
             return Ok(None);
         }
         if issued.identity.provider != crate::identity::IdentityProvider::Local {
-            if self.is_unscoped_local_idp_user(&issued.identity) {
+            if self.is_ambiguous_local_idp_identity(&issued.identity) {
                 self.sts_cache.invalidate_access(access);
                 return Ok(None);
             }

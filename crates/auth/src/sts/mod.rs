@@ -329,7 +329,7 @@ impl Authority {
     ) -> Result<(crate::identity::Identity, Principal, u64)> {
         let effective_duration = validated.effective_duration(role)?;
         if identity.provider != crate::identity::IdentityProvider::Local {
-            if self.is_unscoped_local_idp_user_live(&identity).await? {
+            if self.is_ambiguous_local_idp_identity_live(&identity).await? {
                 return Err(Error::Unauthorized);
             }
             if self
@@ -424,7 +424,7 @@ impl Authority {
             return Ok(None);
         };
         if issued.identity.provider != crate::identity::IdentityProvider::Local {
-            if self.is_unscoped_local_idp_user(&issued.identity) {
+            if self.is_ambiguous_local_idp_identity(&issued.identity) {
                 self.sts_cache.invalidate_access(access);
                 return Ok(None);
             }
@@ -472,6 +472,7 @@ impl Authority {
                 session_policy_json: issued.session_policy_json,
                 identity: Some(issued.identity),
                 authz_principal: Some(authz_principal),
+                user_revocation_gen: issued.user_revocation_gen,
                 chain_depth: issued.chain_depth,
                 role_arn: issued.role_arn,
                 wire_caller_arn: Some(wire_caller_arn),
@@ -598,7 +599,7 @@ impl Authority {
             return Ok(false);
         }
         let scim_active = if issued.identity.provider != crate::identity::IdentityProvider::Local {
-            !self.is_unscoped_local_idp_user(&issued.identity)
+            !self.is_ambiguous_local_idp_identity(&issued.identity)
                 && self
                     .scim_enrichment(&issued.identity)
                     .await?

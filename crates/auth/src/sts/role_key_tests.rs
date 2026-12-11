@@ -166,6 +166,7 @@ fn signing_session(role: &str, session: Option<&str>, wire: Option<&str>) -> Sig
             session_policy_json: None,
             identity: None,
             authz_principal: None,
+            user_revocation_gen: None,
             chain_depth: 0,
             role_arn: role.into(),
             wire_caller_arn: wire.map(str::to_owned),

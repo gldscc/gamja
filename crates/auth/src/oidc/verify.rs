@@ -368,6 +368,7 @@ impl Authority {
             claims: captured,
             issuer: claims.iss,
             tenant: None,
+            local_idp_kind: None,
             subject: claims.sub,
             email,
             display_name,

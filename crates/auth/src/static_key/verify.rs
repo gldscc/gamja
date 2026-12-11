@@ -58,31 +58,34 @@ impl Authority {
         };
 
         let is_local = resolved.record.owner_identity.provider == IdentityProvider::Local;
+        let mut user_revocation_gen = None;
         if !is_local {
-            if self.is_unscoped_local_idp_user(&resolved.record.owner_identity) {
+            if self.is_ambiguous_local_idp_identity(&resolved.record.owner_identity) {
                 self.sts_cache.invalidate_access(access);
                 return Ok(None);
             }
-            if self
+            let enrichment = self
                 .scim_enrichment(&resolved.record.owner_identity)
-                .await?
-                .is_some_and(|s| !s.active)
-            {
+                .await?;
+            if enrichment.as_ref().is_some_and(|s| !s.active) {
                 self.sts_cache.invalidate_access(access);
                 return Ok(None);
             }
+            user_revocation_gen = Some(enrichment.map_or(0, |s| s.revocation_gen));
         }
 
         Ok(Some(self.cache_static_key_session(
             access,
             resolved,
             cache_epoch,
+            user_revocation_gen,
         )))
     }
 
     pub(crate) fn build_cached_static_key_session(
         &self,
         resolved: ResolvedStaticKey,
+        user_revocation_gen: Option<u64>,
     ) -> Arc<CachedSigningSession> {
         let record = &resolved.record;
         let secret = self.derive_static_key_secret(&record.access_key, &record.secret_salt);
@@ -97,6 +100,7 @@ impl Authority {
                 inline_policy_json: resolved.inline_policy_json,
                 session_policy_json: resolved.session_policy_json,
                 authz_principal: Some(resolved.authz_principal),
+                user_revocation_gen,
             },
         ))
     }
@@ -106,8 +110,9 @@ impl Authority {
         access: &str,
         resolved: ResolvedStaticKey,
         cache_epoch: u64,
+        user_revocation_gen: Option<u64>,
     ) -> SigningSession {
-        let cached = self.build_cached_static_key_session(resolved);
+        let cached = self.build_cached_static_key_session(resolved, user_revocation_gen);
         self.sts_cache
             .insert_if_epoch(access, Arc::clone(&cached), cache_epoch);
         self.signing_session_from_cached(&cached)

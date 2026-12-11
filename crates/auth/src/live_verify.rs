@@ -10,10 +10,7 @@ use crate::{
     identity::IdentityProvider,
     revocation::{VerificationFreshness, load_remote_epoch},
     sigv4::SigV4Request,
-    static_key::{
-        is_static_access_key, static_storage_key,
-        verify::{ResolvedStaticKey, load_static_key_bundle},
-    },
+    static_key::{is_static_access_key, static_storage_key, verify::load_static_key_bundle},
     sts::{SigV4SessionError, SigningSession, key as sts_key},
 };
 use contracts::{
@@ -149,7 +146,7 @@ impl Authority {
         }
         if issued.identity.provider != IdentityProvider::Local {
             if self
-                .is_unscoped_local_idp_user_live(&issued.identity)
+                .is_ambiguous_local_idp_identity_live(&issued.identity)
                 .await?
             {
                 return Ok(None);
@@ -190,27 +187,24 @@ impl Authority {
             return Ok(None);
         };
 
+        let mut user_revocation_gen = None;
         if resolved.record.owner_identity.provider != IdentityProvider::Local {
             if self
-                .is_unscoped_local_idp_user_live(&resolved.record.owner_identity)
+                .is_ambiguous_local_idp_identity_live(&resolved.record.owner_identity)
                 .await?
             {
                 return Ok(None);
             }
-            if self
+            let enrichment = self
                 .scim_enrichment_live(&resolved.record.owner_identity)
-                .await?
-                .is_some_and(|s| !s.active)
-            {
+                .await?;
+            if enrichment.as_ref().is_some_and(|s| !s.active) {
                 return Ok(None);
             }
+            user_revocation_gen = Some(enrichment.map_or(0, |s| s.revocation_gen));
         }
-        Ok(Some(self.build_static_key_session_uncached(resolved)))
-    }
-
-    fn build_static_key_session_uncached(&self, resolved: ResolvedStaticKey) -> SigningSession {
-        let cached = self.build_cached_static_key_session(resolved);
-        self.signing_session_from_cached(&cached)
+        let cached = self.build_cached_static_key_session(resolved, user_revocation_gen);
+        Ok(Some(self.signing_session_from_cached(&cached)))
     }
 
     async fn load_live_revocation_epoch(&self) -> Result<u64> {

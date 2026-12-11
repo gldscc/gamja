@@ -64,22 +64,30 @@ pub(super) struct IdpUserRow {
 }
 
 impl IdpUserRow {
-    pub(super) fn from_scim(user: &ScimUserRecord, existing: Option<Self>) -> Self {
+    pub(super) fn from_scim(user: &ScimUserRecord, existing: Option<Self>) -> Result<Self> {
         let updated_at_ms = user.updated_at.saturating_mul(1_000);
         let status = if user.active { "active" } else { "suspended" }.to_owned();
         let email = user.email.clone().unwrap_or_default();
-        match existing {
+        Ok(match existing {
             Some(mut prev) => {
+                prev.revocation_gen = next_user_revocation_gen(
+                    prev.revocation_gen,
+                    prev.status == "active",
+                    user.active,
+                )?;
                 prev.user_id = user.id.clone();
                 prev.email = email;
                 prev.status = status;
-                prev.updated_at_ms = updated_at_ms;
+                prev.updated_at_ms = updated_at_ms.max(
+                    prev.updated_at_ms
+                        .checked_add(1)
+                        .ok_or_else(|| Error::Corruption("user row version exhausted".into()))?,
+                );
                 prev.external_id = user.external_id.clone();
                 prev.user_name = Some(user.user_name.clone());
                 prev.display_name = user.display_name.clone();
                 prev.scim_groups = user.groups.clone();
                 prev.scim_roles = user.roles.clone();
-                prev.revocation_gen = prev.revocation_gen.max(user.revocation_gen);
                 prev
             }
             None => Self {
@@ -96,10 +104,10 @@ impl IdpUserRow {
                 display_name: user.display_name.clone(),
                 scim_groups: user.groups.clone(),
                 scim_roles: user.roles.clone(),
-                revocation_gen: user.revocation_gen,
+                revocation_gen: u64::from(!user.active),
                 extra: BTreeMap::new(),
             },
-        }
+        })
     }
 
     pub(super) fn into_scim(self) -> ScimUserRecord {
@@ -385,14 +393,7 @@ fn backfill_single_root_user(
                 pk: KeyScalar::String(pk.clone()),
                 sk: Some(KeyScalar::String(SK_META.to_owned())),
             },
-            condition: ConditionExpr {
-                expression: "payload = :expected_payload".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":expected_payload".to_owned(),
-                    AttributeValue::S(raw_payload.clone()),
-                )]),
-            },
+            condition: user_row_condition(Some(raw_payload)),
         });
         let empty = BTreeSet::new();
         append_scim_lookup_actions(table_id, &row.user_id, &pks, &empty, &mut actions);
@@ -408,6 +409,35 @@ fn backfill_single_root_user(
     Err(Error::Conflict(
         "SCIM lookup index backfill contention".into(),
     ))
+}
+
+/// Both directory writers and the lookup backfill compare the exact stored user
+/// payload, including its monotonic updated_at_ms version, in the same transaction.
+pub fn user_row_condition(previous_payload: Option<&str>) -> ConditionExpr {
+    match previous_payload {
+        None => absent_condition(),
+        Some(payload) => ConditionExpr {
+            expression: "payload = :expected_payload".to_owned(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(
+                ":expected_payload".to_owned(),
+                AttributeValue::S(payload.to_owned()),
+            )]),
+        },
+    }
+}
+
+/// Durably cross a new user revocation generation on transition into suspension.
+/// An existing suspended row without a generation must also acquire a boundary
+/// before any update (including reactivation) can be committed.
+pub fn next_user_revocation_gen(previous: u64, was_active: bool, active: bool) -> Result<u64> {
+    if (was_active && !active) || (!was_active && previous == 0) {
+        previous
+            .checked_add(1)
+            .ok_or_else(|| Error::Corruption("user revocation generation exhausted".into()))
+    } else {
+        Ok(previous)
+    }
 }
 
 pub(super) fn decode_payload<T: serde::de::DeserializeOwned>(item: &Item) -> Result<T> {

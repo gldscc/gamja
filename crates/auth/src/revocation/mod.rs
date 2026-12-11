@@ -138,6 +138,8 @@ impl Authority {
         if !local_issuers.is_empty() {
             self.trusted_local_issuers.write().extend(local_issuers);
         }
+        self.applied_revocation_epoch
+            .store(rev_epoch, Ordering::Release);
         Ok(())
     }
 
@@ -209,33 +211,25 @@ impl Authority {
     /// Poll [`AUTH_REVOCATION_EPOCH_KEY`] and invalidate the local STS session cache if another
     /// instance has bumped the cluster revocation epoch.
     ///
-    /// Returns `Ok(true)` when the local epoch advanced and cache entries were invalidated, or
-    /// `Ok(false)` on the O(1) no-change hot path (zero lock contention).
+    /// Returns `Ok(true)` when a generation was fully applied (including registry refresh
+    /// and cache invalidation), or `Ok(false)` on the O(1) already-applied hot path.
     ///
     /// Note: does NOT advance `Authorizer::last_security_sync_ms`; composite security sync
     /// (`gateway_kit::security::sync_authority_security_state`) records sync freshness only when
     /// quarantine, revocation epoch, and authz epoch all succeed.
     pub fn sync_revocation_epoch(&self) -> Result<bool> {
         let (remote_epoch, _) = load_remote_epoch_raw(&self.records)?;
-        let mut local = self.local_revocation_epoch.load(Ordering::Acquire);
-        while remote_epoch > local {
-            match self.local_revocation_epoch.compare_exchange_weak(
-                local,
-                remote_epoch,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    self.refresh_local_idp_issuers_from_store()?;
-                    self.sts_cache.invalidate_all();
-                    self.invalidate_scim_cache();
-                    self.idp_oidc.invalidate();
-                    self.authorizer.invalidate_cache();
-                    return Ok(true);
-                }
-                Err(actual) => local = actual,
-            }
+        if remote_epoch <= self.applied_revocation_epoch.load(Ordering::Acquire) {
+            return Ok(false);
         }
-        Ok(false)
+        // Observation is monotonic, but the generation is not fully applied until every
+        // fallible refresh and dependent cache invalidation has completed.
+        self.local_revocation_epoch
+            .fetch_max(remote_epoch, Ordering::AcqRel);
+        self.refresh_local_idp_issuers_from_store()?;
+        self.apply_local_invalidation(LocalInvalidation::All);
+        self.applied_revocation_epoch
+            .fetch_max(remote_epoch, Ordering::AcqRel);
+        Ok(true)
     }
 }

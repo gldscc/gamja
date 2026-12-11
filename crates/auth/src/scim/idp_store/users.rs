@@ -5,7 +5,7 @@ use super::{
     SCIM_TENANT, SK_META,
     rows::{
         IdpUserRow, SCIM_LOOKUP_META_PK, SCIM_LOOKUP_META_SK, append_scim_lookup_actions,
-        decode_payload, rev_condition, scim_enrichment_from_user, scim_lookup_pks,
+        decode_payload, scim_enrichment_from_user, scim_lookup_pks, user_row_condition,
     },
 };
 use crate::{
@@ -16,20 +16,33 @@ use crate::{
     },
 };
 use contracts::table::{
-    AttributeValue, ConditionExpr, KeyCondition, MAX_PLATFORM_ITEM_BYTES, PutItemReq, QueryReq,
-    ReturnValues, TableId, TransactWriteAction, TransactWriteReq,
+    AttributeValue, KeyCondition, MAX_PLATFORM_ITEM_BYTES, PutItemReq, QueryReq, ReturnValues,
+    TableId, TransactWriteAction, TransactWriteReq,
 };
 #[cfg(any(feature = "scim-admin", test))]
 use contracts::table::{KeyScalar, TableKey};
-use model::{ChunkId, Error, Result};
+use model::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 impl IdpDirectoryStore {
-    pub(crate) fn get_user(&self, id: &str) -> Result<Option<(ScimUserRecord, Option<Vec<u8>>)>> {
-        let Some((row, rev)) = self.get_row::<IdpUserRow>(KIND_USER, id)? else {
+    fn get_user_row(&self, id: &str) -> Result<Option<(IdpUserRow, String)>> {
+        let Some(tid) = self.resolve_table_id_for_read()? else {
             return Ok(None);
         };
-        Ok(Some((row.into_scim(), rev)))
+        let pk = format!("USER#{SCIM_TENANT}#{id}");
+        let Some(item) = self.get_item(tid, &pk, SK_META)? else {
+            return Ok(None);
+        };
+        let Some(AttributeValue::S(payload)) = item.get("payload") else {
+            return Err(Error::Corruption("missing user payload".into()));
+        };
+        Ok(Some((decode_payload(&item)?, payload.clone())))
+    }
+
+    pub(crate) fn get_user(&self, id: &str) -> Result<Option<(ScimUserRecord, String)>> {
+        Ok(self
+            .get_user_row(id)?
+            .map(|(row, raw)| (row.into_scim(), raw)))
     }
 
     pub(crate) fn list_users(&self, max_items: usize) -> Result<Vec<ScimUserRecord>> {
@@ -174,20 +187,22 @@ impl IdpDirectoryStore {
         Ok(())
     }
 
-    pub(crate) fn update_user(
-        &self,
-        user: &ScimUserRecord,
-        expected_rev: Option<&[u8]>,
-    ) -> Result<()> {
-        let existing = self.get_row(KIND_USER, &user.id)?.map(|(r, _)| r);
-        let row = IdpUserRow::from_scim(user, existing.clone());
-        self.put_user_row(&row, existing.as_ref(), expected_rev.map(rev_condition))
+    pub(crate) fn update_user(&self, user: &ScimUserRecord, expected_payload: &str) -> Result<()> {
+        let (existing, raw) = self.get_user_row(&user.id)?.ok_or(Error::NotFound)?;
+        if raw != expected_payload {
+            return Err(Error::Conflict("concurrent user update conflict".into()));
+        }
+        let row = IdpUserRow::from_scim(user, Some(existing.clone()))?;
+        self.put_user_row(&row, Some((&existing, &raw)))
     }
 
     #[cfg(any(feature = "scim-admin", test))]
-    pub(crate) fn delete_user(&self, id: &str, expected_rev: Option<&[u8]>) -> Result<()> {
+    pub(crate) fn delete_user(&self, id: &str, expected_payload: &str) -> Result<()> {
         let tid = self.table_id()?;
-        let existing = self.get_row::<IdpUserRow>(KIND_USER, id)?.map(|(r, _)| r);
+        let (existing, raw) = self.get_user_row(id)?.ok_or(Error::NotFound)?;
+        if raw != expected_payload {
+            return Err(Error::Conflict("concurrent user delete conflict".into()));
+        }
         let pk = format!("USER#{SCIM_TENANT}#{id}");
         let mut actions = vec![TransactWriteAction::Delete {
             table_id: tid,
@@ -195,19 +210,17 @@ impl IdpDirectoryStore {
                 pk: KeyScalar::String(pk),
                 sk: Some(KeyScalar::String(SK_META.to_owned())),
             },
-            condition: expected_rev.map(rev_condition),
+            condition: Some(user_row_condition(Some(&raw))),
         }];
-        if let Some(prev) = existing.as_ref() {
-            for lookup_pk in scim_lookup_pks(prev) {
-                actions.push(TransactWriteAction::Delete {
-                    table_id: tid,
-                    key: TableKey {
-                        pk: KeyScalar::String(lookup_pk),
-                        sk: Some(KeyScalar::String(prev.user_id.clone())),
-                    },
-                    condition: None,
-                });
-            }
+        for lookup_pk in scim_lookup_pks(&existing) {
+            actions.push(TransactWriteAction::Delete {
+                table_id: tid,
+                key: TableKey {
+                    pk: KeyScalar::String(lookup_pk),
+                    sk: Some(KeyScalar::String(existing.user_id.clone())),
+                },
+                condition: None,
+            });
         }
         self.tables.tables().transact_write(&TransactWriteReq {
             client_request_token: None,
@@ -219,12 +232,11 @@ impl IdpDirectoryStore {
     pub(super) fn put_user_row(
         &self,
         row: &IdpUserRow,
-        prev: Option<&IdpUserRow>,
-        condition: Option<ConditionExpr>,
+        prev: Option<(&IdpUserRow, &str)>,
     ) -> Result<()> {
         let tid = self.table_id()?;
+        let condition = Some(user_row_condition(prev.map(|(_, raw)| raw)));
         let payload = serde_json::to_string(row).map_err(Error::backend)?;
-        let rev = ChunkId::from_bytes(payload.as_bytes()).0.to_vec();
         let pk = format!("USER#{}#{}", row.tenant, row.user_id);
         let mut item = BTreeMap::from([
             ("pk".to_owned(), AttributeValue::S(pk)),
@@ -238,7 +250,6 @@ impl IdpDirectoryStore {
                 AttributeValue::S(format!("{}#{}", row.tenant, row.user_id)),
             ),
             ("payload".to_owned(), AttributeValue::S(payload)),
-            ("rev".to_owned(), AttributeValue::B(rev)),
         ]);
         if !row.email.is_empty() {
             let email_key = match row.email.split_once('@') {
@@ -258,7 +269,9 @@ impl IdpDirectoryStore {
         };
         check_req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
 
-        let old_pks = prev.map(scim_lookup_pks).unwrap_or_default();
+        let old_pks = prev
+            .map(|(row, _)| scim_lookup_pks(row))
+            .unwrap_or_default();
         let new_pks = scim_lookup_pks(row);
         let mut actions = Vec::with_capacity(1 + new_pks.len() + old_pks.len());
         actions.push(TransactWriteAction::Put {
