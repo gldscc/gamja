@@ -382,30 +382,52 @@ pub fn read_text(path: &Path, max_bytes: usize) -> Result<String> {
     String::from_utf8(bytes).map_err(|err| Error::invalid_input("file must be valid UTF-8", err))
 }
 
-/// Read a private UTF-8 configuration file. Check the same open file descriptor
-/// that will supply the bytes, rather than trusting path metadata before opening.
+/// Read a private UTF-8 configuration file. Open non-blocking so non-regular
+/// special files (such as named pipes) cannot stall the caller, then validate
+/// file type and exact `0600` permissions on the same open file descriptor
+/// before reading bytes.
 pub fn read_private_text(path: &Path, max_bytes: usize) -> Result<String> {
-    let file = File::open(path)?;
-    #[cfg(unix)]
-    let private = {
-        let metadata = file.metadata()?;
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o600
-    };
-    #[cfg(not(unix))]
-    let private = false;
-    if !private {
-        return Err(Error::InvalidArgument(
+    let invalid_file = || {
+        Error::InvalidArgument(
             format!(
                 "private configuration file '{}' must be a regular file with mode 0600",
                 path.display()
             )
             .into(),
-        ));
+        )
+    };
+    #[cfg(unix)]
+    {
+        use rustix::fs::{CWD, Mode, OFlags, openat};
+        use std::os::unix::fs::PermissionsExt;
+
+        let fd = match openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NXIO | rustix::io::Errno::OPNOTSUPP) => {
+                return Err(invalid_file());
+            }
+            Err(err) => return Err(std::io::Error::from(err).into()),
+        };
+        let file = File::from(fd);
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o600 {
+            return Err(invalid_file());
+        }
+        let bytes = read_open_file_bounded(file, path, max_bytes)?;
+        String::from_utf8(bytes)
+            .map_err(|_| Error::InvalidArgument("private configuration must be valid UTF-8".into()))
     }
-    let bytes = read_open_file_bounded(file, path, max_bytes)?;
-    String::from_utf8(bytes)
-        .map_err(|_| Error::InvalidArgument("private configuration must be valid UTF-8".into()))
+    #[cfg(not(unix))]
+    {
+        let _ = max_bytes;
+        let _file = File::open(path)?;
+        Err(invalid_file())
+    }
 }
 
 #[cfg(test)]
@@ -1162,6 +1184,70 @@ mod tests {
             read_private_text(&path, 6),
             Err(Error::ResourceExhausted(_))
         ));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_private_text_rejects_non_regular_files_promptly() -> Result<()> {
+        use std::{
+            os::unix::{fs::PermissionsExt, net::UnixListener},
+            sync::mpsc,
+            time::Duration,
+        };
+
+        let dir = TempDirGuard::new("nr")?;
+
+        // 1. Named pipe (FIFO) with mode 0600 and no writer must fail immediately
+        //    instead of blocking open(2).
+        let fifo = dir.path().join("f");
+        let status = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("0600")
+            .arg(&fifo)
+            .status()?;
+        assert!(status.success(), "mkfifo failed: {status}");
+        let (tx, rx) = mpsc::channel();
+        let fifo_path = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_private_text(&fifo_path, 64));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("read_private_text blocked on FIFO");
+        handle.join().expect("fifo reader thread panicked");
+        match result {
+            Err(Error::InvalidArgument(msg)) => assert!(msg.contains("regular file"), "{msg}"),
+            other => panic!("expected InvalidArgument for FIFO, got {other:?}"),
+        }
+
+        // 2. Directory with mode 0600 must be rejected as non-regular.
+        let sub = dir.path().join("contexts.dir");
+        fs::create_dir(&sub)?;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o600))?;
+        let dir_result = read_private_text(&sub, 64);
+        let _ = fs::set_permissions(&sub, fs::Permissions::from_mode(0o700));
+        match dir_result {
+            Err(Error::InvalidArgument(msg)) => assert!(msg.contains("regular file"), "{msg}"),
+            other => panic!("expected InvalidArgument for directory, got {other:?}"),
+        }
+
+        // 3. Unix domain socket with mode 0600 must be rejected as non-regular.
+        let sock = dir.path().join("s");
+        let _listener = UnixListener::bind(&sock)?;
+        fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
+        match read_private_text(&sock, 64) {
+            Err(Error::InvalidArgument(msg)) => assert!(msg.contains("regular file"), "{msg}"),
+            other => panic!("expected InvalidArgument for Unix socket, got {other:?}"),
+        }
+
+        // 4. Missing path still surfaces Error::Io(NotFound) so callers can distinguish
+        //    absent context files from invalid ones.
+        let missing = dir.path().join("missing.toml");
+        match read_private_text(&missing, 64) {
+            Err(Error::Io(io_err)) => assert_eq!(io_err.kind(), ErrorKind::NotFound),
+            other => panic!("expected Error::Io(NotFound) for missing file, got {other:?}"),
+        }
         Ok(())
     }
 

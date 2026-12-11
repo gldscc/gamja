@@ -602,6 +602,7 @@ async fn exchange_projected_identity(
         )
         .map_err(Error::backend)?,
     );
+    let log_capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
     let clock = Arc::new(TestClock(AtomicU64::new(now_ms())));
     let cache = Arc::new(CachingProvider::with_clock(provider, clock.clone()));
     let first = cache.credentials().await.map_err(Error::backend)?;
@@ -655,10 +656,10 @@ async fn exchange_projected_identity(
             creds.access_key_id
         );
     }
-    let captured_log = format!("{creds:?}");
-    assert!(!captured_log.contains(creds.secret_access_key.expose_secret()));
+    let debug_output = format!("{creds:?}");
+    assert!(!debug_output.contains(creds.secret_access_key.expose_secret()));
     assert!(
-        !captured_log.contains(
+        !debug_output.contains(
             creds
                 .session_token
                 .as_ref()
@@ -701,6 +702,101 @@ async fn exchange_projected_identity(
             .contains("GetCallerIdentityResult")
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Exercise signed HTTP error handling through the live id-vault STS endpoint.
+    let signed_err = client
+        .call(
+            transport::public_client::ServiceId::Sts,
+            http::Request::builder()
+                .method(Method::POST)
+                .uri(contracts::public_api::STS_PATH)
+                .header(
+                    http::header::CONTENT_TYPE,
+                    "application/x-www-form-urlencoded",
+                )
+                .body(Bytes::from_static(
+                    b"Action=UnsupportedAction&Version=2011-06-15",
+                ))
+                .map_err(Error::backend)?,
+        )
+        .await
+        .expect_err("unsupported STS action must fail");
+    assert!(matches!(
+        signed_err,
+        transport::public_client::PublicApiError::Response {
+            status: StatusCode::BAD_REQUEST,
+            code: transport::public_client::AwsErrorCode::InvalidParameterValue,
+        }
+    ));
+
+    // Exercise STS WebIdentity exchange error handling with a test-only invalid
+    // projected token and confirm neither token nor any credential secret leaks.
+    let bad_token = "test-only-rejected-web-identity-token-sentinel";
+    let bad_token_path = dir.path().join("rejected-token");
+    model::fs::atomic_write(&bad_token_path, bad_token.as_bytes(), Some(0o600))?;
+    let failing_provider = WebIdentityProvider::new(
+        HttpClient::new(HttpClientConfig::default())?,
+        &endpoint,
+        TokenSource::File(bad_token_path),
+        "arn:gamja:iam::acme:role/PlatformAdmin",
+        "alice-session",
+    )
+    .map_err(Error::backend)?;
+    let exchange_err = failing_provider
+        .credentials()
+        .await
+        .expect_err("rejected projected token must fail STS exchange");
+    assert!(matches!(
+        exchange_err,
+        transport::public_client::credentials::CredentialError::Sts(
+            transport::public_client::PublicApiError::Response { .. }
+        )
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let captured_logs = log_capture.snapshot();
+    assert!(
+        captured_logs.contains("exchanging web identity token via STS"),
+        "{captured_logs}"
+    );
+    assert!(
+        captured_logs.contains("STS web identity exchange failed"),
+        "{captured_logs}"
+    );
+    assert!(
+        captured_logs.contains("signed public API request"),
+        "{captured_logs}"
+    );
+    assert!(
+        captured_logs.contains("sending signed public API request"),
+        "{captured_logs}"
+    );
+    assert!(
+        captured_logs.contains("public API request failed"),
+        "{captured_logs}"
+    );
+    for secret in [
+        projected_token,
+        bad_token,
+        first.secret_access_key.expose_secret(),
+        first
+            .session_token
+            .as_ref()
+            .expect("first session token")
+            .expose_secret(),
+        creds.secret_access_key.expose_secret(),
+        creds
+            .session_token
+            .as_ref()
+            .expect("refreshed session token")
+            .expose_secret(),
+    ] {
+        assert!(
+            !captured_logs.contains(secret),
+            "secret material leaked in captured logs"
+        );
+    }
+
     drop(client);
     stop.send(true).map_err(Error::backend)?;
     server.await.map_err(Error::backend)??;

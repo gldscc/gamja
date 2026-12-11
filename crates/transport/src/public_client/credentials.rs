@@ -244,7 +244,25 @@ impl fmt::Debug for WebIdentityProvider {
 #[async_trait]
 impl CredentialProvider for WebIdentityProvider {
     async fn credentials(&self) -> Result<Credentials, CredentialError> {
-        let token = self.token_source.token().await?;
+        let token = match self.token_source.token().await {
+            Ok(token) => token,
+            Err(error) => {
+                model::log::warn(
+                    "public-client",
+                    "STS web identity exchange failed",
+                    &[model::log::Field::display("error", &error)],
+                );
+                return Err(error);
+            }
+        };
+        model::log::debug(
+            "public-client",
+            "exchanging web identity token via STS",
+            &[
+                model::log::Field::str("role_arn", &self.role_arn),
+                model::log::Field::str("session_name", &self.session_name),
+            ],
+        );
         // STS WebIdentity is intentionally unsigned; only the configured edge
         // origin sees this token. No redirects or retry of the issuing POST.
         let mut body = zeroize::Zeroizing::new(String::from(
@@ -265,17 +283,37 @@ impl CredentialProvider for WebIdentityProvider {
             .map_err(|_| CredentialError::Configuration("invalid STS request"))?
             .body(body.as_bytes().to_vec());
         request.max_response_bytes = Some(MAX_CONFIG_BYTES);
-        let response = self
-            .client
-            .send(request)
-            .await
-            .map_err(|error| CredentialError::Sts(PublicApiError::from_transport(&error)))?;
+        let response = match self.client.send(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                let err = CredentialError::Sts(PublicApiError::from_transport(&error));
+                model::log::warn(
+                    "public-client",
+                    "STS web identity exchange failed",
+                    &[model::log::Field::display("error", &err)],
+                );
+                return Err(err);
+            }
+        };
         if !response.status.is_success() {
-            return Err(CredentialError::Sts(PublicApiError::from_response(
+            let err = CredentialError::Sts(PublicApiError::from_response(
+                contracts::public_api::ServiceId::Sts,
                 &response,
-            )));
+            ));
+            model::log::warn(
+                "public-client",
+                "STS web identity exchange failed",
+                &[model::log::Field::display("error", &err)],
+            );
+            return Err(err);
         }
-        decode_sts_credentials(&response.body)
+        decode_sts_credentials(&response.body).inspect_err(|err| {
+            model::log::warn(
+                "public-client",
+                "STS web identity exchange failed",
+                &[model::log::Field::display("error", err)],
+            );
+        })
     }
 }
 

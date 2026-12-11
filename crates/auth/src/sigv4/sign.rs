@@ -28,8 +28,32 @@ impl RequestSigner for SigV4Signer {
         service: &str,
         now_secs: u64,
     ) -> Result<(), PublicApiError> {
-        sign_request(request, credentials, region, service, now_secs)
-            .map_err(|_| PublicApiError::Signing)
+        match sign_request(request, credentials, region, service, now_secs) {
+            Ok(()) => {
+                model::log::debug(
+                    "sigv4",
+                    "signed public API request",
+                    &[
+                        model::log::Field::str("service", service),
+                        model::log::Field::str("region", region),
+                        model::log::Field::str("access_key_id", &credentials.access_key_id),
+                    ],
+                );
+                Ok(())
+            }
+            Err(error) => {
+                model::log::warn(
+                    "sigv4",
+                    "failed to sign public API request",
+                    &[
+                        model::log::Field::str("service", service),
+                        model::log::Field::str("region", region),
+                        model::log::Field::display("error", &error),
+                    ],
+                );
+                Err(PublicApiError::Signing)
+            }
+        }
     }
 }
 
@@ -323,5 +347,75 @@ mod tests {
             assert!(!request.headers().contains_key(amz::SECURITY_TOKEN));
             verify(&request, &credentials(None)).unwrap();
         }
+    }
+
+    #[test]
+    fn sigv4_signer_logs_never_expose_secret_material() {
+        let capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
+        let secret_key = "test-only-sigv4-secret-key-sentinel";
+        let session_token = "test-only-sigv4-session-token-sentinel";
+        let bad_token = "test-only-invalid-token\r\nleak-sentinel";
+        let creds = Credentials {
+            access_key_id: "AKIDLOGTEST".to_owned(),
+            secret_access_key: SecretString::new(secret_key),
+            session_token: Some(SecretString::new(session_token)),
+            expires_at: None,
+        };
+
+        // 1. Successful signing via RequestSigner::sign.
+        let mut ok_req = Request::builder()
+            .method("POST")
+            .uri("https://example.amazonaws.com/")
+            .body(Bytes::from_static(b"payload"))
+            .unwrap();
+        SigV4Signer
+            .sign(&mut ok_req, &creds, REGION, SERVICE, NOW)
+            .unwrap();
+        verify(&ok_req, &creds).unwrap();
+
+        // 2. Error path: missing Host header on origin-form URI.
+        let mut missing_host = Request::builder()
+            .method("GET")
+            .uri("/missing-host")
+            .body(Bytes::new())
+            .unwrap();
+        assert_eq!(
+            SigV4Signer.sign(&mut missing_host, &creds, REGION, SERVICE, NOW),
+            Err(PublicApiError::Signing)
+        );
+
+        // 3. Error path: invalid session token header bytes must not leak in error logs.
+        let bad_creds = Credentials {
+            access_key_id: "AKIDLOGTEST".to_owned(),
+            secret_access_key: SecretString::new(secret_key),
+            session_token: Some(SecretString::new(bad_token)),
+            expires_at: None,
+        };
+        let mut bad_token_req = Request::builder()
+            .method("GET")
+            .uri("https://example.amazonaws.com/")
+            .body(Bytes::new())
+            .unwrap();
+        assert_eq!(
+            SigV4Signer.sign(&mut bad_token_req, &bad_creds, REGION, SERVICE, NOW),
+            Err(PublicApiError::Signing)
+        );
+
+        let logs = capture.snapshot();
+        assert!(logs.contains("signed public API request"), "{logs}");
+        assert!(logs.contains("failed to sign public API request"), "{logs}");
+        assert!(!logs.contains(secret_key), "secret key leaked in logs");
+        assert!(
+            !logs.contains(session_token),
+            "session token leaked in logs"
+        );
+        assert!(
+            !logs.contains("test-only-invalid-token"),
+            "invalid session token leaked in logs"
+        );
+        assert!(
+            !logs.contains("leak-sentinel"),
+            "invalid session token suffix leaked in logs"
+        );
     }
 }

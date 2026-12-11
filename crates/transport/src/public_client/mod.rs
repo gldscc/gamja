@@ -157,14 +157,33 @@ impl PublicClient {
                 service.sigv4_name(),
                 now,
             )?;
+            model::log::debug(
+                "public-client",
+                "sending signed public API request",
+                &[
+                    model::log::Field::str("service", service.sigv4_name()),
+                    model::log::Field::display("method", signed.method()),
+                    model::log::Field::usize("attempt", attempt),
+                ],
+            );
             let (parts, body) = signed.into_parts();
             let mut outgoing = HttpRequest::new(parts.method, &url).body(body);
             outgoing.headers = parts.headers;
             let error = match self.client.send(outgoing).await {
                 Ok(response) if response.status.is_success() => return Ok(response),
-                Ok(response) => PublicApiError::from_response(&response),
+                Ok(response) => PublicApiError::from_response(service, &response),
                 Err(error) => PublicApiError::from_transport(&error),
             };
+            model::log::warn(
+                "public-client",
+                "public API request failed",
+                &[
+                    model::log::Field::str("service", service.sigv4_name()),
+                    model::log::Field::usize("attempt", attempt),
+                    model::log::Field::bool("retryable", error.retryable()),
+                    model::log::Field::display("error", &error),
+                ],
+            );
             if attempt == max_attempts || !error.retryable() {
                 return Err(error);
             }
@@ -223,6 +242,7 @@ mod tests {
 
     #[tokio::test]
     async fn idempotent_retries_and_typed_errors() {
+        let log_capture = model::log::LogCapture::new(model::log::LogLevel::Debug);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -315,6 +335,11 @@ mod tests {
             Err(PublicApiError::InvalidRequest(_))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 5);
+        let logs = log_capture.snapshot();
+        assert!(logs.contains("sending signed public API request"), "{logs}");
+        assert!(logs.contains("public API request failed"), "{logs}");
+        assert!(!logs.contains("test-key"), "secret key leaked in logs");
+        assert!(!logs.contains("test-token"), "session token leaked in logs");
         drop(client);
         server.abort();
         let _ = server.await;
