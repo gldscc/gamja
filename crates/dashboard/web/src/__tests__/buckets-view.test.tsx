@@ -370,7 +370,7 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
     expect(await screen.findByText('train.parquet')).toBeInTheDocument();
   });
 
-  it('shows access-denied toast on 403 and generic error toast on 500 when loading bucket objects', async () => {
+  it('shows inline access-denied on 403 and server error on 500 when loading bucket objects', async () => {
     vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
     vi.mocked(api.getCatalog).mockImplementation(async (params) => {
       if (!params?.bucket) return { buckets: ['secret-bucket'], prefixes: [], objects: [] };
@@ -386,7 +386,11 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
       />,
     );
 
-    expect(await screen.findByText('Access denied for bucket.')).toBeInTheDocument();
+    const deniedRow = await screen.findByRole('row', { name: /HTTP 403/ });
+    const denied = within(deniedRow).getByRole('alert');
+    expect(denied).toHaveTextContent('Could not load Objects');
+    expect(denied).toHaveTextContent('Your account does not have permission to view this.');
+    expect(within(denied).getByRole('button', { name: 'Try again' })).toBeInTheDocument();
 
     vi.mocked(api.getCatalog).mockImplementation(async (params) => {
       if (!params?.bucket) return { buckets: ['broken-bucket'], prefixes: [], objects: [] };
@@ -406,7 +410,12 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
       </TooltipProvider>,
     );
 
-    expect(await screen.findByText('Failed to load bucket objects.')).toBeInTheDocument();
+    const failedRow = await screen.findByRole('row', { name: /HTTP 500/ });
+    const failed = within(failedRow).getByRole('alert');
+    expect(failed).toHaveTextContent('Could not load Objects');
+    expect(failed).toHaveTextContent('The server reported an internal error.');
+    expect(within(failed).getByRole('button', { name: 'Try again' })).toBeInTheDocument();
+    expect(screen.queryByText('No objects in this prefix.')).not.toBeInTheDocument();
   });
 
   it('lists unfinished resumable uploads, discards a session, and enforces max_upload_bytes guard', async () => {
