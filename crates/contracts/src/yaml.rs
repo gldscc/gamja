@@ -1,4 +1,4 @@
-//! Bounded zero-dependency YAML-subset & JSON-to-`serde_json::Value` parser for authz manifests.
+//! Bounded YAML-subset/JSON parser and deterministic YAML emission for declarative documents.
 
 use crate::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
@@ -320,5 +320,120 @@ fn parse_scalar_or_flow(raw: &str) -> Result<Value> {
             }
             Ok(Value::String(t.to_owned()))
         }
+    }
+}
+
+/// Emit a deterministic block-style YAML document. Quoting strings with the
+/// JSON escape grammar prevents YAML implicit typing (including YAML 1.1
+/// booleans and timestamps). Empty collections retain their exact type.
+pub fn emit_yaml(value: &Value) -> String {
+    let mut out = String::new();
+    emit_node(value, 0, &mut out);
+    out
+}
+
+fn is_block(value: &Value) -> bool {
+    matches!(value, Value::Object(map) if !map.is_empty())
+        || matches!(value, Value::Array(items) if !items.is_empty())
+}
+
+fn emit_node(value: &Value, indent: usize, out: &mut String) {
+    let padding = " ".repeat(indent);
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort_unstable();
+            for key in keys {
+                out.push_str(&padding);
+                emit_quoted(key, out);
+                out.push(':');
+                emit_after_indicator(&map[key], indent, out);
+            }
+        }
+        Value::Array(items) if !items.is_empty() => {
+            for item in items {
+                out.push_str(&padding);
+                out.push('-');
+                emit_after_indicator(item, indent, out);
+            }
+        }
+        _ => {
+            out.push_str(&padding);
+            emit_scalar(value, out);
+            out.push('\n');
+        }
+    }
+}
+
+fn emit_after_indicator(value: &Value, indent: usize, out: &mut String) {
+    if is_block(value) {
+        out.push('\n');
+        emit_node(value, indent + 2, out);
+    } else {
+        out.push(' ');
+        emit_scalar(value, out);
+        out.push('\n');
+    }
+}
+
+fn emit_scalar(value: &Value, out: &mut String) {
+    if let Value::String(text) = value {
+        emit_quoted(text, out);
+    } else {
+        out.push_str(&value.to_string());
+    }
+}
+
+fn emit_quoted(text: &str, out: &mut String) {
+    // JSON double-quoted syntax is a subset of YAML. Escape the additional
+    // Unicode controls and separators that YAML would reject or fold.
+    for ch in Value::String(text.to_owned()).to_string().chars() {
+        if matches!(
+            ch,
+            '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}'
+        ) {
+            out.push_str(&format!("\\u{:04x}", u32::from(ch)));
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+#[cfg(test)]
+mod emitter_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn emits_sorted_blocks_and_preserves_ambiguous_scalars() {
+        let one = json!({
+            "yes": "yes",
+            "a: #": ["true", {"null": "line\n\"quoted\""}, null, [], {}],
+            "number": "123",
+        });
+        let mut other = Map::new();
+        other.insert("number".into(), one["number"].clone());
+        other.insert("yes".into(), one["yes"].clone());
+        other.insert("a: #".into(), one["a: #"].clone());
+        let expected = concat!(
+            "\"a: #\":\n",
+            "  - \"true\"\n",
+            "  -\n",
+            "    \"null\": \"line\\n\\\"quoted\\\"\"\n",
+            "  - null\n",
+            "  - []\n",
+            "  - {}\n",
+            "\"number\": \"123\"\n",
+            "\"yes\": \"yes\"\n",
+        );
+        assert_eq!(emit_yaml(&one), expected);
+        assert_eq!(emit_yaml(&Value::Object(other)), expected);
+        assert_eq!(parse_json_or_yaml(expected).unwrap(), one);
+        let unicode = json!({"line": "a\u{85}b\u{2028}c\u{2029}d\u{7f}"});
+        assert_eq!(
+            emit_yaml(&unicode),
+            "\"line\": \"a\\u0085b\\u2028c\\u2029d\\u007f\"\n"
+        );
+        assert_eq!(parse_json_or_yaml(&emit_yaml(&unicode)).unwrap(), unicode);
     }
 }

@@ -1,0 +1,558 @@
+#![allow(clippy::unwrap_used)]
+
+use serde_json::{Value, json};
+use stack::spec::*;
+
+const SHOP: &str = include_str!("fixtures/shop.toml");
+const ARN: &str = "arn:gamja:secretsmanager:us-east-1:acme:secret:shop/db";
+
+fn shop() -> StackSpec {
+    parse_toml(SHOP).unwrap()
+}
+
+fn value() -> Value {
+    serde_json::to_value(shop()).unwrap()
+}
+
+fn decode(value: Value) -> StackSpec {
+    serde_json::from_value(value).unwrap()
+}
+
+fn errors(value: Value) -> Vec<SpecError> {
+    validate(&decode(value)).unwrap_err()
+}
+
+fn assert_error(errors: &[SpecError], kind: SpecErrorKind, path: &str) {
+    assert!(
+        errors.iter().any(|e| e.kind == kind && e.path == path),
+        "expected {kind:?} at {path}, got {errors:?}"
+    );
+}
+
+#[test]
+fn shop_round_trips_toml_and_crd_json_with_same_digest() {
+    let original = shop();
+    let expected = digest(&validate(&original).unwrap());
+    let toml = to_toml(&original);
+    let reparsed = parse_toml(&toml).unwrap();
+    assert_eq!(reparsed, original);
+    assert_eq!(digest(&validate(&reparsed).unwrap()), expected);
+    let json = serde_json::to_string(&original).unwrap();
+    let crd: StackSpec = serde_json::from_str(&json).unwrap();
+    assert_eq!(crd, original);
+    assert_eq!(digest(&validate(&crd).unwrap()), expected);
+    assert_eq!(expected.to_string().len(), 64);
+    let mut changed = crd;
+    changed.name = "other".into();
+    assert_ne!(digest(&validate(&changed).unwrap()), expected);
+
+    assert_eq!(
+        original.buckets["assets"].deletion_policy,
+        DeletionPolicy::Retain
+    );
+    assert_eq!(
+        original.tables["orders"].deletion_policy,
+        DeletionPolicy::Retain
+    );
+    assert_eq!(
+        original.functions["ingest"].deletion_policy,
+        DeletionPolicy::Delete
+    );
+    assert_eq!(
+        original.triggers["on-order"].deletion_policy,
+        DeletionPolicy::Delete
+    );
+    assert_eq!(original.functions["ingest"].on_branch, OnBranch::Deploy);
+    assert!(!original.functions["ingest"].adopt);
+    assert!(original.triggers["on-order"].enabled);
+    assert!(original.buckets["assets"].name.is_none());
+}
+
+fn full() -> Value {
+    let mut spec = value();
+    spec["buckets"]["assets"]["policy"] = json!({
+        "Version": "2012-10-17",
+        "Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "ref:bucket.assets/*"}]
+    });
+    spec["rdb"]["database"] = json!({
+        "adminSecret": {"secretArn": ARN},
+        "roles": {
+            "reader": {},
+            "user": {"login": true, "password": {"secretArn": ARN}, "memberOf": ["reader"]}
+        }
+    });
+    spec["kv"]["cache"] = json!({"engine":"redis", "tls":true, "tags":{"team":"shop"}});
+    spec["queues"]["work"] =
+        json!({"name":"some-queue.fifo", "fifo":true, "attributes":{"VisibilityTimeout":"30"}});
+    spec["iam"] = json!({
+        "policies": {"reader": {"Version":"2012-10-17", "Statement": [{
+            "Effect":"Allow", "Action":"s3:*", "Resource":["ref:bucket.assets", "ref:bucket.assets/*"]
+        }]}},
+        "roles": {
+            "worker": {"trust":{"kubernetesServiceAccount":{"namespace":"shop","name":"worker"}}, "policies":["reader"]},
+            "other": {"trust":{"principal":{"arn":"arn:gamja:iam::acme:role/worker"}}},
+            "document": {"trust":{"document":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Principal":"*"}]}}}
+        }
+    });
+    spec["functions"]["ingest"]["role"] = json!("worker");
+    spec["functions"]["consumer"] = json!({
+        "runtime":"js", "handler":"index.handler", "code":{"bucket":"existing-code","key":"worker.zip"}
+    });
+    spec["functions"]["timer"] = json!({
+        "runtime":"js", "handler":"index.handler", "code":{"sha256":"a".repeat(64)}
+    });
+    spec["triggers"]["work"] = json!({"function":"consumer","source":{"sqs":{"queue":"work"}}});
+    spec["triggers"]["on-object"] = json!({
+        "function":"ingest","source":{"s3":{"bucket":"assets", "events":["s3:ObjectCreated:*"], "prefix":"upload/"}}
+    });
+    spec["triggers"]["timer"] = json!({"function":"timer","source":{"schedule":{"expression":"rate(1 minute)"}}, "onFailure":"work"});
+    spec["outputs"] = json!({"appRole":"worker","exportSecrets":{"DB_PASSWORD":{"secretArn":ARN}}});
+    spec
+}
+
+#[test]
+fn every_resource_and_variant_round_trips_with_rust_defaults() {
+    let spec = decode(full());
+    let valid = validate(&spec).unwrap();
+    let round_trip = parse_toml(&to_toml(&spec)).unwrap();
+    assert_eq!(round_trip, spec);
+    assert_eq!(digest(&validate(&round_trip).unwrap()), digest(&valid));
+    assert_eq!(spec.rdb["database"].deletion_policy, DeletionPolicy::Retain);
+    assert_eq!(spec.kv["cache"].deletion_policy, DeletionPolicy::Retain);
+    assert_eq!(spec.queues["work"].deletion_policy, DeletionPolicy::Delete);
+    assert_eq!(
+        spec.iam.roles["worker"].deletion_policy,
+        DeletionPolicy::Delete
+    );
+    assert!(spec.queues["work"].fifo);
+    let resolved = ResolvedStackSpec::try_from(valid).unwrap();
+    assert_eq!(
+        resolved.as_spec().rdb["database"]
+            .admin_secret
+            .secret_arn
+            .as_str(),
+        ARN
+    );
+    assert_eq!(
+        serde_json::to_value(resolved).unwrap(),
+        serde_json::to_value(spec).unwrap()
+    );
+}
+
+#[test]
+fn codec_accepts_exact_limit_and_rejects_excess_without_echoing_input() {
+    let prefix = "apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n#";
+    let at_limit = format!("{prefix}{}", " ".repeat(MAX_SPEC_BYTES - prefix.len()));
+    assert_eq!(at_limit.len(), MAX_SPEC_BYTES);
+    assert!(parse_toml(&at_limit).is_ok());
+    let over = format!("{at_limit}x");
+    let error = parse_toml(&over).unwrap_err();
+    assert_eq!(error.kind, SpecErrorKind::InputTooLarge);
+    assert_eq!(error.path, "");
+    let bad = parse_toml(&format!(
+        "{SHOP}\n[functions.improper]\npassword = \"hunter2\""
+    ))
+    .unwrap_err();
+    assert_eq!(bad.kind, SpecErrorKind::Parse);
+    assert!(!bad.to_string().contains("hunter2"));
+}
+
+#[test]
+fn closed_types_reject_plaintext_and_unknown_nested_fields() {
+    for (path, bad) in [
+        ("/functions/ingest/password", json!("hunter2")),
+        ("/functions/ingest/code/password", json!("hunter2")),
+        (
+            "/functions/ingest/secrets/DB_PASSWORD/password",
+            json!("hunter2"),
+        ),
+        (
+            "/functions/ingest/secrets/DB_PASSWORD/secretKeyRef",
+            json!({"name":"s","key":"p"}),
+        ),
+        ("/tables/orders/partitionKey/unknown", json!("x")),
+        ("/triggers/on-order/source/tableStream/unknown", json!("x")),
+    ] {
+        let mut spec = value();
+        let (parent, field) = path.rsplit_once('/').unwrap();
+        spec.pointer_mut(parent).unwrap()[field] = bad;
+        assert!(serde_json::from_value::<StackSpec>(spec).is_err(), "{path}");
+    }
+    let mut spec = full();
+    spec["rdb"]["database"]["roles"]["user"]["password"] = json!("hunter2");
+    assert!(serde_json::from_value::<StackSpec>(spec).is_err());
+    let mut spec = value();
+    spec["functions"]["ingest"]["secrets"]["DB_PASSWORD"] = json!({"secretArn":"hunter2"});
+    assert!(serde_json::from_value::<StackSpec>(spec).is_err());
+    assert!(parse_toml(&SHOP.replace("v1alpha1", "v1alpha2")).is_err());
+}
+
+#[test]
+fn name_boundaries_and_exact_pointers() {
+    let mut spec = full();
+    spec["name"] = json!(" ");
+    spec["codeBucket"] = json!("Upper");
+    spec["buckets"]["assets"]["name"] = json!("a".repeat(64));
+    spec["queues"]["work"]["name"] = json!("a".repeat(76) + ".fifo");
+    spec["tables"]["orders"]["name"] = json!("x");
+    spec["functions"]["ingest"]["name"] = json!("invalid.name");
+    spec["kv"]["cache"]["name"] = json!("_bad");
+    spec["rdb"]["database"]["name"] = json!("bad/name");
+    spec["triggers"]["on-order"]["name"] = json!("bad/name");
+    spec["iam"]["roles"]["worker"]["name"] = json!("?");
+    let found = errors(spec);
+    for path in [
+        "/name",
+        "/codeBucket",
+        "/buckets/assets/name",
+        "/queues/work/name",
+        "/tables/orders/name",
+        "/functions/ingest/name",
+        "/kv/cache/name",
+        "/rdb/database/name",
+        "/triggers/on-order/name",
+        "/iam/roles/worker/name",
+    ] {
+        assert_error(&found, SpecErrorKind::InvalidName, path);
+    }
+    // Name length exactly 80 (including .fifo) is accepted; 81 is not.
+    let mut spec = full();
+    spec["buckets"]["assets"]["name"] = json!("a".repeat(63));
+    spec["queues"]["work"]["name"] = json!("a".repeat(75) + ".fifo");
+    assert!(validate(&decode(spec.clone())).is_ok());
+    spec["queues"]["work"]["name"] = json!("bad.queue.fifo");
+    assert_error(
+        &errors(spec),
+        SpecErrorKind::InvalidName,
+        "/queues/work/name",
+    );
+    let mut spec = full();
+    spec["buckets"]["assets"]["name"] = json!("UPPER");
+    spec["queues"]["work"]["name"] = json!("not-fifo");
+    let found = errors(spec);
+    assert_error(&found, SpecErrorKind::InvalidName, "/buckets/assets/name");
+    assert_error(&found, SpecErrorKind::InvalidName, "/queues/work/name");
+}
+
+#[test]
+fn each_reference_resolves_to_the_expected_kind_and_reports_its_path() {
+    let mut spec = full();
+    spec["functions"]["ingest"]["role"] = json!("assets"); // bucket exists, role does not
+    spec["triggers"]["on-order"]["function"] = json!("orders");
+    spec["triggers"]["on-order"]["source"]["tableStream"]["table"] = json!("assets");
+    spec["triggers"]["work"]["source"]["sqs"]["queue"] = json!("assets");
+    spec["triggers"]["on-object"]["source"]["s3"]["bucket"] = json!("orders");
+    spec["triggers"]["timer"]["onFailure"] = json!("assets");
+    spec["iam"]["roles"]["worker"]["policies"] = json!(["orders"]);
+    spec["iam"]["policies"]["reader"]["Statement"][0]["Resource"] = json!(["ref:bucket.orders"]);
+    spec["rdb"]["database"]["roles"]["user"]["memberOf"] = json!(["reader-missing"]);
+    spec["outputs"]["appRole"] = json!("orders");
+    let found = errors(spec);
+    for path in [
+        "/functions/ingest/role",
+        "/triggers/on-order/function",
+        "/triggers/on-order/source/tableStream/table",
+        "/triggers/work/source/sqs/queue",
+        "/triggers/on-object/source/s3/bucket",
+        "/triggers/timer/onFailure",
+        "/iam/roles/worker/policies/0",
+        "/iam/policies/reader/Statement/0/Resource/0",
+        "/rdb/database/roles/user/memberOf/0",
+        "/outputs/appRole",
+    ] {
+        assert_error(&found, SpecErrorKind::UnresolvedReference, path);
+    }
+    assert_eq!(found.len(), 10);
+}
+
+#[test]
+fn detects_cycles_including_self_cycles_without_rejecting_shared_dependencies() {
+    let mut spec = full();
+    // reader -> user -> reader
+    spec["rdb"]["database"]["roles"]["reader"]["memberOf"] = json!(["user"]);
+    // ingest -> worker -> reader policy -> ingest
+    spec["iam"]["policies"]["reader"]["Statement"][0]["Resource"] = json!("ref:function.ingest");
+    let found = errors(spec);
+    assert_error(
+        &found,
+        SpecErrorKind::DependencyCycle,
+        "/rdb/database/roles/user/memberOf/0",
+    );
+    assert_error(
+        &found,
+        SpecErrorKind::DependencyCycle,
+        "/iam/policies/reader/Statement/0/Resource",
+    );
+    let mut spec = full();
+    spec["rdb"]["database"]["roles"]["reader"]["memberOf"] = json!(["reader"]);
+    assert_error(
+        &errors(spec),
+        SpecErrorKind::DependencyCycle,
+        "/rdb/database/roles/reader/memberOf/0",
+    );
+    assert!(validate(&decode(full())).is_ok());
+}
+
+#[test]
+fn resource_count_limit_and_duplicate_trigger() {
+    let mut spec = decode(json!({"apiVersion":"stack.gamja.io/v1alpha1", "name":"shop"}));
+    let mut bucket = shop().buckets["assets"].clone();
+    bucket.auto_index = None;
+    for index in 0..MAX_RESOURCES {
+        spec.buckets.insert(format!("b-{index}"), bucket.clone());
+    }
+    assert!(validate(&spec).is_ok());
+    spec.buckets.insert("overflow".into(), bucket);
+    assert_error(
+        &validate(&spec).unwrap_err(),
+        SpecErrorKind::TooManyResources,
+        "",
+    );
+    let mut spec = value();
+    spec["triggers"]["z-duplicate"] = spec["triggers"]["on-order"].clone();
+    assert_error(
+        &errors(spec),
+        SpecErrorKind::DuplicateTrigger,
+        "/triggers/z-duplicate/source",
+    );
+}
+
+#[test]
+fn secret_detection_does_not_echo_values_and_escapes_json_pointers() {
+    let mut spec = full();
+    spec["functions"]["ingest"]["env"] = json!({
+        "API_KEY": "x",
+        "secret/url~key": "x",
+        "PassWd": "x",
+        "password": "x",
+        "myToken": "x",
+        "privateKey": "x",
+        "apikey": "x",
+        "DB_PASSWORD": "x",
+        "ORDINARY": "prefix AKIAABCDEFGHIJKLMNOP trailing",
+        "CERT": "-----BEGIN PRIVATE KEY-----",
+        "SAFE": "a normal value"
+    });
+    let found = errors(spec);
+    for field in [
+        "API_KEY",
+        "secret~1url~0key",
+        "PassWd",
+        "password",
+        "myToken",
+        "privateKey",
+        "apikey",
+        "DB_PASSWORD",
+        "ORDINARY",
+        "CERT",
+    ] {
+        assert_error(
+            &found,
+            SpecErrorKind::PlaintextSecret,
+            &format!("/functions/ingest/env/{field}"),
+        );
+    }
+    assert_error(
+        &found,
+        SpecErrorKind::EnvSecretConflict,
+        "/functions/ingest/env/DB_PASSWORD",
+    );
+    assert_eq!(found.len(), 11);
+    assert!(!format!("{found:?}").contains("AKIAABCDEFGHIJKLMNOP"));
+    assert!(!format!("{found:?}").contains("-----BEGIN"));
+}
+
+#[test]
+fn kubernetes_refs_parse_but_cannot_cross_engine_boundary() {
+    for (path, secret) in [
+        (
+            "/functions/ingest/secrets/DB_PASSWORD",
+            json!({"secretKeyRef":{"name":"db","key":"password"}}),
+        ),
+        (
+            "/rdb/database/adminSecret",
+            json!({"secretKeyRef":{"name":"db","key":"admin"}}),
+        ),
+        (
+            "/rdb/database/roles/user/password",
+            json!({"secretKeyRef":{"name":"db","key":"password"}}),
+        ),
+        (
+            "/outputs/exportSecrets/DB_PASSWORD",
+            json!({"secretKeyRef":{"name":"db","key":"password"}}),
+        ),
+    ] {
+        let mut spec = full();
+        *spec.pointer_mut(path).unwrap() = secret;
+        let spec = decode(spec);
+        assert_eq!(parse_toml(&to_toml(&spec)).unwrap(), spec);
+        let valid = validate(&spec).unwrap();
+        let err = ResolvedStackSpec::try_from(valid).unwrap_err();
+        assert_eq!(err.kind, SpecErrorKind::UnresolvedSecret);
+        assert_eq!(err.path, path);
+    }
+    let mut spec = full();
+    spec["outputs"]["exportSecrets"]["DB_PASSWORD"] = json!({"secretKeyRef":{"name":"", "key":""}});
+    let found = errors(spec);
+    assert_error(
+        &found,
+        SpecErrorKind::InvalidSecretRef,
+        "/outputs/exportSecrets/DB_PASSWORD/secretKeyRef/name",
+    );
+    assert_error(
+        &found,
+        SpecErrorKind::InvalidSecretRef,
+        "/outputs/exportSecrets/DB_PASSWORD/secretKeyRef/key",
+    );
+}
+
+#[test]
+fn table_conversion_uses_canonical_validation_and_round_trips_contract() {
+    let spec = shop();
+    let table = contracts::table::TableSpec::from(NamedTableSpec(
+        "orders".into(),
+        spec.tables["orders"].clone(),
+    ));
+    assert_eq!(table.name, "orders");
+    table.validate().unwrap();
+    let again = contracts::table::TableSpec::from(NamedTableSpec(
+        "ignored".into(),
+        TableSpec::from(table.clone()),
+    ));
+    assert_eq!(again, table);
+    let mut spec = value();
+    spec["tables"]["orders"]["vectorIndexes"] = json!([{
+        "name":"vec", "vectorAttr":"embedding", "dimension":0,
+        "metric":"cosine", "quantization":"float32", "nlist":1
+    }]);
+    assert_error(&errors(spec), SpecErrorKind::InvalidTable, "/tables/orders");
+}
+
+#[test]
+fn json_schema_has_no_defaults_and_is_golden() {
+    let schema = json_schema();
+    fn no_defaults(value: &Value) {
+        match value {
+            Value::Object(map) => {
+                assert!(!map.contains_key("default"));
+                map.values().for_each(no_defaults);
+            }
+            Value::Array(items) => items.iter().for_each(no_defaults),
+            _ => {}
+        }
+    }
+    no_defaults(&schema);
+    let generated = serde_json::to_string_pretty(&schema).unwrap();
+    assert_eq!(
+        format!("{generated}\n"),
+        include_str!("fixtures/stack.schema.json")
+    );
+}
+
+#[test]
+fn policy_json_values_and_full_u64_table_contract_round_trip() {
+    let mut source = full();
+    source["tables"]["orders"]["incarnation"] = json!(u64::MAX);
+    source["iam"]["policies"]["reader"]["Statement"][0]["Condition"] =
+        json!({"StringEquals": {"key": null}});
+    let spec = decode(source);
+    let expected = digest(&validate(&spec).unwrap());
+    let reparsed = parse_toml(&to_toml(&spec)).unwrap();
+    assert_eq!(digest(&validate(&reparsed).unwrap()), expected);
+
+    // A serialized IAM JSON document and an inline object have one canonical digest.
+    let mut string_form = serde_json::to_value(spec).unwrap();
+    let document = string_form["iam"]["policies"]["reader"].to_string();
+    string_form["iam"]["policies"]["reader"] = json!(document);
+    assert_eq!(digest(&validate(&decode(string_form)).unwrap()), expected);
+}
+
+#[test]
+fn duplicate_s3_event_set_ignores_event_order() {
+    let mut spec = full();
+    spec["triggers"]["on-object"]["source"]["s3"]["events"] =
+        json!(["s3:ObjectRemoved:*", "s3:ObjectCreated:*"]);
+    spec["triggers"]["z-object"] = spec["triggers"]["on-object"].clone();
+    spec["triggers"]["z-object"]["source"]["s3"]["events"] =
+        json!(["s3:ObjectCreated:*", "s3:ObjectRemoved:*"]);
+    assert_error(
+        &errors(spec),
+        SpecErrorKind::DuplicateTrigger,
+        "/triggers/z-object/source",
+    );
+}
+
+#[test]
+fn malformed_or_wrong_kind_policy_refs_are_reported_at_existing_json_pointers() {
+    let mut spec = full();
+    spec["iam"]["policies"]["reader"] = json!(r#"{"Statement":{"Resource":"ref:unknown.x"}}"#);
+    assert_error(
+        &errors(spec),
+        SpecErrorKind::UnresolvedReference,
+        "/iam/policies/reader",
+    );
+    let mut spec = full();
+    spec["iam"]["policies"]["reader"] = json!("not JSON");
+    assert_error(
+        &errors(spec),
+        SpecErrorKind::InvalidPolicy,
+        "/iam/policies/reader",
+    );
+    let mut spec = full();
+    spec["iam"]["policies"]["reader"] = json!({"Statement":{"Resource":"ref:bucket"}});
+    assert_error(
+        &errors(spec),
+        SpecErrorKind::UnresolvedReference,
+        "/iam/policies/reader/Statement/Resource",
+    );
+}
+
+#[test]
+fn limit_counts_nested_lowerable_resources_and_bounds_canonical_export() {
+    let mut spec = decode(json!({"apiVersion":"stack.gamja.io/v1alpha1", "name":"shop"}));
+    let mut bucket = shop().buckets["assets"].clone();
+    bucket.policy = Some(PolicyDocument::Object(json!({"Statement":[]})));
+    for index in 0..(MAX_RESOURCES / 3) {
+        spec.buckets.insert(format!("b-{index}"), bucket.clone());
+    }
+    // 166 buckets with a policy + auto index = 498 independent resources.
+    assert!(validate(&spec).is_ok());
+    spec.buckets.insert("overflow".into(), bucket);
+    assert_error(
+        &validate(&spec).unwrap_err(),
+        SpecErrorKind::TooManyResources,
+        "",
+    );
+    let mut spec = shop();
+    spec.functions
+        .get_mut("ingest")
+        .unwrap()
+        .env
+        .insert("DATA".into(), "x".repeat(MAX_SPEC_BYTES));
+    assert_error(
+        &validate(&spec).unwrap_err(),
+        SpecErrorKind::InputTooLarge,
+        "",
+    );
+}
+
+#[test]
+fn logical_names_support_the_full_kind_specific_physical_bounds() {
+    let mut spec = full();
+    let table = spec["tables"]
+        .as_object_mut()
+        .unwrap()
+        .remove("orders")
+        .unwrap();
+    let name = "t".repeat(contracts::table::MAX_TABLE_NAME_BYTES);
+    spec["tables"][&name] = table;
+    spec["triggers"]["on-order"]["source"]["tableStream"]["table"] = json!(name);
+    let policy = spec["iam"]["policies"]
+        .as_object_mut()
+        .unwrap()
+        .remove("reader")
+        .unwrap();
+    spec["iam"]["policies"]["reader@shop"] = policy;
+    spec["iam"]["roles"]["worker"]["policies"] = json!(["reader@shop"]);
+    assert!(validate(&decode(spec)).is_ok());
+}
