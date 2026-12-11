@@ -57,8 +57,7 @@ struct TblState {
     current_range: Option<KeyRange>,
     table_fences: std::collections::BTreeMap<TableId, TableFence>,
 }
-#[derive(Default)]
-struct MockTableAgent(Mutex<TblState>);
+struct MockTableAgent(Mutex<TblState>, ControllerClient);
 
 impl TablePort for MockTableAgent {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
@@ -345,8 +344,10 @@ impl TableSplitPort for MockTableAgent {
                 "simulated primary schema sync failure",
             )));
         }
-        if s.schema_version != 0 && !g.schemas.contains_key(&s.id) {
-            return Err(Error::NotFound);
+        if let Some(current) = g.schemas.get(&s.id) {
+            current.validate_schema_revision(s)?;
+        } else {
+            self.1.authorize_schema_install(s)?;
         }
         g.synced.push(s.id);
         g.schemas.insert(s.id, s.clone());
@@ -416,7 +417,7 @@ fn spawn_table_agent(
     let mut st = sample_agent_status(rep, name, addr, ReplicaRole::Standalone, NodeState::Active);
     st.group_id = None;
     cli.heartbeat(&sample_heartbeat(st))?;
-    let mock = Arc::new(MockTableAgent::default());
+    let mock = Arc::new(MockTableAgent(Mutex::new(TblState::default()), cli));
     let mut scfg = ServerConfig::mtls(addr);
     (scfg.max_connections, scfg.max_workers) = (64, 4);
     let svcs = MultiplexServices::default().with_table(
@@ -1476,6 +1477,161 @@ fn reconcile_sweep_table_scoped_seal_failure_completes_sibling_table_on_same_age
 }
 
 #[test]
+fn schema_publication_recovers_a_primary_that_missed_initial_create_fanout() -> Result<()> {
+    use contracts::{controller::ReplicaGroupRecord, replication::AuthorityTerm};
+    use gamja_controller::store::ControllerCommand;
+    use transport::control::UpdateTableSchemaRequest;
+
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_manual_reconcile_cluster(dir.path(), "initial-schema-recovery")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let restart_cfg = cfg.clone();
+    let node = ControllerNode::start(cfg)?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let (r1, r2) = (replica_id(1), replica_id(2));
+    let (m1, srv1) = spawn_table_agent(&admin, &seeds, "agent-1", r1)?;
+    let (m2, srv2) = spawn_table_agent(&admin, &seeds, "agent-2", r2)?;
+
+    reserve_id_floor(&node, 704)?;
+    let tid = node.store().allocate_user_table_id()?;
+    let mut spec = sample_spec("missed_initial_fanout");
+    spec.incarnation = allocate_table_incarnation();
+    let schema = spec.into_schema(tid);
+    // Commit the same CreateTable command as the HTTP handler, with a fixed
+    // four-partition directory spanning two distinct primaries, so the
+    // interrupted fan-out is deterministic rather than placement-dependent.
+    let groups = [r1, r2].map(|leader_replica| {
+        Ok::<_, Error>(ReplicaGroupRecord {
+            group_id: node.store().allocate_replica_group_id()?,
+            leader_replica,
+            term: AuthorityTerm(1),
+            members: vec![leader_replica],
+            erasure: None,
+            last_promotion_ms: 1000,
+            sub_quorum_fail_closed: false,
+        })
+    });
+    let [g1, g2] = groups;
+    let (g1, g2) = (g1?, g2?);
+    let base_pid = node.store().allocate_partition_id().get();
+    let bounds = [vec![], b"a".to_vec(), b"m".to_vec(), b"z".to_vec()];
+    let directory = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: bounds
+            .iter()
+            .enumerate()
+            .map(|(i, start)| PartitionRange {
+                id: PartitionId(base_pid + i as u64),
+                table_id: tid,
+                start_key: start.clone(),
+                end_key: bounds.get(i + 1).cloned(),
+                group_id: if i < 2 { g1.group_id } else { g2.group_id },
+                epoch: 1,
+            })
+            .collect(),
+    };
+    node.consensus()
+        .propose(ControllerCommand::CreateTable {
+            schema: Box::new(schema.clone()),
+            directory: Box::new(directory.clone()),
+            replica_groups: vec![g1, g2],
+            audit: None,
+        })
+        .unwrap()
+        .into_result()?;
+    // Simulate the post-commit initial synchronization: one primary installs
+    // v0, the other is unavailable before it can install any descriptor.
+    m2.0.lock().fail_sync_schema_tables.insert(tid);
+    m1.sync_table_schema(&schema)?;
+    assert!(matches!(m2.sync_table_schema(&schema), Err(Error::Io(_))));
+    assert_eq!(m1.0.lock().schemas.get(&tid), Some(&schema));
+    assert!(!m2.0.lock().schemas.contains_key(&tid));
+    let described = admin.describe_table(&DescribeTableRequest::by_id(tid))?;
+    assert_eq!(described.schema, schema);
+    assert_eq!(described.directory, directory);
+
+    // While the second primary is still down, the enable request stages v1
+    // and reaches only the first primary. The catalog stays at v0.
+    let enable = UpdateTableSchemaRequest {
+        table_id: tid,
+        expected_schema_version: 0,
+        update: TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::NewImage),
+            label_ms: 1_700_000_004_000,
+        }),
+    };
+    assert!(admin.update_table_schema(&enable).is_err());
+    let pending = node.store().get_table_schema_publication(tid).unwrap();
+    assert_eq!(pending.target_schema.schema_version, 1);
+    assert_eq!(m1.0.lock().schemas.get(&tid), Some(&pending.target_schema));
+    assert!(!m2.0.lock().schemas.contains_key(&tid));
+    assert_eq!(
+        admin
+            .describe_table(&DescribeTableRequest::by_id(tid))?
+            .schema,
+        schema
+    );
+
+    // The pending target and the committed incarnation survive restart.
+    node.shutdown()?;
+    let node = ControllerNode::start(restart_cfg)?;
+    let admin = mk_admin(seeds, &init)?;
+    assert_eq!(
+        node.store().get_table_schema_publication(tid),
+        Some(pending.clone())
+    );
+
+    // On recovery the controller sends the positive target, not a stale v0
+    // create. The catalog lifecycle check permits the missing installation,
+    // and reconciliation can finish without a client retry.
+    m2.0.lock().fail_sync_schema_tables.remove(&tid);
+    gamja_controller::failover::reconcile_once(node.consensus())?;
+    assert!(node.store().get_table_schema_publication(tid).is_none());
+    let enabled = admin
+        .describe_table(&DescribeTableRequest::by_id(tid))?
+        .schema;
+    assert_eq!(enabled, pending.target_schema);
+    assert!(enabled.stream_enabled());
+    for agent in [&m1, &m2] {
+        assert_eq!(agent.0.lock().schemas.get(&tid), Some(&enabled));
+    }
+    assert_eq!(m2.0.lock().synced, vec![tid]);
+
+    // Future updates are no longer blocked by the recovered publication.
+    let disabled = admin
+        .update_table_schema(&UpdateTableSchemaRequest {
+            table_id: tid,
+            expected_schema_version: 1,
+            update: TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+                enabled: false,
+                view_type: None,
+                label_ms: 0,
+            }),
+        })?
+        .schema;
+    assert_eq!(disabled.schema_version, 2);
+    assert!(!disabled.stream_enabled());
+    assert!(node.store().get_table_schema_publication(tid).is_none());
+    assert!(admin.delete_table(&DeleteTableRequest::by_id(tid))?.deleted);
+    for agent in [&m1, &m2] {
+        assert!(matches!(
+            agent.sync_table_schema(&enabled),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            agent.sync_table_schema(&schema),
+            Err(Error::NotFound)
+        ));
+        assert!(!agent.0.lock().schemas.contains_key(&tid));
+    }
+    srv1.shutdown()?;
+    srv2.shutdown()?;
+    node.shutdown()
+}
+
+#[test]
 fn schema_publication_recovers_across_partial_fanout_and_controller_restart() -> Result<()> {
     use gamja_controller::store::ControllerCommand;
     use transport::control::UpdateTableSchemaRequest;
@@ -1615,6 +1771,15 @@ fn schema_publication_recovers_across_partial_fanout_and_controller_restart() ->
     );
     assert_eq!(first.0.lock().schemas.get(&tid).unwrap().schema_version, 2);
     assert_eq!(second.0.lock().schemas.get(&tid).unwrap().schema_version, 1);
+
+    // An expected version of 1 is already stale, even though the v2 fan-out
+    // remains pending. Reject it before any primary receives another RPC.
+    let synced = first.0.lock().synced.len();
+    assert!(matches!(
+        admin.update_table_schema(&disable_req),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(first.0.lock().synced.len(), synced);
 
     put_pk(first, "first-during-disable")?;
     put_pk(second, "second-during-disable")?;

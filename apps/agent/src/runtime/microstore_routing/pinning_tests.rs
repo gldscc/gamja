@@ -648,6 +648,111 @@ fn first_write_pinning_covers_share_block_import_and_table_paths() -> Result<()>
 }
 
 #[test]
+fn missing_initial_schema_recovers_only_while_catalog_incarnation_is_live() -> Result<()> {
+    use contracts::table::{
+        AttributeValue, PartitionId, PollCdcReq, PutItemReq, ReturnValues, StreamConsumerPort,
+        StreamSpecification, StreamViewType, TableSchemaInstallAuthority, TableSchemaUpdate,
+    };
+
+    struct CatalogAuthority(parking_lot::Mutex<Option<TableSchema>>);
+    impl TableSchemaInstallAuthority for CatalogAuthority {
+        fn authorize_schema_install(&self, target: &TableSchema) -> Result<()> {
+            self.0
+                .lock()
+                .as_ref()
+                .ok_or(Error::NotFound)?
+                .validate_schema_revision(target)
+        }
+    }
+
+    let fx = TestFixture::open(4)?;
+    let tid = TableId(504);
+    let mut initial = test_table_schema(tid.0, "missed_initial_schema");
+    initial.incarnation = contracts::table::allocate_table_incarnation();
+    let authority = Arc::new(CatalogAuthority(parking_lot::Mutex::new(Some(
+        initial.clone(),
+    ))));
+    let router = fx
+        .table_router()
+        .as_ref()
+        .clone()
+        .with_schema_install_authority(authority.clone());
+    let baseline_pins = fx.router.pinned_route_count();
+    let mut pending = initial.clone();
+    pending.apply_schema_update(
+        0,
+        &TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::NewImage),
+            label_ms: 1,
+        }),
+    )?;
+
+    // This primary missed the entire initial installation, including the pin.
+    // The pending v1 publication must install the live incarnation atomically.
+    assert!(matches!(router.get_table_schema(tid), Err(Error::NotFound)));
+    let mut wrong_incarnation = pending.clone();
+    wrong_incarnation.incarnation = contracts::table::allocate_table_incarnation();
+    assert!(matches!(
+        router.sync_table_schema(&wrong_incarnation),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(fx.router.pinned_route_count(), baseline_pins);
+    router.sync_table_schema(&pending)?;
+    assert_eq!(router.get_table_schema(tid)?, pending);
+    assert_eq!(fx.router.pinned_route_count(), baseline_pins + 1);
+    router.sync_table_schema(&pending)?;
+
+    // Reopen the runtime over the durable shard and verify the recovered
+    // descriptor drives actual stream emission, not just metadata lookup.
+    drop(router);
+    let router = fx
+        .table_router()
+        .as_ref()
+        .clone()
+        .with_schema_install_authority(authority.clone());
+    assert_eq!(router.get_table_schema(tid)?, pending);
+    router.put_item(&PutItemReq {
+        table_id: tid,
+        item: BTreeMap::from([("pk".into(), AttributeValue::S("after-recovery".into()))]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let cdc = router.poll_cdc(&PollCdcReq {
+        table_id: tid,
+        partition_id: PartitionId(1),
+        after_sequence: 0,
+        limit: 10,
+    })?;
+    assert_eq!(cdc.records.len(), 1);
+    assert_eq!(cdc.high_watermark, 1);
+
+    // Once the catalog drops the incarnation, neither a delayed initial nor
+    // a delayed positive revision may allocate any schema or routing state.
+    *authority.0.lock() = None;
+    router.drop_table_schema(tid)?;
+    for schema in [&initial, &pending] {
+        assert!(matches!(
+            router.sync_table_schema(schema),
+            Err(Error::NotFound)
+        ));
+    }
+    assert!(router.list_tables()?.is_empty());
+    assert_eq!(fx.router.pinned_route_count(), baseline_pins);
+    let prefix = ::table::keys::table_prefix(tid)?;
+    for shard in fx.router.healthy_shards() {
+        assert!(
+            shard
+                .snapshot()?
+                .scan_prefix(&prefix, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn delayed_schema_update_after_drop_leaves_no_schema_keys_or_route_pin() -> Result<()> {
     use contracts::table::{
         AttributeValue, PutItemReq, ReturnValues, StreamSpecification, StreamViewType,

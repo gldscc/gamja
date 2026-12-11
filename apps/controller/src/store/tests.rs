@@ -1548,10 +1548,84 @@ fn update_table_schema_compare_and_swap_replays_identically() {
     );
     assert_parity(&leader);
     assert_parity(&follower);
+
+    // A disable publishes v2 to the catalog before its primary fan-out completes.
+    let disable = TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+        enabled: false,
+        view_type: None,
+        label_ms: 0,
+    });
+    replicate2(&Cmd::UpdateTableSchema {
+        table_id: tid,
+        expected_schema_version: 1,
+        update: disable.clone(),
+    })
+    .into_result()
+    .unwrap();
+    let disabled = leader.get_table_by_id(tid).unwrap().unwrap();
+    assert_eq!(disabled.schema_version, 2);
+    assert!(!disabled.stream_enabled());
+    let pending = leader.get_table_schema_publication(tid).unwrap();
+    assert_eq!(pending.target_schema, disabled);
+    let catalog = leader.snapshot.load_full().catalog.clone();
+    let meta = leader.raft_meta();
+
+    // The prior version cannot drive even an identical disable: it is stale.
+    assert!(matches!(
+        replicate2(&Cmd::UpdateTableSchema {
+            table_id: tid,
+            expected_schema_version: 1,
+            update: disable.clone(),
+        })
+        .into_result(),
+        Err(Error::Conflict(_))
+    ));
+    for store in [&leader, &follower] {
+        assert_eq!(store.raft_meta().revision, meta.revision);
+        assert_eq!(store.raft_meta().domain_revisions, meta.domain_revisions);
+        assert_eq!(store.snapshot.load_full().catalog, catalog);
+        assert_parity(store);
+    }
+
+    // An idempotent request at the actual committed version is accepted
+    // without mutating either the pending publication or the revision.
+    replicate2(&Cmd::UpdateTableSchema {
+        table_id: tid,
+        expected_schema_version: 2,
+        update: disable,
+    })
+    .into_result()
+    .unwrap();
+    for store in [&leader, &follower] {
+        assert_eq!(store.raft_meta().revision, meta.revision);
+        assert_eq!(store.raft_meta().domain_revisions, meta.domain_revisions);
+        assert_eq!(store.snapshot.load_full().catalog, catalog);
+        assert_eq!(
+            store.get_table_schema_publication(tid),
+            Some(pending.clone())
+        );
+        assert_parity(store);
+    }
+
+    // The autonomous completion command does not depend on a stale CAS.
+    replicate2(&Cmd::CompleteTableSchemaPublication {
+        table_id: tid,
+        schema_version: 2,
+        expected_directory_epoch: 1,
+    })
+    .into_result()
+    .unwrap();
+    for store in [&leader, &follower] {
+        assert_eq!(store.get_table_by_id(tid).unwrap(), Some(disabled.clone()));
+        assert!(store.get_table_schema_publication(tid).is_none());
+        assert_parity(store);
+    }
     drop(follower);
     let reopened = ControllerStore::open(follower_dir.path(), group, ReplicaId([2; 16])).unwrap();
-    assert_eq!(reopened.get_table_by_id(tid).unwrap(), Some(expected));
+    assert_eq!(reopened.get_table_by_id(tid).unwrap(), Some(disabled));
     assert!(reopened.get_table_schema_publication(tid).is_none());
+    assert_eq!(reopened.raft_meta().revision, leader.raft_meta().revision);
+    assert_parity(&reopened);
 }
 
 #[test]

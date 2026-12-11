@@ -146,18 +146,7 @@ impl TableEngine {
     pub fn sync_table_schema_revision(&self, schema: &TableSchema) -> Result<TableSchema> {
         schema.validate()?;
         self.mutate_table_schema(schema.id, |current| {
-            if current.schema_version > schema.schema_version {
-                return Err(Error::Conflict("stale controller schema revision".into()));
-            }
-            if current == schema {
-                return Ok(());
-            }
-            let mut comparable = current.clone();
-            comparable.schema_version = schema.schema_version;
-            comparable.stream_specification = schema.stream_specification.clone();
-            if comparable != *schema || current.schema_version == schema.schema_version {
-                return Err(TableConflict::TableSchemaMismatch.into());
-            }
+            current.validate_schema_revision(schema)?;
             *current = schema.clone();
             Ok(())
         })

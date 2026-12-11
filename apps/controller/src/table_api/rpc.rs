@@ -109,8 +109,8 @@ pub(crate) fn reconcile_table_schema_publication(
     let directory = store
         .get_partition_directory(table_id)?
         .ok_or(Error::NotFound)?;
-    // All pending targets have a positive schema revision; the agent rejects
-    // an update if the table has been dropped, without creating schema or pin state.
+    // A primary that missed initial creation may install this target only
+    // after confirming the catalog incarnation under its local DDL lock.
     sync_schema_to_partition_primaries(consensus, &directory, &pub_rec.target_schema)?;
     let committed = consensus.propose(ControllerCommand::CompleteTableSchemaPublication {
         table_id,

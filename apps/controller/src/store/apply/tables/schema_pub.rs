@@ -93,18 +93,12 @@ pub(super) fn apply_update_table_schema(
     let mut pub_tbl = tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?;
     let pending = TABLE_SCHEMA_PUBLICATIONS_TABLE.get_from(&pub_tbl, key.as_slice())?;
 
-    // A disable is advertised before fan-out. Retries of that already-advertised
-    // revision must still drive its durable pending publication to completion.
-    let compare_version = if pending.as_ref().is_some_and(|p| p.target_schema == schema)
-        && expected_schema_version.checked_add(1) == Some(schema.schema_version)
-    {
-        schema.schema_version
-    } else {
-        expected_schema_version
-    };
+    // Always compare against the committed catalog revision, even during a
+    // pending disable. Reconciliation can finish an already-committed target
+    // independently of any stale client request.
     let mut candidate = schema.clone();
     let changed = candidate
-        .apply_schema_update(compare_version, update)
+        .apply_schema_update(expected_schema_version, update)
         .map_err(|err| match err {
             model::Error::Conflict(message) => ApplyRejection::conflict(message.to_string()),
             other => ApplyRejection::invalid(other),

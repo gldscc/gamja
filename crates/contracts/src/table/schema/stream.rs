@@ -1,6 +1,7 @@
 //! Table stream configuration and deterministic schema revision updates.
 
 use super::TableSchema;
+use crate::table::TableConflict;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +52,24 @@ impl TableSchema {
         self.stream_specification
             .as_ref()
             .is_some_and(|s| s.enabled)
+    }
+
+    /// Check that a controller-published descriptor only changes mutable schema fields
+    /// and never regresses or overwrites a different incarnation at the same revision.
+    pub fn validate_schema_revision(&self, next: &Self) -> Result<()> {
+        if self.schema_version > next.schema_version {
+            return Err(Error::Conflict("stale controller schema revision".into()));
+        }
+        if self == next {
+            return Ok(());
+        }
+        let mut comparable = self.clone();
+        comparable.schema_version = next.schema_version;
+        comparable.stream_specification = next.stream_specification.clone();
+        if comparable != *next || self.schema_version == next.schema_version {
+            return Err(TableConflict::TableSchemaMismatch.into());
+        }
+        Ok(())
     }
 
     /// Apply a revision-checked, deterministic mutation. All timestamps originate in the proposal.

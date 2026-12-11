@@ -38,6 +38,7 @@ pub struct MicroStoreTableRouter {
     pub(super) schema_fences: Arc<[(TableId, u64)]>,
     /// The only source of table ids this router installs (#889).
     pub(super) table_ids: Arc<dyn TableIdAuthorityPort>,
+    schema_installs: Arc<dyn TableSchemaInstallAuthority>,
 }
 
 impl MicroStoreTableRouter {
@@ -61,6 +62,7 @@ impl MicroStoreTableRouter {
             auto_rag_wake: ShutdownSignal::new(),
             schema_fences: Arc::from([]),
             table_ids: Arc::new(EmbeddedTableIdCatalog),
+            schema_installs: Arc::new(EmbeddedTableIdCatalog),
         }
     }
 
@@ -156,7 +158,21 @@ impl MicroStoreTableRouter {
     /// Replaces the embedded (direct-mode) id catalog with the cluster's controller catalog.
     #[must_use]
     pub fn with_table_id_authority(mut self, table_ids: Arc<dyn TableIdAuthorityPort>) -> Self {
+        // Enrolled agents must also receive their lifecycle authority from
+        // the controller; never carry over the embedded installation policy.
+        if !table_ids.owns_local_ddl() {
+            self.schema_installs = Arc::new(UnreachableTableIdAuthority);
+        }
         self.table_ids = table_ids;
+        self
+    }
+
+    #[must_use]
+    pub fn with_schema_install_authority(
+        mut self,
+        authority: Arc<dyn TableSchemaInstallAuthority>,
+    ) -> Self {
+        self.schema_installs = authority;
         self
     }
 
@@ -495,16 +511,23 @@ impl TableSplitPort for MicroStoreTableRouter {
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
         let _ddl = self.ddl_lock.lock();
-        // Revision publication must never allocate a pin for a dropped table.
-        let eng = if schema.schema_version == 0 {
-            let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
-            self.resolve_shard_engine(&shard)?
-        } else {
-            self.engine_for_table(schema.id)?
-        };
-        eng.sync_table_schema(schema)?;
-        self.name_index.insert(schema.name.clone(), schema.id);
-        Ok(())
+        let eng = self.engine_for_table(schema.id)?;
+        match eng.get_table_schema(schema.id) {
+            Ok(_) => {
+                eng.sync_table_schema(schema)?;
+                self.name_index.insert(schema.name.clone(), schema.id);
+                Ok(())
+            }
+            Err(Error::NotFound) => {
+                // A primary may have missed CreateTable, regardless of the
+                // current revision. Only a still-live catalog incarnation may
+                // install a missing schema. Check before allocating a pin,
+                // under the same DDL lock as drop_table_schema.
+                self.schema_installs.authorize_schema_install(schema)?;
+                self.install_table(schema)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn drop_table_schema(&self, table_id: TableId) -> Result<()> {

@@ -84,6 +84,14 @@ pub trait VectorSearchPort: Send + Sync {
     }
 }
 
+/// Authoritative lifecycle check before installing a missing local descriptor.
+pub trait TableSchemaInstallAuthority: Send + Sync {
+    /// Confirm the target incarnation is still committed (the target revision may be pending).
+    /// The caller must hold its local DDL lock through the check and installation so a
+    /// concurrent schema drop cannot run between them.
+    fn authorize_schema_install(&self, target: &TableSchema) -> Result<()>;
+}
+
 /// Partition directory and table schema metadata lookup port.
 pub trait PartitionDirectoryPort: Send + Sync {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema>;

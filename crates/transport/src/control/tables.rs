@@ -3,8 +3,8 @@
 use crate::control::ControllerClient;
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableId, TableName, TableSchema, TableSchemaUpdate, TableSpec,
-    validate_table_selector,
+    PartitionId, PartitionRange, TableId, TableName, TableSchema, TableSchemaInstallAuthority,
+    TableSchemaUpdate, TableSpec, validate_table_selector,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -315,6 +315,22 @@ impl ControllerClient {
             request,
             Some(Duration::from_secs(30)),
         )
+    }
+}
+
+impl TableSchemaInstallAuthority for ControllerClient {
+    fn authorize_schema_install(&self, target: &TableSchema) -> Result<()> {
+        // DescribeTable is linearizable. A delayed CreateTable or publication
+        // RPC cannot install an incarnation whose catalog entry has been deleted.
+        let committed = self
+            .describe_table(&DescribeTableRequest::by_id(target.id))?
+            .schema;
+        // An enable/view change can be one pending revision ahead of the
+        // advertised catalog. A disable is committed to the catalog first.
+        if target.schema_version > committed.schema_version.saturating_add(1) {
+            return Err(Error::Conflict("uncommitted table schema revision".into()));
+        }
+        committed.validate_schema_revision(target)
     }
 }
 

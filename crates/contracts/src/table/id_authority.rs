@@ -9,7 +9,10 @@
 //! No other component mints a [`TableId`]; the architecture guard `table_id_guards.rs` fails on
 //! any new allocation path.
 
-use super::{EnsurePlatformTableSpec, PlatformTableIdRecord, TableId, TableIdCatalog, TableSchema};
+use super::{
+    EnsurePlatformTableSpec, PlatformTableIdRecord, TableId, TableIdCatalog, TableSchema,
+    TableSchemaInstallAuthority,
+};
 use model::{Error, Result};
 
 /// Read-only view of the ids a local table catalog already holds.
@@ -82,6 +85,18 @@ impl TableIdAuthorityPort for EmbeddedTableIdCatalog {
     }
 }
 
+impl TableSchemaInstallAuthority for EmbeddedTableIdCatalog {
+    fn authorize_schema_install(&self, target: &TableSchema) -> Result<()> {
+        // Controller-less agents have no remote lifecycle to recover. A positive
+        // revision can only update an existing locally installed descriptor.
+        if target.schema_version == 0 {
+            Ok(())
+        } else {
+            Err(Error::NotFound)
+        }
+    }
+}
+
 const UNREACHABLE: &str = "controller table id catalog unreachable";
 
 /// Authority for a node that must reach a controller but has none configured: fails closed.
@@ -102,6 +117,12 @@ impl TableIdAuthorityPort for UnreachableTableIdAuthority {
     }
 
     fn user_table_id(&self, _: &dyn LocalTableIds) -> Result<TableId> {
+        Err(Error::backend_message(UNREACHABLE))
+    }
+}
+
+impl TableSchemaInstallAuthority for UnreachableTableIdAuthority {
+    fn authorize_schema_install(&self, _: &TableSchema) -> Result<()> {
         Err(Error::backend_message(UNREACHABLE))
     }
 }
