@@ -41,6 +41,8 @@ function ItemsPanel({ table }: { table: TableOverviewView }) {
       branchRequestOptions={undefined}
       items={[]}
       itemsLoading={false}
+      itemsError={null}
+      itemsUpdatedAt={null}
       itemMode="scan"
       onItemModeChange={vi.fn()}
       queryPk=""

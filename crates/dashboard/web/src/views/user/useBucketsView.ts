@@ -1,7 +1,7 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/notifications';
 import { useBranchRequestScope } from '@/hooks/useBranchRequestScope';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import {
   ApiError,
   containerCommand,
@@ -21,7 +21,32 @@ import type {
   UserUsageResponse,
 } from '@/lib/types';
 import { useBucketUploads } from './useBucketUploads';
-import { t } from '@/lib/i18n';
+
+interface ObjectsResourceData {
+  catalogPage: UserCatalogResponse | null;
+  pendingUploads: UploadSession[];
+  pendingUploadsError: Error | null;
+  pendingUploadsUpdatedAt: number | null;
+}
+
+const EMPTY_OBJECTS_DATA: ObjectsResourceData = {
+  catalogPage: null,
+  pendingUploads: [],
+  pendingUploadsError: null,
+  pendingUploadsUpdatedAt: null,
+};
+
+function reconcileObjectsData(
+  prev: ObjectsResourceData | undefined,
+  loaded: ObjectsResourceData,
+): ObjectsResourceData {
+  if (!loaded.pendingUploadsError || !prev) return loaded;
+  return {
+    ...loaded,
+    pendingUploads: prev.pendingUploads,
+    pendingUploadsUpdatedAt: prev.pendingUploadsUpdatedAt,
+  };
+}
 
 export interface UseBucketsViewParams {
   csrfToken: string;
@@ -34,8 +59,6 @@ export function useBucketsView({
   selectedBucket,
   onBucketsLoaded,
 }: UseBucketsViewParams) {
-  const { toast } = useToast();
-
   const [buckets, setBuckets] = React.useState<string[]>([]);
   const [containers, setContainers] = React.useState<ContainerRecord[]>([]);
   const [canCreateBucket, setCanCreateBucket] = React.useState(false);
@@ -48,7 +71,6 @@ export function useBucketsView({
 
   const [prefix, setPrefix] = React.useState('');
   const [prefixInput, setPrefixInput] = React.useState('');
-  const [catalogPage, setCatalogPage] = React.useState<UserCatalogResponse | null>(null);
   const [objectPage, setObjectPage] = React.useState(1);
   const [selectedBranch, setBranch] = React.useState('main');
   const [asOfInput, setAsOf] = React.useState('');
@@ -60,8 +82,6 @@ export function useBucketsView({
     setPrefix('');
     setPrefixInput('');
   }
-  const [loadingObjects, setLoadingObjects] = React.useState(false);
-  const [pendingUploads, setPendingUploads] = React.useState<UploadSession[]>([]);
 
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [deleteObjTarget, setDeleteObjTarget] = React.useState<BucketObject | null>(null);
@@ -71,7 +91,6 @@ export function useBucketsView({
 
   const [mountOpen, setMountOpen] = React.useState(false);
   const bucketsReq = useLatestRequest();
-  const objectsReq = useLatestRequest();
   const summaryReq = useLatestRequest();
 
   const loadBuckets = React.useCallback(async () => {
@@ -112,28 +131,22 @@ export function useBucketsView({
         setLoadingBuckets(false);
       }
     }
-  }, [bucketsReq, csrfToken, onBucketsLoaded, toast]);
+  }, [bucketsReq, csrfToken, onBucketsLoaded]);
 
   const scope = useBranchRequestScope(selectedBucket, selectedBranch, asOfInput, prefix);
 
   React.useLayoutEffect(() => {
-    objectsReq.invalidate();
-    setLoadingObjects(false);
-    setCatalogPage(null);
-    setPendingUploads([]);
     setObjectPage(1);
     setMkdirOpen(false);
     setDeleteObjTarget(null);
     setCopyTarget(null);
     setPresignTarget(null);
-  }, [scope, objectsReq]);
+  }, [scope]);
 
-  const loadObjects = React.useCallback(async () => {
-    const options = scope.optionsForDispatch();
-    if (!selectedBucket || options === null) return;
-    const token = objectsReq.begin();
-    setLoadingObjects(true);
-    try {
+  const objectsResource = useResource<ObjectsResourceData>(
+    async () => {
+      const options = scope.optionsForDispatch();
+      if (!selectedBucket || options === null) return EMPTY_OBJECTS_DATA;
       const res = await getCatalog(
         {
           bucket: selectedBucket,
@@ -147,47 +160,52 @@ export function useBucketsView({
           ...options,
         },
       );
-      if (!objectsReq.isCurrent(token)) return;
-      setCatalogPage(res);
-      setObjectPage(1);
+      if (!res.resumable) {
+        return {
+          catalogPage: res,
+          pendingUploads: [],
+          pendingUploadsError: null,
+          pendingUploadsUpdatedAt: null,
+        };
+      }
+      const upRes = await settle(
+        uploadCommand(
+          { csrf: csrfToken, kind: 'objects', share: selectedBucket, path: prefix },
+          'list',
+        ) as unknown as Promise<{ sessions?: UploadSession[] }>,
+      );
+      return upRes.ok
+        ? {
+            catalogPage: res,
+            pendingUploads: upRes.value.sessions ?? [],
+            pendingUploadsError: null,
+            pendingUploadsUpdatedAt: Date.now(),
+          }
+        : {
+            catalogPage: res,
+            pendingUploads: [],
+            pendingUploadsError: upRes.error,
+            pendingUploadsUpdatedAt: null,
+          };
+    },
+    [csrfToken, scope, selectedBucket, prefix],
+    { key: scope.key, reconcile: reconcileObjectsData },
+  );
 
-      if (res.resumable) {
-        try {
-          const upRes = (await uploadCommand(
-            { csrf: csrfToken, kind: 'objects', share: selectedBucket, path: prefix },
-            'list',
-          )) as unknown as { sessions?: UploadSession[] };
-          if (!objectsReq.isCurrent(token)) return;
-          setPendingUploads(upRes.sessions ?? []);
-        } catch {
-          if (!objectsReq.isCurrent(token)) return;
-          setPendingUploads([]);
-        }
-      } else {
-        setPendingUploads([]);
-      }
-    } catch (err) {
-      if (!objectsReq.isCurrent(token)) return;
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        toast(t('buckets.access_denied'), 'error');
-      } else {
-        toast(t('buckets.objects_load_failed'), 'error');
-      }
-      setCatalogPage(null);
-    } finally {
-      if (objectsReq.isCurrent(token)) {
-        setLoadingObjects(false);
-      }
-    }
-  }, [objectsReq, csrfToken, toast, scope, selectedBucket, prefix]);
+  const loadObjects = objectsResource.reload;
+  const objectsData = objectsResource.data ?? EMPTY_OBJECTS_DATA;
+  const catalogPage = objectsData.catalogPage;
+  const pendingUploads = objectsData.pendingUploads;
+  const pendingUploadsError = objectsData.pendingUploadsError;
+  const pendingUploadsUpdatedAt = objectsData.pendingUploadsUpdatedAt;
+  const loadingObjects =
+    objectsResource.refreshing && Boolean(selectedBucket) && scope.options !== null;
+  const objectsError = objectsResource.error;
+  const objectsUpdatedAt = objectsResource.updatedAt;
 
   React.useEffect(() => {
     void loadBuckets();
   }, [loadBuckets]);
-
-  React.useEffect(() => {
-    void loadObjects();
-  }, [loadObjects]);
 
   React.useEffect(() => {
     setBucketSummary(null);
@@ -259,7 +277,11 @@ export function useBucketsView({
     asOfInput,
     setAsOfInput,
     loadingObjects,
+    objectsError,
+    objectsUpdatedAt,
     pendingUploads,
+    pendingUploadsError,
+    pendingUploadsUpdatedAt,
     mkdirOpen,
     setMkdirOpen: (value: boolean) => setCurrentAction(setMkdirOpen, value),
     deleteObjTarget,

@@ -37,6 +37,8 @@ function renderPanel(table: TableOverviewView, items: TableItemRecord[]) {
       branchRequestOptions={undefined}
       items={items}
       itemsLoading={false}
+      itemsError={null}
+      itemsUpdatedAt={null}
       itemMode="scan"
       onItemModeChange={vi.fn()}
       queryPk=""

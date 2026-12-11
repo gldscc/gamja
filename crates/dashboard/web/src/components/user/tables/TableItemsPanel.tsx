@@ -1,5 +1,5 @@
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { RowActions } from '@/components/shared/RowActions';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import { FileJson, Play, Plus, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -34,6 +34,8 @@ export interface TableItemsPanelProps {
   branchRequestOptions: ValidatedBranchOptions;
   items: TableItemRecord[];
   itemsLoading: boolean;
+  itemsError: Error | null;
+  itemsUpdatedAt: number | null;
   itemMode: 'scan' | 'query' | 'get';
   onItemModeChange: (mode: 'scan' | 'query' | 'get') => void;
   queryPk: string;
@@ -52,6 +54,8 @@ export function TableItemsPanel({
   branchRequestOptions,
   items,
   itemsLoading,
+  itemsError,
+  itemsUpdatedAt,
   itemMode,
   onItemModeChange,
   queryPk,
@@ -73,6 +77,16 @@ export function TableItemsPanel({
 
   return (
     <>
+      {items.length > 0 && itemsError && (
+        <StaleNotice
+          error={itemsError}
+          subject={t('tables.tab_items', undefined, locale)}
+          updatedAt={itemsUpdatedAt}
+          onRetry={() => void onRunQuery()}
+          retrying={itemsLoading}
+        />
+      )}
+
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
           <CardTitle>{t('tables.items_explorer', undefined, locale)}</CardTitle>
@@ -159,10 +173,13 @@ export function TableItemsPanel({
           </TableHeader>
           <TableBody>
             {pagedItems.rows.length === 0 ? (
-              <TableEmptyRow
+              <TableStateRow
                 colSpan={3}
-                message={t('empty.items', undefined, locale)}
+                subject={t('tables.tab_items', undefined, locale)}
+                emptyMessage={t('empty.items', undefined, locale)}
                 loading={itemsLoading}
+                error={items.length === 0 ? itemsError : null}
+                onRetry={() => void onRunQuery()}
               />
             ) : (
               pagedItems.rows.map((item, idx) => {

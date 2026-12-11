@@ -1,4 +1,4 @@
-import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
+import { TableStateRow } from '@/components/shared/state';
 import { ChevronRight, Download, Files, Folder, Link2, Trash2 } from 'lucide-react';
 import { IconButton } from '@/components/ui/icon-button';
 import { TableCell, TableRow } from '@/components/ui/table';
@@ -14,7 +14,9 @@ export interface ObjectBrowserRowsProps {
   rows: ObjectRow[];
   selectedBucket: string;
   loadingObjects: boolean;
+  objectsError: Error | null;
   locale: Locale;
+  onRetry: () => void;
   onNavigatePrefix: (nextPrefix: string) => void;
   onCopyObject: (obj: BucketObject) => void;
   onPresignObject: (obj: BucketObject) => void;
@@ -25,7 +27,9 @@ export function ObjectBrowserRows({
   rows,
   selectedBucket,
   loadingObjects,
+  objectsError,
   locale,
+  onRetry,
   onNavigatePrefix,
   onCopyObject,
   onPresignObject,
@@ -33,7 +37,14 @@ export function ObjectBrowserRows({
 }: ObjectBrowserRowsProps) {
   if (rows.length === 0) {
     return (
-      <TableEmptyRow colSpan={4} message={t('empty.objects', undefined, locale)} loading={loadingObjects} />
+      <TableStateRow
+        colSpan={4}
+        subject={t('user.objects', undefined, locale)}
+        loading={loadingObjects}
+        error={objectsError}
+        emptyMessage={t('empty.objects', undefined, locale)}
+        onRetry={onRetry}
+      />
     );
   }
 

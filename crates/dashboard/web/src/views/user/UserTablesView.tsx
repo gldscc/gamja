@@ -1,7 +1,6 @@
 import * as React from 'react';
 import { ArrowLeft, RefreshCw } from 'lucide-react';
 import { BranchTimeTravelBar } from '@/components/shared/BranchTimeTravelBar';
-import { useToast } from '@/components/shared/notifications';
 import { CreateTableSheet } from '@/components/user/tables/CreateTableSheet';
 import { TableItemsPanel } from '@/components/user/tables/TableItemsPanel';
 import { TableListCard } from '@/components/user/tables/TableListCard';
@@ -10,9 +9,9 @@ import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useBranchRequestScope } from '@/hooks/useBranchRequestScope';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import { loadUserTablesCatalog } from '@/hooks/useUserInventory';
 import {
-  ApiError,
   getUserEndpoints,
   queryUserTableItems,
   settle,
@@ -36,8 +35,6 @@ export function UserTablesView({
   onSelectTableName,
   onTablesLoaded,
 }: UserTablesViewProps) {
-  const { toast } = useToast();
-
   const [tables, setTables] = React.useState<TableOverviewView[]>([]);
   const [canCreateTable, setCanCreateTable] = React.useState(false);
   const [tableEndpoint, setTableEndpoint] = React.useState<string>('');
@@ -58,12 +55,14 @@ export function UserTablesView({
   const [itemMode, setItemMode] = React.useState<'scan' | 'query' | 'get'>('scan');
   const [queryPk, setQueryPk] = React.useState('');
   const [querySk, setQuerySk] = React.useState('');
-  const [items, setItems] = React.useState<TableItemRecord[]>([]);
-  const [itemsLoading, setItemsLoading] = React.useState(false);
   const [itemPage, setItemPage] = React.useState(1);
 
   const tablesReq = useLatestRequest();
-  const itemsReq = useLatestRequest();
+  const activeQueryRef = React.useRef<{ mode: 'scan' | 'query' | 'get'; pk: string; sk: string }>({
+    mode: 'scan',
+    pk: '',
+    sk: '',
+  });
 
   const loadTables = React.useCallback(async () => {
     setLoading(true);
@@ -104,49 +103,48 @@ export function UserTablesView({
   const branchRequestOptions = scope.options;
 
   React.useLayoutEffect(() => {
-    itemsReq.invalidate();
-    setItems([]);
+    activeQueryRef.current = { mode: 'scan', pk: '', sk: '' };
     setItemPage(1);
-    setItemsLoading(false);
-  }, [scope, itemsReq]);
+  }, [scope]);
+
+  const itemsResource = useResource<TableItemRecord[] | null>(
+    async () => {
+      const options = scope.optionsForDispatch();
+      if (!activeTableName || options === null) return null;
+      const { mode, pk, sk } = activeQueryRef.current;
+      const res = await queryUserTableItems(
+        activeTableName,
+        {
+          mode,
+          ...(pk.trim() ? { pk: pk.trim() } : {}),
+          ...(sk.trim() ? { sk: sk.trim() } : {}),
+          limit: 100,
+        },
+        csrfToken,
+        options,
+      );
+      return res.items ?? [];
+    },
+    [activeTableName, csrfToken, scope],
+    { key: scope.key },
+  );
+
+  const items = itemsResource.data ?? [];
+  const itemsLoading =
+    itemsResource.refreshing && Boolean(activeTableName) && branchRequestOptions !== null;
+  const itemsError = itemsResource.error;
+  const itemsUpdatedAt = itemsResource.updatedAt;
 
   const loadItems = React.useCallback(
     async (mode: 'scan' | 'query' | 'get', pk: string, sk: string) => {
       const options = scope.optionsForDispatch();
       if (!activeTableName || options === null) return;
-      setItemsLoading(true);
-      await itemsReq.run(
-        () =>
-          queryUserTableItems(
-            activeTableName,
-            {
-              mode,
-              ...(pk.trim() ? { pk: pk.trim() } : {}),
-              ...(sk.trim() ? { sk: sk.trim() } : {}),
-              limit: 100,
-            },
-            csrfToken,
-            options,
-          ),
-        (res) => {
-          setItems(res.items ?? []);
-          setItemPage(1);
-        },
-        (err) => {
-          if (!(err instanceof ApiError && err.status === 404)) {
-            toast(t('tables.query_failed', undefined, locale), 'error');
-          }
-          setItems([]);
-        },
-        () => setItemsLoading(false),
-      );
+      activeQueryRef.current = { mode, pk, sk };
+      setItemPage(1);
+      await itemsResource.reload();
     },
-    [activeTableName, csrfToken, itemsReq, scope, toast, locale],
+    [activeTableName, itemsResource, scope],
   );
-
-  React.useEffect(() => {
-    if (activeTable) void loadItems('scan', '', '');
-  }, [activeTable, loadItems]);
 
   if (!activeTable) {
     return (
@@ -225,6 +223,8 @@ export function UserTablesView({
             branchRequestOptions={branchRequestOptions}
             items={items}
             itemsLoading={itemsLoading}
+            itemsError={itemsError}
+            itemsUpdatedAt={itemsUpdatedAt}
             itemMode={itemMode}
             onItemModeChange={setItemMode}
             queryPk={queryPk}

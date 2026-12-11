@@ -1,4 +1,4 @@
-import { TableStateRow } from '@/components/shared/state';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import * as React from 'react';
 import {
   ArrowLeft,
@@ -38,6 +38,7 @@ export interface ShareDirectoryPanelProps {
   fileList: FileListResponse | null;
   loadingEntries: boolean;
   entriesError: Error | null;
+  entriesUpdatedAt: number | null;
   entryPage: number;
   onEntryPageChange: (page: number) => void;
   uploadProgress: number | null;
@@ -62,6 +63,7 @@ export function ShareDirectoryPanel({
   fileList,
   loadingEntries,
   entriesError,
+  entriesUpdatedAt,
   entryPage,
   onEntryPageChange,
   uploadProgress,
@@ -124,6 +126,16 @@ export function ShareDirectoryPanel({
         })}
       </BrowserToolbar>
 
+      {entries.length > 0 && entriesError && (
+        <StaleNotice
+          error={entriesError}
+          subject={t('user.files', undefined, locale)}
+          updatedAt={entriesUpdatedAt}
+          onRetry={() => void onRefresh()}
+          retrying={loadingEntries}
+        />
+      )}
+
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
           <CardTitle>{t('user.files', undefined, locale)}</CardTitle>
@@ -164,7 +176,7 @@ export function ShareDirectoryPanel({
                 subject={t('user.files', undefined, locale)}
                 emptyMessage={t('empty.directory', undefined, locale)}
                 loading={loadingEntries}
-                error={entriesError}
+                error={entries.length === 0 ? entriesError : null}
                 onRetry={() => void onRefresh()}
               />
             ) : (

@@ -4,6 +4,7 @@ import { ShareDirectoryPanel } from '@/components/user/files/ShareDirectoryPanel
 import { ShareListPanel } from '@/components/user/files/ShareListPanel';
 import { ShareMountCards } from '@/components/user/files/ShareMountCards';
 import { useLatestRequest, useRequestScope, type RequestScope } from '@/hooks/useLatestRequest';
+import { useResource } from '@/hooks/useResource';
 import { useStorageUpload } from '@/hooks/useStorageUpload';
 import {
   ApiError,
@@ -191,42 +192,27 @@ function DirectoryContents({
 }: DirectoryContentsProps) {
   const selectedShareId = share.id;
   const [pathInput, setPathInput] = React.useState(dirPath);
-  const [fileList, setFileList] = React.useState<FileListResponse | null>(null);
   const [entryPage, setEntryPage] = React.useState(1);
-  const [loadingEntries, setLoadingEntries] = React.useState(true);
-  const [entriesError, setEntriesError] = React.useState<Error | null>(null);
 
   const [mkdirOpen, setMkdirOpen] = React.useState(false);
   const [renameTarget, setRenameTarget] = React.useState<FileEntry | null>(null);
   const [deleteEntryTarget, setDeleteEntryTarget] = React.useState<FileEntry | null>(null);
 
-  const dirReq = useLatestRequest();
+  const dirResource = useResource<FileListResponse>(
+    () =>
+      listFiles(
+        { share: selectedShareId, path: dirPath, after: null, limit: 200 },
+        { csrf: csrfToken },
+      ),
+    [selectedShareId, dirPath, csrfToken],
+    { key: scope.key },
+  );
 
-  const loadDirectory = React.useCallback(async () => {
-    if (!scope.isCurrent()) return;
-    setLoadingEntries(true);
-    await dirReq.run(
-      () =>
-        listFiles(
-          { share: selectedShareId, path: dirPath, after: null, limit: 200 },
-          { csrf: csrfToken },
-        ),
-      (res) => {
-        setFileList(res);
-        setEntryPage(1);
-        setEntriesError(null);
-      },
-      (err) => {
-        setFileList(null);
-        setEntriesError(toError(err));
-      },
-      () => setLoadingEntries(false),
-    );
-  }, [scope, selectedShareId, dirPath, csrfToken, dirReq]);
-
-  React.useEffect(() => {
-    void loadDirectory();
-  }, [loadDirectory]);
+  const fileList = dirResource.data ?? null;
+  const loadingEntries = dirResource.refreshing;
+  const entriesError = dirResource.error;
+  const entriesUpdatedAt = dirResource.updatedAt;
+  const loadDirectory = dirResource.reload;
 
   const uploads = useStorageUpload({
     canDispatch: scope.isCurrent,
@@ -267,6 +253,7 @@ function DirectoryContents({
         fileList={fileList}
         loadingEntries={loadingEntries}
         entriesError={entriesError}
+        entriesUpdatedAt={entriesUpdatedAt}
         entryPage={entryPage}
         onEntryPageChange={setEntryPage}
         uploadProgress={uploads.uploadProgress}

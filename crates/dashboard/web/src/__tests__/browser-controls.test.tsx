@@ -82,6 +82,7 @@ function browser(
       fileList={{ entries: [], can_upload: state.canUpload, can_mkdir: state.canMkdir }}
       loadingEntries={state.loading}
       entriesError={null}
+      entriesUpdatedAt={null}
       entryPage={1}
       onEntryPageChange={vi.fn()}
       locale="en"

@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Copy, Search } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { StaleNotice } from '@/components/shared/state';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -22,6 +23,8 @@ export interface ObjectBrowserPanelProps {
   onNavigatePrefix: (nextPrefix: string) => void;
   catalogPage: UserCatalogResponse | null;
   loadingObjects: boolean;
+  objectsError: Error | null;
+  objectsUpdatedAt: number | null;
   objectPage: number;
   onObjectPageChange: (page: number) => void;
   uploadBusy: boolean;
@@ -30,6 +33,8 @@ export interface ObjectBrowserPanelProps {
   onUploadFile: (file: File, resumeSession?: UploadSession) => Promise<void>;
   onCancelUpload: () => void;
   pendingUploads: UploadSession[];
+  pendingUploadsError: Error | null;
+  pendingUploadsUpdatedAt: number | null;
   onDiscardUpload: (session: UploadSession) => Promise<void>;
   s3Endpoint: string | null;
   locale: Locale;
@@ -49,6 +54,8 @@ export function ObjectBrowserPanel({
   onNavigatePrefix,
   catalogPage,
   loadingObjects,
+  objectsError,
+  objectsUpdatedAt,
   objectPage,
   onObjectPageChange,
   uploadBusy,
@@ -57,6 +64,8 @@ export function ObjectBrowserPanel({
   onUploadFile,
   onCancelUpload,
   pendingUploads,
+  pendingUploadsError,
+  pendingUploadsUpdatedAt,
   onDiscardUpload,
   s3Endpoint,
   locale,
@@ -105,6 +114,16 @@ export function ObjectBrowserPanel({
         onRefresh={onRefresh}
       />
 
+      {allRows.length > 0 && objectsError && (
+        <StaleNotice
+          error={objectsError}
+          subject={t('user.objects', undefined, locale)}
+          updatedAt={objectsUpdatedAt}
+          onRetry={() => void onRefresh()}
+          retrying={loadingObjects}
+        />
+      )}
+
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
           <CardTitle>{t('user.objects', undefined, locale)}</CardTitle>
@@ -142,7 +161,9 @@ export function ObjectBrowserPanel({
               rows={pagedRows.rows}
               selectedBucket={selectedBucket}
               loadingObjects={loadingObjects}
+              objectsError={allRows.length === 0 ? objectsError : null}
               locale={locale}
+              onRetry={() => void onRefresh()}
               onNavigatePrefix={onNavigatePrefix}
               onCopyObject={onCopyObject}
               onPresignObject={onPresignObject}
@@ -164,9 +185,14 @@ export function ObjectBrowserPanel({
       <PendingUploadsCard
         key={'pending:' + scopeKey}
         pendingUploads={pendingUploads}
+        error={pendingUploadsError}
+        updatedAt={pendingUploadsUpdatedAt}
+        loading={loadingObjects}
+        locale={locale}
         uploadBusy={uploadBusy}
         onUploadFile={onUploadFile}
         onDiscardUpload={onDiscardUpload}
+        onRetry={() => void onRefresh()}
       />
 
       {s3Endpoint && (

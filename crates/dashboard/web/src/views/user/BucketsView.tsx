@@ -113,6 +113,8 @@ export function BucketsView({
             onNavigatePrefix={state.navigatePrefix}
             catalogPage={state.catalogPage}
             loadingObjects={state.loadingObjects}
+            objectsError={state.objectsError}
+            objectsUpdatedAt={state.objectsUpdatedAt}
             objectPage={state.objectPage}
             onObjectPageChange={state.setObjectPage}
             uploadBusy={state.uploadBusy}
@@ -121,6 +123,8 @@ export function BucketsView({
             onUploadFile={state.performUpload}
             onCancelUpload={state.cancelUpload}
             pendingUploads={state.pendingUploads}
+            pendingUploadsError={state.pendingUploadsError}
+            pendingUploadsUpdatedAt={state.pendingUploadsUpdatedAt}
             onDiscardUpload={state.handleDiscardUpload}
             s3Endpoint={state.s3Endpoint}
             locale={locale}

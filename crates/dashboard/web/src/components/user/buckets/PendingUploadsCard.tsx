@@ -1,4 +1,5 @@
 import { RowActions } from '@/components/shared/RowActions';
+import { StaleNotice } from '@/components/shared/state';
 import * as React from 'react';
 import { Trash2, UploadCloud } from 'lucide-react';
 import { t } from '@/lib/i18n';
@@ -12,31 +13,63 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { byteText } from '@/lib/format';
-import type { UploadSession } from '@/lib/types';
+import type { Locale, UploadSession } from '@/lib/types';
 
 export interface PendingUploadsCardProps {
   pendingUploads: UploadSession[];
+  error: Error | null;
+  updatedAt: number | null;
+  loading: boolean;
+  locale: Locale;
   uploadBusy: boolean;
   onUploadFile: (file: File, resumeSession?: UploadSession) => Promise<void>;
   onDiscardUpload: (session: UploadSession) => Promise<void>;
+  onRetry: () => void;
 }
 
 export function PendingUploadsCard({
   pendingUploads,
+  error,
+  updatedAt,
+  loading,
+  locale,
   uploadBusy,
   onUploadFile,
   onDiscardUpload,
+  onRetry,
 }: PendingUploadsCardProps) {
   const resumeTargetRef = React.useRef<string | null>(null);
   const resumeInputRef = React.useRef<HTMLInputElement>(null);
 
-  if (pendingUploads.length === 0) return null;
+  if (pendingUploads.length === 0 && !error) return null;
+
+  if (pendingUploads.length === 0 && error) {
+    return (
+      <StaleNotice
+        error={error}
+        subject={t('buckets.unfinished_uploads', undefined, locale)}
+        updatedAt={null}
+        onRetry={onRetry}
+        retrying={loading}
+      />
+    );
+  }
 
   return (
-    <Card className="overflow-hidden">
-      <CardHeader>
-        <CardTitle>{t('buckets.unfinished_uploads')}</CardTitle>
-      </CardHeader>
+    <>
+      {error && (
+        <StaleNotice
+          error={error}
+          subject={t('buckets.unfinished_uploads', undefined, locale)}
+          updatedAt={updatedAt}
+          onRetry={onRetry}
+          retrying={loading}
+        />
+      )}
+      <Card className="overflow-hidden">
+        <CardHeader>
+          <CardTitle>{t('buckets.unfinished_uploads', undefined, locale)}</CardTitle>
+        </CardHeader>
       <input
         ref={resumeInputRef}
         type="file"
@@ -97,5 +130,6 @@ export function PendingUploadsCard({
         </TableBody>
       </Table>
     </Card>
+    </>
   );
 }
