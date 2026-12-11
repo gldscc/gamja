@@ -120,6 +120,8 @@ pub struct BlockMaxWandIndex {
     pub(crate) params: Bm25Params,
     pub(crate) lists: BTreeMap<u32, PostingList>,
     pub(crate) doc_lens: IntHashMap<u64, u32>,
+    /// Derived map of `doc_id -> sorted non-empty term_ids` for documents with at least one posting.
+    /// Empty-term documents stay in `doc_lens` and are omitted here so live mutations match codec decode.
     pub(crate) doc_terms: IntHashMap<u64, Vec<u32>>,
     pub(crate) total_doc_len: u64,
 }

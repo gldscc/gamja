@@ -59,13 +59,15 @@ impl BlockMaxWandIndex {
         self.total_doc_len = self.total_doc_len.saturating_add(effective_dl as u64);
         let avg_dl = self.avg_doc_len();
 
-        let mut tids = Vec::with_capacity(merged.len());
-        for (tid, weight) in merged {
-            tids.push(tid);
-            let list = self.lists.entry(tid).or_default();
-            list.insert_or_update(doc_id, weight, &self.doc_lens, avg_dl, self.params);
+        if !merged.is_empty() {
+            let mut tids = Vec::with_capacity(merged.len());
+            for (tid, weight) in merged {
+                tids.push(tid);
+                let list = self.lists.entry(tid).or_default();
+                list.insert_or_update(doc_id, weight, &self.doc_lens, avg_dl, self.params);
+            }
+            self.doc_terms.insert(doc_id, tids);
         }
-        self.doc_terms.insert(doc_id, tids);
     }
 
     /// Removes `doc_id` from all posting lists and corpus length statistics.
