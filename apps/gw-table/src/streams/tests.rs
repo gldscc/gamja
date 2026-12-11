@@ -195,6 +195,13 @@ impl MockStreamCluster {
         }
     }
 
+    pub(super) fn prune_closed_generations(&self, table_id: TableId, partition_id: PartitionId) {
+        let mut logs = self.logs.lock();
+        let log = logs.get_mut(&(table_id, partition_id)).unwrap();
+        assert!(log.records.is_empty());
+        log.generations.retain(|generation| generation.enabled);
+    }
+
     pub(super) fn disable_stream(&self, table_name: &str) {
         let mut guard = self.tables.lock();
         let (schema, dir) = guard.get_mut(table_name).unwrap();
@@ -860,7 +867,7 @@ fn iterator_expiry_15m_tamper_limit_bounds_and_one_mb_cap() {
         )
         .unwrap_err()
         .code,
-        DynamoErrorCode::ValidationException
+        DynamoErrorCode::LimitExceededException
     );
 
     // Tampered token rejected.

@@ -40,6 +40,7 @@ use aws_smithy_runtime_api::{
     },
     http::Response as SmithyResponse,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
     table::{
@@ -708,6 +709,81 @@ fn disable_and_reenable_stream_generations_across_ongoing_internal_cdc() {
     );
 }
 
+#[test]
+fn list_and_describe_stream_agree_after_uneven_shard_pruning() {
+    let key = [0x77; 32];
+    let sctx = StreamDispatchContext {
+        caller_namespace: "root",
+        token_key: &key,
+        now_ms: 1_712_750_500_000,
+    };
+    let cluster = MockStreamCluster::new();
+    let table_id = TableId(49);
+    let schema = stream_schema(
+        table_id.0,
+        "uneven",
+        StreamViewType::KeysOnly,
+        1_712_750_400_000,
+    );
+    let label = schema.stream_specification.as_ref().unwrap().label();
+    cluster.insert_table(schema, vec![4, 3, 2, 1]);
+    for partition in [2, 4] {
+        cluster.push_record(make_record(
+            table_id.0,
+            partition,
+            1,
+            CdcEventKind::Insert,
+            "kept",
+            None,
+            Some("v"),
+        ));
+    }
+    cluster.disable_stream("uneven");
+    for partition in [1, 3] {
+        cluster.prune_closed_generations(table_id, PartitionId(partition));
+    }
+
+    let arn = format_stream_arn("us-east-1", "root", "uneven", &label);
+    let listed = handle_list_streams(
+        &json!({ "TableName": "uneven" }),
+        cluster.as_ref(),
+        cluster.as_ref(),
+        &sctx,
+    )
+    .unwrap();
+    assert_eq!(listed["Streams"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["Streams"][0]["StreamArn"], arn);
+
+    let first = handle_describe_stream(
+        &json!({ "StreamArn": arn, "Limit": 1 }),
+        cluster.as_ref(),
+        cluster.as_ref(),
+        &sctx,
+    )
+    .unwrap();
+    let first = &first["StreamDescription"];
+    let first_shard = format_shard_id(PartitionId(2), &label);
+    assert_eq!(first["StreamStatus"], "DISABLED");
+    assert_eq!(first["Shards"].as_array().unwrap().len(), 1);
+    assert_eq!(first["Shards"][0]["ShardId"], first_shard);
+    assert_eq!(first["LastEvaluatedShardId"], first_shard);
+
+    let last = handle_describe_stream(
+        &json!({ "StreamArn": arn, "Limit": 1, "ExclusiveStartShardId": first_shard }),
+        cluster.as_ref(),
+        cluster.as_ref(),
+        &sctx,
+    )
+    .unwrap();
+    let last = &last["StreamDescription"];
+    assert_eq!(last["Shards"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        last["Shards"][0]["ShardId"],
+        format_shard_id(PartitionId(4), &label)
+    );
+    assert!(last.get("LastEvaluatedShardId").is_none());
+}
+
 // ---------------------------------------------------------------------------
 // Finding 3: Production Table RPC path with > 8 MiB backlog
 // ---------------------------------------------------------------------------
@@ -716,6 +792,7 @@ struct RpcStreamFixturePort {
     schema: Mutex<TableSchema>,
     records: Vec<TableStreamRecord>,
     generations: Mutex<Vec<StreamGeneration>>,
+    close_on_poll: Mutex<Option<u64>>,
 }
 
 impl TestTablePort for RpcStreamFixturePort {}
@@ -748,18 +825,26 @@ impl PartitionDirectoryPort for RpcStreamFixturePort {
 impl StreamConsumerPort for RpcStreamFixturePort {
     fn poll_cdc(&self, req: &PollCdcReq) -> model::Result<PollCdcResp> {
         req.validate()?;
+        let mut generations = self.generations.lock();
+        let mut close_on_poll = self.close_on_poll.lock();
+        if close_on_poll.is_some_and(|closure| req.after_sequence == closure - 1) {
+            generations[0].enabled = false;
+            generations[0].closure_seq = close_on_poll.take();
+        }
+        // The last in-generation record is visible before closure. Later internal
+        // records become visible together with the closed generation metadata.
+        let hwm = close_on_poll.unwrap_or_else(|| self.records.last().map_or(0, |r| r.sequence));
         let records = self
             .records
             .iter()
-            .filter(|r| r.sequence > req.after_sequence)
+            .filter(|r| req.after_sequence < r.sequence && r.sequence <= hwm)
             .take(req.limit)
             .cloned()
             .collect();
-        let hwm = self.records.last().map_or(0, |r| r.sequence);
         Ok(PollCdcResp {
             records,
             high_watermark: hwm,
-            stream_generations: self.generations.lock().clone(),
+            stream_generations: generations.clone(),
         })
     }
 }
@@ -817,6 +902,7 @@ fn production_table_rpc_streams_over_eight_mib_backlog() {
     let port = Arc::new(RpcStreamFixturePort {
         schema: Mutex::new(schema),
         records,
+        close_on_poll: Mutex::new(None),
         generations: Mutex::new(vec![StreamGeneration {
             label_ms,
             view_type: StreamViewType::KeysOnly,
@@ -955,11 +1041,42 @@ fn production_table_rpc_streams_over_eight_mib_backlog() {
     let expected: Vec<String> = (1..=16u64).map(|s| format!("{s:021}")).collect();
     assert_eq!(collected, expected);
 
+    // Mode C: close the stream on the second backend poll. The second snapshot
+    // includes retained seq 9 plus internal CDC from after the closure.
+    port.generations.lock()[0].view_type = StreamViewType::KeysOnly;
+    *port.close_on_poll.lock() = Some(9);
+    let iterator = handle_get_shard_iterator(
+        &json!({
+            "StreamArn": stream_arn,
+            "ShardId": shard_id,
+            "ShardIteratorType": "TRIM_HORIZON",
+        }),
+        &backend,
+        &backend,
+        &sctx,
+    )
+    .unwrap();
+    let closed = handle_get_records(
+        &json!({ "ShardIterator": iterator["ShardIterator"] }),
+        &backend,
+        &backend,
+        &sctx,
+    )
+    .unwrap();
+    let sequences = closed["Records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rec| rec["dynamodb"]["SequenceNumber"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(sequences, expected[..9]);
+    assert!(closed.get("NextShardIterator").is_none());
+
     srv.shutdown().unwrap();
 }
 
 // ---------------------------------------------------------------------------
-// Finding 4: Exact 1 MiB wire budget (envelope + Base64) & no first-record exemption
+// Finding 4: 1 MiB wire budget (envelope + Base64) and lossless oversized records
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1049,33 +1166,29 @@ fn get_records_enforces_exact_wire_budget_including_envelope_base64_and_oversize
         "000000000000000000001"
     );
 
-    // Next GetRecords starts at seq 2 -> no first-record exemption; fails with LimitExceededException.
-    let oversized_err = handle_get_records(
+    // The oversized MODIFY is delivered intact on a page of its own.
+    let p2 = handle_get_records(
         &json!({ "ShardIterator": p1["NextShardIterator"], "Limit": 100 }),
         cluster.as_ref(),
         cluster.as_ref(),
         &sctx,
     )
-    .unwrap_err();
-    assert_eq!(oversized_err.code, DynamoErrorCode::LimitExceededException);
-    assert!(oversized_err.message.contains("sequence 2"));
-    assert!(oversized_err.message.contains("AFTER_SEQUENCE_NUMBER"));
-
-    // Caller recovers by positioning AFTER_SEQUENCE_NUMBER = 2 and reads seq 3.
-    let after_2 = handle_get_shard_iterator(
-        &json!({
-            "StreamArn": arn,
-            "ShardId": shard,
-            "ShardIteratorType": "AFTER_SEQUENCE_NUMBER",
-            "SequenceNumber": "2",
-        }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
     .unwrap();
+    assert!(serde_json::to_vec(&p2).unwrap().len() > MAX_GET_RECORDS_BYTES);
+    assert_eq!(p2["Records"].as_array().unwrap().len(), 1);
+    let change = &p2["Records"][0]["dynamodb"];
+    assert_eq!(change["SequenceNumber"], "000000000000000000002");
+    for (image, byte) in [("OldImage", 0xAB), ("NewImage", 0xCD)] {
+        assert_eq!(
+            STANDARD
+                .decode(change[image]["bin"]["B"].as_str().unwrap())
+                .unwrap(),
+            vec![byte; 395 * 1024],
+        );
+    }
+
     let p3 = handle_get_records(
-        &json!({ "ShardIterator": after_2["ShardIterator"] }),
+        &json!({ "ShardIterator": p2["NextShardIterator"] }),
         cluster.as_ref(),
         cluster.as_ref(),
         &sctx,
@@ -1163,7 +1276,7 @@ fn get_records_enforces_exact_wire_budget_including_envelope_base64_and_oversize
 // ---------------------------------------------------------------------------
 
 #[test]
-fn interior_retention_hole_rejected_by_iterator_and_get_records() {
+fn get_records_chains_across_existing_holes_and_rejects_stale_positions() {
     let key = [0x77u8; 32];
     let sctx = StreamDispatchContext {
         caller_namespace: "root",
@@ -1225,73 +1338,59 @@ fn interior_retention_hole_rejected_by_iterator_and_get_records() {
         DynamoErrorCode::TrimmedDataAccessException
     );
 
-    // Reading from seq 2 delivers seq 2, stops before missing seq 3, and next poll returns TrimmedDataAccessException.
-    let at_2 = handle_get_shard_iterator(
+    let initial = handle_get_shard_iterator(
         &json!({
             "StreamArn": arn,
             "ShardId": shard,
-            "ShardIteratorType": "AT_SEQUENCE_NUMBER",
-            "SequenceNumber": "2",
+            "ShardIteratorType": "TRIM_HORIZON",
         }),
         cluster.as_ref(),
         cluster.as_ref(),
         &sctx,
     )
     .unwrap();
-    let page = handle_get_records(
-        &json!({ "ShardIterator": at_2["ShardIterator"], "Limit": 10 }),
+    let first = handle_get_records(
+        &json!({ "ShardIterator": initial["ShardIterator"], "Limit": 2 }),
         cluster.as_ref(),
         cluster.as_ref(),
         &sctx,
     )
     .unwrap();
-    let seqs: Vec<&str> = page["Records"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["dynamodb"]["SequenceNumber"].as_str().unwrap())
-        .collect();
-    assert_eq!(seqs, vec!["000000000000000000002"]);
+    let next = handle_get_records(
+        &json!({ "ShardIterator": first["NextShardIterator"], "Limit": 2 }),
+        cluster.as_ref(),
+        cluster.as_ref(),
+        &sctx,
+    )
+    .unwrap();
+    let sequences = |page: &Value| {
+        page["Records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["dynamodb"]["SequenceNumber"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sequences(&first),
+        ["000000000000000000001", "000000000000000000002"]
+    );
+    assert_eq!(
+        sequences(&next),
+        ["000000000000000000004", "000000000000000000005"]
+    );
 
-    let hole_err = handle_get_records(
-        &json!({ "ShardIterator": page["NextShardIterator"], "Limit": 10 }),
+    // Sequence 4 was retained when its iterator was issued. Trimming it afterwards
+    // still surfaces an explicit error when the caller tries to resume there.
+    cluster.delete_sequence(TableId(60), PartitionId(1), 4);
+    let stale = handle_get_records(
+        &json!({ "ShardIterator": first["NextShardIterator"] }),
         cluster.as_ref(),
         cluster.as_ref(),
         &sctx,
     )
     .unwrap_err();
-    assert_eq!(hole_err.code, DynamoErrorCode::TrimmedDataAccessException);
-
-    // Skipping past the hole via AFTER_SEQUENCE_NUMBER(3) or AT_SEQUENCE_NUMBER(4) resumes cleanly.
-    let after_3 = handle_get_shard_iterator(
-        &json!({
-            "StreamArn": arn,
-            "ShardId": shard,
-            "ShardIteratorType": "AFTER_SEQUENCE_NUMBER",
-            "SequenceNumber": "3",
-        }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
-    let resumed = handle_get_records(
-        &json!({ "ShardIterator": after_3["ShardIterator"], "Limit": 10 }),
-        cluster.as_ref(),
-        cluster.as_ref(),
-        &sctx,
-    )
-    .unwrap();
-    let resumed_seqs: Vec<&str> = resumed["Records"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["dynamodb"]["SequenceNumber"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        resumed_seqs,
-        vec!["000000000000000000004", "000000000000000000005"]
-    );
+    assert_eq!(stale.code, DynamoErrorCode::TrimmedDataAccessException);
 }
 
 // ---------------------------------------------------------------------------

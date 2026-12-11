@@ -154,11 +154,25 @@ impl VectorSearchPort for InMemoryTableBackend {
 }
 
 impl StreamConsumerPort for InMemoryTableBackend {
-    fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
+    fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
         Ok(PollCdcResp {
             records: vec![],
             high_watermark: 0,
-            stream_generations: vec![],
+            stream_generations: self
+                .get_table_schema(req.table_id)?
+                .stream_specification
+                .filter(|spec| spec.enabled)
+                .and_then(|spec| {
+                    Some(StreamGeneration {
+                        label_ms: spec.label_ms,
+                        view_type: spec.view_type?,
+                        enabled: true,
+                        activation_seq: 1,
+                        closure_seq: None,
+                    })
+                })
+                .into_iter()
+                .collect(),
         })
     }
 }
@@ -254,6 +268,57 @@ fn send_raw_rpc_with_version_headers(
     )
     .unwrap()
     .status
+}
+
+#[test]
+fn v3_cdc_client_receives_legacy_payload_from_v4_server() -> Result<()> {
+    let mut schema = sample_schema(TableId(11), "stream_orders", 1);
+    let label_ms = 1_700_000_000_000;
+    schema.stream_specification = Some(StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::KeysOnly),
+        label_ms,
+    });
+    let backend = Arc::new(InMemoryTableBackend::new(vec![schema]));
+    let server = start_multiplex(
+        ServerConfig::loopback(0, TEST_TOKEN),
+        MultiplexServices::default().with_table(
+            TableServices::from_ports(backend.clone(), backend.clone(), backend.clone())
+                .with_directory(backend),
+        ),
+    )?;
+    let config = ClientConfig::new(server.address(), TEST_TOKEN);
+    let req = PollCdcReq {
+        table_id: TableId(11),
+        partition_id: PartitionId(1),
+        after_sequence: 0,
+        limit: 1,
+    };
+    let v3 = Connection::peer(config.clone(), None)?.with_table_wire_version(TableWireVersion::V3);
+    let request =
+        encode_rpc_request_versioned(&TableRpcRequest::PollCdc(req), TableWireVersion::V3)?;
+    let bytes = v3.raw_binary(wire::table::PATH_OP, request, MAX_WIRE_FRAME_BYTES)?;
+    // Frame kind 6, legacy PollCdc tag 16, zero records, and a zero high watermark.
+    // The V3 decoder rejects a new tag and trailing bytes.
+    let mut expected = TABLE_WIRE_MAGIC.to_vec();
+    expected.extend([6, 16]);
+    expected.extend(0u32.to_be_bytes());
+    expected.extend(0u64.to_be_bytes());
+    assert_eq!(bytes, expected);
+
+    let v4 = TableClient::with_config(config)?.poll_cdc(&req)?;
+    assert_eq!(
+        v4.stream_generations,
+        vec![StreamGeneration {
+            label_ms,
+            view_type: StreamViewType::KeysOnly,
+            enabled: true,
+            activation_seq: 1,
+            closure_seq: None,
+        }]
+    );
+    server.shutdown()?;
+    Ok(())
 }
 
 #[test]

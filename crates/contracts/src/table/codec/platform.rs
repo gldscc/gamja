@@ -47,7 +47,7 @@ pub fn decode_platform_rpc_request(bytes: &[u8]) -> Result<TableRpcRequest> {
 
 /// Encodes a `TableRpcResponse` for `PlatformManaged` tables using the `16 MiB` item bound.
 pub fn encode_platform_rpc_response(resp: &TableRpcResponse) -> Result<Vec<u8>> {
-    encode_platform_rpc_response_versioned(resp, TableWireVersion::V3)
+    encode_platform_rpc_response_versioned(resp, TableWireVersion::V4)
 }
 
 /// Encodes a `TableRpcResponse` for `PlatformManaged` tables using an explicit [`TableWireVersion`].

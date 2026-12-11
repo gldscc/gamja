@@ -47,7 +47,7 @@ enum RespTag {
     TableListV2 = 22,
     TableSchemaV3 = 23,
     TableListV3 = 24,
-    PollCdcV3 = 25,
+    PollCdcV4 = 25,
 }
 
 impl RespTag {
@@ -69,12 +69,12 @@ impl RespTag {
             TableRpcResponse::TableSchema(_) => match version {
                 TableWireVersion::V1 => Self::TableSchema,
                 TableWireVersion::V2 => Self::TableSchemaV2,
-                TableWireVersion::V3 => Self::TableSchemaV3,
+                TableWireVersion::V3 | TableWireVersion::V4 => Self::TableSchemaV3,
             },
             TableRpcResponse::DirectorySnapshot(_) => Self::DirectorySnapshot,
             TableRpcResponse::PartitionRange(_) => Self::PartitionRange,
             TableRpcResponse::PollCdc(r) => match version {
-                TableWireVersion::V3 if !r.stream_generations.is_empty() => Self::PollCdcV3,
+                TableWireVersion::V4 if !r.stream_generations.is_empty() => Self::PollCdcV4,
                 _ => Self::PollCdc,
             },
             TableRpcResponse::Metrics(_) => Self::Metrics,
@@ -83,7 +83,7 @@ impl RespTag {
             TableRpcResponse::TableList(_) => match version {
                 TableWireVersion::V1 => Self::TableList,
                 TableWireVersion::V2 => Self::TableListV2,
-                TableWireVersion::V3 => Self::TableListV3,
+                TableWireVersion::V3 | TableWireVersion::V4 => Self::TableListV3,
             },
         }
     }
@@ -115,7 +115,7 @@ impl RespTag {
             22 => Ok(Self::TableListV2),
             23 => Ok(Self::TableSchemaV3),
             24 => Ok(Self::TableListV3),
-            25 => Ok(Self::PollCdcV3),
+            25 => Ok(Self::PollCdcV4),
             _ => Err(Error::corruption("unknown table RPC response tag")),
         }
     }
@@ -139,7 +139,7 @@ pub fn encode_rpc_response_versioned(
 
 impl Writer<'_> {
     pub(crate) fn write_rpc_resp(&mut self, resp: &TableRpcResponse) -> Result<()> {
-        self.write_rpc_resp_versioned(resp, TableWireVersion::V3)
+        self.write_rpc_resp_versioned(resp, TableWireVersion::V4)
     }
 
     pub(crate) fn write_rpc_resp_versioned(
@@ -192,7 +192,7 @@ impl Writer<'_> {
                 self.u8(tag as u8);
                 self.vec(tables, |w, s| {
                     s.validate()?;
-                    if version != TableWireVersion::V3
+                    if !version.supports_stream_schema()
                         && (s.schema_version != 0 || s.stream_specification.is_some())
                     {
                         return Err(Error::Conflict(
@@ -202,7 +202,7 @@ impl Writer<'_> {
                     match version {
                         TableWireVersion::V1 => w.write_schema_v1(s),
                         TableWireVersion::V2 => w.write_schema_v2(s),
-                        TableWireVersion::V3 => w.write_schema_v3(s),
+                        TableWireVersion::V3 | TableWireVersion::V4 => w.write_schema_v3(s),
                     }
                 })
             }
@@ -286,7 +286,7 @@ impl Writer<'_> {
         version: TableWireVersion,
     ) -> Result<()> {
         s.validate()?;
-        if version != TableWireVersion::V3
+        if !version.supports_stream_schema()
             && (s.schema_version != 0 || s.stream_specification.is_some())
         {
             return Err(Error::Conflict(
@@ -302,7 +302,7 @@ impl Writer<'_> {
                 self.u8(RespTag::TableSchemaV2 as u8);
                 self.write_schema_v2(s)
             }
-            TableWireVersion::V3 => {
+            TableWireVersion::V3 | TableWireVersion::V4 => {
                 self.u8(RespTag::TableSchemaV3 as u8);
                 self.write_schema_v3(s)
             }
@@ -325,7 +325,7 @@ impl Writer<'_> {
 
     fn write_poll_cdc_resp(&mut self, tag: RespTag, r: &PollCdcResp) -> Result<()> {
         self.u8(tag as u8);
-        self.write_poll_cdc_body(r, tag == RespTag::PollCdcV3)
+        self.write_poll_cdc_body(r, tag == RespTag::PollCdcV4)
     }
 
     fn write_metrics_resp(&mut self, m: &TableMetricsSnapshot) -> Result<()> {
@@ -406,7 +406,7 @@ impl<'a> Reader<'a> {
                 self.read_validated_partition_resp()?,
             )),
             RespTag::PollCdc => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_body(false)?)),
-            RespTag::PollCdcV3 => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_body(true)?)),
+            RespTag::PollCdcV4 => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_body(true)?)),
             RespTag::Metrics => Ok(TableRpcResponse::Metrics(self.read_metrics_resp()?)),
             RespTag::HybridQuery => Ok(TableRpcResponse::HybridQuery(
                 self.read_hybrid_query_resp()?,
@@ -996,7 +996,7 @@ mod tests {
                 TableRpcResponse::TableList(vec![v3_schema]),
             ),
             (
-                TableWireVersion::V3,
+                TableWireVersion::V4,
                 25,
                 TableRpcResponse::PollCdc(PollCdcResp {
                     records: vec![],

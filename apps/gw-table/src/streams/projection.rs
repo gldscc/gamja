@@ -1,4 +1,4 @@
-//! AWS DynamoDB Streams record projection per [`StreamViewType`] and 1 MB response cap.
+//! AWS DynamoDB Streams record projection per [`StreamViewType`] and response sizing.
 
 use crate::{
     dynamo::{encode_item, encode_key, estimate_item_bytes},
@@ -7,7 +7,7 @@ use crate::{
 use contracts::table::{CdcEventKind, StreamViewType, TableSchema, TableStreamRecord};
 use serde_json::{Map, Value, json};
 
-/// AWS DynamoDB Streams `GetRecords` response payload ceiling (1 MiB).
+/// AWS DynamoDB Streams `GetRecords` multi-record wire budget (1 MiB).
 pub const MAX_GET_RECORDS_BYTES: usize = 1024 * 1024;
 
 /// Format a CDC sequence number as a canonical 21-digit zero-padded AWS Streams sequence string.

@@ -83,7 +83,11 @@ impl TableClient {
             };
             &fenced
         };
-        self.send_op_versioned(wire_req, TableWireVersion::V3)
+        let version = match req {
+            TableRpcRequest::PollCdc(_) => TableWireVersion::V4,
+            _ => TableWireVersion::V3,
+        };
+        self.send_op_versioned(wire_req, version)
     }
 
     fn send_op_versioned(

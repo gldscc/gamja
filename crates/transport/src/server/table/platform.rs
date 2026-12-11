@@ -85,6 +85,10 @@ fn encode_platform_rpc_response_v3(resp: &TableRpcResponse) -> Result<Vec<u8>> {
     encode_platform_rpc_response_versioned(resp, TableWireVersion::V3)
 }
 
+fn encode_platform_rpc_response_v4(resp: &TableRpcResponse) -> Result<Vec<u8>> {
+    encode_platform_rpc_response_versioned(resp, TableWireVersion::V4)
+}
+
 fn encode_platform_rpc_response_v2(resp: &TableRpcResponse) -> Result<Vec<u8>> {
     encode_platform_rpc_response_versioned(resp, TableWireVersion::V2)
 }
@@ -102,6 +106,7 @@ fn dispatch_platform_op(
         TableWireVersion::V1 => encode_platform_rpc_response_v1,
         TableWireVersion::V2 => encode_platform_rpc_response_v2,
         TableWireVersion::V3 => encode_platform_rpc_response_v3,
+        TableWireVersion::V4 => encode_platform_rpc_response_v4,
     };
     model::io::with_class(Class::Control, || {
         exec_rpc_request(services, role, req, metrics, true, encode_resp)

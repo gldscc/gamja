@@ -31,20 +31,28 @@ pub enum TableWireVersion {
     /// Stream metadata and schema revision aware.
     #[default]
     V3,
+    /// V3 request format with generation-aware PollCdc responses.
+    V4,
 }
 
 impl TableWireVersion {
+    /// Whether schema revisions and stream specifications can be carried on the wire.
+    pub const fn supports_stream_schema(self) -> bool {
+        matches!(self, Self::V3 | Self::V4)
+    }
+
     pub const fn as_header_value(self) -> &'static str {
         match self {
             Self::V1 => "1",
             Self::V2 => "2",
             Self::V3 => "3",
+            Self::V4 => "4",
         }
     }
 
     /// Negotiates the wire version from an optional `x-gamja-table-wire-version` header.
-    /// Absent header indicates a pre-upgrade V1 peer; versions 2 and >=3 negotiate V2/V3;
-    /// `0` or malformed values fail closed with `InvalidArgument`.
+    /// An absent header selects V1. Versions above V4 select V4.
+    /// Zero and malformed values fail closed with `InvalidArgument`.
     pub fn from_header_value(raw: Option<&str>) -> Result<Self> {
         let Some(raw) = raw else {
             return Ok(Self::V1);
@@ -55,7 +63,8 @@ impl TableWireVersion {
         match parsed {
             1 => Ok(Self::V1),
             2 => Ok(Self::V2),
-            3.. => Ok(Self::V3),
+            3 => Ok(Self::V3),
+            4.. => Ok(Self::V4),
             0 => Err(Error::InvalidArgument(
                 "invalid x-gamja-table-wire-version header".into(),
             )),
@@ -244,7 +253,7 @@ impl Writer<'_> {
             TableRpcRequest::CreateTable(spec) => {
                 // Id-less spec (#889): the receiving table catalog assigns the `TableId`.
                 spec.validate()?;
-                if version == TableWireVersion::V3 {
+                if version.supports_stream_schema() {
                     self.u8(30);
                     self.write_table_spec_v3(spec)
                 } else {
@@ -262,7 +271,7 @@ impl Writer<'_> {
                 expected_schema_version,
                 update,
             } => {
-                if version != TableWireVersion::V3 {
+                if !version.supports_stream_schema() {
                     return Err(Error::Conflict(
                         "schema updates require table wire version 3".into(),
                     ));

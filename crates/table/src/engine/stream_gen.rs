@@ -10,7 +10,7 @@ use crate::{
 };
 use contracts::table::{
     MAX_STREAM_GENERATIONS, StreamGeneration, StreamSpecification, StreamViewType, TableId,
-    TableSchema,
+    TableSchema, decode_table_schema,
 };
 use model::{
     Error, Result,
@@ -172,7 +172,9 @@ pub(crate) fn load_stream_gens_for_poll(
     if !stored.is_empty() {
         return Ok(stored.into_iter().map(|e| e.generation).collect());
     }
-    if let Some(spec) = schema.stream_specification.as_ref()
+    let schema_key = keys::meta_key(schema.id, b"schema")?;
+    if let Some(snapshot_schema) = snap.get_with(&schema_key, decode_table_schema)?
+        && let Some(spec) = snapshot_schema.stream_specification
         && spec.enabled
         && let Some(view_type) = spec.view_type
     {
@@ -270,6 +272,7 @@ pub(crate) fn record_stream_transition_tx(
                 let activation_seq = cur_seq.checked_add(1).ok_or_else(|| {
                     Error::ResourceExhausted("cdc sequence overflow on stream enable".into())
                 })?;
+                ensure_stream_generation_capacity(tx, table_id, &mut entries)?;
                 entries.push(StoredStreamGeneration {
                     generation: StreamGeneration {
                         label_ms: next.label_ms,
@@ -280,13 +283,6 @@ pub(crate) fn record_stream_transition_tx(
                     },
                     disabled_at_ms: None,
                 });
-                while entries.len() > MAX_STREAM_GENERATIONS {
-                    if let Some(idx) = entries.iter().position(|e| !e.generation.enabled) {
-                        entries.remove(idx);
-                    } else {
-                        break;
-                    }
-                }
             }
         }
         _ => {
@@ -298,6 +294,31 @@ pub(crate) fn record_stream_transition_tx(
         save_stored_stream_gens_tx(tx, table_id, &entries)?;
     }
     Ok(())
+}
+
+/// At capacity, reclaim a closed slot only if its CDC range is empty.
+fn ensure_stream_generation_capacity(
+    tx: &TableWriteTx,
+    table_id: TableId,
+    entries: &mut Vec<StoredStreamGeneration>,
+) -> Result<()> {
+    if entries.len() < MAX_STREAM_GENERATIONS {
+        return Ok(());
+    }
+    let snap = tx
+        .snapshot_ref()
+        .ok_or_else(|| Error::corruption("stream transition requires a write snapshot"))?;
+    for (idx, entry) in entries.iter().enumerate() {
+        if let Some(closure_seq) = entry.generation.closure_seq
+            && !has_cdc_in_range_snap(snap, table_id, entry.generation.activation_seq, closure_seq)?
+        {
+            entries.remove(idx);
+            return Ok(());
+        }
+    }
+    Err(Error::ResourceExhausted(
+        "stream generation history is full of retained CDC records".into(),
+    ))
 }
 
 /// Returns `true` if at least one `/cdc/<seq>` key exists in `[start_seq, end_seq]`.
@@ -370,6 +391,62 @@ pub(crate) fn prune_stream_gens_tx(
 mod tests {
     use super::*;
     use model::binary::contract::{assert_rejects_legacy_json, assert_sealed_codec_contract};
+
+    #[test]
+    fn generation_capacity_keeps_closed_history_with_retained_cdc() -> Result<()> {
+        use crate::test_support::{put, simple_schema, temp_engine};
+        use contracts::table::{AttributeValue, PollCdcReq, StreamConsumerPort, TableSchemaUpdate};
+
+        let (_dir, _store, engine) = temp_engine("stream-generation-capacity.img")?;
+        let table_id = TableId(1);
+        let first_label = 1_700_000_000_000;
+        let enable = |label_ms| StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::KeysOnly),
+            label_ms,
+        };
+        let mut schema = simple_schema(table_id, "generation_capacity", "pk", false);
+        schema.stream_specification = Some(enable(first_label));
+        engine.create_table(&schema)?;
+        put(
+            &engine,
+            table_id,
+            [("pk".into(), AttributeValue::S("retained".into()))].into(),
+        )?;
+
+        let disable = TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+            enabled: false,
+            view_type: None,
+            label_ms: 0,
+        });
+        let mut schema_version = 0;
+        for offset in 1..=MAX_STREAM_GENERATIONS as u64 {
+            let disabled = engine.update_table_schema(table_id, schema_version, &disable)?;
+            let enabled = engine.update_table_schema(
+                table_id,
+                disabled.schema_version,
+                &TableSchemaUpdate::SetStreamSpecification(enable(first_label + offset)),
+            )?;
+            schema_version = enabled.schema_version;
+        }
+
+        let retained = engine.poll_cdc(&PollCdcReq {
+            table_id,
+            partition_id: contracts::table::PartitionId(1),
+            after_sequence: 0,
+            limit: 1,
+        })?;
+        assert_eq!(retained.records[0].sequence, 1);
+        assert_eq!(retained.stream_generations.len(), MAX_STREAM_GENERATIONS);
+        let oldest = &retained.stream_generations[0];
+        assert_eq!(oldest.label_ms, first_label);
+        assert_eq!(oldest.closure_seq, Some(1));
+        assert_eq!(
+            retained.stream_generations.last().map(|g| g.label_ms),
+            Some(first_label + MAX_STREAM_GENERATIONS as u64),
+        );
+        Ok(())
+    }
 
     #[test]
     fn stream_generations_sealed_codec_contract() {

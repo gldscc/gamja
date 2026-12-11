@@ -164,12 +164,8 @@ pub fn handle_get_shard_iterator(
 
 /// Handle `DynamoDBStreams_20120810.GetRecords`.
 ///
-/// Enforces the exact 1 MiB (`MAX_GET_RECORDS_BYTES`) wire budget on the full serialized JSON
-/// response (envelope, `NextShardIterator`, array commas, and Base64-encoded binary images) with
-/// no first-record exemption. When a single record plus response envelope exceeds 1 MiB, earlier
-/// records in the page are returned first; when it is the first record of the page, `GetRecords`
-/// fails closed with `LimitExceededException` naming the sequence number so the caller can advance
-/// past it via `GetShardIterator(AFTER_SEQUENCE_NUMBER)`.
+/// Targets a 1 MiB serialized JSON page, including the iterator and Base64 expansion.
+/// A valid record larger than that budget is returned intact on a page by itself.
 pub fn handle_get_records(
     body: &Value,
     control: &dyn TableControlPlane,
@@ -177,7 +173,11 @@ pub fn handle_get_records(
     streams_ctx: &StreamDispatchContext<'_>,
 ) -> Result<Value, DynamoError> {
     let raw_iter = require_str_field(body, "ShardIterator")?;
-    let limit = parse_optional_limit(body, MAX_GET_RECORDS_LIMIT, MAX_GET_RECORDS_LIMIT)?;
+    let limit = parse_optional_limit(
+        body,
+        MAX_GET_RECORDS_LIMIT,
+        DynamoErrorCode::LimitExceededException,
+    )?;
     let region = control.region();
     let token = resolve_iterator_token(streams_ctx.token_key, raw_iter, region)?;
     if token.namespace != streams_ctx.caller_namespace {
@@ -198,15 +198,17 @@ pub fn handle_get_records(
     }
 
     let port = executor.stream_port_for_partition(token.table_id, token.partition)?;
-    let first_poll = port
-        .poll_cdc(&PollCdcReq {
+    let poll = |cursor: u64, limit| {
+        port.poll_cdc(&PollCdcReq {
             table_id: token.table_id,
             partition_id: token.partition,
-            after_sequence: token.next_seq.saturating_sub(1),
-            limit: limit.min(MAX_CDC_POLL_CHUNK),
+            after_sequence: cursor.saturating_sub(1),
+            limit,
         })
-        .map_err(DynamoErrorMapper::from_model_error)?;
-    let generation = resolve_generation(&schema, &token.label, &first_poll.stream_generations)?;
+        .map_err(DynamoErrorMapper::from_model_error)
+    };
+    let mut polled = poll(token.next_seq, limit.min(MAX_CDC_POLL_CHUNK))?;
+    let mut generation = resolve_generation(&schema, &token.label, &polled.stream_generations)?;
     if token.next_seq < generation.activation_seq {
         return Err(DynamoError::new(
             DynamoErrorCode::TrimmedDataAccessException,
@@ -229,63 +231,23 @@ pub fn handle_get_records(
     let mut records_json = Vec::new();
     let mut records_payload_bytes = 0usize;
     let mut cursor_seq = token.next_seq;
-    let mut pending_poll = Some(first_poll);
-
-    'poll: while records_json.len() < limit {
-        if generation
-            .closure_seq
-            .is_some_and(|closure| cursor_seq > closure)
-        {
-            break;
-        }
-        let chunk_limit = (limit - records_json.len()).min(MAX_CDC_POLL_CHUNK);
-        let polled = match pending_poll.take() {
-            Some(batch) => batch,
-            None => port
-                .poll_cdc(&PollCdcReq {
-                    table_id: token.table_id,
-                    partition_id: token.partition,
-                    after_sequence: cursor_seq.saturating_sub(1),
-                    limit: chunk_limit,
-                })
-                .map_err(DynamoErrorMapper::from_model_error)?,
-        };
+    let emit_next_iter = 'poll: loop {
         let effective_hwm = effective_generation_hwm(&generation, polled.high_watermark);
-        let in_gen_first = polled
+        let in_generation = polled
             .records
-            .first()
-            .filter(|r| r.sequence <= effective_hwm);
-        if in_gen_first.is_none() {
-            if effective_hwm >= cursor_seq {
-                if records_json.is_empty() {
-                    return Err(DynamoError::new(
-                        DynamoErrorCode::TrimmedDataAccessException,
-                        format!(
-                            "requested sequence {cursor_seq} has been trimmed (high watermark: {effective_hwm})"
-                        ),
-                    ));
-                }
-                break;
-            }
-            break;
+            .iter()
+            .take_while(|record| record.sequence <= effective_hwm);
+        if records_json.is_empty() && cursor_seq <= effective_hwm {
+            // An issued position can become stale. Once the scan has started, gaps in the
+            // retained ranges can be crossed and the next iterator points to a known record.
+            verify_retained_position(cursor_seq, in_generation.clone().next())?;
         }
 
         let prev_cursor = cursor_seq;
-        for record in &polled.records {
-            if record.sequence > effective_hwm {
-                break 'poll;
-            }
-            if record.sequence > cursor_seq {
-                if records_json.is_empty() {
-                    return Err(DynamoError::new(
-                        DynamoErrorCode::TrimmedDataAccessException,
-                        format!(
-                            "requested sequence {cursor_seq} has been trimmed (next retained: {})",
-                            record.sequence
-                        ),
-                    ));
-                }
-                break 'poll;
+        for record in in_generation {
+            cursor_seq = record.sequence;
+            if records_json.len() == limit {
+                break 'poll true;
             }
             let (projected, wire_bytes) =
                 project_stream_record(record, &schema, generation.view_type, region)?;
@@ -302,39 +264,34 @@ pub fn handle_get_records(
                 .saturating_add(records_payload_bytes)
                 .saturating_add(comma_bytes)
                 .saturating_add(wire_bytes);
-            if candidate_total > MAX_GET_RECORDS_BYTES {
-                if records_json.is_empty() {
-                    return Err(DynamoError::new(
-                        DynamoErrorCode::LimitExceededException,
-                        format!(
-                            "stream record at sequence {} serializes to {wire_bytes} bytes \
-                             (total {candidate_total} bytes with envelope), exceeding the \
-                             {MAX_GET_RECORDS_BYTES}-byte GetRecords wire limit; advance past \
-                             this sequence using GetShardIterator(AFTER_SEQUENCE_NUMBER)",
-                            record.sequence
-                        ),
-                    ));
-                }
-                break 'poll;
+            if candidate_total > MAX_GET_RECORDS_BYTES && !records_json.is_empty() {
+                break 'poll true;
             }
             records_payload_bytes = records_payload_bytes
                 .saturating_add(comma_bytes)
                 .saturating_add(wire_bytes);
-            cursor_seq = next_after;
             records_json.push(projected);
-            if records_json.len() >= limit {
-                break 'poll;
+            cursor_seq = next_after;
+            if record.sequence == u64::MAX {
+                break 'poll false;
             }
         }
-        if cursor_seq <= prev_cursor || cursor_seq > effective_hwm {
-            break;
+        if cursor_seq > effective_hwm || cursor_seq == prev_cursor {
+            cursor_seq = cursor_seq.max(effective_hwm.saturating_add(1));
+            break generation.enabled || generation.closure_seq.is_some_and(|c| cursor_seq <= c);
         }
-    }
+
+        let chunk_limit = (limit - records_json.len()).clamp(1, MAX_CDC_POLL_CHUNK);
+        polled = poll(cursor_seq, chunk_limit)?;
+        generation = match resolve_generation(&schema, &token.label, &polled.stream_generations) {
+            Ok(generation) => generation,
+            Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException => break false,
+            Err(err) => return Err(err),
+        };
+    };
 
     let mut resp = Map::new();
     resp.insert("Records".to_owned(), Value::Array(records_json));
-    let emit_next_iter =
-        generation.enabled || generation.closure_seq.is_some_and(|c| cursor_seq <= c);
     if emit_next_iter {
         let next_token = StreamIteratorToken {
             table_id: token.table_id,
@@ -421,7 +378,14 @@ fn verify_sequence_retained(
             limit: 1,
         })
         .map_err(DynamoErrorMapper::from_model_error)?;
-    match probe.records.first() {
+    verify_retained_position(expected_seq, probe.records.first())
+}
+
+fn verify_retained_position(
+    expected_seq: u64,
+    first: Option<&contracts::table::TableStreamRecord>,
+) -> Result<(), DynamoError> {
+    match first {
         Some(rec) if rec.sequence == expected_seq => Ok(()),
         Some(rec) => Err(DynamoError::new(
             DynamoErrorCode::TrimmedDataAccessException,
