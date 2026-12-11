@@ -11,7 +11,7 @@ use super::{
 use bytes::Bytes;
 use contracts::{
     replication::ReplicaId,
-    slab::{ExtentPtr, SlabId},
+    slab::{ExtentPtr, SlabId, SlabLoc},
 };
 use erasure::{LocalReconstructionCode, ReedSolomon};
 use model::{ChunkId, Error, Result, exec::global_fanout_pool};
@@ -25,7 +25,10 @@ pub use super::dir::{StripeDir, StripeRecord};
 pub(super) struct StripeWriteFailure {
     pub(super) error: Error,
     pub(super) failed_replicas: Vec<ReplicaId>,
-    pub(super) staged_shards: Vec<(ReplicaId, SlabId, u8)>,
+    /// Target slab layout whenever transport fan-out was attempted (including partial batch
+    /// persistence, ambiguous/unknown responses, or fan-out errors). `None` if failure occurred
+    /// locally during stripe preparation before any transport call.
+    pub(super) location: Option<Arc<SlabLoc>>,
     pub(super) packed: Box<PackedStripe>,
 }
 
@@ -108,7 +111,7 @@ pub(super) fn write_packed_stripes_batch(
                         failures: vec![StripeWriteFailure {
                             error,
                             failed_replicas: Vec::new(),
-                            staged_shards: Vec::new(),
+                            location: None,
                             packed: Box::new(PackedStripe {
                                 header: StripeHeader {
                                     version: StripeHeader::VERSION,
@@ -241,14 +244,8 @@ pub(super) fn write_packed_stripes_batch(
             }
         }
         Err(err) => {
-            for (si, prep) in prepared.into_iter().enumerate() {
-                failures.push(rebuild_failure(
-                    prep,
-                    err.duplicate(),
-                    Vec::new(),
-                    Vec::new(),
-                ));
-                let _ = si;
+            for prep in prepared {
+                failures.push(rebuild_failure(prep, err.duplicate(), Vec::new()));
             }
             return StripeBatchOutcome {
                 committed: Vec::new(),
@@ -261,13 +258,6 @@ pub(super) fn write_packed_stripes_batch(
     for ((prep, offsets), errs) in prepared.into_iter().zip(stripe_acks).zip(stripe_errs) {
         let acks = offsets.iter().filter(|o| o.is_some()).count();
         if acks < prep.plan.write_quorum {
-            let staged_shards: Vec<(ReplicaId, SlabId, u8)> = offsets
-                .iter()
-                .enumerate()
-                .filter_map(|(sh, off)| {
-                    off.map(|_| (prep.plan.targets[sh].replica, prep.header.slab_id, sh as u8))
-                })
-                .collect();
             let mut failed_replicas = Vec::with_capacity(errs.len());
             let mut last_err = None;
             for (rep, err) in errs {
@@ -283,7 +273,7 @@ pub(super) fn write_packed_stripes_batch(
                     .into(),
                 )
             });
-            failures.push(rebuild_failure(prep, error, failed_replicas, staged_shards));
+            failures.push(rebuild_failure(prep, error, failed_replicas));
             continue;
         }
         let record = Arc::new(StripeRecord {
@@ -350,7 +340,7 @@ fn prepare_stripe(
                 "PlacementPlan target count disagrees with erasure profile".into(),
             ),
             failed_replicas: Vec::new(),
-            staged_shards: Vec::new(),
+            location: None,
             packed: Box::new(packed),
         });
     }
@@ -363,7 +353,7 @@ fn prepare_stripe(
         return Err(StripeWriteFailure {
             error,
             failed_replicas: Vec::new(),
-            staged_shards: Vec::new(),
+            location: None,
             packed: Box::new(packed),
         });
     }
@@ -392,7 +382,7 @@ fn prepare_stripe(
             return Err(StripeWriteFailure {
                 error,
                 failed_replicas: Vec::new(),
-                staged_shards: Vec::new(),
+                location: None,
                 packed: Box::new(packed),
             });
         }
@@ -435,7 +425,7 @@ fn prepare_stripe(
                 return Err(StripeWriteFailure {
                     error,
                     failed_replicas: Vec::new(),
-                    staged_shards: Vec::new(),
+                    location: None,
                     packed: Box::new(PackedStripe {
                         header,
                         stripe_bytes: rebuilt,
@@ -463,7 +453,6 @@ fn rebuild_failure(
     prep: PreparedStripeWrite,
     error: Error,
     failed_replicas: Vec<ReplicaId>,
-    staged_shards: Vec<(ReplicaId, SlabId, u8)>,
 ) -> StripeWriteFailure {
     let k = prep.header.profile.data_shards();
     let shard_len = prep.header.shard_bytes as usize;
@@ -471,10 +460,11 @@ fn rebuild_failure(
     for shard in prep.shard_payloads.iter().take(k) {
         stripe_bytes.extend_from_slice(shard);
     }
+    let location = Some(Arc::clone(&prep.plan.location));
     StripeWriteFailure {
         error,
         failed_replicas,
-        staged_shards,
+        location,
         packed: Box::new(PackedStripe {
             header: prep.header,
             stripe_bytes,

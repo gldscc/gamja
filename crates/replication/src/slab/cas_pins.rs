@@ -84,6 +84,14 @@ impl BasePinTable {
         (!state.pinned_slabs.contains_key(&slab_id)).then(f)
     }
 
+    /// Execute `f` under `base_pins.state` with read access to active slab write/base pins.
+    /// Callers may hold `SlabFabric::packer`, and `f` must acquire only leaf locks
+    /// (`abandoned_slabs`, `directory`, `cas.slabs`) and never `wal.state`.
+    pub(super) fn with_pinned_slabs<R>(&self, f: impl FnOnce(&HashMap<SlabId, usize>) -> R) -> R {
+        let state = self.state.lock();
+        f(&state.pinned_slabs)
+    }
+
     /// Whether an in-flight stripe or delta publication currently pins `slab_id`.
     pub(super) fn slab_pinned(&self, slab_id: SlabId) -> bool {
         self.state.lock().pinned_slabs.contains_key(&slab_id)
@@ -225,6 +233,11 @@ impl CasIndex {
                 }
             })
             .is_some()
+    }
+
+    /// Execute `f` under `base_pins.state` with read access to active slab write/base pins.
+    pub(super) fn with_pinned_slabs<R>(&self, f: impl FnOnce(&HashMap<SlabId, usize>) -> R) -> R {
+        self.base_pins.with_pinned_slabs(f)
     }
 
     /// Whether `slab_id` is `Draining` or retired (absent slabs are fresh, hence open).

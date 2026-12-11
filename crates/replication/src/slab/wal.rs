@@ -32,7 +32,10 @@ use model::{
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use volume::{Store, block_container::RingWal};
 
@@ -43,11 +46,11 @@ struct MetaWalState {
     last_seq: u64,
     logged_slabs: HashSet<SlabId>,
     ckpt_chunks: u32,
-    fenced: bool,
 }
 
 pub(super) struct MetaWal {
     state: Mutex<MetaWalState>,
+    fenced: AtomicBool,
 }
 
 impl MetaWal {
@@ -67,11 +70,44 @@ impl MetaWal {
                     last_seq: outcome.last_seq,
                     logged_slabs: outcome.logged_slabs,
                     ckpt_chunks: outcome.ckpt_chunks,
-                    fenced: false,
                 }),
+                fenced: AtomicBool::new(false),
             },
             outcome.max_slab_id,
         ))
+    }
+
+    pub(super) fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
+    }
+
+    fn ensure_not_fenced(&self) -> Result<()> {
+        if self.is_fenced() {
+            return Err(Error::OutcomeUnknown(
+                "MetaWal fenced after ambiguous publication failure; reopen required".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn write_and_sync(&self, st: &mut MetaWalState, buf: &[u8]) -> Result<()> {
+        self.ensure_not_fenced()?;
+        let payload = &buf[WAL_HEADER_BYTES..buf.len() - BLAKE3_TRAILER_LEN];
+        match st.ring.append_frame(payload) {
+            Ok(seq) => {
+                st.last_seq = seq;
+                Ok(())
+            }
+            Err(err) => {
+                if !matches!(
+                    err.kind(),
+                    ErrorKind::Conflict | ErrorKind::InvalidArgument | ErrorKind::ResourceExhausted
+                ) {
+                    self.fenced.store(true, Ordering::Release);
+                }
+                Err(err)
+            }
+        }
     }
 
     pub(super) fn used_bytes(&self) -> u64 {
@@ -108,16 +144,16 @@ impl MetaWal {
         P: FnOnce(T) -> Result<()>,
     {
         let mut st = self.state.lock();
-        ensure_not_fenced(&st)?;
+        self.ensure_not_fenced()?;
         let (staged, records, committed, pins) = stage()?;
         let count = records.len() + committed.len() + pins.len();
         if count == 0 {
             return Ok(());
         }
-        encode_and_sync_stripes(&mut st, &records, &committed, &pins)?;
+        self.encode_and_sync_stripes(&mut st, &records, &committed, &pins)?;
         drop(records);
         if let Err(err) = publish(staged) {
-            st.fenced = true;
+            self.fenced.store(true, Ordering::Release);
             return Err(err);
         }
         Ok(())
@@ -135,7 +171,7 @@ impl MetaWal {
             return Ok(Vec::new());
         }
         let mut st = self.state.lock();
-        ensure_not_fenced(&st)?;
+        self.ensure_not_fenced()?;
         let mut out = Vec::with_capacity(ptrs.len());
         let mut wal_commits: Vec<(ExtentPtr, u64)> = Vec::new();
         let mut wal_pins: Vec<(ContentId, u64)> = Vec::new();
@@ -186,7 +222,7 @@ impl MetaWal {
                     }
                     Ok(())
                 })?;
-                write_and_sync(&mut st, w.as_bytes())?;
+                self.write_and_sync(&mut st, w.as_bytes())?;
             }
             Ok(())
         })();
@@ -212,7 +248,7 @@ impl MetaWal {
             return Ok((Vec::new(), Vec::new()));
         }
         let mut st = self.state.lock();
-        ensure_not_fenced(&st)?;
+        self.ensure_not_fenced()?;
         let mut pinned: Vec<(usize, ExtentPtr, u64)> = Vec::with_capacity(reqs.len());
         let mut vanished: Vec<usize> = Vec::new();
         let mut wal_pins: Vec<(ContentId, u64)> = Vec::with_capacity(reqs.len());
@@ -235,7 +271,7 @@ impl MetaWal {
                 }
                 Ok(())
             })
-            .and_then(|()| write_and_sync(&mut st, w.as_bytes()));
+            .and_then(|()| self.write_and_sync(&mut st, w.as_bytes()));
             if let Err(err) = res {
                 let rollback: Vec<ExtentPtr> = pinned
                     .iter()
@@ -271,7 +307,7 @@ impl MetaWal {
         })?;
         let mut st = self.state.lock();
         // Sync WAL before mutating CAS so a WAL error leaves CAS untouched for retry.
-        write_and_sync(&mut st, w.as_bytes())?;
+        self.write_and_sync(&mut st, w.as_bytes())?;
         cas.release_batch(ptrs)
     }
 
@@ -300,7 +336,7 @@ impl MetaWal {
         }
         let frame = encode_idempotent_releases_frame(&to_apply)?;
         // Sync WAL before mutating CAS so a WAL error leaves CAS untouched for retry.
-        write_and_sync(&mut st, &frame)?;
+        self.write_and_sync(&mut st, &frame)?;
         let ptrs: Vec<ExtentPtr> = to_apply.iter().map(|(_, p)| *p).collect();
         cas.release_batch(&ptrs)?;
         for (token, _) in to_apply {
@@ -322,7 +358,7 @@ impl MetaWal {
         retired_slab: SlabId,
     ) -> Result<Option<Arc<SlabLoc>>> {
         let mut st = self.state.lock();
-        ensure_not_fenced(&st)?;
+        self.ensure_not_fenced()?;
         let old_loc = directory.locate(retired_slab).map(Arc::new);
         let count = new_stripes.len() + relocations.len() + 1 + usize::from(old_loc.is_some());
         let mut w = BinaryWriter::with_capacity(
@@ -350,7 +386,7 @@ impl MetaWal {
             Ok(())
         })?;
         // Durable MetaWal commit happens BEFORE any in-memory publication, retirement, or shard delete.
-        write_and_sync(&mut st, w.as_bytes())?;
+        self.write_and_sync(&mut st, w.as_bytes())?;
         st.logged_slabs.extend(newly_seen);
         st.logged_slabs.remove(&retired_slab);
 
@@ -369,6 +405,46 @@ impl MetaWal {
         Ok(removed_loc)
     }
 
+    /// Returns `true` iff `MetaWal` is unfenced and `slab_id` has never been published to either
+    /// `StripeDir` or `MetaWal` (checked atomically under `wal.state`).
+    pub(super) fn can_delete_uncommitted_slab(
+        &self,
+        directory: &StripeDir,
+        slab_id: SlabId,
+    ) -> bool {
+        let st = self.state.lock();
+        !self.is_fenced()
+            && directory.locate_arc(slab_id).is_none()
+            && !st.logged_slabs.contains(&slab_id)
+    }
+
+    /// Durably record an exclusively owned, zero-live abandoned slab in `pending_deletes`
+    /// under `wal.state` so physical shard deletion survives crashes and transient delete faults.
+    /// Returns `Ok(false)` without queueing if `MetaWal` or `StripeDir` already published the slab.
+    pub(super) fn apply_pending_delete_slab(
+        &self,
+        directory: &StripeDir,
+        pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
+        loc: Arc<SlabLoc>,
+    ) -> Result<bool> {
+        let slab_id = loc.slab_id;
+        let mut w = BinaryWriter::with_capacity(WAL_HEADER_BYTES + 128 + loc.shards.len() * 32);
+        let mut dummy_seen = HashSet::new();
+        encode_frame_with(&mut w, &mut dummy_seen, |w, _| {
+            w.write_u32_be(1);
+            encode_pending_delete_slab(w, &loc)?;
+            Ok(())
+        })?;
+        let mut st = self.state.lock();
+        self.ensure_not_fenced()?;
+        if directory.locate_arc(slab_id).is_some() || st.logged_slabs.contains(&slab_id) {
+            return Ok(false);
+        }
+        self.write_and_sync(&mut st, w.as_bytes())?;
+        pending_deletes.lock().insert(slab_id, loc);
+        Ok(true)
+    }
+
     /// Durably mark a pending physical slab shard deletion complete after all shards are unlinked.
     pub(super) fn apply_complete_delete_slab(
         &self,
@@ -383,7 +459,7 @@ impl MetaWal {
             Ok(())
         })?;
         let mut st = self.state.lock();
-        write_and_sync(&mut st, w.as_bytes())?;
+        self.write_and_sync(&mut st, w.as_bytes())?;
         pending_deletes.lock().remove(&slab_id);
         Ok(())
     }
@@ -398,7 +474,7 @@ impl MetaWal {
         records: Vec<Arc<StripeRecord>>,
     ) -> Result<bool> {
         let mut st = self.state.lock();
-        ensure_not_fenced(&st)?;
+        self.ensure_not_fenced()?;
         if directory.locate(slab_id).is_none() {
             return Ok(false);
         }
@@ -414,7 +490,7 @@ impl MetaWal {
                 }
                 Ok(())
             })?;
-            write_and_sync(&mut st, w.as_bytes())?;
+            self.write_and_sync(&mut st, w.as_bytes())?;
             st.logged_slabs.extend(seen);
         }
         Ok(directory.replace_slab_records(slab_id, new_location, records))
@@ -441,7 +517,7 @@ impl MetaWal {
         if directory.locate(retired_slab).is_none() {
             return Ok(None);
         }
-        write_and_sync(&mut st, w.as_bytes())?;
+        self.write_and_sync(&mut st, w.as_bytes())?;
         st.logged_slabs.remove(&retired_slab);
         let loc = directory.remove_slab(retired_slab);
         cas.mark_slab_retired(retired_slab);
@@ -487,7 +563,7 @@ impl MetaWal {
         pending_deletes: &Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
         volume_store: Option<&Store>,
     ) -> Result<()> {
-        ensure_not_fenced(st)?;
+        self.ensure_not_fenced()?;
         let (new_logged_slabs, snap) = build_ring_snapshot(directory, cas, pending_deletes)?;
         if let Some(store) = volume_store {
             match persist_store_checkpoint(store, st.last_seq, snap.as_deref(), st.ckpt_chunks) {
@@ -510,64 +586,35 @@ impl MetaWal {
         st.logged_slabs = new_logged_slabs;
         Ok(())
     }
-}
-
-fn encode_and_sync_stripes(
-    st: &mut MetaWalState,
-    records: &[Arc<StripeRecord>],
-    committed: &[(ExtentPtr, u64)],
-    pins: &[(ContentId, u64)],
-) -> Result<()> {
-    let count = records.len() + committed.len() + pins.len();
-    let mut w = BinaryWriter::with_capacity(256 + records.len() * 320 + committed.len() * 88);
-    let mut newly_seen = HashSet::new();
-    encode_frame_with(&mut w, &mut newly_seen, |w, newly_seen| {
-        w.write_u32_be(checked_op_count(count)?);
-        for rec in records {
-            let slab_id = rec.header.slab_id;
-            let include_loc = !st.logged_slabs.contains(&slab_id) && newly_seen.insert(slab_id);
-            w.write_u8(OP_STRIPE);
-            encode_stripe_record(w, rec, include_loc)?;
-        }
-        for &(ptr, refs) in committed {
-            encode_commit_live(w, &ptr, refs)?;
-        }
-        for &(cid, pin_count) in pins {
-            encode_pin(w, cid, pin_count);
-        }
-        Ok(())
-    })?;
-    write_and_sync(st, w.as_bytes())?;
-    st.logged_slabs.extend(newly_seen);
-    Ok(())
-}
-
-fn ensure_not_fenced(st: &MetaWalState) -> Result<()> {
-    if st.fenced {
-        return Err(Error::OutcomeUnknown(
-            "MetaWal fenced after ambiguous publication failure; reopen required".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn write_and_sync(st: &mut MetaWalState, buf: &[u8]) -> Result<()> {
-    ensure_not_fenced(st)?;
-    let payload = &buf[WAL_HEADER_BYTES..buf.len() - BLAKE3_TRAILER_LEN];
-    match st.ring.append_frame(payload) {
-        Ok(seq) => {
-            st.last_seq = seq;
-            Ok(())
-        }
-        Err(err) => {
-            if !matches!(
-                err.kind(),
-                ErrorKind::Conflict | ErrorKind::InvalidArgument | ErrorKind::ResourceExhausted
-            ) {
-                st.fenced = true;
+    fn encode_and_sync_stripes(
+        &self,
+        st: &mut MetaWalState,
+        records: &[Arc<StripeRecord>],
+        committed: &[(ExtentPtr, u64)],
+        pins: &[(ContentId, u64)],
+    ) -> Result<()> {
+        let count = records.len() + committed.len() + pins.len();
+        let mut w = BinaryWriter::with_capacity(256 + records.len() * 320 + committed.len() * 88);
+        let mut newly_seen = HashSet::new();
+        encode_frame_with(&mut w, &mut newly_seen, |w, newly_seen| {
+            w.write_u32_be(checked_op_count(count)?);
+            for rec in records {
+                let slab_id = rec.header.slab_id;
+                let include_loc = !st.logged_slabs.contains(&slab_id) && newly_seen.insert(slab_id);
+                w.write_u8(OP_STRIPE);
+                encode_stripe_record(w, rec, include_loc)?;
             }
-            Err(err)
-        }
+            for &(ptr, refs) in committed {
+                encode_commit_live(w, &ptr, refs)?;
+            }
+            for &(cid, pin_count) in pins {
+                encode_pin(w, cid, pin_count);
+            }
+            Ok(())
+        })?;
+        self.write_and_sync(st, w.as_bytes())?;
+        st.logged_slabs.extend(newly_seen);
+        Ok(())
     }
 }
 

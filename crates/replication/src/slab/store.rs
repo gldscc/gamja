@@ -132,7 +132,8 @@ impl PlacementAdmission {
 /// Clean-slate universal KV-separated `CAS-EC` `SlabFabric` engine.
 pub struct SlabFabric {
     pub(super) config: Arc<RwLock<SlabConfig>>,
-    // Lock order: packer -> retired_slabs -> admission -> config/plan cache.
+    // Lock order: packer -> retired_slabs -> admission -> config/plan cache;
+    //             packer -> base_pins.state -> abandoned_slabs / cas.slabs.
     admission: RwLock<PlacementAdmission>,
     cached_volume_capacity: AtomicU64,
     pub(super) replica_prefix: u32,
@@ -144,6 +145,7 @@ pub struct SlabFabric {
     pub(super) packer: Mutex<StripePacker>,
     pub(super) slab_plans: Mutex<ClockCache<SlabId, Arc<PlacementPlan>>>,
     pub(super) retired_slabs: RwLock<HashSet<SlabId>>,
+    pub(super) abandoned_slabs: Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
     pub(super) pending_deletes: Mutex<HashMap<SlabId, Arc<SlabLoc>>>,
     pub(super) directory: Arc<StripeDir>,
     cache: Arc<ReadCache>,
@@ -228,6 +230,7 @@ impl SlabFabric {
             packer: Mutex::new(packer),
             slab_plans: Mutex::new(ClockCache::new(SLAB_PLAN_CACHE_CAPACITY)),
             retired_slabs: RwLock::new(HashSet::new()),
+            abandoned_slabs: Mutex::new(HashMap::new()),
             pending_deletes,
             directory,
             cache,

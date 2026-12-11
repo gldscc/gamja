@@ -154,6 +154,8 @@ impl SlabFabric {
         ) {
             Ok(staged) => staged,
             Err(err) => {
+                drop(slab_pins);
+                self.reclaim_abandoned_slabs();
                 if !committed_hit_rollback.is_empty() {
                     let _ = self.release_batch(&committed_hit_rollback);
                 }
@@ -181,6 +183,8 @@ impl SlabFabric {
                 ) {
                     Ok(restaged) => (restaged, None),
                     Err(err) => {
+                        drop(slab_pins);
+                        self.reclaim_abandoned_slabs();
                         if !committed_hit_rollback.is_empty() {
                             let _ = self.release_batch(&committed_hit_rollback);
                         }
@@ -207,6 +211,7 @@ impl SlabFabric {
         // CAS hit rollback can never wait on its own staged delta base pin.
         drop(base_pin_guard);
         drop(slab_pins);
+        self.reclaim_abandoned_slabs();
         if let Err(err) = commit_res {
             if !committed_hit_rollback.is_empty() {
                 let _ = contracts::slab::SlabPort::release_batch(self, &committed_hit_rollback);

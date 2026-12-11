@@ -8,15 +8,16 @@ use super::{
     packer::{PackedStripe, StripePacker},
     store::{PlacementGeneration, SlabFabric},
     topology::{PlacementPlan, plan_placement_with_policy},
+    wal::MetaWal,
     writer::{StagedStripe, StripeRecord, StripeWriteFailure, write_packed_stripe_inner},
 };
-use contracts::{replication::ReplicaId, slab::SlabId};
+use contracts::{
+    replication::ReplicaId,
+    slab::{SlabId, SlabLoc},
+};
 use model::Result;
 use placement::{ClusterMap, replication::ReplicaTarget};
-use std::{
-    collections::HashSet,
-    sync::{Arc, atomic::Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 
 pub(super) struct DegradedPlacement {
     pub(super) generation: PlacementGeneration,
@@ -36,7 +37,7 @@ impl SlabFabric {
         let (generation, plan) = self.plan_for_admission(new_slab_id)?;
         match self.retry_fresh_slab(packed, new_slab_id, &plan, &generation, epoch)? {
             Ok(out) => Ok(out),
-            Err(failure) => self.degrade_write_failure(failure, epoch, slab_pins, &HashSet::new()),
+            Err(failure) => self.degrade_write_failure(failure, epoch, slab_pins),
         }
     }
 
@@ -114,54 +115,161 @@ impl SlabFabric {
         ))
     }
 
-    /// Best-effort cleanup of partial shard appends left behind by a failed stripe attempt on an
-    /// uncommitted slab (`stripe_index == 0`, absent from `StripeDir`, and not protected by another
-    /// committed stripe in the same batch). Never deletes shards belonging to slabs with live data.
-    pub(super) fn cleanup_uncommitted_staged_shards(
-        &self,
-        failure: &StripeWriteFailure,
-        protected_slabs: &HashSet<SlabId>,
-    ) {
-        let slab_id = failure.packed.header.slab_id;
-        if failure.staged_shards.is_empty()
-            || failure.packed.header.stripe_index != 0
-            || protected_slabs.contains(&slab_id)
-            || self.directory.locate_arc(slab_id).is_some()
-        {
+    /// Record a slab that had transport I/O attempted (or staged stripes aborted before publication)
+    /// for exclusive pin-drained reconciliation. Never deletes shards directly while writers or
+    /// packer state may still reference the slab.
+    pub(super) fn record_abandoned_slab(&self, slab_id: SlabId, loc: Arc<SlabLoc>) {
+        if slab_id.is_zero() {
             return;
         }
-        for &(replica, sid, shard_index) in &failure.staged_shards {
-            let _ = self.transport.delete_shard(replica, sid, shard_index);
+        self.abandoned_slabs.lock().entry(slab_id).or_insert(loc);
+    }
+
+    pub(super) fn record_abandoned_failure(&self, failure: &StripeWriteFailure) {
+        if let Some(loc) = &failure.location {
+            self.record_abandoned_slab(failure.packed.header.slab_id, Arc::clone(loc));
         }
     }
 
-    /// Best-effort cleanup of staged shard segments for stripes that succeeded physically but whose
-    /// batch aborted before `MetaWal` publication. Only unlinks slabs with zero live stripes.
-    pub(super) fn cleanup_uncommitted_records<'a>(
+    pub(super) fn record_abandoned_records<'a>(
         &self,
         records: impl IntoIterator<Item = &'a StripeRecord>,
     ) {
-        let mut cleaned = HashSet::new();
         for record in records {
-            let slab_id = record.header.slab_id;
-            if record.header.stripe_index != 0
-                || !cleaned.insert(slab_id)
-                || self.directory.locate_arc(slab_id).is_some()
-            {
-                continue;
-            }
-            for (shard_idx, shard) in record.location.shards.iter().enumerate() {
-                if record
-                    .shard_disk_offsets
-                    .get(shard_idx)
-                    .is_some_and(Option::is_some)
-                {
-                    let _ =
-                        self.transport
-                            .delete_shard(ReplicaId(shard.replica), slab_id, shard.index);
+            self.record_abandoned_slab(record.header.slab_id, Arc::clone(&record.location));
+        }
+    }
+
+    /// Attempt to delete all shards of `slab_id`, continuing across remaining targets if one
+    /// replica fails and treating `Error::NotFound` as already unlinked.
+    pub(super) fn delete_slab_shards(&self, slab_id: SlabId, loc: &SlabLoc) -> Result<()> {
+        let mut first_err: Option<model::Error> = None;
+        for shard in &loc.shards {
+            match self.transport.delete_shard(
+                contracts::replication::ReplicaId(shard.replica),
+                slab_id,
+                shard.index,
+            ) {
+                Ok(()) | Err(model::Error::NotFound) => {}
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Reconcile abandoned staged slabs against active packer state, in-flight write pins, and
+    /// published directory/CAS/WAL state. Exclusively owned zero-live slabs are unlinked
+    /// immediately (consuming zero WAL space on normal/WAL-full aborts); any slab with a failed
+    /// shard deletion is durably queued into `pending_deletes` (via `MetaWal`) for retry.
+    pub(super) fn reclaim_abandoned_slabs_inner(&self) -> Result<usize> {
+        if self.abandoned_slabs.lock().is_empty() {
+            return Ok(0);
+        }
+        if self.wal.as_ref().is_some_and(MetaWal::is_fenced) {
+            return Ok(0);
+        }
+
+        let mut ready_to_delete: Vec<(SlabId, Arc<SlabLoc>)> = Vec::new();
+        {
+            let mut packer = self.packer.lock();
+            // Lock order: packer -> base_pins.state -> abandoned_slabs / directory / cas.slabs.
+            self.cas.with_pinned_slabs(|pinned_slabs| {
+                let mut abandoned = self.abandoned_slabs.lock();
+                let candidates: Vec<SlabId> = abandoned.keys().copied().collect();
+                for slab_id in candidates {
+                    // Any slab with committed stripes belongs to StripeDir / CasIndex / GC,
+                    // never to uncommitted abandoned-slab cleanup.
+                    if self.directory.locate_arc(slab_id).is_some()
+                        || self.cas.slab_usage(slab_id).is_some()
+                    {
+                        abandoned.remove(&slab_id);
+                        continue;
+                    }
+                    // Seal the packer away from an abandoned uncommitted active slab so no new
+                    // writer can pack or pin additional stripes into it.
+                    if packer.active_slab_id() == slab_id {
+                        if packer.has_pending() {
+                            continue;
+                        }
+                        packer.rotate_slab();
+                    }
+                    // Defer reclamation until every in-flight writer holding a write pin on this
+                    // slab finishes (either publishing live data or aborting and dropping its pin).
+                    if pinned_slabs.contains_key(&slab_id) {
+                        continue;
+                    }
+                    if let Some(loc) = abandoned.remove(&slab_id) {
+                        ready_to_delete.push((slab_id, loc));
+                    }
+                }
+            });
+        }
+
+        let mut reclaimed = 0usize;
+        let mut first_err: Option<model::Error> = None;
+        for (slab_id, loc) in ready_to_delete {
+            self.slab_plans.lock().remove(&slab_id);
+            self.retired_slabs.write().remove(&slab_id);
+            let can_delete = match &self.wal {
+                Some(wal) => wal.can_delete_uncommitted_slab(&self.directory, slab_id),
+                None => {
+                    self.directory.locate_arc(slab_id).is_none()
+                        && self.cas.slab_usage(slab_id).is_none()
+                }
+            };
+            if !can_delete {
+                continue;
+            }
+            match self.delete_slab_shards(slab_id, &loc) {
+                Ok(()) => {
+                    reclaimed += 1;
+                }
+                Err(delete_err) => {
+                    if first_err.is_none() {
+                        first_err = Some(delete_err);
+                    }
+                    if let Some(wal) = &self.wal {
+                        match wal.apply_pending_delete_slab(
+                            &self.directory,
+                            &self.pending_deletes,
+                            Arc::clone(&loc),
+                        ) {
+                            Ok(true) => {
+                                let _ = self.checkpoint_wal_if_needed();
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                if !wal.is_fenced() {
+                                    self.abandoned_slabs.lock().entry(slab_id).or_insert(loc);
+                                }
+                            }
+                        }
+                    } else if self.directory.locate_arc(slab_id).is_none()
+                        && self.cas.slab_usage(slab_id).is_none()
+                    {
+                        self.pending_deletes.lock().insert(slab_id, loc);
+                    }
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(reclaimed),
+        }
+    }
+
+    /// Best-effort post-unpin reconciliation: delete newly exclusively owned abandoned slabs
+    /// immediately and durably queue any failed deletes into `pending_deletes` for retry via
+    /// `drain_pending_shard_deletes`, `compact_slabs`, or restart replay.
+    pub(super) fn reclaim_abandoned_slabs(&self) {
+        let _ = self.reclaim_abandoned_slabs_inner();
     }
 
     pub(super) fn degrade_write_failure(
@@ -169,9 +277,8 @@ impl SlabFabric {
         failure: StripeWriteFailure,
         epoch: u64,
         slab_pins: &mut SlabWritePinGuard<'_>,
-        protected_slabs: &HashSet<SlabId>,
     ) -> Result<StagedStripe> {
-        self.cleanup_uncommitted_staged_shards(&failure, protected_slabs);
+        self.record_abandoned_failure(&failure);
         if let model::Error::ResourceExhausted(ref msg) = failure.error {
             if msg.contains("slot capacity") {
                 self.retired_slabs
@@ -188,7 +295,7 @@ impl SlabFabric {
                 return self
                     .retry_fresh_slab(*failure.packed, new_slab_id, &plan, &generation, epoch)?
                     .map_err(|f| {
-                        self.cleanup_uncommitted_staged_shards(&f, &HashSet::new());
+                        self.record_abandoned_failure(&f);
                         f.error
                     });
             }
@@ -204,7 +311,7 @@ impl SlabFabric {
         match self.retry_fresh_slab(*failure.packed, new_slab_id, &new_plan, &generation, epoch)? {
             Ok(out) => Ok(out),
             Err(f) => {
-                self.cleanup_uncommitted_staged_shards(&f, &HashSet::new());
+                self.record_abandoned_failure(&f);
                 self.slab_plans.lock().remove(&new_slab_id);
                 if !f.failed_replicas.is_empty()
                     && let Err(plan_err) =

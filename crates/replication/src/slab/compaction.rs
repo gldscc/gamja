@@ -10,10 +10,7 @@ use super::{
     store::SlabFabric,
     writer::{StripeRecord, write_packed_stripes_batch},
 };
-use contracts::{
-    replication::ReplicaId,
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId},
-};
+use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId};
 use model::{Error, Result, cdc::GearTable};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -216,40 +213,66 @@ impl SlabFabric {
             }
         }
 
-        // Pins degraded fresh relocation slabs through the compaction `MetaWal` commit.
+        // Pins compaction relocation slabs (both direct and degraded) through `MetaWal` commit.
         let mut slab_pins = self.cas.slab_write_pins();
-        let new_stripes = self.flush_compaction_stripes(
+        let new_stripes = match self.flush_compaction_stripes(
             packed_stripes,
             &old_by_cid,
             (&mut relocations, &mut relocated_bytes),
             &mut slab_pins,
-        )?;
+        ) {
+            Ok(stripes) => stripes,
+            Err(err) => {
+                drop(slab_pins);
+                self.reclaim_abandoned_slabs();
+                return Err(err);
+            }
+        };
 
-        if let Some(wal) = &self.wal {
-            self.checkpoint_wal_if_needed()?;
-            wal.apply_compaction_commit(
-                &self.directory,
-                &self.cas,
-                &self.pending_deletes,
-                &new_stripes,
-                &relocations,
-                old_slab_id,
-            )?;
-            self.checkpoint_wal_if_needed()?;
-        } else {
-            for rec in &new_stripes {
-                self.directory.insert_arc(Arc::clone(rec));
-                self.cas
-                    .register_slab_bytes(rec.header.slab_id, u64::from(rec.header.payload_bytes));
+        let commit_res: Result<()> = (|| {
+            if let Some(wal) = &self.wal {
+                self.checkpoint_wal_if_needed()?;
+                wal.apply_compaction_commit(
+                    &self.directory,
+                    &self.cas,
+                    &self.pending_deletes,
+                    &new_stripes,
+                    &relocations,
+                    old_slab_id,
+                )?;
+                self.checkpoint_wal_if_needed()?;
+            } else {
+                for rec in &new_stripes {
+                    self.directory.insert_arc(Arc::clone(rec));
+                    self.cas.register_slab_bytes(
+                        rec.header.slab_id,
+                        u64::from(rec.header.payload_bytes),
+                    );
+                }
+                for (old_ptr, new_ptr) in &relocations {
+                    self.cas.commit_relocated(old_ptr, *new_ptr)?;
+                }
+                if let Some(loc) = self.directory.remove_slab(old_slab_id) {
+                    self.pending_deletes.lock().insert(old_slab_id, loc);
+                }
+                self.cas.mark_slab_retired(old_slab_id);
             }
-            for (old_ptr, new_ptr) in &relocations {
-                self.cas.commit_relocated(old_ptr, *new_ptr)?;
+            Ok(())
+        })();
+        if let Err(err) = commit_res {
+            if !self
+                .wal
+                .as_ref()
+                .is_some_and(super::wal::MetaWal::is_fenced)
+            {
+                self.record_abandoned_records(new_stripes.iter().map(Arc::as_ref));
             }
-            if let Some(loc) = self.directory.remove_slab(old_slab_id) {
-                self.pending_deletes.lock().insert(old_slab_id, loc);
-            }
-            self.cas.mark_slab_retired(old_slab_id);
+            drop(slab_pins);
+            self.reclaim_abandoned_slabs();
+            return Err(err);
         }
+        drop(slab_pins);
+        self.reclaim_abandoned_slabs();
         self.slab_plans.lock().remove(&old_slab_id);
         self.prune_retired_slab(old_slab_id);
         report.relocated_extents += relocations.len();
@@ -265,8 +288,9 @@ impl SlabFabric {
         Ok(())
     }
 
-    /// Idempotently unlink all physical slab shards recorded in the durable pending-delete queue,
-    /// persisting `CompleteDeleteSlab` to `MetaWal` after every shard of a slab is deleted.
+    /// Idempotently unlink all physical slab shards recorded in the durable pending-delete queue
+    /// and any newly exclusively owned abandoned slabs, persisting `CompleteDeleteSlab` to
+    /// `MetaWal` after every shard of a queued slab is deleted.
     pub fn drain_pending_shard_deletes(&self) -> Result<usize> {
         let pending: Vec<(SlabId, Arc<contracts::slab::SlabLoc>)> = self
             .pending_deletes
@@ -275,15 +299,13 @@ impl SlabFabric {
             .map(|(&id, loc)| (id, Arc::clone(loc)))
             .collect();
         let mut completed = 0usize;
+        let mut first_err: Option<Error> = None;
         for (slab_id, loc) in pending {
-            for shard in &loc.shards {
-                match self
-                    .transport
-                    .delete_shard(ReplicaId(shard.replica), slab_id, shard.index)
-                {
-                    Ok(()) | Err(Error::NotFound) => {}
-                    Err(err) => return Err(err),
+            if let Err(err) = self.delete_slab_shards(slab_id, &loc) {
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
+                continue;
             }
             if let Some(wal) = &self.wal {
                 wal.apply_complete_delete_slab(&self.pending_deletes, slab_id)?;
@@ -292,6 +314,17 @@ impl SlabFabric {
                 self.pending_deletes.lock().remove(&slab_id);
             }
             completed += 1;
+        }
+        match self.reclaim_abandoned_slabs_inner() {
+            Ok(reclaimed) => completed += reclaimed,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(completed)
     }
@@ -314,6 +347,7 @@ impl SlabFabric {
         let epoch = self.cas.epoch();
         let mut batch = Vec::with_capacity(packed_stripes.len());
         for packed in packed_stripes {
+            slab_pins.pin(packed.header.slab_id);
             let plan = self.ensure_plan_for_slab(packed.header.slab_id)?;
             batch.push((packed, plan));
         }
@@ -329,22 +363,18 @@ impl SlabFabric {
                 &mut new_stripes,
             )?;
         }
-        let protected_slabs: std::collections::HashSet<SlabId> =
-            new_stripes.iter().map(|r| r.header.slab_id).collect();
         let mut remaining_failures = outcome.failures.into_iter();
         while let Some(failure) = remaining_failures.next() {
-            let (record, extents, _) =
-                match self.degrade_write_failure(failure, epoch, slab_pins, &protected_slabs) {
-                    Ok(staged) => staged,
-                    Err(err) => {
-                        let empty = std::collections::HashSet::new();
-                        for rest in remaining_failures {
-                            self.cleanup_uncommitted_staged_shards(&rest, &empty);
-                        }
-                        self.cleanup_uncommitted_records(new_stripes.iter().map(Arc::as_ref));
-                        return Err(err);
+            let (record, extents, _) = match self.degrade_write_failure(failure, epoch, slab_pins) {
+                Ok(staged) => staged,
+                Err(err) => {
+                    for rest in remaining_failures {
+                        self.record_abandoned_failure(&rest);
                     }
-                };
+                    self.record_abandoned_records(new_stripes.iter().map(Arc::as_ref));
+                    return Err(err);
+                }
+            };
             self.collect_compaction_record(
                 record,
                 extents,

@@ -6,7 +6,8 @@
 
 use super::{
     BlockTransport, ErasureProfile, SLAB_STRIPE_ALIGN_BYTES, ShardTransport, SlabConfig,
-    SlabDescribePayload, SlabFabric, plan_placement_with_policy,
+    SlabDescribePayload, SlabFabric, batch::with_before_commit_hook, format::SlabShardStripeFrame,
+    plan_placement_with_policy, stripe_commit::with_before_wal_commit_hook,
 };
 use crate::placement_policy::placement_policy_from_record;
 use contracts::{
@@ -15,7 +16,7 @@ use contracts::{
     slab::{SlabId, SlabPort},
 };
 use model::{Error, Result};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use placement::{MediaClass, PlacementPolicy, TierRole, replication::ReplicaTarget};
 use std::{
     collections::BTreeSet,
@@ -768,5 +769,693 @@ fn topology_change_and_restart_failover_preserve_policy_and_zero_residual_shards
         reopened_transport.list_local_shards()?.is_empty(),
         "expected zero residual physical shards after slab retirement"
     );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum AppendFault {
+    FailBeforeWrite,
+    PersistThenUnknown,
+}
+
+#[derive(Default)]
+struct ScriptedFaults {
+    /// `(replica, slab_filter, stripe_index_filter)` -> fault action.
+    append_rules: Vec<(ReplicaId, Option<SlabId>, Option<u32>, AppendFault)>,
+    fail_other_slabs_on: BTreeSet<(SlabId, ReplicaId)>,
+    fail_deletes: BTreeSet<ReplicaId>,
+    persisted_appends: Vec<(ReplicaId, SlabId, u32)>,
+    persisted_then_unknown: usize,
+    failed_deletes: usize,
+}
+
+/// Transport wrapper intentionally inheriting default sequential `ShardTransport::append_batch`
+/// so partial multi-stripe persistence, ambiguous `OutcomeUnknown` writes, and delete failures
+/// are exercised deterministically.
+struct ScriptedFaultTransport {
+    inner: Arc<BlockTransport>,
+    faults: Mutex<ScriptedFaults>,
+}
+
+impl ScriptedFaultTransport {
+    fn new(inner: Arc<BlockTransport>) -> Self {
+        Self {
+            inner,
+            faults: Mutex::new(ScriptedFaults::default()),
+        }
+    }
+}
+
+impl ShardTransport for ScriptedFaultTransport {
+    fn append_stripe(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        segment_header: &[u8],
+        stripe_header: &[u8],
+        data: &[u8],
+    ) -> Result<u64> {
+        let stripe_index = SlabShardStripeFrame::decode(stripe_header)?
+            .header
+            .stripe_index;
+        let action = {
+            let f = self.faults.lock();
+            if f.fail_other_slabs_on
+                .iter()
+                .any(|&(excluded, rep)| rep == replica && slab_id != excluded)
+            {
+                Some(AppendFault::FailBeforeWrite)
+            } else {
+                f.append_rules
+                    .iter()
+                    .find(|&&(rep, sid, sidx, _)| {
+                        rep == replica
+                            && sid.is_none_or(|s| s == slab_id)
+                            && sidx.is_none_or(|i| i == stripe_index)
+                    })
+                    .map(|&(_, _, _, act)| act)
+            }
+        };
+        match action {
+            Some(AppendFault::FailBeforeWrite) => Err(Error::Io(std::io::Error::other(
+                "injected pre-append write failure",
+            ))),
+            Some(AppendFault::PersistThenUnknown) => {
+                // Persist physical bytes first, then return an ambiguous OutcomeUnknown error.
+                let _ = self.inner.append_stripe(
+                    replica,
+                    slab_id,
+                    shard_index,
+                    segment_header,
+                    stripe_header,
+                    data,
+                )?;
+                let mut f = self.faults.lock();
+                f.persisted_appends.push((replica, slab_id, stripe_index));
+                f.persisted_then_unknown += 1;
+                Err(Error::OutcomeUnknown(
+                    "injected ambiguous post-persist write outcome".into(),
+                ))
+            }
+            None => {
+                let off = self.inner.append_stripe(
+                    replica,
+                    slab_id,
+                    shard_index,
+                    segment_header,
+                    stripe_header,
+                    data,
+                )?;
+                self.faults
+                    .lock()
+                    .persisted_appends
+                    .push((replica, slab_id, stripe_index));
+                Ok(off)
+            }
+        }
+    }
+
+    fn read_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        self.inner
+            .read_range(replica, slab_id, shard_index, offset, len)
+    }
+
+    fn repair_range(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+        shard_index: u8,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        self.inner
+            .repair_range(replica, slab_id, shard_index, offset, data)
+    }
+
+    fn delete_shard(&self, replica: ReplicaId, slab_id: SlabId, shard_index: u8) -> Result<()> {
+        {
+            let mut f = self.faults.lock();
+            if f.fail_deletes.contains(&replica) {
+                f.failed_deletes += 1;
+                return Err(Error::Io(std::io::Error::other(
+                    "injected transient delete_shard failure",
+                )));
+            }
+        }
+        self.inner.delete_shard(replica, slab_id, shard_index)
+    }
+
+    fn describe_slab(
+        &self,
+        replica: ReplicaId,
+        slab_id: SlabId,
+    ) -> Result<Option<SlabDescribePayload>> {
+        self.inner.describe_slab(replica, slab_id)
+    }
+}
+
+#[test]
+fn concurrent_stripe_abort_preserves_in_flight_sibling_and_reclaims_when_both_abort() -> Result<()>
+{
+    let dir = TempDir::new()?;
+    let targets: Vec<ReplicaTarget> = (1..=4u8)
+        .map(|i| {
+            make_target(
+                i,
+                "zone-a",
+                &format!("rack-{i}"),
+                MediaClass::Nvme,
+                TierRole::Hot,
+            )
+        })
+        .collect();
+    let cluster = open_disk_cluster(dir.path(), &targets)?;
+    let transport = Arc::new(ScriptedFaultTransport::new(Arc::clone(&cluster.transport)));
+    let policy = placement_policy_from_record(&PlacementPolicyRecord {
+        policy_id: "concurrent-cleanup-k4".into(),
+        erasure_policy: ErasurePolicy::Manual(ErasureScheme::RS_2_1),
+        required_zone: Some("zone-a".into()),
+        ..PlacementPolicyRecord::default()
+    })?;
+    let mut cfg = SlabConfig::new(targets.clone());
+    cfg.primary_hint = Some(targets[0].replica);
+    cfg.fault_tolerance = 1;
+    cfg.cache_budget_bytes = 0;
+    cfg.meta_ring = Some(Arc::clone(&cluster.primary_ring));
+    cfg.placement_policy.store(Arc::new(policy.clone()));
+
+    let fabric = Arc::new(SlabFabric::new(
+        cfg,
+        Arc::clone(&transport) as Arc<dyn ShardTransport>,
+    )?);
+
+    // Part A: Two concurrent batches pack stripes 0 and 1 into the SAME slab S.
+    // Writer 2 physically appends all 3 shards of stripe 1 and pauses BEFORE MetaWal publication
+    // (StripeDir is still empty for S). Writer 1 fails stripe 0 quorum + degraded retry and runs
+    // cleanup while Writer 2 is paused. Cleanup MUST NOT delete S; Writer 2 must commit, remain
+    // readable, and survive restart.
+    let shared_slab = fabric.active_slab_id();
+    let plan = plan_placement_with_policy(
+        shared_slab,
+        &targets,
+        None,
+        Some(targets[0].replica),
+        1,
+        &policy,
+    )?;
+    let fail_rep = plan.targets[2].replica;
+    let spare_rep = targets
+        .iter()
+        .find(|t| !plan.targets.iter().any(|p| p.replica == t.replica))
+        .expect("4th spare replica")
+        .replica;
+    {
+        let mut f = transport.faults.lock();
+        f.append_rules.push((
+            fail_rep,
+            Some(shared_slab),
+            Some(0),
+            AppendFault::FailBeforeWrite,
+        ));
+        f.fail_other_slabs_on.insert((shared_slab, spare_rep));
+    }
+
+    #[derive(Default)]
+    struct GateA {
+        w1_packed: bool,
+        w2_staged: bool,
+        allow_w2_commit: bool,
+    }
+    let gate_a = Arc::new((Mutex::new(GateA::default()), Condvar::new()));
+    let payload_0 = structured_data(701, SLAB_STRIPE_ALIGN_BYTES);
+    let payload_1 = structured_data(702, SLAB_STRIPE_ALIGN_BYTES);
+
+    let f1 = Arc::clone(&fabric);
+    let g1 = Arc::clone(&gate_a);
+    let p0 = payload_0.clone();
+    let w1 = std::thread::spawn(move || {
+        with_before_commit_hook(
+            move |_| {
+                let mut st = g1.0.lock();
+                st.w1_packed = true;
+                g1.1.notify_all();
+                while !st.w2_staged {
+                    g1.1.wait(&mut st);
+                }
+            },
+            || f1.put(&p0),
+        )
+    });
+
+    let f2 = Arc::clone(&fabric);
+    let g2 = Arc::clone(&gate_a);
+    let p1 = payload_1.clone();
+    let w2 = std::thread::spawn(move || {
+        {
+            let mut st = g2.0.lock();
+            while !st.w1_packed {
+                g2.1.wait(&mut st);
+            }
+        }
+        with_before_wal_commit_hook(
+            move || {
+                let mut st = g2.0.lock();
+                st.w2_staged = true;
+                g2.1.notify_all();
+                while !st.allow_w2_commit {
+                    g2.1.wait(&mut st);
+                }
+            },
+            || f2.put(&p1),
+        )
+    });
+
+    let w1_res = w1.join().expect("writer 1 thread");
+    assert!(
+        w1_res.is_err(),
+        "writer 1 stripe 0 must fail quorum and degraded retry"
+    );
+    assert!(
+        fabric.directory().locate_arc(shared_slab).is_none(),
+        "writer 2 must still be paused before MetaWal/StripeDir publication"
+    );
+    let shards_while_w2_paused: Vec<_> = cluster
+        .transport
+        .list_local_shards()?
+        .into_iter()
+        .filter(|s| s.slab_id == shared_slab)
+        .collect();
+    assert_eq!(
+        shards_while_w2_paused.len(),
+        3,
+        "stripe 0 cleanup must NOT delete in-flight sibling writer 2's staged shards"
+    );
+    let other_shards_while_w2_paused: Vec<_> = cluster
+        .transport
+        .list_local_shards()?
+        .into_iter()
+        .filter(|s| s.slab_id != shared_slab)
+        .collect();
+    assert!(
+        other_shards_while_w2_paused.is_empty(),
+        "writer 1's own failed degraded retry slab must already be cleaned up"
+    );
+
+    {
+        let mut st = gate_a.0.lock();
+        st.allow_w2_commit = true;
+        gate_a.1.notify_all();
+    }
+    let ptr1 = w2.join().expect("writer 2 thread")?;
+    assert_eq!(ptr1.slab_id, shared_slab);
+    assert_eq!(fabric.get(&ptr1)?.as_ref(), payload_1.as_slice());
+    assert_eq!(fabric.pending_shard_delete_count(), 0);
+
+    // Part B: Both concurrent writers on a fresh slab S2 abort.
+    // S2 must remain intact while writer 2 still holds its write pin, then be completely deleted
+    // once the last writer finishes with zero live stripes.
+    transport.faults.lock().append_rules.clear();
+    transport.faults.lock().fail_other_slabs_on.clear();
+    fabric.update_targets(targets.clone(), None)?;
+    let slab2 = fabric.active_slab_id();
+    assert_ne!(slab2, shared_slab);
+    let plan2 =
+        plan_placement_with_policy(slab2, &targets, None, Some(targets[0].replica), 1, &policy)?;
+    let fail_rep2 = plan2.targets[2].replica;
+    let spare_rep2 = targets
+        .iter()
+        .find(|t| !plan2.targets.iter().any(|p| p.replica == t.replica))
+        .expect("4th spare replica for slab2")
+        .replica;
+    {
+        let mut f = transport.faults.lock();
+        f.append_rules
+            .push((fail_rep2, Some(slab2), None, AppendFault::FailBeforeWrite));
+        f.fail_other_slabs_on.insert((slab2, spare_rep2));
+    }
+
+    #[derive(Default)]
+    struct GateB {
+        w1_packed: bool,
+        w2_packed: bool,
+        allow_w2_run: bool,
+    }
+    let gate_b = Arc::new((Mutex::new(GateB::default()), Condvar::new()));
+    let f1b = Arc::clone(&fabric);
+    let g1b = Arc::clone(&gate_b);
+    let w1b = std::thread::spawn(move || {
+        let data = structured_data(703, SLAB_STRIPE_ALIGN_BYTES);
+        with_before_commit_hook(
+            move |_| {
+                let mut st = g1b.0.lock();
+                st.w1_packed = true;
+                g1b.1.notify_all();
+                while !st.w2_packed {
+                    g1b.1.wait(&mut st);
+                }
+            },
+            || f1b.put(&data),
+        )
+    });
+    let f2b = Arc::clone(&fabric);
+    let g2b = Arc::clone(&gate_b);
+    let w2b = std::thread::spawn(move || {
+        {
+            let mut st = g2b.0.lock();
+            while !st.w1_packed {
+                g2b.1.wait(&mut st);
+            }
+        }
+        let data = structured_data(704, SLAB_STRIPE_ALIGN_BYTES);
+        with_before_commit_hook(
+            move |_| {
+                let mut st = g2b.0.lock();
+                st.w2_packed = true;
+                g2b.1.notify_all();
+                while !st.allow_w2_run {
+                    g2b.1.wait(&mut st);
+                }
+            },
+            || f2b.put(&data),
+        )
+    });
+
+    assert!(w1b.join().expect("writer 1b thread").is_err());
+    let slab2_shards_mid_abort: Vec<_> = cluster
+        .transport
+        .list_local_shards()?
+        .into_iter()
+        .filter(|s| s.slab_id == slab2)
+        .collect();
+    assert_eq!(
+        slab2_shards_mid_abort.len(),
+        2,
+        "abandoned slab2 must NOT be deleted while sibling writer 2b still holds a write pin"
+    );
+
+    {
+        let mut st = gate_b.0.lock();
+        st.allow_w2_run = true;
+        gate_b.1.notify_all();
+    }
+    assert!(w2b.join().expect("writer 2b thread").is_err());
+    let remaining_shards: Vec<_> = cluster.transport.list_local_shards()?;
+    assert!(
+        remaining_shards.iter().all(|s| s.slab_id == shared_slab),
+        "abandoned slab2 must leave zero residual shards once all writers finish; found {remaining_shards:?}"
+    );
+    assert_eq!(remaining_shards.len(), 3);
+    assert_eq!(fabric.get(&ptr1)?.as_ref(), payload_1.as_slice());
+
+    // Restart and verify writer 2's committed stripe remains durable and recoverable.
+    drop(fabric);
+    drop(transport);
+    drop(cluster.primary_ring);
+    drop(cluster.transport);
+
+    let (reopened_transport, primary_ring) = reopen_disk_cluster(&cluster.paths, 0)?;
+    let mut cfg2 = SlabConfig::new(targets);
+    cfg2.primary_hint = Some(cfg2.targets[0].replica);
+    cfg2.fault_tolerance = 1;
+    cfg2.cache_budget_bytes = 0;
+    cfg2.meta_ring = Some(primary_ring);
+    cfg2.placement_policy.store(Arc::new(policy));
+    let restarted = SlabFabric::new(
+        cfg2,
+        Arc::clone(&reopened_transport) as Arc<dyn ShardTransport>,
+    )?;
+    assert_eq!(restarted.get(&ptr1)?.as_ref(), payload_1.as_slice());
+    let shards_after_restart = reopened_transport.list_local_shards()?;
+    assert_eq!(shards_after_restart.len(), 3);
+    assert!(
+        shards_after_restart
+            .iter()
+            .all(|s| s.slab_id == shared_slab)
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_stripe_partial_append_unknown_outcome_and_delete_retry_recovery() -> Result<()> {
+    let dir = TempDir::new()?;
+    let targets: Vec<ReplicaTarget> = (1..=4u8)
+        .map(|i| {
+            make_target(
+                i,
+                "zone-a",
+                &format!("rack-{i}"),
+                MediaClass::Nvme,
+                TierRole::Hot,
+            )
+        })
+        .collect();
+    let cluster = open_disk_cluster(dir.path(), &targets)?;
+    let transport = Arc::new(ScriptedFaultTransport::new(Arc::clone(&cluster.transport)));
+    let policy = placement_policy_from_record(&PlacementPolicyRecord {
+        policy_id: "partial-append-k4".into(),
+        erasure_policy: ErasurePolicy::Manual(ErasureScheme::RS_2_1),
+        required_zone: Some("zone-a".into()),
+        ..PlacementPolicyRecord::default()
+    })?;
+    let mut cfg = SlabConfig::new(targets.clone());
+    cfg.primary_hint = Some(targets[0].replica);
+    cfg.fault_tolerance = 1;
+    cfg.cache_budget_bytes = 0;
+    cfg.meta_ring = Some(Arc::clone(&cluster.primary_ring));
+    cfg.placement_policy.store(Arc::new(policy.clone()));
+
+    let fabric = SlabFabric::new(cfg, Arc::clone(&transport) as Arc<dyn ShardTransport>)?;
+
+    // 1. Commit stripe 0 into S_live and keep S_live unsealed so subsequent writes target stripe 1.
+    let payload_live = structured_data(801, SLAB_STRIPE_ALIGN_BYTES);
+    let ptr_live = fabric.put(&payload_live)?;
+    let live_slab = ptr_live.slab_id;
+    assert_eq!(fabric.active_slab_id(), live_slab);
+
+    // 2. Fail nonzero stripe (stripe 1) on S_live AND return an ambiguous OutcomeUnknown AFTER
+    // persisting physical bytes on the degraded retry slab's spare replica.
+    // S_live MUST be preserved untouched; the failed retry slab MUST have zero residual shards.
+    let live_plan = plan_placement_with_policy(
+        live_slab,
+        &targets,
+        None,
+        Some(targets[0].replica),
+        1,
+        &policy,
+    )?;
+    let live_fail_rep = live_plan.targets[2].replica;
+    let live_spare_rep = targets
+        .iter()
+        .find(|t| !live_plan.targets.iter().any(|p| p.replica == t.replica))
+        .expect("4th spare")
+        .replica;
+    {
+        let mut f = transport.faults.lock();
+        f.append_rules.push((
+            live_fail_rep,
+            Some(live_slab),
+            Some(1),
+            AppendFault::FailBeforeWrite,
+        ));
+        f.append_rules
+            .push((live_spare_rep, None, None, AppendFault::PersistThenUnknown));
+    }
+    assert!(
+        fabric
+            .put(&structured_data(802, SLAB_STRIPE_ALIGN_BYTES))
+            .is_err()
+    );
+    assert!(
+        transport.faults.lock().persisted_then_unknown >= 1,
+        "degraded retry must have persisted physical bytes before returning OutcomeUnknown"
+    );
+    assert_eq!(fabric.get(&ptr_live)?.as_ref(), payload_live.as_slice());
+    let shards_after_step2 = cluster.transport.list_local_shards()?;
+    assert_eq!(shards_after_step2.len(), 3);
+    assert!(
+        shards_after_step2.iter().all(|s| s.slab_id == live_slab),
+        "failed nonzero stripe + ambiguous post-persist retry must preserve live slab and leave zero retry residuals; found {shards_after_step2:?}"
+    );
+
+    // 3. Multi-stripe fresh-slab abort with default sequential `ShardTransport::append_batch`:
+    // replica 2 persists stripe 0 on disk, then fails on stripe 1 (so `append_batch` returns Err
+    // and discards stripe 0's offset); spare replica fails degraded retry.
+    // ALL shards (including the partially persisted shard on replica 2) must be cleaned up.
+    {
+        let mut f = transport.faults.lock();
+        f.append_rules.clear();
+        f.fail_other_slabs_on.clear();
+    }
+    fabric.update_targets(targets.clone(), None)?;
+    let multi_slab = fabric.active_slab_id();
+    assert_ne!(multi_slab, live_slab);
+    let multi_plan = plan_placement_with_policy(
+        multi_slab,
+        &targets,
+        None,
+        Some(targets[0].replica),
+        1,
+        &policy,
+    )?;
+    let multi_fail_rep = multi_plan.targets[2].replica;
+    let multi_spare_rep = targets
+        .iter()
+        .find(|t| !multi_plan.targets.iter().any(|p| p.replica == t.replica))
+        .expect("4th spare for multi_slab")
+        .replica;
+    {
+        let mut f = transport.faults.lock();
+        // Stripe 0 on multi_fail_rep succeeds physically; stripe 1 fails inside append_batch.
+        f.append_rules.push((
+            multi_fail_rep,
+            Some(multi_slab),
+            Some(1),
+            AppendFault::FailBeforeWrite,
+        ));
+        f.fail_other_slabs_on.insert((multi_slab, multi_spare_rep));
+    }
+    let chunk_a = structured_data(803, SLAB_STRIPE_ALIGN_BYTES);
+    let chunk_b = structured_data(804, SLAB_STRIPE_ALIGN_BYTES);
+    assert!(
+        fabric
+            .put_batch(&[
+                (chunk_a.as_slice(), model::cdc::Sketch::ZERO),
+                (chunk_b.as_slice(), model::cdc::Sketch::ZERO),
+            ])
+            .is_err()
+    );
+    assert!(
+        transport
+            .faults
+            .lock()
+            .persisted_appends
+            .contains(&(multi_fail_rep, multi_slab, 0)),
+        "multi_fail_rep must have physically persisted stripe 0 before failing stripe 1 in append_batch"
+    );
+    let shards_after_step3 = cluster.transport.list_local_shards()?;
+    assert_eq!(shards_after_step3.len(), 3);
+    assert!(
+        shards_after_step3.iter().all(|s| s.slab_id == live_slab),
+        "partial multi-stripe append_batch failure must leave zero abandoned shards across all replicas; found {shards_after_step3:?}"
+    );
+    assert_eq!(fabric.pending_shard_delete_count(), 0);
+    assert_eq!(fabric.get(&ptr_live)?.as_ref(), payload_live.as_slice());
+
+    // 4. Delete failure retryability + durable recovery across restart:
+    // repeat a multi-stripe partial-append abort while injecting a transient delete_shard failure
+    // on replica 0. Healthy replicas clean up immediately; replica 0 remains durably queued in
+    // MetaWal pending_deletes and is automatically reaped on restart once the fault clears.
+    {
+        let mut f = transport.faults.lock();
+        f.append_rules.clear();
+        f.fail_other_slabs_on.clear();
+    }
+    fabric.update_targets(targets.clone(), None)?;
+    let retry_slab = fabric.active_slab_id();
+    let retry_plan = plan_placement_with_policy(
+        retry_slab,
+        &targets,
+        None,
+        Some(targets[0].replica),
+        1,
+        &policy,
+    )?;
+    let retry_fail_rep = retry_plan.targets[2].replica;
+    let retry_delete_fail_rep = retry_plan.targets[0].replica;
+    let retry_spare_rep = targets
+        .iter()
+        .find(|t| !retry_plan.targets.iter().any(|p| p.replica == t.replica))
+        .expect("4th spare for retry_slab")
+        .replica;
+    {
+        let mut f = transport.faults.lock();
+        f.append_rules.push((
+            retry_fail_rep,
+            Some(retry_slab),
+            Some(1),
+            AppendFault::FailBeforeWrite,
+        ));
+        f.fail_other_slabs_on.insert((retry_slab, retry_spare_rep));
+        f.fail_deletes.insert(retry_delete_fail_rep);
+    }
+    let chunk_c = structured_data(805, SLAB_STRIPE_ALIGN_BYTES);
+    let chunk_d = structured_data(806, SLAB_STRIPE_ALIGN_BYTES);
+    assert!(
+        fabric
+            .put_batch(&[
+                (chunk_c.as_slice(), model::cdc::Sketch::ZERO),
+                (chunk_d.as_slice(), model::cdc::Sketch::ZERO),
+            ])
+            .is_err()
+    );
+    assert!(
+        transport
+            .faults
+            .lock()
+            .persisted_appends
+            .contains(&(retry_fail_rep, retry_slab, 0)),
+        "retry_fail_rep must have physically persisted stripe 0 before failing stripe 1"
+    );
+    assert!(
+        transport.faults.lock().failed_deletes >= 1,
+        "delete_shard fault must have fired on retry_delete_fail_rep"
+    );
+    assert!(
+        fabric.pending_shard_delete_count() >= 1,
+        "failed shard delete must remain durably queued for retry"
+    );
+    let pending_before_restart: Vec<_> = cluster
+        .transport
+        .list_local_shards()?
+        .into_iter()
+        .filter(|s| s.slab_id != live_slab)
+        .collect();
+    assert!(
+        !pending_before_restart.is_empty()
+            && pending_before_restart
+                .iter()
+                .all(|s| s.replica == retry_delete_fail_rep),
+        "only the delete-failing replica should retain uncleaned shards before retry; found {pending_before_restart:?}"
+    );
+    assert_eq!(fabric.get(&ptr_live)?.as_ref(), payload_live.as_slice());
+
+    // Drop fabric and reopen from MetaWal with delete fault cleared -> startup replay reaps all
+    // pending deletes cleanly while preserving live_slab.
+    drop(fabric);
+    drop(transport);
+    drop(cluster.primary_ring);
+    drop(cluster.transport);
+
+    let (reopened_transport, primary_ring) = reopen_disk_cluster(&cluster.paths, 0)?;
+    let mut cfg2 = SlabConfig::new(targets);
+    cfg2.primary_hint = Some(cfg2.targets[0].replica);
+    cfg2.fault_tolerance = 1;
+    cfg2.cache_budget_bytes = 0;
+    cfg2.meta_ring = Some(primary_ring);
+    cfg2.placement_policy.store(Arc::new(policy));
+    let restarted = SlabFabric::new(
+        cfg2,
+        Arc::clone(&reopened_transport) as Arc<dyn ShardTransport>,
+    )?;
+    assert_eq!(
+        restarted.pending_shard_delete_count(),
+        0,
+        "restart replay must drain all durably queued abandoned shard deletes"
+    );
+    let shards_after_restart = reopened_transport.list_local_shards()?;
+    assert_eq!(shards_after_restart.len(), 3);
+    assert!(
+        shards_after_restart.iter().all(|s| s.slab_id == live_slab),
+        "expected zero abandoned shards after restart recovery; found {shards_after_restart:?}"
+    );
+    assert_eq!(restarted.get(&ptr_live)?.as_ref(), payload_live.as_slice());
     Ok(())
 }
