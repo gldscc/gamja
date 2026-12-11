@@ -23,7 +23,8 @@ use vector::{
     DistanceMetric, QuantizerKind,
     spfresh::{
         CentroidDirectory, LireOutcome, PostingList, PostingListId, PostingStorage, SearchParams,
-        SearchScratch, SpfreshConfig, VectorDelete, VectorUpsert, apply_mutations, search_spfresh,
+        SearchScratch, SpfreshConfig, VectorDelete, VectorUpsert, apply_mutations,
+        lire::apply_mutations_checked, search_spfresh,
     },
 };
 use volume::Store;
@@ -112,11 +113,6 @@ fn pk_hash64(pk: &[u8]) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
-/// Bounded in-memory mutation batch size during vector index build so large
-/// backfills yield regularly to statement-timeout cancellation checks before
-/// durable publication.
-const VECTOR_BUILD_BATCH_SIZE: usize = 64;
-
 impl VectorIndexRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -183,7 +179,7 @@ impl VectorIndexRegistry {
     /// Create or replace an index entry, persisting metadata, postings, record mappings, and
     /// `SlabFabric` centroid directory durably while releasing any replaced extent.
     ///
-    /// In-memory preparation honors `deadline` at row, batch, and pre-publication boundaries.
+    /// In-memory preparation honors `deadline` at row, LIRE phase, and pre-publication boundaries.
     /// Once durable persistence starts, publication completes non-interruptibly.
     pub fn build_index(
         &self,
@@ -230,43 +226,45 @@ impl VectorIndexRegistry {
             dir_extent_ptr: None,
         };
         if !initial.is_empty() {
-            let mut upserts = Vec::with_capacity(initial.len().min(VECTOR_BUILD_BATCH_SIZE));
-            for batch in initial.chunks(VECTOR_BUILD_BATCH_SIZE) {
+            let mut upserts = Vec::with_capacity(initial.len());
+            for (pk, vec) in initial {
                 check_deadline()?;
-                upserts.clear();
-                for (pk, vec) in batch {
-                    check_deadline()?;
-                    if vec.len() != live.dim {
-                        return Err(RdbError::invalid_text_rep(format!(
-                            "vector dimension {} does not match index dimension {}",
-                            vec.len(),
-                            live.dim
-                        )));
-                    }
-                    let rec_id = live.next_id;
-                    live.next_id = live.next_id.saturating_add(1);
-                    live.id_to_pk.insert(rec_id, pk.clone());
-                    live.pk_to_meta.insert(pk.clone(), (rec_id, None, 1));
-                    upserts.push(VectorUpsert {
-                        id: rec_id,
-                        version: 1,
-                        pk_hash: pk_hash64(pk),
-                        old_list_id: None,
-                        vector: vec.as_slice(),
-                    });
+                if vec.len() != live.dim {
+                    return Err(RdbError::invalid_text_rep(format!(
+                        "vector dimension {} does not match index dimension {}",
+                        vec.len(),
+                        live.dim
+                    )));
                 }
+                let rec_id = live.next_id;
+                live.next_id = live.next_id.saturating_add(1);
+                live.id_to_pk.insert(rec_id, pk.clone());
+                live.pk_to_meta.insert(pk.clone(), (rec_id, None, 1));
+                upserts.push(VectorUpsert {
+                    id: rec_id,
+                    version: 1,
+                    pk_hash: pk_hash64(pk),
+                    old_list_id: None,
+                    vector: vec.as_slice(),
+                });
+            }
+            // Keep one logical mutation group: the initial centroids, posting
+            // assignments and directory version all depend on the full input.
+            let outcome = apply_mutations_checked(
+                &live.directory,
+                &mut live.storage,
+                &upserts,
+                &[],
+                &mut check_deadline,
+            )?;
+            check_deadline()?;
+            live.storage.apply(&outcome);
+            live.directory = outcome.directory;
+            for (rec_id, list_id, ver) in outcome.moved_records {
                 check_deadline()?;
-                let outcome = apply_mutations(&live.directory, &mut live.storage, &upserts, &[])
-                    .map_err(RdbError::from_model_error)?;
-                check_deadline()?;
-                live.storage.apply(&outcome);
-                live.directory = outcome.directory;
-                for (rec_id, list_id, ver) in outcome.moved_records {
-                    check_deadline()?;
-                    if let Some(pk) = live.id_to_pk.get(&rec_id) {
-                        live.pk_to_meta
-                            .insert(pk.clone(), (rec_id, Some(list_id), ver));
-                    }
+                if let Some(pk) = live.id_to_pk.get(&rec_id) {
+                    live.pk_to_meta
+                        .insert(pk.clone(), (rec_id, Some(list_id), ver));
                 }
             }
         }
@@ -743,9 +741,118 @@ mod tests {
     }
 
     #[test]
+    fn build_index_persists_bulk_mutation_bytes_with_or_without_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        // Both exceed the formerly introduced 64-row chunk size. The larger
+        // input also exercises multi-centroid seeding and LIRE rebalancing.
+        for count in [69, 261] {
+            let initial = sample_vectors(count);
+            let upserts: Vec<_> = initial
+                .iter()
+                .enumerate()
+                .map(|(idx, (pk, vector))| VectorUpsert {
+                    id: idx as u64 + 1,
+                    version: 1,
+                    pk_hash: pk_hash64(pk),
+                    old_list_id: None,
+                    vector,
+                })
+                .collect();
+            let directory = CentroidDirectory::new(SpfreshConfig::new(
+                4,
+                DistanceMetric::L2,
+                QuantizerKind::Float32,
+            ))
+            .unwrap();
+            // The pre-timeout build contract is one mutation over all rows.
+            let expected = apply_mutations(
+                &directory,
+                &mut CachedPostingStorage::default(),
+                &upserts,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(expected.directory.global_version, 1);
+            assert_eq!(expected.moved_records.len(), count);
+            if count == 69 {
+                assert_eq!(expected.directory.entries.len(), 1);
+                assert_eq!(expected.directory.entries[0].centroid[0], 34.0);
+            }
+
+            for method in [IndexMethod::Hnsw, IndexMethod::Spfresh] {
+                let meta = test_meta(method, 99);
+                let key = (meta.db_id, meta.index_oid);
+                let expected_postings: BTreeMap<_, _> = expected
+                    .updated_lists
+                    .iter()
+                    .map(|list| {
+                        (
+                            persist::posting_key(key, list.list_id),
+                            list.encode().unwrap(),
+                        )
+                    })
+                    .collect();
+                let expected_records: BTreeMap<_, _> = expected
+                    .moved_records
+                    .iter()
+                    .map(|&(id, list_id, version)| {
+                        let mapping = RecordMapping {
+                            list_id: Some(list_id),
+                            version,
+                            pk: initial[(id - 1) as usize].0.clone(),
+                        };
+                        (
+                            persist::record_key(key, id),
+                            persist::encode_record(&mapping).unwrap(),
+                        )
+                    })
+                    .collect();
+
+                let store = open_test_store(&dir, &format!("parity_{count}_{method:?}.img"));
+                let slab = CountingSlab::default();
+                let registry = VectorIndexRegistry::new();
+                for deadline in [
+                    None,
+                    Some(Instant::now() + std::time::Duration::from_secs(3600)),
+                ] {
+                    registry
+                        .build_index(&meta, 4, &initial, deadline, &store, &slab)
+                        .unwrap();
+                    let manifest = persist::read_manifest(&store, key).unwrap().unwrap();
+                    assert_eq!(manifest.next_id, count as u64 + 1);
+                    let actual_directory = slab.get(&manifest.dir_extent_ptr.unwrap()).unwrap();
+                    assert_eq!(
+                        actual_directory.as_ref(),
+                        expected.directory.encode().unwrap()
+                    );
+                    {
+                        let snapshot = store.snapshot().unwrap();
+                        let actual_postings = snapshot
+                            .scan_prefix_iter(&persist::posting_prefix(key), volume::SCAN_PAGE)
+                            .collect::<Result<BTreeMap<_, _>>>()
+                            .unwrap();
+                        let actual_records = snapshot
+                            .scan_prefix_iter(&persist::record_prefix(key), volume::SCAN_PAGE)
+                            .collect::<Result<BTreeMap<_, _>>>()
+                            .unwrap();
+                        assert_eq!(actual_postings, expected_postings);
+                        assert_eq!(actual_records, expected_records);
+                    }
+
+                    registry.drop_index(key, &store, &slab).unwrap();
+                    assert!(!registry.is_loaded(key));
+                    assert_eq!(rdb_kv_count(&store), 0);
+                    assert_eq!(slab.live_extents(), 0);
+                    assert_eq!(slab.live_refcounts(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn build_index_cancels_at_every_preparatory_boundary_without_publishing_or_leaking() {
         let dir = tempfile::tempdir().unwrap();
-        let initial = sample_vectors(VECTOR_BUILD_BATCH_SIZE + 5);
+        let initial = sample_vectors(69);
 
         for (idx, method) in [IndexMethod::Hnsw, IndexMethod::Spfresh]
             .into_iter()
@@ -754,8 +861,8 @@ mod tests {
             let meta = test_meta(method, 100 + idx as u32);
             let key = (meta.db_id, meta.index_oid);
 
-            // Baseline succeeding build to measure the exact number of preparatory
-            // deadline checks across all batches, moved records, record mappings,
+            // Baseline succeeding build to measure the exact number of checks
+            // across upsert preparation, LIRE, moved records, record mappings,
             // and the final pre-publication gate.
             let baseline_store = open_test_store(&dir, &format!("baseline_{idx}.img"));
             let baseline_slab = CountingSlab::default();
@@ -768,34 +875,20 @@ mod tests {
                 })
                 .unwrap();
             assert!(
-                total_checks > initial.len() * 3,
-                "expected per-vector, per-batch, moved-record, record-mapping, and pre-publish checks; got {total_checks}"
+                total_checks > initial.len() * 8,
+                "expected per-vector checks in upsert prep, LIRE and record mappings, plus phase and pre-publish checks; got {total_checks}"
             );
             assert!(baseline_reg.is_loaded(key));
             assert!(rdb_kv_count(&baseline_store) > 0);
             assert!(baseline_slab.live_extents() > 0);
 
-            // Deterministically expire at every phase boundary inside build_index_checked:
-            // entry, first batch upsert prep, pre/post apply_mutations, moved_records,
-            // second batch boundaries, record-mapping collection, and the final check
-            // immediately before persist_full_index.
-            let batch1_pre_apply = 1 + 1 + VECTOR_BUILD_BATCH_SIZE + 1;
-            let sample_boundaries = [
-                1,
-                2,
-                VECTOR_BUILD_BATCH_SIZE / 2,
-                batch1_pre_apply,
-                batch1_pre_apply + 1,
-                batch1_pre_apply + 2,
-                total_checks - initial.len() - 1,
-                total_checks - 2,
-                total_checks - 1,
-                total_checks,
-            ];
+            // Deterministically expire at every individual preparatory
+            // checkpoint, including those inside the single LIRE mutation and
+            // the final check immediately before persist_full_index.
             let store = open_test_store(&dir, &format!("cancel_{idx}.img"));
             let slab = CountingSlab::default();
             let registry = VectorIndexRegistry::new();
-            for fail_at in sample_boundaries {
+            for fail_at in 1..=total_checks {
                 let mut seen = 0usize;
                 let err = registry
                     .build_index_checked(&meta, 4, &initial, &store, &slab, || {

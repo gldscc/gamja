@@ -251,6 +251,12 @@ impl RdbError {
     }
 }
 
+impl From<Error> for RdbError {
+    fn from(err: Error) -> Self {
+        Self::from_model_error(err)
+    }
+}
+
 impl fmt::Display for RdbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "[{}] {}", self.code.sqlstate(), self.message)

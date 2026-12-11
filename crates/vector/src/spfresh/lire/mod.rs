@@ -101,12 +101,25 @@ pub fn apply_mutations<S: PostingStorage>(
     upserts: &[VectorUpsert<'_>],
     deletes: &[VectorDelete],
 ) -> Result<LireOutcome> {
+    apply_mutations_checked(dir, storage, upserts, deletes, || Ok(()))
+}
+
+/// Applies one atomic LIRE mutation group, with cooperative checks throughout
+/// its in-memory preparation. Checks may abort and discard the staged outcome,
+/// but never alter how the upserts are seeded, assigned, or rebalanced.
+pub fn apply_mutations_checked<S: PostingStorage, E: From<Error>>(
+    dir: &CentroidDirectory,
+    storage: &mut S,
+    upserts: &[VectorUpsert<'_>],
+    deletes: &[VectorDelete],
+    mut check: impl FnMut() -> std::result::Result<(), E>,
+) -> std::result::Result<LireOutcome, E> {
+    check()?;
     dir.config.validate()?;
     for u in upserts {
+        check()?;
         if u.vector.len() != dir.config.dim {
-            return Err(Error::InvalidArgument(
-                "upsert vector dimension mismatch".into(),
-            ));
+            return Err(Error::InvalidArgument("upsert vector dimension mismatch".into()).into());
         }
     }
 
@@ -129,6 +142,7 @@ pub fn apply_mutations<S: PostingStorage>(
     // 1. Delete explicit tombstones and stale copies for updated records in per-list batches.
     let mut removals_by_list: BTreeMap<PostingListId, Vec<VectorRecordId>> = BTreeMap::new();
     for del in deletes {
+        check()?;
         removals_by_list
             .entry(del.list_id)
             .or_default()
@@ -138,24 +152,30 @@ pub fn apply_mutations<S: PostingStorage>(
     // Deduplicate upserts by record_id (last write wins), while scheduling stale old_list_id removals.
     let mut dedup_upserts: BTreeMap<VectorRecordId, usize> = BTreeMap::new();
     for (idx, u) in upserts.iter().enumerate() {
+        check()?;
         if let Some(old_id) = u.old_list_id {
             removals_by_list.entry(old_id).or_default().push(u.id);
         }
         dedup_upserts.insert(u.id, idx);
     }
     for (list_id, record_ids) in &removals_by_list {
+        check()?;
         state.remove_batch_from_list(storage, *list_id, record_ids)?;
     }
-    let effective_upserts: Vec<&VectorUpsert<'_>> =
-        dedup_upserts.values().map(|&idx| &upserts[idx]).collect();
+    let mut effective_upserts = Vec::with_capacity(dedup_upserts.len());
+    for &idx in dedup_upserts.values() {
+        check()?;
+        effective_upserts.push(&upserts[idx]);
+    }
 
     // 2. Seed initial list(s) if directory is currently empty.
     if state.dir.entries.is_empty() && !effective_upserts.is_empty() {
-        state.seed_initial_lists(&effective_upserts)?;
+        state.seed_initial_lists(&effective_upserts, &mut check)?;
     }
 
     // 3. Append upserts directly to nearest centroid's posting list (no full rebuild).
     for u in &effective_upserts {
+        check()?;
         let target_id = state
             .dir
             .assign_nearest(u.vector)
@@ -167,10 +187,12 @@ pub fn apply_mutations<S: PostingStorage>(
 
     // 4. Bounded LIRE split + merge rebalancing loop.
     for _round in 0..MAX_REBALANCE_ROUNDS {
+        check()?;
         let mut did_work = false;
         if state.run_splits(storage)? {
             did_work = true;
         }
+        check()?;
         if state.run_merges(storage)? {
             did_work = true;
         }
@@ -179,7 +201,11 @@ pub fn apply_mutations<S: PostingStorage>(
         }
     }
     // Always conclude with a split pass so max_list_size is never left violated.
+    check()?;
     let _ = state.run_splits(storage)?;
 
-    state.finish(&original_list_ids)
+    check()?;
+    let outcome = state.finish(&original_list_ids)?;
+    check()?;
+    Ok(outcome)
 }

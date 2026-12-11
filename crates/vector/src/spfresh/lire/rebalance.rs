@@ -120,7 +120,12 @@ impl LireState {
         }
     }
 
-    pub(super) fn seed_initial_lists(&mut self, upserts: &[&VectorUpsert<'_>]) -> Result<()> {
+    pub(super) fn seed_initial_lists<E: From<Error>>(
+        &mut self,
+        upserts: &[&VectorUpsert<'_>],
+        check: &mut impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        check()?;
         let dim = self.dir.config.dim;
         let max_list_size = self.dir.config.max_list_size;
         let seed_nlist = (upserts.len() / max_list_size).max(1).min(upserts.len());
@@ -128,6 +133,7 @@ impl LireState {
         let centroids = if seed_nlist == 1 {
             let mut mean = vec![0.0f64; dim];
             for u in upserts {
+                check()?;
                 for (acc, &val) in mean.iter_mut().zip(u.vector.iter()) {
                     *acc += val as f64;
                 }
@@ -141,6 +147,7 @@ impl LireState {
         } else {
             let mut flat = Vec::with_capacity(upserts.len() * dim);
             for u in upserts {
+                check()?;
                 flat.extend_from_slice(u.vector);
             }
             let km_cfg = KmeansConfig {
@@ -151,10 +158,14 @@ impl LireState {
                 tolerance: 1e-5,
                 metric: self.dir.config.metric,
             };
-            train_kmeans(&flat, dim, &km_cfg)?.centroids
+            check()?;
+            let centroids = train_kmeans(&flat, dim, &km_cfg)?.centroids;
+            check()?;
+            centroids
         };
 
         for idx in 0..seed_nlist {
+            check()?;
             let centroid = centroids[idx * dim..(idx + 1) * dim].to_vec();
             let list_id = self.allocate_list_id()?;
             let list = PostingList::new(&self.dir.config, list_id, 1, centroid.clone());
