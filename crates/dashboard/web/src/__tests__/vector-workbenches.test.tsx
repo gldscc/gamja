@@ -10,6 +10,7 @@ import {
   formatItemPreview,
   parseMultiVectorInput,
   parseVectorInput,
+  type PayloadOpKind,
 } from '@/components/shared/vectorQuery';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { VectorHybridWorkbench } from '@/components/user/tables/VectorHybridWorkbench';
@@ -56,50 +57,148 @@ function deferredSearch() {
   return { promise, resolve, reject };
 }
 
+const PAYLOAD_INDEXES = [
+  ...SAMPLE_TABLE.payload_indexes,
+  { name: 'price_idx', attribute: 'price', field_type: 'Numeric' },
+  { name: 'active_idx', attribute: 'active', field_type: 'Bool' },
+  { name: 'tags_idx', attribute: 'tags', field_type: 'TagSet' },
+];
+
 describe('components/shared/vectorQuery helpers', () => {
-  it('clamps topK, parses dense/multi vectors, and rejects empty or malformed multi-vector input', () => {
+  it('clamps topK', () => {
     expect(clampTopK('0')).toBe(10);
     expect(clampTopK('-5')).toBe(1);
     expect(clampTopK('abc')).toBe(10);
     expect(clampTopK('42')).toBe(42);
     expect(clampTopK('9999')).toBe(1024);
-
-    expect(parseVectorInput('0.1, 0.2, bad, 0.3')).toEqual([0.1, 0.2, 0.3]);
-    expect(parseVectorInput('nan, invalid')).toEqual([]);
-
-    expect(parseMultiVectorInput('[[0.1, 0.2], [0.3, 0.4]]', 'err')).toEqual([
-      [0.1, 0.2],
-      [0.3, 0.4],
-    ]);
-    expect(() => parseMultiVectorInput('[]', 'Must be non-empty')).toThrow('Must be non-empty');
-    expect(() => parseMultiVectorInput('{bad', 'Must be non-empty')).toThrow();
   });
 
-  it('builds all payload filter operators and formats attribute summaries / item previews', () => {
-    expect(buildPayloadFilter('', 'eq', 'acme', '')).toBeNull();
-    expect(buildPayloadFilter('tenant', 'none', 'acme', '')).toBeNull();
-    expect(buildPayloadFilter('tenant', 'eq', 'acme', '')).toEqual({
-      Eq: { attribute: 'tenant', value: 'acme' },
+  it('requires a dense vector unless optional and preserves all numeric positions', () => {
+    expect(parseVectorInput('  ', 4, true)).toBeNull();
+    expect(parseVectorInput('', undefined, true)).toBeNull();
+    expect(() => parseVectorInput('  ', 4, false)).toThrow('Dense vector is required');
+    expect(parseVectorInput('0, -2.5, +.3, 4e-2', 4, false)).toEqual([0, -2.5, 0.3, 0.04]);
+    expect(() => parseVectorInput('1', undefined, false)).toThrow('Select a dense vector index');
+  });
+
+  it.each([
+    '0.1, 0.2, bad, 0.3',
+    'nan, invalid',
+    '1,,2,3',
+    ',1,2,3',
+    '1,2,3,',
+    '1,2, ,3',
+    '1,2,3,Infinity',
+    '1,2,3,1e309',
+    '1,2,3,1e39',
+    '1,2,3,0x10',
+    '1,2,3',
+    '1,2,3,4,5',
+  ])('rejects malformed or wrong-dimension dense input %j even when optional', (raw) => {
+    expect(() => parseVectorInput(raw, 4, false)).toThrow();
+    expect(() => parseVectorInput(raw, 4, true)).toThrow();
+  });
+
+  it('parses multi-vector rows in order and requires a selected index', () => {
+    expect(parseMultiVectorInput('[[0, -0.2], [0.3, 4e-1]]', 2, 'Invalid multi-vector')).toEqual([
+      [0, -0.2],
+      [0.3, 0.4],
+    ]);
+    expect(() => parseMultiVectorInput('[[0, 1]]', undefined, 'Invalid multi-vector')).toThrow(
+      'Select a multi-vector index',
+    );
+  });
+
+  it.each([
+    '',
+    '{bad',
+    '{}',
+    'null',
+    '[]',
+    '[1, 2]',
+    '[[]]',
+    '[[1, 2], [3]]',
+    '[[1, 2, 3]]',
+    '[[1, "2"]]',
+    '[[null, 2]]',
+    '[[true, 2]]',
+    '[[[1], 2]]',
+    '[[1e309, 2]]',
+    '[[1e39, 2]]',
+  ])('rejects malformed multi-vector input %j', (raw) => {
+    expect(() => parseMultiVectorInput(raw, 2, 'Invalid multi-vector')).toThrow();
+  });
+
+  it('builds typed payload filters with explicit absent bounds and no-filter semantics', () => {
+    expect(buildPayloadFilter('', 'none', 'acme', '', [])).toBeNull();
+    expect(() => buildPayloadFilter('', 'eq', 'acme', '', [])).toThrow(
+      'Select an indexed payload attribute',
+    );
+    expect(buildPayloadFilter('unknown', 'none', 'bad', '', PAYLOAD_INDEXES)).toBeNull();
+    expect(buildPayloadFilter('tenant', 'eq', '0042', '', PAYLOAD_INDEXES)).toEqual({
+      Eq: { attribute: 'tenant', value: '0042' },
     });
-    expect(buildPayloadFilter('tier', 'eq', '42', '')).toEqual({
-      Eq: { attribute: 'tier', value: 42 },
+    expect(buildPayloadFilter('tenant', 'eq', ' true ', '', PAYLOAD_INDEXES)).toEqual({
+      Eq: { attribute: 'tenant', value: ' true ' },
     });
-    expect(buildPayloadFilter('active', 'booleq', 'TRUE', '')).toEqual({
+    expect(buildPayloadFilter('tenant', 'eq', '', '', PAYLOAD_INDEXES)).toEqual({
+      Eq: { attribute: 'tenant', value: '' },
+    });
+    expect(buildPayloadFilter('price', 'eq', '4.2e1', '', PAYLOAD_INDEXES)).toEqual({
+      Eq: { attribute: 'price', value: 42 },
+    });
+    expect(buildPayloadFilter('active', 'booleq', ' TRUE ', '', PAYLOAD_INDEXES)).toEqual({
       BoolEq: { attribute: 'active', value: true },
     });
-    expect(buildPayloadFilter('active', 'booleq', 'false', '')).toEqual({
+    expect(buildPayloadFilter('active', 'booleq', 'false', '', PAYLOAD_INDEXES)).toEqual({
       BoolEq: { attribute: 'active', value: false },
     });
-    expect(buildPayloadFilter('price', 'range', '10', '500')).toEqual({
+    expect(buildPayloadFilter('price', 'range', '10', '500', PAYLOAD_INDEXES)).toEqual({
       Range: { attribute: 'price', min: 10, max: 500 },
     });
-    expect(buildPayloadFilter('price', 'range', '', 'bad')).toEqual({
-      Range: { attribute: 'price', min: null, max: null },
+    expect(buildPayloadFilter('price', 'range', ' ', '0', PAYLOAD_INDEXES)).toEqual({
+      Range: { attribute: 'price', min: null, max: 0 },
     });
-    expect(buildPayloadFilter('tags', 'tag', 'ml, rag, , nvme', '')).toEqual({
+    expect(buildPayloadFilter('price', 'range', '0', ' ', PAYLOAD_INDEXES)).toEqual({
+      Range: { attribute: 'price', min: 0, max: null },
+    });
+    expect(buildPayloadFilter('price', 'range', '0', '0', PAYLOAD_INDEXES)).toEqual({
+      Range: { attribute: 'price', min: 0, max: 0 },
+    });
+    expect(buildPayloadFilter('tags', 'tag', 'ml, rag, nvme', '', PAYLOAD_INDEXES)).toEqual({
       TagContainsAny: { attribute: 'tags', tags: ['ml', 'rag', 'nvme'] },
     });
+  });
 
+  it.each<[string, PayloadOpKind, string, string]>([
+    ['price', 'eq', '', ''],
+    ['price', 'eq', 'bad', ''],
+    ['price', 'eq', 'Infinity', ''],
+    ['price', 'eq', '0x10', ''],
+    ['price', 'range', 'bad', '500'],
+    ['price', 'range', '10', 'bad'],
+    ['price', 'range', '', '1e309'],
+    ['price', 'range', '', ''],
+    ['price', 'range', '20', '10'],
+    ['active', 'booleq', '', ''],
+    ['active', 'booleq', 'yes', ''],
+    ['active', 'booleq', '1', ''],
+    ['active', 'booleq', 'flase', ''],
+    ['tags', 'tag', '', ''],
+    ['tags', 'tag', 'ml, , rag', ''],
+    ['tags', 'tag', 'ml,', ''],
+    ['tenant', 'range', '10', '20'],
+    ['tenant', 'booleq', 'true', ''],
+    ['tenant', 'tag', 'ml', ''],
+    ['active', 'eq', 'true', ''],
+    ['tags', 'eq', 'ml', ''],
+    ['missing', 'eq', '42', ''],
+    ['', 'eq', '42', ''],
+  ])('rejects invalid payload filter (%s, %s, %j, %j)', (attribute, op, min, max) => {
+    expect(() => buildPayloadFilter(attribute, op, min, max, PAYLOAD_INDEXES)).toThrow();
+  });
+
+  it('formats attribute summaries and item previews', () => {
     expect(formatAttrSummary(null)).toBe('-');
     expect(formatAttrSummary({ S: 'hello' })).toBe('hello');
     expect(formatAttrSummary({ N: '7' })).toBe('7');
@@ -375,6 +474,9 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
 
     expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toBeDisabled();
     expect(screen.getByRole('combobox', { name: 'Payload attribute' })).toHaveTextContent('None');
+    expect(screen.getByRole('combobox', { name: 'Payload filter operator' })).toHaveTextContent(
+      'No filter',
+    );
     await user.click(screen.getByRole('button', { name: 'Run Search' }));
     expect(api.multiVecSearchTable).toHaveBeenCalledWith(
       table.name,
@@ -547,12 +649,12 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
     expect(screen.getByText('IvfRaBitQ4')).toBeInTheDocument();
 
     const input = screen.getByPlaceholderText('0.1, 0.2, 0.3, 0.4');
-    fireEvent.change(input, { target: { value: '0.5, 0.6' } });
+    fireEvent.change(input, { target: { value: '0.5, 0.6, 0.7, 0.8' } });
     expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
     expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
     fireEvent.change(input, { target: { value: '0.1, 0.2, 0.3, 0.4' } });
     expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
-    fireEvent.change(input, { target: { value: '0.5, 0.6' } });
+    fireEvent.change(input, { target: { value: '0.5, 0.6, 0.7, 0.8' } });
 
     await user.click(run);
     expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
@@ -757,3 +859,189 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
     ).not.toBeInTheDocument();
   });
 });
+
+describe.each(['admin', 'user'] as const)(
+  '%s workbench rejects malformed queries before requests',
+  (kind) => {
+    const table: TableOverviewView = {
+      ...SAMPLE_TABLE,
+      vector_indexes: [
+        ...SAMPLE_TABLE.vector_indexes,
+        { ...SAMPLE_TABLE.vector_indexes[0], name: 'dense_3', dimension: 3 },
+      ],
+      multi_vector_indexes: [
+        ...SAMPLE_TABLE.multi_vector_indexes,
+        { ...SAMPLE_TABLE.multi_vector_indexes[0], name: 'multi_3', dimensions: 3 },
+      ],
+      payload_indexes: PAYLOAD_INDEXES,
+    };
+    const hybridSearch = kind === 'admin' ? api.hybridSearchTable : api.userHybridSearchTable;
+    const multiSearch = kind === 'admin' ? api.multiVecSearchTable : api.userMultiVecSearchTable;
+    const response = { table: table.name, table_id: table.table_id, items: [], plan: null };
+
+    beforeEach(() => {
+      vi.clearAllMocks();
+      vi.mocked(hybridSearch).mockResolvedValue(response);
+      vi.mocked(multiSearch).mockResolvedValue(response);
+    });
+
+    function renderWorkbench() {
+      if (kind === 'admin') {
+        wrap(<VectorWorkbench tables={[table]} csrfToken="csrf-admin" />);
+      } else {
+        wrap(
+          <VectorHybridWorkbench
+            activeTable={table}
+            tableEndpoint="https://table.gamja.local"
+            csrfToken="csrf-user"
+          />,
+        );
+      }
+    }
+
+    async function select(
+      user: ReturnType<typeof userEvent.setup>,
+      label: string,
+      option: string | RegExp,
+    ) {
+      await user.click(screen.getByRole('combobox', { name: label }));
+      await user.click(await screen.findByRole('option', { name: option }));
+    }
+
+    it('enforces the selected dense dimension and permits only an explicitly blank BM25 dense leg', async () => {
+      const user = userEvent.setup();
+      renderWorkbench();
+      await select(user, 'Dense index', /dense_3/);
+      const input = screen.getByDisplayValue('0.1, 0.2, 0.3, 0.4');
+      const run = screen.getByRole('button', { name: 'Run Search' });
+
+      for (const [value, error] of [
+        [' ', 'Dense vector is required'],
+        ['1, typo, 3', 'Dense vector element 2 must be a finite number'],
+        ['1,,3', 'Dense vector element 2 must be a finite number'],
+        ['1,2,3,4', 'Dense vector must contain exactly 3 numbers'],
+      ]) {
+        fireEvent.change(input, { target: { value } });
+        await user.click(run);
+        expect(await screen.findByText(error)).toBeInTheDocument();
+        expect(hybridSearch).not.toHaveBeenCalled();
+      }
+
+      fireEvent.change(input, { target: { value: '1, 0, -3e-1' } });
+      await user.click(run);
+      expect(hybridSearch).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(hybridSearch).mock.calls[0][1]).toMatchObject({
+        dense_index: 'dense_3',
+        dense_vector: [1, 0, -0.3],
+      });
+
+      await select(user, 'Vector query mode', kind === 'admin' ? 'BM25 RRF' : 'Hybrid BM25 + RRF');
+      fireEvent.change(input, { target: { value: 'bad' } });
+      await user.click(run);
+      expect(
+        await screen.findByText('Dense vector element 1 must be a finite number'),
+      ).toBeInTheDocument();
+      expect(hybridSearch).toHaveBeenCalledTimes(1);
+
+      fireEvent.change(input, { target: { value: ' ' } });
+      await user.click(run);
+      expect(hybridSearch).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(hybridSearch).mock.calls[1][1]).toMatchObject({
+        dense_index: null,
+        dense_vector: null,
+        sparse_index: 'bm25_idx',
+        text_query: 'nvme latency',
+      });
+    });
+
+    it('checks every multi-vector row against the selected dimensions', async () => {
+      const user = userEvent.setup();
+      renderWorkbench();
+      await select(user, 'Vector query mode', 'ColBERT MaxSim');
+      await select(user, 'Multi-vector index', /multi_3/);
+      const input = screen.getByDisplayValue('[[0.1, 0.2], [0.3, 0.4]]');
+      const run = screen.getByRole('button', { name: 'Run Search' });
+
+      for (const [value, error] of [
+        ['[[1, 2, 3], [4, 5]]', 'Multi-vector row 2 must contain exactly 3 numbers'],
+        ['[[1, 2, 3], [4, "5", 6]]', 'Multi-vector row 2 must contain only finite vector elements'],
+      ]) {
+        fireEvent.change(input, { target: { value } });
+        await user.click(run);
+        expect(await screen.findByText(error)).toBeInTheDocument();
+        expect(multiSearch).not.toHaveBeenCalled();
+      }
+
+      fireEvent.change(input, { target: { value: '[[1, 0, -2], [3, 4, 5]]' } });
+      await user.click(run);
+      expect(multiSearch).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(multiSearch).mock.calls[0][1]).toMatchObject({
+        index_name: 'multi_3',
+        query_vectors: [[1, 0, -2], [3, 4, 5]],
+      });
+    });
+
+    it('validates filter types and preserves keyword text rather than guessing its type', async () => {
+      const user = userEvent.setup();
+      renderWorkbench();
+      const selectAttribute = async (attribute: string, fieldType: string) => {
+        if (kind === 'admin') {
+          await select(user, 'Payload attribute', `${attribute} (${fieldType})`);
+        } else {
+          fireEvent.change(screen.getByPlaceholderText('Payload attribute'), {
+            target: { value: attribute },
+          });
+        }
+      };
+      const valueInput = () =>
+        screen.getByPlaceholderText(kind === 'admin' ? 'acme / 100 / true' : 'Value');
+      const run = screen.getByRole('button', { name: 'Run Search' });
+
+      await select(user, 'Payload filter operator', 'Eq');
+      await selectAttribute('price', 'Numeric');
+      fireEvent.change(valueInput(), { target: { value: 'oops' } });
+      await user.click(run);
+      expect(await screen.findByText('Payload value must be a finite number')).toBeInTheDocument();
+      expect(hybridSearch).not.toHaveBeenCalled();
+
+      await select(user, 'Payload filter operator', 'Range');
+      const min = screen.getByPlaceholderText(kind === 'admin' ? 'acme / 100 / true' : 'Min value');
+      const max = screen.getByPlaceholderText(kind === 'admin' ? '500' : 'Max value');
+      fireEvent.change(min, { target: { value: 'bad' } });
+      fireEvent.change(max, { target: { value: '20' } });
+      await user.click(run);
+      expect(await screen.findByText('Payload minimum must be a finite number')).toBeInTheDocument();
+      expect(hybridSearch).not.toHaveBeenCalled();
+
+      fireEvent.change(min, { target: { value: '' } });
+      await user.click(run);
+      expect(hybridSearch).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(hybridSearch).mock.calls[0][1]).toMatchObject({
+        payload_filter: { Range: { attribute: 'price', min: null, max: 20 } },
+      });
+
+      await select(user, 'Payload filter operator', 'BoolEq');
+      await selectAttribute('active', 'Bool');
+      fireEvent.change(valueInput(), { target: { value: 'flase' } });
+      await user.click(run);
+      expect(await screen.findByText('Payload boolean must be true or false')).toBeInTheDocument();
+      expect(hybridSearch).toHaveBeenCalledTimes(1);
+
+      fireEvent.change(valueInput(), { target: { value: 'false' } });
+      await user.click(run);
+      expect(hybridSearch).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(hybridSearch).mock.calls[1][1]).toMatchObject({
+        payload_filter: { BoolEq: { attribute: 'active', value: false } },
+      });
+
+      await select(user, 'Payload filter operator', 'Eq');
+      await selectAttribute('tenant', 'Keyword');
+      fireEvent.change(valueInput(), { target: { value: '0042' } });
+      await user.click(run);
+      expect(hybridSearch).toHaveBeenCalledTimes(3);
+      expect(vi.mocked(hybridSearch).mock.calls[2][1]).toMatchObject({
+        payload_filter: { Eq: { attribute: 'tenant', value: '0042' } },
+      });
+    });
+  },
+);
