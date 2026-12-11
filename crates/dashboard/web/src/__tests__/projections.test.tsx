@@ -165,6 +165,28 @@ describe('Admin projection list resource states', () => {
     expect(api.deleteAdminProjection).not.toHaveBeenCalled();
   });
 
+  it('copies the displayed admin export path and reports clipboard rejection', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText')
+      .mockRejectedValueOnce(new Error('Clipboard denied'))
+      .mockResolvedValue(undefined);
+    vi.mocked(api.listAdminProjections).mockResolvedValue([S3_PROJECTION]);
+
+    wrap(<ProjectionPanel csrfToken="csrf-admin" />);
+    const row = await screen.findByRole('row', { name: /proj-s3-ml-data/ });
+    const path = within(row).getByText('/s3/ml-data');
+    const button = within(row).getByRole('button', { name: 'Copy export path proj-s3-ml-data' });
+
+    await user.click(button);
+    expect(writeText).toHaveBeenNthCalledWith(1, path.textContent);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not copy export path.');
+    expect(screen.queryByText('Copied /s3/ml-data')).not.toBeInTheDocument();
+
+    await user.click(button);
+    expect(writeText).toHaveBeenNthCalledWith(2, path.textContent);
+    expect(await screen.findByText('Copied /s3/ml-data')).toBeInTheDocument();
+  });
+
   it('marks the last projection snapshot stale if the post-unmount reload fails', async () => {
     const user = userEvent.setup();
     vi.mocked(api.listAdminProjections)
@@ -197,14 +219,10 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/
     vi.mocked(api.listUserBranches).mockResolvedValue([]);
     vi.mocked(api.getUserEndpoints).mockResolvedValue({
       s3: 'https://s3.gamja.local',
-      nfs: 'nfs://10.0.0.10:2049',
+      nfs: '10.0.0.10:2049',
       webdav: 'https://dav.gamja.local',
     });
     vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText: vi.fn().mockResolvedValue(undefined) },
-    });
   });
 
   it('distinguishes initial load, failed load, stale rows after unmount, and valid empty retry', async () => {
@@ -244,21 +262,76 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/
     expect(api.deleteUserProjection).toHaveBeenCalledTimes(1);
   });
 
-  it('settles endpoint hints independently without delaying or invalidating the projection list', async () => {
+  it('copies the same visible export path while endpoint hints are pending, rejected, or ready', async () => {
     const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
     let rejectHints!: (error: Error) => void;
     vi.mocked(api.listUserProjections).mockReset().mockResolvedValue([S3_PROJECTION]);
     vi.mocked(api.getUserEndpoints)
       .mockImplementationOnce(() => new Promise((_, reject) => { rejectHints = reject; }));
-    wrap(<ProjectionMountSection csrfToken="csrf" locale="en" sourceKind="s3_bucket" mountOpen={false} onMountOpenChange={vi.fn()} />);
-    expect(await screen.findByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
+    wrap(
+      <ProjectionMountSection
+        csrfToken="csrf"
+        locale="en"
+        sourceKind="s3_bucket"
+        mountOpen={false}
+        onMountOpenChange={vi.fn()}
+      />,
+    );
+    const row = await screen.findByRole('row', { name: /proj-s3-ml-data/ });
+    const path = within(row).getByText('/s3/ml-data');
+    const button = within(row).getByRole('button', { name: 'Copy export path proj-s3-ml-data' });
+
+    await user.click(button);
+    expect(writeText).toHaveBeenNthCalledWith(1, path.textContent);
+    expect(await screen.findByText('Copied /s3/ml-data')).toBeInTheDocument();
+
     await act(async () => rejectHints(new api.ApiError(503)));
     expect(screen.getByText(/Service Endpoints.*unavailable/i)).toBeInTheDocument();
     expect(screen.getByText(S3_PROJECTION.projection_id)).toBeInTheDocument();
     expect(screen.queryByText(/Unified Projections could not be refreshed/)).not.toBeInTheDocument();
+    await user.click(button);
+    expect(writeText).toHaveBeenNthCalledWith(2, path.textContent);
+
     await user.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(await screen.findByText('NFS: nfs://10.0.0.10:2049')).toBeInTheDocument();
+    expect(await screen.findByText('NFS: 10.0.0.10:2049')).toBeInTheDocument();
+    await user.click(button);
+    expect(writeText).toHaveBeenNthCalledWith(3, path.textContent);
+    expect(writeText).toHaveBeenCalledTimes(3);
     expect(api.listUserProjections).toHaveBeenCalledTimes(1);
+  });
+
+  it('copies the visible OCI export path without an NFS endpoint and reports a failed write', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText')
+      .mockRejectedValueOnce(new Error('Clipboard denied'))
+      .mockResolvedValue(undefined);
+    vi.mocked(api.listUserProjections).mockReset().mockResolvedValue([OCI_PROJECTION]);
+    vi.mocked(api.getUserEndpoints).mockResolvedValueOnce({
+      webdav: 'https://dav.gamja.local',
+    });
+    wrap(
+      <ProjectionMountSection
+        csrfToken="csrf"
+        locale="en"
+        sourceKind="oci_repository_tag"
+        mountOpen={false}
+        onMountOpenChange={vi.fn()}
+      />,
+    );
+    await screen.findByText('WebDAV: https://dav.gamja.local');
+    const row = await screen.findByRole('row', { name: /proj-oci-team-a-app/ });
+    const path = within(row).getByText('/oci/team-a/app');
+    const button = within(row).getByRole('button', { name: 'Copy export path proj-oci-team-a-app' });
+
+    await user.click(button);
+    expect(writeText).toHaveBeenNthCalledWith(1, path.textContent);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not copy export path.');
+    expect(screen.queryByText('Copied /oci/team-a/app')).not.toBeInTheDocument();
+
+    await user.click(button);
+    expect(writeText).toHaveBeenNthCalledWith(2, path.textContent);
+    expect(await screen.findByText('Copied /oci/team-a/app')).toBeInTheDocument();
   });
 
   it.each([
@@ -371,6 +444,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/
 
   it('BucketsView: mounts S3 bucket with CowBranchOverlay, lists projections, copies export, unmounts, zero Pilot DOM', async () => {
     const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
     vi.mocked(api.getCatalog).mockResolvedValue({
       buckets: ['ml-data'],
       prefixes: [],
@@ -447,6 +521,8 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/
     expect(await screen.findByText('proj-s3-cow')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Copy export path proj-s3-cow' }));
+    expect(writeText).toHaveBeenCalledExactlyOnceWith('/s3/ml-cow');
+    expect(await screen.findByText('Copied /s3/ml-cow')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Unmount proj-s3-cow' }));
     await waitFor(() =>
       expect(api.deleteUserProjection).toHaveBeenCalledWith('proj-s3-cow', 'csrf-user'),

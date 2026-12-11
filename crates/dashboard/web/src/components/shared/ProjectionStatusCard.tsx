@@ -17,7 +17,7 @@ import { byteText } from '@/lib/format';
 import type { Resource } from '@/hooks/useResource';
 import { t } from '@/lib/i18n';
 import type { Locale, ProjectionRef, UserEndpointsResponse } from '@/lib/types';
-import { formatProjectionSource } from './useProjectionMount';
+import { formatProjectionSource, useCopyProjectionExportPath } from './useProjectionMount';
 
 export interface ProjectionStatusCardProps {
   locale: Locale;
@@ -28,7 +28,6 @@ export interface ProjectionStatusCardProps {
   busy: boolean;
   onPageChange: (page: number) => void;
   onPageSizeChange: (size: number) => void;
-  onCopyExportPath: (projection: ProjectionRef) => void;
   onUnmount: (projectionId: string) => void;
   /** Shown when the host page mounts its own target from this card. */
   onMount?: () => void;
@@ -43,13 +42,13 @@ export function ProjectionStatusCard({
   busy,
   onPageChange,
   onPageSizeChange,
-  onCopyExportPath,
   onUnmount,
   onMount,
 }: ProjectionStatusCardProps) {
   const { data, error, updatedAt, refreshing, reload } = resource;
   const projections = data ?? [];
   const endpoints = endpointHints.data;
+  const copyExportPath = useCopyProjectionExportPath(locale);
   const paged = paginateSlice(projections, page, pageSize);
   const subject = t('projections.title', undefined, locale);
 
@@ -130,8 +129,8 @@ export function ProjectionStatusCard({
                     <IconButton
                       icon={Copy}
                       label={t('projections.copy_export', undefined, locale)}
-                      aria-label={`${t('projections.copy_export', undefined, locale)} ${p.projection_id}`}
-                      onClick={() => onCopyExportPath(p)}
+                      aria-label={t('projections.copy_export_label', { id: p.projection_id }, locale)}
+                      onClick={() => copyExportPath(p.export_path)}
                     />
                   </div>
                 </TableCell>

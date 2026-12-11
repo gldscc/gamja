@@ -10,7 +10,7 @@ import {
   listUserProjections,
 } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type { ProjectionMode, ProjectionRef, ProjectionSource } from '@/lib/types';
+import type { Locale, ProjectionMode, ProjectionSource } from '@/lib/types';
 
 export interface ProjectionMountTarget {
   kind: 's3_bucket' | 'oci_repository_tag';
@@ -47,6 +47,15 @@ export function formatProjectionSource(source: ProjectionSource): string {
   return `oci://${source.repository}:${source.reference}`;
 }
 
+export function useCopyProjectionExportPath(locale?: Locale) {
+  const { toast } = useToast();
+  const { copy } = useCopyToClipboard({
+    onSuccess: (value) => toast(t('common.copied', { value }, locale), 'success'),
+    onError: () => toast(t('projections.toast_copy_failed', undefined, locale), 'error'),
+  });
+  return (exportPath: string) => void copy(exportPath);
+}
+
 export interface UseProjectionMountParams {
   csrfToken: string;
   sourceKind: 's3_bucket' | 'oci_repository_tag';
@@ -63,7 +72,6 @@ export function useProjectionMount({
   onMountOpenChange,
 }: UseProjectionMountParams) {
   const { toast } = useToast();
-  const { copy } = useCopyToClipboard();
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
   // Serialize server mutations across the mounted section's scope transitions.
@@ -176,13 +184,6 @@ export function useProjectionMount({
     }
   }
 
-  function copyExportPath(p: ProjectionRef) {
-    const nfs = endpointHints.data?.nfs;
-    const nfsPrefix = nfs ? `${nfs.replace(/\/+$/, '')}:` : '';
-    const text = nfsPrefix ? `${nfsPrefix}${p.export_path}` : p.export_path;
-    void copy(text, { onSuccess: () => toast(t('projections.toast_copied', { text })) });
-  }
-
   return {
     projections,
     endpointHints,
@@ -205,6 +206,5 @@ export function useProjectionMount({
     setBranchId,
     handleMount,
     handleUnmount,
-    copyExportPath,
   };
 }
