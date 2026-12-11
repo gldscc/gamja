@@ -391,9 +391,9 @@ describe('UpdateItem SET patch editor', () => {
     const pkInput = dialog.getByLabelText('pk');
     const skInput = dialog.getByLabelText('sk');
     expect(pkInput).toHaveAttribute('readonly');
-    expect(pkInput).toHaveValue('doc#1');
+    expect(pkInput).toHaveValue('"doc#1"');
     expect(skInput).toHaveAttribute('readonly');
-    expect(skInput).toHaveValue('v1');
+    expect(skInput).toHaveValue('"v1"');
 
     const editor = dialog.getByRole('textbox', { name: 'Attribute Patch JSON (SET only)' });
     expect(JSON.parse((editor as HTMLTextAreaElement).value)).toEqual({
@@ -477,6 +477,55 @@ describe('UpdateItem SET patch editor', () => {
     await user.click(dialog.getByRole('button', { name: 'SET 패치 적용' }));
     expect(dialog.getByRole('alert')).toHaveTextContent('UpdateItem에서는 속성(status)을 삭제할 수 없습니다.');
     expect(api.updateUserTableItem).not.toHaveBeenCalled();
+  });
+
+  it('preserves distinct escaped string keys with line breaks and submits the exact unchanged key payload', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.queryUserTableItems).mockResolvedValue({
+      items: [
+        { pk: 'doc\n1', sk: 'v\\n1', body: 'with newline' },
+        { pk: 'doc1', sk: 'v\n1', body: 'without newline' },
+      ],
+      count: 2,
+      next_cursor: null,
+    });
+
+    wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName="docs_rag"
+        onSelectTableName={vi.fn()}
+      />,
+    );
+
+    const editButtons = await screen.findAllByRole('button', { name: 'Edit item' });
+    expect(editButtons).toHaveLength(2);
+
+    // First item: pk has an actual LF, sk has a literal backslash + 'n'.
+    await user.click(editButtons[0]);
+    let dialog = within(await screen.findByRole('dialog'));
+    expect(dialog.getByLabelText('pk')).toHaveValue('"doc\\n1"');
+    expect(dialog.getByLabelText('sk')).toHaveValue('"v\\\\n1"');
+
+    const editor = dialog.getByRole('textbox', { name: 'Attribute Patch JSON (SET only)' });
+    fireEvent.change(editor, { target: { value: JSON.stringify({ body: 'patched' }) } });
+    await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
+    await waitFor(() => expect(api.updateUserTableItem).toHaveBeenCalledTimes(1));
+    expect(api.updateUserTableItem).toHaveBeenCalledWith(
+      'docs_rag',
+      { pk: 'doc\n1', sk: 'v\\n1' },
+      { body: 'patched' },
+      'csrf-user',
+      undefined,
+    );
+
+    // Second item: pk has no LF, sk has an actual LF — rendered distinctly from the first item.
+    const refreshedEditButtons = await screen.findAllByRole('button', { name: 'Edit item' });
+    await user.click(refreshedEditButtons[1]);
+    dialog = within(await screen.findByRole('dialog'));
+    expect(dialog.getByLabelText('pk')).toHaveValue('"doc1"');
+    expect(dialog.getByLabelText('sk')).toHaveValue('"v\\n1"');
   });
 });
 

@@ -70,9 +70,7 @@ function jsonValuesEqual(a: unknown, b: unknown): boolean {
   return keysA.every((key) => Object.hasOwn(objB, key) && jsonValuesEqual(objA[key], objB[key]));
 }
 
-function formatReadOnlyKeyValue(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+export function formatReadOnlyKeyValue(value: unknown): string {
   return JSON.stringify(value) ?? '';
 }
 
