@@ -9,7 +9,7 @@ use super::{reader::AutoRagListedObject, runtime::AutoRagRuntime};
 use contracts::{
     auto_rag::{
         AutoRagEventKind, AutoRagObjectEvent, ReconcileBucketAutoIndexResp,
-        bucket_auto_index_policy_id,
+        auto_index_unsupported_topology, bucket_auto_index_policy_id,
     },
     validation::validate_bucket_name,
 };
@@ -24,6 +24,9 @@ impl AutoRagRuntime {
         &self,
         bucket: &str,
     ) -> Result<ReconcileBucketAutoIndexResp> {
+        if self.enrolled {
+            return Err(auto_index_unsupported_topology());
+        }
         validate_bucket_name(bucket)?;
         let _guard = self.process_lock.lock();
         io::with_class(io::Class::Background, || {
@@ -41,10 +44,21 @@ impl AutoRagRuntime {
         if policy.source_bucket != bucket {
             return Err(Error::NotFound);
         }
+        if !policy.enabled {
+            return Err(Error::conflict(
+                "cannot reconcile a disabled bucket auto-index",
+            ));
+        }
         let mut job = self
             .zero_egress_worker()
             .get_bucket_job(bucket)?
             .ok_or(Error::NotFound)?;
+        self.recover_bucket_binding(&policy, &mut job)?;
+        if job.active_provider_fingerprint != policy.provider_fingerprint() {
+            return Err(Error::conflict(
+                "cannot reconcile while the embedding provider is changing",
+            ));
+        }
 
         let reader_arc = self.reader.load_full().ok_or_else(|| {
             Error::backend_message("auto-rag object reader not attached for reconciliation")
@@ -53,6 +67,9 @@ impl AutoRagRuntime {
         let worker = self.worker_for_policy(&policy, expected_epoch)?;
         let active_gen = job.active_generation;
         let active_table_id = job.active_table_id;
+        if active_gen == 0 {
+            worker.seed_legacy_bucket_doc_metadata(&policy)?;
+        }
 
         let mut bucket_cursor: Option<String> = None;
         let mut bucket_eof = false;

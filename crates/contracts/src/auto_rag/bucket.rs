@@ -2,10 +2,7 @@
 //! Bucket Auto-Index toggle DTOs, typed conflict helpers, generation lifecycle records,
 //! and key-ordered document metadata contracts.
 
-use super::{
-    EmbedEndpointConfig, MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_OBJECT_BYTES,
-    MAX_AUTO_RAG_PROVIDER_ID_BYTES,
-};
+use super::{MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_OBJECT_BYTES, MAX_AUTO_RAG_PROVIDER_ID_BYTES};
 use crate::{
     table::{TableId, TableName},
     validation::{
@@ -19,6 +16,9 @@ use serde::{Deserialize, Serialize};
 /// Reserved `volume::Store` keyspace prefix for persisted bucket auto-index job state.
 pub const AUTO_RAG_JOB_PREFIX: &[u8] = b"\x82rag_job/";
 
+/// Creation intent retained until the bound table and bucket job have both committed.
+pub const AUTO_RAG_CREATION_PREFIX: &[u8] = b"\x82rag_create/";
+
 /// Reserved `volume::Store` keyspace prefix for key-ordered document ETag metadata
 /// (`\x82rag_doc/<policy_id>/g<gen>/<object_key>`), enabling bounded-memory reconciliation.
 pub const AUTO_RAG_DOC_PREFIX: &[u8] = b"\x82rag_doc/";
@@ -28,6 +28,25 @@ pub const AUTO_INDEX_ID_CONFLICT_CODE: &str = "AutoIndexIdConflict";
 
 /// Canonical conflict error code when the target RAG table already exists and is not bound to this policy.
 pub const AUTO_INDEX_TABLE_CONFLICT_CODE: &str = "AutoIndexTableConflict";
+
+/// Error code for operations that require single-node bucket auto-index support.
+pub const AUTO_INDEX_UNSUPPORTED_TOPOLOGY_CODE: &str = "AutoIndexUnsupportedTopology";
+
+/// Return the wire-compatible refusal for an enrolled agent.
+pub fn auto_index_unsupported_topology() -> Error {
+    Error::InvalidArgument(
+        format!(
+            "{AUTO_INDEX_UNSUPPORTED_TOPOLOGY_CODE}: bucket auto-index requires a single-node agent"
+        )
+        .into(),
+    )
+}
+
+/// Identify the topology refusal after transport error decoding.
+pub fn is_auto_index_unsupported_topology(err: &Error) -> bool {
+    matches!(err, Error::InvalidArgument(message)
+        if message.split_once(':').is_some_and(|(code, _)| code == AUTO_INDEX_UNSUPPORTED_TOPOLOGY_CODE))
+}
 
 /// Default bounded backfill concurrency per bucket.
 pub const DEFAULT_BACKFILL_CONCURRENCY: usize = 4;
@@ -70,8 +89,6 @@ pub struct PutBucketAutoIndexReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dense_embed: Option<EmbedEndpointConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sparse_bm25: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_prefixes: Option<Vec<String>>,
@@ -93,9 +110,6 @@ impl PutBucketAutoIndexReq {
                 MAX_AUTO_RAG_PROVIDER_ID_BYTES,
                 "invalid Auto-RAG provider_id",
             )?;
-        }
-        if let Some(dense) = &self.dense_embed {
-            dense.validate()?;
         }
         if let Some(prefixes) = &self.include_prefixes {
             if prefixes.len() > MAX_AUTO_RAG_FILTER_RULES {
@@ -226,6 +240,14 @@ pub struct PendingGeneration {
     pub indexed: u64,
     pub pending: u64,
     pub failed: u64,
+}
+
+/// Immutable catalog identity of a bucket table being created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BucketAutoIndexCreationIntent {
+    pub target_table: String,
+    pub incarnation: u64,
+    pub provider_fingerprint: String,
 }
 
 /// Durable bucket auto-index backfill, generation lifecycle, and reconciliation state

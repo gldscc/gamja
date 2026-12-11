@@ -96,6 +96,8 @@ define_magics! {
     AutoRagDlqRecord => b"GJRAGR01",
     /// Auto-RAG bucket auto-index job state sealed binary record (`crates/contracts/src/auto_rag/codec/job.rs`).
     AutoRagJob => b"GJRAGJ01",
+    /// Auto-RAG bucket table creation intent.
+    AutoRagCreation => b"GJRAGC01",
     /// Auto-RAG key-ordered document metadata sealed binary record (`crates/contracts/src/auto_rag/codec/job.rs`).
     AutoRagDoc => b"GJRAGM01",
     /// Table catalog generation metadata sealed binary record (`crates/contracts/src/table/schema/table_def.rs`).
@@ -403,7 +405,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 117);
+        assert_eq!(Magic::ALL.len(), 118);
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub const RAG_USAGE: &str = "Usage:
   gamja rag list [--bucket <bucket>] [--json]
   gamja rag status <id> [--json]
   gamja rag delete <id> [--json]
-  gamja rag bucket enable <bucket> [--table <table>] [--provider-id <id>] [--include-prefix <pfx>]... [--include-suffix <sfx>]... [--max-object-bytes <n>] [--chunk-tokens <n>] [--overlap <n>] [--embed-url <url> --embed-model <model> [--embed-dims 1536] [--embed-key <key>] [--allow-local-loopback]] [--json]
+  gamja rag bucket enable <bucket> [--table <table>] [--provider-id <id>] [--include-prefix <pfx>]... [--include-suffix <sfx>]... [--max-object-bytes <n>] [--json]
   gamja rag bucket disable <bucket> [--json]
   gamja rag bucket status <bucket> [--json]
   gamja rag bucket reconcile <bucket> [--json]
@@ -330,7 +330,6 @@ fn parse_bucket_simple(
             enabled: false,
             target_table: None,
             provider_id: None,
-            dense_embed: None,
             sparse_bm25: None,
             include_prefixes: None,
             include_suffixes: None,
@@ -355,12 +354,6 @@ fn parse_bucket_enable(args: &[OsString], format: OutputFormat) -> Result<Parsed
     let mut include_suffixes: Vec<String> = Vec::new();
     let mut max_object_bytes: Option<u64> = None;
     let mut sparse_bm25: Option<bool> = None;
-    let mut embed_url: Option<String> = None;
-    let mut embed_model: Option<String> = None;
-    let mut embed_dims = DEFAULT_EMBED_DIMS;
-    let mut embed_key: Option<String> = None;
-    let mut allow_local_loopback = false;
-
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
         match flag {
@@ -381,19 +374,6 @@ fn parse_bucket_enable(args: &[OsString], format: OutputFormat) -> Result<Parsed
                     Some(cursor.next_num("--max-object-bytes requires a byte size")?);
             }
             "--no-bm25" => sparse_bm25 = Some(false),
-            "--embed-url" => {
-                embed_url = Some(cursor.next_string("--embed-url requires an endpoint URL")?);
-            }
-            "--embed-model" => {
-                embed_model = Some(cursor.next_string("--embed-model requires a model name")?);
-            }
-            "--embed-dims" => {
-                embed_dims = cursor.next_num("--embed-dims requires vector dimensions")?;
-            }
-            "--embed-key" => {
-                embed_key = Some(cursor.next_string("--embed-key requires an API key")?);
-            }
-            "--allow-local-loopback" => allow_local_loopback = true,
             other if !other.starts_with('-') && bucket_raw.is_none() => {
                 bucket_raw = Some(other.to_owned());
             }
@@ -404,33 +384,11 @@ fn parse_bucket_enable(args: &[OsString], format: OutputFormat) -> Result<Parsed
     let bucket = bucket_raw.ok_or(Error::InvalidArgument(
         "rag bucket enable requires <bucket>".into(),
     ))?;
-    let dense_embed = match (embed_url, embed_model) {
-        (Some(url), Some(model)) => Some(EmbedEndpointConfig {
-            endpoint_url: url,
-            model,
-            api_key: embed_key.map(contracts::SecretString::new),
-            dimensions: embed_dims,
-            allow_local_loopback,
-        }),
-        (Some(_), None) => {
-            return Err(Error::InvalidArgument(
-                "rag bucket enable with --embed-url requires --embed-model <model>".into(),
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(Error::InvalidArgument(
-                "rag bucket enable with --embed-model requires --embed-url <url>".into(),
-            ));
-        }
-        (None, None) => None,
-    };
-
     let req = PutBucketAutoIndexReq {
         bucket,
         enabled: true,
         target_table,
         provider_id,
-        dense_embed,
         sparse_bm25,
         include_prefixes: (!include_prefixes.is_empty()).then_some(include_prefixes),
         include_suffixes: (!include_suffixes.is_empty()).then_some(include_suffixes),

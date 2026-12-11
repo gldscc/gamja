@@ -249,6 +249,7 @@ mod tests {
             payload_indexes: Vec::new(),
             multi_vector_indexes: Vec::new(),
             ttl: None,
+            stream_specification: None,
             throughput: Default::default(),
             created_at_ms: 1_000,
             incarnation: 1,

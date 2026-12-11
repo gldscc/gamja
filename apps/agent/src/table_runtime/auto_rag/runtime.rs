@@ -8,7 +8,7 @@ use contracts::{
     auto_rag::{
         AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagPolicyDlqPage,
         AutoRagStats, AutoRagStatusReply, DEFAULT_BACKFILL_CONCURRENCY,
-        DEFAULT_GENERATION_DRAIN_MS, DEFAULT_RECONCILE_INTERVAL_MS,
+        DEFAULT_GENERATION_DRAIN_MS, DEFAULT_RECONCILE_INTERVAL_MS, EmbedEndpointConfig,
         is_bucket_auto_index_policy_id,
     },
     events::CloudEvent,
@@ -19,7 +19,7 @@ use model::{DatasetId, Error, Result, cdc::FastCdcParams, io};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -100,6 +100,8 @@ pub struct AutoRagRuntime {
     table_target: ArcSwapOption<Arc<dyn AutoRagTableTarget>>,
     catalog_port: ArcSwapOption<Arc<dyn AutoRagCatalogPort>>,
     embedder_factory: ArcSwapOption<AutoRagEmbedderFactory>,
+    pub(super) enrolled: bool,
+    pub(super) bucket_providers: Arc<BTreeMap<String, EmbedEndpointConfig>>,
     tokio_handle: ArcSwapOption<tokio::runtime::Handle>,
     pub(super) process_lock: Mutex<()>,
     fastcdc: ArcSwap<FastCdcParams>,
@@ -125,6 +127,8 @@ impl AutoRagRuntime {
             table_target: ArcSwapOption::empty(),
             catalog_port: ArcSwapOption::empty(),
             embedder_factory: ArcSwapOption::empty(),
+            enrolled: false,
+            bucket_providers: Arc::default(),
             tokio_handle: ArcSwapOption::empty(),
             process_lock: Mutex::new(()),
             fastcdc: ArcSwap::from_pointee(FastCdcParams::default()),
@@ -172,6 +176,19 @@ impl AutoRagRuntime {
             Some(port) => Arc::clone(port.as_ref()),
             None => Arc::new(self.engine.clone()),
         }
+    }
+
+    pub(crate) fn with_enrollment(mut self, enrolled: bool) -> Self {
+        self.enrolled = enrolled;
+        self
+    }
+
+    pub(crate) fn with_bucket_providers(
+        mut self,
+        providers: Arc<BTreeMap<String, EmbedEndpointConfig>>,
+    ) -> Self {
+        self.bucket_providers = providers;
+        self
     }
 
     pub fn attach_embedder_factory(&self, factory: AutoRagEmbedderFactory) {
@@ -249,6 +266,32 @@ impl AutoRagRuntime {
         policy: &AutoRagPolicy,
         expected_epoch: u64,
     ) -> Result<AutoRagWorker> {
+        let dense = if is_bucket_auto_index_policy_id(&policy.policy_id) {
+            match (&policy.provider_id, &policy.dense_embed) {
+                (None, None) => None,
+                (Some(id), Some(previous)) => {
+                    let config = self
+                        .bucket_providers
+                        .get(id)
+                        .filter(|config| {
+                            config.endpoint_url == previous.endpoint_url
+                                && config.model == previous.model
+                                && config.dimensions == previous.dimensions
+                        })
+                        .ok_or_else(|| {
+                            Error::conflict("bucket embedding provider configuration has changed")
+                        })?;
+                    Some(config)
+                }
+                _ => {
+                    return Err(Error::conflict(
+                        "bucket embedding provider requires trusted configuration",
+                    ));
+                }
+            }
+        } else {
+            policy.dense_embed.as_ref()
+        };
         let cdc = **self.fastcdc.load();
         let embedder: Arc<dyn ChunkEmbedder> =
             if let Some(factory) = self.embedder_factory.load_full() {
@@ -259,7 +302,7 @@ impl AutoRagRuntime {
                     expected_epoch,
                 })
             } else {
-                match &policy.dense_embed {
+                match dense {
                     Some(cfg) => {
                         let handle = self
                             .tokio_handle
@@ -315,6 +358,15 @@ impl AutoRagRuntime {
         if let Some(prev) = prev {
             next.created_at_ms = prev.created_at_ms;
             next.preserve_secrets_from(&prev);
+        }
+        if !is_bucket_auto_index_policy_id(&next.policy_id)
+            && self
+                .zero_egress_worker()
+                .list_bucket_jobs()?
+                .iter()
+                .any(|job| job.target_table == next.target_table)
+        {
+            return Err(Error::conflict("table belongs to a bucket auto-index"));
         }
         next.validate()?;
         if let Some(dense) = &next.dense_embed {
@@ -569,6 +621,10 @@ impl AutoRagRuntime {
         policy_id: &str,
         full_evt: &AutoRagObjectEvent,
     ) -> Result<Option<AutoRagProcessOutcome>> {
+        if self.enrolled && is_bucket_auto_index_policy_id(policy_id) {
+            return Ok(None);
+        }
+
         for _ in 0..MAX_POLICY_REVISION_RETRIES {
             let expected_epoch = *self.policy_gate.read();
             let Some(policy) = self.get_policy(policy_id)? else {
@@ -590,11 +646,14 @@ impl AutoRagRuntime {
                         .map(Some);
                 }
             };
-            let dispatch = if is_bucket_auto_index_policy_id(policy_id)
-                && let Some(job) = self
+            let dispatch = if is_bucket_auto_index_policy_id(policy_id) {
+                let Some(mut job) = self
                     .zero_egress_worker()
                     .get_bucket_job(&policy.source_bucket)?
-            {
+                else {
+                    return Ok(None);
+                };
+                self.recover_bucket_binding(&policy, &mut job)?;
                 let mut outcome = None;
                 let same_provider =
                     job.active_provider_fingerprint == policy.provider_fingerprint();
@@ -607,7 +666,9 @@ impl AutoRagRuntime {
                         true,
                     )?);
                 }
-                if let Some(pending) = &job.pending_generation {
+                if let Some(pending) = &job.pending_generation
+                    && pending.provider_fingerprint == policy.provider_fingerprint()
+                {
                     outcome = Some(worker.process_event_for_generation(
                         &policy,
                         full_evt,

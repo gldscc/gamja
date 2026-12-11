@@ -305,13 +305,13 @@ impl MicroStoreTableRouter {
         self.table_ids.owns_local_ddl() || is_platform_table_name(name)
     }
 
-    fn cache_local_name(&self, schema: &TableSchema) {
+    pub(super) fn cache_local_name(&self, schema: &TableSchema) {
         if self.uses_local_name_catalog(&schema.name) {
             self.name_index.insert(schema.name.clone(), schema.id);
         }
     }
 
-    fn lookup_local_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+    pub(super) fn lookup_local_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         if let Some(cached_id) = self.name_index.get(name.as_str()) {
             match self
                 .engine_for_table(cached_id)

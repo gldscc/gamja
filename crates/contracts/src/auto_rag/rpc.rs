@@ -201,7 +201,6 @@ mod tests {
             enabled: true,
             target_table: Some("rag.docs".into()),
             provider_id: Some("prov-a".into()),
-            dense_embed: None,
             sparse_bm25: Some(true),
             include_prefixes: Some(vec!["guides/".into()]),
             include_suffixes: Some(vec![".md".into()]),

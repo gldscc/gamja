@@ -12,8 +12,9 @@ use contracts::{
     RequestId,
     authz::{Arn, Principal},
     auto_rag::{
-        BucketAutoIndexStatus, EmbedEndpointConfig, PutBucketAutoIndexReq,
+        AUTO_INDEX_UNSUPPORTED_TOPOLOGY_CODE, BucketAutoIndexStatus, PutBucketAutoIndexReq,
         ReconcileBucketAutoIndexResp, is_auto_index_id_conflict, is_auto_index_table_conflict,
+        is_auto_index_unsupported_topology,
     },
     headers::amz,
     iam_actions::s3 as s3_act,
@@ -51,6 +52,7 @@ pub(crate) fn is_auto_index_subresource(uri: &Uri) -> bool {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PutBucketAutoIndexHttpBody {
     #[serde(default)]
     bucket: Option<String>,
@@ -59,8 +61,6 @@ struct PutBucketAutoIndexHttpBody {
     target_table: Option<String>,
     #[serde(default)]
     provider_id: Option<String>,
-    #[serde(default)]
-    dense_embed: Option<EmbedEndpointConfig>,
     #[serde(default)]
     sparse_bm25: Option<bool>,
     #[serde(default)]
@@ -191,7 +191,6 @@ pub(crate) async fn handle_http_request(
                 enabled: parsed.enabled,
                 target_table: parsed.target_table,
                 provider_id: parsed.provider_id,
-                dense_embed: parsed.dense_embed,
                 sparse_bm25: parsed.sparse_bm25,
                 include_prefixes: parsed.include_prefixes,
                 include_suffixes: parsed.include_suffixes,
@@ -475,6 +474,13 @@ fn map_sigv4_error(err: auth::SigV4Error) -> Response<Body> {
 }
 
 fn map_model_error(err: Error) -> Response<Body> {
+    if is_auto_index_unsupported_topology(&err) {
+        return json_error(
+            StatusCode::NOT_IMPLEMENTED,
+            AUTO_INDEX_UNSUPPORTED_TOPOLOGY_CODE,
+            "bucket auto-index requires a single-node agent",
+        );
+    }
     if is_auto_index_id_conflict(&err) {
         return json_error(
             StatusCode::CONFLICT,
@@ -584,6 +590,7 @@ mod tests {
     struct MockAutoIndexPort {
         calls: Mutex<Vec<String>>,
         conflict_bucket: Option<String>,
+        unsupported_bucket: Option<String>,
     }
 
     impl BucketAutoIndexPort for MockAutoIndexPort {
@@ -591,6 +598,9 @@ mod tests {
             &self,
             req: &PutBucketAutoIndexReq,
         ) -> Result<BucketAutoIndexStatus> {
+            if self.unsupported_bucket.as_deref() == Some(req.bucket.as_str()) {
+                return Err(contracts::auto_rag::auto_index_unsupported_topology());
+            }
             self.calls.lock().push(format!("put:{}", req.bucket));
             if self.conflict_bucket.as_deref() == Some(req.bucket.as_str()) {
                 return Err(auto_index_id_conflict("conflict"));
@@ -641,6 +651,9 @@ mod tests {
             &self,
             bucket: &str,
         ) -> Result<ReconcileBucketAutoIndexResp> {
+            if self.unsupported_bucket.as_deref() == Some(bucket) {
+                return Err(contracts::auto_rag::auto_index_unsupported_topology());
+            }
             self.calls.lock().push(format!("reconcile:{bucket}"));
             Ok(ReconcileBucketAutoIndexResp {
                 bucket: bucket.to_owned(),
@@ -759,11 +772,15 @@ mod tests {
     async fn ac4_s3_auto_index_enforces_iam_permissions() -> Result<()> {
         let persistent = in_memory_persistent_state();
         let objects = Arc::clone(&persistent.parts);
-        let buckets =
-            StaticBucketDirectory::new([("docs", DatasetId(1)), ("conflict-bkt", DatasetId(2))]);
+        let buckets = StaticBucketDirectory::new([
+            ("docs", DatasetId(1)),
+            ("conflict-bkt", DatasetId(2)),
+            ("enrolled-bkt", DatasetId(3)),
+        ]);
         let port = Arc::new(MockAutoIndexPort {
             calls: Mutex::new(Vec::new()),
             conflict_bucket: Some("conflict-bkt".into()),
+            unsupported_bucket: Some("enrolled-bkt".into()),
         });
         let creds = Arc::new(ScopedCredProvider {
             allowed_actions: HashSet::from([
@@ -832,6 +849,18 @@ mod tests {
             assert_eq!(st, StatusCode::FORBIDDEN);
         }
 
+        let calls_before_endpoint = port.calls.lock().len();
+        let (st, _) = send_signed(
+            addr,
+            Method::PUT,
+            "/docs?gamja-auto-index",
+            br#"{"enabled":true,"dense_embed":{"endpoint_url":"http://127.0.0.1/v1","allow_local_loopback":true}}"#,
+            Some("admin-key"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(port.calls.lock().len(), calls_before_endpoint);
+
         // 4. Caller with both actions: PUT 200, GET 200, POST 200, DELETE 204.
         let (st, _) = send_signed(
             addr,
@@ -864,6 +893,20 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::NO_CONTENT);
+
+        for (method, body) in [(Method::PUT, &put_body[..]), (Method::POST, &b""[..])] {
+            let (status, body) = send_signed(
+                addr,
+                method,
+                "/enrolled-bkt?gamja-auto-index",
+                body,
+                Some("admin-key"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+            let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(error["code"], AUTO_INDEX_UNSUPPORTED_TOPOLOGY_CODE);
+        }
 
         // 5. AutoIndexIdConflict maps to HTTP 409 with code `AutoIndexIdConflict`.
         let (st, body) = send_signed(

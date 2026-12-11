@@ -20,8 +20,6 @@ pub trait AutoRagCatalogPort: Send + Sync {
         generation: &TableGeneration,
     ) -> Result<TableSchema>;
 
-    fn set_table_generation(&self, table_id: TableId, generation: &TableGeneration) -> Result<()>;
-
     fn create_hidden_generation_table(
         &self,
         spec: &TableSpec,
@@ -61,10 +59,6 @@ impl AutoRagCatalogPort for TableEngine {
         }
         self.create_table_with_generation(&schema, Some(generation))?;
         Ok(schema)
-    }
-
-    fn set_table_generation(&self, table_id: TableId, generation: &TableGeneration) -> Result<()> {
-        TableEngine::set_table_generation(self, table_id, generation)
     }
 
     fn create_hidden_generation_table(

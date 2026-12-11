@@ -20,8 +20,8 @@ pub use index::{
     AUTO_RAG_IDX_MAGIC, decode_chunk_index, encode_chunk_index, encode_chunk_index_with_prefix,
 };
 pub use job::{
-    AUTO_RAG_DOC_MAGIC, AUTO_RAG_JOB_MAGIC, decode_bucket_job, decode_doc_meta, encode_bucket_job,
-    encode_doc_meta,
+    AUTO_RAG_DOC_MAGIC, AUTO_RAG_JOB_MAGIC, decode_bucket_creation_intent, decode_bucket_job,
+    decode_doc_meta, encode_bucket_creation_intent, encode_bucket_job, encode_doc_meta,
 };
 pub use policy::{AUTO_RAG_POLICY_MAGIC, decode_policy, encode_policy};
 pub use stats::{AUTO_RAG_STATS_MAGIC, decode_stats, encode_stats};
@@ -465,6 +465,19 @@ mod tests {
             &serde_json::to_vec(&job).unwrap(),
             encode_bucket_job,
             decode_bucket_job,
+        )?;
+
+        let intent = crate::auto_rag::BucketAutoIndexCreationIntent {
+            target_table: "docs_rag".into(),
+            incarnation: 42,
+            provider_fingerprint: "provider-fp".into(),
+        };
+        assert_versioned_sealed_contract(
+            &intent,
+            model::binary::Magic::AutoRagCreation,
+            br#"{"target_table":"docs_rag","incarnation":42,"provider_fingerprint":"provider-fp"}"#,
+            encode_bucket_creation_intent,
+            decode_bucket_creation_intent,
         )?;
 
         let doc = AutoRagDocMeta {

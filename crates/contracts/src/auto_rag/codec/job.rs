@@ -5,10 +5,10 @@
 use super::{CODEC_VERSION, ENDIAN, MAX_BUCKET_BYTES, MAX_ETAG_BYTES, MAX_TABLE_OR_INDEX_BYTES};
 use crate::{
     auto_rag::{
-        AutoRagDocMeta, BucketAutoIndexJobRecord, MAX_AUTO_RAG_ID_BYTES, PendingGeneration,
-        RetiringGeneration,
+        AutoRagDocMeta, BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord,
+        MAX_AUTO_RAG_ID_BYTES, PendingGeneration, RetiringGeneration,
     },
-    table::{MAX_GENERATION_FINGERPRINT_BYTES, TableId},
+    table::{MAX_GENERATION_FINGERPRINT_BYTES, TableGeneration, TableId, TableName},
     validation::MAX_OBJECT_KEY_BYTES,
 };
 use model::{
@@ -242,4 +242,65 @@ pub fn decode_doc_meta(bytes: &[u8]) -> Result<AutoRagDocMeta> {
         etag,
         indexed_at_ms,
     })
+}
+
+const AUTO_RAG_CREATION_MAGIC: &[u8; 8] = &Magic::AutoRagCreation.as_8();
+
+fn validate_creation_intent(intent: &BucketAutoIndexCreationIntent) -> Result<()> {
+    TableName::validate_str(&intent.target_table)?;
+    if intent.incarnation == 0 {
+        return Err(Error::InvalidArgument(
+            "bucket table intent requires an incarnation".into(),
+        ));
+    }
+    TableGeneration {
+        n: 0,
+        provider_fingerprint: intent.provider_fingerprint.clone(),
+    }
+    .validate()
+}
+
+pub fn encode_bucket_creation_intent(intent: &BucketAutoIndexCreationIntent) -> Result<Vec<u8>> {
+    validate_creation_intent(intent)?;
+    seal_versioned_frame(AUTO_RAG_CREATION_MAGIC, CODEC_VERSION, ENDIAN, 128, |w| {
+        w.write_str_u16(
+            &intent.target_table,
+            MAX_TABLE_OR_INDEX_BYTES,
+            "target_table",
+            ENDIAN,
+        )?;
+        w.write_u64(intent.incarnation, ENDIAN);
+        w.write_str_u16(
+            &intent.provider_fingerprint,
+            MAX_GENERATION_FINGERPRINT_BYTES,
+            "provider_fingerprint",
+            ENDIAN,
+        )
+    })
+}
+
+pub fn decode_bucket_creation_intent(bytes: &[u8]) -> Result<BucketAutoIndexCreationIntent> {
+    let mut r = open_sealed_frame(
+        bytes,
+        AUTO_RAG_CREATION_MAGIC,
+        CODEC_VERSION,
+        ENDIAN,
+        "bucket table creation intent",
+    )?;
+    let intent = BucketAutoIndexCreationIntent {
+        target_table: r
+            .read_str_u16(MAX_TABLE_OR_INDEX_BYTES, "target_table", ENDIAN)?
+            .to_owned(),
+        incarnation: r.read_u64(ENDIAN)?,
+        provider_fingerprint: r
+            .read_str_u16(
+                MAX_GENERATION_FINGERPRINT_BYTES,
+                "provider_fingerprint",
+                ENDIAN,
+            )?
+            .to_owned(),
+    };
+    r.finish()?;
+    validate_creation_intent(&intent).map_err(|err| Error::Corruption(err.to_string().into()))?;
+    Ok(intent)
 }

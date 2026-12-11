@@ -9,19 +9,20 @@ use crate::{
             IndexObjectRequest, NoopEmbedder, PolicyRevisionSuperseded,
         },
         store::{
-            dlq_identity, dlq_key, dlq_policy_prefix, dlq_prefix, encode_policy_inline,
-            encode_stats_inline, encode_tagged_dlq, list_dlq_page, list_policy_dlq_page,
-            load_idx_snap, load_policy_snap, load_stats_snap, next_dlq_policy, policy_key,
-            read_tagged_dlq_snap, stats_key, validate_dlq_entry_key,
+            bucket_creation_key, dlq_identity, dlq_key, dlq_prefix, encode_job_inline,
+            encode_policy_inline, encode_stats_inline, encode_tagged_dlq, job_key, list_dlq_page,
+            list_policy_dlq_page, load_idx_snap, load_policy_snap, load_stats_snap,
+            next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key, validate_dlq_entry_key,
         },
     },
     engine::{TableEngine, codec::TaggedPayload, store_io::scan_snapshot_prefix},
 };
 use contracts::auto_rag::{
     AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent,
-    AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats, AutoRagStatusReply, DLQ_PAGE_SIZE,
-    DocChunkIndexRecord,
+    AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats, AutoRagStatusReply,
+    BucketAutoIndexJobRecord, DLQ_PAGE_SIZE, DocChunkIndexRecord,
     codec::{AutoRagDlqRecord, bound_dlq_error, decode_policy},
+    is_bucket_auto_index_policy_id,
 };
 #[cfg(test)]
 use contracts::events::CloudEvent;
@@ -125,6 +126,40 @@ impl AutoRagWorker {
 
     /// Persist or update a validated [`AutoRagPolicy`] under `\x82rag_policy/`.
     pub fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
+        self.write_policy(policy, None)
+    }
+
+    /// Checkpoint bucket policy and generation routing in the same metadata transaction.
+    pub fn put_bucket_policy_and_job(
+        &self,
+        policy: &AutoRagPolicy,
+        job: &BucketAutoIndexJobRecord,
+    ) -> Result<()> {
+        if job.policy_id != policy.policy_id
+            || job.bucket != policy.source_bucket
+            || job.target_table != policy.target_table
+        {
+            return Err(Error::InvalidArgument(
+                "bucket job does not match policy".into(),
+            ));
+        }
+        self.write_policy(policy, Some(job))
+    }
+
+    fn write_policy(
+        &self,
+        policy: &AutoRagPolicy,
+        job: Option<&BucketAutoIndexJobRecord>,
+    ) -> Result<()> {
+        let encoded_job = job
+            .map(|job| {
+                Ok::<_, Error>((
+                    job_key(&job.bucket),
+                    encode_job_inline(job)?,
+                    bucket_creation_key(&job.bucket),
+                ))
+            })
+            .transpose()?;
         policy.validate()?;
         let _guard = self.worker_lock.lock();
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&policy.policy_id)].lock();
@@ -137,6 +172,12 @@ impl AutoRagWorker {
         })?;
         self.engine.commit_auto_rag_tx(|tx| {
             tx.put_auto_rag_kv(&pkey, encoded_policy)?;
+            if let Some((key, encoded, creation_key)) = encoded_job {
+                tx.put_auto_rag_kv(&key, encoded)?;
+                if tx.contains_key(&creation_key)? {
+                    tx.delete_auto_rag_kv(&creation_key)?;
+                }
+            }
             if !tx.contains_key(&skey)? {
                 tx.put_auto_rag_kv(&skey, encoded_stats)?;
             }
@@ -362,6 +403,11 @@ impl AutoRagWorker {
             report.still_failing += 1;
             return Ok(());
         };
+        // Existing bucket DLQ records carry no generation or policy-revision binding.
+        if !policy.enabled || is_bucket_auto_index_policy_id(&policy.policy_id) {
+            report.still_failing += 1;
+            return Ok(());
+        }
         let mut rec = read_tagged_dlq_snap(self.engine.slab_port().as_ref(), raw)?;
         validate_dlq_entry_key(key, &rec.entry)?;
         match self.execute_policy_event(&policy, &rec.event) {

@@ -113,7 +113,7 @@ impl MicroStoreTableRouter {
         expected_old_id.validate()?;
         new_id.validate()?;
         let _ddl = self.ddl_lock.lock();
-        let current = self.lookup_schema_by_name_inner(name)?;
+        let current = self.lookup_local_schema_by_name(name)?;
         if current.id != expected_old_id {
             return Err(Error::Conflict(
                 format!(
@@ -142,7 +142,7 @@ impl MicroStoreTableRouter {
                 .unbind_table_name_if(name, expected_old_id)?;
             swapped
         };
-        self.name_index.insert(name.as_str().to_owned(), swapped.id);
+        self.cache_local_name(&swapped);
         Ok(swapped)
     }
 

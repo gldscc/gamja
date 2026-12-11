@@ -9,20 +9,22 @@
 use super::{
     indexer::{AutoRagIndexer, IndexObjectRequest, PolicyRevisionSuperseded, apply_batch_ops},
     store::{
-        doc_key, encode_stats_inline, encode_tagged_index, idx_key_for_generation,
-        load_idx_snap_for_generation, load_stats_snap, stats_key,
+        doc_key, encode_doc_meta_inline, encode_stats_inline, encode_tagged_index,
+        idx_key_for_generation, load_idx_snap_for_generation, load_stats_snap, stats_key,
     },
     worker::{AutoRagWorker, ExecutedOutcome, WORKER_RMW_LOCKS, policy_rmw_shard},
 };
 use contracts::{
-    auto_rag::{AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, DocChunkIndexRecord},
+    auto_rag::{
+        AutoRagDocMeta, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, DocChunkIndexRecord,
+    },
     table::{BatchWriteOp, BatchWriteReq, BatchWriteTableOps, MAX_BATCH_WRITE_ITEMS, TableId},
 };
 use model::{Error, Result, io, time::now_ms};
 
 /// Output of planning and committing table chunk writes for one backfill sub-batch.
 pub struct StagedBackfillChunk {
-    committed: Vec<(AutoRagObjectEvent, ExecutedOutcome)>,
+    committed: Vec<ExecutedOutcome>,
     pub ok_fallback: u64,
     pub failed: u64,
 }
@@ -113,13 +115,15 @@ impl AutoRagWorker {
                     };
                 let (ops, outcome) = planned;
                 if ops.is_empty() {
-                    result.committed.push((event, outcome));
+                    result.committed.push(outcome);
                     continue;
                 }
                 if ops.len() > MAX_BATCH_WRITE_ITEMS {
                     self.flush_staged_group(&ctx, &mut pending, &mut pending_ops, &mut result)?;
                     match apply_batch_ops(self.table_target.as_ref(), schema.id, ops) {
-                        Ok(()) => result.committed.push((event, outcome)),
+                        Ok(()) => {
+                            result.committed.push(outcome);
+                        }
                         Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
                         Err(err) => {
                             self.handle_stage_error(policy, &event, &err, record_dlq_on_error)?;
@@ -169,7 +173,7 @@ impl AutoRagWorker {
                 let mut batch = Vec::new();
                 let mut est_bytes = 0usize;
                 while idx < all_items.len() && batch.len() < max_items_per_tx {
-                    let (event, outcome) = &all_items[idx];
+                    let outcome = &all_items[idx];
                     let Some(rec) = outcome.new_record.as_ref() else {
                         idx += 1;
                         continue;
@@ -177,13 +181,16 @@ impl AutoRagWorker {
                     let idx_k = idx_key_for_generation(
                         &policy.policy_id,
                         generation,
-                        &event.bucket,
-                        &event.object_key,
+                        &rec.bucket,
+                        &rec.object_key,
                     );
-                    let doc_k = doc_key(&policy.policy_id, generation, &event.object_key);
+                    let doc_k = doc_key(&policy.policy_id, generation, &rec.object_key);
                     let encoded_rec = encode_tagged_index(rec)?;
-                    let sync_ms = event.timestamp_ms.max(now_ms());
-                    let encoded_doc = Self::encode_doc_meta_for_event(event, sync_ms)?;
+                    let sync_ms = rec.updated_at_ms.max(now_ms());
+                    let encoded_doc = encode_doc_meta_inline(&AutoRagDocMeta {
+                        etag: rec.source_etag.clone(),
+                        indexed_at_ms: sync_ms,
+                    })?;
                     let entry_bytes = idx_k.len() + doc_k.len() + encoded_doc.len() + 256;
                     if !batch.is_empty() && est_bytes + entry_bytes > max_bytes_per_tx {
                         break;
@@ -316,8 +323,8 @@ impl AutoRagWorker {
         };
         match self.table_target.batch_write(&req) {
             Ok(resp) if resp.unprocessed.is_empty() => {
-                for (event, _, outcome) in group {
-                    result.committed.push((event, outcome));
+                for (_, _, outcome) in group {
+                    result.committed.push(outcome);
                 }
                 Ok(())
             }

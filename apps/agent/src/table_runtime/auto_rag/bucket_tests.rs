@@ -4,7 +4,7 @@
 
 use super::{
     AgentAutoRagRpc, AutoRagEmbedderFactory, AutoRagListedObject, AutoRagObjectReader,
-    AutoRagRuntime, DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
+    AutoRagRuntime, DEFAULT_AUTO_RAG_QUEUE_CAPACITY, UpsertPrecondition,
 };
 use crate::{
     runtime::microstore_routing::MicroStoreTableRouter,
@@ -15,6 +15,7 @@ use contracts::{
     auto_rag::{
         AutoRagPolicy, BucketAutoIndexPhase, CreateAutoRagPolicyReq, EmbedEndpointConfig,
         PutBucketAutoIndexReq, is_auto_index_id_conflict, is_auto_index_table_conflict,
+        is_auto_index_unsupported_topology,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
     events::{CloudEvent, EventSeverity},
@@ -23,7 +24,7 @@ use contracts::{
     table::{
         AttributeType, AttributeValue, EmbeddedTableIdCatalog, KeyAttribute, KeyCondition,
         KeySchema, PartitionId, QueryReq, TableId, TableName, TablePort, TableSchema, TableSpec,
-        VectorQueryReq, VectorSearchPort,
+        UnreachableTableIdAuthority, VectorQueryReq, VectorSearchPort,
     },
 };
 use model::{DatasetId, Error, Result};
@@ -263,13 +264,22 @@ fn dense_cfg(model: &str, dimensions: usize) -> EmbedEndpointConfig {
     }
 }
 
+fn bucket_providers() -> Arc<BTreeMap<String, EmbedEndpointConfig>> {
+    Arc::new(BTreeMap::from([
+        ("local-4d".into(), dense_cfg("m-4d", 4)),
+        ("prov-a".into(), dense_cfg("model-4", 4)),
+        ("prov-b".into(), dense_cfg("model-8", 8)),
+        ("p0".into(), dense_cfg("m4", 4)),
+        ("p1".into(), dense_cfg("m8", 8)),
+    ]))
+}
+
 fn put_req(bucket: &str, enabled: bool) -> PutBucketAutoIndexReq {
     PutBucketAutoIndexReq {
         bucket: bucket.into(),
         enabled,
         target_table: None,
         provider_id: None,
-        dense_embed: None,
         sparse_bm25: Some(true),
         include_prefixes: None,
         include_suffixes: None,
@@ -294,6 +304,7 @@ fn plain_table_schema(id: TableId, name: &str) -> TableSchema {
         payload_indexes: Vec::new(),
         multi_vector_indexes: Vec::new(),
         ttl: None,
+        stream_specification: None,
         throughput: Default::default(),
         created_at_ms: 1,
         incarnation: 1,
@@ -320,7 +331,6 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
     let embed_calls = Arc::new(AtomicUsize::new(0));
     let mut req = put_req("docs", true);
     req.provider_id = Some("local-4d".into());
-    req.dense_embed = Some(dense_cfg("m-4d", 4));
     req.sparse_bm25 = Some(false);
 
     // Phase 1: create store, enable toggle, backfill partway (4,000 objects), then simulate crash/restart.
@@ -330,7 +340,8 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
         // minimal actual disk blocks; test fixture has no background GC loop, so we run explicit
         // checkpoint + segment GC between bounded backfill steps.
         let fx = SingleNodeFixture::create(&img, 16 << 30)?;
-        let rt = AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY);
+        let rt = AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+            .with_bucket_providers(bucket_providers());
         rt.attach_object_reader(reader.clone());
         rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
         rt.set_backfill_concurrency(4);
@@ -352,7 +363,7 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
             mid.failed,
             0,
             "unexpected backfill failures: first dlq={:?}",
-            rt.list_dlq(Some("bucket.docs"))?.first()
+            rt.list_dlq(Some("bucket.docs"), 1, None)?.entries.first()
         );
         assert_eq!(mid.state, BucketAutoIndexPhase::Backfilling);
         assert_eq!(mid.indexed, 4_000);
@@ -363,7 +374,8 @@ fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<(
     // Phase 2: reopen from disk and resume to 10,000 with ZERO re-embeds of the first 4,000 docs!
     let fx = SingleNodeFixture::open(&img)?;
     let engine = fx.tr.engine().clone();
-    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY);
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
     rt.attach_object_reader(reader.clone());
     rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
     rt.set_backfill_concurrency(4);
@@ -418,7 +430,8 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
     }
 
     let embed_calls = Arc::new(AtomicUsize::new(0));
-    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY);
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
     rt.attach_object_reader(reader.clone());
     rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
     rt.set_backfill_concurrency(4);
@@ -428,7 +441,6 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
     // Gen 0 with dim=4.
     let mut r0 = put_req("docs", true);
     r0.provider_id = Some("prov-a".into());
-    r0.dense_embed = Some(dense_cfg("model-4", 4));
     let st0 = rt.put_bucket_auto_index(&r0)?;
     let tname = TableName::parse(&st0.target_table)?;
     rt.drain_bucket_jobs(16)?;
@@ -438,7 +450,6 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
     // Switch provider to dim=8 -> starts hidden generation 1.
     let mut r1 = put_req("docs", true);
     r1.provider_id = Some("prov-b".into());
-    r1.dense_embed = Some(dense_cfg("model-8", 8));
     let st1 = rt.put_bucket_auto_index(&r1)?;
     assert_eq!(st1.state, BucketAutoIndexPhase::Reindexing);
     assert_eq!(st1.generation, 0);
@@ -561,6 +572,101 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
 }
 
 #[test]
+fn maximum_size_backfill_page_fits_body_budget() {
+    use super::backfill::{DEFAULT_BACKFILL_PAGE_LIMIT, backfill_batch_limits};
+    use contracts::auto_rag::MAX_AUTO_RAG_OBJECT_BYTES;
+
+    for max_bytes in [16 << 20, 96 << 20, MAX_AUTO_RAG_OBJECT_BYTES] {
+        let (workers, batch_size) = backfill_batch_limits(max_bytes, 4);
+        let bodies_per_wave = (workers * batch_size).min(DEFAULT_BACKFILL_PAGE_LIMIT);
+        assert!((bodies_per_wave as u64) * max_bytes <= MAX_AUTO_RAG_OBJECT_BYTES);
+    }
+    assert_eq!(backfill_batch_limits(MAX_AUTO_RAG_OBJECT_BYTES, 4), (1, 1));
+}
+
+#[test]
+fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<()> {
+    struct Unavailable;
+    impl ChunkEmbedder for Unavailable {
+        fn embed_batch(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            Err(Error::backend_message("embedding provider unavailable"))
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let fx = SingleNodeFixture::create(&dir.path().join("swap-retry.img"), 64 << 20)?;
+    let engine = fx.tr.engine().clone();
+    let reader = Arc::new(InMemBucketReader::new());
+    reader.put("docs", "one.txt", "a", b"first document".to_vec());
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
+    rt.attach_object_reader(reader);
+    rt.set_reconcile_interval_ms(0);
+    rt.set_generation_drain_ms(30_000);
+
+    let mut unknown = put_req("docs", true);
+    unknown.provider_id = Some("unconfigured".into());
+    assert!(matches!(
+        rt.put_bucket_auto_index(&unknown),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    let mut active = put_req("docs", true);
+    active.provider_id = Some("prov-a".into());
+    rt.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+    let status = rt.put_bucket_auto_index(&active)?;
+    rt.drain_bucket_jobs(1)?;
+    let name = TableName::parse(&status.target_table)?;
+    let old_id = engine.get_table_schema_by_name(&name)?.id;
+
+    rt.attach_embedder_factory(Arc::new(|_| Ok(Arc::new(Unavailable))));
+    let mut reindex = put_req("docs", true);
+    reindex.provider_id = Some("prov-b".into());
+    rt.put_bucket_auto_index(&reindex)?;
+    assert_eq!(rt.step_bucket_jobs(64)?, 0);
+    assert_eq!(engine.get_table_schema_by_name(&name)?.id, old_id);
+    assert_eq!(query_doc_chunks(&engine, old_id, "docs", "one.txt")?, 1);
+
+    let abandoned = rt
+        .zero_egress_worker()
+        .get_bucket_job("docs")?
+        .unwrap()
+        .pending_generation
+        .unwrap();
+    rt.put_bucket_auto_index(&active)?;
+    let cancelled = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
+    assert!(cancelled.pending_generation.is_none());
+    assert_eq!(
+        cancelled.retiring_generations[0].table_id,
+        abandoned.table_id
+    );
+    rt.put_bucket_auto_index(&reindex)?;
+    rt.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+    rt.step_bucket_jobs(1)?;
+    let job = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
+    let pending = job.pending_generation.unwrap();
+    assert!(pending.generation > abandoned.generation);
+    assert_eq!(
+        query_doc_chunks(&engine, pending.table_id, "docs", "one.txt")?,
+        1
+    );
+    assert_eq!(job.active_table_id, old_id);
+
+    // Commit the binding while leaving the durable bucket job at its pre-swap checkpoint.
+    engine.swap_table_name_binding(&name, old_id, pending.table_id)?;
+    rt.step_bucket_jobs(1)?;
+    let recovered = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
+    assert_eq!(recovered.active_table_id, pending.table_id);
+    assert_eq!(recovered.active_generation, pending.generation);
+    assert!(recovered.pending_generation.is_none());
+    assert_eq!(recovered.retiring_generations.len(), 1);
+    rt.step_bucket_jobs(1)?;
+    let repeated = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
+    assert_eq!(recovered, repeated);
+    Ok(())
+}
+
+#[test]
 fn ac3_suppressed_event_deletes_and_reconcile() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("ac3.img");
@@ -576,7 +682,8 @@ fn ac3_suppressed_event_deletes_and_reconcile() -> Result<()> {
         );
     }
 
-    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY);
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
     rt.attach_object_reader(reader.clone());
     rt.set_reconcile_interval_ms(0);
 
@@ -584,6 +691,14 @@ fn ac3_suppressed_event_deletes_and_reconcile() -> Result<()> {
     let tname = TableName::parse(&st.target_table)?;
     rt.drain_bucket_jobs(64)?;
     let tid = engine.get_table_schema_by_name(&tname)?.id;
+
+    // Simulate a legacy manifest without ordered metadata for an object that disappears.
+    fx.owner.raw_store().commit_kv_ops(
+        &[volume::KvOp::Delete(
+            b"\x82rag_doc/bucket.docs/g0/k-000.txt",
+        )],
+        Duration::from_secs(1),
+    )?;
 
     // Suppress events: delete exactly 100 objects, add 5 new objects, and mutate 3 ETags directly.
     for i in 0..100 {
@@ -606,6 +721,13 @@ fn ac3_suppressed_event_deletes_and_reconcile() -> Result<()> {
         );
     }
 
+    rt.put_bucket_auto_index(&put_req("docs", false))?;
+    assert!(matches!(
+        rt.reconcile_bucket_auto_index("docs"),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(query_doc_chunks(&engine, tid, "docs", "k-000.txt")?, 1);
+    rt.put_bucket_auto_index(&put_req("docs", true))?;
     let report = rt.reconcile_bucket_auto_index("docs")?;
     assert_eq!(report.deleted_orphans, 100);
     assert_eq!(report.enqueued_missing_or_stale, 8);
@@ -636,7 +758,8 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
     let reader = Arc::new(InMemBucketReader::new());
     reader.put("docs", "hello.txt", "e1", b"hello world text".to_vec());
 
-    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY);
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
     rt.attach_object_reader(reader.clone());
     rt.set_reconcile_interval_ms(0);
 
@@ -663,7 +786,7 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
         let tid = TableId(500 + idx as u64);
         let schema = default_rag_table_schema(tid, &p)?;
         engine.create_table(&schema)?;
-        rt.upsert_policy(&p)?;
+        rt.upsert_policy(&p, UpsertPrecondition::Any)?;
     }
 
     // Enable bucket toggle on `docs`.
@@ -740,7 +863,7 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
         created_at_ms: 1,
         updated_at_ms: 1,
     };
-    rt.upsert_policy(&foreign_policy)?;
+    rt.upsert_policy(&foreign_policy, UpsertPrecondition::Any)?;
     let err = rt
         .put_bucket_auto_index(&put_req("conflict", true))
         .expect_err("must fail with AutoIndexIdConflict");
@@ -752,20 +875,63 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
     );
     assert_eq!(count_store_prefix(&store, b"\x82rag_job/conflict")?, 0);
 
-    // Adoption: pre-existing `bucket.adopt` with `source_bucket == "adopt"` is adopted cleanly.
-    let adopt_policy = AutoRagPolicy {
-        policy_id: "bucket.adopt".into(),
+    // A disabled policy cannot claim a table created later or shared by a caller-ID policy.
+    let disabled = rt.put_bucket_auto_index(&put_req("adopt", false))?;
+    let adopt_tid = TableId(600);
+    engine.create_table(&plain_table_schema(adopt_tid, &disabled.target_table))?;
+    let caller_policy = AutoRagPolicy {
+        policy_id: "caller-adopt".into(),
         source_bucket: "adopt".into(),
-        target_table: "adopt_rag".into(),
+        target_table: disabled.target_table.clone(),
         ..foreign_policy.clone()
     };
-    let adopt_tid = TableId(600);
-    engine.create_table(&default_rag_table_schema(adopt_tid, &adopt_policy)?)?;
-    rt.upsert_policy(&adopt_policy)?;
-    let adopted = rt.put_bucket_auto_index(&put_req("adopt", true))?;
-    assert!(adopted.enabled);
-    assert_eq!(adopted.policy_id, "bucket.adopt");
-    assert_eq!(adopted.target_table, "adopt_rag");
+    rt.upsert_policy(&caller_policy, UpsertPrecondition::Any)?;
+    let err = rt
+        .put_bucket_auto_index(&put_req("adopt", true))
+        .unwrap_err();
+    assert!(is_auto_index_table_conflict(&err));
+    rt.delete_bucket_auto_index("adopt")?;
+    assert_eq!(
+        engine
+            .get_table_schema_by_name(&TableName::parse(&disabled.target_table)?)?
+            .id,
+        adopt_tid
+    );
+    assert!(rt.get_policy("caller-adopt")?.is_some());
+
+    // Recover a table committed before the first bucket policy and job checkpoint.
+    let retry_req = put_req("retry-create", true);
+    let retry_status = rt.put_bucket_auto_index(&put_req("retry-create", false))?;
+    let retry_policy = rt.get_policy(&retry_status.policy_id)?.unwrap();
+    let intent = contracts::auto_rag::BucketAutoIndexCreationIntent {
+        target_table: retry_status.target_table.clone(),
+        incarnation: contracts::table::allocate_table_incarnation(),
+        provider_fingerprint: retry_policy.provider_fingerprint(),
+    };
+    rt.zero_egress_worker()
+        .put_bucket_creation_intent("retry-create", &intent)?;
+    let mut retry_spec = TableSpec::from(default_rag_table_schema(TableId(1), &retry_policy)?);
+    retry_spec.incarnation = intent.incarnation;
+    let created = rt.catalog_port().create_bound_table(
+        &retry_spec,
+        &contracts::table::TableGeneration {
+            n: 0,
+            provider_fingerprint: intent.provider_fingerprint,
+        },
+    )?;
+    rt.put_bucket_auto_index(&retry_req)?;
+    assert_eq!(
+        rt.zero_egress_worker()
+            .get_bucket_job("retry-create")?
+            .unwrap()
+            .active_table_id,
+        created.id,
+    );
+    assert!(
+        rt.zero_egress_worker()
+            .get_bucket_creation_intent("retry-create")?
+            .is_none()
+    );
 
     // Unrelated pre-existing target table fails closed with `AutoIndexTableConflict`.
     let unrelated_schema = plain_table_schema(TableId(700), "taken_table");
@@ -809,10 +975,60 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
     let mut workers = crate::lifecycle::ApprovalWorkers::start(&specs)?;
     drop(guard);
 
+    {
+        let enrolled = Arc::new(
+            MicroStoreTableRouter::new(
+                Arc::clone(&router),
+                TableRuntimeConfig {
+                    enrolled: true,
+                    ..TableRuntimeConfig::default()
+                },
+                Arc::clone(&slab),
+                None,
+            )
+            .with_table_id_authority(Arc::new(UnreachableTableIdAuthority)),
+        );
+        let rpc = AgentAutoRagRpc::new(Arc::clone(&enrolled));
+        for request in [
+            AutoRagRpcReq::PutBucketAutoIndex(put_req("enrolled", true)),
+            AutoRagRpcReq::PutBucketAutoIndex(put_req("enrolled", false)),
+            AutoRagRpcReq::ReconcileBucketAutoIndex {
+                bucket: "enrolled".into(),
+            },
+        ] {
+            assert!(is_auto_index_unsupported_topology(
+                &rpc.handle(request).unwrap_err()
+            ));
+        }
+        let rt = enrolled.metadata_authority_engine()?;
+        assert!(rt.auto_rag().list_policies_masked()?.is_empty());
+        assert!(
+            rt.auto_rag()
+                .zero_egress_worker()
+                .list_bucket_jobs()?
+                .is_empty()
+        );
+        assert_eq!(rt.auto_rag().step_bucket_jobs(16)?, 0);
+        assert!(rt.engine().list_tables()?.is_empty());
+        assert!(matches!(
+            rpc.handle(AutoRagRpcReq::GetBucketAutoIndex { bucket: "enrolled".into() })?,
+            AutoRagRpcResp::BucketAutoIndexStatus(status) if !status.enabled
+        ));
+        assert!(matches!(
+            rpc.handle(AutoRagRpcReq::DeleteBucketAutoIndex {
+                bucket: "enrolled".into(),
+            }),
+            Err(Error::NotFound)
+        ));
+    }
+
     let table_router = Arc::new(
         MicroStoreTableRouter::new(
             Arc::clone(&router),
-            TableRuntimeConfig::default(),
+            TableRuntimeConfig {
+                auto_rag_providers: bucket_providers(),
+                ..TableRuntimeConfig::default()
+            },
             slab,
             None,
         )
@@ -867,7 +1083,6 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
 
     let mut r0 = put_req("k4docs", true);
     r0.provider_id = Some("p0".into());
-    r0.dense_embed = Some(dense_cfg("m4", 4));
     let st = match rpc.handle(AutoRagRpcReq::PutBucketAutoIndex(r0))? {
         AutoRagRpcResp::BucketAutoIndexStatus(s) => *s,
         other => panic!("unexpected {other:?}"),
@@ -879,7 +1094,6 @@ fn law4_multi_shard_k4_rpc_generation_swap_and_free_form_rejection() -> Result<(
 
     let mut r1 = put_req("k4docs", true);
     r1.provider_id = Some("p1".into());
-    r1.dense_embed = Some(dense_cfg("m8", 8));
     rpc.handle(AutoRagRpcReq::PutBucketAutoIndex(r1))?;
     // Hidden gen 1 invisible in K=4 `list_tables()`.
     assert_eq!(table_router.list_tables()?.len(), 1);

@@ -170,12 +170,6 @@ impl AutoRagCatalogPort for WeakRouterTableTarget {
             .create_table_with_generation(spec, generation)
     }
 
-    fn set_table_generation(&self, table_id: TableId, generation: &TableGeneration) -> Result<()> {
-        let router = self.router()?;
-        let eng = router.engine_for_table(table_id)?;
-        eng.engine().set_table_generation(table_id, generation)
-    }
-
     fn create_hidden_generation_table(
         &self,
         spec: &TableSpec,
@@ -489,7 +483,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::DeletePolicy { policy_id } => {
-                validate_policy_id(&policy_id)?;
+                validate_free_form_policy_id(&policy_id)?;
                 let authority = self.authority_engine()?;
                 if authority.auto_rag().get_policy(&policy_id)?.is_none() {
                     return Err(Error::NotFound);

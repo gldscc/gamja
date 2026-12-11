@@ -68,7 +68,7 @@ impl RpcServiceExtension for LiveEventsRpcExtension {
             ]),
             decode_live_events_req,
             encode_live_events_resp,
-            move |req| match req {
+            move |_, req| match req {
                 LiveEventsRpcReq::PublishBatch { .. } => hp.handle(req),
                 _ => Err(Error::Unauthorized),
             },
@@ -87,7 +87,7 @@ impl RpcServiceExtension for LiveEventsRpcExtension {
             ]),
             decode_live_events_req,
             encode_live_events_resp,
-            move |req| match req {
+            move |_, req| match req {
                 LiveEventsRpcReq::Poll(_) => hr.handle(req),
                 _ => Err(Error::Unauthorized),
             },

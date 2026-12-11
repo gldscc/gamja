@@ -11,8 +11,7 @@ use crate::{
 };
 use contracts::table::{
     LocalTableIds, TableConflict, TableGeneration, TableId, TableIdCatalog, TableName, TableSchema,
-    TableSchemaUpdate,
-    decode_table_schema, encode_table_schema,
+    TableSchemaUpdate, decode_table_schema, encode_table_schema,
 };
 use model::{Error, Result};
 

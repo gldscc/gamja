@@ -8,9 +8,9 @@ use crate::{
 };
 use contracts::{
     auto_rag::{
-        AUTO_RAG_DLQ_PREFIX, AUTO_RAG_DOC_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_JOB_PREFIX,
-        AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX, AutoRagDlqEntry, AutoRagDlqPage,
-        AutoRagDocMeta, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats,
+        AUTO_RAG_CREATION_PREFIX, AUTO_RAG_DLQ_PREFIX, AUTO_RAG_DOC_PREFIX, AUTO_RAG_IDX_PREFIX,
+        AUTO_RAG_JOB_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX, AutoRagDlqEntry,
+        AutoRagDlqPage, AutoRagDocMeta, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats,
         BucketAutoIndexJobRecord, DLQ_PAGE_SIZE, DocChunkIndexRecord,
         codec::{
             AutoRagDlqRecord, decode_bucket_job, decode_chunk_index, decode_dlq_record,
@@ -127,6 +127,10 @@ pub(crate) fn doc_key(policy_id: &str, generation: u64, object_key: &str) -> Vec
     let mut out = doc_generation_prefix(policy_id, generation);
     out.extend_from_slice(object_key.as_bytes());
     out
+}
+
+pub(crate) fn bucket_creation_key(bucket: &str) -> Vec<u8> {
+    build_prefixed_key(AUTO_RAG_CREATION_PREFIX, bucket.as_bytes(), b"")
 }
 
 pub(crate) fn job_key(bucket: &str) -> Vec<u8> {
@@ -276,9 +280,7 @@ pub(crate) fn load_idx_snap_for_generation(
     object_key: &str,
 ) -> Result<Option<DocChunkIndexRecord>> {
     let key = idx_key_for_generation(policy_id, generation, bucket, object_key);
-    snap.get_with(&key, |raw| {
-        decode_chunk_index(&decode_tagged_or_slab(slab, raw)?)
-    })
+    snap.get_with(&key, |raw| read_tagged_index_snap(slab, raw))
 }
 
 pub(crate) fn load_job_snap(
@@ -300,6 +302,13 @@ pub(crate) fn encode_tagged_index(record: &DocChunkIndexRecord) -> Result<Tagged
     TaggedPayload::encode(|prefix| encode_chunk_index_with_prefix(record, prefix))
 }
 
+pub(crate) fn read_tagged_index_snap(
+    slab: &dyn SlabPort,
+    raw: &[u8],
+) -> Result<DocChunkIndexRecord> {
+    decode_chunk_index(&decode_tagged_or_slab(slab, raw)?)
+}
+
 pub(crate) fn read_tagged_dlq_snap(slab: &dyn SlabPort, raw: &[u8]) -> Result<AutoRagDlqRecord> {
     decode_dlq_record(&decode_tagged_or_slab(slab, raw)?)
 }
@@ -312,9 +321,7 @@ pub(crate) fn load_idx_snap(
     object_key: &str,
 ) -> Result<Option<DocChunkIndexRecord>> {
     let key = idx_key(policy_id, bucket, object_key);
-    snap.get_with(&key, |raw| {
-        decode_chunk_index(&decode_tagged_or_slab(slab, raw)?)
-    })
+    snap.get_with(&key, |raw| read_tagged_index_snap(slab, raw))
 }
 
 pub(crate) fn load_stats_snap(snap: &Snapshot, policy_id: &str) -> Result<AutoRagStats> {
