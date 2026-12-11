@@ -12,13 +12,15 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common::{InMemoryTablePort, MockClock};
-use contracts::table::TableId;
+use contracts::table::{AttributeValue, TableId};
 use kvstore::pubsub::{
-    Admission, DdbPubSubEvent, DisconnectReason, LookbackCursor, PUBSUB_MAX_CLOCK_SKEW_MS,
-    PUBSUB_MAX_WINDOW_ROWS, PUBSUB_QUERY_LIMIT, PubSubBroker, PubSubConfig, PubSubRow, PubSubScope,
-    SubscriberHandle, WindowFault, channel_stripe, window_floor_sk,
+    Admission, DdbPubSubEvent, DisconnectReason, LookbackCursor, MAX_POLL_INTERVAL,
+    PUBSUB_MAX_CLOCK_SKEW_MS, PUBSUB_MAX_WINDOW_ROWS, PUBSUB_QUERY_LIMIT, PubSubBroker,
+    PubSubConfig, PubSubRow, PubSubScope, SubscriberHandle, WindowFault, channel_stripe,
+    window_floor_sk,
 };
 use kvstore::resp::RespValue;
+use model::time::Clock;
 
 const TABLE_ID: TableId = TableId(9004);
 const T0: u64 = 1_700_000_000_000;
@@ -421,4 +423,178 @@ fn cursor_detects_gaps_and_keeps_a_monotonic_floor() {
     edge.end_cycle();
     edge.begin_cycle(T0 + 2 * SKEW + 1).unwrap();
     assert_eq!(edge.seen_len(), 0);
+}
+
+#[tokio::test]
+async fn paginated_activation_suppresses_row_becoming_visible_behind_page_boundary() {
+    let table = Arc::new(InMemoryTablePort::new());
+    let clock = Arc::new(MockClock::new(T0));
+    let reader = broker("pod-b", &table, &clock);
+
+    // Seed enough rows that baseline paginates (Page 1 = 256 rows, Page 2 = 10 rows).
+    put_rows(
+        &table,
+        "orders",
+        T0 - 500,
+        PUBSUB_QUERY_LIMIT as u32 + 10,
+        "pod-x",
+    );
+
+    // Right before Page 2 of baseline executes, make a remote row visible with a sort key
+    // strictly below Page 1's pagination boundary (out-of-order visibility during baseline).
+    let hook_table = Arc::clone(&table);
+    table.set_query_observer(Box::new(move |call, _req| {
+        if call == 2 {
+            put_rows(&hook_table, "orders", T0 - 600, 1, "pod-late");
+        }
+    }));
+
+    let mut sub = subscribe(&reader, "orders").await.unwrap();
+    assert_quiet(&reader, &mut sub).await;
+    assert_eq!(reader.counters().skew_dropped, 0);
+
+    // A post-reply publish (even from a clock-behind pod within the bound) is still delivered once.
+    put_rows(&table, "orders", T0 - 1_500, 1, "pod-after");
+    assert_eq!(
+        collect(&mut sub, 1).await,
+        vec![Bytes::from(format!("pod-after-{}-1", T0 - 1_500))]
+    );
+    assert_quiet(&reader, &mut sub).await;
+    reader.shutdown().await;
+}
+
+#[tokio::test]
+async fn paginated_activation_fails_closed_when_behind_boundary_rows_never_stabilize() {
+    let table = Arc::new(InMemoryTablePort::new());
+    let clock = Arc::new(MockClock::new(T0));
+    let reader = broker("pod-b", &table, &clock);
+    let (_, other) = stripe_mates("orders");
+
+    put_rows(
+        &table,
+        "orders",
+        T0 - 500,
+        PUBSUB_QUERY_LIMIT as u32 + 10,
+        "pod-x",
+    );
+
+    // On every paginated continuation query (sk > :after at T0 - 500), inject another row
+    // behind Page 1's boundary so the baseline never converges within MAX_BASELINE_PASSES.
+    let hook_table = Arc::clone(&table);
+    let page1_boundary_floor = window_floor_sk(T0 - 550);
+    let mut seq = 1u32;
+    table.set_query_observer(Box::new(move |_call, req| {
+        if let Some(AttributeValue::S(after)) = req.key_condition.expr_attr_values.get(":after")
+            && after.as_str() > page1_boundary_floor.as_str()
+        {
+            let payload = format!("late-{seq}");
+            PubSubRow::build(
+                &scope(),
+                "orders",
+                payload.as_bytes(),
+                T0 - 600,
+                seq,
+                "pod-y",
+            )
+            .unwrap()
+            .put(hook_table.as_ref(), TABLE_ID)
+            .unwrap();
+            seq += 1;
+        }
+    }));
+
+    let sub = reader.register_subscriber(scope()).await.unwrap();
+    let err = reader
+        .subscribe(sub.id(), &[Bytes::from_static(b"orders")])
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("baseline did not stabilize"),
+        "{err:?}"
+    );
+    assert_eq!(reader.subscription_count(sub.id()).await, Some(0));
+    assert_eq!(reader.active_poller_count().await, 0);
+    assert!(
+        !sub.is_disconnected(),
+        "connection stays usable after rollback"
+    );
+
+    // Other stripes still activate normally on the same connection.
+    reader
+        .subscribe(sub.id(), &[Bytes::from(other)])
+        .await
+        .unwrap();
+    assert_eq!(reader.subscription_count(sub.id()).await, Some(1));
+    reader.shutdown().await;
+}
+
+struct TokioClock {
+    origin_ms: u64,
+    started: tokio::time::Instant,
+}
+
+impl Clock for TokioClock {
+    fn now_ms(&self) -> u64 {
+        self.origin_ms
+            .saturating_add(self.started.elapsed().as_millis() as u64)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_poll_interval_with_jitter_never_trips_window_gap() {
+    let table = Arc::new(InMemoryTablePort::new());
+    let clock = Arc::new(TokioClock {
+        origin_ms: T0,
+        started: tokio::time::Instant::now(),
+    });
+
+    // Configure an over-limit 5_000 ms interval with max jitter (5_000 bps = ±50%):
+    // broker clamps to MAX_POLL_INTERVAL and poller uses deadline-bounded jitter, so
+    // steady-state cycles stay well inside PUBSUB_MAX_CLOCK_SKEW_MS.
+    let mut cfg = PubSubConfig::new("pod-b", TABLE_ID);
+    cfg.poll_interval = Duration::from_millis(5_000);
+    cfg.poll_jitter_bps = 5_000;
+    let reader = PubSubBroker::new(cfg, Arc::clone(&table) as _, Arc::clone(&clock) as _);
+
+    let polled = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::clone(&polled);
+    table.set_query_observer(Box::new(move |_call, _req| {
+        notify.notify_one();
+    }));
+
+    let mut sub = subscribe(&reader, "orders").await.unwrap();
+    // Consume the baseline notification and let the poller arm its first steady-state sleep.
+    polled.notified().await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    async fn wait_poll(polled: &tokio::sync::Notify, broker: &PubSubBroker, before: u64) {
+        while broker.ddb_poll_count() == before {
+            polled.notified().await;
+        }
+        // Let `spawn_blocking` return and the poller arm its next `sleep(delay)`.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+    for _ in 0..8 {
+        let before = reader.ddb_poll_count();
+        tokio::time::advance(MAX_POLL_INTERVAL).await;
+        wait_poll(&polled, &reader, before).await;
+    }
+    assert_eq!(reader.counters().window_gaps, 0);
+    assert!(!sub.is_disconnected());
+
+    // Delivery still succeeds after sustained idle polling at the max boundary.
+    let now = clock.now_ms();
+    put_rows(&table, "orders", now, 1, "pod-remote");
+    let before = reader.ddb_poll_count();
+    tokio::time::advance(MAX_POLL_INTERVAL).await;
+    wait_poll(&polled, &reader, before).await;
+    assert_eq!(
+        collect(&mut sub, 1).await,
+        vec![Bytes::from(format!("pod-remote-{now}-1"))]
+    );
+    assert_eq!(reader.counters().window_gaps, 0);
+    reader.shutdown().await;
 }

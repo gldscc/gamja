@@ -32,7 +32,10 @@ const MAX_PIPELINE_BYTES_CEILING: usize = 4 * 1024 * 1024;
 const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_CLOCK_SKEW_SECS: u64 = 300;
-const DEFAULT_PUBSUB_POLL_INTERVAL_MS: u64 = 50;
+const DEFAULT_PUBSUB_POLL_INTERVAL_MS: u64 =
+    kvstore::pubsub::DEFAULT_POLL_INTERVAL.as_millis() as u64;
+const MIN_PUBSUB_POLL_INTERVAL_MS: u64 = kvstore::pubsub::MIN_POLL_INTERVAL.as_millis() as u64;
+const MAX_PUBSUB_POLL_INTERVAL_MS: u64 = kvstore::pubsub::MAX_POLL_INTERVAL.as_millis() as u64;
 
 const fn default_resp_bind() -> SocketAddr {
     loopback_addr(DEFAULT_RESP_PORT)
@@ -337,7 +340,8 @@ impl KvGatewayConfig {
             || !(4096..=MAX_PIPELINE_BYTES_CEILING).contains(&self.max_pipeline_bytes)
             || self.handshake_timeout_seconds == 0
             || self.idle_timeout_seconds == 0
-            || !(10..=5_000).contains(&self.pubsub_poll_interval_ms)
+            || !(MIN_PUBSUB_POLL_INTERVAL_MS..=MAX_PUBSUB_POLL_INTERVAL_MS)
+                .contains(&self.pubsub_poll_interval_ms)
         {
             return Err(Error::InvalidArgument(
                 BaseSpec::KVSTORE.invalid_limits_err.into(),

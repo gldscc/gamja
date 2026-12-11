@@ -12,7 +12,8 @@ use model::time::Clock;
 use tokio::sync::{RwLock, Semaphore, mpsc, watch};
 
 use super::config::{
-    AtomicCounters, MAX_CHANNEL_BYTES, MAX_SUBSCRIPTIONS_PER_CONN, PubSubConfig, PubSubCounters,
+    AtomicCounters, MAX_CHANNEL_BYTES, MAX_POLL_INTERVAL, MAX_SUBSCRIPTIONS_PER_CONN,
+    MIN_POLL_INTERVAL, PubSubConfig, PubSubCounters,
 };
 use super::cursor::WindowFault;
 use super::ddb_fanout::PubSubRow;
@@ -49,6 +50,9 @@ impl PubSubBroker {
         config.max_subscriptions_per_conn = config
             .max_subscriptions_per_conn
             .clamp(1, MAX_SUBSCRIPTIONS_PER_CONN);
+        config.poll_interval = config
+            .poll_interval
+            .clamp(MIN_POLL_INTERVAL, MAX_POLL_INTERVAL);
         config.max_inflight_polls = config.max_inflight_polls.max(1);
         let query_permits = Arc::new(Semaphore::new(config.max_inflight_polls));
         Arc::new(Self {

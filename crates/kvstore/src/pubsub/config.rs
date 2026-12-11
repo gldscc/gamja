@@ -6,7 +6,18 @@ use std::time::Duration;
 use contracts::table::TableId;
 use model::jitter::DEFAULT_JITTER_BPS;
 
+use super::cursor::PUBSUB_MAX_CLOCK_SKEW_MS;
 use super::ddb_fanout::DEFAULT_POLL_INTERVAL;
+
+/// Minimum supported active-stripe poll interval (`10 ms`).
+pub const MIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Maximum supported active-stripe poll interval (`PUBSUB_MAX_CLOCK_SKEW_MS / 2 = 1_000 ms`).
+///
+/// Paired with deadline-bounded jitter (`JitterSchedule::next_bounded_interval`, which
+/// never exceeds `poll_interval`), this leaves at least half of the `PUBSUB_MAX_CLOCK_SKEW_MS`
+/// delivery window for scan latency and timer wake-up so a healthy stripe never trips a gap fault.
+pub const MAX_POLL_INTERVAL: Duration = Duration::from_millis(PUBSUB_MAX_CLOCK_SKEW_MS / 2);
 
 /// Default maximum queued messages per subscriber before slow-consumer disconnect.
 pub const DEFAULT_MAX_SUBSCRIBER_QUEUE_MSGS: usize = 256;
@@ -39,7 +50,9 @@ pub struct PubSubConfig {
     pub max_subscriber_queue_bytes: usize,
     /// Maximum exact + pattern subscriptions per connection (default `1_024`).
     pub max_subscriptions_per_conn: usize,
-    /// Base interval for active-stripe DDB polling (jittered via `JitterSchedule`).
+    /// Base interval for active-stripe DDB polling, bounded to
+    /// [`MIN_POLL_INTERVAL`]..=[`MAX_POLL_INTERVAL`] and jittered downward via
+    /// `JitterSchedule::next_bounded_interval` so a healthy cycle never exceeds the delivery window.
     pub poll_interval: Duration,
     /// Jitter amplitude in basis points (`0..=5_000`, default `2_000` = ±20%).
     pub poll_jitter_bps: u16,

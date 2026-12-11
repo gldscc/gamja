@@ -602,6 +602,23 @@ fn unit_config_tls_and_preauth_memory_budget() {
     cfg.max_connections = 256;
     assert!(cfg.validate().is_ok());
 
+    // Pub/Sub poll interval must stay within MIN_POLL_INTERVAL..=MAX_POLL_INTERVAL so
+    // healthy subscriptions never trip WindowFault::Gap.
+    let min_poll_ms = kvstore::pubsub::MIN_POLL_INTERVAL.as_millis() as u64;
+    let max_poll_ms = kvstore::pubsub::MAX_POLL_INTERVAL.as_millis() as u64;
+    cfg.pubsub_poll_interval_ms = min_poll_ms - 1;
+    assert!(cfg.validate().is_err());
+    cfg.pubsub_poll_interval_ms = min_poll_ms;
+    assert!(cfg.validate().is_ok());
+    cfg.pubsub_poll_interval_ms = max_poll_ms;
+    assert!(cfg.validate().is_ok());
+    cfg.pubsub_poll_interval_ms = max_poll_ms + 1;
+    assert!(cfg.validate().is_err());
+    cfg.pubsub_poll_interval_ms = 5_000;
+    assert!(cfg.validate().is_err());
+    cfg.pubsub_poll_interval_ms = kvstore::pubsub::DEFAULT_POLL_INTERVAL.as_millis() as u64;
+    assert!(cfg.validate().is_ok());
+
     // 2. PreAuthMemoryBudget strict accounting and RAII release.
     let budget = Arc::new(PreAuthMemoryBudget::new(1024));
     let mut l1 = budget.lease();
