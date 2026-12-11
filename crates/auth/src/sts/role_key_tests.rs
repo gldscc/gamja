@@ -166,6 +166,7 @@ fn signing_session(role: &str, session: Option<&str>, wire: Option<&str>) -> Sig
             session_policy_json: None,
             identity: None,
             authz_principal: None,
+            user_revocation_gen: None,
             chain_depth: 0,
             role_arn: role.into(),
             wire_caller_arn: wire.map(str::to_owned),
@@ -244,6 +245,7 @@ async fn issuance_and_both_caller_identity_accessors_share_sts_validation() {
         session_policy_json: None,
         chain_depth: 0,
         revocation_epoch: None,
+        user_revocation_gen: None,
         email_verified: None,
     };
     for (name, valid) in [

@@ -1,11 +1,7 @@
 //! STS credential types, signing sessions, token derivation, and issued-record persistence.
 
 use super::{CachedSigningSession, SigningSessionPayload, assume};
-use crate::{
-    Authority,
-    identity::{Identity, IdentityProvider},
-    records::Kind,
-};
+use crate::{Authority, identity::Identity, records::Kind};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -165,7 +161,7 @@ impl SigningSession {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Issued {
-    pub(super) identity: Identity,
+    pub(crate) identity: Identity,
     pub(super) role_arn: String,
     #[serde(default)]
     pub(super) wire_role: Option<super::role_identity::WireRoleStyle>,
@@ -175,7 +171,7 @@ pub(crate) struct Issued {
     pub(super) principal_id: Option<String>,
     pub(super) session_name: String,
     pub(super) expires: u64,
-    pub(super) revoked: bool,
+    pub(crate) revoked: bool,
     #[serde(default)]
     pub(super) inline_policy_json: Option<String>,
     #[serde(default)]
@@ -183,7 +179,9 @@ pub(crate) struct Issued {
     #[serde(default)]
     pub(super) chain_depth: u8,
     #[serde(default)]
-    pub(super) revocation_epoch: Option<u64>,
+    pub(crate) revocation_epoch: Option<u64>,
+    #[serde(default)]
+    pub(crate) user_revocation_gen: Option<u64>,
     #[serde(default)]
     pub(super) email_verified: Option<bool>,
 }
@@ -204,48 +202,6 @@ pub(crate) fn key(access: &str) -> Result<String> {
 }
 
 impl Authority {
-    /// Delete an STS session that [`Self::assume_role_as_service`] minted for
-    /// `service_principal` and release its authority quota. A missing session is already
-    /// revoked; a session minted for any other principal is `Unauthorized` and left intact.
-    pub async fn revoke_service_sts_credential(
-        &self,
-        service_principal: &str,
-        access_key_id: &str,
-    ) -> Result<()> {
-        let _request = self.enter()?;
-        let key = key(access_key_id)?;
-        let result = self
-            .delete_issued_credential(&key, |issued| {
-                issued.identity.provider == IdentityProvider::Local
-                    && issued.identity.issuer == service_principal
-            })
-            .await;
-        self.sts_cache.invalidate_access(access_key_id);
-        result
-    }
-
-    async fn delete_issued_credential(
-        &self,
-        key: &str,
-        owned: impl Fn(&Issued) -> bool,
-    ) -> Result<()> {
-        for _ in 0..crate::cas::DEFAULT_CAS_RETRIES {
-            let Some((issued, raw)) = self.json::<Issued>(key.to_owned()).await? else {
-                return Ok(());
-            };
-            if !owned(&issued) {
-                return Err(Error::Unauthorized);
-            }
-            match self.delete_counted(Kind::Credential, key, &raw).await {
-                Err(Error::Conflict(_)) => continue,
-                result => return result,
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "STS credential revocation CAS contention".into(),
-        ))
-    }
-
     /// Persist an issued STS session under its canonical role key.
     ///
     /// `Issued.role_arn` is normalized here, the single STS issuance boundary, to
@@ -263,6 +219,29 @@ impl Authority {
         let principal = issued.identity.principal(&issued.role_arn);
         issued.principal_id = Some(principal.clone());
         self.check_write_allowed(&principal, Some(&issued.identity.subject))?;
+        let non_local = issued.identity.provider != crate::identity::IdentityProvider::Local;
+        let issued_gen = if non_local {
+            if self
+                .is_ambiguous_local_idp_identity_live(&issued.identity)
+                .await?
+            {
+                return Err(Error::Unauthorized);
+            }
+            let pre = self.scim_enrichment_live(&issued.identity).await?;
+            if pre.as_ref().is_some_and(|s| !s.active) {
+                return Err(Error::Unauthorized);
+            }
+            let rev_gen = pre.as_ref().map_or(0, |s| s.revocation_gen);
+            // A chained session inherits its authenticated parent's generation. It may
+            // not adopt a new directory generation after the parent was authenticated.
+            if issued.chain_depth > 0 && issued.user_revocation_gen.unwrap_or(0) != rev_gen {
+                return Err(Error::Unauthorized);
+            }
+            issued.user_revocation_gen = Some(rev_gen);
+            rev_gen
+        } else {
+            0
+        };
         let expires = issued.expires;
         self.create_counted(
             Kind::Credential,
@@ -271,7 +250,28 @@ impl Authority {
             self.config.limits.max_credentials,
         )
         .await?;
+        if non_local {
+            // Post-persistence linearization check: if a concurrent suspension or revocation
+            // generation advance committed while this issuance was in flight (even if followed by
+            // reactivation), immediately revoke the just-persisted credential and fail closed.
+            let post = self.scim_enrichment_live(&issued.identity).await;
+            let invalid = match &post {
+                Ok(Some(enrichment)) => {
+                    !enrichment.active || enrichment.revocation_gen != issued_gen
+                }
+                Ok(None) => issued_gen != 0,
+                Err(_) => true,
+            };
+            if invalid {
+                let _ = self.revoke_sts_access_key_internal(&access).await;
+                return match post {
+                    Err(err) => Err(err),
+                    Ok(_) => Err(Error::Unauthorized),
+                };
+            }
+        }
         if expires <= crate::now()? {
+            let _ = self.revoke_sts_access_key_internal(&access).await;
             return Err(Error::Unauthorized);
         }
         Ok(TemporaryCredentials {
@@ -313,14 +313,19 @@ impl Authority {
         if issued.revoked {
             return Ok(None);
         }
-        if issued.identity.provider != crate::identity::IdentityProvider::Local
-            && self
+        if issued.identity.provider != crate::identity::IdentityProvider::Local {
+            if self.is_ambiguous_local_idp_identity(&issued.identity) {
+                self.sts_cache.invalidate_access(access);
+                return Ok(None);
+            }
+            if self
                 .scim_enrichment(&issued.identity)
                 .await?
-                .is_some_and(|s| !s.active)
-        {
-            self.sts_cache.invalidate_access(access);
-            return Ok(None);
+                .is_some_and(|s| !s.allows_sts_generation(issued.user_revocation_gen))
+            {
+                self.sts_cache.invalidate_access(access);
+                return Ok(None);
+            }
         }
         if let Some(inline_json) = issued.inline_policy_json.as_deref() {
             if issued.identity.provider == crate::identity::IdentityProvider::Local
@@ -341,64 +346,6 @@ impl Authority {
             return Ok(Some(issued));
         }
         Ok(None)
-    }
-
-    #[cfg(any(feature = "scim-admin", test))]
-    pub(crate) async fn revoke_sts_for_scim_user(
-        &self,
-        user: &crate::scim::ScimUserRecord,
-    ) -> Result<()> {
-        let max_items = self.config.limits.max_credentials as usize;
-        let mut cursor = None;
-        let mut scanned = 0usize;
-        loop {
-            let page = self.list(CREDENTIAL_PREFIX, cursor, 128).await?;
-            for key in page.keys {
-                if scanned >= max_items {
-                    break;
-                }
-                scanned += 1;
-                match crate::cas::cas_mutate_authority(
-                    self,
-                    2,
-                    "sts scim revocation CAS contention",
-                    || async {
-                        let Some((mut issued, raw)) = self.json::<Issued>(key.clone()).await?
-                        else {
-                            return Ok(crate::cas::CasStep::Done(()));
-                        };
-                        if issued.revoked
-                            || issued.identity.provider == crate::identity::IdentityProvider::Local
-                            || !crate::scim::matches_scim_user(user, &issued.identity)
-                        {
-                            return Ok(crate::cas::CasStep::Done(()));
-                        }
-                        issued.normalize_loaded_role()?;
-                        issued.revoked = true;
-                        Ok(crate::cas::CasStep::Apply {
-                            changes: vec![crate::table_store::AuthRecordMutation::put(
-                                key.clone(),
-                                crate::table_store::RecordCondition::Revision(
-                                    model::ChunkId::from_bytes(&raw),
-                                ),
-                                crate::records::encode(&issued)?,
-                            )],
-                            output: (),
-                        })
-                    },
-                )
-                .await
-                {
-                    Ok(()) | Err(Error::ResourceExhausted(_)) => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            if page.next_cursor.is_none() || scanned >= max_items {
-                break;
-            }
-            cursor = page.next_cursor;
-        }
-        Ok(())
     }
 
     pub(crate) fn signing_session_from_cached(

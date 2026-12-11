@@ -6,11 +6,14 @@
 use crate::{
     audit::{AuditInput, AuditLog},
     authz_bridge::{IamBridge, VerifiedCaller},
-    idp::{jwks::AwsTagsClaim, oauth::OidcIdp},
+    idp::{
+        jwks::{AwsTagsClaim, TOKEN_PURPOSE_CLIENT},
+        oauth::OidcIdp,
+    },
     sts_xml::{new_request_id, parse_sts_tags, req_param},
 };
 use auth::{
-    identity::{Identity, IdentityProvider},
+    identity::{Identity, IdentityProvider, LocalIdpIdentityKind},
     sts::{VerifiedWebIdentityInput, assume::AssumeRoleRequest},
 };
 use contracts::iam_actions::sts as sts_act;
@@ -267,15 +270,24 @@ impl StsService {
     async fn verify_web_identity_token(&self, token: &str) -> Result<VerifiedTokenIdentity> {
         // 1. Local gamja-id OIDC 1.0 IdP token.
         if let Ok(claims) = self.idp.verify_access_token(token) {
-            return Ok(build_token_identity(
-                claims.iss,
-                claims.sub,
-                vec![claims.aud],
-                claims.exp.max(now_secs() + 1),
-                claims.email_verified,
-                claims.groups,
-                claims.aws_tags,
-            ));
+            let is_client = claims.token_purpose.as_deref() == Some(TOKEN_PURPOSE_CLIENT);
+            let verified_user_tenant = (!is_client).then_some(claims.tenant);
+            return Ok(build_token_identity(TokenIdentityInput {
+                iss: claims.iss,
+                tenant: verified_user_tenant,
+                kind: if is_client {
+                    LocalIdpIdentityKind::Client
+                } else {
+                    LocalIdpIdentityKind::User
+                },
+                sub: claims.sub,
+                email: claims.email,
+                aud: vec![claims.aud],
+                token_exp: claims.exp.max(now_secs() + 1),
+                email_verified: claims.email_verified,
+                groups: claims.groups,
+                aws_tags: claims.aws_tags,
+            }));
         }
 
         // 2. Authority external OIDC / Kubernetes workload OIDC issuers (`_gamja.auth.*`).
@@ -303,18 +315,23 @@ struct VerifiedTokenIdentity {
     email_verified: Option<bool>,
 }
 
-fn build_token_identity(
+struct TokenIdentityInput {
     iss: String,
+    tenant: Option<String>,
+    kind: LocalIdpIdentityKind,
     sub: String,
+    email: Option<String>,
     aud: Vec<String>,
     token_exp: u64,
     email_verified: Option<bool>,
     groups: Vec<String>,
     aws_tags: Option<AwsTagsClaim>,
-) -> VerifiedTokenIdentity {
+}
+
+fn build_token_identity(input: TokenIdentityInput) -> VerifiedTokenIdentity {
     let mut tags = BTreeMap::new();
     let mut transitive_tag_keys = Vec::new();
-    if let Some(aws) = aws_tags {
+    if let Some(aws) = input.aws_tags {
         for (k, vals) in aws.principal_tags {
             if let Some(first) = vals.into_iter().next() {
                 tags.insert(k, first);
@@ -323,30 +340,32 @@ fn build_token_identity(
         transitive_tag_keys = aws.transitive_tag_keys;
     }
     let mut claims = BTreeMap::new();
-    if !groups.is_empty() {
-        claims.insert("groups".to_owned(), groups.clone());
+    if !input.groups.is_empty() {
+        claims.insert("groups".to_owned(), input.groups.clone());
     }
-    if let Some(ev) = email_verified {
+    if let Some(ev) = input.email_verified {
         claims.insert("email_verified".to_owned(), vec![ev.to_string()]);
     }
     let identity = Identity {
         provider: IdentityProvider::Oidc,
-        issuer: iss,
-        subject: sub,
-        email: None,
+        issuer: input.iss,
+        tenant: input.tenant,
+        local_idp_kind: Some(input.kind),
+        subject: input.sub,
+        email: input.email,
         display_name: None,
-        groups,
+        groups: input.groups,
         roles: Vec::new(),
         claims,
-        aud,
+        aud: input.aud,
         tags,
         transitive_tag_keys,
         source_identity: None,
     };
     VerifiedTokenIdentity {
         identity,
-        token_exp,
-        email_verified,
+        token_exp: input.token_exp,
+        email_verified: input.email_verified,
     }
 }
 

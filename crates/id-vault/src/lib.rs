@@ -26,7 +26,7 @@ use auth::Authority;
 use authz_bridge::IamBridge;
 use bytes::Bytes;
 use crypto::{KeyHierarchy, UnsealProvider};
-use gateway_kit::http::BodyByteBudget;
+use gateway_kit::{http::BodyByteBudget, security::SecuritySyncTracker};
 use http_body_util::Full;
 use idp::{DirectoryService, OidcIdp, verify_email::EmailVerifier};
 use kms::KmsService;
@@ -137,12 +137,32 @@ impl IdVaultService {
         cfg: IdVaultConfig,
         override_mail_sender: Option<Arc<dyn idp::MailSender>>,
     ) -> Arc<Self> {
-        authority.register_local_issuer(&cfg.issuer);
+        Self::new_with_sync_tracker(store, authority, unseal, cfg, override_mail_sender, None)
+    }
+
+    pub fn new_with_sync_tracker(
+        store: VaultStore,
+        authority: Arc<Authority>,
+        unseal: Arc<dyn UnsealProvider>,
+        cfg: IdVaultConfig,
+        override_mail_sender: Option<Arc<dyn idp::MailSender>>,
+        sync_tracker: Option<Arc<SecuritySyncTracker>>,
+    ) -> Arc<Self> {
+        let _ = authority.activate_local_idp_issuer(&cfg.issuer);
         let readiness_policy = ReadinessPolicy::for_provider(unseal.as_ref());
         let keys = Arc::new(KeyHierarchy::new(store.clone(), unseal));
         let audit = Arc::new(AuditLog::new(store.clone()));
-        let dir = DirectoryService::new(store.clone(), Arc::clone(&keys));
-        let iam = Arc::new(IamBridge::new(Arc::clone(&authority), &cfg.region));
+        let dir = DirectoryService::new(
+            store.clone(),
+            Arc::clone(&keys),
+            Arc::clone(&authority),
+            cfg.issuer.clone(),
+        );
+        let mut iam_inner = IamBridge::new(Arc::clone(&authority), &cfg.region);
+        if let Some(tracker) = sync_tracker {
+            iam_inner = iam_inner.with_sync_tracker(tracker);
+        }
+        let iam = Arc::new(iam_inner);
         let email_verifier = Arc::new(EmailVerifier::new(
             store.clone(),
             dir.clone(),

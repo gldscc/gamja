@@ -17,8 +17,8 @@ use crate::{
     admission::TableAdmissionController, auth_sigv4::SigV4Verifier, config::TableGatewayConfig,
 };
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway, open_gateway_authority,
-    remaining_drain, start_gateway_metrics,
+    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
+    open_readonly_gateway_authority, remaining_drain, start_gateway_metrics,
 };
 use model::Result;
 use std::{
@@ -66,10 +66,10 @@ impl TableGatewayNode {
         let mut auth_cfg = config.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (authority, sync_tracker) = open_gateway_authority(
+        let (authority, sync_tracker) = open_readonly_gateway_authority(
             &pool,
             config.authz.security_max_staleness_secs,
-            |auth_tables| async move { auth::Authority::open_readonly(auth_tables, auth_cfg).await },
+            auth_cfg,
         )
         .await?;
 

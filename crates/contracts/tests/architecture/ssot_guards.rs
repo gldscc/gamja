@@ -2243,7 +2243,7 @@ fn scan_gateway_security_sync_and_iam_literals(rel: &str, content: &str) -> Vec<
         let idents = rust_identifiers(masked.trim());
         if rel.starts_with("apps/") && idents.contains(&"record_security_sync") {
             violations.push(format!(
-                "{rel}:{line_no}: `record_security_sync` is owned by `Authority::sync_authz_epoch`"
+                "{rel}:{line_no}: `record_security_sync` is owned by `gateway_kit::security::sync_authority_security_state`"
             ));
         }
         if rel.starts_with("apps/")
@@ -8701,4 +8701,155 @@ fn raw_aws_arn_detector_catches_synthetic_violations_and_ignores_comments_and_te
     let hits = scan_raw_aws_arn_literals("crates/s3/src/demo.rs", synthetic);
     assert_eq!(hits.len(), 4, "unexpected synthetic hits: {hits:?}");
     assert!(scan_raw_aws_arn_literals(CANONICAL_ARN_OWNER_REL, synthetic).is_empty());
+}
+
+/// Sole owner of credential revocation/disable writes and `auth/revocation_epoch` CAS bumps (#798).
+const CANONICAL_REVOCATION_OWNER_DIR_REL: &str = "crates/auth/src/revocation/";
+const AUTH_LIB_REL: &str = "crates/auth/src/lib.rs";
+
+/// #798: All credential revocation/disable writes and `auth/revocation_epoch` CAS bumps are owned
+/// exclusively by `crates/auth/src/revocation/`. Production code outside that module must never
+/// spell `"auth/revocation_epoch"`, write `AUTH_REVOCATION_EPOCH_KEY`, or mutate `.revoked =` /
+/// `.disabled =` directly on STS or static-key credential records.
+fn scan_canonical_revocation_owner(rel: &str, content: &str) -> Vec<String> {
+    if rel.starts_with(CANONICAL_REVOCATION_OWNER_DIR_REL) {
+        return Vec::new();
+    }
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    let in_credential_module =
+        rel.starts_with("crates/auth/src/sts/") || rel.starts_with("crates/auth/src/static_key/");
+    for (line_no, code) in cleaned {
+        if code.contains("\"auth/revocation_epoch\"") {
+            violations.push(format!(
+                "{rel}:{line_no}: raw `\"auth/revocation_epoch\"` literal outside `{CANONICAL_REVOCATION_OWNER_DIR_REL}`"
+            ));
+        }
+        let masked = mask_rust_string_literals(&code);
+        let idents = rust_identifiers(masked.trim());
+        if rel != AUTH_LIB_REL && idents.contains(&"AUTH_REVOCATION_EPOCH_KEY") {
+            violations.push(format!(
+                "{rel}:{line_no}: direct `AUTH_REVOCATION_EPOCH_KEY` access outside `{CANONICAL_REVOCATION_OWNER_DIR_REL}`"
+            ));
+        }
+        if in_credential_module
+            && (masked.contains(".revoked =") || masked.contains(".disabled ="))
+            && !masked.contains("==")
+        {
+            violations.push(format!(
+                "{rel}:{line_no}: direct credential `.revoked`/`.disabled` write outside `{CANONICAL_REVOCATION_OWNER_DIR_REL}`"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn credential_revocation_and_epoch_bumps_use_canonical_owner_ssot() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_canonical_revocation_owner(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "#798 canonical revocation owner SSOT violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn canonical_revocation_owner_detector_catches_synthetic_violations_and_ignores_comments_and_tests()
+{
+    let synthetic = r#"
+        fn bad(record: &mut StaticKeyRecord, issued: &mut IssuedSts) {
+            let _ = "auth/revocation_epoch";
+            let _ = AuthRecordMutation::put(AUTH_REVOCATION_EPOCH_KEY.to_owned(), cond, bytes);
+            record.disabled = true;
+            issued.revoked = true;
+            // "auth/revocation_epoch" AUTH_REVOCATION_EPOCH_KEY record.revoked = true;
+        }
+        #[cfg(test)]
+        mod tests {
+            fn t(r: &mut StaticKeyRecord) {
+                let _ = AUTH_REVOCATION_EPOCH_KEY;
+                r.revoked = true;
+            }
+        }
+    "#;
+    let hits = scan_canonical_revocation_owner("crates/auth/src/sts/token.rs", synthetic);
+    assert_eq!(hits.len(), 4, "unexpected synthetic hits: {hits:?}");
+    assert!(
+        scan_canonical_revocation_owner("crates/auth/src/revocation/credentials.rs", synthetic)
+            .is_empty()
+    );
+}
+
+/// #798/#968: Every stateless gateway (`apps/gw-*`) MUST boot its `auth::Authority` through
+/// `gateway_kit::open_readonly_gateway_authority` (never writable `Authority::new`, raw
+/// `Authority::open_readonly`, or ad-hoc `open_gateway_authority` closures).
+fn scan_stateless_gateway_authority_boot(rel: &str, content: &str) -> Vec<String> {
+    if !rel.starts_with("apps/gw-") {
+        return Vec::new();
+    }
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let idents = rust_identifiers(masked.trim());
+        if idents.contains(&"open_gateway_authority") {
+            violations.push(format!(
+                "{rel}:{line_no}: stateless gateways must use `gateway_kit::open_readonly_gateway_authority` instead of `open_gateway_authority`"
+            ));
+        }
+        if masked.contains("Authority::new") || masked.contains("Authority::open_readonly") {
+            violations.push(format!(
+                "{rel}:{line_no}: stateless gateways must boot via `gateway_kit::open_readonly_gateway_authority` rather than calling `Authority::{{new,open_readonly}}` directly"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn stateless_gateways_boot_via_open_readonly_gateway_authority_ssot() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_stateless_gateway_authority_boot(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "stateless gateway authority boot SSOT violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn stateless_gateway_authority_boot_detector_catches_synthetic_violations() {
+    let synthetic = r#"
+        async fn start() {
+            let _ = open_gateway_authority(&pool, 120, |t| async move { auth::Authority::new(t, cfg).await }).await;
+            let _ = auth::Authority::open_readonly(t, cfg).await;
+            // open_gateway_authority Authority::new Authority::open_readonly
+        }
+        #[cfg(test)]
+        mod tests {
+            async fn t() { let _ = auth::Authority::new(t, cfg).await; }
+        }
+    "#;
+    let hits =
+        scan_stateless_gateway_authority_boot("apps/gw-function/src/gateway/mod.rs", synthetic);
+    assert_eq!(hits.len(), 3, "unexpected synthetic hits: {hits:?}");
+    assert!(
+        scan_stateless_gateway_authority_boot("apps/id-vault/src/node.rs", synthetic).is_empty()
+    );
 }

@@ -9,11 +9,11 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use model::{Error, Result};
 use std::sync::Arc;
 
-#[cfg(any(feature = "scim-admin", test))]
 pub(crate) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> bool {
-    user.external_id.as_deref() == Some(identity.subject.as_str())
-        || user.user_name == identity.subject
-        || (identity.email.is_some() && user.email == identity.email)
+    !identity.is_local_idp_client()
+        && (user.external_id.as_deref() == Some(identity.subject.as_str())
+            || user.user_name == identity.subject
+            || (identity.email.is_some() && user.email == identity.email))
 }
 
 impl Authority {
@@ -74,8 +74,36 @@ impl Authority {
         &self,
         identity: &Identity,
     ) -> Result<Option<ScimEnrichment>> {
+        if identity.is_local_idp_client() {
+            return Ok(None);
+        }
+        if identity.tenant.is_some() {
+            return self.scim_enrichment_live(identity).await;
+        }
         let dir = self.scim_directory().await?;
         Ok(dir.enrichment(identity))
+    }
+
+    /// Strongly consistent (`consistent_read: true`) authoritative directory status lookup
+    /// bypassing `ScimDirectoryCache` (`VerificationFreshness::LiveControlPlane`).
+    ///
+    /// - Tenant-scoped identities (`identity.tenant.is_some()`): direct base-table `GetItem` on
+    ///   `USER#{tenant}#{subject}`, failing closed if suspended or missing.
+    /// - SCIM / external identities (`identity.tenant.is_none()`): strongly consistent base-table
+    ///   lookups on `USER#root#{subject}` and `SCIM_LOOKUP#*` index rows followed by `GetItem`
+    ///   on the authoritative user row. Fails closed on any storage/RPC error.
+    pub(crate) async fn scim_enrichment_live(
+        &self,
+        identity: &Identity,
+    ) -> Result<Option<ScimEnrichment>> {
+        if identity.is_local_idp_client() {
+            return Ok(None);
+        }
+        let store = Arc::clone(&self.idp_directory);
+        let identity_owned = identity.clone();
+        tokio::task::spawn_blocking(move || store.lookup_user_live(&identity_owned))
+            .await
+            .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))?
     }
 
     pub async fn issue_scim_token(
@@ -157,7 +185,7 @@ impl Authority {
             let (mut record, rev) = store.get_user(&id_owned)?.ok_or(Error::NotFound)?;
             record.active = active;
             record.updated_at = updated_at;
-            store.update_user(&record, rev.as_deref())
+            store.update_user(&record, &rev)
         })
         .await
         .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;

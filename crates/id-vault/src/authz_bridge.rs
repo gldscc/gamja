@@ -11,7 +11,11 @@ use auth::{
     sts::{SigningSession, TrustEvalParams},
 };
 use contracts::authz::Principal;
-use model::{Error, Result, time::now_secs};
+use gateway_kit::security::SecuritySyncTracker;
+use model::{
+    Error, Result,
+    time::{now_ms, now_secs},
+};
 use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
 /// Authenticated caller resolved via `Authority` (either SigV4 `ASIA...`/`AKIA...` or OIDC Bearer).
@@ -47,6 +51,7 @@ pub struct RoleTrustCheck<'a> {
 pub struct IamBridge {
     pub authority: Arc<Authority>,
     pub region: String,
+    pub sync_tracker: Option<Arc<SecuritySyncTracker>>,
 }
 
 impl IamBridge {
@@ -54,7 +59,23 @@ impl IamBridge {
         Self {
             authority,
             region: region.into(),
+            sync_tracker: None,
         }
+    }
+
+    pub fn with_sync_tracker(mut self, tracker: Arc<SecuritySyncTracker>) -> Self {
+        self.sync_tracker = Some(tracker);
+        self
+    }
+
+    /// Fail closed when the wired [`SecuritySyncTracker`] has exceeded its configured staleness bound.
+    pub fn check_sync_freshness(&self) -> Result<()> {
+        if let Some(tracker) = &self.sync_tracker
+            && tracker.is_stale_configured(now_ms())
+        {
+            return Err(Error::Backend("security sync stale".into()));
+        }
+        Ok(())
     }
 
     pub fn get_role_by_arn(&self, role_arn: &str) -> Result<Option<RoleRecord>> {
@@ -90,6 +111,7 @@ impl IamBridge {
         allowed_services: &[&str],
         transport: FrontDoorTransport,
     ) -> Result<VerifiedCaller> {
+        self.check_sync_freshness()?;
         let (access_key, session) = self
             .authority
             .verify_sigv4_session(req, &self.region, allowed_services)
@@ -158,6 +180,7 @@ impl IamBridge {
         resource_policy_json: Option<&str>,
         resource_policy_namespace: Option<&str>,
     ) -> Result<()> {
+        self.check_sync_freshness()?;
         let now = now_secs();
         if caller.expires_at_sec.is_some_and(|exp| exp <= now) {
             return Err(Error::Unauthorized);

@@ -1,7 +1,7 @@
 //! Runtime identity [`Authority`], sharded login rate-limiter, quarantine checks, and crypto helpers.
 
 use crate::{
-    Config, ExternalAuthState, authz, cache, oidc, records, revocation, scim, sts,
+    Config, ExternalAuthState, authz, cache, oidc, records, scim, sts,
     table_store::{AuthTable, AuthTableKind},
 };
 use arc_swap::ArcSwap;
@@ -49,6 +49,7 @@ pub(crate) fn attempt_shard_index(ip: IpAddr) -> usize {
 }
 
 pub struct Authority {
+    pub(crate) tables: PlatformTableClient,
     pub(crate) records: AuthTable,
     pub(crate) idp_oidc: Arc<oidc::IdpOidcStore>,
     pub(crate) idp_directory: Arc<scim::IdpDirectoryStore>,
@@ -73,19 +74,27 @@ pub struct Authority {
     pub(crate) sts_cache: sts::StsSessionCache,
     pub(crate) scim_cache: scim::ScimDirectoryCache,
     pub(crate) local_revocation_epoch: Arc<AtomicU64>,
-    pub(crate) local_authz_epoch: AtomicU64,
+    pub(crate) applied_revocation_epoch: AtomicU64,
+    pub(crate) local_authz_epochs: Arc<authz::store::AuthzEpochTracker>,
+    pub(crate) applied_authz_epochs: authz::store::AuthzEpochTracker,
     closing: AtomicBool,
 }
 
 impl Authority {
-    /// Credential-authority boot (id-vault, console, function runtime, webdav front door): may
-    /// create the auth master secret on first start and run configured bootstrap seeding.
+    /// Credential-authority boot (id-vault, console): may create the auth master secret on first
+    /// start, run configured bootstrap seeding, and backfill the SCIM lookup index if present.
     pub async fn new(tables: PlatformTableClient, config: Config) -> Result<Arc<Self>> {
         config.validate()?;
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
         let (master, policy_gen) = records::initialize(records.clone(), config.limits).await?;
         sts::migrate_persisted_sts_roles(records.clone()).await?;
-        Self::assemble(tables, config, records, master, policy_gen).await
+        let auth = Self::assemble(tables, config, records, master, policy_gen).await?;
+        let idp_dir = Arc::clone(&auth.idp_directory);
+        auth.run_state_blocking("SCIM lookup index backfill worker failed", move || {
+            idp_dir.ensure_scim_lookup_index_ready_if_present()
+        })
+        .await?;
+        Ok(auth)
     }
 
     /// Stateless-gateway verifier boot: never writes `_gamja.auth.sessions` (no master/counter
@@ -135,6 +144,7 @@ impl Authority {
         ));
         let last_security_sync_ms = Arc::new(AtomicU64::new(model::time::now_ms()));
         let local_revocation_epoch = Arc::new(AtomicU64::new(0));
+        let local_authz_epochs = authz_store.local_epochs_handle();
         let trusted_local_issuers = Arc::new(RwLock::new(BTreeSet::new()));
         let issuer_ext = initial_external_auth.clone();
         let issuer_idp_oidc = Arc::clone(&idp_oidc);
@@ -154,6 +164,7 @@ impl Authority {
                 last_security_sync_ms.clone(),
                 local_revocation_epoch.clone(),
             )
+            .with_authz_epochs(local_authz_epochs.clone())
             .with_issuer_check(Arc::new(move |issuer| {
                 let norm = issuer.trim_end_matches('/');
                 if matches!(norm, "" | "local" | "scim://directory" | "sts") {
@@ -182,6 +193,7 @@ impl Authority {
             })),
         );
         let this = Arc::new(Self {
+            tables,
             records,
             idp_oidc,
             idp_directory,
@@ -210,20 +222,18 @@ impl Authority {
             sts_cache: sts::StsSessionCache::new(max_credentials),
             scim_cache: scim::ScimDirectoryCache::new(),
             local_revocation_epoch,
-            local_authz_epoch: AtomicU64::new(0),
+            applied_revocation_epoch: AtomicU64::new(0),
+            local_authz_epochs,
+            applied_authz_epochs: authz::store::AuthzEpochTracker::new(),
             closing: AtomicBool::new(false),
         });
-        let cur_authz_epoch = this.authz_store.epoch()?;
-        this.local_authz_epoch
-            .store(cur_authz_epoch, Ordering::Release);
+        let (cur_policy_epoch, cur_resource_epoch) = this.authz_store.epoch_pair()?;
+        this.local_authz_epochs
+            .observe_pair(cur_policy_epoch, cur_resource_epoch);
+        this.applied_authz_epochs
+            .observe_pair(cur_policy_epoch, cur_resource_epoch);
         this.authz_store.verify_no_legacy_rbac_keys()?;
-        if let Some(raw) = this
-            .load(revocation::AUTH_REVOCATION_EPOCH_KEY.into(), 8)
-            .await?
-        {
-            let epoch = revocation::decode_epoch(&raw)?;
-            this.local_revocation_epoch.store(epoch, Ordering::Release);
-        }
+        this.hydrate_boot_revocation_state().await?;
         if !seed_workload_oidc.is_empty() {
             let store = Arc::clone(&this.idp_oidc);
             let allow_http = this.config.network.allow_insecure_loopback;
@@ -456,15 +466,6 @@ impl Authority {
         self.check_read_allowed(principal, owner)
     }
 
-    /// Register a trusted local issuer (such as `gamja-id`'s OIDC 1.0 IdP issuer URL)
-    /// so `Authorizer` Stage 1 always recognizes tokens issued by it.
-    pub fn register_local_issuer(&self, issuer: &str) {
-        let norm = issuer.trim().trim_end_matches('/');
-        if !norm.is_empty() {
-            self.trusted_local_issuers.write().insert(norm.to_owned());
-        }
-    }
-
     /// Read all federated Workload OIDC issuers from canonical `_gamja.idp.oidc`.
     pub async fn list_workload_oidc_issuers(
         &self,
@@ -501,14 +502,30 @@ impl Authority {
         self.last_security_sync_ms.load(Ordering::Acquire)
     }
 
-    /// Poll `authz/v1/epoch` and invalidate compiled `EffectiveSet` cache if changed.
+    /// Record a completed composite security-sync pass (quarantine + revocation epoch + authz epoch).
+    pub fn record_security_sync_at(&self, now_ms: u64) {
+        self.authorizer.record_security_sync_at(now_ms);
+    }
+
+    /// Poll `authz/v1/epoch` and invalidate compiled `EffectiveSet` and signing-session caches
+    /// whenever the committed authz generation has advanced past the last applied cache
+    /// invalidation boundary (even if live authorization or local CAS commits already observed
+    /// the newer committed epoch).
+    ///
+    /// Note: does NOT advance `Authorizer::last_security_sync_ms`; composite security sync
+    /// records sync freshness only when quarantine, revocation epoch, and authz epoch all succeed.
     pub fn sync_authz_epoch(&self) -> Result<bool> {
-        let remote = self.authz_store.epoch()?;
-        self.authorizer.record_security_sync();
-        let prev = self.local_authz_epoch.swap(remote, Ordering::AcqRel);
-        if remote > prev {
+        let (remote_policy, remote_resource) = self.authz_store.epoch_pair()?;
+        self.local_authz_epochs
+            .observe_pair(remote_policy, remote_resource);
+        let (committed_policy, committed_resource) = self.local_authz_epochs.load_pair();
+        let (applied_policy, applied_resource) = self.applied_authz_epochs.load_pair();
+        if committed_policy > applied_policy || committed_resource > applied_resource {
             self.authorizer.invalidate_cache();
             self.sts_cache.invalidate_all();
+            let _ = self
+                .applied_authz_epochs
+                .observe_pair(committed_policy, committed_resource);
             return Ok(true);
         }
         Ok(false)
@@ -542,26 +559,6 @@ impl Authority {
             return Err(contracts::QuarantineSet::denied_error());
         }
         Ok(())
-    }
-
-    /// Enforce read inspection policy when a principal is quarantined.
-    pub fn check_read_allowed(&self, principal_id: &str, subject: Option<&str>) -> Result<()> {
-        if self.quarantine.block_reads()
-            && (self.quarantine.is_quarantined(principal_id)
-                || subject.is_some_and(|s| self.quarantine.is_quarantined(s)))
-        {
-            return Err(contracts::QuarantineSet::denied_error());
-        }
-        Ok(())
-    }
-
-    /// Enforce wait-free quarantine on a SigV4-authenticated S3/service action.
-    pub fn check_sigv4_allowed(&self, principal_id: &str, action: &str) -> Result<()> {
-        if contracts::iam_actions::is_read_only_s3_action(action) {
-            self.check_read_allowed(principal_id, None)
-        } else {
-            self.check_write_allowed(principal_id, None)
-        }
     }
 
     pub async fn status(&self) -> Result<Status> {

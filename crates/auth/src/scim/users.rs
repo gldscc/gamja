@@ -103,7 +103,7 @@ impl Authority {
         let record = input_to_user_record(id.to_owned(), input, crate::now()?)?;
         let store = Arc::clone(&self.idp_directory);
         let to_store = record.clone();
-        tokio::task::spawn_blocking(move || store.update_user(&to_store, rev.as_deref()))
+        tokio::task::spawn_blocking(move || store.update_user(&to_store, &rev))
             .await
             .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
         self.invalidate_scim_cache();
@@ -208,7 +208,7 @@ impl Authority {
         record.updated_at = crate::now()?;
         let store = Arc::clone(&self.idp_directory);
         let to_store = record.clone();
-        tokio::task::spawn_blocking(move || store.update_user(&to_store, rev.as_deref()))
+        tokio::task::spawn_blocking(move || store.update_user(&to_store, &rev))
             .await
             .map_err(|_| Error::ResourceExhausted("idp directory worker failed".into()))??;
         self.invalidate_scim_cache();
@@ -223,7 +223,7 @@ impl Authority {
         let store = Arc::clone(&self.idp_directory);
         let user = tokio::task::spawn_blocking(move || {
             let (user, rev) = store.get_user(&id_owned)?.ok_or(Error::NotFound)?;
-            store.delete_user(&id_owned, rev.as_deref())?;
+            store.delete_user(&id_owned, &rev)?;
             Ok::<_, Error>(user)
         })
         .await
@@ -276,6 +276,7 @@ fn input_to_user_record(
         active: input.active,
         groups,
         roles,
+        revocation_gen: 0,
         updated_at,
     })
 }
@@ -379,6 +380,7 @@ mod tests {
             active: true,
             groups: groups.iter().map(|g| (*g).into()).collect(),
             roles: vec!["reader".into()],
+            revocation_gen: 0,
             updated_at: 0,
         }
     }

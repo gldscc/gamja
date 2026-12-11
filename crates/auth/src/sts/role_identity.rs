@@ -65,7 +65,7 @@ impl Issued {
             .ok_or_else(|| Error::Corruption("missing STS principal identity".into()))
     }
 
-    pub(super) fn normalize_loaded_role(&mut self) -> Result<bool> {
+    pub(crate) fn normalize_loaded_role(&mut self) -> Result<bool> {
         let missing_principal = self.principal_id.is_none();
         if missing_principal {
             // Historical sessions were issued with the original role spelling

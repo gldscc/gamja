@@ -17,11 +17,11 @@ use std::sync::Arc;
 const DENY_ALL_POLICY_JSON: &str =
     r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#;
 
-struct ResolvedStaticKey {
-    record: StaticKeyRecord,
-    inline_policy_json: Option<String>,
-    session_policy_json: Option<String>,
-    authz_principal: Principal,
+pub(crate) struct ResolvedStaticKey {
+    pub(crate) record: StaticKeyRecord,
+    pub(crate) inline_policy_json: Option<String>,
+    pub(crate) session_policy_json: Option<String>,
+    pub(crate) authz_principal: Principal,
 }
 
 impl Authority {
@@ -58,32 +58,38 @@ impl Authority {
         };
 
         let is_local = resolved.record.owner_identity.provider == IdentityProvider::Local;
-        if !is_local
-            && self
+        let mut user_revocation_gen = None;
+        if !is_local {
+            if self.is_ambiguous_local_idp_identity(&resolved.record.owner_identity) {
+                self.sts_cache.invalidate_access(access);
+                return Ok(None);
+            }
+            let enrichment = self
                 .scim_enrichment(&resolved.record.owner_identity)
-                .await?
-                .is_some_and(|s| !s.active)
-        {
-            self.sts_cache.invalidate_access(access);
-            return Ok(None);
+                .await?;
+            if enrichment.as_ref().is_some_and(|s| !s.active) {
+                self.sts_cache.invalidate_access(access);
+                return Ok(None);
+            }
+            user_revocation_gen = Some(enrichment.map_or(0, |s| s.revocation_gen));
         }
 
         Ok(Some(self.cache_static_key_session(
             access,
             resolved,
             cache_epoch,
+            user_revocation_gen,
         )))
     }
 
-    fn cache_static_key_session(
+    pub(crate) fn build_cached_static_key_session(
         &self,
-        access: &str,
         resolved: ResolvedStaticKey,
-        cache_epoch: u64,
-    ) -> SigningSession {
+        user_revocation_gen: Option<u64>,
+    ) -> Arc<CachedSigningSession> {
         let record = &resolved.record;
         let secret = self.derive_static_key_secret(&record.access_key, &record.secret_salt);
-        let cached = Arc::new(CachedSigningSession::from_static_key(
+        Arc::new(CachedSigningSession::from_static_key(
             CachedStaticKeyInput {
                 access_key: record.access_key.clone(),
                 secret_key: contracts::SecretString::new(secret.as_str().to_owned()),
@@ -94,15 +100,26 @@ impl Authority {
                 inline_policy_json: resolved.inline_policy_json,
                 session_policy_json: resolved.session_policy_json,
                 authz_principal: Some(resolved.authz_principal),
+                user_revocation_gen,
             },
-        ));
+        ))
+    }
+
+    fn cache_static_key_session(
+        &self,
+        access: &str,
+        resolved: ResolvedStaticKey,
+        cache_epoch: u64,
+        user_revocation_gen: Option<u64>,
+    ) -> SigningSession {
+        let cached = self.build_cached_static_key_session(resolved, user_revocation_gen);
         self.sts_cache
             .insert_if_epoch(access, Arc::clone(&cached), cache_epoch);
         self.signing_session_from_cached(&cached)
     }
 }
 
-fn load_static_key_bundle(
+pub(crate) fn load_static_key_bundle(
     store: &AuthTable,
     authz_store: &AuthzStore,
     storage_key: &str,

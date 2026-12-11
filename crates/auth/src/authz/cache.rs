@@ -15,7 +15,8 @@ const CACHE_ENTRY_OVERHEAD_BYTES: usize = 512;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct EffectiveCacheKey {
     pub principal_or_role_id: String,
-    pub authz_epoch: u64,
+    pub policy_epoch: u64,
+    pub resource_epoch: u64,
     pub session_doc_digest: [u8; 32],
     pub resource_bucket: Option<String>,
 }
@@ -207,7 +208,8 @@ mod tests {
     fn key(id: &str) -> EffectiveCacheKey {
         EffectiveCacheKey {
             principal_or_role_id: id.to_owned(),
-            authz_epoch: 1,
+            policy_epoch: 1,
+            resource_epoch: 0,
             session_doc_digest: [0; 32],
             resource_bucket: None,
         }

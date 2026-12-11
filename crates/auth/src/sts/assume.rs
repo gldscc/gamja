@@ -5,7 +5,7 @@ use super::{
     trust,
 };
 use crate::{
-    Authority,
+    Authority, VerificationFreshness,
     authz::RoleRecord,
     identity::{Identity, IdentityProvider},
     sigv4::{SigV4PresignedRequest, SigV4Request, SigV4Verifier},
@@ -102,6 +102,7 @@ impl Authority {
             allowed_services,
             max_clock_skew_secs,
             now_secs,
+            VerificationFreshness::CachedDataPlane,
         )
         .await
     }
@@ -123,7 +124,12 @@ impl Authority {
             .map_err(SigV4SessionError::SigV4)?;
         let access_key = validated.access_key().to_owned();
         let session = self
-            .load_and_check_sigv4_session(&access_key, validated.session_token(), now_secs)
+            .load_and_check_sigv4_session(
+                &access_key,
+                validated.session_token(),
+                now_secs,
+                VerificationFreshness::CachedDataPlane,
+            )
             .await?;
         validated
             .verify_signature(session.credential.secret_key.expose_secret())
@@ -223,6 +229,7 @@ impl Authority {
                 session_policy_json: validated.policy_json.map(str::to_owned),
                 chain_depth: 0,
                 revocation_epoch: None,
+                user_revocation_gen: None,
                 email_verified: None,
             })
             .await?;
@@ -333,7 +340,6 @@ impl Authority {
         next_identity.transitive_tag_keys = merged.transitive;
         next_identity.source_identity = final_source_identity;
         next_identity.validate()?;
-
         let expires = now_secs
             .checked_add(effective_duration)
             .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?;
@@ -351,6 +357,7 @@ impl Authority {
                 session_policy_json: validated.policy_json.map(str::to_owned),
                 chain_depth: next_depth,
                 revocation_epoch: None,
+                user_revocation_gen: caller.payload.user_revocation_gen,
                 email_verified: caller.email_verified(),
             })
             .await?;
@@ -387,13 +394,14 @@ impl Authority {
         })
     }
 
-    async fn verify_sigv4_session_detailed_inner(
+    pub(crate) async fn verify_sigv4_session_detailed_inner(
         &self,
         request: SigV4Request<'_>,
         region: &str,
         allowed_services: &[&str],
         max_clock_skew_secs: u64,
         now_secs: u64,
+        freshness: VerificationFreshness,
     ) -> std::result::Result<(String, SigningSession), SigV4SessionError> {
         let verifier = SigV4Verifier::new(region, allowed_services, max_clock_skew_secs);
         let validated = verifier
@@ -405,7 +413,7 @@ impl Authority {
         )?;
         let access_key = validated.access_key().to_owned();
         let session = self
-            .load_and_check_sigv4_session(&access_key, supplied_token, now_secs)
+            .load_and_check_sigv4_session(&access_key, supplied_token, now_secs, freshness)
             .await?;
         validated
             .verify_signature(session.credential.secret_key.expose_secret())
@@ -418,9 +426,10 @@ impl Authority {
         access_key: &str,
         supplied_token: Option<&str>,
         now_secs: u64,
+        freshness: VerificationFreshness,
     ) -> std::result::Result<SigningSession, SigV4SessionError> {
         let session = self
-            .signing_session_inner(access_key)
+            .signing_session_inner_with_freshness(access_key, freshness)
             .await
             .map_err(SigV4SessionError::Backend)?
             .ok_or(SigV4SessionError::UnknownAccessKey)?;
@@ -452,6 +461,7 @@ impl Authority {
             allowed_services,
             STS_SIGV4_CLOCK_SKEW_SECS,
             now_secs,
+            VerificationFreshness::CachedDataPlane,
         )
         .await
         .map_err(Error::from)
@@ -1107,7 +1117,7 @@ mod tests {
             secret_key: contracts::SecretString::new(ssk), session_token: None, expires_at: None, principal: format!("static:{sak}"),
             payload: Arc::new(crate::sts::SigningSessionPayload {
                 inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#.into()),
-                session_policy_json: None, identity: None, authz_principal: None, chain_depth: 0, role_arn: String::new(),
+                session_policy_json: None, identity: None, authz_principal: None, user_revocation_gen: None, chain_depth: 0, role_arn: String::new(),
                 wire_caller_arn: None, account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None,
             }),
             cached_at: Instant::now(),

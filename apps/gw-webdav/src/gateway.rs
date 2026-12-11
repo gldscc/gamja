@@ -15,7 +15,7 @@ use gateway_kit::{
         ClusterTlsSlot, HttpServerConfig, PeerRole, forwarded::request_edge_transport,
         serve_api_http,
     },
-    open_gateway_authority, remaining_drain, start_gateway_metrics,
+    open_readonly_gateway_authority, remaining_drain, start_gateway_metrics,
 };
 use model::{DatasetId, Error, Result};
 use std::{
@@ -84,10 +84,10 @@ impl WebdavGatewayNode {
         auth_cfg.ports.webdav = Some(Arc::clone(&dav_gateway) as _);
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (authority, sync_tracker) = open_gateway_authority(
+        let (authority, sync_tracker) = open_readonly_gateway_authority(
             &pool,
             config.authz.security_max_staleness_secs,
-            |auth_tables| async move { auth::Authority::open_readonly(auth_tables, auth_cfg).await },
+            auth_cfg,
         )
         .await?;
         let role_gateway = Arc::new(WebdavRoleGateway::new(

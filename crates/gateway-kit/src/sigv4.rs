@@ -1,19 +1,21 @@
 //! Unified stateless-gateway AWS SigV4 + IAM `Authorizer` + fail-closed staleness &
 //! quarantine SSOT (`gw-table`, `gw-sqs`, `gw-rdb` `:8086`, `gw-s3`).
 
+mod helpers;
+pub use helpers::{eval_authorizer_in_place, is_session_quarantined, verify_session_token};
+
 use crate::security::SecuritySyncTracker;
+pub use auth::VerificationFreshness;
 use auth::{
-    authz::{Authorizer, AuthzRequest, LazyResourceContext, LazyTagLoader},
+    authz::LazyResourceContext,
     http::front_door::FrontDoorTransport,
     sigv4::{SigV4Error, SigV4Request},
-    sts::{SigV4SessionError, SigningSession},
+    sts::SigningSession,
 };
-use contracts::{
-    QuarantineSet,
-    authz::{ContextNeeds, Decision, DenyReason, Principal},
-};
+use contracts::authz::{ContextNeeds, Principal};
+use helpers::{check_session_quarantine, map_session_err, run_authorizer_blocking};
 use http::HeaderMap;
-use model::{crypto::ct_eq, time::now_ms};
+use model::time::now_ms;
 use std::{net::IpAddr, sync::Arc};
 
 /// Typed failure returned by [`GatewaySigV4Authorizer`] so each protocol gateway maps exact
@@ -220,16 +222,36 @@ impl GatewaySigV4Authorizer {
             (input, &[]),
             (None, None),
             None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
+            VerificationFreshness::CachedDataPlane,
         )
         .await
     }
 
-    /// Verify SigV4 request signature, session token, expiry, staleness, and quarantine at `now_secs`.
+    /// Verify SigV4 request signature, session token, expiry, staleness, and quarantine at `now_secs`
+    /// on the steady-state cached Data-Plane path.
     pub async fn verify_session_at(
         &self,
         request: SigV4Request<'_>,
         quarantine_mode: QuarantineMode,
         now_secs: u64,
+    ) -> Result<VerifiedSigV4Session, GatewaySigV4Error> {
+        self.verify_session_at_with_freshness(
+            request,
+            quarantine_mode,
+            now_secs,
+            VerificationFreshness::CachedDataPlane,
+        )
+        .await
+    }
+
+    /// Verify SigV4 request signature, session token, expiry, staleness, and quarantine at `now_secs`
+    /// honoring `freshness` (`CachedDataPlane` vs `LiveControlPlane`).
+    pub async fn verify_session_at_with_freshness(
+        &self,
+        request: SigV4Request<'_>,
+        quarantine_mode: QuarantineMode,
+        now_secs: u64,
+        freshness: VerificationFreshness,
     ) -> Result<VerifiedSigV4Session, GatewaySigV4Error> {
         self.check_sync_freshness()?;
         let Some(authority) = &self.authority else {
@@ -246,30 +268,48 @@ impl GatewaySigV4Authorizer {
             return Err(GatewaySigV4Error::NoAuthority);
         };
         let (access_key, session) = authority
-            .verify_sigv4_session_detailed(
+            .verify_sigv4_session_detailed_with_freshness(
                 request,
                 &self.region,
                 self.allowed_services,
                 self.max_clock_skew_secs,
                 now_secs,
+                freshness,
             )
             .await
             .map_err(map_session_err)?;
 
-        let blocked_by_quarantine = match quarantine_mode {
-            QuarantineMode::AlwaysBlock => authority.is_quarantined(&access_key),
-            QuarantineMode::WriteOrConfiguredReads { is_write } => {
-                is_session_quarantined(authority, None, "", &access_key, is_write)
-            }
-        };
-        if blocked_by_quarantine {
-            return Err(GatewaySigV4Error::Quarantined);
-        }
+        check_session_quarantine(
+            authority,
+            &session,
+            &access_key,
+            quarantine_mode,
+            now_secs,
+            freshness,
+        )
+        .await?;
         Ok(VerifiedSigV4Session {
             access_key,
             session,
             authority: Arc::clone(authority),
         })
+    }
+
+    /// Verify SigV4 session and authorize against `input` under the specified `freshness`.
+    pub async fn verify_and_authorize_with_freshness(
+        &self,
+        request: SigV4Request<'_>,
+        quarantine_mode: QuarantineMode,
+        now_secs: u64,
+        input: SigV4AuthzInput,
+        freshness: VerificationFreshness,
+    ) -> Result<VerifiedSigV4Session, GatewaySigV4Error> {
+        let verified = self
+            .verify_session_at_with_freshness(request, quarantine_mode, now_secs, freshness)
+            .await?;
+        self.authorize_session_with_freshness(&verified, input, freshness)
+            .await?;
+        Ok(verified)
     }
 
     /// Re-validate the live signing session behind a gateway-minted bearer token that was
@@ -331,10 +371,28 @@ impl GatewaySigV4Authorizer {
         verified: &VerifiedSigV4Session,
         input: SigV4AuthzInput,
     ) -> Result<(), GatewaySigV4Error> {
-        self.authorize_session_with_loader(
+        self.authorize_session_with_freshness(
             verified,
             input,
+            VerificationFreshness::CachedDataPlane,
+        )
+        .await
+    }
+
+    /// Authorize an already-verified SigV4 session honoring `freshness` (`CachedDataPlane` vs
+    /// `LiveControlPlane`).
+    pub async fn authorize_session_with_freshness(
+        &self,
+        verified: &VerifiedSigV4Session,
+        input: SigV4AuthzInput,
+        freshness: VerificationFreshness,
+    ) -> Result<(), GatewaySigV4Error> {
+        Self::authorize_actions(
+            verified,
+            input,
+            &[],
             None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
+            freshness,
         )
         .await
     }
@@ -350,7 +408,14 @@ impl GatewaySigV4Authorizer {
     where
         F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
     {
-        Self::authorize_actions(verified, input, &[], tag_loader).await
+        Self::authorize_actions(
+            verified,
+            input,
+            &[],
+            tag_loader,
+            VerificationFreshness::CachedDataPlane,
+        )
+        .await
     }
 
     /// Authorize an already-verified SigV4 session for a request that any of several
@@ -370,6 +435,7 @@ impl GatewaySigV4Authorizer {
             input,
             equivalent_actions,
             None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
+            VerificationFreshness::CachedDataPlane,
         )
         .await
     }
@@ -379,6 +445,7 @@ impl GatewaySigV4Authorizer {
         input: SigV4AuthzInput,
         equivalent_actions: &'static [&'static str],
         tag_loader: Option<F>,
+        freshness: VerificationFreshness,
     ) -> Result<(), GatewaySigV4Error>
     where
         F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
@@ -393,6 +460,7 @@ impl GatewaySigV4Authorizer {
                 (input, equivalent_actions),
                 (inline, sess_pol),
                 tag_loader,
+                freshness,
             )
             .await
         } else {
@@ -432,120 +500,8 @@ impl GatewaySigV4Authorizer {
             (input, &[]),
             (None, None),
             None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
+            VerificationFreshness::CachedDataPlane,
         )
         .await
-    }
-}
-
-/// Constant-time check matching an expected optional session token against a supplied header value.
-pub fn verify_session_token(expected: Option<&str>, supplied: Option<&str>) -> bool {
-    match (expected, supplied) {
-        (Some(exp), Some(sup)) => ct_eq(exp.as_bytes(), sup.as_bytes()),
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-/// Shared fail-closed quarantine check across both `auth::Authority` and an optional local
-/// `QuarantineSet` (used by `gw-s3`, `gw-table`, `gw-sqs`, `gw-rdb`).
-pub fn is_session_quarantined(
-    authority: &auth::Authority,
-    local_quarantine: Option<&QuarantineSet>,
-    principal: &str,
-    access_key: &str,
-    is_write: bool,
-) -> bool {
-    let check_local = local_quarantine.is_some_and(|q| is_write || q.block_reads());
-    let check_auth = is_write || authority.quarantine_blocks_reads();
-    if check_local
-        && let Some(q) = local_quarantine
-        && ((!principal.is_empty() && q.is_quarantined(principal))
-            || (!access_key.is_empty() && q.is_quarantined(access_key)))
-    {
-        return true;
-    }
-    check_auth
-        && ((!principal.is_empty() && authority.is_quarantined(principal))
-            || (!access_key.is_empty() && authority.is_quarantined(access_key)))
-}
-
-/// Run a synchronous `Authorizer` closure safely inside either a multi-threaded Tokio runtime
-/// (`block_in_place`) or a non-multi-threaded context (used by `gw-s3` credential provider).
-pub fn eval_authorizer_in_place<R>(run: impl FnOnce() -> R) -> R {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(run)
-        }
-        _ => run(),
-    }
-}
-
-async fn run_authorizer_blocking<F>(
-    authorizer: Arc<Authorizer>,
-    principal: Principal,
-    (input, equivalent_actions): (SigV4AuthzInput, &'static [&'static str]),
-    policies: (Option<String>, Option<String>),
-    tag_loader: Option<F>,
-) -> Result<(), GatewaySigV4Error>
-where
-    F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
-{
-    let deny_message = input.deny_message;
-    let decision = tokio::task::spawn_blocking(move || {
-        let mut decision = Decision::Deny(DenyReason::ImplicitDeny);
-        let candidates =
-            std::iter::once(input.action.as_str()).chain(equivalent_actions.iter().copied());
-        for action in candidates {
-            let mut req = AuthzRequest::new(action, &input.resource_arn);
-            req.source_ip = input.transport.source_ip;
-            req.source_arn = input.source_arn.as_deref();
-            req.source_account = input.source_account.as_deref();
-            req.secure_transport = input.transport.secure_transport;
-            req.passed_to_service = input.passed_to_service.as_deref();
-            req.inline_policy_json = policies.0.as_deref();
-            req.session_policy_json = policies.1.as_deref();
-            req.resource_policy_json = input.resource_policy_json.as_deref();
-            req.resource_policy_namespace = input.resource_policy_namespace.as_deref();
-            if let Some(loader) = tag_loader.as_ref() {
-                req.tag_loader = Some(loader as LazyTagLoader<'_>);
-            }
-            match authorizer.authorize(&principal, &req)? {
-                Decision::Allow => decision = Decision::Allow,
-                // Candidate-specific "not granted" outcomes leave sibling candidates in play.
-                Decision::Deny(
-                    DenyReason::ImplicitDeny
-                    | DenyReason::AuthoringBoundary
-                    | DenyReason::PermissionBoundary
-                    | DenyReason::SessionPolicy,
-                ) => {}
-                // Explicit deny and principal-wide denials are terminal for every candidate.
-                denied @ Decision::Deny(
-                    DenyReason::ExplicitDeny
-                    | DenyReason::Credential
-                    | DenyReason::Quarantine
-                    | DenyReason::Staleness,
-                ) => return Ok(denied),
-            }
-        }
-        Ok::<_, model::Error>(decision)
-    })
-    .await
-    .map_err(|_| GatewaySigV4Error::AccessDenied("authorization worker failed".to_owned()))?
-    .map_err(|e| GatewaySigV4Error::AccessDenied(e.to_string()))?;
-
-    if !decision.is_allow() {
-        return Err(GatewaySigV4Error::AccessDenied(deny_message.to_owned()));
-    }
-    Ok(())
-}
-
-fn map_session_err(err: SigV4SessionError) -> GatewaySigV4Error {
-    match err {
-        SigV4SessionError::SigV4(e) => GatewaySigV4Error::SigV4(e),
-        SigV4SessionError::InvalidHeader(msg) => GatewaySigV4Error::InvalidHeader(msg),
-        SigV4SessionError::UnknownAccessKey => GatewaySigV4Error::UnknownAccessKey,
-        SigV4SessionError::Expired => GatewaySigV4Error::TokenExpired,
-        SigV4SessionError::InvalidSecurityToken => GatewaySigV4Error::InvalidSecurityToken,
-        SigV4SessionError::Backend(e) => GatewaySigV4Error::Backend(e.to_string()),
     }
 }

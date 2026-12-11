@@ -398,6 +398,40 @@ async fn scim_deactivation_and_deletion_immediately_revoke_cached_sts_and_servic
         .await
         .unwrap();
     assert_eq!(put_resp.status, 200);
+    // Reactivation restores the service account but never a previous STS generation.
+    assert!(
+        auth.signing_session(&alice_sts.credentials.access_key_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        auth.lookup(&alice_sts.credentials.access_key_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !auth
+            .authorize(
+                &alice_sts.credentials.access_key_id,
+                Some(&alice_sts.credentials.session_token),
+                s3_actions::GET_OBJECT,
+                "arn:aws:s3:::team-a/doc.txt",
+            )
+            .await
+            .unwrap()
+    );
+    let alice_sts = auth
+        .issue_user_sts(IssueUserStsRequest {
+            cookie: &alice_cookie,
+            csrf: &alice_csrf,
+            duration_seconds: 1800,
+            scope: UserStsScope::S3,
+            role_session_name: Some("alice-cli-put"),
+        })
+        .await
+        .unwrap();
     assert_sts_and_sa_active(
         &auth,
         &alice_sts.credentials.access_key_id,
@@ -421,6 +455,40 @@ async fn scim_deactivation_and_deletion_immediately_revoke_cached_sts_and_servic
 
     // 3. Re-activate alice, re-warm cache, then DELETE alice via SCIM -> immediate permanent revocation.
     auth.set_scim_user_active(admin_cookie, admin_csrf, &alice_scim_id, true)
+        .await
+        .unwrap();
+    // Reactivation restores the service account but never a previous STS generation.
+    assert!(
+        auth.signing_session(&alice_sts.credentials.access_key_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        auth.lookup(&alice_sts.credentials.access_key_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !auth
+            .authorize(
+                &alice_sts.credentials.access_key_id,
+                Some(&alice_sts.credentials.session_token),
+                s3_actions::GET_OBJECT,
+                "arn:aws:s3:::team-a/doc.txt",
+            )
+            .await
+            .unwrap()
+    );
+    let alice_sts = auth
+        .issue_user_sts(IssueUserStsRequest {
+            cookie: &alice_cookie,
+            csrf: &alice_csrf,
+            duration_seconds: 1800,
+            scope: UserStsScope::S3,
+            role_session_name: Some("alice-cli-reactivate"),
+        })
         .await
         .unwrap();
     assert_sts_and_sa_active(

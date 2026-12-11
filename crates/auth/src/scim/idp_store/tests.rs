@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::test_support::CountingMemTable;
+use contracts::table::TablePort;
 use std::sync::{Arc, atomic::Ordering};
 
 fn user(id: &str, name: &str) -> ScimUserRecord {
@@ -14,6 +15,7 @@ fn user(id: &str, name: &str) -> ScimUserRecord {
         active: true,
         groups: Vec::new(),
         roles: Vec::new(),
+        revocation_gen: 0,
         updated_at: 1,
     }
 }
@@ -123,7 +125,7 @@ fn paginated_create_retains_duplicate_precedence_and_exact_quota() {
         let u = user(&id, &format!("user-{id}"));
         let g = group(&id, &format!("group-{id}"));
         store
-            .put_user_row(&IdpUserRow::from_scim(&u, None), Some(absent_condition()))
+            .put_user_row(&IdpUserRow::from_scim(&u, None).unwrap(), None)
             .unwrap();
         store
             .put_group_row(
@@ -302,4 +304,60 @@ async fn http_creates_query_each_directory_only_once_and_preserve_outcomes() {
 
     assert_eq!(auth.idp_directory.list_users(4096).unwrap().len(), 2);
     assert_eq!(auth.idp_directory.list_groups(512).unwrap().len(), 2);
+}
+
+#[test]
+fn user_update_rejects_a_stale_exact_payload_and_preserves_suspension_generation() {
+    let (table, store) = fixture();
+    let id = "shared-user";
+    store
+        .create_user("shared-user", 10, || Ok(user(id, "shared-user")))
+        .unwrap();
+    let (mut stale, stale_payload) = store.get_user(id).unwrap().unwrap();
+
+    // Simulate the other directory writer committing a version without a SCIM rev.
+    let tid = store.table_id().unwrap();
+    let pk = format!("USER#{SCIM_TENANT}#{id}");
+    let mut item = store.get_item(tid, &pk, SK_META).unwrap().unwrap();
+    let mut row: IdpUserRow = decode_payload(&item).unwrap();
+    row.status = "suspended".into();
+    row.updated_at_ms += 1;
+    row.revocation_gen = next_user_revocation_gen(row.revocation_gen, true, false).unwrap();
+    item.insert(
+        "payload".into(),
+        AttributeValue::S(serde_json::to_string(&row).unwrap()),
+    );
+    table
+        .put_item(&PutItemReq {
+            table_id: tid,
+            item,
+            condition: Some(user_row_condition(Some(&stale_payload))),
+            return_values: ReturnValues::None,
+        })
+        .unwrap();
+
+    stale.display_name = Some("stale edit".into());
+    assert!(matches!(
+        store.update_user(&stale, &stale_payload),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.delete_user(id, &stale_payload),
+        Err(Error::Conflict(_))
+    ));
+    let (mut current, current_payload) = store.get_user(id).unwrap().unwrap();
+    assert!(!current.active);
+    assert_eq!(current.revocation_gen, 1);
+    assert_eq!(current.display_name, None);
+
+    current.active = true;
+    store.update_user(&current, &current_payload).unwrap();
+    let (mut current, current_payload) = store.get_user(id).unwrap().unwrap();
+    assert!(current.active);
+    assert_eq!(current.revocation_gen, 1);
+    current.active = false;
+    store.update_user(&current, &current_payload).unwrap();
+    let (current, _) = store.get_user(id).unwrap().unwrap();
+    assert!(!current.active);
+    assert_eq!(current.revocation_gen, 2);
 }

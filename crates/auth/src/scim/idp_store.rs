@@ -12,8 +12,22 @@
 //! `QueryReq`s (`gsi_kind` for users/groups and base PK `SCIM_TOKEN` for tokens).
 
 #[cfg(any(feature = "scim-admin", test))]
-use super::types::{ScimGroupMember, ScimGroupRecord};
-use super::types::{ScimTokenRecord, ScimUserRecord};
+mod creation;
+mod rows;
+mod users;
+
+#[cfg(any(feature = "scim-admin", test))]
+use self::rows::{IdpGroupRow, IdpUserRow};
+use self::rows::{absent_condition, decode_payload, extract_rev, rev_condition};
+pub use self::rows::{
+    append_scim_lookup_actions, ensure_scim_lookup_index_ready, next_user_revocation_gen,
+    scim_lookup_pks_for, user_row_condition,
+};
+#[cfg(any(feature = "scim-admin", test))]
+use super::types::ScimGroupRecord;
+use super::types::ScimTokenRecord;
+#[cfg(test)]
+use super::types::ScimUserRecord;
 #[cfg(any(feature = "scim-admin", test))]
 use contracts::table::DeleteItemReq;
 use contracts::table::{
@@ -22,181 +36,29 @@ use contracts::table::{
     TableKey, platform_specs::idp_directory_spec,
 };
 use model::{ChunkId, Error, Result};
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::OnceLock};
-
-#[cfg(any(feature = "scim-admin", test))]
-mod creation;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 const SCIM_TENANT: &str = "root";
 const SK_META: &str = "META";
 const PK_SCIM_TOKEN: &str = "SCIM_TOKEN";
+const PK_SCIM_LOOKUP_EXT: &str = "SCIM_LOOKUP#EXT#";
+const PK_SCIM_LOOKUP_UNAME: &str = "SCIM_LOOKUP#UNAME#";
+const PK_SCIM_LOOKUP_EMAIL: &str = "SCIM_LOOKUP#EMAIL#";
 const GSI_KIND: &str = "gsi_kind";
 const KIND_USER: &str = "USER";
 #[cfg(any(feature = "scim-admin", test))]
 const KIND_GROUP: &str = "GROUP";
 
-fn default_tenant() -> String {
-    SCIM_TENANT.to_owned()
-}
-
-fn default_status() -> String {
-    "active".to_owned()
-}
-
-/// Wire-compatible projection of `id_vault::idp::types::UserRecord` that preserves IdP-only
-/// fields (password hash, TOTP, passkeys, principal tags) across SCIM mutations.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct IdpUserRow {
-    #[serde(default = "default_tenant")]
-    tenant: String,
-    user_id: String,
-    #[serde(default)]
-    email: String,
-    #[serde(default)]
-    email_verified: bool,
-    #[serde(default)]
-    email_verified_at_ms: Option<u64>,
-    #[serde(default = "default_status")]
-    status: String,
-    #[serde(default)]
-    created_at_ms: u64,
-    #[serde(default)]
-    updated_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    external_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    user_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    scim_groups: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    scim_roles: Vec<String>,
-    #[serde(flatten)]
-    extra: BTreeMap<String, serde_json::Value>,
-}
-
-impl IdpUserRow {
-    fn from_scim(user: &ScimUserRecord, existing: Option<Self>) -> Self {
-        let updated_at_ms = user.updated_at.saturating_mul(1_000);
-        let status = if user.active { "active" } else { "suspended" }.to_owned();
-        let email = user.email.clone().unwrap_or_default();
-        match existing {
-            Some(mut prev) => {
-                prev.user_id = user.id.clone();
-                prev.email = email;
-                prev.status = status;
-                prev.updated_at_ms = updated_at_ms;
-                prev.external_id = user.external_id.clone();
-                prev.user_name = Some(user.user_name.clone());
-                prev.display_name = user.display_name.clone();
-                prev.scim_groups = user.groups.clone();
-                prev.scim_roles = user.roles.clone();
-                prev
-            }
-            None => Self {
-                tenant: SCIM_TENANT.to_owned(),
-                user_id: user.id.clone(),
-                email,
-                email_verified: false,
-                email_verified_at_ms: None,
-                status,
-                created_at_ms: updated_at_ms,
-                updated_at_ms,
-                external_id: user.external_id.clone(),
-                user_name: Some(user.user_name.clone()),
-                display_name: user.display_name.clone(),
-                scim_groups: user.groups.clone(),
-                scim_roles: user.roles.clone(),
-                extra: BTreeMap::new(),
-            },
-        }
-    }
-
-    fn into_scim(self) -> ScimUserRecord {
-        let email = (!self.email.is_empty()).then_some(self.email);
-        let user_name = self
-            .user_name
-            .filter(|s| !s.is_empty())
-            .or_else(|| email.clone())
-            .unwrap_or_else(|| self.user_id.clone());
-        ScimUserRecord {
-            id: self.user_id,
-            external_id: self.external_id,
-            user_name,
-            display_name: self.display_name,
-            email,
-            active: self.status == "active",
-            groups: self.scim_groups,
-            roles: self.scim_roles,
-            updated_at: self.updated_at_ms / 1_000,
-        }
-    }
-}
-
-/// Wire-compatible projection of `id_vault::idp::types::GroupRecord` preserving IdP `principal_tags`.
-#[cfg(any(feature = "scim-admin", test))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct IdpGroupRow {
-    #[serde(default = "default_tenant")]
-    tenant: String,
-    group_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    group_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    external_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    scim_members: Vec<ScimGroupMember>,
-    #[serde(default)]
-    created_at_ms: u64,
-    #[serde(default)]
-    updated_at_ms: u64,
-    #[serde(flatten)]
-    extra: BTreeMap<String, serde_json::Value>,
-}
-
-#[cfg(any(feature = "scim-admin", test))]
-impl IdpGroupRow {
-    fn from_scim(group: &ScimGroupRecord, existing: Option<Self>) -> Self {
-        let updated_at_ms = group.updated_at.saturating_mul(1_000);
-        match existing {
-            Some(mut prev) => {
-                prev.group_name = group.display_name.clone();
-                prev.group_id = Some(group.id.clone());
-                prev.external_id = group.external_id.clone();
-                prev.scim_members = group.members.clone();
-                prev.updated_at_ms = updated_at_ms;
-                prev
-            }
-            None => Self {
-                tenant: SCIM_TENANT.to_owned(),
-                group_name: group.display_name.clone(),
-                group_id: Some(group.id.clone()),
-                external_id: group.external_id.clone(),
-                scim_members: group.members.clone(),
-                created_at_ms: updated_at_ms,
-                updated_at_ms,
-                extra: BTreeMap::new(),
-            },
-        }
-    }
-
-    fn into_scim(self) -> ScimGroupRecord {
-        let id = self.group_id.unwrap_or_else(|| self.group_name.clone());
-        ScimGroupRecord {
-            id,
-            external_id: self.external_id,
-            display_name: self.group_name,
-            members: self.scim_members,
-            updated_at: self.updated_at_ms.max(self.created_at_ms) / 1_000,
-        }
-    }
-}
-
 pub(crate) struct IdpDirectoryStore {
     tables: PlatformTableClient,
     table_id: OnceLock<TableId>,
+    lookup_index_ready: AtomicBool,
 }
 
 impl IdpDirectoryStore {
@@ -204,87 +66,51 @@ impl IdpDirectoryStore {
         Self {
             tables,
             table_id: OnceLock::new(),
+            lookup_index_ready: AtomicBool::new(false),
         }
     }
 
     fn table_id(&self) -> Result<TableId> {
-        if let Some(&tid) = self.table_id.get() {
-            return Ok(tid);
+        let tid = if let Some(&tid) = self.table_id.get() {
+            tid
+        } else {
+            let tid = self.tables.ensure_table(&idp_directory_spec())?;
+            let _ = self.table_id.set(tid);
+            tid
+        };
+        if !self.lookup_index_ready.load(Ordering::Acquire) {
+            ensure_scim_lookup_index_ready(self.tables.tables().as_ref(), tid)?;
+            self.lookup_index_ready.store(true, Ordering::Release);
         }
-        let tid = self.tables.ensure_table(&idp_directory_spec())?;
-        let _ = self.table_id.set(tid);
         Ok(tid)
+    }
+
+    /// Backfill `SCIM_LOOKUP#*` index rows and commit the completeness marker if
+    /// `_gamja.idp.directory` already exists (called on writable `Authority::new` boot).
+    pub(crate) fn ensure_scim_lookup_index_ready_if_present(&self) -> Result<()> {
+        let Some(tid) = self.resolve_table_id_for_read()? else {
+            return Ok(());
+        };
+        ensure_scim_lookup_index_ready(self.tables.tables().as_ref(), tid)?;
+        self.lookup_index_ready.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn resolve_table_id_for_read(&self) -> Result<Option<TableId>> {
         if let Some(&tid) = self.table_id.get() {
             return Ok(Some(tid));
         }
-        let Some(tid) = self.tables.ensure_or_resolve(&idp_directory_spec())? else {
+        let spec = idp_directory_spec();
+        let resolved = match self.tables.resolve_readonly(&spec.name) {
+            Ok(opt) => opt,
+            Err(Error::InvalidArgument(_)) => self.tables.ensure_or_resolve(&spec)?,
+            Err(err) => return Err(err),
+        };
+        let Some(tid) = resolved else {
             return Ok(None);
         };
         let _ = self.table_id.set(tid);
         Ok(Some(tid))
-    }
-
-    pub(crate) fn get_user(&self, id: &str) -> Result<Option<(ScimUserRecord, Option<Vec<u8>>)>> {
-        let Some((row, rev)) = self.get_row::<IdpUserRow>(KIND_USER, id)? else {
-            return Ok(None);
-        };
-        Ok(Some((row.into_scim(), rev)))
-    }
-
-    pub(crate) fn list_users(&self, max_items: usize) -> Result<Vec<ScimUserRecord>> {
-        self.list_kind(KIND_USER, max_items, IdpUserRow::into_scim)
-    }
-
-    pub(crate) fn update_user(
-        &self,
-        user: &ScimUserRecord,
-        expected_rev: Option<&[u8]>,
-    ) -> Result<()> {
-        let existing = self.get_row(KIND_USER, &user.id)?.map(|(r, _)| r);
-        let row = IdpUserRow::from_scim(user, existing);
-        self.put_user_row(&row, expected_rev.map(rev_condition))
-    }
-
-    #[cfg(any(feature = "scim-admin", test))]
-    pub(crate) fn delete_user(&self, id: &str, expected_rev: Option<&[u8]>) -> Result<()> {
-        let tid = self.table_id()?;
-        let pk = format!("USER#{SCIM_TENANT}#{id}");
-        self.delete_item(tid, &pk, SK_META, expected_rev.map(rev_condition))
-    }
-
-    fn put_user_row(&self, row: &IdpUserRow, condition: Option<ConditionExpr>) -> Result<()> {
-        let tid = self.table_id()?;
-        let payload = serde_json::to_string(row).map_err(Error::backend)?;
-        let rev = ChunkId::from_bytes(payload.as_bytes()).0.to_vec();
-        let pk = format!("USER#{}#{}", row.tenant, row.user_id);
-        let mut item = BTreeMap::from([
-            ("pk".to_owned(), AttributeValue::S(pk)),
-            ("sk".to_owned(), AttributeValue::S(SK_META.to_owned())),
-            (
-                "entity_kind".to_owned(),
-                AttributeValue::S(KIND_USER.to_owned()),
-            ),
-            (
-                "entity_sk".to_owned(),
-                AttributeValue::S(format!("{}#{}", row.tenant, row.user_id)),
-            ),
-            ("payload".to_owned(), AttributeValue::S(payload)),
-            ("rev".to_owned(), AttributeValue::B(rev)),
-        ]);
-        if !row.email.is_empty() {
-            let email_key = match row.email.split_once('@') {
-                Some((local, domain)) => format!("{local}@{}", domain.to_ascii_lowercase()),
-                None => row.email.clone(),
-            };
-            item.insert(
-                "gsi_email_pk".to_owned(),
-                AttributeValue::S(format!("{}#{email_key}", row.tenant)),
-            );
-        }
-        self.put_item(tid, item, condition)
     }
 
     #[cfg(any(feature = "scim-admin", test))]
@@ -429,6 +255,7 @@ impl IdpDirectoryStore {
         self.put_item(tid, item, condition)
     }
 
+    #[cfg(any(feature = "scim-admin", test))]
     fn get_row<R: serde::de::DeserializeOwned>(
         &self,
         kind: &str,
@@ -544,40 +371,5 @@ impl IdpDirectoryStore {
     }
 }
 
-fn decode_payload<T: serde::de::DeserializeOwned>(item: &Item) -> Result<T> {
-    let Some(AttributeValue::S(raw)) = item.get("payload") else {
-        return Err(Error::Corruption(
-            "missing string payload in _gamja.idp.directory".into(),
-        ));
-    };
-    serde_json::from_str(raw)
-        .map_err(|_| Error::Corruption("corrupt JSON payload in _gamja.idp.directory".into()))
-}
-
-fn extract_rev(item: &Item) -> Option<Vec<u8>> {
-    match item.get("rev") {
-        Some(AttributeValue::B(b)) => Some(b.clone()),
-        _ => None,
-    }
-}
-
-fn absent_condition() -> ConditionExpr {
-    ConditionExpr {
-        expression: "attribute_not_exists(pk)".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: BTreeMap::new(),
-    }
-}
-
-fn rev_condition(rev: &[u8]) -> ConditionExpr {
-    ConditionExpr {
-        expression: "rev = :expected_rev".to_owned(),
-        expr_attr_names: BTreeMap::new(),
-        expr_attr_values: BTreeMap::from([(
-            ":expected_rev".to_owned(),
-            AttributeValue::B(rev.to_vec()),
-        )]),
-    }
-}
 #[cfg(test)]
 mod tests;

@@ -190,6 +190,7 @@ impl Authority {
                 session_policy_json,
                 chain_depth: 0,
                 revocation_epoch: None,
+                user_revocation_gen: None,
                 email_verified: None,
             })
             .await?;

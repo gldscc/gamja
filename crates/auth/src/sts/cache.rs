@@ -39,6 +39,7 @@ pub(crate) struct CachedStaticKeyInput {
     pub(crate) inline_policy_json: Option<String>,
     pub(crate) session_policy_json: Option<String>,
     pub(crate) authz_principal: Option<contracts::authz::Principal>,
+    pub(crate) user_revocation_gen: Option<u64>,
 }
 
 /// Immutable non-secret session metadata and authorization payload shared via `Arc`
@@ -48,6 +49,7 @@ pub(crate) struct SigningSessionPayload {
     pub(crate) session_policy_json: Option<String>,
     pub(crate) identity: Option<Identity>,
     pub(crate) authz_principal: Option<contracts::authz::Principal>,
+    pub(crate) user_revocation_gen: Option<u64>,
     pub(crate) chain_depth: u8,
     pub(crate) role_arn: String,
     /// Presentation-only assumed-role ARN; never used as a role cache key.
@@ -84,6 +86,7 @@ impl CachedSigningSession {
                 session_policy_json: input.session_policy_json,
                 identity: Some(input.identity),
                 authz_principal: input.authz_principal,
+                user_revocation_gen: input.user_revocation_gen,
                 chain_depth: 0,
                 role_arn: input.role_arn,
                 wire_caller_arn: None,
@@ -421,6 +424,7 @@ mod tests {
             session_policy_json: None,
             identity: None,
             authz_principal: None,
+            user_revocation_gen: None,
             chain_depth: 0,
             role_arn: role.into(),
             wire_caller_arn: None,

@@ -352,7 +352,7 @@ impl VaultStore {
 }
 
 /// Encode a `(pk, sk, payload)` platform table [`Item`] with optional extra attributes.
-fn encode_json_item<T: Serialize>(
+pub(crate) fn encode_json_item<T: Serialize>(
     pk: &str,
     sk: &str,
     value: &T,
