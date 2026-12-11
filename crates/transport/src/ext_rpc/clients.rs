@@ -14,6 +14,7 @@ use contracts::{
         },
         validate_policy_id,
     },
+    branch::BranchFrameFormat,
     branch_rpc::{
         BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, PATH_BRANCH_STACK, StackBranchRpcReq,
         StackBranchRpcResp, decode_branch_rpc_resp, decode_stack_branch_rpc_resp,
@@ -27,9 +28,33 @@ use contracts::{
         PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
         decode_projection_rpc_resp, encode_projection_rpc_req,
     },
+    rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
 };
-use model::Result;
-use std::collections::BTreeMap;
+use model::{Error, Result};
+use std::{borrow::Cow, collections::BTreeMap};
+
+fn probe_branch_frame_format(connection: &Connection, body: Vec<u8>) -> Result<BranchFrameFormat> {
+    let reply = match connection.raw_binary(PATH_BRANCH_CALL, body, MAX_EXT_RPC_WIRE_BYTES) {
+        Ok(reply) => reply,
+        Err(err) if is_legacy_frame_probe_rejection(&err) => return Ok(BranchFrameFormat::Gjbr01),
+        Err(err) => return Err(err),
+    };
+    match decode_branch_rpc_resp(&reply)? {
+        BranchRpcResp::FrameFormat(format) => Ok(format),
+        _ => Err(unexpected_rpc_reply("FrameFormat")),
+    }
+}
+
+fn is_legacy_frame_probe_rejection(err: &Error) -> bool {
+    let message = match err {
+        // Released agents reject the unknown request enum variant during wire deserialization.
+        Error::Corruption(message) => return message == "invalid RPC wire payload",
+        Error::InvalidArgument(message) => Cow::Borrowed(message.as_ref()),
+        Error::Backend(cause) => Cow::Owned(cause.to_string()),
+        _ => return false,
+    };
+    message.eq_ignore_ascii_case("unimplemented") || message.eq_ignore_ascii_case("unknown method")
+}
 
 /// Keep-alive binary RPC client for `/v1/branch/call`.
 #[derive(Clone)]
@@ -107,32 +132,7 @@ impl BranchClient {
                 encode_branch_rpc_req,
                 decode_branch_rpc_resp,
             ),
-            BranchRpcReq::GetFrameFormat => {
-                let pages = fanout_binary_call(
-                    &self.target,
-                    PATH_BRANCH_CALL,
-                    req,
-                    encode_branch_rpc_req,
-                    decode_branch_rpc_resp,
-                )?;
-                let mut all_v2 = !pages.is_empty();
-                for page in pages {
-                    match page {
-                        BranchRpcResp::FrameFormat(fmt) => {
-                            if fmt != contracts::branch::BranchFrameFormat::Gjbr02 {
-                                all_v2 = false;
-                            }
-                        }
-                        _ => return Err(unexpected_rpc_reply("FrameFormat")),
-                    }
-                }
-                let format = if all_v2 {
-                    contracts::branch::BranchFrameFormat::Gjbr02
-                } else {
-                    contracts::branch::BranchFrameFormat::Gjbr01
-                };
-                Ok(BranchRpcResp::FrameFormat(format))
-            }
+            BranchRpcReq::GetFrameFormat => self.frame_format().map(BranchRpcResp::FrameFormat),
             other => {
                 let key = branch_shard_key(other);
                 binary_call_keyed(
@@ -145,6 +145,27 @@ impl BranchClient {
                 )
             }
         }
+    }
+
+    fn frame_format(&self) -> Result<BranchFrameFormat> {
+        let mut connections = self.target.all_connections()?;
+        let body = encode_branch_rpc_req(&BranchRpcReq::GetFrameFormat)?;
+        if connections.len() <= 1 {
+            let connection = connections.pop().ok_or_else(|| {
+                Error::ResourceExhausted("no gamja-agent endpoints available".into())
+            })?;
+            return probe_branch_frame_format(&connection, body);
+        }
+        let formats = model::exec::global_fanout_pool().map(connections, move |connection| {
+            probe_branch_frame_format(&connection, body.clone())
+        })?;
+        let mut fleet_format = BranchFrameFormat::Gjbr02;
+        for format in formats {
+            if format? == BranchFrameFormat::Gjbr01 {
+                fleet_format = BranchFrameFormat::Gjbr01;
+            }
+        }
+        Ok(fleet_format)
     }
 
     pub fn stack_call(&self, req: &StackBranchRpcReq) -> Result<StackBranchRpcResp> {

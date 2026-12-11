@@ -116,7 +116,14 @@ impl RpcServiceExtension for BranchRpcExtension {
             ]),
             decode_branch_rpc_req,
             encode_branch_rpc_resp,
-            move |_, req| h.handle_branch(req),
+            move |role, req| {
+                if matches!(req, BranchRpcReq::AdoptLegacyOwner { .. })
+                    && role != Some(PeerRole::Console)
+                {
+                    return Err(Error::Unauthorized);
+                }
+                h.handle_branch(req)
+            },
         ))?;
 
         let ht = Arc::clone(&self.handler);
@@ -143,7 +150,7 @@ impl RpcServiceExtension for BranchRpcExtension {
             ExtensionRbacPolicy::roles([PeerRole::Console, PeerRole::CliAdmin]),
             decode_stack_branch_rpc_req,
             encode_stack_branch_rpc_resp,
-            move |req| hs.handle_stack_branch(req),
+            move |_, req| hs.handle_stack_branch(req),
         ))?;
         Ok(())
     }

@@ -7,7 +7,10 @@ use contracts::{
     storage::{KvCommitStatus, KvDurabilityPort},
 };
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp};
 
 #[test]
@@ -77,6 +80,59 @@ fn ready_index_lists_object_mutations_and_prunes_pairs() -> model::Result<()> {
             .entries
             .is_empty()
     );
+    Ok(())
+}
+
+#[derive(Default)]
+struct InterruptAfterCutRelease(AtomicUsize);
+
+impl KvDurabilityPort for InterruptAfterCutRelease {
+    fn before_write(&self, _scope_id: u64) -> model::Result<()> {
+        if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+            Ok(())
+        } else {
+            Err(model::Error::OutcomeUnknown(
+                "interrupted after cut release".into(),
+            ))
+        }
+    }
+}
+
+#[test]
+fn timestamp_cut_is_unavailable_after_restart_before_history_reclamation() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("released-cut.img");
+    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+    let raw = open_test_store(&image, 64 << 20);
+    let branches = BranchStore::new(Arc::clone(&raw), format.clone());
+    let cut = branches.put_main(b"key", b"before")?;
+    let timestamp = AsOfPoint::TimestampMs(u64::MAX);
+    assert_eq!(branches.resolve_as_of(timestamp)?, cut);
+    let ceiling = branches.put_main(b"key", b"after")?;
+    let (history, index) = branch_hist_pair_keys(b"key", ceiling)?;
+    assert!(raw.snapshot()?.get(&history)?.is_some());
+
+    let interrupted = branches.with_durability(Arc::new(InterruptAfterCutRelease::default()));
+    assert!(matches!(
+        interrupted.prune_history_through(Some(ceiling)),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    drop((interrupted, raw));
+
+    let reopened = Arc::new(volume::Store::open(&[image], Limits::default())?);
+    let branches = BranchStore::new(Arc::clone(&reopened), format);
+    assert!(matches!(
+        branches.resolve_as_of(timestamp),
+        Err(model::Error::NotFound)
+    ));
+    assert!(reopened.snapshot()?.get(&history)?.is_some());
+    assert!(reopened.snapshot()?.get(&index)?.is_some());
+    assert!(branches.prune_history_through(Some(ceiling))? > 0);
+    assert_eq!(branches.prune_history_through(Some(ceiling))?, 0);
+    let snapshot = reopened.snapshot()?;
+    for prefix in [HIST, HIST_GEN, branch::keys::TS] {
+        assert!(snapshot.scan_prefix(prefix, None, 1)?.entries.is_empty());
+    }
     Ok(())
 }
 

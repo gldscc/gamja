@@ -10,7 +10,7 @@ use crate::{
 use contracts::{
     auto_rag::GenerationRetirement,
     block::{BlockBranchCloneResp, VolumeId},
-    branch::{AsOfPoint, BranchId, BranchRef, BranchStatus},
+    branch::{AsOfPoint, BranchFrameFormat, BranchId, BranchRef, BranchStatus},
     branch_rpc::{BranchRpcReq, BranchRpcResp, StackBranchRpcReq, StackBranchRpcResp},
     branch_stack::StackBranchPort,
     slab::SlabPort,
@@ -208,6 +208,13 @@ impl AgentBranchRpc {
             None => self.branch_router.router().shard_for_key_healthy(&volume.0),
         }
     }
+
+    fn require_branch_create_active(&self) -> Result<()> {
+        match self.branch_router.branch_frame_format() {
+            BranchFrameFormat::Gjbr01 => Err(Error::FeatureNotActive),
+            BranchFrameFormat::Gjbr02 => Ok(()),
+        }
+    }
 }
 
 impl AutoRagBranchReader for AgentBranchRpc {
@@ -261,9 +268,12 @@ impl BranchRpcHandler for AgentBranchRpc {
             BranchRpcReq::ResolveAsOf(as_of) => Ok(BranchRpcResp::ResolvedGen(
                 self.branch_router.resolve_as_of(as_of)?,
             )),
-            BranchRpcReq::CreateBranch(req) => Ok(BranchRpcResp::CreatedBranch(
-                self.branch_router.create_branch(&req)?,
-            )),
+            BranchRpcReq::CreateBranch(req) => {
+                self.require_branch_create_active()?;
+                Ok(BranchRpcResp::CreatedBranch(
+                    self.branch_router.create_branch(&req)?,
+                ))
+            }
             BranchRpcReq::DiffBranches(req) => {
                 Ok(BranchRpcResp::Diff(self.branch_router.diff_branches(&req)?))
             }
@@ -311,6 +321,7 @@ impl BranchRpcHandler for AgentBranchRpc {
                 Ok(BranchRpcResp::BlockVolume(vol))
             }
             BranchRpcReq::CreateBlockSnapshot(req) => {
+                self.require_branch_create_active()?;
                 req.source_volume.validate()?;
                 let branch_name = req
                     .branch_name

@@ -9,7 +9,7 @@
 //! 2. Call `BranchPort::adopt_legacy_owner(branch_id, owner)` (CAS set-if-absent; same owner
 //!    again is an idempotent no-op so crashing before step 3 safely resumes).
 //! 3. Delete the legacy `"branch"` row LAST (`remove_legacy_branch_owner`).
-//! 4. Once every row has been processed without transient errors, persist the completion marker
+//! 4. Once every row has been adopted, persist the completion marker
 //!    (`mark_branch_owner_migration_done`).
 
 use crate::{
@@ -18,11 +18,13 @@ use crate::{
 };
 use contracts::branch::{BranchFrameFormat, BranchId, BranchOwner};
 use gateway_kit::runtime::spawn_blocking_mutation;
-use model::{Error, Result};
+use model::{DEFAULT_JITTER_BPS, Error, ExponentialBackoff, JitterSchedule, Result};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Duration;
+use tokio::sync::watch;
 
 /// Atomic counters exported on `:9090/metrics` for legacy branch owner migration.
 #[derive(Default)]
@@ -71,7 +73,7 @@ impl BranchMigrationMetrics {
              # HELP gamja_console_branch_owner_migration_conflict_total Legacy branch owner rows conflicting with an existing owner.\n\
              # TYPE gamja_console_branch_owner_migration_conflict_total counter\n\
              gamja_console_branch_owner_migration_conflict_total {}\n\
-             # HELP gamja_console_branch_owner_migration_missing_branch_total Stale legacy owner rows cleaned up for deleted branches.\n\
+             # HELP gamja_console_branch_owner_migration_missing_branch_total Adoption attempts deferred because the branch was not found.\n\
              # TYPE gamja_console_branch_owner_migration_missing_branch_total counter\n\
              gamja_console_branch_owner_migration_missing_branch_total {}\n",
             self.adopted_total.load(Ordering::Relaxed),
@@ -90,12 +92,14 @@ pub(crate) enum MigrationOutcome {
     AlreadyDone,
     /// Agents are still writing `GJBR01`; migration is deferred until `GJBR02` activates.
     DeferredGjbr01,
+    /// One or more legacy rows remain unresolved and must be retried.
+    Unresolved,
     /// Migration finished and persisted the completion marker.
     Completed,
 }
 
 /// Parse a raw legacy `_gamja.console.owners` `"branch"` value using [`BranchOwner::parse`].
-pub(crate) fn parse_legacy_owner_bytes(raw: &[u8]) -> Option<BranchOwner> {
+fn parse_legacy_owner_bytes(raw: &[u8]) -> Option<BranchOwner> {
     std::str::from_utf8(raw)
         .ok()
         .and_then(|s| BranchOwner::parse(s).ok())
@@ -118,8 +122,10 @@ fn migrate_legacy_branch_owners_inner(
     }
 
     let legacy_rows = owners.load_legacy_branch_owners()?;
+    let mut unresolved = false;
     for (raw_branch_id, raw_owner) in legacy_rows {
         let Ok(branch_id) = BranchId::parse(&raw_branch_id) else {
+            unresolved = true;
             metrics.unparseable_total.fetch_add(1, Ordering::Relaxed);
             model::log::warn(
                 "console::branch_migration",
@@ -129,6 +135,7 @@ fn migrate_legacy_branch_owners_inner(
             continue;
         };
         let Some(owner) = parse_legacy_owner_bytes(&raw_owner) else {
+            unresolved = true;
             metrics.unparseable_total.fetch_add(1, Ordering::Relaxed);
             model::log::warn(
                 "console::branch_migration",
@@ -149,10 +156,11 @@ fn migrate_legacy_branch_owners_inner(
                 metrics.deleted_total.fetch_add(1, Ordering::Relaxed);
             }
             Err(Error::NotFound) => {
-                owners.remove_legacy_branch_owner(&raw_branch_id)?;
+                unresolved = true;
                 metrics.missing_branch_total.fetch_add(1, Ordering::Relaxed);
             }
             Err(Error::Conflict(_)) => {
+                unresolved = true;
                 metrics.conflict_total.fetch_add(1, Ordering::Relaxed);
                 model::log::warn(
                     "console::branch_migration",
@@ -167,11 +175,39 @@ fn migrate_legacy_branch_owners_inner(
         }
     }
 
+    if unresolved {
+        return Ok(MigrationOutcome::Unresolved);
+    }
     owners.mark_branch_owner_migration_done()?;
     Ok(MigrationOutcome::Completed)
 }
 
 impl UserOpsService {
+    /// Run migration while Console serves requests, with bounded jittered delays between passes.
+    pub(crate) async fn retry_branch_owner_migration(
+        self: Arc<Self>,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        let mut backoff = ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
+        while !*stop.borrow() {
+            match self.run_branch_owner_migration().await {
+                Ok(MigrationOutcome::AlreadyDone | MigrationOutcome::Completed) => return,
+                Ok(MigrationOutcome::DeferredGjbr01 | MigrationOutcome::Unresolved) => {}
+                Err(err) => model::log::warn(
+                    "console::branch_migration",
+                    "legacy branch owner migration will retry",
+                    &[model::log::Field::display("error", &err)],
+                ),
+            }
+            let delay = JitterSchedule::new_random(backoff.next_delay(), DEFAULT_JITTER_BPS)
+                .next_bounded_interval();
+            tokio::select! {
+                _ = stop.wait_for(|stopping| *stopping) => return,
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
+    }
+
     /// Run the crash-resumable one-shot legacy branch owner migration off the async reactor.
     pub(crate) async fn run_branch_owner_migration(&self) -> Result<MigrationOutcome> {
         let branches = self.catalogs.branches.clone();
@@ -223,7 +259,7 @@ impl UserOpsService {
 mod tests {
     use super::*;
     use crate::{
-        branch_ops::InMemoryBranchBackend,
+        branch_ops::{InMemoryBranchBackend, RpcBranchBackend},
         router::user::UserHttpAuth,
         shared::owner_state::InMemoryOwnerStateBackend,
         user_ops::{UserApiError, tests::test_user_ops},
@@ -232,8 +268,16 @@ mod tests {
     use contracts::{
         authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
         branch::{BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
+        branch_rpc::{
+            BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_req,
+            encode_branch_rpc_resp,
+        },
     };
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, time::Instant};
+    use transport::{
+        AgentEndpoint, AgentPool, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
+        MultiplexRouter, MultiplexServices,
+    };
 
     async fn setup_roles(ops: &UserOpsService) -> (UserHttpAuth, UserHttpAuth, UserHttpAuth) {
         let actor = ActorAuthority::root();
@@ -349,7 +393,7 @@ mod tests {
             .await
             .with_branch_catalog(branches.clone())
             .with_owner_state_backend(owners.clone());
-        let (alice, bob, _admin) = setup_roles(&ops).await;
+        let (alice, _bob, _admin) = setup_roles(&ops).await;
 
         // Seed legacy branches created pre-GJBR02 (owner: None) with legacy owner rows pointing
         // to `alice`, including one with an unrelated account prefix (`tenant-b/...`) and one
@@ -367,27 +411,12 @@ mod tests {
             owners.save_legacy_branch_owner(id.as_str(), b"alice")?;
         }
 
-        // Latch GJBR02: BEFORE the migration marker exists, Console MUST refuse branch authz.
+        assert_eq!(ops.user_list_branches(&alice, None).await.unwrap().len(), 2);
         branches.latch_gjbr02();
-        assert!(matches!(
-            ops.user_list_branches(&alice, None).await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        assert!(matches!(
-            ops.validate_user_branch_selector(&alice, Some(prefixed.as_str()))
-                .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        assert!(matches!(
-            ops.user_delete_branch(
-                &alice,
-                &DeleteBranchReq {
-                    branch_id: prefixed.clone()
-                }
-            )
-            .await,
-            Err(UserApiError::Forbidden(_))
-        ));
+        assert_eq!(ops.user_list_branches(&alice, None).await.unwrap().len(), 2);
+        ops.validate_user_branch_selector(&alice, Some(prefixed.as_str()))
+            .await
+            .expect("legacy owner still authorized after activation");
 
         // Simulate a crash right between `adopt_legacy_owner` and `remove_legacy_branch_owner`.
         let crash_err = ops.run_branch_owner_migration_with_hook(&|id| {
@@ -412,19 +441,27 @@ mod tests {
                 .find_legacy_branch_owner(unprefixed.as_str())?
                 .is_some()
         );
-        // Still refused until migration resumes and writes the marker.
-        assert!(matches!(
-            ops.user_list_branches(&alice, None).await,
-            Err(UserApiError::Forbidden(_))
-        ));
+        let adopted_before_restart = branches.get_branch(&unprefixed)?;
+        drop(ops);
+        let ops = test_user_ops(None)
+            .await
+            .with_branch_catalog(branches.clone())
+            .with_owner_state_backend(owners.clone());
+        let (alice, bob, _admin) = setup_roles(&ops).await;
+        assert_eq!(ops.user_list_branches(&alice, None).await.unwrap().len(), 2);
 
-        // Resume migration: idempotent adopt succeeds, deletes remaining legacy rows, writes marker.
-        assert_eq!(
-            ops.run_branch_owner_migration().await?,
-            MigrationOutcome::Completed
-        );
+        // A fresh serving worker replays the idempotent adoption, then writes the marker.
+        let ops = Arc::new(ops);
+        let (_stop, stopping) = watch::channel(false);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            ops.clone().retry_branch_owner_migration(stopping),
+        )
+        .await
+        .expect("migration resumes and completes after restart");
         assert!(owners.branch_owner_migration_done()?);
         assert!(owners.load_legacy_branch_owners()?.is_empty());
+        assert_eq!(branches.get_branch(&unprefixed)?, adopted_before_restart);
         assert_eq!(
             ops.run_branch_owner_migration().await?,
             MigrationOutcome::AlreadyDone
@@ -472,8 +509,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unparseable_legacy_owner_not_adopted_emits_metric_and_none_owner_denied_after_marker()
-    -> Result<()> {
+    async fn unparseable_legacy_owner_keeps_marker_unwritten_and_emits_metric() -> Result<()> {
         let branches = Arc::new(InMemoryBranchBackend::with_frame_format(
             BranchFrameFormat::Gjbr02,
         ));
@@ -501,9 +537,9 @@ mod tests {
 
         assert_eq!(
             ops.run_branch_owner_migration().await?,
-            MigrationOutcome::Completed
+            MigrationOutcome::Unresolved
         );
-        assert!(owners.branch_owner_migration_done()?);
+        assert!(!owners.branch_owner_migration_done()?);
 
         // Unparseable rows MUST NOT be adopted and MUST retain their legacy rows.
         assert_eq!(branches.get_branch(&bad_branch)?.owner, None);
@@ -522,8 +558,7 @@ mod tests {
         let rendered = ops.branch_migration_metrics().render_openmetrics();
         assert!(rendered.contains("gamja_console_branch_owner_migration_unparseable_total 2"));
 
-        // After the marker exists, non-admin users are DENIED on every `owner: None` branch,
-        // while an admin role is allowed.
+        // Only an administrator can use these branches without a matching legacy owner.
         for id in [&bad_branch, &anon_branch, &sys_branch] {
             assert!(matches!(
                 ops.validate_user_branch_selector(&alice, Some(id.as_str()))
@@ -622,6 +657,169 @@ mod tests {
         )
         .await
         .expect("alice allowed to delete at GJBR01 via legacy row");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_agent_reads_survive_activation_and_missing_adoptions_back_off() -> Result<()> {
+        let branches = Arc::new(InMemoryBranchBackend::with_frame_format(
+            BranchFrameFormat::Gjbr01,
+        ));
+        let owners = Arc::new(InMemoryOwnerStateBackend::default());
+        let existing = BranchId::parse("existing")?;
+        let adoptable = BranchId::parse("ready")?;
+        let orphan = BranchId::parse("orphan")?;
+        for id in [&existing, &adoptable] {
+            branches.create_branch(&CreateBranchReq {
+                branch_id: id.clone(),
+                parent_branch: None,
+                scope: BranchScope::Bucket("shared-bucket".into()),
+                as_of: None,
+                owner: None,
+            })?;
+        }
+        for id in [&existing, &adoptable, &orphan] {
+            owners.save_legacy_branch_owner(id.as_str(), b"alice")?;
+        }
+
+        let probes = Arc::new(AtomicU64::new(0));
+        let orphan_attempts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut router = MultiplexRouter::new();
+        router.register(ExtensionRoute::new(
+            PATH_BRANCH_CALL,
+            ExtensionRbacPolicy::roles([pki::PeerRole::Console]),
+            Arc::new({
+                let (branches, probes, orphan_attempts, orphan, adoptable) = (
+                    branches.clone(),
+                    probes.clone(),
+                    orphan_attempts.clone(),
+                    orphan.clone(),
+                    adoptable.clone(),
+                );
+                move |ctx: ExtensionContext| {
+                    let (branches, probes, orphan_attempts, orphan, adoptable) = (
+                        branches.clone(),
+                        probes.clone(),
+                        orphan_attempts.clone(),
+                        orphan.clone(),
+                        adoptable.clone(),
+                    );
+                    async move {
+                        let reply = match decode_branch_rpc_req(&ctx.body)? {
+                            BranchRpcReq::GetFrameFormat => {
+                                let probe = probes.fetch_add(1, Ordering::Relaxed);
+                                match branches.branch_frame_format()? {
+                                    BranchFrameFormat::Gjbr01 if probe % 2 == 1 => {
+                                        return Err(Error::InvalidArgument("unimplemented".into()));
+                                    }
+                                    // This is the released decoder's response to the unknown
+                                    // request variant.
+                                    BranchFrameFormat::Gjbr01 => {
+                                        return Err(Error::corruption("invalid RPC wire payload"));
+                                    }
+                                    format => BranchRpcResp::FrameFormat(format),
+                                }
+                            }
+                            BranchRpcReq::AdoptLegacyOwner { branch_id, owner } => {
+                                if branch_id == orphan {
+                                    orphan_attempts.lock().push(Instant::now());
+                                }
+                                if branch_id.as_str() == "existing" {
+                                    // The adoption route can report NotFound for an existing row.
+                                    return Err(Error::NotFound);
+                                }
+                                if branch_id == adoptable && orphan_attempts.lock().len() == 1 {
+                                    return Err(Error::FeatureNotActive);
+                                }
+                                branches.adopt_legacy_owner(&branch_id, &owner)?;
+                                BranchRpcResp::Unit
+                            }
+                            BranchRpcReq::ListBranches { scope } => {
+                                BranchRpcResp::Branches(branches.list_branches(scope.as_ref())?)
+                            }
+                            BranchRpcReq::GetBranch(id) => {
+                                BranchRpcResp::Branch(Some(branches.get_branch(&id)?))
+                            }
+                            _ => {
+                                return Err(Error::InvalidArgument(
+                                    "unexpected test request".into(),
+                                ));
+                            }
+                        };
+                        Ok(encode_branch_rpc_resp(&reply)?.into())
+                    }
+                }
+            }),
+        ))?;
+        let pki = crate::test_mtls::get();
+        let server = pki.serve(MultiplexServices::default().with_router(router)?)?;
+        let pool = AgentPool::direct(AgentEndpoint::direct(server.address()), pki.pool_cfg())?;
+        let ops = Arc::new(
+            test_user_ops(None)
+                .await
+                .with_branch_catalog(Arc::new(RpcBranchBackend::new(pool.branch_client()?)))
+                .with_owner_state_backend(owners.clone()),
+        );
+        let (alice, bob, _) = setup_roles(&ops).await;
+        assert_eq!(ops.user_list_branches(&alice, None).await.unwrap().len(), 2);
+        let probes_before_retry = probes.load(Ordering::Relaxed);
+        let (stop, stopping) = watch::channel(false);
+        let worker = tokio::spawn(ops.clone().retry_branch_owner_migration(stopping));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while probes.load(Ordering::Relaxed) < probes_before_retry + 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("serving Console retries before activation");
+        assert!(!owners.branch_owner_migration_done()?);
+        assert_eq!(ops.user_list_branches(&alice, None).await.unwrap().len(), 2);
+
+        branches.latch_gjbr02();
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while owners
+                .find_legacy_branch_owner(adoptable.as_str())
+                .unwrap()
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("serving Console retries unresolved adoptions");
+        {
+            let attempts = orphan_attempts.lock();
+            assert!(attempts[1].duration_since(attempts[0]) >= Duration::from_secs(2));
+        }
+        assert_eq!(
+            branches
+                .get_branch(&adoptable)?
+                .owner
+                .as_ref()
+                .map(BranchOwner::as_str),
+            Some("alice")
+        );
+        assert_eq!(owners.find_legacy_branch_owner(adoptable.as_str())?, None);
+        for id in [&existing, &orphan] {
+            assert_eq!(
+                owners.find_legacy_branch_owner(id.as_str())?,
+                Some(b"alice".to_vec())
+            );
+        }
+        assert!(!owners.branch_owner_migration_done()?);
+        ops.validate_user_branch_selector(&alice, Some(existing.as_str()))
+            .await
+            .expect("legacy owner retains access after adoption NotFound");
+        assert!(matches!(
+            ops.validate_user_branch_selector(&bob, Some(existing.as_str()))
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
+
+        stop.send(true).expect("migration still retrying");
+        worker.await.map_err(Error::backend)?;
+        server.shutdown()?;
+        assert!(ops.catalogs.branches.branch_frame_format().is_err());
         Ok(())
     }
 }

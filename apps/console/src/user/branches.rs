@@ -3,7 +3,6 @@
 
 use crate::{
     router::user::UserHttpAuth,
-    user::branch_migration::parse_legacy_owner_bytes,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
 use contracts::{
@@ -18,19 +17,11 @@ use contracts::{
 use model::Error;
 use std::collections::BTreeMap;
 
-enum BranchAuthzMode {
-    /// Post-activation (`GJBR02`) with completion marker persisted: authorize solely from
-    /// `BranchRef.owner` (or admin role).
-    Gjbr02Migrated,
-    /// Pre-activation (`GJBR01`): creates fail with `FeatureNotActive`; reads, list, select,
-    /// and delete authorize from legacy `_gamja.console.owners` rows via the migration reader.
-    Gjbr01Legacy,
-}
-
 struct BranchOwnerCheck<'a> {
     caller: &'a BranchOwner,
+    legacy_caller: &'a str,
     is_admin: bool,
-    mode: &'a BranchAuthzMode,
+    use_legacy: bool,
     legacy_map: Option<&'a BTreeMap<String, Vec<u8>>>,
 }
 
@@ -115,24 +106,9 @@ impl UserOpsService {
         self.authorize_authz(auth, "system:ConfigPut", "*").await
     }
 
-    /// Enforce the GJBR02 migration-marker gate (refuses authorization until the completion marker
-    /// exists) or select read-only legacy authorization when agents remain at `GJBR01`.
-    fn branch_authz_mode(&self) -> ApiResult<BranchAuthzMode> {
-        match self.catalogs.branches.branch_frame_format()? {
-            BranchFrameFormat::Gjbr01 => Ok(BranchAuthzMode::Gjbr01Legacy),
-            BranchFrameFormat::Gjbr02 => {
-                if self.branch_migration_done_cached() {
-                    return Ok(BranchAuthzMode::Gjbr02Migrated);
-                }
-                if self.catalogs.owners.branch_owner_migration_done()? {
-                    self.mark_branch_migration_done_cached();
-                    return Ok(BranchAuthzMode::Gjbr02Migrated);
-                }
-                Err(UserApiError::Forbidden(
-                    "branch owner migration has not completed",
-                ))
-            }
-        }
+    fn use_legacy_branch_owners(&self) -> ApiResult<bool> {
+        let format = self.catalogs.branches.branch_frame_format()?;
+        Ok(format == BranchFrameFormat::Gjbr01 || !self.branch_migration_done_cached())
     }
 
     pub(crate) async fn validate_user_branch_selector(
@@ -158,7 +134,7 @@ impl UserOpsService {
         action: &str,
         write: bool,
     ) -> ApiResult<()> {
-        let mode = self.branch_authz_mode()?;
+        let use_legacy = self.use_legacy_branch_owners()?;
         let (region, account) = self.resolve_branch_auth_scope(auth).await?;
         let caller = self.resolve_caller_branch_owner(auth).await?;
         let is_admin = self.is_branch_admin(auth).await?;
@@ -172,8 +148,9 @@ impl UserOpsService {
         let branch = self.catalogs.branches.get_branch(id)?;
         let check = BranchOwnerCheck {
             caller: &caller,
+            legacy_caller: &auth.principal,
             is_admin,
-            mode: &mode,
+            use_legacy,
             legacy_map: None,
         };
         self.authorize_persisted_branch(auth, &branch, &check, write)
@@ -181,8 +158,8 @@ impl UserOpsService {
     }
 
     /// Single canonical ownership check for selectors, list, projections, and every mutation:
-    /// `BranchRef.owner == Some(caller)` or an admin role (`owner: None` is admin-only).
-    /// Never derives an owner from a branch ID prefix.
+    /// Catalog ownership takes precedence. While migration runs, ownerless branches can still
+    /// be authorized by their legacy row.
     async fn authorize_persisted_branch(
         &self,
         auth: &UserHttpAuth,
@@ -190,32 +167,43 @@ impl UserOpsService {
         check: &BranchOwnerCheck<'_>,
         write: bool,
     ) -> ApiResult<()> {
-        let owned = match check.mode {
-            BranchAuthzMode::Gjbr02Migrated => {
-                check.is_admin || branch.owner.as_ref() == Some(check.caller)
-            }
-            BranchAuthzMode::Gjbr01Legacy => {
-                if check.is_admin {
-                    true
-                } else {
-                    let raw = match check.legacy_map {
-                        Some(map) => map.get(branch.branch_id.as_str()).cloned(),
-                        None => self
-                            .catalogs
-                            .owners
-                            .find_legacy_branch_owner(branch.branch_id.as_str())?,
-                    };
-                    raw.as_deref()
-                        .and_then(parse_legacy_owner_bytes)
-                        .is_some_and(|owner| &owner == check.caller)
-                }
-            }
-        };
+        let owned = check.is_admin || self.matches_branch_owner(branch, check)?;
         if !owned {
             return Err(UserApiError::Forbidden("cross-tenant branch access denied"));
         }
         self.authorize_branch_scope(auth, &branch.scope, write)
             .await
+    }
+
+    fn matches_branch_owner(
+        &self,
+        branch: &BranchRef,
+        check: &BranchOwnerCheck<'_>,
+    ) -> ApiResult<bool> {
+        if branch.owner.is_some() || !check.use_legacy {
+            return Ok(branch.owner.as_ref() == Some(check.caller));
+        }
+        let raw = match check.legacy_map {
+            Some(map) => map.get(branch.branch_id.as_str()).cloned(),
+            None => self
+                .catalogs
+                .owners
+                .find_legacy_branch_owner(branch.branch_id.as_str())?,
+        };
+        if let Some(raw) = raw {
+            return Ok(raw == check.legacy_caller.as_bytes());
+        }
+        if check.legacy_map.is_some() {
+            return Ok(false);
+        }
+        // Migration may have adopted the owner and removed the row after the branch read.
+        match self.catalogs.branches.get_branch(&branch.branch_id) {
+            Ok(current) => {
+                Ok(current.scope == branch.scope && current.owner.as_ref() == Some(check.caller))
+            }
+            Err(Error::NotFound) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
     }
 
     pub(crate) async fn authorize_branch_scope(
@@ -294,7 +282,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         scope: Option<&BranchScope>,
     ) -> ApiResult<Vec<BranchRef>> {
-        let mode = self.branch_authz_mode()?;
+        let use_legacy = self.use_legacy_branch_owners()?;
         let (region, account) = self.resolve_branch_auth_scope(auth).await?;
         let caller = self.resolve_caller_branch_owner(auth).await?;
         let is_admin = self.is_branch_admin(auth).await?;
@@ -308,11 +296,11 @@ impl UserOpsService {
         if let Some(s) = scope {
             self.authorize_branch_scope(auth, s, false).await?;
         }
-        let legacy_map = match mode {
-            BranchAuthzMode::Gjbr01Legacy if !is_admin => {
-                Some(self.catalogs.owners.load_legacy_branch_owners()?)
-            }
-            _ => None,
+        // Read ownership rows first so list cannot miss an adoption between the two reads.
+        let legacy_map = if use_legacy && !is_admin {
+            Some(self.catalogs.owners.load_legacy_branch_owners()?)
+        } else {
+            None
         };
         let branches = self.catalogs.branches.list_branches(scope)?;
         let mut out = Vec::new();
@@ -329,8 +317,9 @@ impl UserOpsService {
             }
             let check = BranchOwnerCheck {
                 caller: &caller,
+                legacy_caller: &auth.principal,
                 is_admin,
-                mode: &mode,
+                use_legacy,
                 legacy_map: legacy_map.as_ref(),
             };
             match self
@@ -351,8 +340,7 @@ impl UserOpsService {
         mut req: CreateBranchReq,
     ) -> ApiResult<BranchRef> {
         req.validate()?;
-        let mode = self.branch_authz_mode()?;
-        if matches!(mode, BranchAuthzMode::Gjbr01Legacy) {
+        if self.catalogs.branches.branch_frame_format()? == BranchFrameFormat::Gjbr01 {
             return Err(UserApiError::Core(Error::FeatureNotActive));
         }
         let (region, account) = self.resolve_branch_auth_scope(auth).await?;
@@ -381,7 +369,6 @@ impl UserOpsService {
         req: &DiffBranchReq,
     ) -> ApiResult<Vec<BranchDiffEntry>> {
         req.validate()?;
-        let _ = self.branch_authz_mode()?;
         for id in [&req.source_branch, &req.target_branch] {
             if !id.is_main() {
                 self.authorize_branch_id(auth, id, branch_act::DIFF_BRANCH, false)

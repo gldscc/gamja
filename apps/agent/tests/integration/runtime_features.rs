@@ -1386,6 +1386,24 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         as_of: None,
         owner: None,
     };
+    let cli_pool = DirectPeerPool::new_mtls(&ca_pem, &admin_cert, &admin_key)?;
+    let cli_br = cli_pool.branch_client(node.rpc_addr(), t)?;
+    assert!(matches!(
+        cli_br.call(&BranchRpcReq::CreateBranch(create_req.clone())),
+        Err(Error::FeatureNotActive)
+    ));
+    let gateway_br = s3_pool.branch_client(node.rpc_addr(), t)?;
+    assert!(matches!(
+        gateway_br.call(&BranchRpcReq::AdoptLegacyOwner {
+            branch_id: create_req.branch_id.clone(),
+            owner: contracts::branch::BranchOwner::parse("gateway-asserted-owner")?,
+        }),
+        Err(Error::Unauthorized)
+    ));
+    // Simulate fleet activation for the rest of this enrolled-agent test.
+    node.microstore_router()
+        .branch_frame_format()
+        .latch_gjbr02();
     let created: BranchRef = match ctrl_br
         .call(&BranchRpcReq::CreateBranch(create_req))
         .expect("create branch for controller-created orders table")
@@ -2140,6 +2158,21 @@ fn single_node_startup_latches_gjbr02_and_persists_owned_branch_frames() -> Resu
         .get(&legacy_meta_key)?
         .expect("legacy branch meta exists");
     assert_eq!(&raw_before[..6], b"GJBR01");
+
+    let (ca, ctrl_cert, ctrl_key) = pki.ctrl_tls();
+    let controller = DirectPeerPool::new_mtls(ca, ctrl_cert, ctrl_key)?
+        .branch_client(node.rpc_addr(), Duration::from_secs(5))?;
+    assert!(matches!(
+        controller.call(&BranchRpcReq::AdoptLegacyOwner {
+            branch_id: legacy_id.clone(),
+            owner: bob.clone(),
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        controller.call(&BranchRpcReq::GetBranch(legacy_id.clone()))?,
+        BranchRpcResp::Branch(Some(branch)) if branch.owner.is_none()
+    ));
 
     // Adopt owner via live mTLS RPC: CAS set-if-absent, idempotent repeat, conflict on mismatch.
     assert_eq!(

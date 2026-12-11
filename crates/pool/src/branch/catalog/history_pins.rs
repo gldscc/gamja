@@ -194,23 +194,22 @@ impl BranchStore {
         Ok(())
     }
 
-    /// Atomically prune Pool-owned `\x82branch_hist/` and `\x82branch_hgen/` entries with
-    /// `write_gen <= max_gen_inclusive` (or all retained Pool history when `None`), and explicitly
-    /// release `\x82branch_ts/` timestamp cuts through the same generation ceiling.
+    /// Durably release timestamp cuts through the generation ceiling, then reclaim Pool-owned
+    /// history through that ceiling in batches. Repeating the same request after an interruption
+    /// safely resumes reclamation.
     ///
     /// Leaves RDB-owned (`\x83rdb/*`, which carries TOAST pointers) and Table-owned (`\x82tbl/*`)
     /// history untouched for their respective owners.
     pub fn prune_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
         let _catalog_guard = lock_catalog();
-        let pruned = branch::prune_history_through_with(
+        self.release_timestamps_through(max_gen_inclusive)?;
+        branch::prune_history_through_with(
             &self.store,
             PruneOwner::Pool,
             max_gen_inclusive,
             DEFAULT_PRUNE_BATCH,
             |keys_to_del| self.commit_delete_keys(keys_to_del),
-        )?;
-        self.release_timestamps_through(max_gen_inclusive)?;
-        Ok(pruned)
+        )
     }
 
     /// Atomically expire lapsed `\x82branch_ts_pin/` rows and prune Pool-owned `\x82branch_hist/`
