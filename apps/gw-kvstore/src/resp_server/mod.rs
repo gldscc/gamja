@@ -12,6 +12,7 @@ use crate::{
     auth::KvAuthVerifier,
     tls::{RespTlsAcceptor, verified_edge_peer},
 };
+use gateway_kit::plane::PlaneIsolation;
 use kvstore::{KvEngine, PubSubBroker};
 use model::{Error, Result};
 use std::{
@@ -169,6 +170,7 @@ pub struct RespServer {
     pub(crate) cluster: String,
     pub(crate) tls: RespTlsAcceptor,
     pub(crate) limits: RespServerLimits,
+    pub(crate) plane: Arc<PlaneIsolation>,
     next_client_id: AtomicU64,
 }
 
@@ -180,6 +182,7 @@ impl RespServer {
         cluster: impl Into<String>,
         tls: RespTlsAcceptor,
         limits: RespServerLimits,
+        plane: Arc<PlaneIsolation>,
     ) -> Arc<Self> {
         Arc::new(Self {
             engine,
@@ -188,6 +191,7 @@ impl RespServer {
             cluster: cluster.into(),
             tls,
             limits,
+            plane,
             next_client_id: AtomicU64::new(1),
         })
     }
@@ -198,6 +202,10 @@ impl RespServer {
 
     pub fn preauth_budget(&self) -> &Arc<PreAuthMemoryBudget> {
         &self.limits.preauth_memory_budget
+    }
+
+    pub fn plane(&self) -> &Arc<PlaneIsolation> {
+        &self.plane
     }
 
     fn allocate_client_id(&self) -> u64 {

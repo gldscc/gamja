@@ -3,9 +3,16 @@
 //! Endpoints are configured by the gateway; RESP sessions are namespace-scoped
 //! until per-cluster binding lands (https://github.com/sigee-hub/gamja/issues/1452).
 
-use super::{ControlApiApp, ControlAuthError, ControlHttpRequest, build_response};
+use super::{
+    ControlApiApp, ControlAuthError, ControlCaller, ControlHttpRequest, build_response,
+    freshness_for_mutation,
+};
 use bytes::Bytes;
 use contracts::{authz::Arn, iam_actions::kvstore as kvstore_actions};
+use gateway_kit::{
+    plane::{PlaneClass, PlanePermit, PreAuthPermit},
+    sigv4::VerificationFreshness,
+};
 use http::{Method, Response, StatusCode};
 use http_body_util::Full;
 use kvstore::{CreateClusterInput, KvstoreClusterRecord, ModifyClusterInput, validate_cluster_id};
@@ -73,11 +80,12 @@ impl NativeClusterView {
 pub(crate) async fn handle_native(
     app: Arc<ControlApiApp>,
     req: &ControlHttpRequest<'_>,
+    preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
     if req.path == COLLECTION_PATH {
         match *req.method {
-            Method::POST => handle_create(app, req).await,
-            Method::GET => handle_list(app, req).await,
+            Method::POST => handle_create(app, req, preauth).await,
+            Method::GET => handle_list(app, req, preauth).await,
             _ => json_error(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "MethodNotAllowed",
@@ -95,9 +103,9 @@ pub(crate) async fn handle_native(
             );
         }
         match *req.method {
-            Method::GET => handle_get(app, req, cluster_id).await,
-            Method::PATCH => handle_patch(app, req, cluster_id).await,
-            Method::DELETE => handle_delete(app, req, cluster_id).await,
+            Method::GET => handle_get(app, req, cluster_id, preauth).await,
+            Method::PATCH => handle_patch(app, req, cluster_id, preauth).await,
+            Method::DELETE => handle_delete(app, req, cluster_id, preauth).await,
             _ => json_error(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "MethodNotAllowed",
@@ -115,13 +123,34 @@ pub(crate) async fn handle_native(
     }
 }
 
+async fn auth_and_handoff(
+    app: &ControlApiApp,
+    req: &ControlHttpRequest<'_>,
+    is_write: bool,
+    preauth: PreAuthPermit,
+) -> std::result::Result<
+    (ControlCaller, PlanePermit, VerificationFreshness),
+    Box<Response<Full<Bytes>>>,
+> {
+    let freshness = freshness_for_mutation(is_write);
+    let caller = app
+        .authenticate(req, is_write, true, freshness)
+        .await
+        .map_err(|e| Box::new(auth_error_response(e, req.req_id)))?;
+    let cp_permit = preauth
+        .handoff(PlaneClass::Control)
+        .map_err(|rej| Box::new(crate::plane::native_rejection_response(rej, req.req_id)))?;
+    Ok((caller, cp_permit, freshness))
+}
+
 async fn handle_create(
     app: Arc<ControlApiApp>,
     req: &ControlHttpRequest<'_>,
+    preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
-    let caller = match app.authenticate(req, true, true).await {
-        Ok(c) => c,
-        Err(e) => return auth_error_response(e, req.req_id),
+    let (caller, _cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
     };
     let payload: CreateClusterPayload = match serde_json::from_slice(req.body) {
         Ok(p) => p,
@@ -140,7 +169,13 @@ async fn handle_create(
     let ns = caller.namespace().to_owned();
     let arn = Arn::kvstore_cluster(&app.region, &ns, &payload.cluster_id).to_gamja_arn();
     if let Err(e) = app
-        .authorize(&caller, kvstore_actions::CREATE_CLUSTER, arn, req.transport)
+        .authorize(
+            &caller,
+            kvstore_actions::CREATE_CLUSTER,
+            arn,
+            req.transport,
+            freshness,
+        )
         .await
     {
         return auth_error_response(e, req.req_id);
@@ -173,15 +208,22 @@ async fn handle_create(
 async fn handle_list(
     app: Arc<ControlApiApp>,
     req: &ControlHttpRequest<'_>,
+    preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
-    let caller = match app.authenticate(req, false, true).await {
-        Ok(c) => c,
-        Err(e) => return auth_error_response(e, req.req_id),
+    let (caller, _cp_permit, freshness) = match auth_and_handoff(&app, req, false, preauth).await {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
     };
     let ns = caller.namespace().to_owned();
     let arn = Arn::kvstore_cluster(&app.region, &ns, "*").to_gamja_arn();
     if let Err(e) = app
-        .authorize(&caller, kvstore_actions::LIST_CLUSTERS, arn, req.transport)
+        .authorize(
+            &caller,
+            kvstore_actions::LIST_CLUSTERS,
+            arn,
+            req.transport,
+            freshness,
+        )
         .await
     {
         return auth_error_response(e, req.req_id);
@@ -246,10 +288,11 @@ async fn handle_get(
     app: Arc<ControlApiApp>,
     req: &ControlHttpRequest<'_>,
     cluster_id: &str,
+    preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
-    let caller = match app.authenticate(req, false, true).await {
-        Ok(c) => c,
-        Err(e) => return auth_error_response(e, req.req_id),
+    let (caller, _cp_permit, freshness) = match auth_and_handoff(&app, req, false, preauth).await {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
     };
     if let Err(e) = validate_cluster_id(cluster_id) {
         return store_error_response(e, req.req_id);
@@ -262,6 +305,7 @@ async fn handle_get(
             kvstore_actions::DESCRIBE_CLUSTERS,
             arn,
             req.transport,
+            freshness,
         )
         .await
     {
@@ -296,10 +340,11 @@ async fn handle_patch(
     app: Arc<ControlApiApp>,
     req: &ControlHttpRequest<'_>,
     cluster_id: &str,
+    preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
-    let caller = match app.authenticate(req, true, true).await {
-        Ok(c) => c,
-        Err(e) => return auth_error_response(e, req.req_id),
+    let (caller, _cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
     };
     if let Err(e) = validate_cluster_id(cluster_id) {
         return store_error_response(e, req.req_id);
@@ -318,7 +363,13 @@ async fn handle_patch(
     let ns = caller.namespace().to_owned();
     let arn = Arn::kvstore_cluster(&app.region, &ns, cluster_id).to_gamja_arn();
     if let Err(e) = app
-        .authorize(&caller, kvstore_actions::MODIFY_CLUSTER, arn, req.transport)
+        .authorize(
+            &caller,
+            kvstore_actions::MODIFY_CLUSTER,
+            arn,
+            req.transport,
+            freshness,
+        )
         .await
     {
         return auth_error_response(e, req.req_id);
@@ -351,10 +402,11 @@ async fn handle_delete(
     app: Arc<ControlApiApp>,
     req: &ControlHttpRequest<'_>,
     cluster_id: &str,
+    preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
-    let caller = match app.authenticate(req, true, true).await {
-        Ok(c) => c,
-        Err(e) => return auth_error_response(e, req.req_id),
+    let (caller, _cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
+        Ok(ok) => ok,
+        Err(resp) => return *resp,
     };
     if let Err(e) = validate_cluster_id(cluster_id) {
         return store_error_response(e, req.req_id);
@@ -362,7 +414,13 @@ async fn handle_delete(
     let ns = caller.namespace().to_owned();
     let arn = Arn::kvstore_cluster(&app.region, &ns, cluster_id).to_gamja_arn();
     if let Err(e) = app
-        .authorize(&caller, kvstore_actions::DELETE_CLUSTER, arn, req.transport)
+        .authorize(
+            &caller,
+            kvstore_actions::DELETE_CLUSTER,
+            arn,
+            req.transport,
+            freshness,
+        )
         .await
     {
         return auth_error_response(e, req.req_id);

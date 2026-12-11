@@ -8,9 +8,10 @@
 //! DNS/IP and port, not their own listener or pod addresses.
 
 use gateway_kit::{
-    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RoleClaimAuthzSettings, RuntimeLimits,
-    default_agent_wait_secs, default_drain_secs, default_metrics_bind, load_env, loopback_addr,
-    read_config, resolve_relative_path,
+    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, PlaneIsolationLimits,
+    PlaneIsolationLimitsWire, RoleClaimAuthzSettings, RuntimeLimits, default_agent_wait_secs,
+    default_drain_secs, default_metrics_bind, load_env, loopback_addr, read_config,
+    resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -190,6 +191,24 @@ pub struct KvGatewayConfig {
     pub agent_wait_seconds: u64,
     #[serde(default = "default_clock_skew_secs")]
     pub max_clock_skew_seconds: u64,
+    /// Optional two-phase Pre-Auth / Control-Plane / Data-Plane isolation overrides.
+    /// Defaults to [`PlaneIsolationLimits::default_for_max_active`] sized from `max_connections`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_plane_isolation_opt"
+    )]
+    pub plane_isolation: Option<PlaneIsolationLimits>,
+}
+
+fn deserialize_plane_isolation_opt<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<PlaneIsolationLimits>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let wire = Option::<PlaneIsolationLimitsWire>::deserialize(deserializer)?;
+    Ok(wire.map(|w| w.into_limits(DEFAULT_MAX_CONNECTIONS)))
 }
 
 impl Default for KvGatewayConfig {
@@ -221,6 +240,7 @@ impl Default for KvGatewayConfig {
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
             max_clock_skew_seconds: default_clock_skew_secs(),
+            plane_isolation: None,
         }
     }
 }
@@ -337,6 +357,12 @@ impl KvGatewayConfig {
         kvstore::ClusterEndpoint::new(&self.public_endpoint_host, self.public_endpoint_port)
     }
 
+    /// Effective [`PlaneIsolationLimits`], defaulting from `max_connections` when omitted.
+    pub fn effective_plane_isolation(&self) -> PlaneIsolationLimits {
+        self.plane_isolation
+            .unwrap_or_else(|| PlaneIsolationLimits::default_for_max_active(self.max_connections))
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.public_endpoint()?;
         if self.region.is_empty() || self.region.len() > 64 {
@@ -389,6 +415,8 @@ impl KvGatewayConfig {
         }
         self.runtime_limits()
             .validate(128, BaseSpec::KVSTORE.invalid_limits_err)?;
+        self.effective_plane_isolation()
+            .validate(BaseSpec::KVSTORE.invalid_limits_err)?;
         self.base().validate(&BaseSpec::KVSTORE)
     }
 }
@@ -396,6 +424,42 @@ impl KvGatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plane_isolation_defaults_partial_toml_and_fail_closed_validation() {
+        let mut cfg = KvGatewayConfig {
+            public_endpoint_host: "edge.example.test".into(),
+            public_endpoint_port: 6379,
+            max_connections: 64,
+            ..Default::default()
+        };
+        let eff = cfg.effective_plane_isolation();
+        assert_eq!(eff, PlaneIsolationLimits::default_for_max_active(64));
+        assert!(cfg.validate().is_ok());
+
+        let parsed: KvGatewayConfig = toml::from_str(
+            r#"
+            public_endpoint_host = "edge.example.test"
+            public_endpoint_port = 6379
+            [plane_isolation.control]
+            max_concurrent = 4
+            "#,
+        )
+        .expect("partial plane_isolation TOML must deserialize");
+        assert_eq!(parsed.effective_plane_isolation().control.max_concurrent, 4);
+        assert!(parsed.validate().is_ok());
+
+        let mut bad = eff;
+        bad.control.max_concurrent = 0;
+        cfg.plane_isolation = Some(bad);
+        assert!(cfg.validate().is_err());
+
+        bad.control.max_concurrent = 4;
+        bad.data.rate_limit_rps = 100;
+        bad.data.burst = 0;
+        cfg.plane_isolation = Some(bad);
+        assert!(cfg.validate().is_err());
+    }
 
     #[test]
     fn public_endpoint_is_required_and_validated() {

@@ -9,8 +9,9 @@ use crate::{
 };
 use contracts::table::platform_specs::kvstore_platform_table_specs;
 use gateway_kit::{
-    ExtraMetricsProvider, GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
-    open_readonly_gateway_authority, remaining_drain, start_gateway_metrics_with_extra,
+    ExtraMetricsProvider, GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async,
+    drain_async_gateway, open_readonly_gateway_authority, remaining_drain,
+    start_gateway_metrics_with_extra,
 };
 use kvstore::{KvEngine, KvstoreControlStore, PubSubBroker, PubSubConfig};
 use model::{Error, Result, time::SystemClock};
@@ -46,6 +47,7 @@ pub struct KvGatewayNode {
     sync_task: Option<JoinHandle<()>>,
     pubsub: Arc<PubSubBroker>,
     preauth_budget: Arc<PreAuthMemoryBudget>,
+    plane: Arc<PlaneIsolation>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -127,6 +129,7 @@ impl KvGatewayNode {
             Arc::clone(&sync_tracker),
         ));
 
+        let plane = PlaneIsolation::new(config.effective_plane_isolation())?;
         let limits = RespServerLimits::new(
             config.preauth_memory_budget_bytes,
             config.max_pipeline_commands,
@@ -142,6 +145,7 @@ impl KvGatewayNode {
             config.cluster.clone(),
             tls_acceptor,
             limits,
+            Arc::clone(&plane),
         );
 
         let listener = TcpListener::bind(config.bind).await?;
@@ -153,11 +157,11 @@ impl KvGatewayNode {
             control_store,
             Arc::clone(&authority),
             Arc::clone(&sync_tracker),
+            Arc::clone(&plane),
             ControlApiConfig {
                 region: config.region.clone(),
                 role_claim: config.authz.role_claim.clone(),
                 max_clock_skew_secs: config.max_clock_skew_seconds,
-                max_active_requests: config.max_connections,
                 default_tls_enabled: config.tls.mode != KvTlsMode::Direct,
             },
         );
@@ -175,7 +179,7 @@ impl KvGatewayNode {
             config.metrics_bind,
             Arc::clone(&ready),
             pool.clone(),
-            Some(pubsub_metrics(Arc::clone(&pubsub))),
+            Some(gateway_metrics(Arc::clone(&pubsub), Arc::clone(&plane))),
         )?;
         let listener_stop = stop.clone();
         let listener_ready = ready.clone();
@@ -207,6 +211,7 @@ impl KvGatewayNode {
         });
         if let Err(err) = startup {
             let _ = task.await;
+            plane.drain().await;
             pubsub.shutdown().await;
             let _ = authority.quiesce(drain).await;
             let mut failure = Some(err);
@@ -236,6 +241,7 @@ impl KvGatewayNode {
             sync_task,
             pubsub,
             preauth_budget,
+            plane,
             authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -263,6 +269,11 @@ impl KvGatewayNode {
         &self.preauth_budget
     }
 
+    /// Shared two-phase Pre-Auth / Control-Plane / Data-Plane isolation controller.
+    pub fn plane(&self) -> &Arc<PlaneIsolation> {
+        &self.plane
+    }
+
     pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
         self.authority.as_ref()
     }
@@ -277,10 +288,11 @@ impl KvGatewayNode {
     }
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener & Pub/Sub pollers,
-    /// quiesce `Authority`, and stop probes.
+    /// drain all isolation planes, quiesce `Authority`, and stop probes.
     pub async fn shutdown(mut self) -> Result<()> {
         let auth = self.authority.take();
         let pubsub = Arc::clone(&self.pubsub);
+        let plane = Arc::clone(&self.plane);
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -293,6 +305,11 @@ impl KvGatewayNode {
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {
+                let _ = tokio::time::timeout(
+                    remaining_drain(deadline).max(Duration::from_millis(50)),
+                    plane.drain(),
+                )
+                .await;
                 pubsub.shutdown().await;
                 if let Some(auth) = auth {
                     auth.quiesce(remaining_drain(deadline)).await?;
@@ -382,8 +399,8 @@ fn generate_pod_id() -> String {
     format!("gw-kvstore-{}", model::hex::encode(&rand))
 }
 
-/// OpenMetrics counters for cross-pod Pub/Sub window enforcement and slow consumers.
-fn pubsub_metrics(pubsub: Arc<PubSubBroker>) -> ExtraMetricsProvider {
+/// OpenMetrics counters for cross-pod Pub/Sub and CP/DP plane isolation.
+fn gateway_metrics(pubsub: Arc<PubSubBroker>, plane: Arc<PlaneIsolation>) -> ExtraMetricsProvider {
     use std::fmt::Write as _;
     Arc::new(move || {
         let c = pubsub.counters();
@@ -420,6 +437,7 @@ fn pubsub_metrics(pubsub: Arc<PubSubBroker>) -> ExtraMetricsProvider {
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {value}\n"
             );
         }
+        out.push_str(&plane.render_openmetrics());
         out
     })
 }
