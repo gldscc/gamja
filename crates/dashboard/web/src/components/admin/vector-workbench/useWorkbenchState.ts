@@ -91,11 +91,6 @@ export function useWorkbenchState({
       return t('vector.query_failed');
     },
   });
-  const busy = queryAction.loading;
-  const error = queryAction.error ?? '';
-  const [result, setResult] = React.useState<
-    HybridSearchResponse | MultiVecSearchResponse | null
-  >(null);
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
 
@@ -140,54 +135,119 @@ export function useWorkbenchState({
     }
   }, [mode, payloadOp]);
 
+  // Raw form values are part of the identity too, so even an invalid edit
+  // supersedes the previous query. Table metadata refreshes alone do not.
+  const table = activeTable?.name ?? null;
+  const tableId = activeTable?.table_id ?? null;
+  const query = React.useMemo(
+    () => ({
+      table,
+      tableId,
+      mode,
+      denseIndex,
+      sparseIndex,
+      multiVecIndex,
+      denseVecRaw,
+      textQuery,
+      multiVecRaw,
+      payloadAttr,
+      payloadOp,
+      payloadVal,
+      payloadMax,
+      topK,
+      explain,
+    }),
+    [
+      table,
+      tableId,
+      mode,
+      denseIndex,
+      sparseIndex,
+      multiVecIndex,
+      denseVecRaw,
+      textQuery,
+      multiVecRaw,
+      payloadAttr,
+      payloadOp,
+      payloadVal,
+      payloadMax,
+      topK,
+      explain,
+    ],
+  );
+  const [submission, setSubmission] = React.useState<{
+    query: typeof query;
+    result: HybridSearchResponse | MultiVecSearchResponse | null;
+  } | null>(null);
+  const current = submission?.query === query ? submission : null;
+  const { reset } = queryAction;
+
+  // Cancel in-flight work on committed form changes, before the new form is
+  // interactive. The identity check above also hides a superseded result
+  // during the render that changes the query.
+  React.useLayoutEffect(() => {
+    reset();
+    setSubmission(null);
+    setPage(1);
+  }, [query, reset]);
+
   async function handleRun(event: React.FormEvent) {
     event.preventDefault();
-    if (!activeTable) return;
+    if (query.table === null) return;
+    const targetTable = query.table;
+    setSubmission({ query, result: null });
     setPage(1);
-    const parsedTopK = clampTopK(topK);
-    const filter = buildPayloadFilter(payloadAttr, payloadOp, payloadVal, payloadMax);
 
-    const res = await queryAction.run(async () => {
-      if (mode === 'colbert_maxsim') {
-        const parsedMulti = parseMultiVectorInput(
-          multiVecRaw,
-          t('vector.multi_vector_invalid'),
+    await queryAction.run(
+      async (signal) => {
+        const parsedTopK = clampTopK(query.topK);
+        const filter = buildPayloadFilter(
+          query.payloadAttr,
+          query.payloadOp,
+          query.payloadVal,
+          query.payloadMax,
         );
-        return multiVecSearchTable(
-          activeTable.name,
+        if (query.mode === 'colbert_maxsim') {
+          const parsedMulti = parseMultiVectorInput(
+            query.multiVecRaw,
+            t('vector.multi_vector_invalid'),
+          );
+          return multiVecSearchTable(
+            targetTable,
+            {
+              index_name: query.multiVecIndex,
+              query_vectors: parsedMulti,
+              payload_filter: filter,
+              top_k: parsedTopK,
+              explain: query.explain,
+              include_item: true,
+            },
+            csrfToken,
+            { signal },
+          );
+        }
+        const vec = parseVectorInput(query.denseVecRaw);
+        const useDense = query.mode !== 'bm25_rrf' || vec.length > 0;
+        const useSparse = query.mode === 'bm25_rrf';
+        return hybridSearchTable(
+          targetTable,
           {
-            index_name: multiVecIndex,
-            query_vectors: parsedMulti,
+            dense_index: useDense && query.denseIndex ? query.denseIndex : null,
+            dense_vector: useDense && vec.length > 0 ? vec : null,
+            sparse_index: useSparse && query.sparseIndex ? query.sparseIndex : null,
+            text_query: useSparse && query.textQuery.trim() ? query.textQuery.trim() : null,
+            fusion: useSparse ? { Rrf: { k: 60 } } : null,
             payload_filter: filter,
             top_k: parsedTopK,
-            explain,
+            explain: query.explain,
             include_item: true,
           },
           csrfToken,
+          { signal },
         );
-      }
-      const vec = parseVectorInput(denseVecRaw);
-      const useDense = mode !== 'bm25_rrf' || vec.length > 0;
-      const useSparse = mode === 'bm25_rrf';
-      return hybridSearchTable(
-        activeTable.name,
-        {
-          dense_index: useDense && denseIndex ? denseIndex : null,
-          dense_vector: useDense && vec.length > 0 ? vec : null,
-          sparse_index: useSparse && sparseIndex ? sparseIndex : null,
-          text_query: useSparse && textQuery.trim() ? textQuery.trim() : null,
-          fusion: useSparse ? { Rrf: { k: 60 } } : null,
-          payload_filter: filter,
-          top_k: parsedTopK,
-          explain,
-          include_item: true,
-        },
-        csrfToken,
-      );
-    });
-    if (res.ok) {
-      setResult(res.value);
-    }
+      },
+      { onSuccess: (result) => setSubmission({ query, result }) },
+    );
   }
 
   return {
@@ -218,9 +278,9 @@ export function useWorkbenchState({
     setTopK,
     explain,
     setExplain,
-    busy,
-    error,
-    result,
+    busy: current !== null && queryAction.loading,
+    error: current ? queryAction.error ?? '' : '',
+    result: current?.result ?? null,
     page,
     setPage,
     pageSize,

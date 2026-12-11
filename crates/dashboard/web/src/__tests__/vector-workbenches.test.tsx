@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { VectorWorkbench } from '@/components/admin/VectorWorkbench';
@@ -14,7 +14,7 @@ import {
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { VectorHybridWorkbench } from '@/components/user/tables/VectorHybridWorkbench';
 import * as api from '@/lib/api';
-import type { HybridScoredItem, TableOverviewView } from '@/lib/types';
+import type { HybridScoredItem, HybridSearchResponse, TableOverviewView } from '@/lib/types';
 import { SAMPLE_TABLE } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -44,6 +44,16 @@ function makeHits(count: number): HybridScoredItem[] {
     sparse_rank: i + 2,
     item: { title: { S: `Result ${i + 1}` }, embedding: { V: [0.1, 0.2] } },
   }));
+}
+
+function deferredSearch() {
+  let resolve!: (response: HybridSearchResponse) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<HybridSearchResponse>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 describe('components/shared/vectorQuery helpers', () => {
@@ -148,6 +158,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
           top_k: 10,
         }),
         'csrf-admin',
+        { signal: expect.any(AbortSignal) },
       ),
     );
 
@@ -185,6 +196,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
           fusion: { Rrf: { k: 60 } },
         }),
         'csrf-admin',
+        { signal: expect.any(AbortSignal) },
       ),
     );
 
@@ -204,6 +216,7 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
           payload_filter: { Eq: { attribute: 'tenant', value: 'acme' } },
         }),
         'csrf-admin',
+        { signal: expect.any(AbortSignal) },
       ),
     );
   });
@@ -242,9 +255,205 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
           query_vectors: [[0.5, 0.5]],
         }),
         'csrf-admin',
+        { signal: expect.any(AbortSignal) },
       ),
     );
     expect(await screen.findByText('ColBertMaxSim')).toBeInTheDocument();
+  });
+
+  it.each(['table', 'mode'] as const)(
+    'cancels a submitted ordinary query when the %s changes and ignores its late result',
+    async (selection) => {
+      const user = userEvent.setup();
+      const first = deferredSearch();
+      const second = deferredSearch();
+      const otherTable: TableOverviewView = { ...SAMPLE_TABLE, table_id: 2, name: 'other_rag' };
+      const hybridSearch = vi.mocked(api.hybridSearchTable);
+      const multiVecSearch = vi.mocked(api.multiVecSearchTable);
+      hybridSearch.mockReturnValueOnce(first.promise);
+      if (selection === 'table') {
+        hybridSearch.mockReturnValueOnce(second.promise);
+      } else {
+        multiVecSearch.mockReturnValueOnce(second.promise);
+      }
+
+      wrap(<VectorWorkbench tables={[SAMPLE_TABLE, otherTable]} csrfToken="csrf-admin" />);
+
+      await user.click(screen.getByRole('button', { name: 'Run Search' }));
+      const firstSignal = hybridSearch.mock.calls[0][3]?.signal;
+      expect(firstSignal?.aborted).toBe(false);
+
+      const tableChanged = selection === 'table';
+      const newTable = tableChanged ? otherTable : SAMPLE_TABLE;
+      await user.click(screen.getByRole('combobox', {
+        name: tableChanged ? 'Target table' : 'Vector query mode',
+      }));
+      await user.click(await screen.findByRole('option', {
+        name: tableChanged ? otherTable.name : 'ColBERT MaxSim',
+      }));
+
+      expect(firstSignal?.aborted).toBe(true);
+      const run = screen.getByRole('button', { name: 'Run Search' });
+      expect(run).toBeEnabled();
+      await user.click(run);
+      const newCall = tableChanged ? hybridSearch.mock.calls[1] : multiVecSearch.mock.calls[0];
+      expect(newCall[0]).toBe(newTable.name);
+      expect(newCall[3]?.signal?.aborted).toBe(false);
+
+      await act(async () => {
+        first.resolve({
+          table: SAMPLE_TABLE.name,
+          table_id: SAMPLE_TABLE.table_id,
+          items: makeHits(1),
+          plan: { execution_path: 'IvfRaBitQ4', estimated_candidates: 128, selectivity_bps: 8500 },
+        });
+      });
+      expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+      expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
+      expect(run).toBeDisabled();
+
+      await act(async () => {
+        second.resolve({
+          table: newTable.name,
+          table_id: newTable.table_id,
+          items: makeHits(2).slice(1),
+          plan: null,
+        });
+      });
+      expect(screen.getByText('doc#2')).toBeInTheDocument();
+      expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+      expect(run).toBeEnabled();
+    },
+  );
+
+  it('invalidates a pending multi-vector query on an invalid edit even without a replacement request', async () => {
+    const user = userEvent.setup();
+    const pending = deferredSearch();
+    const multiVecSearch = vi.mocked(api.multiVecSearchTable);
+    multiVecSearch.mockReturnValueOnce(pending.promise);
+    wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
+
+    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+    await user.click(await screen.findByRole('option', { name: 'ColBERT MaxSim' }));
+    const run = screen.getByRole('button', { name: 'Run Search' });
+    await user.click(run);
+    const signal = multiVecSearch.mock.calls[0][3]?.signal;
+    expect(signal?.aborted).toBe(false);
+
+    fireEvent.change(screen.getByPlaceholderText('[[0.1, 0.2], [0.3, 0.4]]'), {
+      target: { value: '[]' },
+    });
+    expect(signal?.aborted).toBe(true);
+    await act(async () => {
+      pending.resolve({
+        table: SAMPLE_TABLE.name,
+        table_id: SAMPLE_TABLE.table_id,
+        items: makeHits(1),
+        plan: { execution_path: 'ColBertMaxSim', estimated_candidates: 16, selectivity_bps: 10000 },
+      });
+    });
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    expect(screen.queryByText('ColBertMaxSim')).not.toBeInTheDocument();
+    expect(run).toBeEnabled();
+
+    await user.click(run);
+    expect(
+      await screen.findByText('Multi-vector query must be a non-empty JSON array of vectors'),
+    ).toBeInTheDocument();
+    expect(multiVecSearch).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    expect(screen.queryByText('ColBertMaxSim')).not.toBeInTheDocument();
+  });
+
+  it('hides successful hits and plans on edits, edit-and-revert, and a failed replacement', async () => {
+    const user = userEvent.setup();
+    const failed = deferredSearch();
+    vi.mocked(api.hybridSearchTable)
+      .mockResolvedValueOnce({
+        table: SAMPLE_TABLE.name,
+        table_id: SAMPLE_TABLE.table_id,
+        items: makeHits(1),
+        plan: { execution_path: 'IvfRaBitQ4', estimated_candidates: 128, selectivity_bps: 8500 },
+      })
+      .mockReturnValueOnce(failed.promise);
+    wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
+
+    const run = screen.getByRole('button', { name: 'Run Search' });
+    await user.click(run);
+    expect(await screen.findByText('doc#1')).toBeInTheDocument();
+    expect(screen.getByText('IvfRaBitQ4')).toBeInTheDocument();
+
+    const input = screen.getByPlaceholderText('0.1, 0.2, 0.3, 0.4');
+    fireEvent.change(input, { target: { value: '0.5, 0.6' } });
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: '0.1, 0.2, 0.3, 0.4' } });
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { value: '0.5, 0.6' } });
+
+    await user.click(run);
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    await act(async () => failed.reject(new api.ApiError(500)));
+    expect(screen.getByText('Query failed (500)')).toBeInTheDocument();
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
+    expect(screen.queryByText('No matching items returned.')).not.toBeInTheDocument();
+  });
+
+  it('clears results for a same-query resubmission, and ignores an aborted error after an edit', async () => {
+    const user = userEvent.setup();
+    const failed = deferredSearch();
+    const stale = deferredSearch();
+    vi.mocked(api.hybridSearchTable)
+      .mockResolvedValueOnce({
+        table: SAMPLE_TABLE.name,
+        table_id: SAMPLE_TABLE.table_id,
+        items: makeHits(1),
+        plan: { execution_path: 'IvfRaBitQ4', estimated_candidates: 128, selectivity_bps: 8500 },
+      })
+      .mockReturnValueOnce(failed.promise)
+      .mockReturnValueOnce(stale.promise);
+    wrap(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
+
+    const run = screen.getByRole('button', { name: 'Run Search' });
+    await user.click(run);
+    expect(await screen.findByText('doc#1')).toBeInTheDocument();
+
+    await user.click(run);
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+    expect(screen.queryByText('IvfRaBitQ4')).not.toBeInTheDocument();
+    await act(async () => failed.reject(new api.ApiError(500)));
+    expect(screen.getByText('Query failed (500)')).toBeInTheDocument();
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
+
+    await user.click(run);
+    const signal = vi.mocked(api.hybridSearchTable).mock.calls[2][3]?.signal;
+    await user.click(screen.getByRole('switch', { name: 'Explain plan' }));
+    expect(signal?.aborted).toBe(true);
+    await act(async () => stale.reject(new api.ApiError(429)));
+    expect(screen.queryByText('Query failed (429)')).not.toBeInTheDocument();
+    expect(screen.queryByText('Query failed (500)')).not.toBeInTheDocument();
+    expect(run).toBeEnabled();
+  });
+
+  it('preserves results across table metadata refreshes but invalidates a replaced table identity', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.hybridSearchTable).mockResolvedValueOnce({
+      table: SAMPLE_TABLE.name,
+      table_id: SAMPLE_TABLE.table_id,
+      items: makeHits(1),
+      plan: null,
+    });
+    const { rerender } = render(<VectorWorkbench tables={[SAMPLE_TABLE]} csrfToken="csrf-admin" />);
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    expect(await screen.findByText('doc#1')).toBeInTheDocument();
+
+    rerender(<VectorWorkbench tables={[{ ...SAMPLE_TABLE }]} csrfToken="csrf-admin" />);
+    expect(screen.getByText('doc#1')).toBeInTheDocument();
+
+    const replacement = { ...SAMPLE_TABLE, table_id: SAMPLE_TABLE.table_id + 1 };
+    rerender(<VectorWorkbench tables={[replacement]} csrfToken="csrf-admin" />);
+    expect(screen.queryByText('doc#1')).not.toBeInTheDocument();
   });
 
   it('displays API error banner on 500 failure and disables Run Search when tables list is empty', async () => {
