@@ -439,3 +439,70 @@ pub(super) async fn read(
         })
     })
 }
+
+#[cfg(test)]
+mod publication_owner_tests {
+    use super::publication_owner;
+    use crate::server::{PeerConnection, dispatch::RpcRequest, limits::InboundBody};
+    use contracts::s3_events::S3EventOwner;
+    use hyper::HeaderMap;
+    use pki::{PeerPrincipal, PeerRole};
+    use std::sync::Arc;
+
+    fn peer(role: PeerRole) -> Arc<PeerConnection> {
+        Arc::new(PeerConnection {
+            fingerprint: [0x11; 16],
+            principal: PeerPrincipal {
+                role,
+                node_id: "node-1".into(),
+                fingerprint: [0x11; 16],
+            },
+        })
+    }
+
+    fn req_with_owner(role: Option<PeerRole>, owner_header: Option<&str>) -> RpcRequest {
+        let mut headers = HeaderMap::new();
+        if let Some(val) = owner_header {
+            headers.insert(
+                contracts::headers::S3_PUBLICATION_OWNER,
+                val.parse().unwrap(),
+            );
+        }
+        RpcRequest {
+            path: "/v1/objects/write".into(),
+            headers,
+            peer: role.map(peer),
+            remote_addr: None,
+            body: InboundBody::Inline(None),
+        }
+    }
+
+    #[test]
+    fn non_gw_s3_roles_carrying_owner_header_are_rejected_with_unauthorized() {
+        let owner = "tenant-a:7:4:3";
+        for role in [
+            None,
+            Some(PeerRole::Console),
+            Some(PeerRole::Agent),
+            Some(PeerRole::Controller),
+            Some(PeerRole::GatewayNfs),
+        ] {
+            let err = publication_owner(&req_with_owner(role, Some(owner))).unwrap_err();
+            assert!(
+                matches!(err, model::Error::Unauthorized),
+                "role {role:?} carrying owner header must fail with Unauthorized, got {err:?}"
+            );
+        }
+        assert_eq!(
+            publication_owner(&req_with_owner(Some(PeerRole::GatewayS3), Some(owner))).unwrap(),
+            S3EventOwner::Verified {
+                namespace: "tenant-a".to_owned(),
+                bucket_generation: "7:4:3".to_owned(),
+            }
+        );
+        assert_eq!(
+            publication_owner(&req_with_owner(Some(PeerRole::Console), None)).unwrap(),
+            S3EventOwner::Unverified
+        );
+    }
+}

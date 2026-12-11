@@ -1649,19 +1649,13 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         ObjectCondition::Any,
         &[],
     )?;
-    let evt_after_disable = CloudEvent::new(
-        "evt-3way-2",
-        "gamja/gw-s3",
-        "io.gamja.storage.object.put",
-        1_700_000_002_000,
-        "kbase/docs/after-disable.md",
-        EventSeverity::Info,
-        json!({"bucket": "kbase", "key": "docs/after-disable.md", "dataset_id": kb_ds.0, "etag": "et-3way-2"}),
-    );
-    s3_rag.call(&AutoRagRpcReq::EnqueueEvent {
-        event: evt_after_disable,
-        dataset_hint_id: Some(kb_ds.0),
-    })?;
+    assert!(wait_for(5, || {
+        ingested.lock().iter().any(|event| {
+            event.event_type == data_plane_events::OBJECT_CREATED
+                && event.subject == "kbase/docs/after-disable.md"
+                && event.data["dataset_id"].as_u64() == Some(kb_ds.0)
+        })
+    }));
     let drained = match ctrl_rag.call(&AutoRagRpcReq::DrainNow)? {
         AutoRagRpcResp::Drained(n) => n,
         other => panic!("unexpected autorag drain reply: {other:?}"),

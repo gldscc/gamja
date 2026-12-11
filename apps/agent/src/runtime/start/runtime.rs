@@ -137,6 +137,8 @@ pub(super) fn start_rpc_and_metrics(
     if let Some(repl) = &repl_shield.replication {
         repl.attach_peer_pool(Arc::clone(&storage.peer_pool))?;
         repl.startup_follower_catchup()?;
+    } else {
+        storage.microstore_router.migrate_s3_descriptors_all()?;
     }
 
     let rpc_agent_admin = Arc::new(TableTelemetryAgentAdmin::new(

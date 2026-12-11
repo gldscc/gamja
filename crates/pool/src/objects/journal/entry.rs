@@ -11,9 +11,9 @@ use model::{
 use volume::{Store, budget::MemoryLease, journal::Record};
 
 pub(super) const MUTATION_BYTES: usize = 4 + 32 + 4 + 32;
-const HAS_S3_SOURCE: u32 = 1 << 31;
-const DESCRIPTOR_V2: u32 = 1 << 30;
-const MAX_BUCKET_BYTES: usize = 256;
+pub(super) const HAS_S3_SOURCE: u32 = 1 << 31;
+pub(super) const DESCRIPTOR_V2: u32 = 1 << 30;
+pub(super) const MAX_BUCKET_BYTES: usize = 256;
 const MAX_SOURCE_BYTES: usize = 5
     + MAX_BUCKET_BYTES
     + MAX_CALLER_PRINCIPAL_BYTES
@@ -22,7 +22,7 @@ pub(super) const MAX_DESCRIPTOR_BYTES: usize =
     4 + MAX_RESULT_BYTES + MAX_FRAMES * PTR_DELTA_BYTES + MAX_SOURCE_BYTES;
 pub(super) const DESCRIPTOR_MEMORY: usize = 2 * MAX_DESCRIPTOR_BYTES + 1024;
 
-pub(super) fn key_hash(dataset: DatasetId, key: &str) -> [u8; 32] {
+pub(crate) fn key_hash(dataset: DatasetId, key: &str) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&dataset.0.to_be_bytes());
     hash.update(key.as_bytes());
@@ -68,13 +68,13 @@ pub(super) struct Descriptor {
     pub memory: MemoryLease,
 }
 
-pub(super) struct Entry {
+pub(crate) struct Entry {
     key_hash: [u8; 32],
     description_bytes: usize,
     description_hash: [u8; 32],
 }
 
-fn decode_ptrs(mut bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
+pub(super) fn decode_ptrs(mut bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
     let mut ptrs = Vec::with_capacity(bytes.len() / PTR_INLINE_BYTES);
     while !bytes.is_empty() {
         let Some(&codec_raw) = bytes.get(4) else {
@@ -148,7 +148,7 @@ impl Entry {
                 "Native S3 journal descriptor digest differs",
             ));
         }
-        let mut descriptor = self.parse_descriptor(memory, &bytes)?;
+        let mut descriptor = self.parse_descriptor(store, memory, &bytes)?;
         drop(bytes);
         let source_bytes = descriptor.source.as_ref().map_or(0, |source| {
             source.bucket.capacity()
@@ -171,50 +171,26 @@ impl Entry {
         Ok(descriptor)
     }
 
-    fn parse_descriptor(&self, memory: MemoryLease, bytes: &[u8]) -> Result<Descriptor> {
-        let (size, contents) = bytes.split_first_chunk::<4>().ok_or_else(|| {
+    fn parse_descriptor(
+        &self,
+        store: &Store,
+        memory: MemoryLease,
+        bytes: &[u8],
+    ) -> Result<Descriptor> {
+        let (size, _) = bytes.split_first_chunk::<4>().ok_or_else(|| {
             Error::corruption("Native S3 journal object descriptor length differs")
         })?;
         let flags = u32::from_be_bytes(*size);
         if flags & DESCRIPTOR_V2 == 0 {
-            return Err(Error::corruption(
-                "unsupported S3 approval descriptor version",
-            ));
+            return super::migration::decode_unstamped_v1_descriptor(
+                store,
+                bytes,
+                self.key_hash,
+                memory,
+            );
         }
-        let size = (flags & !(HAS_S3_SOURCE | DESCRIPTOR_V2)) as usize;
-        let (object, tail) = contents
-            .split_at_checked(size)
-            .filter(|_| size <= MAX_RESULT_BYTES)
-            .ok_or_else(|| {
-                Error::corruption("Native S3 journal object descriptor length differs")
-            })?;
-        let object = decode_publication_result(object)?;
-        let mut tail = BinaryReader::new(tail, "S3 approval descriptor");
-        let source = if flags & HAS_S3_SOURCE != 0 {
-            let kind = ObjectCreatedKind::from_tag(tail.read_u8()?)?;
-            let bucket = tail.read_str_u16(MAX_BUCKET_BYTES, "S3 bucket", Endian::Big)?;
-            let principal =
-                tail.read_str_u16(MAX_CALLER_PRINCIPAL_BYTES, "S3 principal", Endian::Big)?;
-            Some(S3EventPublicationSource {
-                kind,
-                bucket: bucket.to_owned(),
-                principal: principal.to_owned(),
-                owner: contracts::s3_events::codec::read_owner(&mut tail)?,
-            })
-        } else {
-            None
-        };
-        let ptrs = decode_ptrs(tail.remaining())?;
-        let ObjectReference::Blob(receipt) = &object.reference else {
-            return Err(Error::corruption(
-                "Native S3 journal descriptor is not a Blob",
-            ));
-        };
-        if key_hash(object.dataset_id, &object.key) != self.key_hash
-            || object.size != ptrs.iter().map(|ptr| u64::from(ptr.raw_len)).sum::<u64>()
-            || object.size > contracts::MAX_BUFFERED_PUT_BYTES as u64
-            || object.content_hash != Some(receipt.content_hash)
-        {
+        let (object, source, ptrs) = parse_v2_descriptor_parts(bytes)?;
+        if key_hash(object.dataset_id, &object.key) != self.key_hash {
             return Err(Error::corruption(
                 "Native S3 journal descriptor identity differs",
             ));
@@ -226,4 +202,54 @@ impl Entry {
             memory,
         })
     }
+}
+
+pub(super) fn parse_v2_descriptor_parts(
+    bytes: &[u8],
+) -> Result<(ObjectInfo, Option<S3EventPublicationSource>, Vec<ExtentPtr>)> {
+    let (size, contents) = bytes
+        .split_first_chunk::<4>()
+        .ok_or_else(|| Error::corruption("Native S3 journal object descriptor length differs"))?;
+    let flags = u32::from_be_bytes(*size);
+    if flags & DESCRIPTOR_V2 == 0 {
+        return Err(Error::corruption(
+            "unsupported S3 approval descriptor version",
+        ));
+    }
+    let size = (flags & !(HAS_S3_SOURCE | DESCRIPTOR_V2)) as usize;
+    let (object, tail) = contents
+        .split_at_checked(size)
+        .filter(|_| size <= MAX_RESULT_BYTES)
+        .ok_or_else(|| Error::corruption("Native S3 journal object descriptor length differs"))?;
+    let object = decode_publication_result(object)?;
+    let mut tail = BinaryReader::new(tail, "S3 approval descriptor");
+    let source = if flags & HAS_S3_SOURCE != 0 {
+        let kind = ObjectCreatedKind::from_tag(tail.read_u8()?)?;
+        let bucket = tail.read_str_u16(MAX_BUCKET_BYTES, "S3 bucket", Endian::Big)?;
+        let principal =
+            tail.read_str_u16(MAX_CALLER_PRINCIPAL_BYTES, "S3 principal", Endian::Big)?;
+        Some(S3EventPublicationSource {
+            kind,
+            bucket: bucket.to_owned(),
+            principal: principal.to_owned(),
+            owner: contracts::s3_events::codec::read_owner(&mut tail)?,
+        })
+    } else {
+        None
+    };
+    let ptrs = decode_ptrs(tail.remaining())?;
+    let ObjectReference::Blob(receipt) = &object.reference else {
+        return Err(Error::corruption(
+            "Native S3 journal descriptor is not a Blob",
+        ));
+    };
+    if object.size != ptrs.iter().map(|ptr| u64::from(ptr.raw_len)).sum::<u64>()
+        || object.size > contracts::MAX_BUFFERED_PUT_BYTES as u64
+        || object.content_hash != Some(receipt.content_hash)
+    {
+        return Err(Error::corruption(
+            "Native S3 journal descriptor identity differs",
+        ));
+    }
+    Ok((object, source, ptrs))
 }

@@ -9,7 +9,7 @@ pub use bytes::Bytes;
 pub use owner::Owner;
 pub use runtime::{
     Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, RoutedShardEntry,
-    Runtime, ShardProjectHook, TableKvProjectObserver,
+    Runtime, ShardProjectHook, ShardStampHook, ShardSupersedeHook, TableKvProjectObserver,
 };
 pub(crate) use table_kv::is_allowed_tkv1_kv_key;
 pub use volume::journal::approval::PendingStatus;
