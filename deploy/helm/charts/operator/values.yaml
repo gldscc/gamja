@@ -1,5 +1,5 @@
 image:
-  repository: ghcr.io/sigee-hub/gamja-operator
+  repository: ghcr.io/gldscc/gamja-operator
   # Empty `tag` derives from `.Chart.AppVersion` automatically.
   tag: ""
   pullPolicy: IfNotPresent

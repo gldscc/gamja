@@ -511,7 +511,7 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
     assert pod_spec["securityContext"]["runAsUser"] == 10001
     assert pod_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
     container = pod_spec["containers"][0]
-    assert container["image"] == "ghcr.io/sigee-hub/gamja-operator:0.2.0"
+    assert container["image"] == "ghcr.io/gldscc/gamja-operator:0.2.0"
     assert container["livenessProbe"]["httpGet"]["path"] == "/healthz"
     assert container["readinessProbe"]["httpGet"]["path"] == "/readyz"
     assert container["ports"][0]["containerPort"] == 8080
