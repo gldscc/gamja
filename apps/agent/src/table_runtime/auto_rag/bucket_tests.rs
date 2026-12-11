@@ -5,6 +5,7 @@
 use super::{
     AgentAutoRagRpc, AutoRagBranchReader, AutoRagEmbedderFactory, AutoRagListedObject,
     AutoRagObjectReader, AutoRagRuntime, DEFAULT_AUTO_RAG_QUEUE_CAPACITY, UpsertPrecondition,
+    catalog_port::GenerationActivation,
 };
 use crate::{
     catalog::{AgentBranchRpc, Catalog},
@@ -702,13 +703,13 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     );
     // Even before job checkpoint recovery, history resolves both sides of the committed switch.
     assert_eq!(
-        rt.branch_generation(Some(name.as_str()), None, before_switch)?
+        rt.branch_generation(Some(name.as_str()), None, before_switch, |_| None)?
             .unwrap()
             .id,
         old_id
     );
     assert_eq!(
-        rt.branch_generation(Some(name.as_str()), None, after_switch)?
+        rt.branch_generation(Some(name.as_str()), None, after_switch, |_| None)?
             .unwrap()
             .id,
         pending.table_id
@@ -737,7 +738,7 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
 
     // Historical queries on each side of the committed switch resolve to the exact generation.
     let pre_binding = rt
-        .branch_generation(Some(name.as_str()), None, before_switch)?
+        .branch_generation(Some(name.as_str()), None, before_switch, |_| None)?
         .unwrap();
     assert_eq!(pre_binding.id, old_id);
     let pre_hits = engine.vector_query_branch(
@@ -750,7 +751,7 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     assert!(!pre_hits.hits.is_empty());
 
     let post_binding = rt
-        .branch_generation(Some(name.as_str()), None, after_switch)?
+        .branch_generation(Some(name.as_str()), None, after_switch, |_| None)?
         .unwrap();
     assert_eq!(post_binding.id, pending.table_id);
     let post_hits = engine.vector_query_branch(
@@ -777,12 +778,12 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     rt.attach_branch_reader(Arc::downgrade(&no_branches));
     assert!(rt.drain_retired_generations(&mut recovered, u64::MAX)? >= 1);
     assert_retired(
-        rt.branch_generation(Some(name.as_str()), None, before_switch)
+        rt.branch_generation(Some(name.as_str()), None, before_switch, |_| None)
             .err()
             .expect("before-switch timestamp must resolve to retired old generation"),
     );
     let post_after_retire = rt
-        .branch_generation(Some(name.as_str()), None, after_switch)?
+        .branch_generation(Some(name.as_str()), None, after_switch, |_| None)?
         .unwrap();
     assert_eq!(post_after_retire.id, pending.table_id);
     assert!(
@@ -1707,6 +1708,15 @@ impl K4BucketFixture {
 
 #[test]
 fn branches_serve_while_staging_shard_is_fenced_before_swap() -> Result<()> {
+    assert_fenced_generation_reads(false)
+}
+
+#[test]
+fn as_of_reads_fail_closed_when_new_generation_is_fenced_before_job_checkpoint() -> Result<()> {
+    assert_fenced_generation_reads(true)
+}
+
+fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let K4BucketFixture {
         router,
@@ -1773,7 +1783,7 @@ fn branches_serve_while_staging_shard_is_fenced_before_swap() -> Result<()> {
         runtime.engine().record_branch_timestamp(fork_at)?;
         let branch = fork_branch(&branch_rpc, name.as_str(), branch_name, fork_at)?;
         assert_eq!(
-            rag.branch_generation(Some(name.as_str()), None, fork_at)?
+            rag.branch_generation(Some(name.as_str()), None, fork_at, |_| None)?
                 .is_some(),
             has_binding,
         );
@@ -1785,9 +1795,12 @@ fn branches_serve_while_staging_shard_is_fenced_before_swap() -> Result<()> {
     req.provider_id = Some("p1".into());
     rag.put_bucket_auto_index(&req)?;
     let job = rag.zero_egress_worker().get_bucket_job("k4docs")?.unwrap();
-    let pending = job.pending_generation.unwrap().table_id;
-    let pending_generation = table_router.get_table_generation(pending, false)?.unwrap();
-    assert_eq!(pending_generation.activated_at_ms, None);
+    let pending = job.pending_generation.as_ref().unwrap().table_id;
+    let catalog_port = rag.catalog_port();
+    assert!(matches!(
+        catalog_port.read_generation_activation(pending),
+        GenerationActivation::NotActivated
+    ));
     let staging_shard = router.shard_for_key_healthy(&pending.0.to_be_bytes())?;
     assert_ne!(staging_shard.shard_id, router.primary_shard().shard_id);
     assert_ne!(
@@ -1796,17 +1809,70 @@ fn branches_serve_while_staging_shard_is_fenced_before_swap() -> Result<()> {
             .shard_for_key_healthy(&active.0.to_be_bytes())?
             .shard_id
     );
-    assert!(staging_shard.fence("staging shard unavailable before swap"));
-    assert!(table_router.get_table_generation(pending, false).is_err());
+    let describe = |ctx| match branch_rpc.handle_table_branch(BranchTableRpcReq::DescribeTable {
+        ctx,
+        table_name: name.to_string(),
+    })? {
+        BranchTableRpcResp::TableSchema(schema) => {
+            Ok((schema.id, schema.vector_indexes[0].dimension))
+        }
+        BranchTableRpcResp::Err(error) => Err(error.into_model()),
+        response => panic!("unexpected branch response {response:?}"),
+    };
+    let before_switch = 1_100;
+    let switch_at = 1_200;
+    let after_switch = 1_500;
+    let main_as_of = |timestamp| TableBranchContext {
+        branch_name: None,
+        as_of_ms: Some(timestamp),
+    };
+    assert_eq!(describe(main_as_of(after_switch))?, (active, 4));
 
-    for (branch, vectors) in branches {
-        let described = branch_rpc.handle_table_branch(BranchTableRpcReq::DescribeTable {
-            ctx: branch_ctx(&branch),
-            table_name: name.to_string(),
-        })?;
-        assert!(
-            matches!(described, BranchTableRpcResp::TableSchema(schema) if schema.id == active)
+    let mut new_branch = None;
+    if commit_swap {
+        // Commit the catalog binding directly and leave the Auto-RAG job uncheckpointed.
+        table_router.swap_table_name_binding(&name, active, pending, switch_at)?;
+        assert_eq!(
+            rag.zero_egress_worker().get_bucket_job("k4docs")?,
+            Some(job)
         );
+        assert!(matches!(
+            catalog_port.read_generation_activation(pending),
+            GenerationActivation::Activated(at) if at == switch_at
+        ));
+        assert_eq!(describe(main_as_of(before_switch))?, (active, 4));
+        assert_eq!(describe(main_as_of(after_switch))?, (pending, 8));
+
+        table_router
+            .engine_for_table(pending)?
+            .engine()
+            .record_branch_timestamp(after_switch)?;
+        let branch = fork_branch(&branch_rpc, name.as_str(), "new-generation", after_switch)?;
+        assert_eq!(describe(branch_ctx(&branch))?, (pending, 8));
+        new_branch = Some(branch);
+    }
+
+    assert!(staging_shard.fence("generation metadata unavailable"));
+    assert!(matches!(
+        catalog_port.read_generation_activation(pending),
+        GenerationActivation::Unavailable(_)
+    ));
+    for timestamp in [before_switch, after_switch] {
+        assert!(matches!(
+            describe(main_as_of(timestamp)),
+            Err(Error::ResourceExhausted(_))
+        ));
+    }
+    if let Some(branch) = new_branch {
+        assert!(matches!(
+            describe(branch_ctx(&branch)),
+            Err(Error::ResourceExhausted(_))
+        ));
+    }
+    for (branch, vectors) in branches {
+        let mut ctx = branch_ctx(&branch);
+        ctx.as_of_ms = Some(after_switch);
+        assert_eq!(describe(ctx)?, (active, 4));
         assert_eq!(
             query_branch_vectors(&branch_rpc, &branch, active, 4)?,
             vectors

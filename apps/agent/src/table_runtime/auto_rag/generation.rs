@@ -1,10 +1,10 @@
 //! Auto-index generation history and the durable fence around retirement.
 
-use super::runtime::AutoRagRuntime;
+use super::{catalog_port::GenerationActivation, runtime::AutoRagRuntime};
 use contracts::{
     auto_rag::{BucketAutoIndexJobRecord, GenerationRetirement, auto_index_generation_retired},
     branch::{BranchId, BranchRef},
-    table::TableId,
+    table::{TableId, TableSchema},
 };
 use model::{Error, Result, log};
 use table::auto_rag::AutoRagWorker;
@@ -117,7 +117,7 @@ impl AutoRagRuntime {
         table_id: Option<TableId>,
         fork_as_of: u64,
     ) -> Result<Option<BranchGeneration>> {
-        self.resolve_branch_generation(table_name, table_id, fork_as_of, false)
+        self.resolve_branch_generation(table_name, table_id, fork_as_of, |_| None)
     }
 
     fn resolve_branch_generation(
@@ -125,7 +125,7 @@ impl AutoRagRuntime {
         table_name: Option<&str>,
         table_id: Option<TableId>,
         fork_as_of: u64,
-        serving: bool,
+        fork_schema: impl FnOnce(&str) -> Option<Box<TableSchema>>,
     ) -> Result<Option<BranchGeneration>> {
         if self.enrolled {
             return Ok(None);
@@ -146,20 +146,31 @@ impl AutoRagRuntime {
             {
                 continue;
             }
-            let committed_pending = match &job.pending_generation {
-                Some(pending) => {
-                    let catalog = self.catalog_port();
-                    // A fenced staging shard must not block a branch that can use the
-                    // recorded generation history or its ordinary branch snapshot.
-                    let meta = if serving && !pending_matches {
-                        catalog.get_available_table_generation(pending.table_id)?
-                    } else {
-                        catalog.get_table_generation(pending.table_id)?
-                    };
-                    meta.and_then(|meta| meta.activated_at_ms)
-                        .map(|activated_at| (pending, activated_at))
+            let committed_pending = if let Some(pending) = &job.pending_generation {
+                match self
+                    .catalog_port()
+                    .read_generation_activation(pending.table_id)
+                {
+                    GenerationActivation::NotActivated => None,
+                    GenerationActivation::Activated(at) => Some((pending, at)),
+                    GenerationActivation::Unavailable(error) => {
+                        // The job can still refer to the old generation after the binding swap.
+                        return fork_schema(&job.target_table)
+                            .and_then(|schema| BranchGeneration::from_fork_schema(&job, schema))
+                            .map(Some)
+                            .ok_or_else(|| {
+                                Error::ResourceExhausted(
+                                    format!(
+                                        "auto-index generation {} activation unavailable: {error}",
+                                        pending.table_id.get()
+                                    )
+                                    .into(),
+                                )
+                            });
+                    }
                 }
-                None => None,
+            } else {
+                None
             };
             let historical = job
                 .retiring_generations
@@ -205,6 +216,7 @@ impl AutoRagRuntime {
                 table: job.target_table,
                 historical: is_historical,
                 state,
+                fork_schema: None,
             }));
         }
         Ok(None)
@@ -217,9 +229,10 @@ impl AutoRagRuntime {
         table_name: Option<&str>,
         table_id: Option<TableId>,
         fork_as_of: u64,
+        fork_schema: impl FnOnce(&str) -> Option<Box<TableSchema>>,
     ) -> Result<Option<BranchGeneration>> {
         let Some(binding) =
-            self.resolve_branch_generation(table_name, table_id, fork_as_of, true)?
+            self.resolve_branch_generation(table_name, table_id, fork_as_of, fork_schema)?
         else {
             return Ok(None);
         };
@@ -236,9 +249,31 @@ pub(crate) struct BranchGeneration {
     table: String,
     historical: bool,
     pub state: GenerationRetirement,
+    pub fork_schema: Option<Box<TableSchema>>,
 }
 
 impl BranchGeneration {
+    fn from_fork_schema(job: &BucketAutoIndexJobRecord, schema: Box<TableSchema>) -> Option<Self> {
+        let id = schema.id;
+        let (generation, state, historical) = if id == job.active_table_id {
+            // Activation is unknown, so this table could already have been superseded.
+            (job.active_generation, GenerationRetirement::Pending, true)
+        } else if let Some(pending) = job.pending_generation.as_ref().filter(|p| p.table_id == id) {
+            (pending.generation, GenerationRetirement::Pending, false)
+        } else {
+            let retired = job.retiring_generations.iter().find(|r| r.table_id == id)?;
+            (retired.generation, retired.state, true)
+        };
+        Some(Self {
+            id,
+            generation,
+            table: job.target_table.clone(),
+            historical,
+            state,
+            fork_schema: Some(schema),
+        })
+    }
+
     fn retired(&self) -> Error {
         auto_index_generation_retired(&self.table, self.generation)
     }

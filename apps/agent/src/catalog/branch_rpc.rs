@@ -78,11 +78,18 @@ impl AgentBranchRpc {
             .map(BranchId::parse)
             .transpose()?;
         if let Some(branch) = branch.filter(|id| !id.is_main()) {
-            let branch_ref = self
-                .branch_router
-                .get_branch(&branch)?
-                .filter(|b| b.status != BranchStatus::Deleted)
-                .ok_or(Error::NotFound)?;
+            let branch_ref = self.branch_router.get_branch(&branch)?.ok_or_else(|| {
+                if self.all_shards_healthy() {
+                    Error::NotFound
+                } else {
+                    Error::ResourceExhausted(
+                        format!("fork record for branch '{branch}' unavailable").into(),
+                    )
+                }
+            })?;
+            if branch_ref.status == BranchStatus::Deleted {
+                return Err(Error::NotFound);
+            }
             return Ok(Some((branch_ref.base_timestamp_ms, Some(branch_ref))));
         }
         Ok(ctx.as_of_ms.map(|timestamp| (timestamp, None)))
@@ -109,13 +116,26 @@ impl AgentBranchRpc {
         name: Option<&str>,
         id: Option<TableId>,
     ) -> Result<Option<BranchGeneration>> {
-        let Some((fork_as_of, _)) = self.resolve_branch_fork(ctx)? else {
+        let Some((fork_as_of, branch)) = self.resolve_branch_fork(ctx)? else {
             return Ok(None);
         };
         self.auto_rag_rpc
             .authority_engine()?
             .auto_rag()
-            .branch_generation(name, id, fork_as_of)
+            .branch_generation(name, id, fork_as_of, |table| {
+                self.fork_table_schema(branch.as_ref()?, table)
+            })
+    }
+
+    fn fork_table_schema(&self, branch: &BranchRef, table: &str) -> Option<Box<TableSchema>> {
+        let ctx = TableBranchContext {
+            branch_name: Some(branch.branch_id.as_str().to_owned()),
+            as_of_ms: None,
+        };
+        match self.branch_router.describe_table(&ctx, table) {
+            BranchTableRpcResp::TableSchema(schema) => Some(schema),
+            _ => None,
+        }
     }
 
     // Schema pinning at the gateway means execution can also arrive with a cached TableId.
@@ -127,11 +147,13 @@ impl AgentBranchRpc {
     ) -> Result<T> {
         let fork = self.resolve_branch_fork(ctx)?;
         let binding = match &fork {
-            Some((fork_as_of, _)) => self
+            Some((fork_as_of, branch)) => self
                 .auto_rag_rpc
                 .authority_engine()?
                 .auto_rag()
-                .branch_generation(None, Some(id), *fork_as_of)?,
+                .branch_generation(None, Some(id), *fork_as_of, |table| {
+                    self.fork_table_schema(branch.as_ref()?, table)
+                })?,
             None => None,
         };
         let table_id = binding.as_ref().map_or(id, |binding| binding.id);
@@ -168,6 +190,9 @@ impl AgentBranchRpc {
         let Some(binding) = self.auto_index_generation(ctx, Some(table), None)? else {
             return Ok(None);
         };
+        if let Some(schema) = binding.fork_schema {
+            return Ok(Some(*schema));
+        }
         self.table_router
             .get_table_schema(binding.id)
             .map(Some)

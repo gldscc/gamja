@@ -162,11 +162,7 @@ impl AutoRagCatalogPort for WeakRouterTableTarget {
     }
 
     fn get_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>> {
-        self.router()?.get_table_generation(id, false)
-    }
-
-    fn get_available_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>> {
-        self.router()?.get_table_generation(id, true)
+        self.router()?.get_table_generation(id)
     }
 
     fn create_bound_table(

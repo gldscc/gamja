@@ -5,8 +5,28 @@ use contracts::table::{
     EmbeddedTableIdCatalog, TableGeneration, TableId, TableIdAuthorityPort, TableName, TableSchema,
     TableSpec, allocate_table_incarnation,
 };
-use model::Result;
+use model::{Error, Result};
 use table::engine::TableEngine;
+
+/// Activation evidence for the pending generation named in a durable job.
+pub enum GenerationActivation {
+    NotActivated,
+    Activated(u64),
+    Unavailable(Error),
+}
+
+impl From<Result<Option<TableGeneration>>> for GenerationActivation {
+    fn from(metadata: Result<Option<TableGeneration>>) -> Self {
+        match metadata {
+            Ok(Some(metadata)) => match metadata.activated_at_ms {
+                Some(timestamp) => Self::Activated(timestamp),
+                None => Self::NotActivated,
+            },
+            Ok(None) => Self::Unavailable(Error::NotFound),
+            Err(error) => Self::Unavailable(error),
+        }
+    }
+}
 
 /// Table catalog operations invoked strictly by the Auto-RAG generation owner.
 pub trait AutoRagCatalogPort: Send + Sync {
@@ -16,9 +36,9 @@ pub trait AutoRagCatalogPort: Send + Sync {
 
     fn get_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>>;
 
-    /// Read optional staging metadata for serving a branch while its shard is healthy.
-    fn get_available_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>> {
-        self.get_table_generation(id)
+    /// Distinguish a confirmed pre-swap record from unavailable activation metadata.
+    fn read_generation_activation(&self, id: TableId) -> GenerationActivation {
+        self.get_table_generation(id).into()
     }
 
     fn create_bound_table(
