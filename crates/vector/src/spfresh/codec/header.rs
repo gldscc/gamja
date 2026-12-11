@@ -2,19 +2,24 @@
 
 #![forbid(unsafe_code)]
 
-use super::{ByteCursor, FORMAT_VERSION, write_f32_slice};
+use super::{ByteCursor, write_f32_slice};
 use crate::{
     DistanceMetric, Error, QuantizerKind, RawEncoding, Result,
-    spfresh::{CentroidDirectory, DIRECTORY_MAGIC, DirEntry, SpfreshConfig},
+    spfresh::{CentroidDirectory, DIRECTORY_MAGIC, DirEntry, NlistTarget, SpfreshConfig},
 };
 use model::{
-    binary::{seal_blake3_frame_with, verify_blake3_frame},
+    binary::{read_u16_le, seal_blake3_frame_with, verify_blake3_frame},
     int_hash_set_with_capacity,
 };
 
+pub(super) const DIR_FORMAT_VERSION: u32 = 2;
+pub(super) const TARGET_OFFSET: usize = 23;
+pub(super) const TARGET_LEN: usize = 3;
+
 // Directory header: magic(8) + ver(4) + max(4) + min(4) + kneigh(4) + dim(4)
-//   + metric(1) + qkind(1) + raw(1) + pad(1) + seed(8) + next_id(4) + global_ver(8) + count(4) = 56 bytes
-const DIR_HEADER_LEN: usize = 56;
+//   + metric(1) + qkind(1) + raw(1) + nlist_target(3)
+//   + seed(8) + next_id(4) + global_ver(8) + count(4) = 58 bytes
+const DIR_HEADER_LEN: usize = 58;
 
 impl CentroidDirectory {
     /// Encodes the directory into `GJSPCD01` bytes with a trailing 32-byte BLAKE3 checksum.
@@ -45,7 +50,7 @@ impl CentroidDirectory {
             ))?;
 
         seal_blake3_frame_with(&DIRECTORY_MAGIC, body_len, |out| {
-            out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+            out.extend_from_slice(&DIR_FORMAT_VERSION.to_le_bytes());
             out.extend_from_slice(&(self.config.max_list_size as u32).to_le_bytes());
             out.extend_from_slice(&(self.config.min_list_size as u32).to_le_bytes());
             out.extend_from_slice(&(self.config.k_neighbors as u32).to_le_bytes());
@@ -53,7 +58,7 @@ impl CentroidDirectory {
             out.push(self.config.metric as u8);
             out.push(self.config.quantizer_kind as u8);
             out.push(self.config.raw_encoding as u8);
-            out.push(0);
+            out.extend_from_slice(&encode_nlist_target(self.config.nlist_target));
             out.extend_from_slice(&self.config.rotation_seed.to_le_bytes());
             out.extend_from_slice(&self.next_list_id.to_le_bytes());
             out.extend_from_slice(&self.global_version.to_le_bytes());
@@ -79,7 +84,7 @@ impl CentroidDirectory {
         let mut cur = ByteCursor::new(body);
 
         let version = cur.read_u32()?;
-        if version != FORMAT_VERSION {
+        if version != DIR_FORMAT_VERSION {
             return Err(Error::Corruption(
                 format!("unsupported SPFresh directory format version {version}").into(),
             ));
@@ -91,12 +96,17 @@ impl CentroidDirectory {
         let metric = DistanceMetric::from_u8(cur.read_u8()?)?;
         let quantizer_kind = QuantizerKind::from_u8(cur.read_u8()?)?;
         let raw_encoding = RawEncoding::from_u8(cur.read_u8()?)?;
-        let reserved = cur.read_u8()?;
-        if reserved != 0 {
-            return Err(Error::Corruption(
-                "non-zero reserved byte in SPFresh directory".into(),
-            ));
-        }
+        let tag = cur.read_u8()?;
+        let nlist = read_u16_le(cur.read_bytes(2)?)?;
+        let nlist_target = match (tag, nlist) {
+            (0, 0) => NlistTarget::Unconfigured,
+            (1, nlist) => NlistTarget::Configured(nlist),
+            _ => {
+                return Err(Error::corruption(
+                    "invalid SPFresh nlist target tag or padding",
+                ));
+            }
+        };
         let rotation_seed = cur.read_u64()?;
         let next_list_id = cur.read_u32()?;
         let global_version = cur.read_u64()?;
@@ -111,6 +121,7 @@ impl CentroidDirectory {
             quantizer_kind,
             raw_encoding,
             rotation_seed,
+            nlist_target,
         };
         config
             .validate()
@@ -161,5 +172,15 @@ impl CentroidDirectory {
             global_version,
             entries,
         })
+    }
+}
+
+pub(super) fn encode_nlist_target(target: NlistTarget) -> [u8; TARGET_LEN] {
+    match target {
+        NlistTarget::Unconfigured => [0, 0, 0],
+        NlistTarget::Configured(nlist) => {
+            let [low, high] = nlist.to_le_bytes();
+            [1, low, high]
+        }
     }
 }

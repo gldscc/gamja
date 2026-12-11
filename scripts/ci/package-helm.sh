@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Single-source-of-truth Helm chart packager for Gamja releases and local verification.
-# Stages deploy/helm so the vendored charts/csi subchart receives the same appVersion
-# as the parent chart before `helm package` runs (preventing stale gamja-csi image tags).
+# Stage release versions and image defaults in the vendored subcharts before packaging.
 # Compatible with both macOS system bash (3.2+) and Linux bash (5+).
 set -euo pipefail
 
 if [[ $# -ne 2 || -z "$1" || -z "$2" ]]; then
-  echo "usage: $0 <semver> <out_dir>" >&2
+  echo "usage: OWNER=<registry-owner> $0 <semver> <out_dir>" >&2
   exit 2
 fi
 
+: "${OWNER:?set OWNER to the release registry owner}"
 SEMVER="$1"
 OUT_DIR="$2"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -21,24 +21,41 @@ trap 'rm -rf "${stage_dir}"' EXIT
 # resolves identically to `helm package` from the repository root.
 cp -RL "${REPO_ROOT}/deploy/helm" "${stage_dir}/helm"
 
-# Sync vendored subchart appVersion to the release SEMVER from one place.
-python3 - "${stage_dir}/helm/charts/csi/Chart.yaml" "${SEMVER}" <<'PY'
+# Use the same owner, release tag, and component image as the release manifest job.
+python3 - "${stage_dir}/helm" "${REPO_ROOT}/deploy/components.json" "${OWNER}" "${SEMVER}" <<'PYTHON'
+import json
 import pathlib
 import re
 import sys
 
-chart_path = pathlib.Path(sys.argv[1])
-semver = sys.argv[2]
-text = chart_path.read_text(encoding="utf-8")
-updated, count = re.subn(
-    r'(?m)^appVersion:\s*.*$',
-    f'appVersion: "{semver}"',
-    text,
+chart_root, manifest_path = map(pathlib.Path, sys.argv[1:3])
+owner, semver = sys.argv[3:]
+if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", owner):
+    raise SystemExit("OWNER must be a lowercase GitHub repository owner")
+
+
+def replace_field(path, field, value):
+    updated, count = re.subn(
+        rf"(?m)^({re.escape(field)}):[^\n]*$",
+        lambda match: f'{match[1]}: {json.dumps(value)}',
+        path.read_text(encoding="utf-8"),
+    )
+    if count != 1:
+        raise SystemExit(f"{path}: expected 1 {field} field, updated {count}")
+    path.write_text(updated, encoding="utf-8")
+
+
+for name in ("csi", "operator"):
+    replace_field(chart_root / "charts" / name / "Chart.yaml", "appVersion", semver)
+
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+operator, = (component for component in manifest["components"] if component["id"] == "operator")
+replace_field(
+    chart_root / "charts" / "operator" / "values.yaml",
+    "  repository",
+    f"ghcr.io/{owner}/{operator['image']}",
 )
-if count != 1:
-    raise SystemExit(f"{chart_path}: expected 1 appVersion field, updated {count}")
-chart_path.write_text(updated, encoding="utf-8")
-PY
+PYTHON
 
 mkdir -p "${OUT_DIR}"
 

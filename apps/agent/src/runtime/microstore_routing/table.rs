@@ -36,6 +36,7 @@ pub struct MicroStoreTableRouter {
     pub(super) auto_rag_tokio: Arc<ArcSwapOption<tokio::runtime::Handle>>,
     pub(super) auto_rag_wake: ShutdownSignal,
     pub(super) schema_fences: Arc<[(TableId, u64)]>,
+    checking_startup_guards: bool,
     /// The only source of table ids this router installs (#889).
     pub(super) table_ids: Arc<dyn TableIdAuthorityPort>,
     schema_authority: Arc<dyn TableSchemaAuthority>,
@@ -61,9 +62,22 @@ impl MicroStoreTableRouter {
             auto_rag_tokio: Arc::new(ArcSwapOption::empty()),
             auto_rag_wake: ShutdownSignal::new(),
             schema_fences: Arc::from([]),
+            checking_startup_guards: false,
             table_ids: Arc::new(EmbeddedTableIdCatalog),
             schema_authority: Arc::new(EmbeddedTableIdCatalog),
         }
+    }
+
+    /// Check startup guards through the same shard engines before owner activation.
+    pub(crate) fn open_after_startup_guards(
+        self,
+        check: impl FnOnce(Arc<Self>) -> Result<()>,
+    ) -> Result<Arc<Self>> {
+        let mut preflight = self.clone();
+        preflight.checking_startup_guards = true;
+        check(Arc::new(preflight))?;
+        self.all_shard_engines()?;
+        Ok(Arc::new(self))
     }
 
     fn with_fences(&self, fences: &[(TableId, u64)]) -> Self {
@@ -117,6 +131,14 @@ impl MicroStoreTableRouter {
         &self,
         shard: &MicroStoreShard,
     ) -> Result<Arc<TableRuntime>> {
+        let runtime = self.prepare_shard_engine(shard)?;
+        if !self.checking_startup_guards {
+            runtime.activate_owner_vector_format()?;
+        }
+        Ok(runtime)
+    }
+
+    fn prepare_shard_engine(&self, shard: &MicroStoreShard) -> Result<Arc<TableRuntime>> {
         let mut guard = self.engines.lock();
         if let Some(existing) = guard.get(&shard.shard_id) {
             return Ok(Arc::clone(existing));
@@ -126,7 +148,7 @@ impl MicroStoreTableRouter {
             self.config.partition_id,
             self.config.group_id,
         ));
-        let runtime = TableRuntime::open_with_slab_and_maintenance(
+        let runtime = TableRuntime::prepare(
             shard.engine_composition_store().0,
             Arc::clone(shard.runtime()),
             self.config.clone(),

@@ -56,7 +56,19 @@ pub fn parse_http_url(raw: &str) -> std::result::Result<ParsedUrl, HttpClientErr
         .and_then(|inner| inner.strip_suffix(']'))
         .unwrap_or(raw_host)
         .to_owned();
-    let port = auth.port_u16().unwrap_or(default_port);
+    let port = if auth.as_str() == raw_host {
+        default_port
+    } else {
+        auth.as_str()
+            .strip_prefix(raw_host)
+            .and_then(|suffix| suffix.strip_prefix(':'))
+            .filter(|digits| digits.bytes().all(|digit| digit.is_ascii_digit()))
+            .and_then(|_| auth.port_u16())
+            .filter(|&port| port != 0)
+            .ok_or(HttpClientError::InvalidUrl(
+                "HTTP URL port must be in 1..=65535",
+            ))?
+    };
     let authority = auth.as_str().to_owned();
     let scheme = if is_https { "https" } else { "http" };
     let origin = format!("{scheme}://{authority}");

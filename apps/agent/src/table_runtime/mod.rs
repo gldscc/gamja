@@ -101,6 +101,7 @@ pub struct TableRuntime {
     pub(crate) maintenance: Option<Arc<ActiveMaintenanceTracker>>,
     pub(crate) auto_rag: Arc<AutoRagRuntime>,
     pub(crate) ensure_lock: parking_lot::Mutex<()>,
+    vector_format_term: parking_lot::Mutex<Option<u64>>,
 }
 
 impl TableRuntime {
@@ -144,7 +145,7 @@ impl TableRuntime {
     {
         let slab_port: Arc<dyn contracts::slab::SlabPort> =
             Arc::clone(runtime.pool().blob().slab());
-        Self::open_inner(
+        Self::open_with_slab_and_maintenance(
             store,
             runtime,
             config,
@@ -165,17 +166,20 @@ impl TableRuntime {
     where
         F: FnOnce(TableEngine) -> Arc<dyn GsiRecordSink>,
     {
-        Self::open_inner(
+        let table_runtime = Self::prepare(
             store,
             runtime,
             config,
             slab_port,
             make_gsi_sink,
             maintenance,
-        )
+        )?;
+        table_runtime.activate_owner_vector_format()?;
+        Ok(table_runtime)
     }
 
-    fn open_inner<F>(
+    /// Compose the runtime for startup checks before activating the owner's vector format.
+    pub(crate) fn prepare<F>(
         store: Arc<Store>,
         runtime: Arc<Runtime>,
         config: TableRuntimeConfig,
@@ -208,6 +212,7 @@ impl TableRuntime {
             maintenance,
             auto_rag,
             ensure_lock: parking_lot::Mutex::new(()),
+            vector_format_term: parking_lot::Mutex::new(None),
         });
         let view_ref = Arc::downgrade(&view);
         let observer: TableKvProjectObserver = Arc::new(move |ops| {
@@ -225,6 +230,19 @@ impl TableRuntime {
             .install_table_kv_project_observer(observer, || view.engine.reload_cold_index_bytes());
         view.metrics.refresh_inventory(&view.engine);
         Ok(view)
+    }
+
+    pub(crate) fn activate_owner_vector_format(&self) -> Result<()> {
+        if self.runtime.is_follower() {
+            return Ok(());
+        }
+        let term = self.runtime.last_term();
+        let mut activated = self.vector_format_term.lock();
+        if *activated != Some(term) {
+            self.engine.activate_vector_directory_format()?;
+            *activated = Some(term);
+        }
+        Ok(())
     }
 
     pub fn auto_rag(&self) -> &Arc<AutoRagRuntime> {
