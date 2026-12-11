@@ -1,0 +1,100 @@
+#![forbid(unsafe_code)]
+//! Dependency-inversion port for table catalog generation operations owned by [`AutoRagRuntime`].
+
+use contracts::table::{
+    EmbeddedTableIdCatalog, TableGeneration, TableId, TableIdAuthorityPort, TableName, TableSchema,
+    TableSpec, allocate_table_incarnation,
+};
+use model::Result;
+use table::engine::TableEngine;
+
+/// Table catalog operations invoked strictly by the Auto-RAG generation owner.
+pub trait AutoRagCatalogPort: Send + Sync {
+    fn get_table_by_name(&self, name: &TableName) -> Result<TableSchema>;
+
+    fn get_table_by_id(&self, id: TableId) -> Result<TableSchema>;
+
+    fn create_bound_table(
+        &self,
+        spec: &TableSpec,
+        generation: &TableGeneration,
+    ) -> Result<TableSchema>;
+
+    fn set_table_generation(&self, table_id: TableId, generation: &TableGeneration) -> Result<()>;
+
+    fn create_hidden_generation_table(
+        &self,
+        spec: &TableSpec,
+        generation: &TableGeneration,
+    ) -> Result<TableSchema>;
+
+    fn swap_table_generation(
+        &self,
+        name: &TableName,
+        expected_old_id: TableId,
+        new_id: TableId,
+    ) -> Result<TableSchema>;
+
+    fn delete_table(&self, table_id: TableId) -> Result<()>;
+
+    fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()>;
+}
+
+impl AutoRagCatalogPort for TableEngine {
+    fn get_table_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.get_table_schema_by_name(name).map(|s| (*s).clone())
+    }
+
+    fn get_table_by_id(&self, id: TableId) -> Result<TableSchema> {
+        self.get_table_schema(id).map(|s| (*s).clone())
+    }
+
+    fn create_bound_table(
+        &self,
+        spec: &TableSpec,
+        generation: &TableGeneration,
+    ) -> Result<TableSchema> {
+        let id = EmbeddedTableIdCatalog.user_table_id(self)?;
+        let mut schema = spec.clone().into_schema(id);
+        if schema.incarnation == 0 {
+            schema.incarnation = allocate_table_incarnation();
+        }
+        self.create_table_with_generation(&schema, Some(generation))?;
+        Ok(schema)
+    }
+
+    fn set_table_generation(&self, table_id: TableId, generation: &TableGeneration) -> Result<()> {
+        TableEngine::set_table_generation(self, table_id, generation)
+    }
+
+    fn create_hidden_generation_table(
+        &self,
+        spec: &TableSpec,
+        generation: &TableGeneration,
+    ) -> Result<TableSchema> {
+        let id = EmbeddedTableIdCatalog.user_table_id(self)?;
+        let mut schema = spec.clone().into_schema(id);
+        if schema.incarnation == 0 {
+            schema.incarnation = allocate_table_incarnation();
+        }
+        TableEngine::create_hidden_generation_table(self, &schema, generation)?;
+        Ok(schema)
+    }
+
+    fn swap_table_generation(
+        &self,
+        name: &TableName,
+        expected_old_id: TableId,
+        new_id: TableId,
+    ) -> Result<TableSchema> {
+        self.swap_table_name_binding(name, expected_old_id, new_id)
+    }
+
+    fn delete_table(&self, table_id: TableId) -> Result<()> {
+        TableEngine::delete_table(self, table_id)
+    }
+
+    fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()> {
+        TableEngine::delete_hidden_generation_table(self, table_id)
+    }
+}

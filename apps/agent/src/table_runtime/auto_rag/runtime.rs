@@ -1,10 +1,15 @@
-use super::{DEFAULT_AUTO_RAG_BATCH_LIMIT, reader::AutoRagObjectReader};
+use super::{
+    DEFAULT_AUTO_RAG_BATCH_LIMIT, backfill::DEFAULT_BACKFILL_PAGE_LIMIT,
+    catalog_port::AutoRagCatalogPort, reader::AutoRagObjectReader,
+};
 use crate::table_runtime::embedder::HttpChunkEmbedder;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     auto_rag::{
         AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagPolicyDlqPage,
-        AutoRagStats, AutoRagStatusReply,
+        AutoRagStats, AutoRagStatusReply, DEFAULT_BACKFILL_CONCURRENCY,
+        DEFAULT_GENERATION_DRAIN_MS, DEFAULT_RECONCILE_INTERVAL_MS,
+        is_bucket_auto_index_policy_id,
     },
     events::CloudEvent,
     table::{TableId, TableSchema},
@@ -17,9 +22,13 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
+
+/// Optional embedder factory used by deterministic tests and local provider registries.
+pub type AutoRagEmbedderFactory =
+    Arc<dyn Fn(&AutoRagPolicy) -> Result<Arc<dyn ChunkEmbedder>> + Send + Sync>;
 use table::{
     auto_rag::{
         AutoRagProcessOutcome, AutoRagTableTarget, AutoRagWorker, ChunkEmbedder,
@@ -86,14 +95,19 @@ pub struct AutoRagRuntime {
     engine: TableEngine,
     queue_capacity: usize,
     queue: Mutex<VecDeque<Arc<Mutex<QueuedAutoRagItem>>>>,
-    wake_signal: ShutdownSignal,
-    reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
+    pub(super) wake_signal: ShutdownSignal,
+    pub(super) reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
     table_target: ArcSwapOption<Arc<dyn AutoRagTableTarget>>,
+    catalog_port: ArcSwapOption<Arc<dyn AutoRagCatalogPort>>,
+    embedder_factory: ArcSwapOption<AutoRagEmbedderFactory>,
     tokio_handle: ArcSwapOption<tokio::runtime::Handle>,
-    process_lock: Mutex<()>,
+    pub(super) process_lock: Mutex<()>,
     fastcdc: ArcSwap<FastCdcParams>,
-    policy_gate: Arc<RwLock<u64>>,
-    policy_epoch: AtomicU64,
+    pub(super) policy_gate: Arc<RwLock<u64>>,
+    pub(super) policy_epoch: AtomicU64,
+    backfill_concurrency: AtomicUsize,
+    generation_drain_ms: AtomicU64,
+    reconcile_interval_ms: AtomicU64,
     enqueued_total: AtomicU64,
     dropped_full_total: AtomicU64,
     processed_events_total: AtomicU64,
@@ -109,11 +123,16 @@ impl AutoRagRuntime {
             wake_signal: ShutdownSignal::new(),
             reader: ArcSwapOption::empty(),
             table_target: ArcSwapOption::empty(),
+            catalog_port: ArcSwapOption::empty(),
+            embedder_factory: ArcSwapOption::empty(),
             tokio_handle: ArcSwapOption::empty(),
             process_lock: Mutex::new(()),
             fastcdc: ArcSwap::from_pointee(FastCdcParams::default()),
             policy_gate: Arc::new(RwLock::new(1)),
             policy_epoch: AtomicU64::new(1),
+            backfill_concurrency: AtomicUsize::new(DEFAULT_BACKFILL_CONCURRENCY),
+            generation_drain_ms: AtomicU64::new(DEFAULT_GENERATION_DRAIN_MS),
+            reconcile_interval_ms: AtomicU64::new(DEFAULT_RECONCILE_INTERVAL_MS),
             enqueued_total: AtomicU64::new(0),
             dropped_full_total: AtomicU64::new(0),
             processed_events_total: AtomicU64::new(0),
@@ -140,6 +159,51 @@ impl AutoRagRuntime {
         self.table_target.load().is_some()
     }
 
+    pub fn attach_catalog_port(&self, port: Arc<dyn AutoRagCatalogPort>) {
+        self.catalog_port.store(Some(Arc::new(port)));
+    }
+
+    pub fn has_catalog_port(&self) -> bool {
+        self.catalog_port.load().is_some()
+    }
+
+    pub(super) fn catalog_port(&self) -> Arc<dyn AutoRagCatalogPort> {
+        match self.catalog_port.load_full() {
+            Some(port) => Arc::clone(port.as_ref()),
+            None => Arc::new(self.engine.clone()),
+        }
+    }
+
+    pub fn attach_embedder_factory(&self, factory: AutoRagEmbedderFactory) {
+        self.embedder_factory.store(Some(Arc::new(factory)));
+    }
+
+    pub fn set_backfill_concurrency(&self, concurrency: usize) {
+        self.backfill_concurrency
+            .store(concurrency.max(1), Ordering::Relaxed);
+    }
+
+    pub(super) fn backfill_concurrency(&self) -> usize {
+        self.backfill_concurrency.load(Ordering::Relaxed)
+    }
+
+    pub fn set_generation_drain_ms(&self, drain_ms: u64) {
+        self.generation_drain_ms.store(drain_ms, Ordering::Relaxed);
+    }
+
+    pub(super) fn generation_drain_ms(&self) -> u64 {
+        self.generation_drain_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn set_reconcile_interval_ms(&self, interval_ms: u64) {
+        self.reconcile_interval_ms
+            .store(interval_ms, Ordering::Relaxed);
+    }
+
+    pub(super) fn reconcile_interval_ms(&self) -> u64 {
+        self.reconcile_interval_ms.load(Ordering::Relaxed)
+    }
+
     /// Monotonic epoch bumped on every policy upsert or delete on this runtime.
     pub fn policy_epoch(&self) -> u64 {
         self.policy_epoch.load(Ordering::Acquire)
@@ -157,6 +221,8 @@ impl AutoRagRuntime {
     pub fn detach_runtime_handles(&self) {
         self.reader.store(None);
         self.table_target.store(None);
+        self.catalog_port.store(None);
+        self.embedder_factory.store(None);
         self.tokio_handle.store(None);
     }
 
@@ -171,7 +237,7 @@ impl AutoRagRuntime {
         }
     }
 
-    fn zero_egress_worker(&self) -> AutoRagWorker {
+    pub(super) fn zero_egress_worker(&self) -> AutoRagWorker {
         let cdc = **self.fastcdc.load();
         self.attach_target_to_worker(
             AutoRagWorker::zero_egress(self.engine.clone()).with_fastcdc_params(cdc),
@@ -184,25 +250,36 @@ impl AutoRagRuntime {
         expected_epoch: u64,
     ) -> Result<AutoRagWorker> {
         let cdc = **self.fastcdc.load();
-        let embedder: Arc<dyn ChunkEmbedder> = match &policy.dense_embed {
-            Some(cfg) => {
-                let handle = self
-                    .tokio_handle
-                    .load_full()
-                    .map(|h| (*h).clone())
-                    .or_else(|| tokio::runtime::Handle::try_current().ok())
-                    .ok_or_else(|| {
-                        Error::backend_message("auto-rag Tokio runtime handle not attached")
-                    })?;
-                let inner: Arc<dyn ChunkEmbedder> = Arc::new(HttpChunkEmbedder::new(cfg, handle)?);
+        let embedder: Arc<dyn ChunkEmbedder> =
+            if let Some(factory) = self.embedder_factory.load_full() {
+                let inner = (factory.as_ref())(policy)?;
                 Arc::new(PolicyFencedEmbedder {
                     inner,
                     policy_gate: Arc::clone(&self.policy_gate),
                     expected_epoch,
                 })
-            }
-            None => Arc::new(table::auto_rag::NoopEmbedder),
-        };
+            } else {
+                match &policy.dense_embed {
+                    Some(cfg) => {
+                        let handle = self
+                            .tokio_handle
+                            .load_full()
+                            .map(|h| (*h).clone())
+                            .or_else(|| tokio::runtime::Handle::try_current().ok())
+                            .ok_or_else(|| {
+                                Error::backend_message("auto-rag Tokio runtime handle not attached")
+                            })?;
+                        let inner: Arc<dyn ChunkEmbedder> =
+                            Arc::new(HttpChunkEmbedder::new(cfg, handle)?);
+                        Arc::new(PolicyFencedEmbedder {
+                            inner,
+                            policy_gate: Arc::clone(&self.policy_gate),
+                            expected_epoch,
+                        })
+                    }
+                    None => Arc::new(table::auto_rag::NoopEmbedder),
+                }
+            };
         Ok(self.attach_target_to_worker(
             AutoRagWorker::new(self.engine.clone(), embedder).with_fastcdc_params(cdc),
         ))
@@ -415,7 +492,8 @@ impl AutoRagRuntime {
             self.processed_events_total.fetch_add(1, Ordering::Relaxed);
             processed += 1;
         }
-        Ok(processed)
+        let job_work = self.step_bucket_jobs_locked(DEFAULT_BACKFILL_PAGE_LIMIT)?;
+        Ok(processed.saturating_add(job_work))
     }
 
     /// Drain all currently queued Auto-RAG events (useful for deterministic test verification).
@@ -512,7 +590,37 @@ impl AutoRagRuntime {
                         .map(Some);
                 }
             };
-            match worker.process_event_for_policy(&policy, full_evt) {
+            let dispatch = if is_bucket_auto_index_policy_id(policy_id)
+                && let Some(job) = self
+                    .zero_egress_worker()
+                    .get_bucket_job(&policy.source_bucket)?
+            {
+                let mut outcome = None;
+                let same_provider =
+                    job.active_provider_fingerprint == policy.provider_fingerprint();
+                if same_provider || full_evt.kind == AutoRagEventKind::Delete {
+                    outcome = Some(worker.process_event_for_generation(
+                        &policy,
+                        full_evt,
+                        Some(job.active_table_id),
+                        job.active_generation,
+                        true,
+                    )?);
+                }
+                if let Some(pending) = &job.pending_generation {
+                    outcome = Some(worker.process_event_for_generation(
+                        &policy,
+                        full_evt,
+                        Some(pending.table_id),
+                        pending.generation,
+                        true,
+                    )?);
+                }
+                Ok(outcome)
+            } else {
+                worker.process_event_for_policy(&policy, full_evt)
+            };
+            match dispatch {
                 Ok(outcome) => return Ok(outcome),
                 Err(err) if PolicyRevisionSuperseded::is_err(&err) => continue,
                 Err(err) => return Err(err),

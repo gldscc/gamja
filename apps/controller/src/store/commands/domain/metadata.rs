@@ -245,6 +245,9 @@ register_controller_commands! {
         CompleteTableSplit => ("complete_table_split", none),
         FlipPartitionDirectory => ("flip_partition_directory", optional),
         ReservePlatformTableIds => ("reserve_platform_table_ids", optional),
+        CreateGenerationTable => ("create_generation_table", optional),
+        SwapTableGeneration => ("swap_table_generation", optional),
+        DropGenerationTable => ("drop_generation_table", optional),
     },
     Ops => {
         RecordOutboxEvent => ("record_outbox_event", none),

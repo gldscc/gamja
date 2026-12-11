@@ -34,6 +34,7 @@ pub(crate) use auth::http::front_door::FrontDoorTransport as ClientTransportMeta
 
 struct HttpRuntime {
     service: S3Service,
+    state: Arc<State>,
     requests: Arc<Semaphore>,
     ingress: Option<Arc<Semaphore>>,
     credits: Option<Arc<contracts::admission::Credits>>,
@@ -161,6 +162,7 @@ fn build_http_runtime(
         });
     HttpRuntime {
         service,
+        state: Arc::clone(&gateway.state),
         requests,
         ingress,
         credits: cfg.admission.node_credits.clone(),
@@ -250,19 +252,32 @@ async fn handle_http_request_inner(
     // other admitted peer (e.g. `GatewayFunction`) resolves to its TLS socket address.
     let transport_meta = gateway_kit::http::forwarded::request_edge_transport(&request, peer_ip);
     request.extensions_mut().insert(transport_meta);
-    let call = runtime.service.call(request.map(Body::from));
+    let is_auto_index = crate::auto_index::is_auto_index_subresource(request.uri());
     let scope = decision.scope;
     let response_headers = decision.response_headers;
-    let work = middleware::with_request_scope_async(scope, async {
-        if single_put {
-            crate::authentication::provider::PUT_SIGNING
-                .scope(std::cell::RefCell::new(None), call)
-                .await
+    let timeout = runtime.timeout;
+    let state_for_ai = Arc::clone(&runtime.state);
+    let work = middleware::with_request_scope_async(scope, async move {
+        if is_auto_index {
+            Ok(crate::auto_index::handle_http_request(
+                request,
+                &state_for_ai,
+                transport_meta,
+                req_id,
+            )
+            .await)
         } else {
-            call.await
+            let call = runtime.service.call(request.map(Body::from));
+            if single_put {
+                crate::authentication::provider::PUT_SIGNING
+                    .scope(std::cell::RefCell::new(None), call)
+                    .await
+            } else {
+                call.await
+            }
         }
     });
-    let upload = contracts::upload::UploadControl::new(runtime.timeout, Some(token.at));
+    let upload = contracts::upload::UploadControl::new(timeout, Some(token.at));
     let _cancel_upload = upload.cancel_on_drop();
     let response = match Box::pin(tokio::time::timeout_at(
         token.at,

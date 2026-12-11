@@ -7,9 +7,15 @@ use crate::{
     catalog::Catalog,
     table_runtime::{CatalogAutoRagObjectReader, TableRuntime},
 };
-use contracts::{ObjectService, table::TableTelemetrySummary};
+use contracts::{
+    ObjectService,
+    table::{
+        TableGeneration, TableId, TableName, TableSchema, TableSpec, TableTelemetrySummary,
+        allocate_table_incarnation,
+    },
+};
 use gateway_kit::{ShutdownSignal, SupervisedWorker, TaskSupervisor};
-use model::Result;
+use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use transport::TableTelemetryMetrics;
 
@@ -52,6 +58,123 @@ impl MicroStoreTableRouter {
     pub fn engine_for_key(&self, key: &[u8]) -> Result<Arc<TableRuntime>> {
         let shard = self.router.shard_for_key_healthy(key)?;
         self.resolve_shard_engine(&shard)
+    }
+
+    /// Creates a name-bound table from `spec` with initial catalog [`TableGeneration`] metadata.
+    pub fn create_table_with_generation(
+        &self,
+        spec: &TableSpec,
+        generation: &TableGeneration,
+    ) -> Result<TableSchema> {
+        spec.validate()?;
+        generation.validate()?;
+        let _ddl = self.ddl_lock.lock();
+        let mut schema = spec
+            .clone()
+            .into_schema(self.table_ids.user_table_id(self)?);
+        if schema.incarnation == 0 {
+            schema.incarnation = allocate_table_incarnation();
+        }
+        self.install_table_with_generation(&schema, Some(generation))?;
+        Ok(schema)
+    }
+
+    /// Creates a hidden generation table with its own [`TableId`] and schema without binding
+    /// `TableName` (invisible to `list_tables()` until atomically swapped onto `TableName`).
+    pub fn create_hidden_generation_table(
+        &self,
+        spec: &TableSpec,
+        generation: &TableGeneration,
+    ) -> Result<TableSchema> {
+        spec.validate()?;
+        generation.validate()?;
+        let _ddl = self.ddl_lock.lock();
+        let mut schema = spec
+            .clone()
+            .into_schema(self.table_ids.user_table_id(self)?);
+        if schema.incarnation == 0 {
+            schema.incarnation = allocate_table_incarnation();
+        }
+        schema.validate()?;
+        let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
+        let eng = self.resolve_shard_engine(&shard)?;
+        eng.engine()
+            .create_hidden_generation_table(&schema, generation)?;
+        Ok(schema)
+    }
+
+    /// Atomically CAS-swaps the active generation `TableId` bound to `name` on `main`.
+    pub fn swap_table_name_binding(
+        &self,
+        name: &TableName,
+        expected_old_id: TableId,
+        new_id: TableId,
+    ) -> Result<TableSchema> {
+        expected_old_id.validate()?;
+        new_id.validate()?;
+        let _ddl = self.ddl_lock.lock();
+        let current = self.lookup_schema_by_name_inner(name)?;
+        if current.id != expected_old_id {
+            return Err(Error::Conflict(
+                format!(
+                    "table '{}' generation swap CAS mismatch: expected {}, actual {}",
+                    name.as_str(),
+                    expected_old_id.get(),
+                    current.id.get()
+                )
+                .into(),
+            ));
+        }
+        let old_shard = self.shard_for_table(expected_old_id)?;
+        let new_shard = self.shard_for_table(new_id)?;
+        let swapped = if old_shard.shard_id == new_shard.shard_id {
+            let eng = self.resolve_shard_engine(&new_shard)?;
+            eng.engine()
+                .swap_table_name_binding(name, expected_old_id, new_id)?
+        } else {
+            let new_eng = self.resolve_shard_engine(&new_shard)?;
+            let old_eng = self.resolve_shard_engine(&old_shard)?;
+            let swapped = new_eng
+                .engine()
+                .bind_table_name_for_generation(name, new_id)?;
+            let _ = old_eng
+                .engine()
+                .unbind_table_name_if(name, expected_old_id)?;
+            swapped
+        };
+        self.name_index.insert(name.as_str().to_owned(), swapped.id);
+        Ok(swapped)
+    }
+
+    /// Drops an unbound (staging or retired) hidden generation table without disturbing the
+    /// active `TableName` binding.
+    pub fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()> {
+        table_id.validate()?;
+        let _ddl = self.ddl_lock.lock();
+        let eng = self.engine_for_table(table_id)?;
+        if let Ok(schema) = eng.get_table_schema(table_id)
+            && self.name_index.get(&schema.name) == Some(table_id)
+        {
+            return Err(Error::Conflict(
+                format!(
+                    "cannot drop active generation table {} for '{}'",
+                    table_id.get(),
+                    schema.name
+                )
+                .into(),
+            ));
+        }
+        match eng.engine().delete_hidden_generation_table(table_id) {
+            Ok(()) => {
+                self.router.unpin_key(&table_id.0.to_be_bytes())?;
+                Ok(())
+            }
+            Err(Error::NotFound) => {
+                self.router.unpin_key(&table_id.0.to_be_bytes())?;
+                Err(Error::NotFound)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Attach `catalog` + sharded `user_objects` to every current and future shard `TableRuntime`.

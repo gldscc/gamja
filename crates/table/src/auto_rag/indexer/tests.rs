@@ -198,6 +198,10 @@ impl AutoRagTableTarget for PartialAckTarget {
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         self.table.get_table_schema_by_name(name)
     }
+
+    fn get_table_schema_by_id(&self, table_id: TableId) -> Result<TableSchema> {
+        self.table.get_table_schema(table_id)
+    }
 }
 
 impl TablePort for PartialAckTarget {

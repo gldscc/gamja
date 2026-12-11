@@ -268,6 +268,30 @@ pub enum ControllerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },
+    /// Create a hidden generation table outside `TABLE_CATALOG_TABLE` (invisible to `ListTables`).
+    CreateGenerationTable {
+        schema: Box<TableSchema>,
+        generation: contracts::table::TableGeneration,
+        directory: Box<PartitionDirectorySnapshot>,
+        #[serde(default)]
+        replica_groups: Vec<ReplicaGroupRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<Box<AuditInput>>,
+    },
+    /// Atomically CAS-swap `table_name: expected_old_table_id -> new_table_id` in `TABLE_CATALOG_TABLE`.
+    SwapTableGeneration {
+        table_name: String,
+        expected_old_table_id: TableId,
+        new_table_id: TableId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<Box<AuditInput>>,
+    },
+    /// Drop an unbound (staging or retired) hidden generation table from `TABLE_GENERATIONS_TABLE`.
+    DropGenerationTable {
+        table_id: TableId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<Box<AuditInput>>,
+    },
     /// Persist a durable online partition split operation in Raft before issuing fencing RPCs.
     BeginTableSplit { op: Box<TableSplitOp> },
     /// Atomically abort a non-committed split operation in Raft before conditionally unfencing source.

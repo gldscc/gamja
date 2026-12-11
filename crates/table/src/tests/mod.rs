@@ -1,6 +1,7 @@
 mod auto_rag;
 mod batch_get;
 mod branch;
+mod generation_binding;
 mod gsi_batch;
 mod hybrid;
 mod split_durability;

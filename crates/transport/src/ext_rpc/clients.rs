@@ -478,5 +478,28 @@ fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
             policy_id: None, ..
         }
         | AutoRagRpcReq::DrainNow => (PATH_AUTORAG_ADMIN, Vec::new()),
+        AutoRagRpcReq::GetBucketAutoIndex { bucket } => (
+            PATH_AUTORAG_READ,
+            autorag_policy_key(&format!(
+                "{}{bucket}",
+                contracts::auto_rag::BUCKET_AUTO_INDEX_POLICY_PREFIX
+            )),
+        ),
+        AutoRagRpcReq::PutBucketAutoIndex(req) => (
+            PATH_AUTORAG_ADMIN,
+            autorag_policy_key(&format!(
+                "{}{}",
+                contracts::auto_rag::BUCKET_AUTO_INDEX_POLICY_PREFIX,
+                req.bucket
+            )),
+        ),
+        AutoRagRpcReq::ReconcileBucketAutoIndex { bucket }
+        | AutoRagRpcReq::DeleteBucketAutoIndex { bucket } => (
+            PATH_AUTORAG_ADMIN,
+            autorag_policy_key(&format!(
+                "{}{bucket}",
+                contracts::auto_rag::BUCKET_AUTO_INDEX_POLICY_PREFIX
+            )),
+        ),
     }
 }

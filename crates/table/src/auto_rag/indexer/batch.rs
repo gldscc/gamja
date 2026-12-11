@@ -32,6 +32,33 @@ impl AutoRagIndexer<'_> {
             Err(Error::NotFound) => return Ok(0),
             Err(err) => return Err(err),
         };
+        self.delete_object_chunks_from_schema(&schema, bucket, object_key, prev_record)
+    }
+
+    /// Atomically delete ALL derived chunk items for `(bucket, object_key)` from an explicit
+    /// generation `target_table_id`.
+    pub fn delete_object_chunks_from_table_id(
+        &self,
+        target_table_id: TableId,
+        bucket: &str,
+        object_key: &str,
+        prev_record: Option<&DocChunkIndexRecord>,
+    ) -> Result<u64> {
+        let schema = match self.target.get_table_schema_by_id(target_table_id) {
+            Ok(s) => s,
+            Err(Error::NotFound) => return Ok(0),
+            Err(err) => return Err(err),
+        };
+        self.delete_object_chunks_from_schema(&schema, bucket, object_key, prev_record)
+    }
+
+    fn delete_object_chunks_from_schema(
+        &self,
+        schema: &TableSchema,
+        bucket: &str,
+        object_key: &str,
+        prev_record: Option<&DocChunkIndexRecord>,
+    ) -> Result<u64> {
         let pk = object_partition_key(bucket, object_key);
         let sk_attr = schema
             .key_schema
@@ -41,7 +68,7 @@ impl AutoRagIndexer<'_> {
             .unwrap_or("sk");
 
         let mut keys_to_delete: BTreeMap<(String, String), TableKey> = BTreeMap::new();
-        for item in query_object_items(self.target, &schema, &pk)? {
+        for item in query_object_items(self.target, schema, &pk)? {
             if let Some(AttributeValue::S(sk)) = item.get(sk_attr) {
                 keys_to_delete.insert(
                     (pk.clone(), sk.clone()),

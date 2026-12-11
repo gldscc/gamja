@@ -83,6 +83,14 @@ pub struct RestoreWormSnapshotCmd {
     pub audit: AuditInput,
 }
 
+/// Persisted hidden generation table record stored in `TABLE_GENERATIONS_TABLE` keyed by `TableId`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredGenerationTable {
+    pub schema: contracts::table::TableSchema,
+    pub generation: contracts::table::TableGeneration,
+}
+
 /// Persisted SCIM 2.0 auth configuration holding the BLAKE3 token hash, masked preview,
 /// and zeroized runtime bearer token (only returned to `PeerRole::Console` over mTLS).
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -242,7 +242,8 @@ impl RpcServiceExtension for AutoRagRpcExtension {
                 | AutoRagRpcReq::GetStatuses { .. }
                 | AutoRagRpcReq::ListAllDlq { .. }
                 | AutoRagRpcReq::ListPolicyDlq { .. }
-                | AutoRagRpcReq::QueueStats => hr.handle(req),
+                | AutoRagRpcReq::QueueStats
+                | AutoRagRpcReq::GetBucketAutoIndex { .. } => hr.handle(req),
                 _ => Err(Error::Unauthorized),
             },
         ))?;
@@ -276,6 +277,7 @@ impl RpcServiceExtension for AutoRagRpcExtension {
                 PeerRole::Controller,
                 PeerRole::Console,
                 PeerRole::CliAdmin,
+                PeerRole::GatewayS3,
             ]),
             decode_autorag_rpc_req,
             encode_autorag_rpc_resp,
@@ -284,7 +286,10 @@ impl RpcServiceExtension for AutoRagRpcExtension {
                 | AutoRagRpcReq::EnsureTableAndUpsertPolicy { .. }
                 | AutoRagRpcReq::DeletePolicy { .. }
                 | AutoRagRpcReq::ReplayDlq { .. }
-                | AutoRagRpcReq::DrainNow => ha.handle(req),
+                | AutoRagRpcReq::DrainNow
+                | AutoRagRpcReq::PutBucketAutoIndex(_)
+                | AutoRagRpcReq::ReconcileBucketAutoIndex { .. }
+                | AutoRagRpcReq::DeleteBucketAutoIndex { .. } => ha.handle(req),
                 _ => Err(Error::Unauthorized),
             },
         ))?;

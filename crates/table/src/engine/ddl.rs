@@ -4,13 +4,14 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{self, TableCounters},
-        schema_cache::{global_table_id_key, global_table_name_key},
+        schema_cache::{global_table_generation_key, global_table_id_key, global_table_name_key},
         store_io, write_tx,
     },
     keys::{self, ColdManifestKind},
 };
 use contracts::table::{
-    LocalTableIds, TableConflict, TableId, TableIdCatalog, TableSchema, TableSchemaUpdate,
+    LocalTableIds, TableConflict, TableGeneration, TableId, TableIdCatalog, TableName, TableSchema,
+    TableSchemaUpdate,
     decode_table_schema, encode_table_schema,
 };
 use model::{Error, Result};
@@ -20,6 +21,7 @@ struct DeleteTablePlan {
     local_schema_key: Vec<u8>,
     global_id_key: Vec<u8>,
     global_name_key: Vec<u8>,
+    global_generation_key: Vec<u8>,
     data_keys: Vec<Vec<u8>>,
     deleted_extent_bytes: u64,
 }
@@ -39,7 +41,7 @@ fn decode_table_id_watermark(raw: &[u8]) -> Result<u64> {
 impl LocalTableIds for TableEngine {
     fn table_id_floor(&self) -> Result<(u64, u64)> {
         let max_assigned = self
-            .list_tables()?
+            .list_all_tables_including_hidden()?
             .iter()
             .map(|s| s.id.get())
             .max()
@@ -59,11 +61,240 @@ impl TableEngine {
 
     /// Creates a new logical table and persists its validated `TableSchema`.
     pub fn create_table(&self, schema: &TableSchema) -> Result<()> {
-        schema.validate()?;
-        self.with_table_io_class(schema, || self.create_table_inner(schema))
+        self.create_table_with_generation(schema, None)
     }
 
-    fn create_table_inner(&self, schema: &TableSchema) -> Result<()> {
+    /// Creates a new name-bound logical table with optional catalog [`TableGeneration`] metadata.
+    pub fn create_table_with_generation(
+        &self,
+        schema: &TableSchema,
+        generation: Option<&TableGeneration>,
+    ) -> Result<()> {
+        schema.validate()?;
+        if let Some(meta) = generation {
+            meta.validate()?;
+        }
+        self.with_table_io_class(schema, || self.create_table_inner(schema, generation, true))
+    }
+
+    /// Creates a hidden generation table with its own [`TableId`] and schema without binding
+    /// `table_names/<name>`. Hidden tables are invisible to `list_tables()` until bound via
+    /// [`Self::swap_table_name_binding`].
+    pub fn create_hidden_generation_table(
+        &self,
+        schema: &TableSchema,
+        generation: &TableGeneration,
+    ) -> Result<()> {
+        schema.validate()?;
+        generation.validate()?;
+        self.with_table_io_class(schema, || {
+            self.create_table_inner(schema, Some(generation), false)
+        })
+    }
+
+    /// Records or updates [`TableGeneration`] metadata on an existing table.
+    pub fn set_table_generation(
+        &self,
+        table_id: TableId,
+        generation: &TableGeneration,
+    ) -> Result<()> {
+        table_id.validate()?;
+        generation.validate()?;
+        let gen_key = global_table_generation_key(table_id)?;
+        let gen_bytes = generation.encode()?;
+        let local_schema_key = keys::meta_key(table_id, b"schema")?;
+        let ctx = WriteContext {
+            table_id,
+            kind: WriteOpKind::MigrateTable,
+        };
+        self.bridge.before_write(&ctx)?;
+        let (commit_gen, pending) = {
+            let _ddl_guard = self.schema_catalog.lock_ddl();
+            let _write_guard = self.lock_write_shard(table_id);
+            let (_, pending) = self.run_write_tx_locked_deferred(table_id, &ctx, |tx| {
+                if tx.get(&local_schema_key)?.is_none() {
+                    return Err(Error::NotFound);
+                }
+                tx.put(&gen_key, &gen_bytes)?;
+                Ok(())
+            })?;
+            (self.store.generation()?, pending)
+        };
+        pending.flush();
+        self.bridge.after_commit(&ctx, commit_gen)?;
+        Ok(())
+    }
+
+    /// Atomically CAS-swaps the catalog name binding `name: expected_old_id -> new_id` on `main`.
+    ///
+    /// Fails closed with [`Error::Conflict`] if the active binding does not equal
+    /// `expected_old_id` or if `new_id` does not exist for `name`. When branches are active,
+    /// `TableWriteTx` preserves the pre-image of `table_names/<name>` so forked branches keep
+    /// their fork-time generation binding.
+    pub fn swap_table_name_binding(
+        &self,
+        name: &TableName,
+        expected_old_id: TableId,
+        new_id: TableId,
+    ) -> Result<TableSchema> {
+        expected_old_id.validate()?;
+        new_id.validate()?;
+        if expected_old_id == new_id {
+            return Err(Error::InvalidArgument(
+                "generation swap requires distinct old and new TableIds".into(),
+            ));
+        }
+        let global_name_key = global_table_name_key(name.as_str())?;
+        let new_global_id_key = global_table_id_key(new_id)?;
+        let expected_bytes = expected_old_id.get().to_be_bytes();
+        let new_bytes = new_id.get().to_be_bytes();
+        let ctx = WriteContext {
+            table_id: new_id,
+            kind: WriteOpKind::MigrateTable,
+        };
+        self.bridge.before_write(&ctx)?;
+        let (new_schema, commit_gen, pending) = {
+            let _ddl_guard = self.schema_catalog.lock_ddl();
+            let _guards = self.lock_write_shards(&[expected_old_id, new_id]);
+            let (new_schema, pending) = self.run_write_tx_locked_deferred(new_id, &ctx, |tx| {
+                let current = tx.get(&global_name_key)?.ok_or(Error::NotFound)?;
+                if current.as_slice() != expected_bytes.as_slice() {
+                    return Err(Error::Conflict(
+                        format!(
+                            "table '{}' generation swap CAS mismatch (expected {})",
+                            name.as_str(),
+                            expected_old_id.get()
+                        )
+                        .into(),
+                    ));
+                }
+                let raw_new = tx.get(&new_global_id_key)?.ok_or(Error::NotFound)?;
+                let new_schema = decode_table_schema(&raw_new)?;
+                if new_schema.name != name.as_str() {
+                    return Err(Error::Conflict(
+                        format!(
+                            "generation table {} belongs to '{}', not '{}'",
+                            new_id.get(),
+                            new_schema.name,
+                            name.as_str()
+                        )
+                        .into(),
+                    ));
+                }
+                tx.put(&global_name_key, &new_bytes)?;
+                Ok(new_schema)
+            })?;
+            let commit_gen = self.store.generation()?;
+            self.schema_catalog
+                .record_name_binding_swapped(name.as_str(), &new_schema, commit_gen);
+            (new_schema, commit_gen, pending)
+        };
+        pending.flush();
+        self.bridge.after_commit(&ctx, commit_gen)?;
+        Ok(new_schema)
+    }
+
+    /// Drops an unbound (staging or retired) hidden generation table.
+    ///
+    /// Fails closed if `table_id` is currently the active binding for its `TableName`.
+    pub fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()> {
+        table_id.validate()?;
+        let schema = self.get_table_schema(table_id)?;
+        let snap = self.store.snapshot()?;
+        let global_name_key = global_table_name_key(&schema.name)?;
+        if snap.get(&global_name_key)?.as_deref() == Some(&table_id.get().to_be_bytes()[..]) {
+            return Err(Error::Conflict(
+                format!(
+                    "cannot drop active generation table {} for '{}'",
+                    table_id.get(),
+                    schema.name
+                )
+                .into(),
+            ));
+        }
+        drop(snap);
+        self.delete_table(table_id)
+    }
+
+    /// Binds `table_names/<name> -> table_id` on this shard for a cross-shard generation swap.
+    pub fn bind_table_name_for_generation(
+        &self,
+        name: &TableName,
+        table_id: TableId,
+    ) -> Result<TableSchema> {
+        table_id.validate()?;
+        let global_name_key = global_table_name_key(name.as_str())?;
+        let global_id_key = global_table_id_key(table_id)?;
+        let id_bytes = table_id.get().to_be_bytes();
+        let ctx = WriteContext {
+            table_id,
+            kind: WriteOpKind::MigrateTable,
+        };
+        self.bridge.before_write(&ctx)?;
+        let (schema, commit_gen, pending) = {
+            let _ddl_guard = self.schema_catalog.lock_ddl();
+            let _write_guard = self.lock_write_shard(table_id);
+            let (schema, pending) = self.run_write_tx_locked_deferred(table_id, &ctx, |tx| {
+                let raw = tx.get(&global_id_key)?.ok_or(Error::NotFound)?;
+                let schema = decode_table_schema(&raw)?;
+                if schema.name != name.as_str() {
+                    return Err(Error::Conflict(
+                        format!("table {} name mismatch", table_id.get()).into(),
+                    ));
+                }
+                tx.put(&global_name_key, &id_bytes)?;
+                Ok(schema)
+            })?;
+            let commit_gen = self.store.generation()?;
+            self.schema_catalog
+                .record_name_binding_swapped(name.as_str(), &schema, commit_gen);
+            (schema, commit_gen, pending)
+        };
+        pending.flush();
+        self.bridge.after_commit(&ctx, commit_gen)?;
+        Ok(schema)
+    }
+
+    /// Unbinds `table_names/<name>` on this shard only when it currently points to `expected_id`.
+    pub fn unbind_table_name_if(&self, name: &TableName, expected_id: TableId) -> Result<bool> {
+        expected_id.validate()?;
+        let global_name_key = global_table_name_key(name.as_str())?;
+        let expected_bytes = expected_id.get().to_be_bytes();
+        let ctx = WriteContext {
+            table_id: expected_id,
+            kind: WriteOpKind::MigrateTable,
+        };
+        self.bridge.before_write(&ctx)?;
+        let (removed, commit_gen, pending) = {
+            let _ddl_guard = self.schema_catalog.lock_ddl();
+            let _write_guard = self.lock_write_shard(expected_id);
+            let (removed, pending) =
+                self.run_write_tx_locked_deferred(expected_id, &ctx, |tx| {
+                    if tx.get(&global_name_key)?.as_deref() == Some(expected_bytes.as_slice()) {
+                        tx.delete(&global_name_key)?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                })?;
+            let commit_gen = self.store.generation()?;
+            if removed {
+                self.schema_catalog
+                    .evict_name_if(name.as_str(), expected_id);
+            }
+            (removed, commit_gen, pending)
+        };
+        pending.flush();
+        self.bridge.after_commit(&ctx, commit_gen)?;
+        Ok(removed)
+    }
+
+    fn create_table_inner(
+        &self,
+        schema: &TableSchema,
+        generation: Option<&TableGeneration>,
+        bind_name: bool,
+    ) -> Result<()> {
         let mut persisted_owned;
         let schema = if schema.incarnation == 0 {
             persisted_owned = schema.clone();
@@ -81,6 +312,8 @@ impl TableEngine {
         let encoded = encode_table_schema(schema)?;
         let global_id_key = global_table_id_key(schema.id)?;
         let global_name_key = global_table_name_key(&schema.name)?;
+        let global_gen_key = global_table_generation_key(schema.id)?;
+        let gen_bytes = generation.map(TableGeneration::encode).transpose()?;
         let local_schema_key = keys::meta_key(schema.id, b"schema")?;
         let counters_key = keys::meta_key(schema.id, b"counters")?;
         let split_key = keys::meta_key(schema.id, b"split_state")?;
@@ -96,11 +329,18 @@ impl TableEngine {
             let _ddl_guard = self.schema_catalog.lock_ddl();
             let _write_guard = self.lock_write_shard(schema.id);
             let (_, pending) = self.run_write_tx_locked_deferred(schema.id, &ctx, |tx| {
-                if tx.get(&global_id_key)?.is_some() || tx.get(&global_name_key)?.is_some() {
+                if tx.get(&global_id_key)?.is_some()
+                    || (bind_name && tx.get(&global_name_key)?.is_some())
+                {
                     return Err(TableConflict::TableAlreadyExists.into());
                 }
                 tx.put(&global_id_key, &encoded)?;
-                tx.put(&global_name_key, &id_bytes)?;
+                if bind_name {
+                    tx.put(&global_name_key, &id_bytes)?;
+                }
+                if let Some(ref gbytes) = gen_bytes {
+                    tx.put(&global_gen_key, gbytes)?;
+                }
                 tx.put(&local_schema_key, &encoded)?;
                 tx.put(&counters_key, &counters_bytes)?;
                 tx.put(&split_key, &split_bytes)?;
@@ -115,7 +355,12 @@ impl TableEngine {
                 Ok(())
             })?;
             let commit_gen = self.store.generation()?;
-            self.schema_catalog.record_upserted(schema, commit_gen);
+            if bind_name {
+                self.schema_catalog.record_upserted(schema, commit_gen);
+            } else {
+                self.schema_catalog
+                    .record_hidden_created(schema, commit_gen);
+            }
             (commit_gen, pending)
         };
         pending.flush();
@@ -253,6 +498,7 @@ impl TableEngine {
         let snap = self.store.snapshot()?;
         let global_id_key = global_table_id_key(table_id)?;
         let global_name_key = global_table_name_key(&schema.name)?;
+        let global_generation_key = global_table_generation_key(table_id)?;
         let prefix = keys::table_prefix(table_id)?;
         let vec_ext_prefix = keys::vec_list_extent_table_prefix(table_id)?;
         let raw_ext_prefix = keys::vec_raw_extent_table_prefix(table_id)?;
@@ -281,6 +527,7 @@ impl TableEngine {
             local_schema_key,
             global_id_key,
             global_name_key,
+            global_generation_key,
             data_keys,
             deleted_extent_bytes,
         })
@@ -340,7 +587,14 @@ impl TableEngine {
             if is_final_batch {
                 wtx.delete(&plan.local_schema_key)?;
                 wtx.delete(&plan.global_id_key)?;
-                wtx.delete(&plan.global_name_key)?;
+                if wtx.get(&plan.global_generation_key)?.is_some() {
+                    wtx.delete(&plan.global_generation_key)?;
+                }
+                if wtx.get(&plan.global_name_key)?.as_deref()
+                    == Some(&table_id.get().to_be_bytes()[..])
+                {
+                    wtx.delete(&plan.global_name_key)?;
+                }
                 self.schema_catalog.begin_delete(table_id);
             }
             releases.push(self.commit_write_tx_locked_deferred(table_id, ctx, wtx)?);

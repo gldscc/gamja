@@ -248,13 +248,21 @@ impl ControllerStore {
 
     pub fn get_table_by_id(&self, table_id: TableId) -> Result<Option<TableSchema>> {
         let snap = self.snapshot.load();
-        Ok(snap
+        if let Some(schema) = snap
             .catalog
             .table_catalog
             .table_ids
             .get(&table_id)
             .and_then(|name| snap.catalog.table_catalog.tables.get(name.as_ref()))
-            .map(|s| (**s).clone()))
+        {
+            return Ok(Some((**schema).clone()));
+        }
+        Ok(snap
+            .catalog
+            .table_catalog
+            .generation_tables
+            .get(&table_id)
+            .map(|g| g.schema.clone()))
     }
 
     pub fn list_tables(&self) -> Result<Vec<TableSchema>> {

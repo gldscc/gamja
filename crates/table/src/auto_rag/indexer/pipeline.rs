@@ -13,7 +13,7 @@ use crate::auto_rag::{
 };
 use contracts::{
     auto_rag::DocChunkIndexRecord,
-    table::{AttributeValue, Item, TableName},
+    table::{AttributeValue, Item, TableId, TableName, TableSchema},
 };
 use model::{Error, Result};
 use std::{
@@ -24,11 +24,29 @@ use std::{
 impl AutoRagIndexer<'_> {
     /// Incrementally chunk, diff, optionally embed, and upsert object chunks into `target_table`.
     pub fn index_object(&self, req: IndexObjectRequest<'_>) -> Result<IndexedObjectOutcome> {
-        validate_object_request(&req)?;
-
         let table_name = TableName::parse(&req.policy.target_table)?;
         let schema = self.target.get_table_schema_by_name(&table_name)?;
-        let attrs = resolve_table_attrs(&schema, req.policy)?;
+        self.index_object_into_schema(req, &schema)
+    }
+
+    /// Incrementally chunk, diff, optionally embed, and upsert object chunks into an explicit
+    /// generation `target_table_id` (for staging generation `n+1` backfills).
+    pub fn index_object_into_table_id(
+        &self,
+        req: IndexObjectRequest<'_>,
+        target_table_id: TableId,
+    ) -> Result<IndexedObjectOutcome> {
+        let schema = self.target.get_table_schema_by_id(target_table_id)?;
+        self.index_object_into_schema(req, &schema)
+    }
+
+    fn index_object_into_schema(
+        &self,
+        req: IndexObjectRequest<'_>,
+        schema: &TableSchema,
+    ) -> Result<IndexedObjectOutcome> {
+        validate_object_request(&req)?;
+        let attrs = resolve_table_attrs(schema, req.policy)?;
 
         let source_chunks: Vec<SourceChunk<'_>> = match req.exact_source_chunks {
             Some(chunks) => diff::from_exact_source_chunks(chunks),
@@ -41,7 +59,7 @@ impl AutoRagIndexer<'_> {
         let diff_res = diff::diff_source_chunks(old_hashes, &source_chunks);
 
         let pk = object_partition_key(req.bucket, req.object_key);
-        let existing_items = query_object_items(self.target, &schema, &pk)?;
+        let existing_items = query_object_items(self.target, schema, &pk)?;
 
         let mut planned = plan_chunks(&req, &source_chunks);
         if diff_res.exact_match

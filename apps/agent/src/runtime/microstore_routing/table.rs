@@ -179,7 +179,15 @@ impl MicroStoreTableRouter {
         self.install_table(schema)
     }
 
-    fn install_table(&self, schema: &TableSchema) -> Result<()> {
+    pub(super) fn install_table(&self, schema: &TableSchema) -> Result<()> {
+        self.install_table_with_generation(schema, None)
+    }
+
+    pub(super) fn install_table_with_generation(
+        &self,
+        schema: &TableSchema,
+        generation: Option<&TableGeneration>,
+    ) -> Result<()> {
         schema.validate()?;
         let name = TableName::parse(&schema.name)?;
         match self.lookup_local_schema_by_name(&name) {
@@ -196,12 +204,26 @@ impl MicroStoreTableRouter {
             Err(Error::NotFound) => {}
             Err(err) => return Err(err),
         }
-        self.install_table_on_shard(schema)
+        self.install_table_on_shard_with_generation(schema, generation)
     }
 
     fn install_table_on_shard(&self, schema: &TableSchema) -> Result<()> {
+        self.install_table_on_shard_with_generation(schema, None)
+    }
+
+    fn install_table_on_shard_with_generation(
+        &self,
+        schema: &TableSchema,
+        generation: Option<&TableGeneration>,
+    ) -> Result<()> {
         let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
-        self.resolve_shard_engine(&shard)?.create_table(schema)?;
+        let eng = self.resolve_shard_engine(&shard)?;
+        if generation.is_some() {
+            eng.engine()
+                .create_table_with_generation(schema, generation)?;
+        } else {
+            eng.create_table(schema)?;
+        }
         self.cache_local_name(schema);
         Ok(())
     }
@@ -302,16 +324,34 @@ impl MicroStoreTableRouter {
                 Err(err) => return Err(err),
             }
         }
+        let mut best: Option<(u64, TableSchema)> = None;
         for shard in self.router.healthy_shards() {
             let eng = self.resolve_shard_engine(&shard)?;
             match eng.get_table_schema_by_name(name) {
                 Ok(schema) => {
-                    self.name_index.insert(schema.name.clone(), schema.id);
-                    return Ok(schema);
+                    let gen_n = eng
+                        .engine()
+                        .get_table_generation(schema.id)
+                        .ok()
+                        .flatten()
+                        .map_or(0, |g| g.n);
+                    let replace = match &best {
+                        None => true,
+                        Some((best_gen, best_schema)) => {
+                            (gen_n, schema.id.get()) > (*best_gen, best_schema.id.get())
+                        }
+                    };
+                    if replace {
+                        best = Some((gen_n, schema));
+                    }
                 }
                 Err(Error::NotFound) => continue,
                 Err(err) => return Err(err),
             }
+        }
+        if let Some((_, schema)) = best {
+            self.name_index.insert(schema.name.clone(), schema.id);
+            return Ok(schema);
         }
         Err(Error::NotFound)
     }

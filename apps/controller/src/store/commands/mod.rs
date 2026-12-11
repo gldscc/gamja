@@ -8,7 +8,7 @@ pub use domain::{
 pub use types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, DeduplicatedCommand,
     RaftMeta, RecordPromotionAuditCmd, RejectedKind, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd,
-    RotateScimTokenCmd, StoredExternalAuthConfig,
+    RotateScimTokenCmd, StoredExternalAuthConfig, StoredGenerationTable,
 };
 
 #[cfg(test)]
@@ -159,7 +159,7 @@ mod tests {
                 r#"{{"cmd":"upsert_placement_policy","policy":{{"policy_id":"default","erasure_policy":"auto","tier1_replicas":null,"failure_domain":null,"required_zone":null,"preferred_media_class":null,"single_node_disk_ec":false,"updated_at_ms":0}},"audit":{audit}}}"#
             ),
             r#"{"cmd":"set_agents_state","updates":[]}"#.into(),
-            // Tables (9)
+            // Tables (12)
             format!(r#"{{"cmd":"create_table","schema":{schema},"directory":{dir}}}"#),
             r#"{"cmd":"update_table_schema","table_id":42,"expected_schema_version":0,"update":{"SetStreamSpecification":{"enabled":true,"view_type":"NEW_IMAGE","label_ms":1700000000000}}}"#.into(),
             r#"{"cmd":"complete_table_schema_publication","table_id":42,"schema_version":1,"expected_directory_epoch":1}"#.into(),
@@ -223,9 +223,14 @@ mod tests {
             r#"{"cmd":"abort_table_split","table_id":1,"op_id":1}"#.into(),
             r#"{"cmd":"complete_table_split","table_id":1,"op_id":1}"#.into(),
             r#"{"cmd":"reserve_platform_table_ids","records":[{"version":"1","name":"_gamja.sqs.queues","table_id":4,"service":"sqs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}}]}"#.into(),
+            format!(
+                r#"{{"cmd":"create_generation_table","schema":{schema},"generation":{{"n":1,"provider_fingerprint":"fp-1"}},"directory":{dir}}}"#
+            ),
+            r#"{"cmd":"swap_table_generation","table_name":"docs","expected_old_table_id":42,"new_table_id":43}"#.into(),
+            r#"{"cmd":"drop_generation_table","table_id":42}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 47);
+        assert_eq!(ControllerCommand::METADATA.len(), 50);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();

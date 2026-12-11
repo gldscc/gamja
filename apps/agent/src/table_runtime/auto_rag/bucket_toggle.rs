@@ -1,0 +1,450 @@
+#![forbid(unsafe_code)]
+//! Per-bucket Auto-Index toggle (`PutBucketAutoIndex`, `GetBucketAutoIndex`, `DeleteBucketAutoIndex`),
+//! policy adoption/conflict enforcement, and generation `n -> n+1` lifecycle initiation.
+
+use super::runtime::AutoRagRuntime;
+use contracts::{
+    auto_rag::{
+        AutoRagPolicy, BucketAutoIndexJobRecord, BucketAutoIndexPhase, BucketAutoIndexStatus,
+        DEFAULT_CHUNK_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_OVERLAP, DEFAULT_SPARSE_IDX,
+        DEFAULT_VECTOR_IDX, PendingGeneration, PutBucketAutoIndexReq, auto_index_id_conflict,
+        auto_index_table_conflict, bucket_auto_index_policy_id, default_bucket_auto_index_table,
+    },
+    table::{TableGeneration, TableId, TableName, TableSpec},
+    validation::validate_bucket_name,
+};
+use model::{Error, Result, time::now_ms};
+use std::sync::atomic::Ordering;
+use table::auto_rag::default_rag_table_schema;
+
+impl AutoRagRuntime {
+    /// Enable, update, or disable bucket auto-index (`bucket.<bucket>`).
+    ///
+    /// - Adopts a pre-existing `bucket.<b>` policy when `source_bucket == <b>`.
+    /// - Fails closed with `AutoIndexIdConflict` (writing nothing) if `bucket.<b>` exists with
+    ///   a different `source_bucket`.
+    /// - Fails closed with `AutoIndexTableConflict` (writing nothing) if `target_table` already
+    ///   exists and is not bound to this toggle policy.
+    /// - Leaves any existing caller-ID policies on `bucket` completely untouched.
+    /// - Starts hidden generation `n+1` backfill when the provider/embed fingerprint changes.
+    pub fn put_bucket_auto_index(
+        &self,
+        req: &PutBucketAutoIndexReq,
+    ) -> Result<BucketAutoIndexStatus> {
+        req.validate()?;
+        let policy_id = bucket_auto_index_policy_id(&req.bucket)?;
+        let now = now_ms();
+
+        {
+            let mut epoch_guard = self.policy_gate.write();
+            let worker = self.zero_egress_worker();
+            let existing_policy = worker.get_policy(&policy_id)?;
+            if let Some(prev) = &existing_policy
+                && prev.source_bucket != req.bucket
+            {
+                return Err(auto_index_id_conflict(format!(
+                    "policy '{}' is already bound to bucket '{}', not '{}'",
+                    policy_id, prev.source_bucket, req.bucket
+                )));
+            }
+
+            let mut existing_job = worker.get_bucket_job(&req.bucket)?;
+
+            let target_table = match (&existing_policy, &req.target_table) {
+                (Some(prev), Some(requested)) if prev.target_table != *requested => {
+                    return Err(auto_index_table_conflict(format!(
+                        "bucket '{}' auto-index is already bound to table '{}', cannot rebind to '{}'",
+                        req.bucket, prev.target_table, requested
+                    )));
+                }
+                (Some(prev), _) => prev.target_table.clone(),
+                (None, Some(requested)) => requested.clone(),
+                (None, None) => default_bucket_auto_index_table(&req.bucket)?,
+            };
+
+            let table_name = TableName::parse(&target_table)?;
+            let catalog = self.catalog_port();
+            let existing_table = match catalog.get_table_by_name(&table_name) {
+                Ok(schema) => Some(schema),
+                Err(Error::NotFound) => None,
+                Err(err) => return Err(err),
+            };
+
+            // Reject colliding with an unrelated pre-existing table on first enable.
+            if existing_policy.is_none() && existing_job.is_none() && existing_table.is_some() {
+                return Err(auto_index_table_conflict(format!(
+                    "target table '{}' already exists and is not bound to '{}'",
+                    target_table, policy_id
+                )));
+            }
+
+            let next_policy = build_toggle_policy(
+                &policy_id,
+                &target_table,
+                req,
+                existing_policy.as_ref(),
+                now,
+            )?;
+            let new_fp = next_policy.provider_fingerprint();
+
+            if !req.enabled {
+                // Disabling stops ingest & backfill while keeping the index and table intact.
+                worker.upsert_policy(&next_policy)?;
+                if let Some(job) = existing_job.as_mut() {
+                    job.updated_at_ms = now;
+                    worker.put_bucket_job(job)?;
+                }
+                *epoch_guard = epoch_guard.saturating_add(1);
+                self.policy_epoch.store(*epoch_guard, Ordering::Release);
+            } else {
+                let job = match existing_job {
+                    None => {
+                        let gen0 = TableGeneration {
+                            n: 0,
+                            provider_fingerprint: new_fp.clone(),
+                        };
+                        let active_schema = match existing_table {
+                            Some(schema) => {
+                                // Adopting an existing toggle policy whose target table exists.
+                                catalog.set_table_generation(schema.id, &gen0)?;
+                                schema
+                            }
+                            None => {
+                                let spec = TableSpec::from(default_rag_table_schema(
+                                    TableId(1),
+                                    &next_policy,
+                                )?);
+                                catalog.create_bound_table(&spec, &gen0)?
+                            }
+                        };
+                        BucketAutoIndexJobRecord {
+                            bucket: req.bucket.clone(),
+                            policy_id: policy_id.clone(),
+                            target_table: target_table.clone(),
+                            active_generation: 0,
+                            active_table_id: active_schema.id,
+                            active_provider_fingerprint: new_fp,
+                            backfill_cursor_after_key: None,
+                            backfill_done: false,
+                            backfill_indexed: 0,
+                            backfill_pending: 0,
+                            backfill_failed: 0,
+                            pending_generation: None,
+                            retiring_generations: Vec::new(),
+                            last_reconciled_ms: None,
+                            updated_at_ms: now,
+                        }
+                    }
+                    Some(mut job) => {
+                        if new_fp != job.active_provider_fingerprint {
+                            let same_pending = job
+                                .pending_generation
+                                .as_ref()
+                                .is_some_and(|p| p.provider_fingerprint == new_fp);
+                            if !same_pending {
+                                // Drop any superseded never-swapped staging generation immediately.
+                                let next_gen =
+                                    if let Some(abandoned) = job.pending_generation.take() {
+                                        let _ = catalog
+                                            .delete_hidden_generation_table(abandoned.table_id);
+                                        let _ = worker.delete_generation_manifests(
+                                            &policy_id,
+                                            abandoned.generation,
+                                        );
+                                        abandoned
+                                            .generation
+                                            .max(job.active_generation)
+                                            .saturating_add(1)
+                                    } else {
+                                        job.active_generation.saturating_add(1)
+                                    };
+                                let next_meta = TableGeneration {
+                                    n: next_gen,
+                                    provider_fingerprint: new_fp.clone(),
+                                };
+                                let spec = TableSpec::from(default_rag_table_schema(
+                                    TableId(1),
+                                    &next_policy,
+                                )?);
+                                let hidden =
+                                    catalog.create_hidden_generation_table(&spec, &next_meta)?;
+                                job.pending_generation = Some(PendingGeneration {
+                                    generation: next_gen,
+                                    table_id: hidden.id,
+                                    provider_fingerprint: new_fp,
+                                    cursor_after_key: None,
+                                    indexed: 0,
+                                    pending: 0,
+                                    failed: 0,
+                                });
+                            }
+                        }
+                        job.updated_at_ms = now;
+                        job
+                    }
+                };
+                worker.upsert_policy(&next_policy)?;
+                worker.put_bucket_job(&job)?;
+                *epoch_guard = epoch_guard.saturating_add(1);
+                self.policy_epoch.store(*epoch_guard, Ordering::Release);
+                self.wake_signal.wake();
+            }
+        }
+
+        self.get_bucket_auto_index(&req.bucket)
+    }
+
+    /// Inspect bucket auto-index status, active generation, progress, and `other_policies`.
+    pub fn get_bucket_auto_index(&self, bucket: &str) -> Result<BucketAutoIndexStatus> {
+        validate_bucket_name(bucket)?;
+        let policy_id = bucket_auto_index_policy_id(bucket)?;
+        let worker = self.zero_egress_worker();
+        let all_policies = worker.list_policies()?;
+
+        let mut other_policies: Vec<String> = all_policies
+            .iter()
+            .filter(|p| p.source_bucket == bucket && p.policy_id != policy_id)
+            .map(|p| p.policy_id.clone())
+            .collect();
+        other_policies.sort_unstable();
+
+        let toggle_policy = all_policies
+            .into_iter()
+            .find(|p| p.policy_id == policy_id && p.source_bucket == bucket);
+        let job = worker.get_bucket_job(bucket)?;
+
+        let Some(policy) = toggle_policy else {
+            return Ok(BucketAutoIndexStatus {
+                bucket: bucket.to_owned(),
+                policy_id,
+                enabled: false,
+                target_table: default_bucket_auto_index_table(bucket)?,
+                provider_id: None,
+                include_prefixes: Vec::new(),
+                include_suffixes: Vec::new(),
+                max_object_bytes: DEFAULT_MAX_BYTES,
+                state: BucketAutoIndexPhase::Disabled,
+                indexed: 0,
+                pending: 0,
+                failed: 0,
+                generation: 0,
+                provider_fingerprint: String::new(),
+                last_reconciled_ms: None,
+                other_policies,
+            });
+        };
+
+        let stats = worker.stats(&policy.policy_id)?;
+        let (state, indexed, pending, failed, generation, provider_fingerprint, last_reconciled_ms) =
+            match job {
+                Some(ref j) => {
+                    let (indexed, pending, failed, state) = if !policy.enabled {
+                        (
+                            j.backfill_indexed.max(stats.indexed_objects),
+                            0,
+                            j.backfill_failed.max(stats.failed_events),
+                            BucketAutoIndexPhase::Disabled,
+                        )
+                    } else if let Some(ref pg) = j.pending_generation {
+                        (
+                            pg.indexed,
+                            pg.pending,
+                            pg.failed,
+                            BucketAutoIndexPhase::Reindexing,
+                        )
+                    } else if !j.backfill_done {
+                        (
+                            j.backfill_indexed,
+                            j.backfill_pending,
+                            j.backfill_failed,
+                            BucketAutoIndexPhase::Backfilling,
+                        )
+                    } else if stats.dlq_count > 0 && stats.indexed_objects == 0 {
+                        (
+                            stats.indexed_objects,
+                            0,
+                            stats.failed_events.max(j.backfill_failed),
+                            BucketAutoIndexPhase::Error,
+                        )
+                    } else {
+                        (
+                            j.backfill_indexed.max(stats.indexed_objects),
+                            0,
+                            stats.failed_events.max(j.backfill_failed),
+                            BucketAutoIndexPhase::Ready,
+                        )
+                    };
+                    (
+                        state,
+                        indexed,
+                        pending,
+                        failed,
+                        j.active_generation,
+                        j.active_provider_fingerprint.clone(),
+                        j.last_reconciled_ms,
+                    )
+                }
+                None => {
+                    let state = if policy.enabled {
+                        BucketAutoIndexPhase::Ready
+                    } else {
+                        BucketAutoIndexPhase::Disabled
+                    };
+                    (
+                        state,
+                        stats.indexed_objects,
+                        0,
+                        stats.failed_events,
+                        0,
+                        policy.provider_fingerprint(),
+                        None,
+                    )
+                }
+            };
+
+        Ok(BucketAutoIndexStatus {
+            bucket: bucket.to_owned(),
+            policy_id: policy.policy_id,
+            enabled: policy.enabled,
+            target_table: policy.target_table,
+            provider_id: policy.provider_id,
+            include_prefixes: policy.include_prefixes,
+            include_suffixes: policy.include_suffixes,
+            max_object_bytes: policy.max_object_bytes,
+            state,
+            indexed,
+            pending,
+            failed,
+            generation,
+            provider_fingerprint,
+            last_reconciled_ms,
+            other_policies,
+        })
+    }
+
+    /// Delete the bucket's toggle-owned policy, metadata, manifests, and bound generation tables.
+    ///
+    /// Never modifies or deletes caller-ID policies (`other_policies`).
+    pub fn delete_bucket_auto_index(&self, bucket: &str) -> Result<()> {
+        validate_bucket_name(bucket)?;
+        let policy_id = bucket_auto_index_policy_id(bucket)?;
+        let mut epoch_guard = self.policy_gate.write();
+        let worker = self.zero_egress_worker();
+
+        let existing = worker.get_policy(&policy_id)?;
+        if let Some(prev) = &existing
+            && prev.source_bucket != bucket
+        {
+            return Err(auto_index_id_conflict(format!(
+                "policy '{}' belongs to bucket '{}', not '{}'",
+                policy_id, prev.source_bucket, bucket
+            )));
+        }
+        let job = worker.get_bucket_job(bucket)?;
+        if existing.is_none() && job.is_none() {
+            return Err(Error::NotFound);
+        }
+
+        let catalog = self.catalog_port();
+        if existing.is_some() {
+            worker.delete_policy(&policy_id)?;
+        }
+        if let Some(job) = job {
+            worker.delete_bucket_job(bucket)?;
+            if let Some(pending) = job.pending_generation {
+                let _ = catalog.delete_hidden_generation_table(pending.table_id);
+            }
+            for ret in job.retiring_generations {
+                let _ = catalog.delete_hidden_generation_table(ret.table_id);
+            }
+            match catalog.delete_table(job.active_table_id) {
+                Ok(()) | Err(Error::NotFound) => {}
+                Err(err) => return Err(err),
+            }
+        } else if let Some(prev) = existing
+            && let Ok(name) = TableName::parse(&prev.target_table)
+            && let Ok(schema) = catalog.get_table_by_name(&name)
+        {
+            match catalog.delete_table(schema.id) {
+                Ok(()) | Err(Error::NotFound) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        *epoch_guard = epoch_guard.saturating_add(1);
+        self.policy_epoch.store(*epoch_guard, Ordering::Release);
+        Ok(())
+    }
+}
+
+fn build_toggle_policy(
+    policy_id: &str,
+    target_table: &str,
+    req: &PutBucketAutoIndexReq,
+    prev: Option<&AutoRagPolicy>,
+    now: u64,
+) -> Result<AutoRagPolicy> {
+    let sparse_bm25 = req
+        .sparse_bm25
+        .or_else(|| prev.map(|p| p.sparse_bm25))
+        .unwrap_or(true);
+    let mut dense_embed = match &req.dense_embed {
+        Some(cfg) => Some(cfg.clone()),
+        None => prev.and_then(|p| p.dense_embed.clone()),
+    };
+    if let (Some(next_dense), Some(prev_dense)) = (
+        dense_embed.as_mut(),
+        prev.and_then(|p| p.dense_embed.as_ref()),
+    ) {
+        next_dense.preserve_secret_from(prev_dense);
+    }
+    let provider_id = match &req.provider_id {
+        Some(pid) => Some(pid.clone()),
+        None => prev.and_then(|p| p.provider_id.clone()),
+    };
+    let include_prefixes = match &req.include_prefixes {
+        Some(v) => v.clone(),
+        None => prev.map(|p| p.include_prefixes.clone()).unwrap_or_default(),
+    };
+    let include_suffixes = match &req.include_suffixes {
+        Some(v) => v.clone(),
+        None => prev.map(|p| p.include_suffixes.clone()).unwrap_or_default(),
+    };
+    let max_object_bytes = req
+        .max_object_bytes
+        .or_else(|| prev.map(|p| p.max_object_bytes))
+        .unwrap_or(DEFAULT_MAX_BYTES);
+    let sparse_index_name = if sparse_bm25 {
+        prev.and_then(|p| p.sparse_index_name.clone())
+            .or_else(|| Some(DEFAULT_SPARSE_IDX.to_owned()))
+    } else {
+        None
+    };
+    let vector_index_name = if dense_embed.is_some() {
+        prev.and_then(|p| p.vector_index_name.clone())
+            .or_else(|| Some(DEFAULT_VECTOR_IDX.to_owned()))
+    } else {
+        None
+    };
+    let policy = AutoRagPolicy {
+        policy_id: policy_id.to_owned(),
+        source_bucket: req.bucket.clone(),
+        prefix_filter: prev.map(|p| p.prefix_filter.clone()).unwrap_or_default(),
+        target_table: target_table.to_owned(),
+        vector_index_name,
+        sparse_index_name,
+        chunk_tokens: prev.map(|p| p.chunk_tokens).unwrap_or(DEFAULT_CHUNK_TOKENS),
+        chunk_overlap: prev.map(|p| p.chunk_overlap).unwrap_or(DEFAULT_OVERLAP),
+        sparse_bm25,
+        dense_embed,
+        provider_id,
+        include_prefixes,
+        include_suffixes,
+        max_object_bytes,
+        enabled: req.enabled,
+        created_at_ms: prev.map(|p| p.created_at_ms).unwrap_or(now),
+        updated_at_ms: now,
+    };
+    policy.validate()?;
+    Ok(policy)
+}

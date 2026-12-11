@@ -431,9 +431,6 @@ impl PartitionExecutor for LiveTableBackend {
         &self,
         table_name: &str,
     ) -> std::result::Result<Option<Arc<TableSchema>>, DynamoError> {
-        if self.controller.is_none() {
-            return Ok(None);
-        }
         let Ok(name_key) = TableName::parse(table_name) else {
             return Ok(None);
         };

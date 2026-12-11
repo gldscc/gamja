@@ -1,0 +1,260 @@
+#![forbid(unsafe_code)]
+//! Bucket Auto-Index toggle DTOs, typed conflict helpers, generation lifecycle records,
+//! and key-ordered document metadata contracts.
+
+use super::{
+    EmbedEndpointConfig, MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_OBJECT_BYTES,
+    MAX_AUTO_RAG_PROVIDER_ID_BYTES,
+};
+use crate::{
+    table::{TableId, TableName},
+    validation::{
+        MAX_OBJECT_KEY_BYTES, non_empty_text, validate_bucket_name, validate_identifier,
+        validate_no_control_chars,
+    },
+};
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+
+/// Reserved `volume::Store` keyspace prefix for persisted bucket auto-index job state.
+pub const AUTO_RAG_JOB_PREFIX: &[u8] = b"\x82rag_job/";
+
+/// Reserved `volume::Store` keyspace prefix for key-ordered document ETag metadata
+/// (`\x82rag_doc/<policy_id>/g<gen>/<object_key>`), enabling bounded-memory reconciliation.
+pub const AUTO_RAG_DOC_PREFIX: &[u8] = b"\x82rag_doc/";
+
+/// Canonical conflict error code when `bucket.<bucket>` already exists with a different `source_bucket`.
+pub const AUTO_INDEX_ID_CONFLICT_CODE: &str = "AutoIndexIdConflict";
+
+/// Canonical conflict error code when the target RAG table already exists and is not bound to this policy.
+pub const AUTO_INDEX_TABLE_CONFLICT_CODE: &str = "AutoIndexTableConflict";
+
+/// Default bounded backfill concurrency per bucket.
+pub const DEFAULT_BACKFILL_CONCURRENCY: usize = 4;
+
+/// Default periodic reconciliation interval (6 hours).
+pub const DEFAULT_RECONCILE_INTERVAL_MS: u64 = 6 * 3600 * 1000;
+
+/// Default minimum drain window before dropping a retired generation table
+/// (`>= 300s max request timeout + 30s clock skew`).
+pub const DEFAULT_GENERATION_DRAIN_MS: u64 = 330_000;
+
+/// Construct a fail-closed `AutoIndexIdConflict` error.
+pub fn auto_index_id_conflict(detail: impl std::fmt::Display) -> Error {
+    Error::Conflict(format!("{AUTO_INDEX_ID_CONFLICT_CODE}: {detail}").into())
+}
+
+/// Construct a fail-closed `AutoIndexTableConflict` error.
+pub fn auto_index_table_conflict(detail: impl std::fmt::Display) -> Error {
+    Error::Conflict(format!("{AUTO_INDEX_TABLE_CONFLICT_CODE}: {detail}").into())
+}
+
+/// Returns `true` when `err` is an [`AUTO_INDEX_ID_CONFLICT_CODE`] conflict.
+pub fn is_auto_index_id_conflict(err: &Error) -> bool {
+    matches!(err, Error::Conflict(msg) if msg.contains(AUTO_INDEX_ID_CONFLICT_CODE))
+}
+
+/// Returns `true` when `err` is an [`AUTO_INDEX_TABLE_CONFLICT_CODE`] conflict.
+pub fn is_auto_index_table_conflict(err: &Error) -> bool {
+    matches!(err, Error::Conflict(msg) if msg.contains(AUTO_INDEX_TABLE_CONFLICT_CODE))
+}
+
+/// Request payload for `PutBucketAutoIndex` (`PUT /{bucket}?gamja-auto-index`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutBucketAutoIndexReq {
+    pub bucket: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dense_embed: Option<EmbedEndpointConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sparse_bm25: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_prefixes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_suffixes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_object_bytes: Option<u64>,
+}
+
+impl PutBucketAutoIndexReq {
+    pub fn validate(&self) -> Result<()> {
+        validate_bucket_name(&self.bucket)?;
+        if let Some(table) = &self.target_table {
+            TableName::validate_str(table)?;
+        }
+        if let Some(provider_id) = &self.provider_id {
+            validate_identifier(
+                provider_id,
+                MAX_AUTO_RAG_PROVIDER_ID_BYTES,
+                "invalid Auto-RAG provider_id",
+            )?;
+        }
+        if let Some(dense) = &self.dense_embed {
+            dense.validate()?;
+        }
+        if let Some(prefixes) = &self.include_prefixes {
+            if prefixes.len() > MAX_AUTO_RAG_FILTER_RULES {
+                return Err(Error::InvalidArgument(
+                    "include_prefixes exceeds maximum of 64 entries".into(),
+                ));
+            }
+            for pfx in prefixes {
+                validate_no_control_chars(
+                    pfx,
+                    MAX_OBJECT_KEY_BYTES,
+                    "invalid Auto-RAG include_prefix",
+                )?;
+            }
+        }
+        if let Some(suffixes) = &self.include_suffixes {
+            if suffixes.len() > MAX_AUTO_RAG_FILTER_RULES {
+                return Err(Error::InvalidArgument(
+                    "include_suffixes exceeds maximum of 64 entries".into(),
+                ));
+            }
+            for sfx in suffixes {
+                non_empty_text(sfx, MAX_OBJECT_KEY_BYTES, "invalid Auto-RAG include_suffix")?;
+            }
+        }
+        if let Some(max_bytes) = self.max_object_bytes
+            && (max_bytes == 0 || max_bytes > MAX_AUTO_RAG_OBJECT_BYTES)
+        {
+            return Err(Error::InvalidArgument(
+                "max_object_bytes must be within 1..=268435456 (256 MiB)".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Request payload for `GetBucketAutoIndex`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetBucketAutoIndexReq {
+    pub bucket: String,
+}
+
+/// Request payload for `ReconcileBucketAutoIndex`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileBucketAutoIndexReq {
+    pub bucket: String,
+}
+
+/// Request payload for `DeleteBucketAutoIndex`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteBucketAutoIndexReq {
+    pub bucket: String,
+}
+
+/// High-level lifecycle phase reported by `GetBucketAutoIndex`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BucketAutoIndexPhase {
+    #[default]
+    Disabled,
+    Backfilling,
+    Reindexing,
+    Ready,
+    Reconciling,
+    Error,
+}
+
+/// Public status reply returned by `GetBucketAutoIndex` and `PutBucketAutoIndex`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketAutoIndexStatus {
+    pub bucket: String,
+    pub policy_id: String,
+    pub enabled: bool,
+    pub target_table: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_suffixes: Vec<String>,
+    pub max_object_bytes: u64,
+    pub state: BucketAutoIndexPhase,
+    pub indexed: u64,
+    pub pending: u64,
+    pub failed: u64,
+    pub generation: u64,
+    pub provider_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reconciled_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_policies: Vec<String>,
+}
+
+/// Summary returned by on-demand `ReconcileBucketAutoIndex`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileBucketAutoIndexResp {
+    pub bucket: String,
+    pub policy_id: String,
+    pub generation: u64,
+    pub enqueued_missing_or_stale: u64,
+    pub deleted_orphans: u64,
+    pub reconciled_at_ms: u64,
+}
+
+/// Retired generation awaiting drain completion before table + manifest drop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetiringGeneration {
+    pub generation: u64,
+    pub table_id: TableId,
+    pub swapped_at_ms: u64,
+    pub drain_until_ms: u64,
+}
+
+/// In-progress next generation being backfilled into a hidden table before atomic swap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingGeneration {
+    pub generation: u64,
+    pub table_id: TableId,
+    pub provider_fingerprint: String,
+    pub cursor_after_key: Option<String>,
+    pub indexed: u64,
+    pub pending: u64,
+    pub failed: u64,
+}
+
+/// Durable bucket auto-index backfill, generation lifecycle, and reconciliation state
+/// persisted under `\x82rag_job/<bucket>`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketAutoIndexJobRecord {
+    pub bucket: String,
+    pub policy_id: String,
+    pub target_table: String,
+    pub active_generation: u64,
+    pub active_table_id: TableId,
+    pub active_provider_fingerprint: String,
+    pub backfill_cursor_after_key: Option<String>,
+    pub backfill_done: bool,
+    pub backfill_indexed: u64,
+    pub backfill_pending: u64,
+    pub backfill_failed: u64,
+    pub pending_generation: Option<PendingGeneration>,
+    pub retiring_generations: Vec<RetiringGeneration>,
+    pub last_reconciled_ms: Option<u64>,
+    pub updated_at_ms: u64,
+}
+
+/// Lightweight key-ordered document metadata persisted under
+/// `\x82rag_doc/<policy_id>/g<gen>/<object_key>` for streaming key-ordered reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoRagDocMeta {
+    pub etag: Option<String>,
+    pub indexed_at_ms: u64,
+}

@@ -493,7 +493,7 @@ fn apply_flip_partition_directory(
     ))
 }
 
-fn validate_partition_groups(
+pub(super) fn validate_partition_groups(
     grp_tbl: &kv::Table<'_, '_, &[u8], &[u8]>,
     directory: &PartitionDirectorySnapshot,
     replica_groups: &[ReplicaGroupRecord],
@@ -511,7 +511,7 @@ fn validate_partition_groups(
     Ok(())
 }
 
-fn advance_table_counters(
+pub(super) fn advance_table_counters(
     meta: &mut RaftMeta,
     table_id: Option<TableId>,
     directory: &PartitionDirectorySnapshot,
@@ -591,6 +591,42 @@ pub(super) fn apply_tables_command(
                 audit: audit.map(|a| *a),
             },
         ),
+        ControllerCommand::CreateGenerationTable {
+            schema,
+            generation,
+            directory,
+            replica_groups,
+            audit,
+        } => super::table_generations::apply_create_generation_table(
+            tx,
+            meta,
+            *schema,
+            generation,
+            *directory,
+            replica_groups,
+            audit.map(|a| *a),
+        ),
+        ControllerCommand::SwapTableGeneration {
+            table_name,
+            expected_old_table_id,
+            new_table_id,
+            audit,
+        } => super::table_generations::apply_swap_table_generation(
+            tx,
+            meta,
+            table_name,
+            expected_old_table_id,
+            new_table_id,
+            audit.map(|a| *a),
+        ),
+        ControllerCommand::DropGenerationTable { table_id, audit } => {
+            super::table_generations::apply_drop_generation_table(
+                tx,
+                meta,
+                table_id,
+                audit.map(|a| *a),
+            )
+        }
         _ => Err(ApplyRejection::invalid_arg("unexpected non-tables command").into()),
     }
 }

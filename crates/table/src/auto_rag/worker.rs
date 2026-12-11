@@ -10,17 +10,12 @@ use crate::{
         },
         store::{
             dlq_identity, dlq_key, dlq_policy_prefix, dlq_prefix, encode_policy_inline,
-            encode_stats_inline, encode_tagged_dlq, encode_tagged_index, idx_key,
-            idx_policy_prefix, list_dlq_page, list_policy_dlq_page, load_idx_snap,
-            load_policy_snap, load_stats_snap, next_dlq_policy, policy_key, read_tagged_dlq_snap,
-            stats_key, validate_dlq_entry_key,
+            encode_stats_inline, encode_tagged_dlq, list_dlq_page, list_policy_dlq_page,
+            load_idx_snap, load_policy_snap, load_stats_snap, next_dlq_policy, policy_key,
+            read_tagged_dlq_snap, stats_key, validate_dlq_entry_key,
         },
     },
-    engine::{
-        TableEngine,
-        codec::{TaggedPayload, release_slab_blob_tx},
-        store_io::scan_snapshot_prefix,
-    },
+    engine::{TableEngine, codec::TaggedPayload, store_io::scan_snapshot_prefix},
 };
 use contracts::auto_rag::{
     AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent,
@@ -48,10 +43,10 @@ use std::{
 
 static DLQ_SEQ: AtomicU64 = AtomicU64::new(1);
 const WORKER_RMW_LOCK_SHARDS: usize = 64;
-static WORKER_RMW_LOCKS: [CachePadded<Mutex<()>>; WORKER_RMW_LOCK_SHARDS] =
+pub(super) static WORKER_RMW_LOCKS: [CachePadded<Mutex<()>>; WORKER_RMW_LOCK_SHARDS] =
     [const { CachePadded::new(Mutex::new(())) }; WORKER_RMW_LOCK_SHARDS];
 
-fn policy_rmw_shard(policy_id: &str) -> usize {
+pub(super) fn policy_rmw_shard(policy_id: &str) -> usize {
     let mut hasher = FxIntHasher::default();
     hasher.write(policy_id.as_bytes());
     (splitmix64(hasher.finish()) as usize) & (WORKER_RMW_LOCK_SHARDS - 1)
@@ -82,12 +77,12 @@ pub struct ReplayDlqReport {
 /// Pure async/offline P2 consumer driving Auto-RAG indexing, atomic deletes, and DLQ replay.
 #[derive(Clone)]
 pub struct AutoRagWorker {
-    engine: TableEngine,
-    table_target: Arc<dyn AutoRagTableTarget>,
-    embedder: Arc<dyn ChunkEmbedder>,
-    fastcdc: FastCdcParams,
-    embed_batch_size: usize,
-    worker_lock: Arc<Mutex<()>>,
+    pub(super) engine: TableEngine,
+    pub(super) table_target: Arc<dyn AutoRagTableTarget>,
+    pub(super) embedder: Arc<dyn ChunkEmbedder>,
+    pub(super) fastcdc: FastCdcParams,
+    pub(super) embed_batch_size: usize,
+    pub(super) worker_lock: Arc<Mutex<()>>,
 }
 
 impl AutoRagWorker {
@@ -165,31 +160,6 @@ impl AutoRagWorker {
             Ok(true)
         })?;
         Ok(out)
-    }
-
-    /// Delete a policy and its `\x82rag_stats/`, `\x82rag_idx/`, and `\x82rag_dlq/` metadata.
-    pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
-        let _guard = self.worker_lock.lock();
-        let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
-        self.engine.commit_auto_rag_tx(|tx| {
-            let snap = tx
-                .snapshot_ref()
-                .ok_or_else(|| Error::backend_message("auto-rag snapshot unavailable"))?;
-            let mut entries_to_del: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-                vec![(policy_key(policy_id), None), (stats_key(policy_id), None)];
-            for prefix in [idx_policy_prefix(policy_id), dlq_policy_prefix(policy_id)] {
-                scan_snapshot_prefix(snap, &prefix, None, true, |k, v| {
-                    entries_to_del.push((k.to_vec(), Some(v.to_vec())));
-                    Ok(true)
-                })?;
-            }
-            for (k, raw_opt) in &entries_to_del {
-                release_slab_blob_tx(tx, raw_opt.as_deref())?;
-                tx.delete_auto_rag_kv(k)?;
-            }
-            Ok(())
-        })?;
-        Ok(())
     }
 
     /// Return current [`AutoRagStats`] for `policy_id`.
@@ -435,7 +405,7 @@ impl AutoRagWorker {
         }
     }
 
-    fn record_policy_error_locked(
+    pub(super) fn record_policy_error_locked(
         &self,
         policy: &AutoRagPolicy,
         event: &AutoRagObjectEvent,
@@ -564,70 +534,15 @@ impl AutoRagWorker {
         outcome: &ExecutedOutcome,
         clear_dlq: Option<&[u8]>,
     ) -> Result<()> {
-        let idx_k = idx_key(&policy.policy_id, &event.bucket, &event.object_key);
-        let encoded_rec = outcome
-            .new_record
-            .as_ref()
-            .map(encode_tagged_index)
-            .transpose()?;
-        let sync_ms = event.timestamp_ms.max(now_ms());
-        let skey = stats_key(&policy.policy_id);
-
-        let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&policy.policy_id)].lock();
-        self.engine.commit_auto_rag_tx(|tx| {
-            let snap = tx
-                .snapshot_ref()
-                .ok_or_else(|| Error::backend_message("auto-rag snapshot unavailable"))?;
-            let mut stats = load_stats_snap(snap, &policy.policy_id)?;
-            match event.kind {
-                AutoRagEventKind::Put => {
-                    stats.indexed_objects = stats.indexed_objects.saturating_add(1);
-                    stats.indexed_chunks =
-                        stats.indexed_chunks.saturating_add(outcome.indexed_chunks);
-                    stats.skipped_unchanged_chunks = stats
-                        .skipped_unchanged_chunks
-                        .saturating_add(outcome.skipped_unchanged_chunks);
-                }
-                AutoRagEventKind::Delete => {
-                    stats.deleted_objects = stats.deleted_objects.saturating_add(1);
-                }
-            }
-            stats.last_sync_ms = sync_ms;
-            if clear_dlq.is_some() {
-                stats.dlq_count = stats.dlq_count.saturating_sub(1);
-                if stats.dlq_count == 0 {
-                    stats.last_error = None;
-                }
-            }
-            let encoded_stats = encode_stats_inline(&stats)?;
-            let old_idx = tx.get(&idx_k)?;
-            match encoded_rec {
-                Some(payload) => {
-                    let stored = payload.store_tx(tx, old_idx.as_deref())?;
-                    tx.put_auto_rag_kv(&idx_k, stored)?;
-                }
-                None => {
-                    release_slab_blob_tx(tx, old_idx.as_deref())?;
-                    if old_idx.is_some() {
-                        tx.delete_auto_rag_kv(&idx_k)?;
-                    }
-                }
-            }
-            if let Some(dlq_k) = clear_dlq {
-                let old_dlq = tx.get(dlq_k)?;
-                release_slab_blob_tx(tx, old_dlq.as_deref())?;
-                tx.delete_auto_rag_kv(dlq_k)?;
-            }
-            tx.put_auto_rag_kv(&skey, encoded_stats)
-        })
+        self.commit_success_for_generation(policy, event, outcome, clear_dlq, 0)
     }
 }
 
-struct ExecutedOutcome {
-    new_record: Option<DocChunkIndexRecord>,
-    indexed_chunks: u64,
-    skipped_unchanged_chunks: u64,
-    deleted_chunks: u64,
+pub(super) struct ExecutedOutcome {
+    pub(super) new_record: Option<DocChunkIndexRecord>,
+    pub(super) indexed_chunks: u64,
+    pub(super) skipped_unchanged_chunks: u64,
+    pub(super) deleted_chunks: u64,
 }
 
 fn next_dlq_entry_id(timestamp_ms: u64) -> String {

@@ -1,9 +1,12 @@
 //! Argument parsing and policy ID validation for `gamja rag ...`.
 
 use crate::{ArgCursor, output::OutputFormat, text};
-use contracts::auto_rag::{
-    CreateAutoRagPolicyReq, DEFAULT_CHUNK_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_OVERLAP,
-    EmbedEndpointConfig, validate_policy_id,
+use contracts::{
+    auto_rag::{
+        CreateAutoRagPolicyReq, DEFAULT_CHUNK_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_OVERLAP,
+        EmbedEndpointConfig, PutBucketAutoIndexReq, validate_policy_id,
+    },
+    validation::validate_bucket_name,
 };
 use model::{Error, Result};
 use std::ffi::OsString;
@@ -15,6 +18,11 @@ pub const RAG_USAGE: &str = "Usage:
   gamja rag list [--bucket <bucket>] [--json]
   gamja rag status <id> [--json]
   gamja rag delete <id> [--json]
+  gamja rag bucket enable <bucket> [--table <table>] [--provider-id <id>] [--include-prefix <pfx>]... [--include-suffix <sfx>]... [--max-object-bytes <n>] [--chunk-tokens <n>] [--overlap <n>] [--embed-url <url> --embed-model <model> [--embed-dims 1536] [--embed-key <key>] [--allow-local-loopback]] [--json]
+  gamja rag bucket disable <bucket> [--json]
+  gamja rag bucket status <bucket> [--json]
+  gamja rag bucket reconcile <bucket> [--json]
+  gamja rag bucket delete <bucket> [--json]
 
 Target Flags (Cluster mTLS):
   --controller <https://host:7443> --pki-dir <dir>   Discover cluster agents via controller mTLS
@@ -25,6 +33,10 @@ pub(super) enum RagAction {
     List { bucket: Option<String> },
     Status { policy_id: String },
     Delete { policy_id: String },
+    BucketPut(Box<PutBucketAutoIndexReq>),
+    BucketStatus { bucket: String },
+    BucketReconcile { bucket: String },
+    BucketDelete { bucket: String },
 }
 
 pub(super) struct ParsedRagCommand {
@@ -70,6 +82,7 @@ pub(super) fn parse_args(
         "list" => parse_list(&rest, effective_fmt)?,
         "status" => parse_id_command(&rest, effective_fmt, true)?,
         "delete" => parse_id_command(&rest, effective_fmt, false)?,
+        "bucket" => parse_bucket_command(&rest, effective_fmt)?,
         _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
     };
     Ok(Some(cmd))
@@ -250,4 +263,255 @@ fn parse_id_command(
         format: effective_format(json_flag, format),
         action,
     })
+}
+
+fn parse_bucket_command(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCommand> {
+    let mut sub_os: Option<&OsString> = None;
+    let mut rest: Vec<OsString> = Vec::with_capacity(args.len());
+    let mut json_flag = false;
+    for arg in args {
+        let s = text(arg)?;
+        if sub_os.is_none() && s == "--json" {
+            json_flag = true;
+            continue;
+        }
+        if sub_os.is_none() && !s.starts_with('-') {
+            sub_os = Some(arg);
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    let Some(sub) = sub_os else {
+        return Err(Error::InvalidArgument(RAG_USAGE.into()));
+    };
+    let effective = effective_format(json_flag, format);
+    match text(sub)? {
+        "enable" => parse_bucket_enable(&rest, effective),
+        "disable" => parse_bucket_simple(&rest, effective, BucketSimpleOp::Disable),
+        "status" => parse_bucket_simple(&rest, effective, BucketSimpleOp::Status),
+        "reconcile" => parse_bucket_simple(&rest, effective, BucketSimpleOp::Reconcile),
+        "delete" => parse_bucket_simple(&rest, effective, BucketSimpleOp::Delete),
+        _ => Err(Error::InvalidArgument(RAG_USAGE.into())),
+    }
+}
+
+enum BucketSimpleOp {
+    Disable,
+    Status,
+    Reconcile,
+    Delete,
+}
+
+fn parse_bucket_simple(
+    args: &[OsString],
+    format: OutputFormat,
+    op: BucketSimpleOp,
+) -> Result<ParsedRagCommand> {
+    let mut json_flag = false;
+    let mut bucket_raw: Option<String> = None;
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--json" => json_flag = true,
+            "--bucket" => bucket_raw = Some(cursor.next_string("--bucket requires a bucket name")?),
+            other if !other.starts_with('-') && bucket_raw.is_none() => {
+                bucket_raw = Some(other.to_owned());
+            }
+            _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
+        }
+    }
+    let bucket = bucket_raw.ok_or(Error::InvalidArgument(
+        "rag bucket subcommand requires <bucket>".into(),
+    ))?;
+    validate_bucket_name(&bucket)?;
+    let action = match op {
+        BucketSimpleOp::Disable => RagAction::BucketPut(Box::new(PutBucketAutoIndexReq {
+            bucket,
+            enabled: false,
+            target_table: None,
+            provider_id: None,
+            dense_embed: None,
+            sparse_bm25: None,
+            include_prefixes: None,
+            include_suffixes: None,
+            max_object_bytes: None,
+        })),
+        BucketSimpleOp::Status => RagAction::BucketStatus { bucket },
+        BucketSimpleOp::Reconcile => RagAction::BucketReconcile { bucket },
+        BucketSimpleOp::Delete => RagAction::BucketDelete { bucket },
+    };
+    Ok(ParsedRagCommand {
+        format: effective_format(json_flag, format),
+        action,
+    })
+}
+
+fn parse_bucket_enable(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCommand> {
+    let mut json_flag = false;
+    let mut bucket_raw: Option<String> = None;
+    let mut target_table: Option<String> = None;
+    let mut provider_id: Option<String> = None;
+    let mut include_prefixes: Vec<String> = Vec::new();
+    let mut include_suffixes: Vec<String> = Vec::new();
+    let mut max_object_bytes: Option<u64> = None;
+    let mut sparse_bm25: Option<bool> = None;
+    let mut embed_url: Option<String> = None;
+    let mut embed_model: Option<String> = None;
+    let mut embed_dims = DEFAULT_EMBED_DIMS;
+    let mut embed_key: Option<String> = None;
+    let mut allow_local_loopback = false;
+
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--json" => json_flag = true,
+            "--bucket" => bucket_raw = Some(cursor.next_string("--bucket requires a bucket name")?),
+            "--table" => target_table = Some(cursor.next_string("--table requires a table name")?),
+            "--provider-id" => {
+                provider_id = Some(cursor.next_string("--provider-id requires a provider id")?);
+            }
+            "--include-prefix" => {
+                include_prefixes.push(cursor.next_string("--include-prefix requires a prefix")?);
+            }
+            "--include-suffix" => {
+                include_suffixes.push(cursor.next_string("--include-suffix requires a suffix")?);
+            }
+            "--max-object-bytes" => {
+                max_object_bytes =
+                    Some(cursor.next_num("--max-object-bytes requires a byte size")?);
+            }
+            "--no-bm25" => sparse_bm25 = Some(false),
+            "--embed-url" => {
+                embed_url = Some(cursor.next_string("--embed-url requires an endpoint URL")?);
+            }
+            "--embed-model" => {
+                embed_model = Some(cursor.next_string("--embed-model requires a model name")?);
+            }
+            "--embed-dims" => {
+                embed_dims = cursor.next_num("--embed-dims requires vector dimensions")?;
+            }
+            "--embed-key" => {
+                embed_key = Some(cursor.next_string("--embed-key requires an API key")?);
+            }
+            "--allow-local-loopback" => allow_local_loopback = true,
+            other if !other.starts_with('-') && bucket_raw.is_none() => {
+                bucket_raw = Some(other.to_owned());
+            }
+            _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
+        }
+    }
+
+    let bucket = bucket_raw.ok_or(Error::InvalidArgument(
+        "rag bucket enable requires <bucket>".into(),
+    ))?;
+    let dense_embed = match (embed_url, embed_model) {
+        (Some(url), Some(model)) => Some(EmbedEndpointConfig {
+            endpoint_url: url,
+            model,
+            api_key: embed_key.map(contracts::SecretString::new),
+            dimensions: embed_dims,
+            allow_local_loopback,
+        }),
+        (Some(_), None) => {
+            return Err(Error::InvalidArgument(
+                "rag bucket enable with --embed-url requires --embed-model <model>".into(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(Error::InvalidArgument(
+                "rag bucket enable with --embed-model requires --embed-url <url>".into(),
+            ));
+        }
+        (None, None) => None,
+    };
+
+    let req = PutBucketAutoIndexReq {
+        bucket,
+        enabled: true,
+        target_table,
+        provider_id,
+        dense_embed,
+        sparse_bm25,
+        include_prefixes: (!include_prefixes.is_empty()).then_some(include_prefixes),
+        include_suffixes: (!include_suffixes.is_empty()).then_some(include_suffixes),
+        max_object_bytes,
+    };
+    req.validate()?;
+    Ok(ParsedRagCommand {
+        format: effective_format(json_flag, format),
+        action: RagAction::BucketPut(Box::new(req)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_rag_bucket_subcommands() -> Result<()> {
+        let cmd = parse_args(
+            &os(&[
+                "bucket",
+                "enable",
+                "docs",
+                "--table",
+                "docs_idx",
+                "--provider-id",
+                "openai-v3",
+                "--include-prefix",
+                "kb/",
+                "--include-suffix",
+                ".md",
+                "--json",
+            ]),
+            OutputFormat::Table,
+        )?
+        .expect("parsed");
+        assert!(matches!(cmd.format, OutputFormat::Json));
+        match cmd.action {
+            RagAction::BucketPut(req) => {
+                assert_eq!(req.bucket, "docs");
+                assert!(req.enabled);
+                assert_eq!(req.target_table.as_deref(), Some("docs_idx"));
+                assert_eq!(req.provider_id.as_deref(), Some("openai-v3"));
+                assert_eq!(
+                    req.include_prefixes.as_deref(),
+                    Some(&["kb/".to_owned()][..])
+                );
+                assert_eq!(
+                    req.include_suffixes.as_deref(),
+                    Some(&[".md".to_owned()][..])
+                );
+            }
+            _ => panic!("expected BucketPut"),
+        }
+
+        let disable =
+            parse_args(&os(&["bucket", "disable", "docs"]), OutputFormat::Table)?.expect("parsed");
+        assert!(matches!(
+            disable.action,
+            RagAction::BucketPut(ref r) if r.bucket == "docs" && !r.enabled
+        ));
+        let status =
+            parse_args(&os(&["bucket", "status", "docs"]), OutputFormat::Table)?.expect("parsed");
+        assert!(
+            matches!(status.action, RagAction::BucketStatus { ref bucket } if bucket == "docs")
+        );
+        let reconcile = parse_args(&os(&["bucket", "reconcile", "docs"]), OutputFormat::Table)?
+            .expect("parsed");
+        assert!(matches!(
+            reconcile.action,
+            RagAction::BucketReconcile { ref bucket } if bucket == "docs"
+        ));
+        let delete =
+            parse_args(&os(&["bucket", "delete", "docs"]), OutputFormat::Table)?.expect("parsed");
+        assert!(
+            matches!(delete.action, RagAction::BucketDelete { ref bucket } if bucket == "docs")
+        );
+        Ok(())
+    }
 }

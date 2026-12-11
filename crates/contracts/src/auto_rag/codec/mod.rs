@@ -7,6 +7,7 @@
 
 mod dlq;
 mod index;
+mod job;
 mod policy;
 mod stats;
 
@@ -17,6 +18,10 @@ pub use dlq::{
 };
 pub use index::{
     AUTO_RAG_IDX_MAGIC, decode_chunk_index, encode_chunk_index, encode_chunk_index_with_prefix,
+};
+pub use job::{
+    AUTO_RAG_DOC_MAGIC, AUTO_RAG_JOB_MAGIC, decode_bucket_job, decode_doc_meta, encode_bucket_job,
+    encode_doc_meta,
 };
 pub use policy::{AUTO_RAG_POLICY_MAGIC, decode_policy, encode_policy};
 pub use stats::{AUTO_RAG_STATS_MAGIC, decode_stats, encode_stats};
@@ -131,7 +136,7 @@ mod tests {
         // Wrong version (with recomputed trailer) must fail closed.
         let valid = encode(sample)?;
         let mut wrong_ver_body = valid[magic.len()..valid.len() - 32].to_vec();
-        wrong_ver_body[0..2].copy_from_slice(&2u16.to_be_bytes());
+        wrong_ver_body[0..2].copy_from_slice(&99u16.to_be_bytes());
         let wrong_ver = model::binary::seal_blake3_frame(magic.as_bytes(), &wrong_ver_body);
         assert!(matches!(decode(&wrong_ver), Err(Error::Corruption(_))));
         Ok(())
@@ -412,5 +417,114 @@ mod tests {
             AutoRagDlqRecord::bounded(mk_entry(), oversized_chunks_total),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn bucket_job_doc_meta_and_table_generation_codecs_roundtrip_and_reject_corruption()
+    -> Result<()> {
+        use crate::{
+            auto_rag::{
+                AutoRagDocMeta, BucketAutoIndexJobRecord, PendingGeneration, RetiringGeneration,
+            },
+            table::{TableGeneration, TableId},
+        };
+
+        let job = BucketAutoIndexJobRecord {
+            bucket: "docs".into(),
+            policy_id: "bucket.docs".into(),
+            target_table: "rag.docs".into(),
+            active_generation: 2,
+            active_table_id: TableId(202),
+            active_provider_fingerprint: "fp-gen-2".into(),
+            backfill_cursor_after_key: Some("guides/0010.txt".into()),
+            backfill_done: true,
+            backfill_indexed: 10_000,
+            backfill_pending: 0,
+            backfill_failed: 1,
+            pending_generation: Some(PendingGeneration {
+                generation: 3,
+                table_id: TableId(203),
+                provider_fingerprint: "fp-gen-3".into(),
+                cursor_after_key: Some("guides/0500.txt".into()),
+                indexed: 500,
+                pending: 9500,
+                failed: 0,
+            }),
+            retiring_generations: vec![RetiringGeneration {
+                generation: 1,
+                table_id: TableId(201),
+                swapped_at_ms: 1_700_000_000_000,
+                drain_until_ms: 1_700_000_330_000,
+            }],
+            last_reconciled_ms: Some(1_700_000_005_000),
+            updated_at_ms: 1_700_000_010_000,
+        };
+        assert_versioned_sealed_contract(
+            &job,
+            model::binary::Magic::AutoRagJob,
+            &serde_json::to_vec(&job).unwrap(),
+            encode_bucket_job,
+            decode_bucket_job,
+        )?;
+
+        let doc = AutoRagDocMeta {
+            etag: Some("etag-abc123".into()),
+            indexed_at_ms: 1_700_000_001_000,
+        };
+        assert_versioned_sealed_contract(
+            &doc,
+            model::binary::Magic::AutoRagDoc,
+            &serde_json::to_vec(&doc).unwrap(),
+            encode_doc_meta,
+            decode_doc_meta,
+        )?;
+
+        let tg = TableGeneration {
+            n: 3,
+            provider_fingerprint: "fp-gen-3".into(),
+        };
+        assert_versioned_sealed_contract(
+            &tg,
+            model::binary::Magic::TableGeneration,
+            &serde_json::to_vec(&tg).unwrap(),
+            TableGeneration::encode,
+            TableGeneration::decode,
+        )?;
+
+        // Free-form create must reject the reserved `bucket.` prefix.
+        let mut free_form = CreateAutoRagPolicyReq {
+            policy_id: "bucket.docs".into(),
+            source_bucket: "docs".into(),
+            prefix_filter: String::new(),
+            target_table: "rag.docs".into(),
+            vector_index_name: None,
+            sparse_index_name: None,
+            chunk_tokens: 256,
+            chunk_overlap: 32,
+            sparse_bm25: true,
+            dense_embed: None,
+            max_object_bytes: 1024,
+            enabled: true,
+        };
+        assert!(matches!(
+            free_form.validate(),
+            Err(Error::InvalidArgument(_))
+        ));
+        free_form.policy_id = "caller-policy".into();
+        let mut policy = free_form.into_policy(1)?;
+        policy.provider_id = Some("embed-openai".into());
+        policy.include_prefixes = vec!["docs/".into()];
+        policy.include_suffixes = vec![".md".into(), ".txt".into()];
+        assert_versioned_sealed_contract(
+            &policy,
+            model::binary::Magic::AutoRagPolicy,
+            &serde_json::to_vec(&policy).unwrap(),
+            encode_policy,
+            decode_policy,
+        )?;
+        assert!(policy.matches_object("docs", "docs/readme.md"));
+        assert!(!policy.matches_object("docs", "docs/image.png"));
+        assert!(!policy.matches_object("docs", "other/readme.md"));
+        Ok(())
     }
 }

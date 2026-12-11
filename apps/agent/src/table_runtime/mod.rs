@@ -13,8 +13,9 @@ mod workers;
 
 use auto_rag::UpsertPrecondition;
 pub use auto_rag::{
-    AgentAutoRagRpc, AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime,
-    CatalogAutoRagObjectReader, DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
+    AgentAutoRagRpc, AutoRagCatalogPort, AutoRagEmbedderFactory, AutoRagListedObject,
+    AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime, CatalogAutoRagObjectReader,
+    DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY, DEFAULT_BACKFILL_PAGE_LIMIT,
 };
 pub use bridge::PoolDurabilityBridge;
 pub use embedder::HttpChunkEmbedder;

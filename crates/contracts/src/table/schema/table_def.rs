@@ -69,6 +69,74 @@ pub struct ProvisionedThroughput {
     pub write_capacity_units: u64,
 }
 
+/// Maximum byte length of a generation provider fingerprint.
+pub const MAX_GENERATION_FINGERPRINT_BYTES: usize = 256;
+
+/// Sealed frame magic for [`TableGeneration`] catalog records under `\x82tbl/meta/table_generations/`.
+pub const TABLE_GENERATION_MAGIC: &[u8; 8] = &model::binary::Magic::TableGeneration.as_8();
+
+/// Generation metadata recorded by the table catalog for generation-bound RAG tables.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableGeneration {
+    pub n: u64,
+    pub provider_fingerprint: String,
+}
+
+impl TableGeneration {
+    pub fn validate(&self) -> Result<()> {
+        crate::validation::non_empty_text(
+            &self.provider_fingerprint,
+            MAX_GENERATION_FINGERPRINT_BYTES,
+            "generation provider_fingerprint must be 1..=256 non-control UTF-8 bytes",
+        )
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        model::binary::seal_versioned_frame(
+            TABLE_GENERATION_MAGIC,
+            1,
+            model::binary::Endian::Big,
+            64 + self.provider_fingerprint.len(),
+            |w| {
+                w.write_u64(self.n, model::binary::Endian::Big);
+                w.write_str_u16(
+                    &self.provider_fingerprint,
+                    MAX_GENERATION_FINGERPRINT_BYTES,
+                    "provider_fingerprint",
+                    model::binary::Endian::Big,
+                )
+            },
+        )
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut r = model::binary::open_sealed_frame(
+            bytes,
+            TABLE_GENERATION_MAGIC,
+            1,
+            model::binary::Endian::Big,
+            "table generation",
+        )?;
+        let n = r.read_u64(model::binary::Endian::Big)?;
+        let provider_fingerprint = r
+            .read_str_u16(
+                MAX_GENERATION_FINGERPRINT_BYTES,
+                "provider_fingerprint",
+                model::binary::Endian::Big,
+            )?
+            .to_owned();
+        r.finish()?;
+        let generation = Self {
+            n,
+            provider_fingerprint,
+        };
+        generation.validate()?;
+        Ok(generation)
+    }
+}
+
 /// Complete validated table definition including key schema, indexes, TTL, and throughput.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchema {

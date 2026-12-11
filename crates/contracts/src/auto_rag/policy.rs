@@ -30,6 +30,15 @@ const fn default_max_object_bytes() -> u64 {
     DEFAULT_MAX_BYTES
 }
 
+/// Reserved prefix identifying toggle-owned per-bucket Auto-RAG policies (`bucket.<bucket>`).
+pub const BUCKET_AUTO_INDEX_POLICY_PREFIX: &str = "bucket.";
+
+/// Maximum number of `include_prefixes` or `include_suffixes` rules per policy.
+pub const MAX_AUTO_RAG_FILTER_RULES: usize = 64;
+
+/// Maximum byte length of an optional embedding `provider_id`.
+pub const MAX_AUTO_RAG_PROVIDER_ID_BYTES: usize = 128;
+
 /// Validate an Auto-RAG policy identifier (`1..=128` ASCII `[A-Za-z0-9._-]`, excluding `.` and `..`).
 pub fn validate_policy_id(policy_id: &str) -> Result<()> {
     validate_identifier(
@@ -37,6 +46,39 @@ pub fn validate_policy_id(policy_id: &str) -> Result<()> {
         MAX_AUTO_RAG_ID_BYTES,
         "invalid Auto-RAG policy_id",
     )
+}
+
+/// Validate a free-form caller policy identifier, rejecting the toggle-reserved `bucket.` prefix.
+pub fn validate_free_form_policy_id(policy_id: &str) -> Result<()> {
+    validate_policy_id(policy_id)?;
+    if is_bucket_auto_index_policy_id(policy_id) {
+        return Err(Error::InvalidArgument(
+            "policy_id starting with 'bucket.' is reserved for bucket auto-index".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Canonical toggle-owned policy identifier for `bucket`: `bucket.<bucket>`.
+pub fn bucket_auto_index_policy_id(bucket: &str) -> Result<String> {
+    validate_bucket_name(bucket)?;
+    let id = format!("{BUCKET_AUTO_INDEX_POLICY_PREFIX}{bucket}");
+    validate_policy_id(&id)?;
+    Ok(id)
+}
+
+/// Returns `true` when `policy_id` carries the toggle-ownership `bucket.` prefix.
+#[inline]
+pub fn is_bucket_auto_index_policy_id(policy_id: &str) -> bool {
+    policy_id.starts_with(BUCKET_AUTO_INDEX_POLICY_PREFIX)
+}
+
+/// Default target RAG table name derived for a bucket auto-index toggle (`rag.<bucket>`).
+pub fn default_bucket_auto_index_table(bucket: &str) -> Result<String> {
+    validate_bucket_name(bucket)?;
+    let name = format!("rag.{bucket}");
+    TableName::validate_str(&name)?;
+    Ok(name)
 }
 
 /// Optional external HTTP embedding service configuration with SSRF validation and zeroized secret.
@@ -123,6 +165,12 @@ pub struct AutoRagPolicy {
     pub sparse_bm25: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dense_embed: Option<EmbedEndpointConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_suffixes: Vec<String>,
     pub max_object_bytes: u64,
     pub enabled: bool,
     pub created_at_ms: u64,
@@ -177,6 +225,33 @@ impl AutoRagPolicy {
         if let Some(dense) = &self.dense_embed {
             dense.validate()?;
         }
+        if let Some(provider_id) = &self.provider_id {
+            validate_identifier(
+                provider_id,
+                MAX_AUTO_RAG_PROVIDER_ID_BYTES,
+                "invalid Auto-RAG provider_id",
+            )?;
+        }
+        if self.include_prefixes.len() > MAX_AUTO_RAG_FILTER_RULES {
+            return Err(Error::InvalidArgument(
+                "include_prefixes exceeds maximum of 64 entries".into(),
+            ));
+        }
+        for pfx in &self.include_prefixes {
+            validate_no_control_chars(
+                pfx,
+                MAX_OBJECT_KEY_BYTES,
+                "invalid Auto-RAG include_prefix",
+            )?;
+        }
+        if self.include_suffixes.len() > MAX_AUTO_RAG_FILTER_RULES {
+            return Err(Error::InvalidArgument(
+                "include_suffixes exceeds maximum of 64 entries".into(),
+            ));
+        }
+        for sfx in &self.include_suffixes {
+            non_empty_text(sfx, MAX_OBJECT_KEY_BYTES, "invalid Auto-RAG include_suffix")?;
+        }
         Ok(())
     }
 
@@ -203,9 +278,64 @@ impl AutoRagPolicy {
             .unwrap_or(DEFAULT_VECTOR_IDX)
     }
 
-    /// Return true when `(bucket, object_key)` matches an enabled policy's bucket and prefix.
+    /// Deterministic fingerprint of the embedding/indexing provider configuration.
+    ///
+    /// Changes to `provider_id`, dense embed endpoint/model/dimensions, sparse mode, or chunk
+    /// sizing produce a distinct fingerprint and trigger a new RAG table generation.
+    pub fn provider_fingerprint(&self) -> String {
+        let mut buf = Vec::with_capacity(128);
+        buf.extend_from_slice(b"gamja-auto-rag-provider-v1\0");
+        match &self.provider_id {
+            Some(pid) => {
+                buf.push(1);
+                buf.extend_from_slice(&(pid.len() as u32).to_be_bytes());
+                buf.extend_from_slice(pid.as_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.push(u8::from(self.sparse_bm25));
+        buf.extend_from_slice(&(self.chunk_tokens as u64).to_be_bytes());
+        buf.extend_from_slice(&(self.chunk_overlap as u64).to_be_bytes());
+        match &self.dense_embed {
+            Some(cfg) => {
+                buf.push(1);
+                buf.extend_from_slice(&(cfg.endpoint_url.len() as u32).to_be_bytes());
+                buf.extend_from_slice(cfg.endpoint_url.as_bytes());
+                buf.extend_from_slice(&(cfg.model.len() as u32).to_be_bytes());
+                buf.extend_from_slice(cfg.model.as_bytes());
+                buf.extend_from_slice(&(cfg.dimensions as u64).to_be_bytes());
+            }
+            None => buf.push(0),
+        }
+        model::hex::encode(&model::crypto::sha256(&buf))
+    }
+
+    /// Return true when `(bucket, object_key)` matches an enabled policy's bucket, prefix,
+    /// `include_prefixes`, and `include_suffixes`.
     pub fn matches_object(&self, bucket: &str, object_key: &str) -> bool {
-        self.enabled && self.source_bucket == bucket && object_key.starts_with(&self.prefix_filter)
+        if !self.enabled
+            || self.source_bucket != bucket
+            || !object_key.starts_with(&self.prefix_filter)
+        {
+            return false;
+        }
+        if !self.include_prefixes.is_empty()
+            && !self
+                .include_prefixes
+                .iter()
+                .any(|pfx| object_key.starts_with(pfx))
+        {
+            return false;
+        }
+        if !self.include_suffixes.is_empty()
+            && !self
+                .include_suffixes
+                .iter()
+                .any(|sfx| object_key.ends_with(sfx))
+        {
+            return false;
+        }
+        true
     }
 
     /// Return a copy with any dense embedding `api_key` masked for UI/API responses.
@@ -244,8 +374,11 @@ pub struct CreateAutoRagPolicyReq {
 }
 
 impl CreateAutoRagPolicyReq {
-    /// Validate and materialize a timestamped [`AutoRagPolicy`].
+    /// Validate and materialize a timestamped free-form [`AutoRagPolicy`].
+    ///
+    /// Rejects `policy_id` values with the toggle-reserved `bucket.` prefix.
     pub fn into_policy(self, now_ms: u64) -> Result<AutoRagPolicy> {
+        validate_free_form_policy_id(&self.policy_id)?;
         let sparse_index_name = if self.sparse_bm25 && self.sparse_index_name.is_none() {
             Some(DEFAULT_SPARSE_IDX.to_owned())
         } else {
@@ -267,6 +400,9 @@ impl CreateAutoRagPolicyReq {
             chunk_overlap: self.chunk_overlap,
             sparse_bm25: self.sparse_bm25,
             dense_embed: self.dense_embed,
+            provider_id: None,
+            include_prefixes: Vec::new(),
+            include_suffixes: Vec::new(),
             max_object_bytes: self.max_object_bytes,
             enabled: self.enabled,
             created_at_ms: now_ms,

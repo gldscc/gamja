@@ -2,16 +2,24 @@
 //! Bounded P2 (`io::Class::Background`) Auto-RAG runtime, object reader, and
 //! `/v1/autorag/*` RPC dispatcher for `apps/agent`.
 
+mod backfill;
+#[cfg(test)]
+mod bucket_tests;
+mod bucket_toggle;
+mod catalog_port;
 mod reader;
+mod reconcile;
 mod rpc_handler;
 mod runtime;
 #[cfg(test)]
 mod tests;
 
-pub use reader::{AutoRagObjectReader, CatalogAutoRagObjectReader};
+pub use backfill::DEFAULT_BACKFILL_PAGE_LIMIT;
+pub use catalog_port::AutoRagCatalogPort;
+pub use reader::{AutoRagListedObject, AutoRagObjectReader, CatalogAutoRagObjectReader};
 pub use rpc_handler::AgentAutoRagRpc;
 pub(super) use runtime::UpsertPrecondition;
-pub use runtime::{AutoRagQueueStats, AutoRagRuntime};
+pub use runtime::{AutoRagEmbedderFactory, AutoRagQueueStats, AutoRagRuntime};
 
 use std::time::Duration;
 

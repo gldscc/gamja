@@ -8,6 +8,7 @@ pub mod indexer;
 mod schema;
 mod store;
 pub mod worker;
+mod worker_gen;
 
 pub use chunker::{
     ContentFormat, TextChunk, approx_token_count, chunk_bytes, chunk_text, is_likely_binary,

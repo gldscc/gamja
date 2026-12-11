@@ -2,6 +2,7 @@
 //! Storage-Native Auto-RAG domain contracts, SSRF-validated embed endpoint config,
 //! policy bounds, incremental chunk tracking, and DLQ records.
 
+pub mod bucket;
 pub mod codec;
 mod policy;
 #[cfg(feature = "control")]
@@ -9,7 +10,21 @@ pub mod rpc;
 mod status;
 
 pub use crate::ssrf::validate_external_url as validate_embed_url;
-pub use policy::{AutoRagPolicy, CreateAutoRagPolicyReq, EmbedEndpointConfig, validate_policy_id};
+pub use bucket::{
+    AUTO_INDEX_ID_CONFLICT_CODE, AUTO_INDEX_TABLE_CONFLICT_CODE, AUTO_RAG_DOC_PREFIX,
+    AUTO_RAG_JOB_PREFIX, AutoRagDocMeta, BucketAutoIndexJobRecord, BucketAutoIndexPhase,
+    BucketAutoIndexStatus, DEFAULT_BACKFILL_CONCURRENCY, DEFAULT_GENERATION_DRAIN_MS,
+    DEFAULT_RECONCILE_INTERVAL_MS, DeleteBucketAutoIndexReq, GetBucketAutoIndexReq,
+    PendingGeneration, PutBucketAutoIndexReq, ReconcileBucketAutoIndexReq,
+    ReconcileBucketAutoIndexResp, RetiringGeneration, auto_index_id_conflict,
+    auto_index_table_conflict, is_auto_index_id_conflict, is_auto_index_table_conflict,
+};
+pub use policy::{
+    AutoRagPolicy, BUCKET_AUTO_INDEX_POLICY_PREFIX, CreateAutoRagPolicyReq, EmbedEndpointConfig,
+    MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_PROVIDER_ID_BYTES, bucket_auto_index_policy_id,
+    default_bucket_auto_index_table, is_bucket_auto_index_policy_id, validate_free_form_policy_id,
+    validate_policy_id,
+};
 pub use status::{
     AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicyDlqPage,
     AutoRagPolicySnapshot, AutoRagStats, AutoRagStatusReply, DLQ_PAGE_SIZE, DocChunkIndexRecord,

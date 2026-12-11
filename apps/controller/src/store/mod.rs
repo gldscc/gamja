@@ -25,7 +25,7 @@ pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
     ControllerCommand, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
     RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
-    TableSchemaPublication, TableSplitOp, TableSplitPhase,
+    StoredGenerationTable, TableSchemaPublication, TableSplitOp, TableSplitPhase,
 };
 pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
 pub use snapshot::{
@@ -96,6 +96,8 @@ pub(crate) const AUDIT_LOG_TABLE: TypedStoreTable<AuditEntry> =
 pub(super) const AUDIT_LOG: TableDefinition<&[u8], &[u8]> = AUDIT_LOG_TABLE.def();
 pub(super) const TABLE_CATALOG_TABLE: TypedStoreTable<TableSchema> =
     TypedStoreTable::new("table_catalog", "corrupt table_catalog record");
+pub(super) const TABLE_GENERATIONS_TABLE: TypedStoreTable<StoredGenerationTable> =
+    TypedStoreTable::new("table_generations", "corrupt table_generations record");
 pub(super) const PARTITION_DIRECTORIES_TABLE: TypedStoreTable<PartitionDirectorySnapshot> =
     TypedStoreTable::new(
         "partition_directories",
@@ -221,6 +223,7 @@ impl ControllerStore {
         tx.open_table(JOIN_TOKENS_TABLE.def())?;
         tx.open_table(AUDIT_LOG_TABLE.def())?;
         tx.open_table(TABLE_CATALOG_TABLE.def())?;
+        tx.open_table(TABLE_GENERATIONS_TABLE.def())?;
         tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
         tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
         tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?;
