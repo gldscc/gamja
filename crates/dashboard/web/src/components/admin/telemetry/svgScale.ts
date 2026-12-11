@@ -1,5 +1,3 @@
-import { number } from '@/lib/format';
-
 export interface SvgCoord {
   x: number;
   y: number;
@@ -121,16 +119,24 @@ export function buildLinearYTicks(
   }));
 }
 
-export function formatBucketEdge(bucketIdx: number): string {
-  const ns = Math.pow(2, bucketIdx);
-  if (ns < 1_000) return `${Math.round(ns)}ns`;
-  if (ns < 1_000_000) return `${number(ns / 1_000, ns < 10_000 ? 1 : 0)}us`;
-  if (ns < 1_000_000_000) return `${number(ns / 1_000_000, ns < 10_000_000 ? 1 : 0)}ms`;
-  return `${number(ns / 1_000_000_000, 1)}s`;
+export const LATENCY_BUCKET_COUNT = 64;
+const NS_PER_MS = 1_000_000;
+
+// Mirror model::histogram::latency_bucket_index: inclusive integer-ns bounds,
+// with bucket 0 starting at zero and the last bucket saturating.
+export function formatBucketRange(index: number): { from: string; to: string } {
+  const from = index === 0 ? 0n : (1n << BigInt(index - 1)) + 1n;
+  // BigInt keeps the +1 exact even beyond Number.MAX_SAFE_INTEGER.
+  return {
+    from: `${from}ns`,
+    to: index === LATENCY_BUCKET_COUNT - 1 ? '∞' : `${1n << BigInt(index)}ns`,
+  };
 }
 
 export function msToBucketIndex(ms: number): number {
   if (!Number.isFinite(ms) || ms <= 0) return 0;
-  const ns = ms * 1_000_000;
-  return Math.min(63, Math.max(0, Math.log2(ns)));
+  const index = Math.max(0, Math.floor(Math.log2(ms * NS_PER_MS)));
+  // Compare in milliseconds, as reported by latency_percentiles_ms, so
+  // rounding during the ns conversion cannot move an inclusive upper edge.
+  return Math.min(LATENCY_BUCKET_COUNT - 1, ms > 2 ** index / NS_PER_MS ? index + 1 : index);
 }
