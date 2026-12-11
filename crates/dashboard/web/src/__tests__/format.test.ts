@@ -5,7 +5,10 @@ import {
   bytes,
   compact,
   duration,
+  extractNormalizedTableKey,
   formatKeyScalar,
+  formatNormalizedTableKey,
+  formatSchemaTableKey,
   formatTableKey,
   formatUnixUtc,
   formatUsageBytes,
@@ -22,6 +25,8 @@ import { DICT, t } from '@/lib/i18n';
 import { formatTableKey as reExportedVectorFormatTableKey } from '@/components/shared/vectorQuery';
 import {
   USER_TABLE_KEY_FORMAT,
+  extractItemKey,
+  formatTableItemKey,
   formatTableKey as reExportedTableFormatTableKey,
 } from '@/components/user/tables/tableUtils';
 
@@ -121,6 +126,148 @@ describe('lib/format.ts SSOT formatters', () => {
       expect(formatTableKey(customKey, { emptyFallback: 'none' })).toBe('none');
       expect(formatTableKey(customKey, { fallbackToJson: true })).toBe(JSON.stringify(customKey));
       expect(formatTableKey(customKey, USER_TABLE_KEY_FORMAT)).toBe(JSON.stringify(customKey));
+    });
+
+    it('never omits custom-named key parts when formatTableKey receives mixed-name objects without a schema', () => {
+      const pkCustomSk = { pk: 'doc#1', version: 'v2' };
+      const customPkSk = { tenant_id: 'acme', sk: 'item#1' };
+      const duplicatePkAliases = { pk: 'a', partition_key: 'b' };
+      const skOnly = { sk: 'item#1' };
+
+      expect(formatTableKey(pkCustomSk)).toBe(MISSING_VALUE);
+      expect(formatTableKey(customPkSk)).toBe(MISSING_VALUE);
+      expect(formatTableKey(duplicatePkAliases)).toBe(MISSING_VALUE);
+      expect(formatTableKey(skOnly)).toBe(MISSING_VALUE);
+
+      expect(formatTableKey(pkCustomSk, USER_TABLE_KEY_FORMAT)).toBe(JSON.stringify(pkCustomSk));
+      expect(formatTableKey(customPkSk, USER_TABLE_KEY_FORMAT)).toBe(JSON.stringify(customPkSk));
+      expect(formatTableKey(duplicatePkAliases, USER_TABLE_KEY_FORMAT)).toBe(
+        JSON.stringify(duplicatePkAliases),
+      );
+      expect(formatTableKey(skOnly, USER_TABLE_KEY_FORMAT)).toBe(JSON.stringify(skOnly));
+      expect(formatTableKey({ pk: 'doc#1', sk: null }, USER_TABLE_KEY_FORMAT)).toBe('doc#1');
+      expect(formatTableKey({ partition_key: '' }, USER_TABLE_KEY_FORMAT)).toBe(
+        '{"partition_key":""}',
+      );
+    });
+
+    it('formats already-normalized vector result keys distinctly via formatNormalizedTableKey', () => {
+      expect(formatNormalizedTableKey(undefined)).toBe(MISSING_VALUE);
+      expect(formatNormalizedTableKey(null)).toBe(MISSING_VALUE);
+      expect(formatNormalizedTableKey({ pk: { String: 'doc#1' }, sk: null })).toBe('doc#1');
+      expect(
+        formatNormalizedTableKey({ pk: { String: 'doc#1' }, sk: { Number: 2 } }),
+      ).toBe('doc#1 · 2');
+      expect(
+        formatNormalizedTableKey({ pk: 0, sk: 0 }, USER_TABLE_KEY_FORMAT),
+      ).toBe('0 / 0');
+      expect(
+        formatNormalizedTableKey({ pk: 'doc#1', sk: '' }, USER_TABLE_KEY_FORMAT),
+      ).toBe('doc#1 / -');
+    });
+
+    it('formats document item keys using declared schema names without guessing aliases', () => {
+      const pkCustomSkSchema = {
+        partition_key: { name: 'pk' },
+        sort_key: { name: 'version' },
+      };
+      const customPkSkSchema = {
+        partition_key: { name: 'tenant_id' },
+        sort_key: { name: 'sk' },
+      };
+      const swappedSchema = {
+        partition_key: { name: 'sk' },
+        sort_key: { name: 'pk' },
+      };
+      const singleCustomSchema = {
+        partition_key: { name: 'tenant_id' },
+        sort_key: null,
+      };
+
+      expect(
+        formatSchemaTableKey({ pk: 'doc#1', version: 'v1' }, pkCustomSkSchema, USER_TABLE_KEY_FORMAT),
+      ).toBe('doc#1 / v1');
+      expect(
+        formatSchemaTableKey({ pk: 'doc#1', version: 'v2' }, pkCustomSkSchema, USER_TABLE_KEY_FORMAT),
+      ).toBe('doc#1 / v2');
+
+      expect(
+        formatSchemaTableKey(
+          { tenant_id: 'acme', sk: 'item#1' },
+          customPkSkSchema,
+          USER_TABLE_KEY_FORMAT,
+        ),
+      ).toBe('acme / item#1');
+      expect(
+        formatSchemaTableKey(
+          { tenant_id: 'beta', sk: 'item#1' },
+          customPkSkSchema,
+          USER_TABLE_KEY_FORMAT,
+        ),
+      ).toBe('beta / item#1');
+
+      expect(
+        formatSchemaTableKey(
+          { sk: 'part-a', pk: 'sort-1' },
+          swappedSchema,
+          USER_TABLE_KEY_FORMAT,
+        ),
+      ).toBe('part-a / sort-1');
+
+      expect(
+        formatSchemaTableKey(
+          { tenant_id: 'acme', pk: 'decoy-pk', sk: 'decoy-sk' },
+          singleCustomSchema,
+          USER_TABLE_KEY_FORMAT,
+        ),
+      ).toBe('acme');
+
+      // Missing declared attributes must never fall back to guessing pk/sk aliases.
+      const decoyOnly = { pk: 'decoy-pk', sk: 'decoy-sk' };
+      expect(extractNormalizedTableKey(decoyOnly, singleCustomSchema)).toBeNull();
+      expect(formatSchemaTableKey(decoyOnly, singleCustomSchema)).toBe(MISSING_VALUE);
+      expect(
+        formatSchemaTableKey(decoyOnly, singleCustomSchema, USER_TABLE_KEY_FORMAT),
+      ).toBe(JSON.stringify(decoyOnly));
+
+      // Partial composite keys keep both declared slots unambiguous.
+      expect(
+        formatSchemaTableKey({ pk: 'doc#1' }, pkCustomSkSchema, USER_TABLE_KEY_FORMAT),
+      ).toBe('doc#1 / -');
+      expect(
+        formatSchemaTableKey({ version: 'v2' }, pkCustomSkSchema, USER_TABLE_KEY_FORMAT),
+      ).toBe('- / v2');
+
+      // Inherited Object.prototype properties are ignored.
+      const protoSchema = { partition_key: { name: 'toString' }, sort_key: null };
+      expect(extractNormalizedTableKey({}, protoSchema)).toBeNull();
+      expect(formatSchemaTableKey({}, protoSchema)).toBe(MISSING_VALUE);
+    });
+
+    it('canonicalizes document item extraction and formatting via tableUtils without altering key payloads', () => {
+      const mixedPkCustomSk = {
+        partition_key: { name: 'pk' },
+        sort_key: { name: 'version' },
+      };
+      const mixedCustomPkSk = {
+        partition_key: { name: 'tenant_id' },
+        sort_key: { name: 'sk' },
+      };
+
+      const itemA = { pk: 'doc#1', version: 'v1', body: 'payload-a' };
+      const itemB = { pk: 'doc#1', version: 'v2', body: 'payload-b' };
+      expect(extractItemKey(itemA, mixedPkCustomSk)).toEqual({ pk: 'doc#1', version: 'v1' });
+      expect(extractItemKey(itemB, mixedPkCustomSk)).toEqual({ pk: 'doc#1', version: 'v2' });
+      expect(formatTableItemKey(itemA, mixedPkCustomSk)).toBe('doc#1 / v1');
+      expect(formatTableItemKey(itemB, mixedPkCustomSk)).toBe('doc#1 / v2');
+
+      const itemC = { tenant_id: 'acme', sk: 'row#1', extra: true };
+      const itemD = { tenant_id: 'beta', sk: 'row#1', extra: false };
+      expect(extractItemKey(itemC, mixedCustomPkSk)).toEqual({ tenant_id: 'acme', sk: 'row#1' });
+      expect(extractItemKey(itemD, mixedCustomPkSk)).toEqual({ tenant_id: 'beta', sk: 'row#1' });
+      expect(formatTableItemKey(itemC, mixedCustomPkSk)).toBe('acme / row#1');
+      expect(formatTableItemKey(itemD, mixedCustomPkSk)).toBe('beta / row#1');
+      expect(formatTableItemKey(null, mixedCustomPkSk)).toBe(MISSING_VALUE);
     });
 
     it('re-exports the same SSOT formatTableKey reference in vectorQuery and tableUtils', () => {

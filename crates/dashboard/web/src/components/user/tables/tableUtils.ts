@@ -5,7 +5,13 @@ import {
   parseVectorInput,
   type PayloadOpKind,
 } from '@/components/shared/vectorQuery';
-import { formatTableKey, type FormatTableKeyOptions } from '@/lib/format';
+import {
+  MISSING_VALUE,
+  formatSchemaTableKey,
+  formatTableKey,
+  type FormatTableKeyOptions,
+  type TableKeySchema,
+} from '@/lib/format';
 import type {
   TableItemRecord,
   TableKeyAttrView,
@@ -60,12 +66,20 @@ export function exampleTableKeys(table: TableOverviewView): ExampleKeyAttribute[
 
 export function extractItemKey(
   item: TableItemRecord,
-  table: TableOverviewView,
+  table: TableKeySchema,
 ): Record<string, unknown> {
   const pkName = table.partition_key.name;
   const skName = table.sort_key?.name;
   const out: Record<string, unknown> = {};
-  if (pkName in item) out[pkName] = item[pkName];
-  if (skName && skName in item) out[skName] = item[skName];
+  if (Object.hasOwn(item, pkName)) out[pkName] = item[pkName];
+  if (skName && Object.hasOwn(item, skName)) out[skName] = item[skName];
   return Object.keys(out).length > 0 ? out : item;
+}
+
+export function formatTableItemKey(
+  itemOrKey: TableItemRecord | null | undefined,
+  table: TableKeySchema,
+): string {
+  if (!itemOrKey) return MISSING_VALUE;
+  return formatSchemaTableKey(extractItemKey(itemOrKey, table), table, USER_TABLE_KEY_FORMAT);
 }
