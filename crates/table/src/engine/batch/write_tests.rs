@@ -668,15 +668,17 @@ fn page_budget_rejects_entire_local_transaction() -> Result<()> {
 struct ProjectionBridge {
     store: Arc<Store>,
     attempts: AtomicUsize,
+    approved: bool,
 }
 
 impl KvDurabilityPort for ProjectionBridge {
     fn commit_kv_ops(&self, _: u64, frame: &[u8]) -> Result<bool> {
         self.attempts.fetch_add(1, Ordering::Relaxed);
         let ops = decode_tkv1_ops(frame, &Tkv1Limits::default(), |_| true)?;
-        // Exercise the same raw CoW entry point used by approved TKV1 projection.
+        // Force the typed error from the CoW page counter with the fixture's
+        // small local limit, then return the approved projection outcome.
         self.store
-            .transaction_wait(std::time::Duration::from_secs(1), |tx| {
+            .local_cow_transaction_wait(std::time::Duration::from_secs(1), |tx| {
                 for op in ops {
                     match op {
                         KvBatchOp::Put(key, value) => tx.put(key, value)?,
@@ -685,6 +687,13 @@ impl KvDurabilityPort for ProjectionBridge {
                     }
                 }
                 Ok(true)
+            })
+            .map_err(|error| {
+                if self.approved && AppendedPageBudgetExceeded::from_error(&error).is_some() {
+                    Error::outcome_unknown(error.to_string())
+                } else {
+                    error
+                }
             })
     }
 }
@@ -696,6 +705,7 @@ fn page_budget_replicated_projection_error_is_returned_without_a_second_apply() 
         let bridge = Arc::new(ProjectionBridge {
             store: Arc::clone(&store),
             attempts: AtomicUsize::new(0),
+            approved: true,
         });
         let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
         let base = store.generation()?;
@@ -709,8 +719,8 @@ fn page_budget_replicated_projection_error_is_returned_without_a_second_apply() 
 
         let error = engine
             .batch_write(&batch(ops))
-            .expect_err("replicated page limit");
-        assert!(matches!(error, Error::ResourceExhausted(_)), "{error}");
+            .expect_err("replicated projection trip");
+        assert!(matches!(error, Error::OutcomeUnknown(_)), "{error}");
         assert_eq!(
             bridge.attempts.load(Ordering::Relaxed),
             1 + usize::from(prefix_commits)
@@ -718,6 +728,95 @@ fn page_budget_replicated_projection_error_is_returned_without_a_second_apply() 
         assert_eq!(store.generation()?, base + u64::from(prefix_commits));
         assert_eq!(raw_row(&store, 1)?.is_some(), prefix_commits);
     }
+    Ok(())
+}
+
+#[test]
+fn definite_replicated_page_rejection_splits_neighbors_and_maps_to_validation() -> Result<()> {
+    let (_dir, store) = page_budget_store()?;
+    let bridge = Arc::new(ProjectionBridge {
+        store: Arc::clone(&store),
+        attempts: AtomicUsize::new(0),
+        approved: false,
+    });
+    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge);
+    let base = store.generation()?;
+    let oversized = inline_payload_ops(1, "b").remove(0);
+    assert_page_validation(
+        engine.transact_write(&transact(vec![oversized.clone()])),
+        None,
+    );
+    assert_eq!(store.generation()?, base);
+
+    let mut ops = put_ops(3);
+    ops[0] = ops[1].clone();
+    ops[1] = oversized.clone();
+    let response = engine.batch_write(&batch(ops))?;
+    assert_eq!(response.unprocessed, batch(vec![oversized]).tables);
+    assert_eq!(store.generation()?, base + 2);
+    assert!(raw_row(&store, 1)?.is_some());
+    assert!(raw_row(&store, 2)?.is_some());
+    assert_page_validation(
+        engine.batch_write(&BatchWriteReq {
+            tables: response.unprocessed,
+        }),
+        Some("row-00"),
+    );
+    assert_eq!(store.generation()?, base + 2);
+    Ok(())
+}
+
+#[derive(Default)]
+struct PageBoundBridge {
+    approvals: AtomicUsize,
+}
+
+impl KvDurabilityPort for PageBoundBridge {
+    fn commit_kv_ops(&self, _: u64, frame: &[u8]) -> Result<bool> {
+        let edits = decode_tkv1_ops(frame, &Tkv1Limits::default(), |_| true)?
+            .into_iter()
+            .filter_map(|op| match op {
+                KvBatchOp::Put(key, value) => Some((key.len(), Some(value.len()))),
+                KvBatchOp::Delete(key) => Some((key.len(), None)),
+                KvBatchOp::AssertAbsent(_) | KvBatchOp::AssertEq(..) => None,
+            });
+        let bound = volume::tree::max_appended_pages(edits);
+        assert!(bound <= volume::budget::MAX_WRITE_BYTES / volume::PAGE_BYTES);
+        self.approvals.fetch_add(1, Ordering::Relaxed);
+        Ok(false)
+    }
+}
+
+#[test]
+fn page_budget_accepts_maximum_size_batch_and_100_action_transaction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("max-batch.img"), 384 << 20)?,
+        Limits::default(),
+    )?);
+    let engine = TableEngine::new_for_test(Arc::clone(&store));
+    engine.create_table(&simple_schema(TID, "max-batch", "pk", true))?;
+    let bridge = Arc::new(PageBoundBridge::default());
+    let engine = TableEngine::with_bridge_for_test(store, bridge.clone());
+
+    let max_item_bytes = contracts::table::MAX_ITEM_BYTES;
+    let ops: Vec<_> = (0..25)
+        .map(|index| {
+            let pk = format!("max-{index:02}");
+            // The storage map charges four bytes for its entry count.
+            let blob_len =
+                max_item_bytes - (4 + "pk".len() + pk.len() + "sk".len() + 1 + "blob".len());
+            BatchWriteOp::Put(Item::from([
+                ("pk".into(), AttributeValue::S(pk)),
+                ("sk".into(), AttributeValue::N("1".into())),
+                ("blob".into(), AttributeValue::B(vec![index; blob_len])),
+            ]))
+        })
+        .collect();
+    assert!(engine.batch_write(&batch(ops))?.unprocessed.is_empty());
+    assert_eq!(bridge.approvals.load(Ordering::Relaxed), 1);
+    engine.transact_write(&transact(put_ops(100)))?;
+    assert_eq!(bridge.approvals.load(Ordering::Relaxed), 2);
     Ok(())
 }
 

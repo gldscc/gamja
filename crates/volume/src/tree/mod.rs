@@ -10,7 +10,7 @@ mod delta;
 pub use bulk::BulkBuilder;
 #[forbid(unsafe_code)]
 mod estimate;
-pub use estimate::BulkEstimate;
+pub use estimate::{BulkEstimate, max_appended_pages};
 #[forbid(unsafe_code)]
 pub(crate) mod codec;
 #[forbid(unsafe_code)]

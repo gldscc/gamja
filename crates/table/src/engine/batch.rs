@@ -99,7 +99,7 @@ impl BatchOutcome<'_> {
 }
 
 fn is_ambiguous_batch_error(error: &Error) -> bool {
-    matches!(error, Error::OutcomeUnknown(_)) || AppendedPageBudgetExceeded::is_legacy_error(error)
+    matches!(error, Error::OutcomeUnknown(_))
 }
 
 fn store_projected_item(item: Item, entries: &[(Vec<u8>, usize)], results: &mut [Option<Item>]) {

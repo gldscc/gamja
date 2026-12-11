@@ -13,6 +13,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy)]
+pub(in crate::transaction) enum KvPageBudget {
+    Local,
+    Approved,
+}
+
+impl KvPageBudget {
+    pub(in crate::transaction) fn transaction<T>(
+        self,
+        store: &Store,
+        timeout: Duration,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        match self {
+            Self::Local => store.transaction_wait(timeout, operation),
+            Self::Approved => store.approved_cow_transaction_wait(timeout, operation),
+        }
+    }
+}
+
 fn trace_wait(stage: RequestStage) -> Option<trace::Span> {
     if trace::enabled() {
         trace::current().map(|trace| trace.span(stage))
@@ -393,9 +413,23 @@ impl Store {
         )
     }
 
+    /// Run a CoW transaction for an already approved replicated mutation.
+    /// Its page budget is a replica-agreed constant. Return a typed budget
+    /// error after rollback so the approval owner can report an invariant trip.
+    pub fn approved_cow_transaction_wait<T>(
+        &self,
+        timeout: Duration,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        Self::finish_transaction(
+            self.begin_write_wait(timeout)?,
+            operation,
+            Transaction::commit_with_replicated_page_budget,
+        )
+    }
+
     /// Run a local CoW transaction and report a definite page-budget rejection
-    /// after rollback. Callers that already hold a durable approval must use
-    /// `transaction_wait` to retain its ordinary resource-exhaustion mapping.
+    /// after rollback.
     pub fn local_cow_transaction_wait<T>(
         &self,
         timeout: Duration,
