@@ -1,8 +1,8 @@
 import * as React from 'react';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
+import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
 import { ApiError, userHybridSearchTable, userMultiVecSearchTable } from '@/lib/api';
 import type {
-  BranchRequestOptions,
   HybridSearchResponse,
   MultiVecSearchResponse,
   TableOverviewView,
@@ -20,7 +20,7 @@ import { t } from '@/lib/i18n';
 export interface UseVectorHybridWorkbenchParams {
   activeTable: TableOverviewView;
   csrfToken: string;
-  branchRequestOptions?: BranchRequestOptions;
+  branchRequestOptions: ValidatedBranchOptions;
 }
 
 export function useVectorHybridWorkbench({
@@ -65,35 +65,63 @@ export function useVectorHybridWorkbench({
     setMvIndex(activeTable.multi_vector_indexes[0]?.name ?? '');
     setPayloadAttr(activeTable.payload_indexes[0]?.attribute ?? '');
     if (activeTable.payload_indexes.length === 0) setPayloadOp('none');
+  }, [activeTable]);
+
+  React.useLayoutEffect(() => {
     setVecResult(null);
     resetVecAction();
-  }, [activeTable, resetVecAction]);
+  }, [activeTable, branchRequestOptions, resetVecAction]);
 
   async function handleRunVector(e: React.FormEvent) {
     e.preventDefault();
+    if (branchRequestOptions === null) return;
     setVecPage(1);
     const parsedTopK = clampTopK(topK);
 
     setVecResult(null);
-    const res = await vecAction.run(async () => {
-      const filterObj = buildPayloadFilter(
-        payloadAttr,
-        payloadOp,
-        payloadVal,
-        payloadMax,
-        activeTable.payload_indexes,
-      );
-      if (vecMode === 'colbert_maxsim') {
-        const parsedMulti = parseMultiVectorInput(
-          mvRaw,
-          activeTable.multi_vector_indexes.find((index) => index.name === mvIndex)?.dimensions,
-          t('tables.mv_query_invalid'),
+    await vecAction.run(
+      async () => {
+        const filterObj = buildPayloadFilter(
+          payloadAttr,
+          payloadOp,
+          payloadVal,
+          payloadMax,
+          activeTable.payload_indexes,
         );
-        return userMultiVecSearchTable(
+        if (vecMode === 'colbert_maxsim') {
+          const parsedMulti = parseMultiVectorInput(
+            mvRaw,
+            activeTable.multi_vector_indexes.find((index) => index.name === mvIndex)?.dimensions,
+            t('tables.mv_query_invalid'),
+          );
+          return userMultiVecSearchTable(
+            activeTable.name,
+            {
+              index_name: mvIndex,
+              query_vectors: parsedMulti,
+              payload_filter: filterObj,
+              top_k: parsedTopK,
+              explain,
+              include_item: true,
+            },
+            csrfToken,
+            branchRequestOptions,
+          );
+        }
+        const useSparse = vecMode === 'bm25_rrf';
+        const vec = parseVectorInput(
+          denseVecRaw,
+          activeTable.vector_indexes.find((index) => index.name === denseIndex)?.dimension,
+          useSparse,
+        );
+        return userHybridSearchTable(
           activeTable.name,
           {
-            index_name: mvIndex,
-            query_vectors: parsedMulti,
+            dense_index: vec === null ? null : denseIndex,
+            dense_vector: vec,
+            sparse_index: useSparse && sparseIndex ? sparseIndex : null,
+            text_query: useSparse && textQuery.trim() ? textQuery.trim() : null,
+            fusion: useSparse ? { Rrf: { k: 60 } } : null,
             payload_filter: filterObj,
             top_k: parsedTopK,
             explain,
@@ -102,33 +130,9 @@ export function useVectorHybridWorkbench({
           csrfToken,
           branchRequestOptions,
         );
-      }
-      const useSparse = vecMode === 'bm25_rrf';
-      const vec = parseVectorInput(
-        denseVecRaw,
-        activeTable.vector_indexes.find((index) => index.name === denseIndex)?.dimension,
-        useSparse,
-      );
-      return userHybridSearchTable(
-        activeTable.name,
-        {
-          dense_index: vec === null ? null : denseIndex,
-          dense_vector: vec,
-          sparse_index: useSparse && sparseIndex ? sparseIndex : null,
-          text_query: useSparse && textQuery.trim() ? textQuery.trim() : null,
-          fusion: useSparse ? { Rrf: { k: 60 } } : null,
-          payload_filter: filterObj,
-          top_k: parsedTopK,
-          explain,
-          include_item: true,
-        },
-        csrfToken,
-        branchRequestOptions,
-      );
-    });
-    if (res.ok) {
-      setVecResult(res.value);
-    }
+      },
+      { onSuccess: setVecResult },
+    );
   }
 
   return {

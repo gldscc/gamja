@@ -4,9 +4,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BranchPanel } from '@/components/admin/BranchPanel';
 import { BranchTimeTravelBar, parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { NotificationProvider } from '@/components/shared/notifications';
+import { TableItemDialogs } from '@/components/user/tables/TableItemDialogs';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
-import type { BranchRef, MergeReport } from '@/lib/types';
+import type { BranchRef, HybridSearchResponse, MergeReport, UploadSession } from '@/lib/types';
 import { DataView } from '@/views/admin/DataView';
 import { BucketsView } from '@/views/user/BucketsView';
 import { UserTablesView } from '@/views/user/UserTablesView';
@@ -33,6 +34,12 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getUserEndpoints: vi.fn(),
     queryUserTableItems: vi.fn(),
     putUserTableItem: vi.fn(),
+    updateUserTableItem: vi.fn(),
+    deleteUserTableItem: vi.fn(),
+    userHybridSearchTable: vi.fn(),
+    userMultiVecSearchTable: vi.fn(),
+    uploadFile: vi.fn(),
+    uploadCommand: vi.fn(),
   };
 });
 
@@ -947,4 +954,271 @@ describe('Branch as-of validation and creation', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(/positive integer/i);
     expect(vi.mocked(api.queryUserTableItems).mock.calls.length).toBe(tableCallsAfterMount);
   });
+});
+
+
+describe('Browser request scopes reject invalid and superseded time-travel selections', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.getUserTables).mockResolvedValue({ tables: [SAMPLE_TABLE], can_create: true });
+    vi.mocked(api.getUserEndpoints).mockResolvedValue({ table: 'https://table.gamja.local' });
+    vi.mocked(api.queryUserTableItems).mockResolvedValue({
+      items: [{ pk: 'doc#historical', sk: 'v1' }],
+      count: 1,
+      next_cursor: null,
+    });
+    vi.mocked(api.listUserBranches).mockResolvedValue([]);
+    vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
+    vi.mocked(api.getBucketQuotaIlmSummary).mockResolvedValue({ bucket: 'ml-data', ilm_rules: [] });
+  });
+
+  function renderTable() {
+    return wrap(
+      <UserTablesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedTableName="docs_rag"
+        onSelectTableName={vi.fn()}
+      />,
+    );
+  }
+
+  function renderBucket() {
+    return wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket="ml-data"
+        onSelectBucket={vi.fn()}
+      />,
+    );
+  }
+
+  it('clears historical table rows and blocks both search APIs while the timestamp is invalid', async () => {
+    const user = userEvent.setup();
+    const searchResult = { table: 'docs_rag', table_id: 1, items: [], plan: null };
+    vi.mocked(api.listUserBranches).mockResolvedValue([SAMPLE_BRANCH]);
+    vi.mocked(api.userHybridSearchTable).mockResolvedValue(searchResult);
+    vi.mocked(api.userMultiVecSearchTable).mockResolvedValue(searchResult);
+
+    renderTable();
+    await screen.findByText('doc#historical / v1');
+    await user.click(screen.getByRole('combobox', { name: 'Select branch' }));
+    await user.click(await screen.findByRole('option', { name: SAMPLE_BRANCH.branch_id }));
+    const asOf = screen.getByLabelText('As-Of timestamp ms');
+    fireEvent.change(asOf, { target: { value: '1700000000500' } });
+    await waitFor(() => expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+      'docs_rag', expect.objectContaining({ mode: 'scan' }), 'csrf-user',
+      { branchName: SAMPLE_BRANCH.branch_id, asOfMs: 1700000000500 },
+    ));
+    await screen.findByText('doc#historical / v1');
+    expect(screen.getByRole('button', { name: 'Edit item' })).toBeEnabled();
+
+    fireEvent.change(asOf, { target: { value: '1700000000500x' } });
+    expect(screen.queryByText('doc#historical / v1')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit item' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete item' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'PutItem' })).toBeDisabled();
+
+    await user.click(screen.getByRole('tab', { name: 'Vector & Hybrid' }));
+    let run = screen.getByRole('button', { name: 'Run Search' });
+    expect(run).toBeDisabled();
+    fireEvent.submit(run.closest('form')!);
+    expect(api.userHybridSearchTable).not.toHaveBeenCalled();
+
+    // Correcting the timestamp recovers the search and passes the historical options.
+    fireEvent.change(asOf, { target: { value: '1700000000500' } });
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    expect(api.userHybridSearchTable).toHaveBeenCalledWith(
+      'docs_rag', expect.any(Object), 'csrf-user', { branchName: SAMPLE_BRANCH.branch_id, asOfMs: 1700000000500 },
+    );
+
+    await user.click(screen.getByRole('combobox', { name: 'Vector query mode' }));
+    await user.click(await screen.findByRole('option', { name: 'ColBERT MaxSim' }));
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    expect(api.userMultiVecSearchTable).toHaveBeenCalledWith(
+      'docs_rag', expect.any(Object), 'csrf-user', { branchName: SAMPLE_BRANCH.branch_id, asOfMs: 1700000000500 },
+    );
+
+    fireEvent.change(asOf, { target: { value: 'invalid' } });
+    run = screen.getByRole('button', { name: 'Run Search' });
+    expect(run).toBeDisabled();
+    fireEvent.submit(run.closest('form')!);
+    expect(api.userMultiVecSearchTable).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards a deferred search response across a valid-to-invalid timestamp change', async () => {
+    const user = userEvent.setup();
+    let complete!: (result: HybridSearchResponse) => void;
+    vi.mocked(api.userHybridSearchTable).mockImplementationOnce(
+      () => new Promise((resolve) => { complete = resolve; }),
+    );
+
+    renderTable();
+    await screen.findByText('doc#historical / v1');
+    const asOf = screen.getByLabelText('As-Of timestamp ms');
+    fireEvent.change(asOf, { target: { value: '1700000000500' } });
+    await user.click(screen.getByRole('tab', { name: 'Vector & Hybrid' }));
+    await user.click(screen.getByRole('button', { name: 'Run Search' }));
+    expect(api.userHybridSearchTable).toHaveBeenCalledTimes(1);
+
+    fireEvent.change(asOf, { target: { value: 'invalid' } });
+    await act(async () => complete({
+      table: 'docs_rag',
+      table_id: 1,
+      items: [{ key: { pk: { String: 'stale-hit' } }, score: 0.9 }],
+      plan: null,
+    }));
+    expect(screen.queryByText('stale-hit')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Run Search' })).toBeDisabled();
+  });
+
+  it.each(['put', 'update', 'delete'] as const)(
+    'blocks %s on an already-open table dialog after valid-to-invalid transition',
+    async (mode) => {
+      function dialog(options: { asOfMs: number } | null) {
+        return (
+          <TableItemDialogs
+            activeTable={SAMPLE_TABLE}
+            csrfToken="csrf-user"
+            locale="en"
+            branchRequestOptions={options}
+            editorOpen={mode !== 'delete'}
+            onEditorOpenChange={vi.fn()}
+            editorMode={mode === 'update' ? 'update' : 'put'}
+            editingKey={{ pk: 'doc#historical', sk: 'v1' }}
+            itemJson='{"pk":"doc#historical","sk":"v1"}'
+            onItemJsonChange={vi.fn()}
+            deleteTarget={mode === 'delete' ? { pk: 'doc#historical', sk: 'v1' } : null}
+            onDeleteTargetChange={vi.fn()}
+            onRunQuery={vi.fn().mockResolvedValue(undefined)}
+          />
+        );
+      }
+      const { rerender } = wrap(dialog({ asOfMs: 1700000000500 }));
+      const label = mode === 'delete' ? 'Delete' : 'Save Item';
+      expect(await screen.findByRole('button', { name: label })).toBeEnabled();
+
+      rerender(dialog(null));
+      const submit = screen.getByRole('button', { name: label });
+      expect(submit).toBeDisabled();
+      if (mode === 'delete') fireEvent.click(submit);
+      else fireEvent.submit(submit.closest('form')!);
+
+      expect(api.putUserTableItem).not.toHaveBeenCalled();
+      expect(api.updateUserTableItem).not.toHaveBeenCalled();
+      expect(api.deleteUserTableItem).not.toHaveBeenCalled();
+    },
+  );
+
+  it('clears a non-root catalog, its pending uploads, and row actions on invalid input', async () => {
+    const user = userEvent.setup();
+    const session: UploadSession = {
+      id: 'pending-1',
+      path: 'nested/pending.bin',
+      status: 'active',
+      part_bytes: 1024,
+      expires_at: 1700000001000,
+      source: { name: 'pending.bin', size: 512, modified: 0, fingerprint: 'fp', content_type: 'application/octet-stream' },
+    };
+    vi.mocked(api.getCatalog).mockImplementation(async (request) => {
+      if (request?.prefix === 'nested/') {
+        return {
+          objects: [{ key: 'nested/weights.bin', size: 512, modified_unix_seconds: 1, version: 'v1', can_delete: true }],
+          can_upload: true,
+          can_mkdir: true,
+          resumable: true,
+        };
+      }
+      return { buckets: ['ml-data'], prefixes: ['nested/'], objects: [] };
+    });
+    vi.mocked(api.uploadCommand).mockResolvedValue({ sessions: [session] });
+
+    renderBucket();
+    await user.click(await screen.findByRole('button', { name: 'nested/' }));
+    expect(await screen.findByText('weights.bin')).toBeInTheDocument();
+    expect(await screen.findByText('nested/pending.bin')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Delete nested/weights.bin' })).toBeEnabled();
+
+    const asOf = screen.getByLabelText('As-Of timestamp ms');
+    await user.click(screen.getByRole('button', { name: 'Delete nested/weights.bin' }));
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    const calls = vi.mocked(api.getCatalog).mock.calls.length;
+    fireEvent.change(asOf, { target: { value: 'malformed' } });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(screen.queryByText('weights.bin')).not.toBeInTheDocument();
+    expect(screen.queryByText('nested/weights.bin')).not.toBeInTheDocument();
+    expect(screen.queryByText('nested/pending.bin')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete nested/weights.bin' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Upload' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'New folder' })).not.toBeInTheDocument();
+
+    const prefixInput = screen.getByLabelText('Key prefix');
+    fireEvent.change(prefixInput, { target: { value: 'other/' } });
+    fireEvent.submit(prefixInput.closest('form')!);
+    expect(screen.queryByText('nested/weights.bin')).not.toBeInTheDocument();
+    expect(screen.queryByText('weights.bin')).not.toBeInTheDocument();
+    expect(api.getCatalog).toHaveBeenCalledTimes(calls);
+  });
+
+  it.each(['invalid', '1700000000500'])(
+    'a deferred upload completion cannot reload a superseded bucket selection (%s)',
+    async (nextAsOf) => {
+      let complete!: (result: unknown) => void;
+      vi.mocked(api.getCatalog).mockResolvedValue({
+        buckets: ['ml-data'],
+        objects: [{ key: 'visible.bin', size: 512, modified_unix_seconds: 1 }],
+        can_upload: true,
+      });
+      vi.mocked(api.uploadFile).mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
+      const { container } = renderBucket();
+      await screen.findByText('visible.bin');
+      fireEvent.change(container.querySelector('input[type="file"]')!, {
+        target: { files: [new File(['test'], 'upload.bin')] },
+      });
+      expect(api.uploadFile).toHaveBeenCalledTimes(1);
+
+      fireEvent.change(screen.getByLabelText('As-Of timestamp ms'), { target: { value: nextAsOf } });
+      if (nextAsOf !== 'invalid') {
+        await waitFor(() => expect(api.getCatalog).toHaveBeenLastCalledWith(
+          expect.objectContaining({ bucket: 'ml-data' }),
+          { csrf: 'csrf-user', asOfMs: Number(nextAsOf) },
+        ));
+      }
+      const calls = vi.mocked(api.getCatalog).mock.calls.length;
+      await act(async () => complete({ ok: true }));
+      expect(await screen.findByText('upload.bin uploaded.')).toBeInTheDocument();
+      expect(api.getCatalog).toHaveBeenCalledTimes(calls);
+      if (nextAsOf === 'invalid') expect(screen.queryByText('visible.bin')).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(['invalid', '1700000000500'])(
+    'a deferred table mutation completion cannot reload a superseded table selection (%s)',
+    async (nextAsOf) => {
+      const user = userEvent.setup();
+      let complete!: (result: unknown) => void;
+      vi.mocked(api.putUserTableItem).mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
+      renderTable();
+      await screen.findByText('doc#historical / v1');
+      const asOf = screen.getByLabelText('As-Of timestamp ms');
+      await user.click(screen.getByRole('button', { name: 'PutItem' }));
+      const dlg = await screen.findByRole('dialog');
+      await user.click(within(dlg).getByRole('button', { name: 'Save Item' }));
+      expect(api.putUserTableItem).toHaveBeenCalledTimes(1);
+
+      fireEvent.change(asOf, { target: { value: nextAsOf } });
+      if (nextAsOf !== 'invalid') {
+        await waitFor(() => expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+          'docs_rag', expect.objectContaining({ mode: 'scan' }), 'csrf-user',
+          { asOfMs: Number(nextAsOf) },
+        ));
+      }
+      const calls = vi.mocked(api.queryUserTableItems).mock.calls.length;
+      await act(async () => complete({ ok: true }));
+      expect(api.queryUserTableItems).toHaveBeenCalledTimes(calls);
+      if (nextAsOf === 'invalid') expect(screen.queryByText('doc#historical / v1')).not.toBeInTheDocument();
+    },
+  );
 });

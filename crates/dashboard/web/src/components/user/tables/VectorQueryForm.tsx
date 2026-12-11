@@ -38,6 +38,7 @@ export interface VectorQueryFormProps {
   topK: string;
   onTopKChange: (val: string) => void;
   vecBusy: boolean;
+  disabled: boolean;
   onSubmit: (e: React.FormEvent) => void;
 }
 
@@ -66,6 +67,7 @@ export function VectorQueryForm({
   topK,
   onTopKChange,
   vecBusy,
+  disabled,
   onSubmit,
 }: VectorQueryFormProps) {
   return (
@@ -141,7 +143,14 @@ export function VectorQueryForm({
         </div>
 
         <div className="flex items-end">
-          <Button type="submit" variant="primary" className="w-full" icon={Play} loading={vecBusy}>
+          <Button
+            type="submit"
+            variant="primary"
+            className="w-full"
+            icon={Play}
+            loading={vecBusy}
+            disabled={disabled}
+          >
             {t('tables.run_search')}
           </Button>
         </div>

@@ -1,6 +1,6 @@
 import * as React from 'react';
-import { parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { useToast } from '@/components/shared/notifications';
+import { useBranchRequestScope } from '@/hooks/useBranchRequestScope';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   ApiError,
@@ -50,8 +50,16 @@ export function useBucketsView({
   const [prefixInput, setPrefixInput] = React.useState('');
   const [catalogPage, setCatalogPage] = React.useState<UserCatalogResponse | null>(null);
   const [objectPage, setObjectPage] = React.useState(1);
-  const [selectedBranch, setSelectedBranch] = React.useState('main');
-  const [asOfInput, setAsOfInput] = React.useState('');
+  const [selectedBranch, setBranch] = React.useState('main');
+  const [asOfInput, setAsOf] = React.useState('');
+  const [selectionTarget, setSelectionTarget] = React.useState(selectedBucket);
+  if (selectionTarget !== selectedBucket) {
+    setSelectionTarget(selectedBucket);
+    setBranch('main');
+    setAsOf('');
+    setPrefix('');
+    setPrefixInput('');
+  }
   const [loadingObjects, setLoadingObjects] = React.useState(false);
   const [pendingUploads, setPendingUploads] = React.useState<UploadSession[]>([]);
 
@@ -106,96 +114,93 @@ export function useBucketsView({
     }
   }, [bucketsReq, csrfToken, onBucketsLoaded, toast]);
 
-  const loadObjects = React.useCallback(
-    async (bucket: string, targetPrefix: string, branch = selectedBranch, asOfRaw = asOfInput) => {
-      const parsedAsOf = parseAsOfMs(asOfRaw);
-      if (parsedAsOf.kind === 'invalid') {
-        objectsReq.invalidate();
-        setLoadingObjects(false);
-        return;
-      }
-      const token = objectsReq.begin();
-      setLoadingObjects(true);
-      try {
-        const res = await getCatalog(
-          {
-            bucket,
-            prefix: targetPrefix,
-            after: null,
-            limit: 200,
-            folders: true,
-          },
-          {
-            csrf: csrfToken,
-            ...(branch && branch !== 'main' ? { branchName: branch } : {}),
-            ...(parsedAsOf.kind === 'valid' ? { asOfMs: parsedAsOf.value } : {}),
-          },
-        );
-        if (!objectsReq.isCurrent(token)) return;
-        setCatalogPage(res);
-        setObjectPage(1);
+  const scope = useBranchRequestScope(selectedBucket, selectedBranch, asOfInput, prefix);
 
-        if (res.resumable) {
-          try {
-            const upRes = (await uploadCommand(
-              { csrf: csrfToken, kind: 'objects', share: bucket, path: targetPrefix },
-              'list',
-            )) as unknown as { sessions?: UploadSession[] };
-            if (!objectsReq.isCurrent(token)) return;
-            setPendingUploads(upRes.sessions ?? []);
-          } catch {
-            if (!objectsReq.isCurrent(token)) return;
-            setPendingUploads([]);
-          }
-        } else {
+  React.useLayoutEffect(() => {
+    objectsReq.invalidate();
+    setLoadingObjects(false);
+    setCatalogPage(null);
+    setPendingUploads([]);
+    setObjectPage(1);
+    setMkdirOpen(false);
+    setDeleteObjTarget(null);
+    setCopyTarget(null);
+    setPresignTarget(null);
+  }, [scope, objectsReq]);
+
+  const loadObjects = React.useCallback(async () => {
+    const options = scope.optionsForDispatch();
+    if (!selectedBucket || options === null) return;
+    const token = objectsReq.begin();
+    setLoadingObjects(true);
+    try {
+      const res = await getCatalog(
+        {
+          bucket: selectedBucket,
+          prefix,
+          after: null,
+          limit: 200,
+          folders: true,
+        },
+        {
+          csrf: csrfToken,
+          ...options,
+        },
+      );
+      if (!objectsReq.isCurrent(token)) return;
+      setCatalogPage(res);
+      setObjectPage(1);
+
+      if (res.resumable) {
+        try {
+          const upRes = (await uploadCommand(
+            { csrf: csrfToken, kind: 'objects', share: selectedBucket, path: prefix },
+            'list',
+          )) as unknown as { sessions?: UploadSession[] };
+          if (!objectsReq.isCurrent(token)) return;
+          setPendingUploads(upRes.sessions ?? []);
+        } catch {
+          if (!objectsReq.isCurrent(token)) return;
           setPendingUploads([]);
         }
-      } catch (err) {
-        if (!objectsReq.isCurrent(token)) return;
-        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          toast(t('buckets.access_denied'), 'error');
-        } else {
-          toast(t('buckets.objects_load_failed'), 'error');
-        }
-        setCatalogPage(null);
-      } finally {
-        if (objectsReq.isCurrent(token)) {
-          setLoadingObjects(false);
-        }
+      } else {
+        setPendingUploads([]);
       }
-    },
-    [objectsReq, csrfToken, toast, selectedBranch, asOfInput],
-  );
+    } catch (err) {
+      if (!objectsReq.isCurrent(token)) return;
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        toast(t('buckets.access_denied'), 'error');
+      } else {
+        toast(t('buckets.objects_load_failed'), 'error');
+      }
+      setCatalogPage(null);
+    } finally {
+      if (objectsReq.isCurrent(token)) {
+        setLoadingObjects(false);
+      }
+    }
+  }, [objectsReq, csrfToken, toast, scope, selectedBucket, prefix]);
 
   React.useEffect(() => {
     void loadBuckets();
   }, [loadBuckets]);
 
   React.useEffect(() => {
-    setSelectedBranch('main');
-    setAsOfInput('');
-  }, [selectedBucket]);
+    void loadObjects();
+  }, [loadObjects]);
 
   React.useEffect(() => {
+    setBucketSummary(null);
     if (selectedBucket) {
-      setPrefix('');
-      setPrefixInput('');
-      setBucketSummary(null);
-      void loadObjects(selectedBucket, '', selectedBranch, asOfInput);
       void summaryReq.run(
         () => getBucketQuotaIlmSummary(selectedBucket),
         setBucketSummary,
         () => setBucketSummary(null),
       );
     } else {
-      objectsReq.invalidate();
       summaryReq.invalidate();
-      setLoadingObjects(false);
-      setCatalogPage(null);
-      setPendingUploads([]);
-      setBucketSummary(null);
     }
-  }, [selectedBucket, selectedBranch, asOfInput, loadObjects, objectsReq, summaryReq]);
+  }, [selectedBucket, summaryReq]);
 
   const uploads = useBucketUploads({
     csrfToken,
@@ -203,13 +208,33 @@ export function useBucketsView({
     prefix,
     catalogPage,
     onReloadObjects: loadObjects,
+    canDispatch: () => scope.optionsForDispatch() !== null,
   });
 
   function navigatePrefix(nextPrefix: string) {
     if (!selectedBucket) return;
     setPrefix(nextPrefix);
     setPrefixInput(nextPrefix);
-    void loadObjects(selectedBucket, nextPrefix);
+    if (nextPrefix === prefix) void loadObjects();
+  }
+
+  function setSelectedBranch(branch: string) {
+    if (branch === selectedBranch) return;
+    setBranch(branch);
+    setPrefix('');
+    setPrefixInput('');
+  }
+
+  function setAsOfInput(raw: string) {
+    if (raw === asOfInput) return;
+    setAsOf(raw);
+    setPrefix('');
+    setPrefixInput('');
+  }
+
+  // A completion from a closed scope must not close a newer scope's dialog.
+  function setCurrentAction<T>(setter: (value: T) => void, value: T) {
+    if (scope.optionsForDispatch() !== null) setter(value);
   }
 
   return {
@@ -226,6 +251,7 @@ export function useBucketsView({
     prefixInput,
     setPrefixInput,
     catalogPage,
+    scopeKey: scope.key,
     objectPage,
     setObjectPage,
     selectedBranch,
@@ -235,13 +261,13 @@ export function useBucketsView({
     loadingObjects,
     pendingUploads,
     mkdirOpen,
-    setMkdirOpen,
+    setMkdirOpen: (value: boolean) => setCurrentAction(setMkdirOpen, value),
     deleteObjTarget,
-    setDeleteObjTarget,
+    setDeleteObjTarget: (value: BucketObject | null) => setCurrentAction(setDeleteObjTarget, value),
     copyTarget,
-    setCopyTarget,
+    setCopyTarget: (value: BucketObject | null) => setCurrentAction(setCopyTarget, value),
     presignTarget,
-    setPresignTarget,
+    setPresignTarget: (value: BucketObject | null) => setCurrentAction(setPresignTarget, value),
     bucketSummary,
     mountOpen,
     setMountOpen,

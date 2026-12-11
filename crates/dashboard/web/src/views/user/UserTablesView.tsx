@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { ArrowLeft, RefreshCw } from 'lucide-react';
-import { BranchTimeTravelBar, parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
+import { BranchTimeTravelBar } from '@/components/shared/BranchTimeTravelBar';
 import { useToast } from '@/components/shared/notifications';
 import { CreateTableSheet } from '@/components/user/tables/CreateTableSheet';
 import { TableItemsPanel } from '@/components/user/tables/TableItemsPanel';
@@ -8,6 +8,7 @@ import { TableListCard } from '@/components/user/tables/TableListCard';
 import { VectorHybridWorkbench } from '@/components/user/tables/VectorHybridWorkbench';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useBranchRequestScope } from '@/hooks/useBranchRequestScope';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { loadUserTablesInventory } from '@/hooks/useUserInventory';
 import {
@@ -47,6 +48,12 @@ export function UserTablesView({
   const [activeTab, setActiveTab] = React.useState<'items' | 'vector'>('items');
   const [selectedBranch, setSelectedBranch] = React.useState('main');
   const [asOfInput, setAsOfInput] = React.useState('');
+  const [selectionTarget, setSelectionTarget] = React.useState(selectedTableName);
+  if (selectionTarget !== selectedTableName) {
+    setSelectionTarget(selectedTableName);
+    setSelectedBranch('main');
+    setAsOfInput('');
+  }
   const [itemMode, setItemMode] = React.useState<'scan' | 'query' | 'get'>('scan');
   const [queryPk, setQueryPk] = React.useState('');
   const [querySk, setQuerySk] = React.useState('');
@@ -88,30 +95,26 @@ export function UserTablesView({
     [tables, selectedTableName],
   );
 
-  const parsedAsOf = React.useMemo(() => parseAsOfMs(asOfInput), [asOfInput]);
+  const activeTableName = activeTable?.name ?? null;
+  const scope = useBranchRequestScope(activeTableName, selectedBranch, asOfInput);
+  const branchRequestOptions = scope.options;
 
-  const branchRequestOptions = React.useMemo(() => {
-    const asOfMs = parsedAsOf.kind === 'valid' ? parsedAsOf.value : undefined;
-    const hasBranch = Boolean(selectedBranch && selectedBranch !== 'main');
-    if (!hasBranch && asOfMs === undefined) return undefined;
-    return {
-      ...(hasBranch ? { branchName: selectedBranch } : {}),
-      ...(asOfMs !== undefined ? { asOfMs } : {}),
-    };
-  }, [selectedBranch, parsedAsOf]);
+  React.useLayoutEffect(() => {
+    itemsReq.invalidate();
+    setItems([]);
+    setItemPage(1);
+    setItemsLoading(false);
+  }, [scope, itemsReq]);
 
   const loadItems = React.useCallback(
-    async (tableName: string, mode: 'scan' | 'query' | 'get', pk: string, sk: string) => {
-      if (parsedAsOf.kind === 'invalid') {
-        itemsReq.invalidate();
-        setItemsLoading(false);
-        return;
-      }
+    async (mode: 'scan' | 'query' | 'get', pk: string, sk: string) => {
+      const options = scope.optionsForDispatch();
+      if (!activeTableName || options === null) return;
       setItemsLoading(true);
       await itemsReq.run(
         () =>
           queryUserTableItems(
-            tableName,
+            activeTableName,
             {
               mode,
               ...(pk.trim() ? { pk: pk.trim() } : {}),
@@ -119,7 +122,7 @@ export function UserTablesView({
               limit: 100,
             },
             csrfToken,
-            branchRequestOptions,
+            options,
           ),
         (res) => {
           setItems(res.items ?? []);
@@ -134,23 +137,12 @@ export function UserTablesView({
         () => setItemsLoading(false),
       );
     },
-    [branchRequestOptions, csrfToken, itemsReq, parsedAsOf, toast, locale],
+    [activeTableName, csrfToken, itemsReq, scope, toast, locale],
   );
 
   React.useEffect(() => {
-    setSelectedBranch('main');
-    setAsOfInput('');
-  }, [selectedTableName]);
-
-  React.useEffect(() => {
-    if (!activeTable) {
-      itemsReq.invalidate();
-      setItemsLoading(false);
-      setItems([]);
-      return;
-    }
-    void loadItems(activeTable.name, 'scan', '', '');
-  }, [activeTable, itemsReq, loadItems]);
+    if (activeTable) void loadItems('scan', '', '');
+  }, [activeTable, loadItems]);
 
   if (!activeTable) {
     return (
@@ -193,8 +185,8 @@ export function UserTablesView({
         <Button
           variant="secondary"
           size="sm"
-          onClick={() => void loadItems(activeTable.name, itemMode, queryPk, querySk)}
-          disabled={itemsLoading}
+          onClick={() => void loadItems(itemMode, queryPk, querySk)}
+          disabled={itemsLoading || branchRequestOptions === null}
           icon={RefreshCw}
         >
           {t('nav.refresh', undefined, locale)}
@@ -219,6 +211,7 @@ export function UserTablesView({
 
         <TabsContent value="items" className="space-y-4">
           <TableItemsPanel
+            key={scope.key}
             activeTable={activeTable}
             csrfToken={csrfToken}
             locale={locale}
@@ -233,7 +226,7 @@ export function UserTablesView({
             onQuerySkChange={setQuerySk}
             itemPage={itemPage}
             onItemPageChange={setItemPage}
-            onRunQuery={() => loadItems(activeTable.name, itemMode, queryPk, querySk)}
+            onRunQuery={() => loadItems(itemMode, queryPk, querySk)}
           />
         </TabsContent>
 

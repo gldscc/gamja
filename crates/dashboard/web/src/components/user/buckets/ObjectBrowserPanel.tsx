@@ -14,6 +14,7 @@ import { ObjectBrowserToolbar } from './ObjectBrowserToolbar';
 import { PendingUploadsCard } from './PendingUploadsCard';
 
 export interface ObjectBrowserPanelProps {
+  scopeKey: string;
   selectedBucket: string;
   prefix: string;
   prefixInput: string;
@@ -39,6 +40,7 @@ export interface ObjectBrowserPanelProps {
 }
 
 export function ObjectBrowserPanel({
+  scopeKey,
   selectedBucket,
   prefix,
   prefixInput,
@@ -84,6 +86,7 @@ export function ObjectBrowserPanel({
   return (
     <>
       <ObjectBrowserToolbar
+        key={'toolbar:' + scopeKey}
         selectedBucket={selectedBucket}
         prefix={prefix}
         canMkdir={Boolean(catalogPage?.can_mkdir)}
@@ -156,6 +159,7 @@ export function ObjectBrowserPanel({
       </Card>
 
       <PendingUploadsCard
+        key={'pending:' + scopeKey}
         pendingUploads={pendingUploads}
         onUploadFile={onUploadFile}
         onDiscardUpload={onDiscardUpload}

@@ -105,6 +105,7 @@ export function BucketsView({
           />
 
           <ObjectBrowserPanel
+            scopeKey={state.scopeKey}
             selectedBucket={selectedBucket}
             prefix={state.prefix}
             prefixInput={state.prefixInput}
@@ -123,7 +124,7 @@ export function BucketsView({
             s3Endpoint={state.s3Endpoint}
             locale={locale}
             onOpenMkdir={() => state.setMkdirOpen(true)}
-            onRefresh={() => state.loadObjects(selectedBucket, state.prefix)}
+            onRefresh={state.loadObjects}
             onCopyObject={state.setCopyTarget}
             onPresignObject={state.setPresignTarget}
             onDeleteObject={state.setDeleteObjTarget}
@@ -158,6 +159,7 @@ export function BucketsView({
       </Tabs>
 
       <ObjectActionDialogs
+        key={state.scopeKey}
         selectedBucket={selectedBucket}
         prefix={state.prefix}
         buckets={state.buckets}
@@ -171,7 +173,7 @@ export function BucketsView({
         onCopyTargetChange={state.setCopyTarget}
         presignTarget={state.presignTarget}
         onPresignTargetChange={state.setPresignTarget}
-        onReloadObjects={() => state.loadObjects(selectedBucket, state.prefix)}
+        onReloadObjects={state.loadObjects}
       />
     </div>
   );

@@ -19,17 +19,18 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import type { ValidatedBranchOptions } from '@/hooks/useBranchRequestScope';
 import { ApiError, deleteUserTableItem, putUserTableItem, updateUserTableItem } from '@/lib/api';
 import { formatTableKey } from '@/lib/format';
 import { t } from '@/lib/i18n';
-import type { BranchRequestOptions, Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
+import type { Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
 import { USER_TABLE_KEY_FORMAT, extractItemKey } from './tableUtils';
 
 export interface TableItemDialogsProps {
   activeTable: TableOverviewView;
   csrfToken: string;
   locale: Locale;
-  branchRequestOptions?: BranchRequestOptions;
+  branchRequestOptions: ValidatedBranchOptions;
   editorOpen: boolean;
   onEditorOpenChange: (open: boolean) => void;
   editorMode: 'put' | 'update';
@@ -61,7 +62,7 @@ export function TableItemDialogs({
 
   async function handleSaveItem(e: React.FormEvent) {
     e.preventDefault();
-    if (busy) return;
+    if (busy || branchRequestOptions === null) return;
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(itemJson) as Record<string, unknown>;
@@ -103,7 +104,7 @@ export function TableItemDialogs({
   }
 
   async function handleDeleteItem() {
-    if (!deleteTarget || busy) return;
+    if (!deleteTarget || busy || branchRequestOptions === null) return;
     setBusy(true);
     try {
       await deleteUserTableItem(
@@ -149,7 +150,12 @@ export function TableItemDialogs({
               <Button variant="secondary" onClick={() => onEditorOpenChange(false)}>
                 {t('op.cancel', undefined, locale)}
               </Button>
-              <Button type="submit" variant="primary" loading={busy}>
+              <Button
+                type="submit"
+                variant="primary"
+                loading={busy}
+                disabled={branchRequestOptions === null}
+              >
                 {t('tables.save_item', undefined, locale)}
               </Button>
             </DialogFooter>
@@ -180,7 +186,11 @@ export function TableItemDialogs({
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{t('op.cancel', undefined, locale)}</AlertDialogCancel>
-            <AlertDialogAction variant="danger" onClick={() => void handleDeleteItem()}>
+            <AlertDialogAction
+              variant="danger"
+              disabled={busy || branchRequestOptions === null}
+              onClick={() => void handleDeleteItem()}
+            >
               {t('user.delete', undefined, locale)}
             </AlertDialogAction>
           </AlertDialogFooter>
