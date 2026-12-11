@@ -24,11 +24,10 @@ use crate::{Error, Result};
 /// Configuration for [`MicroBatchFusion`] concurrent query coalescing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MicroBatchConfig {
-    /// Maximum queries fused into a single GEMM batch (`1..=32`, default `32`).
+    /// Maximum queries dispatched together (`1..=32`, default `32`). Use `1` to disable fusion.
     pub max_batch_size: usize,
-    /// Minimum coalesced batch threshold when waiters queue (`1..=max_batch_size`, default `2`).
-    pub min_batch_size: usize,
-    /// Micro-batch coalescing window in microseconds when waiters exist (default `350`).
+    /// Time in microseconds a queued leader can wait to fill the batch (default `350`).
+    /// A full batch dispatches immediately. Use `0` to dispatch the available queries immediately.
     pub batch_window_us: u64,
 }
 
@@ -36,7 +35,6 @@ impl Default for MicroBatchConfig {
     fn default() -> Self {
         Self {
             max_batch_size: 32,
-            min_batch_size: 2,
             batch_window_us: 350,
         }
     }
@@ -50,11 +48,6 @@ impl MicroBatchConfig {
                 "max_batch_size must be in 1..=32".into(),
             ));
         }
-        if self.min_batch_size == 0 || self.min_batch_size > self.max_batch_size {
-            return Err(Error::InvalidArgument(
-                "min_batch_size must be in 1..=max_batch_size".into(),
-            ));
-        }
         Ok(())
     }
 }
@@ -62,9 +55,13 @@ impl MicroBatchConfig {
 /// Telemetry counters recorded by [`MicroBatchFusion`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MicroBatchStats {
+    /// Queries accepted by the scheduler.
     pub total_queries: u64,
+    /// Queries dispatched individually, including queued batches of one.
     pub bypassed_count: u64,
+    /// Dispatched batches containing at least two queries.
     pub fused_batches: u64,
+    /// Queries dispatched in fused batches.
     pub fused_queries: u64,
 }
 
@@ -102,8 +99,9 @@ impl Drop for SlotGuard<'_> {
     }
 }
 
-/// Thread-safe micro-batch coalescer fusing concurrent queries (`2..=32` within `350us`)
-/// into GEMM batches while bypassing single-query low-concurrency calls with `0us` delay.
+/// Thread-safe coalescer that dispatches queued queries within the configured cap and wait window.
+/// A query arriving at an idle scheduler runs immediately. Queued queries dispatch together up to
+/// the cap, and batches of at least two queries use fused execution.
 pub struct MicroBatchFusion {
     config: MicroBatchConfig,
     state: Mutex<QueueState>,
@@ -330,5 +328,145 @@ fn clone_error_lossy(err: &Error) -> Error {
             Error::Corruption(format!("micro-batch backend error: {inner}").into())
         }
         _ => err.duplicate(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DistanceMetric, QuantizerKind, spfresh::SpfreshConfig};
+
+    const QUERY: &[f32] = &[0.0];
+
+    #[test]
+    fn validates_batch_size_bounds() {
+        for max_batch_size in [1, 32] {
+            let config = MicroBatchConfig {
+                max_batch_size,
+                batch_window_us: 0,
+            };
+            assert_eq!(MicroBatchFusion::new(config).unwrap().config(), config);
+        }
+
+        for max_batch_size in [0, 33] {
+            let config = MicroBatchConfig {
+                max_batch_size,
+                batch_window_us: 0,
+            };
+            assert!(matches!(
+                MicroBatchFusion::new(config),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn batch_cap_limits_fusion_and_counts_singletons() {
+        for (max_batch_size, bypassed_count, fused_batches, fused_queries) in
+            [(1, 3, 0, 0), (2, 1, 1, 2), (3, 0, 1, 3)]
+        {
+            let fusion = MicroBatchFusion::new(MicroBatchConfig {
+                max_batch_size,
+                batch_window_us: 0,
+            })
+            .unwrap();
+            let results = run_queued_searches(&fusion, &[QUERY; 3]);
+
+            assert!(results.iter().all(Result::is_ok));
+            assert_eq!(
+                fusion.stats(),
+                MicroBatchStats {
+                    total_queries: 3,
+                    bypassed_count,
+                    fused_batches,
+                    fused_queries,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn window_expiry_dispatches_an_underfull_batch() {
+        let fusion = MicroBatchFusion::new(MicroBatchConfig {
+            max_batch_size: 4,
+            batch_window_us: 1,
+        })
+        .unwrap();
+        let results = run_queued_searches(&fusion, &[QUERY; 2]);
+
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(
+            fusion.stats(),
+            MicroBatchStats {
+                total_queries: 2,
+                bypassed_count: 0,
+                fused_batches: 1,
+                fused_queries: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn failed_fused_batch_delivers_errors_and_releases_the_slot() {
+        let fusion = MicroBatchFusion::new(MicroBatchConfig {
+            max_batch_size: 2,
+            batch_window_us: 0,
+        })
+        .unwrap();
+        let results = run_queued_searches(&fusion, &[&[], QUERY, QUERY]);
+
+        assert!(matches!(results[0], Err(Error::InvalidArgument(_))));
+        assert!(matches!(results[1], Err(Error::InvalidArgument(_))));
+        assert!(results[2].is_ok());
+        assert_eq!(
+            fusion.stats(),
+            MicroBatchStats {
+                total_queries: 3,
+                bypassed_count: 1,
+                fused_batches: 1,
+                fused_queries: 2,
+            }
+        );
+    }
+
+    fn run_queued_searches(fusion: &MicroBatchFusion, queries: &[&[f32]]) -> Vec<BatchItemResult> {
+        let dir = CentroidDirectory::new(SpfreshConfig::new(
+            QUERY.len(),
+            DistanceMetric::L2,
+            QuantizerKind::RaBitQ4,
+        ))
+        .unwrap();
+        std::thread::scope(|scope| {
+            // Hold the execution slot until every request has joined the queue in order.
+            fusion.state.lock().in_flight = true;
+            let slot = SlotGuard {
+                state: &fusion.state,
+                cv: &fusion.cv,
+                active: true,
+            };
+            let mut handles = Vec::new();
+            for (index, &query) in queries.iter().enumerate() {
+                let dir = &dir;
+                handles.push(scope.spawn(move || {
+                    fusion.search(dir, query, SearchParams::new(1, 1), None, |_| {
+                        panic!("empty directory should not load a posting list")
+                    })
+                }));
+
+                let mut state = fusion.state.lock();
+                fusion.cv.wait_while_for(
+                    &mut state,
+                    |state| state.waiting.len() <= index,
+                    Duration::from_secs(10),
+                );
+                assert_eq!(state.waiting.len(), index + 1);
+            }
+            drop(slot);
+
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        })
     }
 }
