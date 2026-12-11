@@ -11,7 +11,7 @@ use crate::{
 };
 use contracts::authz::Arn;
 use contracts::auto_rag::{
-    AutoRagDlqEntry, AutoRagStatusReply, CreateAutoRagPolicyReq, validate_policy_id,
+    AutoRagDlqPage, AutoRagStatusReply, CreateAutoRagPolicyReq, validate_policy_id,
 };
 
 fn autorag_arn(policy_id: &str) -> String {
@@ -139,9 +139,14 @@ impl UserOpsService {
         &self,
         auth: &UserHttpAuth,
         policy_id: &str,
-    ) -> ApiResult<Vec<AutoRagDlqEntry>> {
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> ApiResult<AutoRagDlqPage> {
         let status = self.user_get_autorag_status(auth, policy_id).await?;
-        Ok(status.dlq_entries)
+        Ok(self
+            .catalogs
+            .autorag
+            .list_policy_dlq(status, limit, after)?)
     }
 
     pub async fn user_upsert_autorag(

@@ -335,6 +335,7 @@ impl AutoRagRpcHandler for MockClusterRpc {
                             last_error: None,
                         },
                         dlq_entries: Vec::new(),
+                        dlq_next_cursor: None,
                     })
                 });
                 Ok(AutoRagRpcResp::Status(st))

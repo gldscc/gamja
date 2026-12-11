@@ -658,6 +658,7 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
                         policy: r.policy.masked(),
                         stats: r.stats.clone(),
                         dlq_entries: r.dlq_entries.clone(),
+                        dlq_next_cursor: None,
                     })
                 })))
             }
@@ -675,21 +676,38 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(AutoRagRpcResp::Statuses(statuses))
             }
-            AutoRagRpcReq::ListDlq { policy_id } => {
+            AutoRagRpcReq::ListDlq {
+                policy_id,
+                limit,
+                after,
+            } => {
                 let g = self.records.lock().unwrap();
-                let entries = match policy_id {
-                    Some(pid) => {
-                        validate_policy_id(&pid)?;
-                        g.get(&pid)
-                            .map(|r| r.dlq_entries.clone())
-                            .unwrap_or_default()
-                    }
-                    None => g
-                        .values()
-                        .flat_map(|r| r.dlq_entries.iter().cloned())
-                        .collect(),
-                };
-                Ok(AutoRagRpcResp::Dlq(entries))
+                let limit = limit.unwrap_or(DLQ_PAGE_SIZE);
+                let mut entries: Vec<_> = g
+                    .values()
+                    .filter(|record| {
+                        policy_id
+                            .as_ref()
+                            .is_none_or(|id| *id == record.policy.policy_id)
+                    })
+                    .flat_map(|record| &record.dlq_entries)
+                    .filter(|entry| {
+                        after
+                            .as_deref()
+                            .is_none_or(|cursor| entry.cursor().as_str() > cursor)
+                    })
+                    .collect();
+                entries.sort_by_cached_key(|entry| entry.cursor());
+                let has_more = entries.len() > limit;
+                entries.truncate(limit);
+                let next_cursor = entries
+                    .last()
+                    .filter(|_| has_more)
+                    .map(|entry| entry.cursor());
+                Ok(AutoRagRpcResp::Dlq(AutoRagDlqPage {
+                    entries: entries.into_iter().cloned().collect(),
+                    next_cursor,
+                }))
             }
             AutoRagRpcReq::QueueStats => Ok(AutoRagRpcResp::QueueStats(Default::default())),
             AutoRagRpcReq::UpsertPolicy(mut next)
@@ -719,6 +737,7 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
                         policy: next,
                         stats,
                         dlq_entries,
+                        dlq_next_cursor: None,
                     },
                 );
                 Ok(AutoRagRpcResp::Unit)

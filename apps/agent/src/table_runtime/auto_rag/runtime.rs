@@ -3,7 +3,7 @@ use crate::table_runtime::embedder::HttpChunkEmbedder;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     auto_rag::{
-        AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagStats,
+        AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagStats,
         AutoRagStatusReply,
     },
     events::CloudEvent,
@@ -261,8 +261,13 @@ impl AutoRagRuntime {
         self.zero_egress_worker().stats(policy_id)
     }
 
-    pub fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
-        self.zero_egress_worker().list_dlq(policy_id)
+    pub fn list_dlq(
+        &self,
+        policy_id: Option<&str>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<AutoRagDlqPage> {
+        self.zero_egress_worker().list_dlq(policy_id, limit, after)
     }
 
     pub fn status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {

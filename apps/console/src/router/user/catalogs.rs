@@ -8,7 +8,7 @@ use super::{
         catalog_codec::{
             ReplayAutoRagDlqBody, parse_as_of_from_body, parse_as_of_from_query,
             parse_delete_policy_id, parse_delete_projection_id, parse_diff_from_query,
-            parse_dlq_get_policy_id, parse_dlq_replay_policy_id,
+            parse_dlq_get_policy_id, parse_dlq_limit, parse_dlq_replay_policy_id,
         },
         codec::{parse_json, parse_optional_json, parse_query, query_param, to_val},
     },
@@ -163,13 +163,17 @@ impl UserRouterState {
                 if p.starts_with("/console/api/user/autorag/") && p.ends_with("/dlq") =>
             {
                 let policy_id = parse_dlq_get_policy_id(p, "/console/api/user/autorag/")?;
-                let entries = self
+                let params = parse_query(query);
+                let limit = parse_dlq_limit(&params)?;
+                let after = query_param(&params, "after");
+                let page = self
                     .user_ops
-                    .user_list_autorag_dlq(auth, &policy_id)
+                    .user_list_autorag_dlq(auth, &policy_id, limit, after)
                     .await?;
                 Ok(serde_json::json!({
                     "policy_id": policy_id,
-                    "entries": entries,
+                    "entries": page.entries,
+                    "next_cursor": page.next_cursor,
                 }))
             }
             (true, false, p) if p.starts_with("/console/api/user/autorag/") => {

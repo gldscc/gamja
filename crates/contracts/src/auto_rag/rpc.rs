@@ -1,6 +1,6 @@
 //! Typed `:7000` RPC wire contract for `/v1/autorag/call` live Auto-RAG triggers and status.
 
-use super::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStatusReply};
+use super::{AutoRagDlqPage, AutoRagPolicy, AutoRagStatusReply};
 use crate::{
     events::CloudEvent,
     rpc_wire::{decode_rpc_wire, encode_rpc_wire},
@@ -41,8 +41,15 @@ pub enum AutoRagRpcReq {
     GetStatus {
         policy_id: String,
     },
+    /// Read one page in DLQ key order across the selected policy or all policies.
     ListDlq {
         policy_id: Option<String>,
+        /// Defaults to the maximum DLQ page size.
+        #[serde(default)]
+        limit: Option<usize>,
+        /// Resume strictly after the supplied continuation cursor.
+        #[serde(default)]
+        after: Option<String>,
     },
     QueueStats,
     UpsertPolicy(AutoRagPolicy),
@@ -74,7 +81,7 @@ pub enum AutoRagRpcReq {
 pub enum AutoRagRpcResp {
     Policies(Vec<AutoRagPolicy>),
     Status(Option<Box<AutoRagStatusReply>>),
-    Dlq(Vec<AutoRagDlqEntry>),
+    Dlq(AutoRagDlqPage),
     QueueStats(AutoRagQueueStats),
     ReplayReport(AutoRagDlqReplayReport),
     Drained(usize),
@@ -109,6 +116,22 @@ mod tests {
     fn autorag_rpc_wire_codec_contract() {
         let req = AutoRagRpcReq::QueueStats;
         let resp = AutoRagRpcResp::QueueStats(AutoRagQueueStats::default());
+        assert_codec_contract(&req, encode_autorag_rpc_req, decode_autorag_rpc_req);
+        assert_codec_contract(&resp, encode_autorag_rpc_resp, decode_autorag_rpc_resp);
+    }
+
+    #[test]
+    fn autorag_dlq_page_codec_contract() {
+        let cursor = "policy-1/entry-1".to_owned();
+        let req = AutoRagRpcReq::ListDlq {
+            policy_id: Some("policy-1".to_owned()),
+            limit: Some(2),
+            after: Some(cursor.clone()),
+        };
+        let resp = AutoRagRpcResp::Dlq(AutoRagDlqPage {
+            entries: Vec::new(),
+            next_cursor: Some(cursor),
+        });
         assert_codec_contract(&req, encode_autorag_rpc_req, decode_autorag_rpc_req);
         assert_codec_contract(&resp, encode_autorag_rpc_resp, decode_autorag_rpc_resp);
     }

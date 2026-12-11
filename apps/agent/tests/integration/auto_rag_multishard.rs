@@ -6,7 +6,7 @@
 
 use contracts::{
     auto_rag::{
-        CreateAutoRagPolicyReq,
+        CreateAutoRagPolicyReq, DLQ_PAGE_SIZE,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
     events::{CloudEvent, EventSeverity},
@@ -185,8 +185,10 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
 
         let dlq = match rag_rpc.handle(AutoRagRpcReq::ListDlq {
             policy_id: Some("pol-precreate".into()),
+            limit: None,
+            after: None,
         })? {
-            AutoRagRpcResp::Dlq(entries) => entries,
+            AutoRagRpcResp::Dlq(page) => page.entries,
             other => panic!("unexpected dlq resp: {other:?}"),
         };
         assert!(
@@ -548,7 +550,11 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
         );
         assert_retryable_unavailable(
             rag_rpc
-                .handle(AutoRagRpcReq::ListDlq { policy_id: None })
+                .handle(AutoRagRpcReq::ListDlq {
+                    policy_id: None,
+                    limit: None,
+                    after: None,
+                })
                 .unwrap_err(),
             "ListDlq",
         );
@@ -627,7 +633,10 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
                 "sibling shard must contain 0 Auto-RAG policies while primary is fenced"
             );
             assert!(
-                rt.auto_rag().list_dlq(None)?.is_empty(),
+                rt.auto_rag()
+                    .list_dlq(None, DLQ_PAGE_SIZE, None)?
+                    .entries
+                    .is_empty(),
                 "sibling shard must contain 0 Auto-RAG DLQ entries while primary is fenced"
             );
             let sib_qs = rt.auto_rag().queue_stats();
@@ -749,7 +758,10 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
                     "sibling shard must have 0 Auto-RAG policies after recovery"
                 );
                 assert!(
-                    rt.auto_rag().list_dlq(None)?.is_empty(),
+                    rt.auto_rag()
+                        .list_dlq(None, DLQ_PAGE_SIZE, None)?
+                        .entries
+                        .is_empty(),
                     "sibling shard must have 0 Auto-RAG DLQ entries after recovery"
                 );
                 let sib_qs = rt.auto_rag().queue_stats();

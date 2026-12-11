@@ -66,6 +66,24 @@ pub struct AutoRagDlqEntry {
     pub failed_at_ms: u64,
 }
 
+/// Maximum number of summaries in an Auto-RAG DLQ page.
+pub const DLQ_PAGE_SIZE: usize = 64;
+
+impl AutoRagDlqEntry {
+    /// Position in the DLQ key order used to resume a listing.
+    pub fn cursor(&self) -> String {
+        format!("{}/{}", self.policy_id, self.entry_id)
+    }
+}
+
+/// One page of DLQ summaries in key order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRagDlqPage {
+    pub entries: Vec<AutoRagDlqEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 /// Combined policy, stats, and pending DLQ entries returned by Auto-RAG status queries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +92,8 @@ pub struct AutoRagStatusReply {
     pub stats: AutoRagStats,
     #[serde(default)]
     pub dlq_entries: Vec<AutoRagDlqEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlq_next_cursor: Option<String>,
 }
 
 /// Object mutation kind consumed by the async Auto-RAG outbox worker.

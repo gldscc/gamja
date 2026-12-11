@@ -2,7 +2,7 @@ use super::{AutoRagObjectReader, AutoRagRuntime};
 use crate::table_runtime::{TableRuntime, TableRuntimeConfig};
 use contracts::{
     SecretString,
-    auto_rag::{AutoRagPolicy, CreateAutoRagPolicyReq, EmbedEndpointConfig},
+    auto_rag::{AutoRagPolicy, CreateAutoRagPolicyReq, DLQ_PAGE_SIZE, EmbedEndpointConfig},
     events::{CloudEvent, EventSeverity},
     replication::ReplicaGroupId,
     storage::KvDurabilityPort,
@@ -407,7 +407,7 @@ fn batch_retries_accepted_events_after_policy_read_backpressure() -> Result<()> 
     for key in keys {
         assert!(!query_chunks(&tr, table_id, "kb", key)?.is_empty());
     }
-    assert!(rag.list_dlq(None)?.is_empty());
+    assert!(rag.list_dlq(None, DLQ_PAGE_SIZE, None)?.entries.is_empty());
     let finished = rag.queue_stats();
     assert_eq!(finished.queue_len, 0);
     assert_eq!(finished.enqueued_total, 3);
@@ -483,7 +483,7 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
     assert_eq!(rag.queue_stats().queue_len, 0);
     assert_eq!(rag.queue_stats().failed_events_total, 1);
 
-    let dlq = rag.list_dlq(None)?;
+    let dlq = rag.list_dlq(None, DLQ_PAGE_SIZE, None)?.entries;
     assert_eq!(dlq.len(), 1);
     assert_eq!(dlq[0].policy_id, dense_policy.policy_id);
     assert_eq!(dlq[0].bucket, "kb");
@@ -499,7 +499,7 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
     let rag_reopened = tr_reopened.auto_rag();
     rag_reopened.attach_tokio_handle(rt.handle().clone());
 
-    let dlq_after_reopen = rag_reopened.list_dlq(None)?;
+    let dlq_after_reopen = rag_reopened.list_dlq(None, DLQ_PAGE_SIZE, None)?.entries;
     assert_eq!(dlq_after_reopen.len(), 1);
     assert_eq!(dlq_after_reopen[0].entry_id, dlq[0].entry_id);
     assert_eq!(dlq_after_reopen[0].bucket, "kb");
@@ -513,7 +513,12 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
     assert_eq!(report.attempted, 1);
     assert_eq!(report.recovered, 1);
     assert_eq!(report.still_failing, 0);
-    assert!(rag_reopened.list_dlq(None)?.is_empty());
+    assert!(
+        rag_reopened
+            .list_dlq(None, DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
     assert_eq!(rag_reopened.stats(&dense_policy.policy_id)?.dlq_count, 0);
     assert_eq!(
         rag_reopened.stats(&dense_policy.policy_id)?.indexed_objects,
@@ -566,10 +571,10 @@ fn batch_retains_head_until_dlq_commit_succeeds() -> Result<()> {
     assert!(matches!(rag.step_once(2), Err(model::Error::Io(_))));
     assert_eq!(rag.queue_stats().queue_len, 2);
     assert_eq!(rag.queue_stats().processed_events_total, 0);
-    assert!(rag.list_dlq(None)?.is_empty());
+    assert!(rag.list_dlq(None, DLQ_PAGE_SIZE, None)?.entries.is_empty());
 
     assert_eq!(rag.step_once(1)?, 1);
-    let entries = rag.list_dlq(None)?;
+    let entries = rag.list_dlq(None, DLQ_PAGE_SIZE, None)?.entries;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].object_key, "docs/missing.md");
     assert_eq!(rag.queue_stats().queue_len, 1);
@@ -956,7 +961,11 @@ fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egr
 
     assert!(query_chunks(&tr, tid_del, "kb", "docs/fetch-race.md")?.is_empty());
     assert!(rag.get_policy("pol-3-to-del")?.is_none());
-    assert!(rag.list_dlq(Some("pol-3-to-del"))?.is_empty());
+    assert!(
+        rag.list_dlq(Some("pol-3-to-del"), DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -1217,7 +1226,11 @@ fn policy_deleted_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
     assert_eq!(items_a[0].get("emb"), Some(&AttributeValue::V(vec_first)));
     assert!(query_chunks(&tr, tid_c, "kb", "docs/mid-loop-del.md")?.is_empty());
     assert!(rag.get_policy("pol-c-to-del")?.is_none());
-    assert!(rag.list_dlq(Some("pol-c-to-del"))?.is_empty());
+    assert!(
+        rag.list_dlq(Some("pol-c-to-del"), DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -1272,6 +1285,10 @@ fn revision_fence_blocks_superseded_embedder_before_egress() -> Result<()> {
         srv.recorded().is_empty(),
         "fenced embedder must abort before any outbound HTTP call"
     );
-    assert!(rag.list_dlq(Some("pol-fenced"))?.is_empty());
+    assert!(
+        rag.list_dlq(Some("pol-fenced"), DLQ_PAGE_SIZE, None)?
+            .entries
+            .is_empty()
+    );
     Ok(())
 }

@@ -9,19 +9,19 @@ use crate::{
 use contracts::{
     auto_rag::{
         AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
-        AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, DocChunkIndexRecord,
+        AutoRagDlqEntry, AutoRagDlqPage, AutoRagPolicy, AutoRagStats, DLQ_PAGE_SIZE,
+        DocChunkIndexRecord,
         codec::{
             AutoRagDlqRecord, decode_chunk_index, decode_dlq_record, decode_policy, decode_stats,
             encode_chunk_index_with_prefix, encode_dlq_record_with_prefix, encode_policy,
             encode_stats, project_dlq_record_entry,
         },
+        validate_policy_id,
     },
     slab::SlabPort,
 };
 use model::{Error, Result};
 use volume::{Snapshot, tree::MAX_VALUE_BYTES};
-
-pub(crate) const DLQ_PAGE_SIZE: usize = 64;
 
 fn build_prefixed_key(prefix: &[u8], a: &[u8], b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(prefix.len() + a.len() + 1 + b.len());
@@ -103,21 +103,50 @@ pub(crate) fn next_dlq_policy(
         .transpose()
 }
 
-pub(crate) fn list_dlq_entries(
+pub(crate) fn list_dlq_page(
     snap: &Snapshot,
     slab: &dyn SlabPort,
     policy_id: Option<&str>,
-) -> Result<Vec<AutoRagDlqEntry>> {
-    let mut entries = Vec::new();
-    snap.scan_prefix_iter(&dlq_prefix(policy_id), DLQ_PAGE_SIZE)
-        .visit(|key, raw| {
-            let (bytes, complete) = decode_tagged_payload_prefix(slab, raw)?;
-            let entry = project_dlq_record_entry(&bytes, complete)?;
-            validate_dlq_entry_key(key, &entry)?;
-            entries.push(entry);
-            Ok(())
-        })?;
-    Ok(entries)
+    limit: usize,
+    after: Option<&str>,
+) -> Result<AutoRagDlqPage> {
+    if !(1..=DLQ_PAGE_SIZE).contains(&limit) {
+        return Err(Error::InvalidArgument(
+            format!("Auto-RAG DLQ limit must be in 1..={DLQ_PAGE_SIZE}").into(),
+        ));
+    }
+    let after_key = after
+        .map(|cursor| {
+            let (policy, entry) = cursor
+                .split_once('/')
+                .ok_or_else(|| Error::InvalidArgument("invalid Auto-RAG DLQ cursor".into()))?;
+            validate_policy_id(policy)?;
+            validate_policy_id(entry)?;
+            if policy_id.is_some_and(|id| id != policy) {
+                return Err(Error::InvalidArgument(
+                    "Auto-RAG DLQ cursor does not match policy".into(),
+                ));
+            }
+            Ok(dlq_key(policy, entry))
+        })
+        .transpose()?;
+    let page = snap.scan_prefix(&dlq_prefix(policy_id), after_key.as_deref(), limit)?;
+    let mut entries = Vec::with_capacity(page.entries.len());
+    for (key, raw) in &page.entries {
+        let (bytes, complete) = decode_tagged_payload_prefix(slab, raw)?;
+        let entry = project_dlq_record_entry(&bytes, complete)?;
+        validate_dlq_entry_key(key, &entry)?;
+        entries.push(entry);
+    }
+    let next_cursor = page
+        .next_cursor
+        .as_ref()
+        .and_then(|_| entries.last())
+        .map(AutoRagDlqEntry::cursor);
+    Ok(AutoRagDlqPage {
+        entries,
+        next_cursor,
+    })
 }
 
 fn check_inline_bound(bytes: Vec<u8>) -> Result<Vec<u8>> {
@@ -359,17 +388,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dlq_status_projects_one_extent_and_replay_reads_only_selected_records() -> Result<()> {
-        let (_dir, store, slab, _) = fixture("dlq-projection.img")?;
-        let counted = Arc::new(CountedSlab {
-            inner: slab.clone(),
-            reads: AtomicUsize::new(0),
-            bytes: AtomicUsize::new(0),
-            failed_read: parking_lot::Mutex::new(None),
-        });
-        let engine = TableEngine::new(store.clone(), counted.clone());
-        let worker = AutoRagWorker::zero_egress(engine.clone());
+    fn install_dlq_policy(worker: &AutoRagWorker) -> Result<()> {
         let policy = CreateAutoRagPolicyReq {
             policy_id: "policy".into(),
             source_bucket: "bucket".into(),
@@ -385,7 +404,21 @@ mod tests {
             enabled: true,
         }
         .into_policy(1)?;
-        worker.upsert_policy(&policy)?;
+        worker.upsert_policy(&policy)
+    }
+
+    #[test]
+    fn dlq_status_projects_one_extent_and_replay_reads_only_selected_records() -> Result<()> {
+        let (_dir, store, slab, _) = fixture("dlq-projection.img")?;
+        let counted = Arc::new(CountedSlab {
+            inner: slab.clone(),
+            reads: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            failed_read: parking_lot::Mutex::new(None),
+        });
+        let engine = TableEngine::new(store.clone(), counted.clone());
+        let worker = AutoRagWorker::zero_egress(engine.clone());
+        install_dlq_policy(&worker)?;
 
         let mut keys_and_ptrs = Vec::new();
         let mut summaries = Vec::new();
@@ -433,7 +466,12 @@ mod tests {
             Err(Error::Corruption(_))
         ));
         assert!(store.snapshot()?.get(blocked_key)?.is_some());
-        assert_eq!(worker.list_dlq(Some("policy"))?, &summaries[..1]);
+        assert_eq!(
+            worker
+                .list_dlq(Some("policy"), DLQ_PAGE_SIZE, None)?
+                .entries,
+            &summaries[..1]
+        );
         worker.delete_policy("policy")?;
         assert!(store.snapshot()?.get(blocked_key)?.is_none());
         assert_released(slab.as_ref(), blocked_ptrs);
@@ -443,30 +481,72 @@ mod tests {
     }
 
     #[test]
-    fn dlq_listing_spans_pages_and_policy_cursor_skips_only_the_previous_prefix() -> Result<()> {
+    fn dlq_status_and_listing_read_only_the_requested_page() -> Result<()> {
         let (_dir, store, slab, engine) = fixture("dlq-pages.img")?;
-        let mut record = dlq_record_at_size(512, 10)?;
+        let counted = Arc::new(CountedSlab {
+            inner: slab,
+            reads: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            failed_read: parking_lot::Mutex::new(None),
+        });
+        let worker = AutoRagWorker::zero_egress(TableEngine::new(store.clone(), counted.clone()));
+        install_dlq_policy(&worker)?;
+        let mut inline = dlq_record_at_size(512, 10)?;
+        let mut spilled = dlq_record_at_size(256 * 1024 + 1, 10)?;
         let mut expected = Vec::new();
         for policy in ["policy-x", "policy", "policy0"] {
-            record.entry.policy_id = policy.into();
             let count = if policy == "policy" {
                 DLQ_PAGE_SIZE + 1
             } else {
                 1
             };
             for i in 0..count {
+                // Place spilled records on both sides of the page boundary.
+                let record = if i == 0 || i + 2 >= count {
+                    &mut spilled
+                } else {
+                    &mut inline
+                };
+                record.entry.policy_id = policy.into();
                 record.entry.entry_id = format!("failure-{i:03}");
                 let key = dlq_key(policy, &record.entry.entry_id);
-                write_record(&engine, &key, encode_tagged_dlq(&record)?)?;
+                write_record(&engine, &key, encode_tagged_dlq(record)?)?;
                 expected.push(record.entry.clone());
             }
         }
+
+        let status = worker.status("policy")?;
+        assert_eq!(status.dlq_entries, expected[1..=DLQ_PAGE_SIZE]);
+        assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 2);
+        let cursor = status
+            .dlq_next_cursor
+            .as_deref()
+            .expect("status continuation");
+        let tail = worker.list_dlq(Some("policy"), 1, Some(cursor))?;
+        assert_eq!(tail.entries, expected[DLQ_PAGE_SIZE + 1..DLQ_PAGE_SIZE + 2]);
+        assert_eq!(tail.next_cursor, None);
+        assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 1);
+
+        let first = worker.list_dlq(None, DLQ_PAGE_SIZE, None)?;
+        assert_eq!(first.entries, expected[..DLQ_PAGE_SIZE]);
+        assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 2);
+        let cursor = first.next_cursor.as_deref().expect("listing continuation");
+        let second = worker.list_dlq(None, DLQ_PAGE_SIZE, Some(cursor))?;
+        assert_eq!(second.entries, expected[DLQ_PAGE_SIZE..]);
+        assert_eq!(second.next_cursor, None);
+        assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 3);
+
+        assert!(matches!(
+            worker.list_dlq(Some("policy0"), 1, Some(cursor)),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            worker.list_dlq(None, DLQ_PAGE_SIZE + 1, None),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(counted.reads.load(Ordering::Relaxed), 0);
+
         let snap = store.snapshot()?;
-        assert_eq!(list_dlq_entries(&snap, slab.as_ref(), None)?, expected);
-        assert_eq!(
-            list_dlq_entries(&snap, slab.as_ref(), Some("policy"))?,
-            &expected[1..=DLQ_PAGE_SIZE + 1]
-        );
         assert_eq!(next_dlq_policy(&snap, None)?.as_deref(), Some("policy-x"));
         assert_eq!(
             next_dlq_policy(&snap, Some("policy-x"))?.as_deref(),

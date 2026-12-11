@@ -9,11 +9,10 @@ use crate::{
             IndexObjectRequest, NoopEmbedder, PolicyRevisionSuperseded,
         },
         store::{
-            DLQ_PAGE_SIZE, dlq_identity, dlq_key, dlq_policy_prefix, dlq_prefix,
-            encode_policy_inline, encode_stats_inline, encode_tagged_dlq, encode_tagged_index,
-            idx_key, idx_policy_prefix, list_dlq_entries, load_idx_snap, load_policy_snap,
-            load_stats_snap, next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key,
-            validate_dlq_entry_key,
+            dlq_identity, dlq_key, dlq_policy_prefix, dlq_prefix, encode_policy_inline,
+            encode_stats_inline, encode_tagged_dlq, encode_tagged_index, idx_key,
+            idx_policy_prefix, list_dlq_page, load_idx_snap, load_policy_snap, load_stats_snap,
+            next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key, validate_dlq_entry_key,
         },
     },
     engine::{
@@ -23,8 +22,8 @@ use crate::{
     },
 };
 use contracts::auto_rag::{
-    AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
-    AutoRagStats, AutoRagStatusReply, DocChunkIndexRecord,
+    AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent,
+    AutoRagPolicy, AutoRagStats, AutoRagStatusReply, DLQ_PAGE_SIZE, DocChunkIndexRecord,
     codec::{AutoRagDlqRecord, bound_dlq_error, decode_policy},
 };
 #[cfg(test)]
@@ -197,10 +196,21 @@ impl AutoRagWorker {
         load_stats_snap(&snap, policy_id)
     }
 
-    /// List pending [`AutoRagDlqEntry`] items under `\x82rag_dlq/`.
-    pub fn list_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
+    /// List one page of pending DLQ summaries in key order.
+    pub fn list_dlq(
+        &self,
+        policy_id: Option<&str>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<AutoRagDlqPage> {
         let snap = self.engine.store().snapshot()?;
-        list_dlq_entries(&snap, self.engine.slab_port().as_ref(), policy_id)
+        list_dlq_page(
+            &snap,
+            self.engine.slab_port().as_ref(),
+            policy_id,
+            limit,
+            after,
+        )
     }
 
     /// Find the next policy with pending DLQ entries in key order.
@@ -208,15 +218,16 @@ impl AutoRagWorker {
         next_dlq_policy(&self.engine.store().snapshot()?, after_policy)
     }
 
-    /// Fetch masked policy, cumulative stats, and pending DLQ entries for `policy_id`.
+    /// Fetch masked policy, cumulative stats, and the first page of pending DLQ entries.
     pub fn status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
         let policy = self.get_policy(policy_id)?.ok_or(Error::NotFound)?;
         let stats = self.stats(policy_id)?;
-        let dlq_entries = self.list_dlq(Some(policy_id))?;
+        let page = self.list_dlq(Some(policy_id), DLQ_PAGE_SIZE, None)?;
         Ok(AutoRagStatusReply {
             policy: policy.masked(),
             stats,
-            dlq_entries,
+            dlq_entries: page.entries,
+            dlq_next_cursor: page.next_cursor,
         })
     }
 
