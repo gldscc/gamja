@@ -252,7 +252,7 @@ mod tests {
             ListQueuesReq, PurgeQueueReq, ReceiveMessageReq, RemovePermissionReq,
             SYSTEM_QUEUE_NAMESPACE, SendMessageBatchReq, SendMessageReq, SetQueueAttributesReq,
             StartMessageMoveTaskReq, TagQueueReq, UntagQueueReq, decode_rpc_response,
-            encode_rpc_request, format_queue_arn,
+            encode_rpc_request, queue_aws_arn, queue_gamja_arn,
         },
     };
     use model::{Error, cdc::Sketch};
@@ -422,8 +422,8 @@ mod tests {
         ));
 
         // 2. Out-of-scope namespaces, prefixes, redrive associations, and non-required ops fail closed.
-        let tenant_arn = format_queue_arn("us-east-1", "root", "tenant-dlq");
-        let sys_arn = format_queue_arn(
+        let tenant_arn = queue_gamja_arn("us-east-1", "root", "tenant-dlq");
+        let sys_arn = queue_gamja_arn(
             "us-east-1",
             SYSTEM_QUEUE_NAMESPACE,
             FUNCTION_ASYNC_QUEUE_NAME,
@@ -549,13 +549,13 @@ mod tests {
     async fn tenant_gateways_cannot_touch_internal_system_queues_across_all_ops() {
         let (_dir, engine, handler) = open_test_engine();
         let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{FUNCTION_ASYNC_QUEUE_NAME}");
-        let sys_arn = format_queue_arn(
+        let sys_arn = queue_gamja_arn(
             "us-east-1",
             SYSTEM_QUEUE_NAMESPACE,
             FUNCTION_ASYNC_QUEUE_NAME,
         );
         let tenant_url = "/root/orders".to_owned();
-        let tenant_arn = format_queue_arn("us-east-1", "root", "orders");
+        let tenant_arn = queue_gamja_arn("us-east-1", "root", "orders");
 
         // Provision the internal queue and a tenant queue.
         call_rpc(
@@ -735,7 +735,7 @@ mod tests {
         let (_dir, engine, handler) = open_test_engine();
         let sys_url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{FUNCTION_ASYNC_QUEUE_NAME}");
         let dlq_url = "/root/tenant-dlq".to_owned();
-        let dlq_arn = format_queue_arn("us-east-1", "root", "tenant-dlq");
+        let dlq_arn = queue_gamja_arn("us-east-1", "root", "tenant-dlq");
 
         // Provision a tenant DLQ and a system queue whose RedrivePolicy targets that DLQ (via Controller).
         call_rpc(
@@ -826,8 +826,9 @@ mod tests {
                 .attributes
                 .get("DeadLetterSourceArn")
                 .map(String::as_str),
+            // `DeadLetterSourceArn` is an AWS SQS wire attribute.
             Some(
-                format_queue_arn(
+                queue_aws_arn(
                     "us-east-1",
                     SYSTEM_QUEUE_NAMESPACE,
                     FUNCTION_ASYNC_QUEUE_NAME

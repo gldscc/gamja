@@ -9,6 +9,7 @@ use crate::{
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
+use contracts::authz::Arn;
 use contracts::auto_rag::{
     AutoRagDlqEntry, AutoRagStatusReply, CreateAutoRagPolicyReq, validate_policy_id,
 };
@@ -36,13 +37,14 @@ impl UserOpsService {
         self.require_authz(
             auth,
             "s3:ListBucket",
-            &format!("arn:aws:s3:::{source_bucket}"),
+            &Arn::s3_bucket(source_bucket).to_gamja_arn(),
             "Auto-RAG source bucket access denied by IAM policy",
         )
         .await?;
 
         let trimmed_prefix = prefix_filter.trim_start_matches('/');
-        let obj_resource = format!("arn:aws:s3:::{source_bucket}/{trimmed_prefix}*");
+        let obj_resource =
+            Arn::s3_object(source_bucket, &format!("{trimmed_prefix}*")).to_gamja_arn();
         self.require_authz(
             auth,
             contracts::iam_actions::s3::GET_OBJECT,

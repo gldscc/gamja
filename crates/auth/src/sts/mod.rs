@@ -2,7 +2,9 @@
 
 pub mod assume;
 mod cache;
+mod role_identity;
 mod service_rpc;
+pub(crate) use role_identity::migrate_persisted_sts_roles;
 mod token;
 pub(crate) mod trust;
 pub mod user;
@@ -153,7 +155,8 @@ fn resolve_stored_sts_session<B: AsRef<[u8]>>(
     let Some(raw) = lookup(key)? else {
         return Ok(None);
     };
-    let issued: Issued = records::decode(raw.as_ref())?;
+    let mut issued: Issued = records::decode(raw.as_ref())?;
+    issued.normalize_loaded_role()?;
     drop(raw);
     issued
         .identity
@@ -181,9 +184,6 @@ fn resolve_stored_sts_session<B: AsRef<[u8]>>(
                 .map_err(|_| Error::Corruption("invalid stored STS session policy".into()))?;
         }
         return Ok(Some(StoredStsResolution::Inline(issued)));
-    }
-    if contracts::authz::canonical_role_key(&issued.role_arn).is_err() {
-        return Err(Error::Unauthorized);
     }
     if let Some(sp_json) = issued.session_policy_json.as_deref() {
         compile_policy(sp_json, PolicyKind::Session)
@@ -361,6 +361,8 @@ impl Authority {
         self.persist_issued_credentials(Issued {
             identity,
             role_arn: validated.role_arn.to_owned(),
+            wire_role: None,
+            principal_id: None,
             session_name: validated.role_session_name.to_owned(),
             expires,
             revoked: false,
@@ -420,11 +422,14 @@ impl Authority {
             Some(role) => trust::build_sts_authz_principal(access, &issued, role, true)?,
             None => build_inline_sts_principal(access, &issued)?,
         };
-        let account_id = assume::parse_role_account_and_name(&issued.role_arn)
-            .0
-            .unwrap_or(DEFAULT_ACCOUNT_ID)
-            .to_owned();
-        let principal = issued.identity.principal(&issued.role_arn);
+        let caller_arn = issued.wire_caller_arn()?;
+        let account_id = issued
+            .wire_role
+            .as_ref()
+            .ok_or_else(|| Error::Corruption("missing STS wire identity".into()))?
+            .account
+            .clone();
+        let principal = issued.principal()?.to_owned();
         let user_id = format!("{access}:{}", issued.session_name);
         let cached = Arc::new(CachedSigningSession {
             secret_key: contracts::SecretString::new(self.secret(access)),
@@ -438,6 +443,7 @@ impl Authority {
                 authz_principal: Some(authz_principal),
                 chain_depth: issued.chain_depth,
                 role_arn: issued.role_arn,
+                caller_arn: Some(caller_arn),
                 account_id,
                 user_id,
                 session_name: Some(issued.session_name),
@@ -494,12 +500,17 @@ impl Authority {
             return Ok(self.signing_session(access).await?.map(|s| s.credential));
         }
         let _permit = self.enter()?;
-        Ok(self.issued(access).await?.map(|issued| SigningCredential {
-            secret_key: contracts::SecretString::new(self.secret(access)),
-            session_token: Some(self.token(access)),
-            expires_at: Some(issued.expires),
-            principal: issued.identity.principal(&issued.role_arn),
-        }))
+        self.issued(access)
+            .await?
+            .map(|issued| {
+                Ok(SigningCredential {
+                    secret_key: contracts::SecretString::new(self.secret(access)),
+                    session_token: Some(self.token(access)),
+                    expires_at: Some(issued.expires),
+                    principal: issued.principal()?.to_owned(),
+                })
+            })
+            .transpose()
     }
 
     pub async fn authorize(
@@ -534,7 +545,7 @@ impl Authority {
         if !self.verify_signature("sts-token", access.as_bytes(), &tag) {
             return Ok(false);
         }
-        let principal = issued.identity.principal(&issued.role_arn);
+        let principal = issued.principal()?.to_owned();
         if (self.quarantine.is_quarantined(&principal)
             || self.quarantine.is_quarantined(&issued.identity.subject))
             && (!contracts::iam_actions::is_read_only_s3_action(action)
@@ -583,6 +594,7 @@ impl Authority {
             .json::<Issued>(key.clone())
             .await?
             .ok_or(Error::NotFound)?;
+        issued.normalize_loaded_role()?;
         issued.revoked = true;
         self.apply(vec![crate::table_store::AuthRecordMutation::put(
             key,
@@ -668,6 +680,8 @@ mod tests {
                 ..Default::default()
             },
             role_arn: ROLE.into(),
+            wire_role: None,
+            principal_id: None,
             session_name: "sess-1".into(),
             expires,
             revoked: false,
@@ -819,6 +833,8 @@ mod tests {
                 ..Default::default()
             },
             role_arn: ROLE.into(),
+            wire_role: None,
+            principal_id: None,
             session_name: "sess-large".into(),
             expires: crate::now()? + 600,
             revoked: false,
@@ -886,6 +902,8 @@ mod tests {
                 ..Default::default()
             },
             role_arn: ROLE.into(),
+            wire_role: None,
+            principal_id: None,
             session_name: "sess-inline".into(),
             expires: crate::now()? + 600,
             revoked: false,

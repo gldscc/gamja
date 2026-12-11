@@ -1,16 +1,13 @@
 //! Console-authenticated User Space STS credential issuance under `Authority`.
 
-use super::{
-    DEFAULT_ACCOUNT_ID, Issued, TemporaryCredentials, assume::build_assumed_role_arn,
-    validate_session_name,
-};
+use super::{Issued, TemporaryCredentials, assume::build_assumed_role_arn, validate_session_name};
 use crate::{
     Authority,
     identity::{Identity, IdentityProvider},
     session::Principal,
 };
 use contracts::{
-    authz::{PolicyKind, compile_policy},
+    authz::{Arn, PolicyKind, compile_policy},
     iam_actions::{dynamodb as ddb_actions, gamjavector as vec_actions, s3 as s3_actions},
 };
 use model::{Error, Result};
@@ -73,10 +70,7 @@ impl UserStsScope {
     }
 
     pub(crate) fn role_arn(self) -> String {
-        format!(
-            "arn:aws:iam::{DEFAULT_ACCOUNT_ID}:role/gamja-user-{}",
-            self.as_str()
-        )
+        Arn::iam_role("root", &format!("gamja-user-{}", self.as_str())).to_gamja_arn()
     }
 
     /// Multi-service IAM policy JSON (`PolicyScope::MultiService`) enforcing this scope.
@@ -187,6 +181,8 @@ impl Authority {
             .persist_issued_credentials(Issued {
                 identity,
                 role_arn: role_arn.clone(),
+                wire_role: None,
+                principal_id: None,
                 session_name: session_name.clone(),
                 expires,
                 revoked: false,

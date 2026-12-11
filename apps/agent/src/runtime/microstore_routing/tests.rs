@@ -1386,7 +1386,9 @@ fn microstore_router_migrates_legacy_sqs_platform_tables_across_four_shards() ->
     table_router.create_table_with_id(&legacy_queues)?;
     table_router.create_table_with_id(&legacy_move_tasks)?;
 
+    // Seed the AWS-form partition key as persisted before the ARN hard cut.
     let dlq_arn = "arn:aws:sqs:us-east-1:root:multi-dlq";
+    let dlq_wire_arn = "arn:aws:sqs:us-east-1:000000000000:multi-dlq";
     let q_url = "http://sqs.local/000000000000/multi-dlq";
     table_router.put_item(&PutItemReq {
         table_id: TableId(2),
@@ -1460,12 +1462,13 @@ fn microstore_router_migrates_legacy_sqs_platform_tables_across_four_shards() ->
 
         let moves = engine
             .list_message_move_tasks(&ListMessageMoveTasksReq {
-                source_arn: dlq_arn.into(),
+                source_arn: dlq_wire_arn.into(),
                 max_results: Some(10),
             })
             .await
             .unwrap();
         assert_eq!(moves.results.len(), 1);
+        assert_eq!(moves.results[0].source_arn, dlq_wire_arn);
         assert_eq!(moves.results[0].approximate_number_of_messages_moved, 9);
         assert_eq!(moves.results[0].task_handle.as_deref(), Some("mt-shard"));
 

@@ -265,14 +265,7 @@ impl Authority {
                 )
             })
             .await?;
-        let aws_ns = if item.namespace == "root" {
-            contracts::authz::AWS_ROOT_ACCOUNT_ALIAS
-        } else {
-            item.namespace.as_str()
-        };
         self.sts_cache.invalidate_role(&item.arn());
-        self.sts_cache
-            .invalidate_role(&format!("arn:aws:iam::{aws_ns}:role/{}", item.name));
         wire::json(&MutateReply { item, epoch, lint })
     }
 

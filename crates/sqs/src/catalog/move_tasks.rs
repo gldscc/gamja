@@ -5,8 +5,11 @@ use super::{
     record::{attr_str, move_task_from_item},
 };
 use contracts::{
-    sqs::{MessageMoveTaskInfo, SqsError, SqsResult},
-    table::{AttributeValue, KeyCondition, PutItemReq, QueryReq, ReturnValues},
+    sqs::{MessageMoveTaskInfo, SqsError, SqsResult, canonical_queue_arn},
+    table::{
+        AttributeValue, KeyCondition, PutItemReq, QueryReq, ReturnValues,
+        platform_specs::SQS_MOVE_HANDLE_INDEX,
+    },
 };
 use std::collections::BTreeMap;
 
@@ -17,7 +20,7 @@ impl SqsCatalog {
         let mut item = BTreeMap::new();
         item.insert(
             "source_arn".into(),
-            AttributeValue::S(info.source_arn.clone()),
+            AttributeValue::S(canonical_queue_arn(&info.source_arn)?),
         );
         item.insert(
             "task_handle".into(),
@@ -26,7 +29,10 @@ impl SqsCatalog {
         item.insert("task_id".into(), AttributeValue::S(task_id.to_owned()));
         item.insert("status".into(), AttributeValue::S(info.status.clone()));
         if let Some(ref d) = info.destination_arn {
-            item.insert("destination_arn".into(), AttributeValue::S(d.clone()));
+            item.insert(
+                "destination_arn".into(),
+                AttributeValue::S(canonical_queue_arn(d)?),
+            );
         }
         if let Some(m) = info.max_number_of_messages_per_second {
             item.insert("max_per_sec".into(), AttributeValue::N(m.to_string()));
@@ -65,7 +71,7 @@ impl SqsCatalog {
             .table
             .query(&QueryReq {
                 table_id: tables.move_tasks_id,
-                index_name: Some("by_handle".to_owned()),
+                index_name: Some(SQS_MOVE_HANDLE_INDEX.to_owned()),
                 key_condition: KeyCondition {
                     expression: "task_handle = :h".to_owned(),
                     expr_attr_names: BTreeMap::new(),

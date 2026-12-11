@@ -198,14 +198,15 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: ExecuteStatementRequest = parse_json(body)?;
-        let cluster = parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
+        let (cluster, resource_arn) =
+            parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
         let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
         let id = self
             .verifier
             .verify_and_authorize(
                 sig_req,
                 iam::EXECUTE_STATEMENT,
-                &req.resource_arn,
+                &resource_arn,
                 Some(secret_arn),
                 transport,
             )
@@ -315,14 +316,15 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: BatchExecuteStatementRequest = parse_json(body)?;
-        let cluster = parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
+        let (cluster, resource_arn) =
+            parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
         let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
         let id = self
             .verifier
             .verify_and_authorize(
                 sig_req,
                 iam::BATCH_EXECUTE_STATEMENT,
-                &req.resource_arn,
+                &resource_arn,
                 Some(secret_arn),
                 transport,
             )
@@ -389,14 +391,15 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: BeginTransactionRequest = parse_json(body)?;
-        let cluster = parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
+        let (cluster, resource_arn) =
+            parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
         let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
         let id = self
             .verifier
             .verify_and_authorize(
                 sig_req,
                 iam::BEGIN_TRANSACTION,
-                &req.resource_arn,
+                &resource_arn,
                 Some(secret_arn),
                 transport,
             )
@@ -443,7 +446,8 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: CommitTransactionRequest = parse_json(body)?;
-        let cluster = parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
+        let (cluster, resource_arn) =
+            parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
         let secret_arn = req
             .secret_arn
             .as_deref()
@@ -455,7 +459,7 @@ impl RdsDataApiApp {
             .verify_and_authorize(
                 sig_req,
                 iam::COMMIT_TRANSACTION,
-                &req.resource_arn,
+                &resource_arn,
                 secret_arn,
                 transport,
             )
@@ -487,7 +491,8 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: RollbackTransactionRequest = parse_json(body)?;
-        let cluster = parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
+        let (cluster, resource_arn) =
+            parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
         let secret_arn = req
             .secret_arn
             .as_deref()
@@ -499,7 +504,7 @@ impl RdsDataApiApp {
             .verify_and_authorize(
                 sig_req,
                 iam::ROLLBACK_TRANSACTION,
-                &req.resource_arn,
+                &resource_arn,
                 secret_arn,
                 transport,
             )
@@ -525,15 +530,17 @@ impl RdsDataApiApp {
     }
 }
 
+/// Resolve the target cluster and the canonical `arn:gamja:rdb:` Authorizer resource from a
+/// client `resourceArn` written in either the `arn:aws:rds:` or `arn:gamja:rdb:` spelling.
 fn parse_cluster_from_arn(
     resource_arn: &str,
     default_cluster: &str,
-) -> std::result::Result<String, DataApiError> {
+) -> std::result::Result<(String, String), DataApiError> {
     let arn = parse_arn(resource_arn)
         .map_err(|e| DataApiError::bad_request(format!("invalid resourceArn: {e}")))?;
-    if arn.service != "rds" {
+    if arn.canonical_service() != "rdb" {
         return Err(DataApiError::bad_request(
-            "resourceArn must target service 'rds'",
+            "resourceArn must target service 'rds' or 'rdb'",
         ));
     }
     let cluster = arn
@@ -541,7 +548,7 @@ fn parse_cluster_from_arn(
         .strip_prefix("cluster:")
         .filter(|s| !s.is_empty())
         .unwrap_or(default_cluster);
-    Ok(cluster.to_owned())
+    Ok((cluster.to_owned(), arn.to_gamja_arn()))
 }
 
 fn build_session(
@@ -581,4 +588,39 @@ fn parse_json<T: for<'de> serde::Deserialize<'de>>(
 fn to_json_vec<T: Serialize>(value: &T) -> std::result::Result<Vec<u8>, DataApiError> {
     serde_json::to_vec(value)
         .map_err(|e| DataApiError::bad_request(format!("response serialization error: {e}")))
+}
+
+#[cfg(test)]
+mod arn_tests {
+    use super::parse_cluster_from_arn;
+
+    #[test]
+    fn parse_cluster_from_arn_accepts_aws_and_gamja_spellings_and_returns_canonical_resource() {
+        for raw in [
+            "arn:aws:rds:us-east-1:000000000000:cluster:orders",
+            "arn:aws:rds:us-east-1:root:cluster:orders",
+            "arn:gamja:rdb:us-east-1:root:cluster:orders",
+            "arn:gamja:rdb:us-east-1:000000000000:cluster:orders",
+        ] {
+            let (cluster, resource) = parse_cluster_from_arn(raw, "default").unwrap();
+            assert_eq!(cluster, "orders", "{raw}");
+            assert_eq!(
+                resource, "arn:gamja:rdb:us-east-1:root:cluster:orders",
+                "{raw}"
+            );
+        }
+        let (cluster, resource) =
+            parse_cluster_from_arn("arn:aws:rds:us-east-1:tenant-a:db:main", "default").unwrap();
+        assert_eq!(cluster, "default");
+        assert_eq!(resource, "arn:gamja:rdb:us-east-1:tenant-a:db:main");
+        for bad in [
+            "arn:aws:s3:::bucket",
+            "arn:gamja:table:us-east-1:root:table/orders",
+            "arn:other:rds:us-east-1:root:cluster:orders",
+            "arn:aws:rds:us-east-1:root:cluster:",
+            "not-an-arn",
+        ] {
+            assert!(parse_cluster_from_arn(bad, "default").is_err(), "{bad}");
+        }
+    }
 }

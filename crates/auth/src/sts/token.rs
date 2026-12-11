@@ -75,6 +75,9 @@ impl SigningSession {
     }
 
     pub fn caller_arn(&self) -> String {
+        if let Some(arn) = &self.payload.caller_arn {
+            return arn.clone();
+        }
         assume::build_caller_identity_arn(
             &self.payload.account_id,
             &self.payload.role_arn,
@@ -138,6 +141,12 @@ impl SigningSession {
 pub(crate) struct Issued {
     pub(super) identity: Identity,
     pub(super) role_arn: String,
+    #[serde(default)]
+    pub(super) wire_role: Option<super::role_identity::WireRoleStyle>,
+    // Issued principal IDs must remain stable across role-key migrations: they
+    // identify existing quarantine entries and externally held identities.
+    #[serde(default)]
+    pub(super) principal_id: Option<String>,
     pub(super) session_name: String,
     pub(super) expires: u64,
     pub(super) revoked: bool,
@@ -224,12 +233,19 @@ impl Authority {
         ))
     }
 
+    /// Persist an issued STS session under its canonical role key.
+    ///
+    /// `Issued.role_arn` is normalized here, the single STS issuance boundary, to
+    /// `arn:gamja:iam::{ns}:role/{name}` so role update/deletion invalidates every session
+    /// through one cache key regardless of the caller's partition/account spelling.
     pub(super) async fn persist_issued_credentials(
         &self,
-        issued: Issued,
+        mut issued: Issued,
     ) -> Result<TemporaryCredentials> {
+        issued.canonicalize_role()?;
         let access = crate::access_key::AccessKey::generate(crate::access_key::AccessKeyKind::Sts)?;
         let principal = issued.identity.principal(&issued.role_arn);
+        issued.principal_id = Some(principal.clone());
         self.check_write_allowed(&principal, Some(&issued.identity.subject))?;
         let expires = issued.expires;
         self.create_counted(
@@ -265,9 +281,10 @@ impl Authority {
             Err(Error::Unauthorized) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let Some((issued, _)) = self.json::<Issued>(key).await? else {
+        let Some((mut issued, _)) = self.json::<Issued>(key).await? else {
             return Ok(None);
         };
+        issued.normalize_loaded_role()?;
         issued
             .identity
             .validate()
@@ -340,6 +357,7 @@ impl Authority {
                         {
                             return Ok(crate::cas::CasStep::Done(()));
                         }
+                        issued.normalize_loaded_role()?;
                         issued.revoked = true;
                         Ok(crate::cas::CasStep::Apply {
                             changes: vec![crate::table_store::AuthRecordMutation::put(

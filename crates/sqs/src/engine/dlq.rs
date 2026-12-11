@@ -6,8 +6,8 @@ use crate::catalog::QueueRecord;
 use contracts::sqs::{
     CancelMessageMoveTaskReq, CancelMessageMoveTaskResp, ListMessageMoveTasksReq,
     ListMessageMoveTasksResp, MessageMoveTaskInfo, ReceiveMessageReq, SqsError, SqsErrorCode,
-    SqsMessage, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp, is_system_queue,
-    parse_queue_arn,
+    SqsMessage, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp, canonical_queue_arn,
+    is_system_queue, wire_queue_arn,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,12 +24,16 @@ impl SqsEngine {
         &self,
         req: &StartMessageMoveTaskReq,
     ) -> SqsResult<StartMessageMoveTaskResp> {
-        let _ = parse_queue_arn(&req.source_arn)?;
-        let (source_queue, source_rt) = self.resolve_queue_by_arn(&req.source_arn)?;
-
-        if let Some(ref dest_arn) = req.destination_arn {
-            let _ = parse_queue_arn(dest_arn)?;
-            let _ = self.resolve_queue_by_arn(dest_arn)?;
+        // Move tasks are keyed and stored by canonical `arn:gamja:sqs:` ARNs.
+        let source_arn = canonical_queue_arn(&req.source_arn)?;
+        let destination_arn = req
+            .destination_arn
+            .as_deref()
+            .map(canonical_queue_arn)
+            .transpose()?;
+        let (source_queue, source_rt) = self.resolve_queue_by_arn(&source_arn)?;
+        if let Some(dest_arn) = destination_arn.as_deref() {
+            self.resolve_queue_by_arn(dest_arn)?;
         }
 
         if let Some(rate) = req.max_number_of_messages_per_second
@@ -42,13 +46,13 @@ impl SqsEngine {
 
         {
             let cancels = self.active_move_cancels.lock();
-            if cancels.contains_key(&req.source_arn) {
+            if cancels.contains_key(&source_arn) {
                 return Err(SqsError::invalid_param(
                     "A message move task is already running for this SourceArn.",
                 ));
             }
         }
-        for existing in self.catalog.list_move_tasks(&req.source_arn, 10)? {
+        for existing in self.catalog.list_move_tasks(&source_arn, 10)? {
             if existing.status == "RUNNING" {
                 return Err(SqsError::invalid_param(
                     "A message move task is already running for this SourceArn.",
@@ -59,7 +63,7 @@ impl SqsEngine {
         let started_ts = self.clock.now_ms();
         let task_id = format!("{started_ts:016x}");
         let mut h = Sha256::new();
-        h.update(req.source_arn.as_bytes());
+        h.update(source_arn.as_bytes());
         h.update(task_id.as_bytes());
         let handle = format!(
             "gmj-move-{task_id}-{}",
@@ -70,8 +74,8 @@ impl SqsEngine {
         let mut info = MessageMoveTaskInfo {
             task_handle: Some(handle.clone()),
             status: "RUNNING".to_owned(),
-            source_arn: req.source_arn.clone(),
-            destination_arn: req.destination_arn.clone(),
+            source_arn: source_arn.clone(),
+            destination_arn,
             max_number_of_messages_per_second: req.max_number_of_messages_per_second,
             approximate_number_of_messages_moved: 0,
             approximate_number_of_messages_to_move: Some(ready as u64),
@@ -83,7 +87,7 @@ impl SqsEngine {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.active_move_cancels
             .lock()
-            .insert(req.source_arn.clone(), Arc::clone(&cancel_flag));
+            .insert(source_arn.clone(), Arc::clone(&cancel_flag));
 
         let weak = self.self_weak_hint();
         if let Some(engine_arc) = weak {
@@ -100,7 +104,7 @@ impl SqsEngine {
                 .await
                 .unwrap_or(info.approximate_number_of_messages_moved);
             info.approximate_number_of_messages_moved = moved;
-            self.active_move_cancels.lock().remove(&req.source_arn);
+            self.active_move_cancels.lock().remove(&source_arn);
         }
 
         Ok(StartMessageMoveTaskResp {
@@ -132,11 +136,18 @@ impl SqsEngine {
         &self,
         req: &ListMessageMoveTasksReq,
     ) -> SqsResult<ListMessageMoveTasksResp> {
-        let _ = parse_queue_arn(&req.source_arn)?;
-        let _ = self.catalog.get_queue_by_arn(&req.source_arn)?;
-        let results = self
+        let source_arn = canonical_queue_arn(&req.source_arn)?;
+        self.catalog.get_queue_by_arn(&source_arn)?;
+        let mut results = self
             .catalog
-            .list_move_tasks(&req.source_arn, req.max_results.unwrap_or(10))?;
+            .list_move_tasks(&source_arn, req.max_results.unwrap_or(10))?;
+        // AWS SQS wire response: render stored canonical ARNs as `arn:aws:sqs:`.
+        for task in &mut results {
+            task.source_arn = wire_queue_arn(&task.source_arn)?;
+            if let Some(dest) = task.destination_arn.as_mut() {
+                *dest = wire_queue_arn(dest)?;
+            }
+        }
         Ok(ListMessageMoveTasksResp { results })
     }
 

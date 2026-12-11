@@ -78,7 +78,10 @@ async fn async_destination_reaches_gw_sqs_over_cluster_mtls_as_gateway_function(
         assert!(tokio::time::Instant::now() < deadline, "no SQS delivery");
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert_eq!(fixture.sqs_deliveries.lock()[0].0, ALLOWED_DEST_ARN);
+    assert_eq!(
+        fixture.sqs_deliveries.lock()[0].0,
+        contracts::sqs::canonical_queue_arn(ALLOWED_DEST_ARN).unwrap()
+    );
     let roles = fixture.sqs_peer_roles.lock().clone();
     assert!(!roles.is_empty());
     assert!(

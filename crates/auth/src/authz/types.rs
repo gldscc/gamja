@@ -2,7 +2,7 @@
 
 use super::cache::MIN_EFFECTIVE_CACHE_BYTES;
 use contracts::authz::{
-    AuthzQuotas, Decision, LintReport, PolicyKind, Principal, Recorder,
+    Arn, AuthzQuotas, Decision, LintReport, PolicyKind, Principal, Recorder,
     arn::normalize_account_to_namespace, compile_policy, lint_policy, parse_arn,
     validate_namespace, validate_policy_name,
 };
@@ -219,8 +219,9 @@ pub struct RoleRecord {
 }
 
 impl RoleRecord {
+    /// Canonical role ARN (`arn:gamja:iam::{ns}:role/{name}`): the single STS session cache key.
     pub(crate) fn arn(&self) -> String {
-        format!("arn:gamja:iam::{}:role/{}", self.namespace, self.name)
+        Arn::iam_role(&self.namespace, &self.name).to_gamja_arn()
     }
 }
 

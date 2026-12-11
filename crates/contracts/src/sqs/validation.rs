@@ -2,7 +2,7 @@
 
 use super::error::{SqsError, SqsErrorCode, SqsResult};
 use crate::{
-    authz::arn::normalize_account_to_namespace,
+    authz::{Arn, arn::normalize_account_to_namespace},
     table::{EnsurePlatformTablesRequest, platform_specs::sqs_platform_table_specs},
 };
 
@@ -124,9 +124,31 @@ pub fn validate_batch_entry_id(id: &str) -> SqsResult<()> {
     Ok(())
 }
 
-/// Format canonical SQS queue ARN: `arn:aws:sqs:<region>:<ns>:<queue_name>`.
-pub fn format_queue_arn(region: &str, namespace: &str, queue_name: &str) -> String {
-    format!("arn:aws:sqs:{region}:{namespace}:{queue_name}")
+/// Canonical internal SQS queue ARN (`arn:gamja:sqs:<region>:<ns>:<queue_name>`).
+///
+/// The single form used for queue records, `by_arn`/`by_dlq_target` index keys, move-task keys,
+/// and `Authorizer` resources.
+pub fn queue_gamja_arn(region: &str, namespace: &str, queue_name: &str) -> String {
+    Arn::sqs_queue(region, namespace, queue_name).to_gamja_arn()
+}
+
+/// External AWS SQS wire queue ARN (`arn:aws:sqs:<region>:<account>:<queue_name>`, `root` -> `000000000000`).
+///
+/// Use only when rendering AWS SDK responses (`QueueArn`, `DeadLetterSourceArn`, move-task ARNs).
+pub fn queue_aws_arn(region: &str, namespace: &str, queue_name: &str) -> String {
+    Arn::sqs_queue(region, namespace, queue_name).to_aws_arn()
+}
+
+/// Canonicalize an accepted `arn:{aws,gamja}:sqs:...` queue ARN into [`queue_gamja_arn`] form.
+pub fn canonical_queue_arn(arn: &str) -> SqsResult<String> {
+    let (region, namespace, queue_name) = parse_queue_arn(arn)?;
+    Ok(queue_gamja_arn(&region, &namespace, &queue_name))
+}
+
+/// Render an accepted (typically canonical, stored) queue ARN in [`queue_aws_arn`] wire form.
+pub fn wire_queue_arn(arn: &str) -> SqsResult<String> {
+    let (region, namespace, queue_name) = parse_queue_arn(arn)?;
+    Ok(queue_aws_arn(&region, &namespace, &queue_name))
 }
 
 /// Parse an SQS queue ARN (`arn:{aws,gamja}:sqs:<region>:<ns>:<queue_name>`) into `(region, namespace, queue_name)`.
@@ -190,5 +212,56 @@ pub fn parse_queue_url_parts(queue_url: &str, default_ns: &str) -> SqsResult<(St
 pub fn platform_table_specs() -> EnsurePlatformTablesRequest {
     EnsurePlatformTablesRequest {
         tables: sqs_platform_table_specs(),
+    }
+}
+
+#[cfg(test)]
+mod arn_tests {
+    use super::{canonical_queue_arn, queue_aws_arn, queue_gamja_arn, wire_queue_arn};
+
+    #[test]
+    fn queue_arn_helpers_store_gamja_render_aws_and_accept_every_spelling() {
+        assert_eq!(
+            queue_gamja_arn("us-east-1", "root", "orders"),
+            "arn:gamja:sqs:us-east-1:root:orders"
+        );
+        assert_eq!(
+            queue_aws_arn("us-east-1", "root", "orders"),
+            "arn:aws:sqs:us-east-1:000000000000:orders"
+        );
+        for raw in [
+            "arn:aws:sqs:us-east-1:000000000000:orders",
+            "arn:aws:sqs:us-east-1:root:orders",
+            "arn:gamja:sqs:us-east-1:root:orders",
+            "arn:gamja:sqs:us-east-1:000000000000:orders",
+        ] {
+            assert_eq!(
+                canonical_queue_arn(raw).unwrap(),
+                "arn:gamja:sqs:us-east-1:root:orders",
+                "{raw}"
+            );
+            assert_eq!(
+                wire_queue_arn(raw).unwrap(),
+                "arn:aws:sqs:us-east-1:000000000000:orders",
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            canonical_queue_arn("arn:aws:sqs:eu-west-1:tenant-a:jobs.fifo").unwrap(),
+            "arn:gamja:sqs:eu-west-1:tenant-a:jobs.fifo"
+        );
+        assert_eq!(
+            wire_queue_arn("arn:gamja:sqs:eu-west-1:tenant-a:jobs.fifo").unwrap(),
+            "arn:aws:sqs:eu-west-1:tenant-a:jobs.fifo"
+        );
+        for bad in [
+            "arn:aws:sns:us-east-1:root:orders",
+            "arn:other:sqs:us-east-1:root:orders",
+            "arn:aws:sqs:us-east-1:root:",
+            "orders",
+        ] {
+            assert!(canonical_queue_arn(bad).is_err(), "{bad}");
+            assert!(wire_queue_arn(bad).is_err(), "{bad}");
+        }
     }
 }

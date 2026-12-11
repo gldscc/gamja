@@ -81,7 +81,10 @@ async fn async_event_invocation_runs_v8_and_delivers_on_success_sqs_destination(
     let deliveries = fixture.sqs_deliveries.lock().clone();
     assert_eq!(deliveries.len(), 1);
     let (arn, record) = &deliveries[0];
-    assert_eq!(arn, ALLOWED_DEST_ARN);
+    assert_eq!(
+        arn.as_str(),
+        contracts::sqs::canonical_queue_arn(ALLOWED_DEST_ARN).unwrap()
+    );
     assert_eq!(record["version"], "1.0");
     assert_eq!(record["requestContext"]["condition"], "Success");
     assert_eq!(record["requestContext"]["approximateInvokeCount"], 1);
@@ -146,7 +149,10 @@ async fn async_retry_exhaustion_delivers_on_failure_sqs_destination() {
     })
     .await;
     let (arn, record) = fixture.sqs_deliveries.lock()[0].clone();
-    assert_eq!(arn, ALLOWED_DEST_ARN);
+    assert_eq!(
+        arn.as_str(),
+        contracts::sqs::canonical_queue_arn(ALLOWED_DEST_ARN).unwrap()
+    );
     assert_eq!(record["requestContext"]["condition"], "RetriesExhausted");
     assert_eq!(record["requestContext"]["approximateInvokeCount"], 2);
     assert_eq!(record["responseContext"]["functionError"], "Unhandled");
@@ -206,7 +212,10 @@ async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
     })
     .await;
     let (arn, record) = fixture.sqs_deliveries.lock()[0].clone();
-    assert_eq!(arn, ALLOWED_DEST_ARN);
+    assert_eq!(
+        arn.as_str(),
+        contracts::sqs::canonical_queue_arn(ALLOWED_DEST_ARN).unwrap()
+    );
     assert_eq!(record["requestContext"]["requestId"], "expired-req-1");
     assert_eq!(record["requestContext"]["condition"], "EventAgeExceeded");
     assert_eq!(record["requestContext"]["approximateInvokeCount"], 0);
@@ -262,7 +271,10 @@ async fn async_destination_dispatch_enforces_execution_role_sqs_iam() {
         !fixture.sqs_denied.lock().is_empty()
     })
     .await;
-    assert_eq!(fixture.sqs_denied.lock().as_slice(), &[DENIED_DEST_ARN]);
+    assert_eq!(
+        fixture.sqs_denied.lock().as_slice(),
+        &[contracts::sqs::canonical_queue_arn(DENIED_DEST_ARN).unwrap()]
+    );
     assert!(fixture.sqs_deliveries.lock().is_empty());
 }
 

@@ -6,6 +6,7 @@ use super::requirements_admin::ADMIN_ROUTES;
 use super::requirements_routes::SESSION_ROUTES;
 #[cfg(feature = "user")]
 use super::requirements_user::USER_ROUTES;
+use contracts::authz::Arn;
 use http::Method;
 use std::borrow::Cow;
 
@@ -250,13 +251,13 @@ fn bind_resource(
         #[cfg(feature = "user")]
         ResourceBinding::BucketQueryParam => {
             let bucket = query_val(query, "bucket")?;
-            Some(Cow::Owned(format!("arn:aws:s3:::{bucket}")))
+            Some(Cow::Owned(Arn::s3_bucket(bucket).to_gamja_arn()))
         }
         ResourceBinding::TablePathSegment => {
             let table = extract_middle(matcher, path)?;
-            Some(Cow::Owned(format!(
-                "arn:aws:dynamodb:us-east-1:000000000000:table/{table}"
-            )))
+            Some(Cow::Owned(
+                Arn::table("us-east-1", "root", table).to_gamja_arn(),
+            ))
         }
         ResourceBinding::HookPathSegment => {
             let id = extract_middle(matcher, path)?;
@@ -284,7 +285,7 @@ fn bind_resource(
         #[cfg(feature = "admin")]
         ResourceBinding::AuthzBucketSegment => {
             let bucket = extract_middle(matcher, path)?;
-            Some(Cow::Owned(format!("arn:aws:s3:::{bucket}")))
+            Some(Cow::Owned(Arn::s3_bucket(bucket).to_gamja_arn()))
         }
         #[cfg(feature = "admin")]
         ResourceBinding::PlatformTableSegment => {
@@ -431,6 +432,50 @@ mod tests {
                 resource: Cow::Borrowed("arn:gamja:platform-table:::service/idp/_gamja.idp.users"),
             })
         );
+    }
+
+    #[cfg(feature = "user")]
+    #[test]
+    fn user_resource_bindings_are_canonical_gamja_and_match_policies_in_either_spelling() {
+        let resource = |method: &Method, path: &str, query: &str| match resolve_route_requirement(
+            method, path, query,
+        ) {
+            Some(ResolvedRequirement::Authorize { resource, .. }) => resource.into_owned(),
+            other => panic!("{path} must bind an Authorizer resource, got {other:?}"),
+        };
+        let table = resource(
+            &Method::POST,
+            "/console/api/user/tables/orders/items/query",
+            "",
+        );
+        assert_eq!(table, "arn:gamja:table:us-east-1:root:table/orders");
+        assert_eq!(table, crate::user_tables_ops::table_arn("orders"));
+        let bucket = resource(
+            &Method::GET,
+            "/console/api/user/objects/summary",
+            "bucket=data",
+        );
+        assert_eq!(bucket, "arn:gamja:s3:::data");
+        for (pattern, candidate) in [
+            (
+                "arn:aws:dynamodb:us-east-1:000000000000:table/orders",
+                &table,
+            ),
+            ("arn:aws:dynamodb:*:*:table/orders", &table),
+            ("arn:gamja:table:us-east-1:root:table/*", &table),
+            ("arn:aws:s3:::data", &bucket),
+            ("arn:gamja:s3:::data", &bucket),
+        ] {
+            assert!(
+                contracts::authz::match_arn(pattern, candidate, true),
+                "{pattern} must match canonical {candidate}"
+            );
+        }
+        assert!(!contracts::authz::match_arn(
+            "arn:aws:dynamodb:us-east-1:000000000000:table/users",
+            &table,
+            true
+        ));
     }
 
     #[tokio::test]

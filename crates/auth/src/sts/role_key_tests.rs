@@ -1,0 +1,361 @@
+//! Regression: STS sessions are keyed by the canonical `arn:gamja:iam::{ns}:role/{name}` role ARN,
+//! so a role update/deletion invalidates sessions issued from every partition/account spelling.
+
+use super::{AssumeRoleRequest, build_assumed_role_arn, canonical_session_role_arn};
+use crate::{
+    Authority,
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    test_support::{loopback_cfg, mem_tables, signed_sts_headers},
+};
+
+const CANONICAL_ROLE: &str = "arn:gamja:iam::root:role/lambda-exec";
+const ROLE_SPELLINGS: [&str; 4] = [
+    "arn:aws:iam::000000000000:role/lambda-exec",
+    "arn:aws:iam::root:role/lambda-exec",
+    "arn:gamja:iam::000000000000:role/lambda-exec",
+    "arn:gamja:iam::root:role/lambda-exec",
+];
+
+fn seed_lambda_role(auth: &Authority) {
+    let actor = ActorAuthority::root();
+    if auth.authz_store().get_namespace("root").unwrap().is_none() {
+        auth.authz_store()
+            .upsert_namespace(
+                &actor,
+                UpsertNamespaceInput {
+                    namespace: "root".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+    }
+    auth.authz_store()
+        .upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: "root".into(),
+                name: "lambda-exec".into(),
+                description: None,
+                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}"#.into(),
+                attached_policies: vec![],
+                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::allowed-bucket/*"}]}"#.into()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn canonical_session_role_arn_normalizes_every_partition_and_account_spelling() {
+    for spelling in ROLE_SPELLINGS {
+        assert_eq!(
+            canonical_session_role_arn(spelling).unwrap(),
+            CANONICAL_ROLE,
+            "{spelling}"
+        );
+    }
+    assert_eq!(
+        canonical_session_role_arn("arn:aws:iam::tenant-a:role/reader").unwrap(),
+        "arn:gamja:iam::tenant-a:role/reader"
+    );
+    for invalid in [
+        "",
+        "not-a-role",
+        "arn:gamja:s3:::bucket",
+        "arn:aws:iam::root:user/alice",
+        "arn:other:iam::root:role/x",
+    ] {
+        assert!(canonical_session_role_arn(invalid).is_err(), "{invalid}");
+    }
+    assert_eq!(
+        build_assumed_role_arn("arn:aws:iam::000000000000:role/lambda-exec", "s1"),
+        "arn:gamja:sts::root:assumed-role/lambda-exec/s1"
+    );
+}
+
+#[tokio::test]
+async fn role_invalidation_evicts_sessions_issued_from_all_four_role_arn_spellings() {
+    let auth = Authority::new(mem_tables(), loopback_cfg()).await.unwrap();
+    seed_lambda_role(&auth);
+
+    let mut access_keys = Vec::with_capacity(ROLE_SPELLINGS.len());
+    for spelling in ROLE_SPELLINGS {
+        let assumed = auth
+            .assume_role_as_service(
+                "lambda.amazonaws.com",
+                AssumeRoleRequest {
+                    role_arn: spelling,
+                    role_session_name: "inv-1",
+                    duration_seconds: Some(900),
+                    ..AssumeRoleRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        // The AWS STS wire response still echoes the caller's requested partition.
+        let partition = &spelling[..spelling.find(":iam::").unwrap()];
+        assert!(
+            assumed
+                .assumed_role_arn
+                .starts_with(&format!("{partition}:sts::")),
+            "{spelling} -> {}",
+            assumed.assumed_role_arn
+        );
+        check_wire_identity(&auth, &assumed.credentials, spelling).await;
+        let access = assumed.credentials.access_key_id;
+        let session = auth
+            .signing_session(&access)
+            .await
+            .unwrap()
+            .expect("issued session must resolve");
+        assert_eq!(session.role_arn(), CANONICAL_ROLE, "{spelling}");
+        assert!(
+            session
+                .allows("s3:GetObject", "arn:gamja:s3:::allowed-bucket/a.txt")
+                .unwrap(),
+            "{spelling}"
+        );
+        assert!(
+            auth.sts_cache.get(&access).is_some(),
+            "{spelling} session must be cached before invalidation"
+        );
+        access_keys.push(access);
+    }
+
+    // Role update/deletion invalidates by the single canonical `RoleRecord::arn()` key.
+    let record = auth
+        .authz_store()
+        .get_role("root", "lambda-exec")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.arn(), CANONICAL_ROLE);
+    auth.sts_cache.invalidate_role(&record.arn());
+
+    for (spelling, access) in ROLE_SPELLINGS.iter().zip(&access_keys) {
+        assert!(
+            auth.sts_cache.get(access).is_none(),
+            "{spelling} session survived canonical role invalidation"
+        );
+    }
+}
+
+async fn check_wire_identity(
+    auth: &Authority,
+    credentials: &crate::sts::TemporaryCredentials,
+    requested: &str,
+) {
+    let body = b"Action=GetCallerIdentity&Version=2011-06-15";
+    let headers = signed_sts_headers(
+        &credentials.access_key_id,
+        credentials.secret_access_key.expose_secret(),
+        Some(&credentials.session_token),
+        body,
+    );
+    let caller = auth
+        .get_caller_identity_sigv4(crate::sigv4::SigV4Request {
+            method: "POST",
+            path: "/sts",
+            query: "",
+            headers: &headers,
+            body,
+        })
+        .await
+        .unwrap();
+    let parsed = contracts::authz::parse_arn(requested).unwrap();
+    assert_eq!(caller.account_id, parsed.account);
+    assert_eq!(
+        caller.arn,
+        format!(
+            "arn:{}:sts::{}:assumed-role/lambda-exec/inv-1",
+            parsed.partition.as_str(),
+            parsed.account
+        )
+    );
+    assert_eq!(
+        caller.user_id,
+        format!("{}:inv-1", credentials.access_key_id)
+    );
+}
+
+#[tokio::test]
+async fn persisted_aws_and_gamja_sessions_upgrade_without_losing_identity_or_role_invalidation() {
+    let tables = mem_tables();
+    let authority = Authority::new(tables.clone(), loopback_cfg())
+        .await
+        .unwrap();
+    seed_lambda_role(&authority);
+    let mut credentials = Vec::new();
+    for spelling in ROLE_SPELLINGS {
+        let assumed = authority
+            .assume_role_as_service(
+                "lambda.amazonaws.com",
+                AssumeRoleRequest {
+                    role_arn: spelling,
+                    role_session_name: "inv-1",
+                    duration_seconds: Some(900),
+                    ..AssumeRoleRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        let key = crate::sts::key(&assumed.credentials.access_key_id).unwrap();
+        let raw = authority.records.load(&key).unwrap().unwrap();
+        // Exact pre-hard-cut JSON shape: original role ARN and no wire-style field.
+        let mut row: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        row["role_arn"] = serde_json::Value::String(spelling.into());
+        row.as_object_mut().unwrap().remove("wire_role");
+        row.as_object_mut().unwrap().remove("principal_id");
+        authority
+            .records
+            .save(&key, &serde_json::to_vec(&row).unwrap())
+            .unwrap();
+        let issued: crate::sts::Issued = serde_json::from_value(row).unwrap();
+        let legacy_principal = issued.identity.principal(spelling);
+        credentials.push((assumed.credentials, legacy_principal));
+    }
+    drop(authority);
+
+    // Gateways can resolve existing records without mutating the credential table.
+    let verifier = Authority::open_readonly(tables.clone(), loopback_cfg())
+        .await
+        .unwrap();
+    for (spelling, (credentials, legacy_principal)) in ROLE_SPELLINGS.iter().zip(&credentials) {
+        check_wire_identity(&verifier, credentials, spelling).await;
+        let session = verifier
+            .signing_session(&credentials.access_key_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.role_arn(), CANONICAL_ROLE);
+        assert_eq!(&session.credential.principal, legacy_principal);
+        let raw = verifier
+            .records
+            .load(&crate::sts::key(&credentials.access_key_id).unwrap())
+            .unwrap()
+            .unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(row["role_arn"], *spelling);
+        assert!(row.get("wire_role").is_none());
+    }
+    verifier.sts_cache.invalidate_role(CANONICAL_ROLE);
+    for (credentials, _) in &credentials {
+        assert!(verifier.sts_cache.get(&credentials.access_key_id).is_none());
+    }
+    drop(verifier);
+
+    // Credential authority startup rewrites the persisted records with revision CAS.
+    let authority = Authority::new(tables.clone(), loopback_cfg())
+        .await
+        .unwrap();
+    for (spelling, (credentials, legacy_principal)) in ROLE_SPELLINGS.iter().zip(&credentials) {
+        let key = crate::sts::key(&credentials.access_key_id).unwrap();
+        let raw = authority.records.load(&key).unwrap().unwrap();
+        let row: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(row["role_arn"], CANONICAL_ROLE);
+        assert!(row["wire_role"].is_object());
+        assert_eq!(row["principal_id"], *legacy_principal);
+        check_wire_identity(&authority, credentials, spelling).await;
+    }
+    drop(authority);
+    let authority = Authority::new(tables, loopback_cfg()).await.unwrap();
+    for (spelling, (credentials, legacy_principal)) in ROLE_SPELLINGS.iter().zip(&credentials) {
+        check_wire_identity(&authority, credentials, spelling).await;
+        assert_eq!(
+            &authority
+                .signing_session(&credentials.access_key_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .credential
+                .principal,
+            legacy_principal
+        );
+        assert!(
+            authority
+                .sts_cache
+                .get(&credentials.access_key_id)
+                .is_some()
+        );
+    }
+    authority.sts_cache.invalidate_role(CANONICAL_ROLE);
+    for (credentials, _) in &credentials {
+        assert!(
+            authority
+                .sts_cache
+                .get(&credentials.access_key_id)
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn persisted_sts_record_at_previous_size_ceiling_upgrades() {
+    const PREVIOUS_MAX_RECORD: usize = 60 * 1024;
+    let tables = mem_tables();
+    let authority = Authority::new(tables.clone(), loopback_cfg())
+        .await
+        .unwrap();
+    seed_lambda_role(&authority);
+    let assumed = authority
+        .assume_role_as_service(
+            "lambda.amazonaws.com",
+            AssumeRoleRequest {
+                role_arn: ROLE_SPELLINGS[0],
+                role_session_name: "inv-1",
+                duration_seconds: Some(900),
+                ..AssumeRoleRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let key = crate::sts::key(&assumed.credentials.access_key_id).unwrap();
+    let raw = authority.records.load(&key).unwrap().unwrap();
+    let mut row: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    row["role_arn"] = serde_json::Value::String(ROLE_SPELLINGS[0].into());
+    row.as_object_mut().unwrap().remove("wire_role");
+    row.as_object_mut().unwrap().remove("principal_id");
+    // Fill the historical record budget using valid bounded individual claims.
+    'fill: for group in 0..8 {
+        for count in 0..8 {
+            let name = format!("claim-{group}");
+            let entry = row["identity"]["claims"]
+                .as_object_mut()
+                .unwrap()
+                .entry(name.clone())
+                .or_insert_with(|| serde_json::json!([]));
+            entry
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::Value::String("x".repeat(1024)));
+            let len = serde_json::to_vec(&row).unwrap().len();
+            if len >= PREVIOUS_MAX_RECORD {
+                let excess = len - PREVIOUS_MAX_RECORD;
+                assert!(excess < 1024);
+                row["identity"]["claims"][name][count] =
+                    serde_json::Value::String("x".repeat(1024 - excess));
+                break 'fill;
+            }
+        }
+    }
+    let raw = serde_json::to_vec(&row).unwrap();
+    assert_eq!(raw.len(), PREVIOUS_MAX_RECORD);
+    let issued: crate::sts::Issued = serde_json::from_slice(&raw).unwrap();
+    issued.identity.validate().unwrap();
+    authority.records.save(&key, &raw).unwrap();
+    drop(authority);
+    let upgraded = Authority::new(tables, loopback_cfg()).await.unwrap();
+    let new_raw = upgraded.records.load(&key).unwrap().unwrap();
+    assert!(new_raw.len() > PREVIOUS_MAX_RECORD);
+    check_wire_identity(&upgraded, &assumed.credentials, ROLE_SPELLINGS[0]).await;
+    let session = upgraded
+        .signing_session(&assumed.credentials.access_key_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.role_arn(), CANONICAL_ROLE);
+}

@@ -5,15 +5,12 @@ use crate::{
     engine::{WriteContext, write_tx},
     keys,
 };
-use contracts::{
-    slab::ExtentPtr,
-    table::{
-        AttributeType, AttributeValue, EnsurePlatformTableSpec, Item, KeyScalar, KeySchema,
-        PlatformService, ProvisionedThroughput, TableId, TableKey, TableOwnership, TableSchema,
-        platform_specs::{
-            FUNCTION_ALIAS_TARGET_KEY_ATTR, FUNCTION_ALIASES_TABLE, FUNCTION_ROW_PAYLOAD_ATTR,
-            SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE, function_alias_target_key_from_payload,
-        },
+use contracts::table::{
+    AttributeType, AttributeValue, EnsurePlatformTableSpec, Item, KeyScalar, KeySchema,
+    PlatformService, ProvisionedThroughput, TableId, TableKey, TableOwnership, TableSchema,
+    platform_specs::{
+        FUNCTION_ALIAS_TARGET_KEY_ATTR, FUNCTION_ALIASES_TABLE, FUNCTION_ROW_PAYLOAD_ATTR,
+        function_alias_target_key_from_payload,
     },
 };
 use model::{
@@ -28,12 +25,21 @@ pub(super) const MIGRATION_STATE_VERSION: u16 = 1;
 pub(super) const MIGRATION_META_SUFFIX: &[u8] = b"platform_migration";
 pub(super) const MIGRATION_REL_SEQ_SUFFIX: &[u8] = b"platform_migration_seq";
 
-pub(super) fn mig_release_token(table_id: TableId, kind: MigrationKind, seq: u64) -> [u8; 32] {
+pub(super) fn mig_release_token(
+    table_id: TableId,
+    kind: MigrationKind,
+    seq: u64,
+    extent_ordinal: Option<usize>,
+) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"gamja:table:mig_rel:v1:");
     hasher.update(&table_id.get().to_be_bytes());
     hasher.update(&[kind as u8]);
     hasher.update(&seq.to_be_bytes());
+    if let Some(ordinal) = extent_ordinal {
+        // New row-level intents reclaim each chunk under an independent token.
+        hasher.update(&(ordinal as u64).to_be_bytes());
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -114,20 +120,17 @@ pub(super) struct MigrationRun {
 }
 
 impl MigrationRun {
-    pub(super) fn persist_slab_releases(
+    /// Persist the row's existing slab-pointer encoding as one durable release
+    /// intent, so deleting a multi-extent row never exceeds the KV op budget.
+    pub(super) fn persist_slab_release(
         &mut self,
         wtx: &mut write_tx::TableWriteTx,
-        ptrs: &[ExtentPtr],
+        raw: &[u8],
     ) -> Result<()> {
-        if ptrs.is_empty() {
-            return Ok(());
-        }
-        for ptr in ptrs {
-            let seq = self.next_rel_seq;
-            self.next_rel_seq = self.next_rel_seq.saturating_add(1);
-            let rk = keys::mig_release_key(self.table_id, seq)?;
-            wtx.put_owned(rk, ptr.encode()?)?;
-        }
+        let seq = self.next_rel_seq;
+        self.next_rel_seq = self.next_rel_seq.saturating_add(1);
+        let rk = keys::mig_release_key(self.table_id, seq)?;
+        wtx.put(&rk, raw)?;
         wtx.put(&self.rel_seq_key, &self.next_rel_seq.to_be_bytes())?;
         Ok(())
     }
@@ -143,6 +146,10 @@ pub(crate) enum MigrationKind {
     SqsMoveTasksV1ToV2 = 2,
     /// `_gamja.function.aliases`: adds the `by_target` LSI and its `target_key` attribute.
     FunctionAliasesV1ToV2 = 3,
+    /// SQS queue records and GSIs reindexed by canonical Gamja ARNs.
+    SqsQueuesCanonicalArn = 4,
+    /// SQS move-task partition keys and destination ARNs canonicalized.
+    SqsMoveTasksCanonicalArn = 5,
 }
 
 impl MigrationKind {
@@ -151,6 +158,8 @@ impl MigrationKind {
             1 => Ok(Self::SqsQueuesV1ToV2),
             2 => Ok(Self::SqsMoveTasksV1ToV2),
             3 => Ok(Self::FunctionAliasesV1ToV2),
+            4 => Ok(Self::SqsQueuesCanonicalArn),
+            5 => Ok(Self::SqsMoveTasksCanonicalArn),
             other => Err(Error::Corruption(
                 format!("unknown platform migration kind {other}").into(),
             )),
@@ -231,7 +240,7 @@ impl MigrationState {
     }
 }
 
-fn is_plain_platform_schema(existing: &TableSchema, service: PlatformService) -> bool {
+pub(super) fn is_plain_platform_schema(existing: &TableSchema, service: PlatformService) -> bool {
     existing.ownership == TableOwnership::PlatformManaged { service }
         && existing.lsis.is_empty()
         && existing.ttl.is_none()
@@ -242,7 +251,7 @@ fn is_plain_platform_schema(existing: &TableSchema, service: PlatformService) ->
         && existing.throughput == ProvisionedThroughput::default()
 }
 
-fn key_schema_is(
+pub(super) fn key_schema_is(
     ks: &KeySchema,
     pk_name: &str,
     pk_kind: AttributeType,
@@ -265,36 +274,8 @@ pub(super) fn detect_migration(
     if existing.name != spec.name {
         return None;
     }
-    if spec.service == PlatformService::Sqs
-        && is_plain_platform_schema(existing, PlatformService::Sqs)
-    {
-        if spec.name == SQS_QUEUES_TABLE
-            && key_schema_is(&existing.key_schema, "pk", AttributeType::String, None)
-            && key_schema_is(
-                &spec.key_schema,
-                "namespace",
-                AttributeType::String,
-                Some(("queue_name", AttributeType::String)),
-            )
-        {
-            return Some(MigrationKind::SqsQueuesV1ToV2);
-        }
-        if spec.name == SQS_MOVE_TASKS_TABLE
-            && key_schema_is(
-                &existing.key_schema,
-                "source_arn",
-                AttributeType::String,
-                Some(("task_id", AttributeType::String)),
-            )
-            && key_schema_is(
-                &spec.key_schema,
-                "source_arn",
-                AttributeType::String,
-                Some(("task_handle", AttributeType::String)),
-            )
-        {
-            return Some(MigrationKind::SqsMoveTasksV1ToV2);
-        }
+    if spec.service == PlatformService::Sqs {
+        return super::sqs_arns::detect_sqs_migration(existing, spec);
     }
     if spec.service == PlatformService::Function
         && spec.name == FUNCTION_ALIASES_TABLE
@@ -328,7 +309,7 @@ fn attr_string(item: &Item, name: &str) -> Option<String> {
 
 pub(super) fn transform_item(kind: MigrationKind, mut item: Item) -> Result<(TableKey, Item)> {
     match kind {
-        MigrationKind::SqsQueuesV1ToV2 => {
+        MigrationKind::SqsQueuesV1ToV2 | MigrationKind::SqsQueuesCanonicalArn => {
             let (namespace, queue_name) = match (
                 attr_string(&item, "namespace").filter(|s| !s.is_empty()),
                 attr_string(&item, "queue_name").filter(|s| !s.is_empty()),
@@ -364,13 +345,16 @@ pub(super) fn transform_item(kind: MigrationKind, mut item: Item) -> Result<(Tab
                     AttributeValue::S(format!("{namespace}/{queue_name}")),
                 );
             }
+            if kind == MigrationKind::SqsQueuesCanonicalArn {
+                super::sqs_arns::canonicalize_queue(&mut item)?;
+            }
             let key = TableKey {
                 pk: KeyScalar::String(namespace),
                 sk: Some(KeyScalar::String(queue_name)),
             };
             Ok((key, item))
         }
-        MigrationKind::SqsMoveTasksV1ToV2 => {
+        MigrationKind::SqsMoveTasksV1ToV2 | MigrationKind::SqsMoveTasksCanonicalArn => {
             let source_arn = attr_string(&item, "source_arn")
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
@@ -390,6 +374,11 @@ pub(super) fn transform_item(kind: MigrationKind, mut item: Item) -> Result<(Tab
                     item.insert("task_handle".into(), AttributeValue::S(task_id.clone()));
                     task_id
                 }
+            };
+            let source_arn = if kind == MigrationKind::SqsMoveTasksCanonicalArn {
+                super::sqs_arns::canonicalize_move_task(&mut item, &source_arn)?
+            } else {
+                source_arn
             };
             let key = TableKey {
                 pk: KeyScalar::String(source_arn),

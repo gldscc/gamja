@@ -239,6 +239,14 @@ impl StsService {
             target: caller.principal.arn(),
             outcome: "ok",
         })?;
+        // Authorization uses a canonical role principal; the caller identity XML
+        // retains the originally issued STS identity spelling.
+        let wire_arn = caller
+            .signing_session
+            .as_ref()
+            .filter(|_| caller.principal.kind() == contracts::authz::PrincipalKind::RoleSession)
+            .map(|session| session.caller_arn());
+        let arn = wire_arn.as_deref().unwrap_or(caller.principal.arn());
         Ok(format!(
             "<GetCallerIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
              <GetCallerIdentityResult>\
@@ -250,7 +258,7 @@ impl StsService {
              </GetCallerIdentityResponse>",
             xml_escape(caller.principal.userid()),
             xml_escape(&caller.account_id),
-            xml_escape(caller.principal.arn()),
+            xml_escape(arn),
             xml_escape(&req_id),
         ))
     }

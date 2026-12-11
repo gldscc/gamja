@@ -3,6 +3,7 @@
 use super::PAGE_LIMIT;
 use crate::user_storage::Catalog as UserCatalog;
 use auth::user::{Access, storage::Storage as UserStorage};
+use contracts::authz::Arn;
 use std::collections::VecDeque;
 
 const MAX_BUCKET_SCAN_ITEMS: usize = 2048;
@@ -30,7 +31,7 @@ pub(super) fn scan_bucket_filtered(
             let visible = access.visible(bucket, &entry.key)
                 && access.allows(
                     contracts::iam_actions::s3::GET_OBJECT,
-                    &format!("arn:aws:s3:::{bucket}/{}", entry.key),
+                    &Arn::s3_object(bucket, &entry.key).to_gamja_arn(),
                 );
             if visible {
                 logical_bytes = logical_bytes.saturating_add(entry.size);

@@ -143,7 +143,8 @@ pub fn validate_sqs_event_source_arn(
             "EventSourceArn cannot reference an internal Gamja system queue",
         ));
     }
-    Ok(contracts::sqs::format_queue_arn(
+    // `EventSourceArn` is echoed on the AWS Lambda wire.
+    Ok(contracts::sqs::queue_aws_arn(
         &arn_region,
         &arn_ns,
         &queue_name,
