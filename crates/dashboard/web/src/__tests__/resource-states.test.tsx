@@ -1,4 +1,5 @@
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { useEffect, useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { ResourceView, TableStateRow } from '@/components/shared/state';
 import { Table, TableBody } from '@/components/ui/table';
@@ -30,7 +31,13 @@ function renderView(res: Resource<string[]>) {
       isEmpty={(rows) => rows.length === 0}
       empty={{ title: 'No hooks yet.' }}
     >
-      {(rows) => <ul>{rows.map((r) => <li key={r}>{r}</li>)}</ul>}
+      {(rows) => (
+        <ul>
+          {rows.map((r) => (
+            <li key={r}>{r}</li>
+          ))}
+        </ul>
+      )}
     </ResourceView>,
   );
 }
@@ -121,19 +128,128 @@ describe('ResourceView', () => {
     expect(res.reload).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the last good data under a stale notice when a refresh fails', () => {
-    renderView(
-      resource({ status: 'error', data: ['hook-a'], error: new ApiError(503), updatedAt: Date.now() }),
+  it.each([
+    { label: 'without className', className: undefined },
+    { label: 'with className', className: 'space-y-3' },
+  ])(
+    'keeps usable content mounted through refresh failure and recovery ($label)',
+    ({ className }) => {
+      const mounted = vi.fn();
+      const unmounted = vi.fn();
+
+      function Draft({ initialValue }: { initialValue: string }) {
+        const [value, setValue] = useState(initialValue);
+        useEffect(() => {
+          mounted();
+          return () => unmounted();
+        }, []);
+        return (
+          <input
+            aria-label="Hook draft"
+            value={value}
+            onChange={(event) => setValue(event.target.value)}
+          />
+        );
+      }
+
+      const ready = resource({ data: ['hook-a'], updatedAt: 1 });
+      const stale = { ...ready, status: 'error' as const, error: new ApiError(503) };
+
+      function view(res: Resource<string[]>) {
+        return (
+          <ResourceView resource={res} subject="Hooks" className={className}>
+            {(rows) => <Draft initialValue={rows[0]} />}
+          </ResourceView>
+        );
+      }
+
+      const { container, rerender, unmount } = render(view(ready));
+      const input = screen.getByRole('textbox', { name: 'Hook draft' });
+      if (className) {
+        expect(input.parentElement).toHaveClass(className);
+      } else {
+        expect(input.parentElement).toBe(container);
+      }
+      fireEvent.change(input, { target: { value: 'unsaved draft' } });
+      expect(input).toHaveValue('unsaved draft');
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+
+      rerender(view({ ...ready, refreshing: true }));
+      expect(screen.getByRole('textbox')).toBe(input);
+
+      rerender(view(stale));
+      expect(screen.getByRole('status')).toHaveTextContent(/Hooks could not be refreshed/);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByRole('textbox')).toBe(input);
+      expect(input).toHaveValue('unsaved draft');
+      expect(mounted).toHaveBeenCalledTimes(1);
+      expect(unmounted).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: /Try again/ }));
+      expect(ready.reload).toHaveBeenCalledTimes(1);
+
+      rerender(view({ ...stale, refreshing: true }));
+      expect(screen.getByRole('button', { name: /Try again/ })).toBeDisabled();
+      fireEvent.change(input, { target: { value: 'edited while stale' } });
+
+      rerender(view(ready));
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      expect(screen.getByRole('textbox')).toBe(input);
+      expect(input).toHaveValue('edited while stale');
+      expect(mounted).toHaveBeenCalledTimes(1);
+      expect(unmounted).not.toHaveBeenCalled();
+      unmount();
+      expect(unmounted).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('renders custom loading content when there is no data', () => {
+    const children = vi.fn();
+    render(
+      <ResourceView
+        resource={resource<string[]>({ status: 'loading', refreshing: true })}
+        subject="Hooks"
+        loading={<p>Loading hooks...</p>}
+        className="space-y-3"
+      >
+        {children}
+      </ResourceView>,
     );
-    expect(screen.getByText('hook-a')).toBeInTheDocument();
-    expect(screen.getByText(/Hooks could not be refreshed/)).toBeInTheDocument();
+    expect(screen.getByText('Loading hooks...').parentElement).toHaveClass('space-y-3');
+    expect(children).not.toHaveBeenCalled();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('distinguishes an empty result from a failure', () => {
-    renderView(resource<string[]>({ data: [] }));
+  it('keeps an explicit empty result distinct from a load failure across refreshes', () => {
+    const ready = resource<string[]>({ data: [], updatedAt: 1 });
+    const children = vi.fn();
+
+    function view(res: Resource<string[]>) {
+      return (
+        <ResourceView
+          resource={res}
+          subject="Hooks"
+          isEmpty={(rows) => rows.length === 0}
+          empty={{ title: 'No hooks yet.' }}
+        >
+          {children}
+        </ResourceView>
+      );
+    }
+
+    const { rerender } = render(view(ready));
     expect(screen.getByText('No hooks yet.')).toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    rerender(view({ ...ready, status: 'error', error: new ApiError(503) }));
+    expect(screen.getByText('No hooks yet.')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(/Hooks could not be refreshed/);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    rerender(view(ready));
+    expect(screen.getByText('No hooks yet.')).toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(children).not.toHaveBeenCalled();
   });
 
   it('renders the data when ready', () => {
