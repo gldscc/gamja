@@ -956,8 +956,10 @@ pub fn assert_error(response: &LambdaHttpResponse, status: u16, code: &str, uri:
     let body: Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(response.status.as_u16(), status, "{uri}: {body}");
     assert_eq!(header(response, "x-amzn-errortype"), Some(code), "{uri}");
-    assert_eq!(header(response, "x-amzn-requestid"), Some("req-1"));
-    assert_eq!(body.as_object().unwrap().len(), 1);
+    let request_id = header(response, "x-amzn-requestid").unwrap();
+    assert_eq!(request_id, "req-1");
+    assert_eq!(body.as_object().unwrap().len(), 2);
+    assert_eq!(body["RequestId"], request_id);
     body["message"].as_str().unwrap().to_owned()
 }
 
