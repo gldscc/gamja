@@ -2,8 +2,6 @@ import {
   fetchJson,
   getAdminExternalAuth,
   getAuthStatus,
-  getErasureStatus,
-  getOpsPreflight,
   jsonPost,
   rotateAdminScimToken,
   saveAdminExternalAuth,
@@ -12,10 +10,8 @@ import {
 import type {
   AuthStatus,
   ExternalAuthConfig,
-  PreflightReport,
 } from '@/lib/types';
 import type {
-  ExtendedErasureStatus,
   IlmPolicy,
   NormalizedExternalAuthState,
   OidcDiscoveryTestResp,
@@ -155,21 +151,4 @@ export function saveBackupSchedule(
   csrfToken: string,
 ): Promise<SnapshotSchedule> {
   return jsonPost<SnapshotSchedule>('/console/api/ops/backups/schedules', schedule, csrfToken);
-}
-
-export async function loadTopologyExtras(): Promise<{
-  erasure: ExtendedErasureStatus | null;
-  preflight: PreflightReport | null;
-}> {
-  const [erasureRes, preflightRes] = await Promise.allSettled([
-    getErasureStatus(),
-    getOpsPreflight(),
-  ]);
-  return {
-    erasure:
-      erasureRes.status === 'fulfilled'
-        ? (erasureRes.value as unknown as ExtendedErasureStatus)
-        : null,
-    preflight: preflightRes.status === 'fulfilled' ? preflightRes.value : null,
-  };
 }
