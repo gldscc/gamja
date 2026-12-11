@@ -126,7 +126,7 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          <div className="space-y-1 md:col-span-2">
+          <div className="space-y-1 md:col-span-2 md:only:col-span-3">
             <label className="block text-xs font-medium text-muted">{t('vector.dense_vector')}</label>
             <Input
               value={state.denseVecRaw}
@@ -136,7 +136,7 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
             />
           </div>
 
-          {mode === 'bm25_rrf' ? (
+          {mode === 'bm25_rrf' && (
             <div className="space-y-1">
               <label className="block text-xs font-medium text-muted">
                 {t('vector.sparse_text', { index: state.sparseIndex || t('vector.none_lower') })}
@@ -147,38 +147,41 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
                 placeholder="nvme latency"
               />
             </div>
-          ) : (
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-muted">{t('vector.payload_attribute')}</label>
-              <Select
-                value={state.payloadAttr}
-                onValueChange={state.setPayloadAttr}
-                disabled={!activeTable || activeTable.payload_indexes.length === 0}
-              >
-                <SelectTrigger aria-label={t('vector.payload_attribute_label')}>
-                  <SelectValue placeholder={t('vector.none')} />
-                </SelectTrigger>
-                <SelectContent>
-                  {(activeTable?.payload_indexes ?? []).map((p) => (
-                    <SelectItem key={p.attribute} value={p.attribute}>
-                      {p.attribute} ({p.field_type})
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
           )}
         </div>
       )}
 
-      <PayloadFilterFields
-        payloadOp={state.payloadOp}
-        onChangeOp={state.setPayloadOp}
-        payloadVal={state.payloadVal}
-        onChangeVal={state.setPayloadVal}
-        payloadMax={state.payloadMax}
-        onChangeMax={state.setPayloadMax}
-      />
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+        <div className="space-y-1">
+          <label className="block text-xs font-medium text-muted">{t('vector.payload_attribute')}</label>
+          <Select
+            value={state.payloadAttr}
+            onValueChange={state.setPayloadAttr}
+            disabled={!activeTable || activeTable.payload_indexes.length === 0}
+          >
+            <SelectTrigger aria-label={t('vector.payload_attribute_label')}>
+              <SelectValue placeholder={t('vector.none')} />
+            </SelectTrigger>
+            <SelectContent>
+              {(activeTable?.payload_indexes ?? []).map((p) => (
+                <SelectItem key={p.attribute} value={p.attribute}>
+                  {p.attribute} ({p.field_type})
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="md:col-span-3">
+          <PayloadFilterFields
+            payloadOp={state.payloadOp}
+            onChangeOp={state.setPayloadOp}
+            payloadVal={state.payloadVal}
+            onChangeVal={state.setPayloadVal}
+            payloadMax={state.payloadMax}
+            onChangeMax={state.setPayloadMax}
+          />
+        </div>
+      </div>
     </form>
   );
 }
