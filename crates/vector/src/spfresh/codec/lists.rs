@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::{ByteCursor, FORMAT_VERSION, write_f32_slice};
+use super::{FORMAT_VERSION, read_f32_vec, read_u64_vec, write_f32_slice};
 use crate::{
     DistanceMetric, Error, Quantizer, QuantizerKind, RaBitQ4Quantizer, RawEncoding, Result,
     fastscan::{FASTSCAN_BLOCK_LANES, FastScanBlock32},
@@ -13,7 +13,7 @@ use crate::{
         list::{PostingList, PostingListSpec, PostingSlotMeta},
     },
 };
-use model::binary::{seal_blake3_frame_with, verify_blake3_frame};
+use model::binary::{ByteCursor, seal_blake3_frame_with, verify_blake3_frame};
 
 // Posting header: magic(8) + ver(4) + list_id(4) + list_ver(8) + dim(4)
 //   + metric(1) + qkind(1) + raw(1) + pad(1) + seed(8) + count(4) = 44 bytes
@@ -98,15 +98,15 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
     )?;
     let mut cur = ByteCursor::new(body);
 
-    let version = cur.read_u32()?;
+    let version = cur.read_u32_le()?;
     if version != FORMAT_VERSION {
         return Err(Error::Corruption(
             format!("unsupported SPFresh posting format version {version}").into(),
         ));
     }
-    let list_id: PostingListId = cur.read_u32()?;
-    let list_version = cur.read_u64()?;
-    let dim = cur.read_u32()? as usize;
+    let list_id: PostingListId = cur.read_u32_le()?;
+    let list_version = cur.read_u64_le()?;
+    let dim = cur.read_u32_le()? as usize;
     if dim == 0 {
         return Err(Error::Corruption(
             "posting list dimension cannot be zero".into(),
@@ -121,8 +121,8 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
             "non-zero reserved byte in SPFresh posting".into(),
         ));
     }
-    let rotation_seed = cur.read_u64()?;
-    let count = cur.read_u32()? as usize;
+    let rotation_seed = cur.read_u64_le()?;
+    let count = cur.read_u32_le()? as usize;
 
     let centroid_bytes = dim
         .checked_mul(4)
@@ -153,33 +153,34 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
             .and_then(|v| v.checked_add(raw_bytes))
             .ok_or_else(|| Error::Corruption("posting total length overflow".into()))?;
 
-    if cur.remaining() != expected_rem {
+    if cur.len() != expected_rem {
         return Err(Error::Corruption(
             format!(
                 "SPFresh posting length mismatch: expected {expected_rem} body bytes, got {}",
-                cur.remaining()
+                cur.len()
             )
             .into(),
         ));
     }
 
-    let centroid = cur.read_f32_vec(dim)?;
-    let record_ids = cur.read_u64_vec(count)?;
-    let record_versions = cur.read_u64_vec(count)?;
-    let pk_hashes = cur.read_u64_vec(count)?;
+    let centroid = read_f32_vec(&mut cur, dim)?;
+    let record_ids = read_u64_vec(&mut cur, count)?;
+    let record_versions = read_u64_vec(&mut cur, count)?;
+    let pk_hashes = read_u64_vec(&mut cur, count)?;
 
     let mut packed_fastscan = Vec::with_capacity(block_count);
     for _ in 0..block_count {
-        let slice = cur.read_bytes(block_bytes)?;
+        let slice = cur.read_slice(block_bytes)?;
         let mut block = FastScanBlock32::new(padded_dim)?;
         block.copy_from_bytes(slice)?;
         packed_fastscan.push(block);
     }
 
-    let rabitq4_metas = cur.read_bytes(rq_meta_bytes)?.to_vec();
-    let std_codes = cur.read_bytes(std_code_bytes)?.to_vec();
-    let std_metas = cur.read_bytes(std_meta_bytes)?.to_vec();
-    let raw_vecs = cur.read_bytes(raw_bytes)?.to_vec();
+    let rabitq4_metas = cur.read_slice(rq_meta_bytes)?.to_vec();
+    let std_codes = cur.read_slice(std_code_bytes)?.to_vec();
+    let std_metas = cur.read_slice(std_meta_bytes)?.to_vec();
+    let raw_vecs = cur.read_slice(raw_bytes)?.to_vec();
+    cur.finish()?;
 
     let mut rabitq1_codes = Vec::new();
     if quantizer_kind == QuantizerKind::RaBitQ4 && count > 0 {
