@@ -7,8 +7,9 @@ use contracts::{
     },
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
-        ProjectedInode, ProjectedInodeKind, ProjectedSourceObject, ProjectionActor, ProjectionId,
-        ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
+        ProjectedDirPage, ProjectedInode, ProjectedInodeKind, ProjectedSourceObject,
+        ProjectionActor, ProjectionId, ProjectionMode, ProjectionPort, ProjectionRbacScope,
+        ProjectionRef, ProjectionSource,
     },
 };
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
@@ -206,6 +207,36 @@ impl ProjectionPort for MemPort {
             out.reverse();
         }
         Ok(out)
+    }
+    fn readdir_page(
+        &self,
+        id: &ProjectionId,
+        dir: u64,
+        after: Option<&str>,
+        limit: usize,
+        p: &str,
+        r: &[String],
+    ) -> Result<ProjectedDirPage> {
+        let g = self.0.lock().unwrap();
+        let (pref, inodes, de, _) = g.projs.get(id).ok_or(Error::NotFound)?;
+        pref.rbac.authorize(p, r, false)?;
+        let directory = inodes.get(&dir).cloned().ok_or(Error::NotFound)?;
+        if directory.kind != ProjectedInodeKind::Directory {
+            return Err(FilesError::NotDirectory.into());
+        }
+        let mut children = de
+            .iter()
+            .filter(|((d, name), _)| *d == dir && after.is_none_or(|a| name.as_str() > a));
+        let entries = children
+            .by_ref()
+            .take(limit)
+            .map(|(_, child)| inodes.get(child).cloned().ok_or(Error::NotFound))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ProjectedDirPage {
+            directory,
+            entries,
+            eof: children.next().is_none(),
+        })
     }
     fn read_range(
         &self,

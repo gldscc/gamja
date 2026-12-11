@@ -107,8 +107,12 @@ fn files_subports_compose_into_object_safe_files_port_and_arc_blanket() {
                 eof: true,
             })
         }
-        fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<DirPage> {
-            Ok(DirPage {
+        fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<NameDirPage> {
+            Ok(NameDirPage {
+                directory: FileAttributes {
+                    kind: FileKind::Directory,
+                    ..sample_attrs(0o755)
+                },
                 entries: vec![],
                 eof: true,
             })
@@ -274,8 +278,12 @@ fn read_only_files_port_and_composed_segregated_port_work_with_delegation_macros
                 eof: true,
             })
         }
-        fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<DirPage> {
-            Ok(DirPage {
+        fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<NameDirPage> {
+            Ok(NameDirPage {
+                directory: FileAttributes {
+                    kind: FileKind::Directory,
+                    ..sample_attrs(0o755)
+                },
                 entries: vec![],
                 eof: true,
             })
@@ -608,8 +616,15 @@ fn dir_entry_attrs_serde_compatibility_and_readdir_plus_forwarding() {
                 eof: true,
             })
         }
-        fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<DirPage> {
-            Ok(DirPage::default())
+        fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<NameDirPage> {
+            Ok(NameDirPage {
+                directory: FileAttributes {
+                    kind: FileKind::Directory,
+                    ..sample_attrs(0o755)
+                },
+                entries: vec![],
+                eof: true,
+            })
         }
         fn readlink(&self, _: u64) -> FilesResult<String> {
             Err(FilesError::NotFound)

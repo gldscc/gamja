@@ -470,6 +470,101 @@ fn readdir_plus_populates_attributes_in_single_snapshot_and_paginates() {
     assert_eq!(collected, plus.entries);
 }
 
+#[test]
+fn readdir_names_returns_snapshot_attrs_with_strict_cursor_and_fails_on_stale_child() {
+    use contracts::files::MAX_DIR_PAGE_LIMIT;
+    let dir = tempfile::tempdir().unwrap();
+    let fs = setup(dir.path());
+    let parent = mk(&fs, 1, "names", FileKind::Directory);
+    let z = mk(&fs, parent, "z", FileKind::File);
+    let a = mk(&fs, parent, "a", FileKind::File);
+    let m = mk(&fs, parent, "m", FileKind::Directory);
+    fs.write(z, 0, b"payload").unwrap();
+
+    let version = fs.getattr(parent).unwrap();
+    let first = fs.readdir_names(parent, None, 2).unwrap();
+    assert_eq!(first.directory, version);
+    assert!(!first.eof);
+    assert_eq!(
+        first
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "m"]
+    );
+    for entry in &first.entries {
+        assert_eq!(entry.attrs, Some(fs.getattr(entry.inode).unwrap()));
+    }
+    let exact = fs.readdir_names(parent, Some("a"), 2).unwrap();
+    assert!(exact.eof);
+    assert_eq!(exact.directory, version);
+    assert_eq!(
+        exact
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["m", "z"]
+    );
+    let tail = fs.readdir_names(parent, Some("n"), 2).unwrap();
+    assert!(tail.eof);
+    assert_eq!(tail.directory, version);
+    assert_eq!(tail.entries[0].attrs, Some(fs.getattr(z).unwrap()));
+    let empty = fs
+        .readdir_names(parent, Some("z"), MAX_DIR_PAGE_LIMIT)
+        .unwrap();
+    assert!(empty.eof && empty.entries.is_empty());
+    assert_eq!(empty.directory, version);
+    assert_eq!(
+        fs.readdir_names(m, None, 1).unwrap().directory,
+        fs.getattr(m).unwrap()
+    );
+    for (after, limit) in [(None, 0), (None, MAX_DIR_PAGE_LIMIT + 1), (Some("a/b"), 1)] {
+        assert!(matches!(
+            fs.readdir_names(parent, after, limit),
+            Err(Error::Invalid)
+        ));
+    }
+    assert!(matches!(
+        fs.readdir_names(a, None, 1),
+        Err(Error::NotDirectory)
+    ));
+
+    let zz = mk(&fs, parent, "zz", FileKind::File);
+    let later = fs.readdir_names(parent, Some("z"), 1).unwrap();
+    assert!(later.eof);
+    assert_eq!(later.directory, fs.getattr(parent).unwrap());
+    assert_ne!(later.directory.change, version.change);
+    assert_eq!(later.entries[0].attrs, Some(fs.getattr(zz).unwrap()));
+
+    // Inject a dangling directory row (only in the disposable fixture).
+    // The failure is not swallowed as a successful partial page.
+    let tx = fs.database.begin_write().unwrap();
+    tx.open_table(crate::format::NODES)
+        .unwrap()
+        .remove(z)
+        .unwrap();
+    tx.commit().unwrap();
+    assert!(matches!(
+        fs.readdir_names(parent, Some("m"), 1),
+        Err(Error::Stale)
+    ));
+    // The dangling lookahead is not part of this page; cookie listing still permits missing attrs.
+    assert!(!fs.readdir_names(parent, None, 2).unwrap().eof);
+    let plain = fs.readdir(parent, 0, 8).unwrap();
+    assert!(plain.entries.iter().all(|e| e.attrs.is_none()));
+    let plus = fs.readdir_plus(parent, 0, 8).unwrap();
+    assert!(
+        plus.entries
+            .iter()
+            .find(|e| e.inode == z)
+            .unwrap()
+            .attrs
+            .is_none()
+    );
+}
+
 mod approval;
 mod projection;
 mod properties_trees;

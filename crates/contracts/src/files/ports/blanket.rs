@@ -7,7 +7,8 @@ use super::{
 };
 use crate::files::{
     DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
-    FilesExportInfo, FilesIoPort, FilesMetaPort, FilesResult, WriteGroupError, WriteOp, WriteSlice,
+    FilesExportInfo, FilesIoPort, FilesMetaPort, FilesResult, NameDirPage, WriteGroupError,
+    WriteOp, WriteSlice,
 };
 use std::io::{Read, Write};
 
@@ -40,7 +41,7 @@ impl<T: FilesMetaPort + ?Sized> FilesNamespaceReadPort for T {
         directory: u64,
         after_name: Option<&str>,
         limit: usize,
-    ) -> FilesResult<DirPage> {
+    ) -> FilesResult<NameDirPage> {
         FilesMetaPort::readdir_names(self, directory, after_name, limit)
     }
     fn readlink(&self, inode: u64) -> FilesResult<String> {

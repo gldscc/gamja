@@ -3,7 +3,8 @@ use crate::wire::{Decoder, files as files_wire};
 use contracts::files::{
     DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
     FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort,
-    FilesResult, FilesTreePort, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
+    FilesResult, FilesTreePort, NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError,
+    WriteOp,
 };
 use parking_lot::Mutex;
 use std::{
@@ -36,6 +37,7 @@ type RecordedPatch = (u64, String, EntryCondition, Vec<PropertyChange>);
 struct CountingReaddirPort {
     readdir_calls: AtomicUsize,
     readdir_plus_calls: AtomicUsize,
+    readdir_names_calls: AtomicUsize,
     patched: Mutex<Option<RecordedPatch>>,
 }
 
@@ -81,8 +83,29 @@ impl FilesMetaPort for CountingReaddirPort {
             eof: true,
         })
     }
-    fn readdir_names(&self, _: u64, _: Option<&str>, _: usize) -> FilesResult<DirPage> {
-        Ok(DirPage::default())
+    fn readdir_names(
+        &self,
+        directory: u64,
+        after: Option<&str>,
+        limit: usize,
+    ) -> FilesResult<NameDirPage> {
+        self.readdir_names_calls.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(directory, 1);
+        assert_eq!(after, Some("before.txt"));
+        assert_eq!(limit, 2);
+        Ok(NameDirPage {
+            directory: FileAttributes {
+                kind: FileKind::Directory,
+                ..sample_attrs(directory)
+            },
+            entries: vec![DirEntry {
+                cookie: 5,
+                name: "item.txt".into(),
+                inode: 42,
+                attrs: Some(sample_attrs(42)),
+            }],
+            eof: true,
+        })
     }
     fn create(
         &self,
@@ -244,6 +267,50 @@ fn cmd_readdir_wire_round_trip_and_dispatch_include_attrs() {
         serde_json::from_str(r#"{"directory":1,"after_cookie":0,"after_name":null,"limit":64}"#)
             .unwrap();
     assert!(!legacy.include_attrs);
+}
+
+#[test]
+fn cmd_readdir_names_wire_returns_directory_version_and_child_attrs() {
+    let port = CountingReaddirPort::default();
+    let mut req = files_wire::ReaddirReq {
+        directory: 1,
+        after_cookie: None,
+        after_name: Some("before.txt".into()),
+        limit: 2,
+        include_attrs: true,
+    };
+    let encode = |req: &files_wire::ReaddirReq| {
+        files_wire::encode_json_request(files_wire::CMD_READDIR, req)
+            .unwrap()
+            .finish()
+            .unwrap()
+    };
+    let response = dispatch(&port, &encode(&req)).unwrap();
+    let mut decoder = Decoder::response(&response).unwrap();
+    let page: NameDirPage = files_wire::decode_files_result(&mut decoder)
+        .unwrap()
+        .unwrap();
+    decoder.finish().unwrap();
+    assert_eq!(
+        page.directory,
+        FileAttributes {
+            kind: FileKind::Directory,
+            ..sample_attrs(1)
+        }
+    );
+    assert!(page.eof);
+    assert_eq!(page.entries[0].name, "item.txt");
+    assert_eq!(page.entries[0].attrs, Some(sample_attrs(42)));
+    for limit in [0, contracts::files::MAX_DIR_PAGE_LIMIT + 1] {
+        req.limit = limit;
+        assert!(matches!(
+            dispatch(&port, &encode(&req)),
+            Err(model::Error::InvalidArgument(_))
+        ));
+    }
+    assert_eq!(port.readdir_names_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(port.readdir_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(port.readdir_plus_calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]

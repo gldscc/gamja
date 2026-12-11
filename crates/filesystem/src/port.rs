@@ -9,7 +9,7 @@ use contracts::{
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
         FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult,
-        FilesTreePort, MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES, MAX_WRITE_GROUP_OPS,
+        FilesTreePort, MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES, MAX_WRITE_GROUP_OPS, NameDirPage,
         PropertyChange, TreeEditKind, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
     },
 };
@@ -60,7 +60,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
         directory: u64,
         after_name: Option<&str>,
         limit: usize,
-    ) -> FilesResult<DirPage> {
+    ) -> FilesResult<NameDirPage> {
         self.readdir_names(directory, after_name, limit.min(MAX_DIR_PAGE_LIMIT))
             .map_err(FilesError::from)
     }

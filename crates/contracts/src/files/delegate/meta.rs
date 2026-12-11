@@ -114,7 +114,7 @@ macro_rules! delegate_files_meta_port {
             directory: u64,
             after_name: ::core::option::Option<&str>,
             limit: usize,
-        ) -> $crate::files::FilesResult<$crate::files::DirPage> {
+        ) -> $crate::files::FilesResult<$crate::files::NameDirPage> {
             $($prep)*
             $crate::$($seg)::+::readdir_names($target, directory, after_name, limit)
         }

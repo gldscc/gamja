@@ -11,8 +11,8 @@ use contracts::{
     test_support::{MemFiles, MemTable},
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
-        ProjectedInode, ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionMode,
-        ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
+        ProjectedDirPage, ProjectedInode, ProjectedInodeKind, ProjectionActor, ProjectionId,
+        ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionRef, ProjectionSource,
     },
 };
 use gamja_gw_nfs::{
@@ -262,6 +262,35 @@ impl ProjectionPort for MemProjectionPort {
         let (pref, inodes) = g.projs.get(id).ok_or(Error::NotFound)?;
         pref.rbac.authorize(p, r, false)?;
         Ok(inodes.values().filter(|x| x.inode != 1).cloned().collect())
+    }
+    fn readdir_page(
+        &self,
+        id: &ProjectionId,
+        dir: u64,
+        after: Option<&str>,
+        limit: usize,
+        p: &str,
+        r: &[String],
+    ) -> Result<ProjectedDirPage> {
+        let g = self.0.lock().unwrap();
+        let (pref, inodes) = g.projs.get(id).ok_or(Error::NotFound)?;
+        pref.rbac.authorize(p, r, false)?;
+        let directory = inodes.get(&dir).cloned().ok_or(Error::NotFound)?;
+        let mut entries: Vec<_> = inodes
+            .values()
+            .filter(|n| {
+                n.inode != dir && n.parent_inode == dir && after.is_none_or(|a| n.name.as_str() > a)
+            })
+            .cloned()
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let eof = entries.len() <= limit;
+        entries.truncate(limit);
+        Ok(ProjectedDirPage {
+            directory,
+            entries,
+            eof,
+        })
     }
     fn read_range(
         &self,

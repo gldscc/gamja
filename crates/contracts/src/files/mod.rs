@@ -14,9 +14,9 @@ pub use error::{FilesError, FilesResult, WriteGroupError};
 pub use types::{
     DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FileTime,
     FilesExportInfo, INODE_BITS, LOCAL_INODE_MAX, MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES,
-    MAX_PROPERTY_NAME_BYTES, MAX_PROPERTY_NAMESPACE_BYTES, MAX_WRITE_GROUP_OPS, PropertyChange,
-    ROOT_INODE, TreeEditKind, TreeEditRequest, TreeEntrySpec, WriteOp, WritePrecondition,
-    WriteSlice,
+    MAX_PROPERTY_NAME_BYTES, MAX_PROPERTY_NAMESPACE_BYTES, MAX_WRITE_GROUP_OPS, NameDirPage,
+    PropertyChange, ROOT_INODE, TreeEditKind, TreeEditRequest, TreeEntrySpec, WriteOp,
+    WritePrecondition, WriteSlice,
 };
 
 use std::{
@@ -45,13 +45,14 @@ pub trait FilesMetaPort: Send + Sync {
     ) -> FilesResult<DirPage> {
         self.readdir(directory, after_cookie, limit)
     }
-    /// Lexicographic directory listing for WebDAV / Console pagination.
+    /// Bounded lexicographic directory listing for WebDAV / Console pagination.
+    /// Directory version and all entry attributes are read from the same admitted snapshot.
     fn readdir_names(
         &self,
         directory: u64,
         after_name: Option<&str>,
         limit: usize,
-    ) -> FilesResult<DirPage>;
+    ) -> FilesResult<NameDirPage>;
     fn create(
         &self,
         directory: u64,

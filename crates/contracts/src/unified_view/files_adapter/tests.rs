@@ -21,9 +21,24 @@ struct PagedSpyProjectionPort {
     entries: BTreeMap<String, ProjectedInode>,
     full_readdir_calls: AtomicUsize,
     page_calls: AtomicUsize,
+    getattr_calls: AtomicUsize,
 }
 
 impl PagedSpyProjectionPort {
+    fn root() -> ProjectedInode {
+        ProjectedInode {
+            inode: ROOT_INODE,
+            parent_inode: ROOT_INODE,
+            name: "/".into(),
+            full_path: "/".into(),
+            kind: ProjectedInodeKind::Directory,
+            size_bytes: 0,
+            mode: 0o555,
+            mtime_secs: 1,
+            spans: Vec::new(),
+        }
+    }
+
     fn with_names(names: &[&str]) -> Self {
         let entries = names
             .iter()
@@ -49,6 +64,7 @@ impl PagedSpyProjectionPort {
             entries,
             full_readdir_calls: AtomicUsize::new(0),
             page_calls: AtomicUsize::new(0),
+            getattr_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -93,18 +109,9 @@ impl ProjectionPort for PagedSpyProjectionPort {
         _: &str,
         _: &[String],
     ) -> model::Result<ProjectedInode> {
+        self.getattr_calls.fetch_add(1, Ordering::Relaxed);
         if inode == ROOT_INODE {
-            return Ok(ProjectedInode {
-                inode: ROOT_INODE,
-                parent_inode: ROOT_INODE,
-                name: "/".into(),
-                full_path: "/".into(),
-                kind: ProjectedInodeKind::Directory,
-                size_bytes: 0,
-                mode: 0o555,
-                mtime_secs: 1,
-                spans: Vec::new(),
-            });
+            return Ok(Self::root());
         }
         self.entries
             .values()
@@ -164,6 +171,7 @@ impl ProjectionPort for PagedSpyProjectionPort {
         let eof = filtered.len() <= limit;
         filtered.truncate(limit);
         Ok(ProjectedDirPage {
+            directory: Self::root(),
             entries: filtered,
             eof,
         })
@@ -348,7 +356,22 @@ fn cursor_paging_readdir_and_readdir_names_avoid_full_readdir() {
         (Some("c"), false, vec!["d", "e"]),
         (Some("e"), true, vec!["f", "g"]),
     ] {
+        let calls = spy.page_calls.load(Ordering::Relaxed);
         let p = files.readdir_names(ROOT_INODE, after, 2).unwrap();
+        assert_eq!(spy.page_calls.load(Ordering::Relaxed), calls + 1);
+        assert_eq!(spy.getattr_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            p.directory,
+            super::helpers::to_file_attributes(&PagedSpyProjectionPort::root())
+        );
+        for entry in &p.entries {
+            assert_eq!(
+                entry.attrs,
+                Some(super::helpers::to_file_attributes(
+                    &spy.entries[&entry.name]
+                ))
+            );
+        }
         assert_eq!(p.eof, eof);
         assert_eq!(
             p.entries

@@ -21,7 +21,7 @@ mod blanket;
 
 use super::{
     DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes, FilesError,
-    FilesExportInfo, FilesResult, WriteGroupError, WriteOp, WriteSlice,
+    FilesExportInfo, FilesResult, NameDirPage, WriteGroupError, WriteOp, WriteSlice,
 };
 use std::io::{Read, Write};
 
@@ -79,13 +79,14 @@ pub trait FilesNamespaceReadPort: Send + Sync {
     ) -> FilesResult<DirPage> {
         self.readdir(directory, after_cookie, limit)
     }
-    /// Lexicographic directory listing for WebDAV / Console pagination.
+    /// Bounded lexicographic directory listing for WebDAV / Console pagination.
+    /// Directory version and all entry attributes are read from the same admitted snapshot.
     fn readdir_names(
         &self,
         directory: u64,
         after_name: Option<&str>,
         limit: usize,
-    ) -> FilesResult<DirPage>;
+    ) -> FilesResult<NameDirPage>;
     fn readlink(&self, inode: u64) -> FilesResult<String>;
 }
 

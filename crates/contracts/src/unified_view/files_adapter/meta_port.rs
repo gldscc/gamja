@@ -5,7 +5,7 @@ use super::{ProjectedFilesAdapter, STREAM_CHUNK_BYTES, helpers::to_file_attribut
 use crate::{
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
-        FilesExportInfo, FilesMetaPort, FilesResult, MAX_WRITE_GROUP_OPS, ROOT_INODE,
+        FilesExportInfo, FilesMetaPort, FilesResult, MAX_WRITE_GROUP_OPS, NameDirPage, ROOT_INODE,
     },
     unified_view::ProjectionActor,
 };
@@ -95,7 +95,7 @@ impl FilesMetaPort for ProjectedFilesAdapter {
         directory: u64,
         after_name: Option<&str>,
         limit: usize,
-    ) -> FilesResult<DirPage> {
+    ) -> FilesResult<NameDirPage> {
         self.readdir_by_names(directory, after_name, limit)
     }
 

@@ -645,10 +645,12 @@ fn readdir_page_readonly_empty_exact_mid_cursor_and_multipage() -> Result<()> {
     ))?;
     let ep = proj.readdir_page(&empty_pid, 1, None, 8, "alice", &[])?;
     assert!(ep.entries.is_empty() && ep.eof);
+    assert_eq!(ep.directory, proj.getattr(&empty_pid, 1, "alice", &[])?);
 
     let exact = proj.readdir_page(&pid, data_dir.inode, None, 11, "alice", &[])?;
     assert_eq!(exact.entries.len(), 11);
     assert!(exact.eof);
+    assert_eq!(exact.directory, data_dir);
 
     for (cursor, limit, expected, eof) in [
         (
@@ -661,6 +663,7 @@ fn readdir_page_readonly_empty_exact_mid_cursor_and_multipage() -> Result<()> {
         (Some("zzz"), 5, vec![], true),
     ] {
         let p = proj.readdir_page(&pid, data_dir.inode, cursor, limit, "alice", &[])?;
+        assert_eq!(p.directory, data_dir);
         assert_eq!(
             p.entries
                 .iter()

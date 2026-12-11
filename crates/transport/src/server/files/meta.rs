@@ -81,16 +81,20 @@ fn dispatch_directory_op(port: &dyn FilesPort, cmd: u8, mut d: Decoder<'_>) -> R
             if req.limit == 0 || req.limit > MAX_DIR_PAGE_LIMIT {
                 return Err(Error::InvalidArgument("invalid files readdir limit".into()));
             }
-            let res = if let Some(after_cookie) = req.after_cookie {
-                if req.include_attrs {
+            if let Some(after_cookie) = req.after_cookie {
+                let page = if req.include_attrs {
                     port.readdir_plus(req.directory, after_cookie, req.limit)
                 } else {
                     port.readdir(req.directory, after_cookie, req.limit)
-                }
+                };
+                files_wire::encode_files_result(page)
             } else {
-                port.readdir_names(req.directory, req.after_name.as_deref(), req.limit)
-            };
-            files_wire::encode_files_result(res)
+                files_wire::encode_files_result(port.readdir_names(
+                    req.directory,
+                    req.after_name.as_deref(),
+                    req.limit,
+                ))
+            }
         }
         files_wire::CMD_CREATE => {
             let req: files_wire::CreateReq = files_wire::decode_json_payload(&mut d)?;

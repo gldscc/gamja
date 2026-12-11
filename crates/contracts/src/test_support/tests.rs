@@ -302,6 +302,12 @@ fn mem_files_supports_full_files_port_surface() {
         .unwrap();
     assert_eq!(page2.entries.len(), 1);
     assert!(page2.eof);
+    let directory = port.getattr(dir).unwrap();
+    assert_eq!(page1.directory, directory);
+    assert_eq!(page2.directory, directory);
+    for entry in page1.entries.iter().chain(&page2.entries) {
+        assert_eq!(entry.attrs, Some(port.getattr(entry.inode).unwrap()));
+    }
 
     // Non-empty directory cannot be removed.
     assert_eq!(port.remove(1, "docs"), Err(FilesError::NotEmpty));

@@ -463,6 +463,14 @@ fn projected_reads_and_live_epoch_reflect_uncheckpointed_approvals() {
         (proj.size, proj.change, proj.mtime.seconds),
         (16, ed.change + 2, 1_001)
     );
+    let page = fs.readdir_names(fs.root(), None, 2).unwrap();
+    assert!(page.eof);
+    assert_eq!(page.directory, fs.getattr(fs.root()).unwrap());
+    assert_eq!(page.entries[0].name, "clean");
+    assert_eq!(page.entries[0].attrs, Some(cl.clone()));
+    assert_eq!(page.entries[1].name, "edited");
+    assert_eq!(page.entries[1].attrs, Some(proj.clone()));
+    assert_eq!(ap.pending_len(), 2);
     let mut buf = [0u8; 32];
     assert_eq!(
         (fs.read(ed.inode, 0, &mut buf).unwrap(), &buf[..16]),
@@ -861,6 +869,7 @@ fn fenced_approval_fails_closed_across_reads_and_mutations() {
     fenced(fs.lookup(r, "f"));
     fenced(fs.readdir(r, 0, 16));
     fenced(fs.readdir_names(r, None, 16));
+    fenced(fs.readdir_names(r, None, 0));
     fenced(fs.parent(r));
     fenced(fs.readlink(link));
     fenced(fs.file_properties(file));
