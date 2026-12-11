@@ -80,7 +80,7 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
           <ul className="my-2 list-inside list-disc">
             {unreconciledTargets.map(({ action, target, outcome }) => (
               <li key={JSON.stringify([action, target])}>
-                <span className="font-code">{action}: {target}</span> — {reconciliationMessage(outcome)}
+                <span className="font-code">{action}: {target}</span> - {reconciliationMessage(outcome)}
               </li>
             ))}
           </ul>
