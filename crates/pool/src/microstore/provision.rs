@@ -230,10 +230,13 @@ fn open_or_create_owner(
         ));
     };
     let open = || {
-        let store = Pool::open_store_with_profile(Group::open(paths)?, limits.clone(), profile)?;
-        crate::owner::lifecycle::approve_store_backings(&store)?;
-        Pool::initialize_quota_baselines_on_store(&store, catalog)?;
-        Owner::open_bound_store_with_fabric(store, fabric.clone())
+        Owner::open_for_serving_with_profile(
+            paths,
+            limits.clone(),
+            fabric.clone(),
+            profile,
+            catalog,
+        )
     };
     match fs::metadata(primary) {
         Ok(meta) if meta.is_file() => open(),

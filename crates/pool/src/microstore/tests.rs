@@ -112,6 +112,38 @@ fn hdd_enforces_single_shard_and_nvme_scales_single_and_multi_shard() -> Result<
 }
 
 #[test]
+fn every_microstore_uses_runtime_profile_on_provision_and_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut config = MicroStoreConfig::default();
+    config.runtime_profile.per_shard_memtable_budget = 7 << 20;
+    config.runtime_profile.wal_group_commit_max = 37;
+    let disks = vec![spec(
+        "nvme-profile",
+        dir.path().join("profile"),
+        MediaClass::Nvme,
+        Some(4),
+    )];
+
+    for _ in 0..2 {
+        let router = MicroStoreRouter::open(config.clone(), disks.clone())?;
+        let shards = router.shards();
+        assert_eq!(shards.len(), 4);
+        for shard in shards.iter() {
+            assert_eq!(
+                shard.store.overlay_flush_threshold_bytes(),
+                config.runtime_profile.per_shard_memtable_budget
+            );
+            assert_eq!(
+                shard.store.wal_group_commit_max(),
+                config.runtime_profile.wal_group_commit_max
+            );
+            assert!(!shard.store.device_io_stats()?.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn four_parallel_disk_microstores_scale_writes_and_support_live_hot_disk_add() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let p = dir.path();
