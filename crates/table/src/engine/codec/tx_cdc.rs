@@ -2,10 +2,7 @@
 
 use crate::{
     engine::{
-        codec::{
-            ROW_TAG_INLINE, ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_slab_payload,
-            encode_inline_or_slab_tx, encode_item_bytes,
-        },
+        codec::{decode_tagged_or_slab, encode_inline_or_slab_tx, encode_item_bytes},
         write_tx::TableWriteTx,
     },
     keys,
@@ -208,17 +205,7 @@ pub fn decode_cdc_from_snapshot_with_limit(
     raw: &[u8],
     max_item_bytes: usize,
 ) -> Result<TableStreamRecord> {
-    let (&tag, rest) = raw
-        .split_first()
-        .ok_or_else(|| Error::corruption("empty stored CDC record"))?;
-    match tag {
-        ROW_TAG_INLINE => decode_cdc_record_with_limit(rest, max_item_bytes),
-        ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => {
-            let bytes = decode_slab_payload(slab, tag, rest)?;
-            decode_cdc_record_with_limit(&bytes, max_item_bytes)
-        }
-        _ => Err(Error::corruption("unknown stored CDC tag")),
-    }
+    decode_cdc_record_with_limit(&decode_tagged_or_slab(slab, raw)?, max_item_bytes)
 }
 
 /// Binary-encodes a `TableStreamRecord` for `/cdc/<seq>` outbox storage (`GJCD01`).

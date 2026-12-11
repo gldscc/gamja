@@ -13,7 +13,10 @@ use crate::{
 };
 use model::{
     Error, Result,
-    binary::{BinaryReader, BinaryWriter, Magic, open_sealed_frame, seal_versioned_frame},
+    binary::{
+        BinaryReader, BinaryWriter, Magic, open_sealed_frame, seal_versioned_frame,
+        seal_versioned_frame_with_prefix,
+    },
 };
 
 /// Sealed frame magic for standalone [`AutoRagDlqEntry`] records.
@@ -263,6 +266,11 @@ pub fn decode_dlq_entry(bytes: &[u8]) -> Result<AutoRagDlqEntry> {
 
 /// Encode a persisted [`AutoRagDlqRecord`] into a compact BLAKE3-sealed binary frame.
 pub fn encode_dlq_record(record: &AutoRagDlqRecord) -> Result<Vec<u8>> {
+    encode_dlq_record_with_prefix(record, &[])
+}
+
+/// Encode a caller-owned prefix and a persisted DLQ frame in the same buffer.
+pub fn encode_dlq_record_with_prefix(record: &AutoRagDlqRecord, prefix: &[u8]) -> Result<Vec<u8>> {
     let payload_hint = record
         .event
         .payload
@@ -275,7 +283,8 @@ pub fn encode_dlq_record(record: &AutoRagDlqRecord) -> Result<Vec<u8>> {
                 .as_ref()
                 .map_or(0, |chunks| chunks.iter().map(Vec::len).sum()),
         );
-    seal_versioned_frame(
+    seal_versioned_frame_with_prefix(
+        prefix,
         AUTO_RAG_DLQ_RECORD_MAGIC,
         CODEC_VERSION,
         ENDIAN,

@@ -12,9 +12,11 @@ mod stats;
 
 pub use dlq::{
     AUTO_RAG_DLQ_ENTRY_MAGIC, AUTO_RAG_DLQ_RECORD_MAGIC, AutoRagDlqRecord, decode_dlq_entry,
-    decode_dlq_record, encode_dlq_entry, encode_dlq_record,
+    decode_dlq_record, encode_dlq_entry, encode_dlq_record, encode_dlq_record_with_prefix,
 };
-pub use index::{AUTO_RAG_IDX_MAGIC, decode_chunk_index, encode_chunk_index};
+pub use index::{
+    AUTO_RAG_IDX_MAGIC, decode_chunk_index, encode_chunk_index, encode_chunk_index_with_prefix,
+};
 pub use policy::{AUTO_RAG_POLICY_MAGIC, decode_policy, encode_policy};
 pub use stats::{AUTO_RAG_STATS_MAGIC, decode_stats, encode_stats};
 

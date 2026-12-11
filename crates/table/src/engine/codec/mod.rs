@@ -33,7 +33,7 @@ pub const SLAB_SPILL_THRESHOLD_BYTES: usize = 4096;
 /// Multi-extent threshold (`256 KiB`): payloads exceeding this split across `ROW_TAG_SLAB_MULTI`.
 const SLAB_MULTI_CHUNK_BYTES: usize = 256 * 1024;
 
-pub(crate) const ROW_TAG_INLINE: u8 = 0x00;
+const ROW_TAG_INLINE: u8 = 0x00;
 pub(crate) const ROW_TAG_SLAB: u8 = 0x03;
 pub(crate) const ROW_TAG_SLAB_MULTI: u8 = 0x04;
 const LSI_TAG_INLINE: u8 = 0x00;
@@ -163,11 +163,7 @@ pub(crate) fn release_slab_blob_tx(tx: &mut TableWriteTx, old_raw: Option<&[u8]>
     Ok(())
 }
 
-pub(super) fn decode_slab_payload(
-    slab: &dyn SlabPort,
-    tag: u8,
-    rest: &[u8],
-) -> Result<RawOrSlab<'static>> {
+fn decode_slab_payload(slab: &dyn SlabPort, tag: u8, rest: &[u8]) -> Result<RawOrSlab<'static>> {
     match tag {
         ROW_TAG_SLAB => {
             let ptr = ExtentPtr::decode(rest)?;
@@ -229,15 +225,41 @@ pub(super) fn encode_inline_or_slab_tx(
     old_raw: Option<&[u8]>,
     write_payload: impl FnOnce(&mut Vec<u8>) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(256);
-    out.push(ROW_TAG_INLINE);
-    write_payload(&mut out)?;
-    if out.len() - 1 < SLAB_SPILL_THRESHOLD_BYTES {
-        release_slab_blob_tx(tx, old_raw)?;
-        return Ok(out);
+    TaggedPayload::encode(|prefix| {
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(prefix);
+        write_payload(&mut out)?;
+        Ok(out)
+    })?
+    .store_tx(tx, old_raw)
+}
+
+/// An inline-tagged payload ready for the slab spill decision.
+pub(crate) struct TaggedPayload(Vec<u8>);
+
+impl TaggedPayload {
+    /// Let a metadata encoder emit the inline tag and body in the same allocation.
+    pub(crate) fn encode(
+        encode_with_prefix: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let out = encode_with_prefix(&[ROW_TAG_INLINE])?;
+        if out.first() != Some(&ROW_TAG_INLINE) {
+            return Err(Error::InvalidArgument(
+                "payload encoder omitted the inline tag".into(),
+            ));
+        }
+        Ok(Self(out))
     }
-    encode_slab_payload_into_tx(tx, 1, old_raw, &mut out)?;
-    Ok(out)
+
+    pub(crate) fn store_tx(self, tx: &mut TableWriteTx, old_raw: Option<&[u8]>) -> Result<Vec<u8>> {
+        let Self(mut out) = self;
+        if out.len() - 1 < SLAB_SPILL_THRESHOLD_BYTES {
+            release_slab_blob_tx(tx, old_raw)?;
+        } else {
+            encode_slab_payload_into_tx(tx, 1, old_raw, &mut out)?;
+        }
+        Ok(out)
+    }
 }
 
 /// Serializes an `Item` for B+Tree storage under the default 400 KiB limit, spilling payloads
@@ -293,16 +315,22 @@ pub fn decode_row_from_write_tx_with_limit(
 }
 
 fn decode_row_with(raw: &[u8], slab: &dyn SlabPort, max_item_bytes: usize) -> Result<Item> {
+    decode_item_bytes_with_limit(&decode_tagged_or_slab(slab, raw)?, max_item_bytes)
+}
+
+/// Decodes a strict tagged envelope, borrowing the inline body and rejecting empty/unknown tags.
+/// Raw metadata must instead use [`decode_raw_or_slab`].
+pub(crate) fn decode_tagged_or_slab<'a>(
+    slab: &dyn SlabPort,
+    raw: &'a [u8],
+) -> Result<RawOrSlab<'a>> {
     let (&tag, rest) = raw
         .split_first()
-        .ok_or_else(|| Error::corruption("empty stored row value"))?;
+        .ok_or_else(|| Error::corruption("empty tagged payload"))?;
     match tag {
-        ROW_TAG_INLINE => decode_item_bytes_with_limit(rest, max_item_bytes),
-        ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => {
-            let bytes = decode_slab_payload(slab, tag, rest)?;
-            decode_item_bytes_with_limit(&bytes, max_item_bytes)
-        }
-        _ => Err(Error::corruption("unknown stored row tag")),
+        ROW_TAG_INLINE => Ok(RawOrSlab::Inline(rest)),
+        ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => decode_slab_payload(slab, tag, rest),
+        _ => Err(Error::corruption("unknown tag in stored payload")),
     }
 }
 

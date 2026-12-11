@@ -10,18 +10,20 @@ use crate::{
         },
         store::{
             dlq_key, dlq_policy_prefix, encode_policy_inline, encode_stats_inline,
-            encode_tagged_record_tx, idx_key, idx_policy_prefix, load_idx_snap, load_policy_snap,
-            load_stats_snap, policy_key, read_tagged_dlq_snap, stats_key,
+            encode_tagged_dlq, encode_tagged_index, idx_key, idx_policy_prefix, load_idx_snap,
+            load_policy_snap, load_stats_snap, policy_key, read_tagged_dlq_snap, stats_key,
         },
     },
-    engine::{TableEngine, codec::release_slab_blob_tx, store_io::scan_snapshot_prefix},
+    engine::{
+        TableEngine,
+        codec::{TaggedPayload, release_slab_blob_tx},
+        store_io::scan_snapshot_prefix,
+    },
 };
 use contracts::auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagEventKind,
     AutoRagObjectEvent, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, DocChunkIndexRecord,
-    codec::{
-        AutoRagDlqRecord, bound_dlq_error, decode_policy, encode_chunk_index, encode_dlq_record,
-    },
+    codec::{AutoRagDlqRecord, bound_dlq_error, decode_policy},
 };
 #[cfg(test)]
 use contracts::events::CloudEvent;
@@ -359,11 +361,11 @@ impl AutoRagWorker {
                         rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
                         rec.entry.error = bound_dlq_error(&err.to_string());
                         rec.entry.failed_at_ms = now_ms();
-                        let raw_rec = encode_dlq_record(&rec)?;
+                        let payload = encode_tagged_dlq(&rec)?;
                         self.commit_dlq_failure(
                             &rec.entry.policy_id,
                             &dlq_key,
-                            raw_rec,
+                            payload,
                             &rec.entry.error,
                             false,
                         )?;
@@ -417,7 +419,7 @@ impl AutoRagWorker {
             },
             event.clone(),
         )?;
-        let encoded = encode_dlq_record(&dlq_rec)?;
+        let encoded = encode_tagged_dlq(&dlq_rec)?;
         let d_key = dlq_key(&policy.policy_id, &entry_id);
         self.commit_dlq_failure(
             &policy.policy_id,
@@ -495,7 +497,7 @@ impl AutoRagWorker {
         &self,
         policy_id: &str,
         key: &[u8],
-        payload: Vec<u8>,
+        payload: TaggedPayload,
         err_msg: &str,
         increment_counts: bool,
     ) -> Result<()> {
@@ -513,7 +515,7 @@ impl AutoRagWorker {
             stats.last_error = Some(bound_dlq_error(err_msg));
             let encoded_stats = encode_stats_inline(&stats)?;
             let old_raw = tx.get(key)?;
-            let stored = encode_tagged_record_tx(tx, payload.clone(), old_raw.as_deref())?;
+            let stored = payload.store_tx(tx, old_raw.as_deref())?;
             tx.put_auto_rag_kv(key, &stored)?;
             tx.put_auto_rag_kv(&skey, &encoded_stats)
         })
@@ -530,7 +532,7 @@ impl AutoRagWorker {
         let encoded_rec = outcome
             .new_record
             .as_ref()
-            .map(encode_chunk_index)
+            .map(encode_tagged_index)
             .transpose()?;
         let sync_ms = event.timestamp_ms.max(now_ms());
         let skey = stats_key(&policy.policy_id);
@@ -563,9 +565,9 @@ impl AutoRagWorker {
             }
             let encoded_stats = encode_stats_inline(&stats)?;
             let old_idx = tx.get(&idx_k)?;
-            match encoded_rec.as_ref() {
-                Some(bytes) => {
-                    let stored = encode_tagged_record_tx(tx, bytes.clone(), old_idx.as_deref())?;
+            match encoded_rec {
+                Some(payload) => {
+                    let stored = payload.store_tx(tx, old_idx.as_deref())?;
                     tx.put_auto_rag_kv(&idx_k, &stored)?;
                 }
                 None => {
