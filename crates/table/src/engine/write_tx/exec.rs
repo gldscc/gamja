@@ -12,7 +12,7 @@ use contracts::{
     slab::{ExtentPtr, SlabPort},
     table::TableId,
 };
-use model::Result;
+use model::{Error, Result};
 use std::sync::Arc;
 
 pub(crate) struct PendingSlabRelease {
@@ -119,7 +119,18 @@ impl TableEngine {
         }
         let encoded = wtx.encode_tkv1()?;
         wtx.drop_snapshot();
-        if !self.bridge.commit_kv_ops(table_id, &encoded)? {
+        let replicated = self
+            .bridge
+            .commit_kv_ops(table_id, &encoded)
+            .inspect_err(|err| {
+                if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration)
+                    && matches!(err, Error::OutcomeUnknown(_))
+                {
+                    // Replay may publish the staged directory. Keep both extents for recovery.
+                    let _ = wtx.staged_extents.disarm_after_kv_commit();
+                }
+            })?;
+        if !replicated {
             if matches!(
                 ctx.kind,
                 WriteOpKind::CreateTable

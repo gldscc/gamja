@@ -119,7 +119,10 @@ impl MicroStoreTableRouter {
     ) -> Result<Arc<TableRuntime>> {
         let mut guard = self.engines.lock();
         if let Some(existing) = guard.get(&shard.shard_id) {
-            return Ok(Arc::clone(existing));
+            let runtime = Arc::clone(existing);
+            drop(guard);
+            runtime.activate_owner_vector_format()?;
+            return Ok(runtime);
         }
         let dyn_gsi_router: Arc<dyn GsiPartitionRouter> = Arc::new(DynamicGsiPartitionRouter::new(
             Arc::clone(&self.gsi_router),

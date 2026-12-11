@@ -16,6 +16,16 @@ use crate::{
     },
 };
 
+// Bound the flattened input to 16 MiB and the distance work per Lloyd iteration.
+const MAX_SEED_SAMPLE_COMPONENTS: usize = 4 * 1024 * 1024;
+const MAX_SEED_DISTANCE_COMPONENTS: usize = 32 * 1024 * 1024;
+
+fn seed_training_shape(upserts: usize, dim: usize, nlist: usize) -> (usize, usize) {
+    let samples = upserts.min((MAX_SEED_SAMPLE_COMPONENTS / dim).max(1));
+    let list_budget = MAX_SEED_DISTANCE_COMPONENTS / (samples * dim);
+    (samples, nlist.min(samples).min(list_budget.max(1)))
+}
+
 pub(super) struct LireState {
     pub(super) dir: CentroidDirectory,
     pub(super) lists: BTreeMap<PostingListId, PostingList>,
@@ -127,25 +137,34 @@ impl LireState {
     ) -> std::result::Result<(), E> {
         check(LirePhase::Prepare)?;
         let dim = self.dir.config.dim;
-        let seed_nlist = usize::from(self.dir.config.initial_nlist).min(upserts.len());
+        let (sample_count, seed_nlist) = seed_training_shape(
+            upserts.len(),
+            dim,
+            self.dir
+                .config
+                .nlist_target
+                .for_seeding(upserts.len(), self.dir.config.max_list_size),
+        );
+        let samples = upserts.iter().step_by(upserts.len().div_ceil(sample_count));
+        let sample_count = samples.len();
 
         let centroids = if seed_nlist == 1 {
             let mut mean = vec![0.0f64; dim];
-            for u in upserts {
+            for u in samples {
                 check(LirePhase::SeedTraining)?;
                 for (acc, &val) in mean.iter_mut().zip(u.vector.iter()) {
                     *acc += val as f64;
                 }
             }
-            let inv = 1.0 / (upserts.len() as f64);
+            let inv = 1.0 / (sample_count as f64);
             let mut c: Vec<f32> = mean.into_iter().map(|s| (s * inv) as f32).collect();
             if self.dir.config.metric == DistanceMetric::Cosine {
                 crate::normalize_l2_in_place(&mut c);
             }
             c
         } else {
-            let mut flat = Vec::with_capacity(upserts.len() * dim);
-            for u in upserts {
+            let mut flat = Vec::with_capacity(sample_count * dim);
+            for u in samples {
                 check(LirePhase::Prepare)?;
                 flat.extend_from_slice(u.vector);
             }
@@ -297,4 +316,16 @@ pub(super) fn verify_no_duplicate_live_ids<E: From<Error>>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod seed_training_tests {
+    use super::seed_training_shape;
+
+    #[test]
+    fn initial_training_caps_max_schema_work_without_allocating_vectors() {
+        assert_eq!(seed_training_shape(16_384, 16_384, 16_384), (256, 8));
+        assert_eq!(seed_training_shape(100, 32, 13), (100, 13));
+        assert_eq!(seed_training_shape(3, 32, 13), (3, 3));
+    }
 }

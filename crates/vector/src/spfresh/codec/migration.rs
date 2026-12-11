@@ -1,0 +1,44 @@
+//! One-way conversion of a legacy SPFresh directory by its write owner.
+
+use super::header::{DIR_FORMAT_VERSION, TARGET_LEN, TARGET_OFFSET, encode_nlist_target};
+use crate::{
+    Error, Result,
+    spfresh::{CentroidDirectory, DIRECTORY_MAGIC, NlistTarget},
+};
+use model::binary::{read_u32_le, seal_blake3_frame_with, verify_blake3_frame};
+
+const LEGACY_VERSION: u32 = 1;
+const LEGACY_HEADER_BODY_LEN: usize = 48;
+
+/// Reframe a v1 directory with the target resolved by its owner. The centroid
+/// records and their versions retain their original bytes. A v2 directory is
+/// validated as-is so a retry can finish publishing its format stamp.
+pub fn upgrade_directory(bytes: &[u8], target: NlistTarget) -> Result<Option<Vec<u8>>> {
+    let body = verify_blake3_frame(bytes, &DIRECTORY_MAGIC, LEGACY_HEADER_BODY_LEN)?;
+    if read_u32_le(&body[..4])? == DIR_FORMAT_VERSION {
+        check_target(bytes, target)?;
+        return Ok(None);
+    }
+    if read_u32_le(&body[..4])? != LEGACY_VERSION || body[TARGET_OFFSET] != 0 {
+        return Err(Error::corruption("invalid legacy SPFresh directory header"));
+    }
+    let converted = seal_blake3_frame_with(&DIRECTORY_MAGIC, body.len() + TARGET_LEN - 1, |out| {
+        out.extend_from_slice(&DIR_FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&body[4..TARGET_OFFSET]);
+        out.extend_from_slice(&encode_nlist_target(target));
+        out.extend_from_slice(&body[TARGET_OFFSET + 1..]);
+        Ok::<(), Error>(())
+    })?;
+    check_target(&converted, target)?;
+    Ok(Some(converted))
+}
+
+fn check_target(bytes: &[u8], target: NlistTarget) -> Result<()> {
+    let dir = CentroidDirectory::decode(bytes)?;
+    if dir.config.nlist_target != target {
+        return Err(Error::corruption(
+            "SPFresh directory nlist target disagrees with its owner",
+        ));
+    }
+    Ok(())
+}

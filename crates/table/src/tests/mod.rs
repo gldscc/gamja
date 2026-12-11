@@ -4,6 +4,7 @@ mod branch;
 mod gsi_batch;
 mod hybrid;
 mod split_durability;
+mod vector_migration;
 mod wave16b_cdc_and_split;
 mod wave18b_sentinel_rejector;
 mod wave18c_k4_harness;
@@ -174,7 +175,10 @@ fn vector_nlist_drives_initial_maintenance_across_shards() -> Result<()> {
                 vid,
             )?
             .expect("replicated centroid directory after restart");
-            assert_eq!(dir.config.initial_nlist, nlist);
+            assert_eq!(
+                dir.config.nlist_target,
+                vector::spfresh::NlistTarget::Configured(nlist)
+            );
             assert_eq!(dir.next_list_id, u32::from(nlist));
             assert_eq!(dir.entries.len(), usize::from(nlist));
             assert_eq!(dir.entries.iter().map(|entry| entry.count).sum::<u32>(), 32);
@@ -234,7 +238,7 @@ fn vector_nlist_directory_codec_and_lire_small_batch() -> Result<()> {
     };
 
     let mut config = SpfreshConfig::new(2, DistanceMetric::L2, QuantizationKind::Float32);
-    config.initial_nlist = MAX_VECTOR_NLIST;
+    config.nlist_target = vector::spfresh::NlistTarget::Configured(MAX_VECTOR_NLIST);
     config.min_list_size = 1;
     let dir = CentroidDirectory::new(config)?;
     let mut storage = InMemoryPostingStorage::new();

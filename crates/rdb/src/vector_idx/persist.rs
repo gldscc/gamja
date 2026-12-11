@@ -16,7 +16,7 @@ use model::binary::{ByteCursor, checked_u32_len};
 use std::collections::BTreeMap;
 use vector::{
     DistanceMetric,
-    spfresh::{CentroidDirectory, PostingList, PostingListId},
+    spfresh::{CentroidDirectory, PostingList, PostingListId, codec::DIRECTORY_FORMAT_STAMP},
 };
 use volume::{KvOp, Snapshot, Store};
 
@@ -85,6 +85,12 @@ pub(super) fn index_prefix(key: VectorIndexKey) -> Vec<u8> {
 pub(super) fn manifest_key(key: VectorIndexKey) -> Vec<u8> {
     let mut out = index_prefix(key);
     out.push(TAG_MANIFEST);
+    out
+}
+
+pub(super) fn directory_format_key(key: VectorIndexKey) -> Vec<u8> {
+    let mut out = index_prefix(key);
+    out.push(b'f');
     out
 }
 
@@ -269,11 +275,19 @@ fn scan_prefix_entries(snap: &Snapshot, prefix: &[u8]) -> RdbResult<Vec<(Vec<u8>
         .map_err(RdbError::from_model_error)
 }
 
+#[cfg(test)]
 pub(super) fn read_manifest(
     store: &Store,
     key: VectorIndexKey,
 ) -> RdbResult<Option<VectorIndexManifest>> {
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
+    read_manifest_at(&snap, key)
+}
+
+pub(super) fn read_manifest_at(
+    snap: &Snapshot,
+    key: VectorIndexKey,
+) -> RdbResult<Option<VectorIndexManifest>> {
     let mkey = manifest_key(key);
     let decoded = snap
         .get_with(&mkey, |v| Ok(decode_manifest(v)))
@@ -325,6 +339,10 @@ pub(super) fn persist_full_index(
     }
     let manifest_bytes = encode_manifest(&manifest)?;
     owned_ops.push((manifest_key(batch.key), Some(manifest_bytes)));
+    owned_ops.push((
+        directory_format_key(batch.key),
+        Some(DIRECTORY_FORMAT_STAMP.to_vec()),
+    ));
 
     commit_owned_ops(store, durability, &owned_ops)?;
     let _ = slab_guard.disarm_after_kv_commit();
@@ -436,9 +454,20 @@ pub(super) fn hydrate_persisted_index(
     store: &Store,
     slab: &dyn SlabPort,
 ) -> RdbResult<Option<HydratedVectorIndex>> {
-    let Some(manifest) = read_manifest(store, key)? else {
+    let snap = store.snapshot().map_err(RdbError::from_model_error)?;
+    let Some(manifest) = read_manifest_at(&snap, key)? else {
         return Ok(None);
     };
+    let stamped = snap
+        .get_with(&directory_format_key(key), |raw| {
+            Ok(raw == DIRECTORY_FORMAT_STAMP)
+        })
+        .map_err(RdbError::from_model_error)?;
+    if stamped != Some(true) {
+        return Err(RdbError::from_model_error(model::Error::corruption(
+            "RDB vector directory format has not been activated",
+        )));
+    }
     let Some(ptr) = manifest.dir_extent_ptr.as_ref() else {
         return Err(RdbError::from_model_error(model::Error::corruption(
             "persisted vector index manifest missing SlabFabric directory pointer",
@@ -447,7 +476,6 @@ pub(super) fn hydrate_persisted_index(
     let dir_bytes = slab.get(ptr).map_err(RdbError::from_model_error)?;
     let directory = CentroidDirectory::decode(&dir_bytes).map_err(RdbError::from_model_error)?;
 
-    let snap = store.snapshot().map_err(RdbError::from_model_error)?;
     let p_prefix = posting_prefix(key);
     let mut lists = BTreeMap::new();
     for (k, v) in scan_prefix_entries(&snap, &p_prefix)? {
@@ -492,7 +520,7 @@ pub(super) fn hydrate_persisted_index(
     }))
 }
 
-fn commit_owned_ops(
+pub(super) fn commit_owned_ops(
     store: &Store,
     durability: &dyn KvDurabilityPort,
     owned_ops: &[(Vec<u8>, Option<Vec<u8>>)],

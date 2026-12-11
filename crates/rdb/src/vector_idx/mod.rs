@@ -3,6 +3,7 @@
 //! SIMD distance kernels) with durable shard `volume::Store` KV + zero-leak `SlabFabric`
 //! centroid directory extent persistence and automatic restart hydration.
 
+mod migration;
 mod persist;
 
 use crate::{
@@ -114,11 +115,9 @@ fn pk_hash64(pk: &[u8]) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
-fn build_spfresh_config(dim: usize, metric: DistanceMetric, initial_rows: usize) -> SpfreshConfig {
+fn build_spfresh_config(dim: usize, metric: DistanceMetric) -> SpfreshConfig {
     let mut cfg = SpfreshConfig::new(dim, metric, QuantizerKind::Float32);
-    cfg.initial_nlist = u16::try_from((initial_rows / cfg.max_list_size).max(1))
-        .unwrap_or(contracts::table::MAX_VECTOR_NLIST)
-        .min(contracts::table::MAX_VECTOR_NLIST);
+    cfg.nlist_target = vector::spfresh::NlistTarget::Unconfigured;
     cfg
 }
 
@@ -164,10 +163,14 @@ impl VectorIndexRegistry {
         if self.indexes.read().contains_key(&key) {
             return Ok(true);
         }
+        let mut guard = self.indexes.write();
+        if guard.contains_key(&key) {
+            return Ok(true);
+        }
+        migration::activate_directory(self, key, store, slab)?;
         let Some(hydrated) = hydrate_persisted_index(key, store, slab)? else {
             return Ok(false);
         };
-        let mut guard = self.indexes.write();
         guard.entry(key).or_insert_with(|| LiveVectorIndex {
             method: hydrated.manifest.method,
             metric: hydrated.manifest.metric,
@@ -220,7 +223,7 @@ impl VectorIndexRegistry {
             .unwrap_or(VectorOpClass::L2)
             .to_distance_metric();
         let effective_dim = dim.max(initial.first().map_or(0, |(_, v)| v.len())).max(1);
-        let cfg = build_spfresh_config(effective_dim, metric, initial.len());
+        let cfg = build_spfresh_config(effective_dim, metric);
         let dir = CentroidDirectory::new(cfg).map_err(RdbError::from_model_error)?;
         let mut live = LiveVectorIndex {
             method: meta.method,
@@ -294,6 +297,7 @@ impl VectorIndexRegistry {
         let manifest = live.manifest();
         // Final cancellation boundary before the non-interruptible durable
         // persistence and in-memory publication section.
+        let mut indexes = self.indexes.write();
         check_deadline(None)?;
         let new_ptr = persist_full_index(
             &DurableBuildBatch {
@@ -309,15 +313,10 @@ impl VectorIndexRegistry {
         )?;
         live.dir_extent_ptr = new_ptr;
 
-        let prev = self.indexes.write().insert(key, live);
+        let prev = indexes.insert(key, live);
         if let Some(old) = prev
             && let Some(ptr) = old.dir_extent_ptr
-            && Some(&ptr)
-                != self
-                    .indexes
-                    .read()
-                    .get(&key)
-                    .and_then(|l| l.dir_extent_ptr.as_ref())
+            && Some(ptr) != new_ptr
         {
             // Already released by `persist_full_index` when matching on-disk manifest; ignore error.
             let _ = slab.release(&ptr);
@@ -344,7 +343,7 @@ impl VectorIndexRegistry {
         let mut next_dir = live.directory.clone();
         let mut next_dim = live.dim;
         if live.id_to_pk.is_empty() && next_dim != vec.len() {
-            let cfg = SpfreshConfig::new(vec.len(), live.metric, QuantizerKind::Float32);
+            let cfg = build_spfresh_config(vec.len(), live.metric);
             next_dir = CentroidDirectory::new(cfg).map_err(RdbError::from_model_error)?;
             next_dim = vec.len();
         }
@@ -539,12 +538,11 @@ impl VectorIndexRegistry {
         slab: &dyn SlabPort,
     ) -> RdbResult<()> {
         let durability = self.durability_for(store)?;
-        let in_mem_ptr = self
-            .indexes
-            .write()
-            .remove(&key)
-            .and_then(|old| old.dir_extent_ptr);
-        purge_persisted_index(key, in_mem_ptr, store, durability.as_ref(), slab)
+        let mut indexes = self.indexes.write();
+        let in_mem_ptr = indexes.get(&key).and_then(|old| old.dir_extent_ptr);
+        purge_persisted_index(key, in_mem_ptr, store, durability.as_ref(), slab)?;
+        indexes.remove(&key);
+        Ok(())
     }
 
     /// Search Top-K candidate primary keys via `crates/vector::spfresh::search_spfresh`,
@@ -614,6 +612,7 @@ impl VectorIndexRegistry {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    mod migration;
     use super::*;
     use bytes::Bytes;
     use contracts::{
@@ -768,7 +767,7 @@ mod tests {
                 })
                 .collect();
             let directory =
-                CentroidDirectory::new(build_spfresh_config(4, DistanceMetric::L2, count)).unwrap();
+                CentroidDirectory::new(build_spfresh_config(4, DistanceMetric::L2)).unwrap();
             // The pre-timeout build contract is one mutation over all rows.
             let expected = apply_mutations(
                 &directory,

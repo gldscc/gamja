@@ -186,7 +186,7 @@ impl<'a> SpfreshMaintainer<'a> {
         let vidx_id = keys::deterministic_index_id(&vidx.name);
         let dim = vidx.dimension as usize;
         let mut config = SpfreshConfig::new(dim, vidx.metric, vidx.quantization);
-        config.initial_nlist = vidx.nlist;
+        config.nlist_target = vector::spfresh::NlistTarget::Configured(vidx.nlist);
         Ok((
             IndexTarget {
                 table_id,
