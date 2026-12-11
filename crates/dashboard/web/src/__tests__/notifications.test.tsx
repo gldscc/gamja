@@ -2,13 +2,16 @@ import * as React from 'react';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DOCK_CLASS,
   type DockFootprint,
+  type DockNotificationState,
   NotificationProvider,
   type NotifyInput,
   useDockFootprint,
   useNotifications,
 } from '@/components/shared/notifications';
 import { MAX_VISIBLE_NOTIFICATIONS } from '@/components/shared/notifications/model';
+import { NotificationCard } from '@/components/shared/notifications/NotificationCard';
 import type { SyncState } from '@/hooks/useConsolePolling';
 import { useSyncNotifications } from '@/hooks/useSyncNotifications';
 import { ApiError } from '@/lib/api';
@@ -71,14 +74,32 @@ describe('NotificationProvider', () => {
     expect(within(region()).queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('dismisses when the countdown animation ends', () => {
+  it('dismisses when the countdown animation ends while visible, and holds while hidden', () => {
     const { api } = renderWithApi();
     act(() => api().toast('Copied'));
     // jsdom has no AnimationEvent, so React listens for the vendor-prefixed name there.
+    const card = within(region()).getByRole('status');
+    expect(card).toHaveAttribute('data-notify-id');
+    expect(card).toHaveAttribute('data-notify-visible', 'true');
     const timer = screen.getByTestId('notify-timer');
     fireEvent.animationEnd(timer);
     fireEvent(timer, new Event('webkitAnimationEnd', { bubbles: true }));
     expect(within(region()).queryByRole('status')).not.toBeInTheDocument();
+
+    const onDismiss = vi.fn();
+    render(
+      <NotificationCard
+        item={{ id: 'hidden-1', tone: 'info', title: 'Hidden toast', count: 1, revision: 0 }}
+        visible={false}
+        onDismiss={onDismiss}
+      />,
+    );
+    const hiddenCard = screen.getByRole('status');
+    expect(hiddenCard).toHaveAttribute('data-notify-visible', 'false');
+    const hiddenTimer = screen.getByTestId('notify-timer');
+    fireEvent.animationEnd(hiddenTimer);
+    fireEvent(hiddenTimer, new Event('webkitAnimationEnd', { bubbles: true }));
+    expect(onDismiss).not.toHaveBeenCalled();
   });
 
   it('dedups by key: identical repeats count up, a changed message replaces in place', () => {
@@ -127,19 +148,30 @@ describe('NotificationProvider', () => {
 });
 
 describe('notification dock', () => {
-  function Reporter({ footprint }: { footprint: DockFootprint }) {
-    useDockFootprint(footprint);
-    return null;
+  function Reporter({
+    footprint,
+    onState,
+  }: {
+    footprint: DockFootprint;
+    onState?: (state: DockNotificationState) => void;
+  }) {
+    const state = useDockFootprint(footprint);
+    React.useEffect(() => {
+      onState?.(state);
+    }, [onState, state]);
+    return <span data-testid="dock-observer">{state}</span>;
   }
 
-  it('stacks above the Pilot launcher and beside the open panel', () => {
+  it('tracks launcher, panel, and idle footprints using the shared dock classes without inline styles', () => {
     const { rerender } = render(
       <NotificationProvider>
         <Reporter footprint="launcher" />
       </NotificationProvider>,
     );
+    expect(region()).toHaveClass(DOCK_CLASS.notifications);
     expect(region()).toHaveAttribute('data-dock', 'launcher');
-    expect(region()).toHaveClass('bottom-18');
+    expect(region()).toHaveAttribute('data-dock-notifications', 'idle');
+    expect(region()).not.toHaveAttribute('style');
 
     rerender(
       <NotificationProvider>
@@ -147,15 +179,36 @@ describe('notification dock', () => {
       </NotificationProvider>,
     );
     expect(region()).toHaveAttribute('data-dock', 'panel');
-    expect(region().className).toContain('lg:right-[calc(392px+1.5rem)]');
+    expect(region()).toHaveAttribute('data-dock-notifications', 'idle');
 
     rerender(<NotificationProvider>{null}</NotificationProvider>);
     expect(region()).toHaveAttribute('data-dock', 'none');
-    expect(region()).toHaveClass('bottom-4');
   });
 
-  it('is a no-op outside the provider', () => {
+  it('broadcasts active/idle notification state to docked widgets and keeps Dismiss all pinned above the scrollable list', () => {
+    const { api } = renderWithApi(<Reporter footprint="panel" />);
+    expect(screen.getByTestId('dock-observer')).toHaveTextContent('idle');
+    expect(region()).toHaveAttribute('data-dock-notifications', 'idle');
+
+    act(() => api().toast('First notice'));
+    expect(screen.getByTestId('dock-observer')).toHaveTextContent('active');
+    expect(region()).toHaveAttribute('data-dock-notifications', 'active');
+
+    act(() => api().toast('Second notice'));
+    const dismissAll = within(region()).getByRole('button', { name: 'Dismiss all' });
+    const list = region().querySelector(`.${DOCK_CLASS.notificationsList}`);
+    expect(list).not.toBeNull();
+    expect(list).not.toContainElement(dismissAll);
+    expect(within(list as HTMLElement).getAllByRole('status')).toHaveLength(2);
+
+    fireEvent.click(dismissAll);
+    expect(screen.getByTestId('dock-observer')).toHaveTextContent('idle');
+    expect(region()).toHaveAttribute('data-dock-notifications', 'idle');
+  });
+
+  it('is a safe no-op returning idle outside the provider', () => {
     expect(() => render(<Reporter footprint="launcher" />)).not.toThrow();
+    expect(screen.getByTestId('dock-observer')).toHaveTextContent('idle');
   });
 });
 

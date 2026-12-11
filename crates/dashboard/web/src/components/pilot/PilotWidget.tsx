@@ -1,8 +1,13 @@
 import * as React from 'react';
 import { DecisionAiCardDrawer } from '@/components/pilot/DecisionAiCardDrawer';
-import { useDockFootprint } from '@/components/shared/notifications';
+import {
+  DOCK_CLASS,
+  type DockNotificationState,
+  useDockFootprint,
+} from '@/components/shared/notifications';
 import { t } from '@/lib/i18n';
 import type { AutopilotStatus } from '@/lib/types';
+import { cn } from '@/lib/utils';
 import { Header, PilotDecisionBar } from './Header';
 import { createPilotDraftStore, InputBar } from './InputBar';
 import { MessageList } from './MessageList';
@@ -19,22 +24,30 @@ export function PilotWidget(props: PilotWidgetProps) {
     isAdmin &&
     isAutopilotActive(autopilotStatus) &&
     Boolean(autopilotStatus);
-  useDockFootprint(!visible ? 'none' : open ? 'panel' : 'launcher');
+  const dockNotifications = useDockFootprint(!visible ? 'none' : open ? 'panel' : 'launcher');
 
   if (!visible || !autopilotStatus) {
     return null;
   }
 
-  return <PilotWidgetSession {...props} autopilotStatus={autopilotStatus} />;
+  return (
+    <PilotWidgetSession
+      {...props}
+      autopilotStatus={autopilotStatus}
+      dockNotifications={dockNotifications}
+    />
+  );
 }
 
 interface PilotWidgetSessionProps extends Omit<PilotWidgetProps, 'autopilotStatus'> {
   autopilotStatus: AutopilotStatus;
+  dockNotifications: DockNotificationState;
 }
 
 function PilotWidgetSession(props: PilotWidgetSessionProps) {
   const {
     autopilotStatus,
+    dockNotifications,
     attachedTarget,
     open,
     onOpenChange,
@@ -61,12 +74,15 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
 
   if (!open) {
     return (
-      <div className="launcher-enter fixed right-4 bottom-4 z-40">
+      <div className={cn('launcher-enter', DOCK_CLASS.launcher)}>
         <button
           type="button"
           onClick={() => onOpenChange(true)}
           aria-label={t('pilot.open', undefined, locale)}
-          className="inline-flex h-10 items-center gap-2 rounded-full border border-rail-border bg-rail px-4 text-xs font-medium text-rail-ink shadow-lg transition-gamja hover:-translate-y-px hover:bg-rail-surface active:scale-95"
+          className={cn(
+            DOCK_CLASS.launcherTrigger,
+            'inline-flex items-center gap-2 rounded-full border border-rail-border bg-rail px-4 text-xs font-medium text-rail-ink shadow-lg transition-gamja hover:-translate-y-px hover:bg-rail-surface active:scale-95',
+          )}
         >
           <img src="/console/assets/brand/mark-inverse.svg" alt="" className="h-4 w-4 shrink-0" />
           <span>Pilot</span>
@@ -82,7 +98,12 @@ function PilotWidgetSession(props: PilotWidgetSessionProps) {
     <>
       <section
         aria-label={t('autopilot.title', undefined, locale)}
-        className="panel-pop fixed right-3 bottom-3 z-40 flex h-[min(560px,calc(100vh-1.5rem))] w-[min(392px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-xl border border-line bg-surface text-ink shadow-2xl"
+        data-dock-notifications={dockNotifications}
+        className={cn(
+          'panel-pop',
+          DOCK_CLASS.panel,
+          'flex flex-col overflow-hidden rounded-xl border border-line bg-surface text-ink shadow-2xl',
+        )}
       >
         <Header
           modeLabel={modeLabel}

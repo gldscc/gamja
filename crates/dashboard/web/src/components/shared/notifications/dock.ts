@@ -1,32 +1,51 @@
 import * as React from 'react';
 
 /**
- * What the Pilot widget currently occupies in the bottom-right corner. The notification
- * stack owns its own position; Pilot only reports this footprint so the stack can sit
- * above the launcher or beside the open panel instead of covering them.
+ * What a docked widget currently occupies in the bottom-right corner. The shared static
+ * CSS dock tokens and layout rules in `styles/globals.css` are the single geometry
+ * authority; widgets report their footprint here and consume whether notifications are
+ * active so compact viewports reserve space instead of overlapping panel controls.
  */
 export type DockFootprint = 'none' | 'launcher' | 'panel';
 
-/** Stack placement per footprint. Keep in sync with the PilotWidget launcher and panel geometry. */
-export const DOCK_POSITION_CLASSES: Record<DockFootprint, string> = {
-  none: 'right-4 bottom-4',
-  // Launcher: bottom-4 + h-10, plus a 1rem gap.
-  launcher: 'right-4 bottom-18',
-  // Panel: 392px wide at right-3 on lg+; below lg it spans most of the width, so move to the top.
-  panel: 'top-4 right-4 lg:top-auto lg:right-[calc(392px+1.5rem)] lg:bottom-3',
-};
+export type DockNotificationState = 'idle' | 'active';
 
-export const DockReportContext = React.createContext<((footprint: DockFootprint) => void) | null>(null);
+/** Shared CSS hooks backed by the single geometry authority in `styles/globals.css`. */
+export const DOCK_CLASS = {
+  notifications: 'dock-notifications',
+  notificationsList: 'dock-notifications-list',
+  launcher: 'dock-launcher',
+  launcherTrigger: 'dock-launcher-trigger',
+  panel: 'dock-panel',
+  panelHeader: 'dock-panel-header',
+  panelDecisionBar: 'dock-panel-decision-bar',
+  panelPrescriptionsSection: 'dock-panel-prescriptions-section',
+  panelPrescriptionsToggle: 'dock-panel-prescriptions-toggle',
+  panelPrescriptions: 'dock-panel-prescriptions',
+  panelMessages: 'dock-panel-messages',
+  panelInput: 'dock-panel-input',
+  panelChips: 'dock-panel-chips',
+} as const;
+
+export interface DockContextValue {
+  reportFootprint: (footprint: DockFootprint) => void;
+  notifications: DockNotificationState;
+}
+
+export const DockContext = React.createContext<DockContextValue | null>(null);
 
 /**
- * Report the caller's bottom-right footprint while mounted. A no-op outside the
- * notification provider, so components that report stay renderable on their own.
+ * Report the caller's bottom-right footprint while mounted and observe whether the
+ * notification dock currently has visible items. Returns `'idle'` outside
+ * `NotificationProvider`, so docked widgets remain renderable on their own.
  */
-export function useDockFootprint(footprint: DockFootprint): void {
-  const report = React.useContext(DockReportContext);
+export function useDockFootprint(footprint: DockFootprint): DockNotificationState {
+  const ctx = React.useContext(DockContext);
+  const reportFootprint = ctx?.reportFootprint;
   React.useEffect(() => {
-    if (!report) return undefined;
-    report(footprint);
-    return () => report('none');
-  }, [report, footprint]);
+    if (!reportFootprint) return undefined;
+    reportFootprint(footprint);
+    return () => reportFootprint('none');
+  }, [reportFootprint, footprint]);
+  return ctx?.notifications ?? 'idle';
 }

@@ -1,4 +1,5 @@
 import { RefreshCw, X } from 'lucide-react';
+import { DOCK_CLASS } from '@/components/shared/notifications';
 import {
   Select,
   SelectContent,
@@ -37,7 +38,12 @@ export function Header({
   onClose,
 }: HeaderProps) {
   return (
-    <header className="flex shrink-0 items-center justify-between gap-2 border-b border-rail-hover bg-rail px-3 py-2.5 text-rail-ink">
+    <header
+      className={cn(
+        DOCK_CLASS.panelHeader,
+        'flex shrink-0 items-center justify-between gap-2 border-b border-rail-hover bg-rail px-3 py-2.5 text-rail-ink',
+      )}
+    >
       <div className="flex min-w-0 items-center gap-1.5">
         <img
           src="/console/assets/brand/mark-inverse.svg"
@@ -108,7 +114,12 @@ export function PilotDecisionBar({
   onTier2ModeChange,
 }: PilotDecisionBarProps) {
   return (
-    <div className="shrink-0 border-b border-line bg-wash px-3 py-1.5">
+    <div
+      className={cn(
+        DOCK_CLASS.panelDecisionBar,
+        'shrink-0 border-b border-line bg-wash px-3 py-1.5',
+      )}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <span className="text-2xs font-semibold tracking-wide text-muted uppercase">
