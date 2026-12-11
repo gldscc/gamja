@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, str::FromStr};
 
 pub use crate::branch_merge::{
-    ApplyReport, BranchMergeApplier, MergeCtx, TableMergePort, TypedChange, TypedChangePayload,
+    ApplyOutcome, ApplyReport, BranchMergeApplier, MergeCtx, TableMergePort, TypedChange,
+    TypedChangePayload,
 };
 
 /// Reserved canonical name for the default trunk branch.
@@ -549,6 +550,9 @@ impl DiffBranchReq {
 }
 
 /// Request to merge `source_branch` into `target_branch` through service write paths.
+/// An unfinished table merge can resume with `PreferMain` after `FailOnConflict`
+/// reports conflicts. The original merge identity and cursor are retained, and the new
+/// policy is persisted before any further effects. An omitted ID uses the source binding.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MergeBranchReq {
