@@ -119,8 +119,14 @@ impl RdbEngine {
                 Ok(ControlFlow::Continue(()))
             })?;
             session.check_timeout()?;
-            self.vector_indexes
-                .build_index(meta, dim, &initial, &store, self.slab.as_ref())?;
+            self.vector_indexes.build_index(
+                meta,
+                dim,
+                &initial,
+                session.deadline(),
+                &store,
+                self.slab.as_ref(),
+            )?;
         } else {
             let durability = self
                 .store_router

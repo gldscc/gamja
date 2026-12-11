@@ -1125,6 +1125,7 @@ async fn d5a_timeout_aborts_fk_validation_and_index_preparation() {
         "INSERT INTO children VALUES (1, 'tag1')",
         "CREATE INDEX docs_tag_idx ON docs (tag)",
         "CREATE INDEX docs_emb_idx ON docs USING hnsw (emb vector_l2_ops)",
+        "CREATE INDEX docs_emb_spfresh_idx ON docs USING spfresh (emb vector_l2_ops)",
         "ALTER TABLE docs ADD CONSTRAINT docs_tag_key UNIQUE (tag)",
     ] {
         let mut tx = session.clone();
@@ -1181,6 +1182,67 @@ async fn d5a_timeout_aborts_fk_validation_and_index_preparation() {
             .execute_statement(&tx, "ROLLBACK", &[])
             .await
             .unwrap();
+    }
+
+    // Expiry during vector-index preparation after hydration completes must also
+    // cancel with 57014 and publish no in-memory, catalog, KV, or slab state.
+    let db = engine
+        .catalog()
+        .require_database("default", "postgres")
+        .unwrap();
+    let docs_tbl = engine
+        .catalog()
+        .get_table(db.db_id, "public", "docs")
+        .unwrap()
+        .unwrap();
+    let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
+    let shard_idx =
+        K4RdbRouter::shard_index(&shard_key_for_database(root_db_id), cluster.stores.len());
+    let docs_store = &cluster.stores[shard_idx];
+    let hydrated_vectors: Vec<(Vec<u8>, Vec<f32>)> = (1..=5i32)
+        .map(|id| (id.to_be_bytes().to_vec(), vec![1.0, 2.0, 3.0]))
+        .collect();
+    for (idx, method) in [
+        rdb::catalog::IndexMethod::Hnsw,
+        rdb::catalog::IndexMethod::Spfresh,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let meta = rdb::catalog::IndexMeta {
+            index_oid: 9000 + idx as u32,
+            db_id: db.db_id,
+            schema_name: "public".into(),
+            table_oid: docs_tbl.table_oid,
+            table_name: docs_tbl.name.clone(),
+            name: format!("docs_emb_prep_timeout_{idx}"),
+            unique: false,
+            method,
+            columns: vec!["emb".into()],
+            vector_op_class: Some(rdb::catalog::VectorOpClass::L2),
+            created_at_ms: 0,
+        };
+        let err = engine
+            .vector_indexes()
+            .build_index(
+                &meta,
+                3,
+                &hydrated_vectors,
+                Some(std::time::Instant::now()),
+                docs_store,
+                cluster.slab.as_ref(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code.sqlstate(), "57014");
+        assert!(
+            !engine
+                .vector_indexes()
+                .is_loaded((db.db_id, meta.index_oid))
+        );
+        assert!(engine.catalog().list_indexes(db.db_id).unwrap().is_empty());
+        assert_eq!(counts(&cluster), kv_before);
+        assert_eq!(cluster.slab.live_refcounts(), refs_before);
+        assert_eq!(cluster.slab.live_extents(), extents_before);
     }
 
     let cluster = cluster.restart(cfg.clone());

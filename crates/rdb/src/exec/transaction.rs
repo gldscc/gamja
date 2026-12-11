@@ -30,19 +30,26 @@ impl Deref for StatementSession<'_> {
     }
 }
 
+#[inline]
+pub(crate) fn check_statement_deadline(deadline: Option<Instant>) -> RdbResult<()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(RdbError::new(
+            RdbErrorCode::QueryCanceled,
+            "canceling statement due to statement timeout",
+        ));
+    }
+    Ok(())
+}
+
 impl StatementSession<'_> {
     #[inline]
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    #[inline]
     pub(crate) fn check_timeout(&self) -> RdbResult<()> {
-        if self
-            .deadline
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            return Err(RdbError::new(
-                RdbErrorCode::QueryCanceled,
-                "canceling statement due to statement timeout",
-            ));
-        }
-        Ok(())
+        check_statement_deadline(self.deadline)
     }
 
     fn timeout_ms(&self) -> u64 {

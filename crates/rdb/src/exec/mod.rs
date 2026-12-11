@@ -9,6 +9,7 @@ pub mod query;
 mod transaction;
 
 pub(crate) use projection::{empty_result, eval_projection_row, table_eval_columns};
+pub(crate) use transaction::check_statement_deadline;
 
 use crate::{
     catalog::{DatabaseMeta, IndexMeta, RdbCatalog, TableMeta},

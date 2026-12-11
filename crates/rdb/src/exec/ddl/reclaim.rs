@@ -61,8 +61,14 @@ impl RdbEngine {
                             _ => None,
                         })
                         .unwrap_or(0);
-                    self.vector_indexes
-                        .build_index(ix, dim, &[], &store, self.slab.as_ref())?;
+                    self.vector_indexes.build_index(
+                        ix,
+                        dim,
+                        &[],
+                        None,
+                        &store,
+                        self.slab.as_ref(),
+                    )?;
                 }
             }
         }

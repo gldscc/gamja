@@ -5,7 +5,10 @@
 
 mod persist;
 
-use crate::catalog::{IndexMeta, IndexMethod, VectorOpClass};
+use crate::{
+    catalog::{IndexMeta, IndexMethod, VectorOpClass},
+    exec::check_statement_deadline,
+};
 use contracts::{
     rdb::{RdbError, RdbResult},
     slab::{ExtentPtr, SlabPort},
@@ -15,7 +18,7 @@ use persist::{
     DurableBuildBatch, DurableDeltaBatch, RecordMapping, VectorIndexManifest,
     hydrate_persisted_index, persist_delta, persist_full_index, purge_persisted_index,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use vector::{
     DistanceMetric, QuantizerKind,
     spfresh::{
@@ -109,6 +112,11 @@ fn pk_hash64(pk: &[u8]) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
 }
 
+/// Bounded in-memory mutation batch size during vector index build so large
+/// backfills yield regularly to statement-timeout cancellation checks before
+/// durable publication.
+const VECTOR_BUILD_BATCH_SIZE: usize = 64;
+
 impl VectorIndexRegistry {
     pub fn new() -> Self {
         Self::default()
@@ -174,14 +182,33 @@ impl VectorIndexRegistry {
 
     /// Create or replace an index entry, persisting metadata, postings, record mappings, and
     /// `SlabFabric` centroid directory durably while releasing any replaced extent.
+    ///
+    /// In-memory preparation honors `deadline` at row, batch, and pre-publication boundaries.
+    /// Once durable persistence starts, publication completes non-interruptibly.
     pub fn build_index(
+        &self,
+        meta: &IndexMeta,
+        dim: usize,
+        initial: &[(Vec<u8>, Vec<f32>)],
+        deadline: Option<Instant>,
+        store: &Store,
+        slab: &dyn SlabPort,
+    ) -> RdbResult<()> {
+        self.build_index_checked(meta, dim, initial, store, slab, || {
+            check_statement_deadline(deadline)
+        })
+    }
+
+    fn build_index_checked(
         &self,
         meta: &IndexMeta,
         dim: usize,
         initial: &[(Vec<u8>, Vec<f32>)],
         store: &Store,
         slab: &dyn SlabPort,
+        mut check_deadline: impl FnMut() -> RdbResult<()>,
     ) -> RdbResult<()> {
+        check_deadline()?;
         let key = (meta.db_id, meta.index_oid);
         let metric = meta
             .vector_op_class
@@ -203,55 +230,64 @@ impl VectorIndexRegistry {
             dir_extent_ptr: None,
         };
         if !initial.is_empty() {
-            let mut upserts = Vec::with_capacity(initial.len());
-            for (pk, vec) in initial {
-                if vec.len() != live.dim {
-                    return Err(RdbError::invalid_text_rep(format!(
-                        "vector dimension {} does not match index dimension {}",
-                        vec.len(),
-                        live.dim
-                    )));
+            let mut upserts = Vec::with_capacity(initial.len().min(VECTOR_BUILD_BATCH_SIZE));
+            for batch in initial.chunks(VECTOR_BUILD_BATCH_SIZE) {
+                check_deadline()?;
+                upserts.clear();
+                for (pk, vec) in batch {
+                    check_deadline()?;
+                    if vec.len() != live.dim {
+                        return Err(RdbError::invalid_text_rep(format!(
+                            "vector dimension {} does not match index dimension {}",
+                            vec.len(),
+                            live.dim
+                        )));
+                    }
+                    let rec_id = live.next_id;
+                    live.next_id = live.next_id.saturating_add(1);
+                    live.id_to_pk.insert(rec_id, pk.clone());
+                    live.pk_to_meta.insert(pk.clone(), (rec_id, None, 1));
+                    upserts.push(VectorUpsert {
+                        id: rec_id,
+                        version: 1,
+                        pk_hash: pk_hash64(pk),
+                        old_list_id: None,
+                        vector: vec.as_slice(),
+                    });
                 }
-                let rec_id = live.next_id;
-                live.next_id = live.next_id.saturating_add(1);
-                live.id_to_pk.insert(rec_id, pk.clone());
-                live.pk_to_meta.insert(pk.clone(), (rec_id, None, 1));
-                upserts.push(VectorUpsert {
-                    id: rec_id,
-                    version: 1,
-                    pk_hash: pk_hash64(pk),
-                    old_list_id: None,
-                    vector: vec.as_slice(),
-                });
-            }
-            let outcome = apply_mutations(&live.directory, &mut live.storage, &upserts, &[])
-                .map_err(RdbError::from_model_error)?;
-            live.directory = outcome.directory.clone();
-            live.storage.apply(&outcome);
-            for (rec_id, list_id, ver) in outcome.moved_records {
-                if let Some(pk) = live.id_to_pk.get(&rec_id) {
-                    live.pk_to_meta
-                        .insert(pk.clone(), (rec_id, Some(list_id), ver));
+                check_deadline()?;
+                let outcome = apply_mutations(&live.directory, &mut live.storage, &upserts, &[])
+                    .map_err(RdbError::from_model_error)?;
+                check_deadline()?;
+                live.storage.apply(&outcome);
+                live.directory = outcome.directory;
+                for (rec_id, list_id, ver) in outcome.moved_records {
+                    check_deadline()?;
+                    if let Some(pk) = live.id_to_pk.get(&rec_id) {
+                        live.pk_to_meta
+                            .insert(pk.clone(), (rec_id, Some(list_id), ver));
+                    }
                 }
             }
         }
 
-        let records: Vec<(u64, RecordMapping)> = live
-            .pk_to_meta
-            .iter()
-            .map(|(pk, &(rec_id, list_id, version))| {
-                (
-                    rec_id,
-                    RecordMapping {
-                        list_id,
-                        version,
-                        pk: pk.clone(),
-                    },
-                )
-            })
-            .collect();
+        let mut records = Vec::with_capacity(live.pk_to_meta.len());
+        for (pk, &(rec_id, list_id, version)) in &live.pk_to_meta {
+            check_deadline()?;
+            records.push((
+                rec_id,
+                RecordMapping {
+                    list_id,
+                    version,
+                    pk: pk.clone(),
+                },
+            ));
+        }
         let durability = self.durability_for(store)?;
         let manifest = live.manifest();
+        // Final cancellation boundary before the non-interruptible durable
+        // persistence and in-memory publication section.
+        check_deadline()?;
         let new_ptr = persist_full_index(
             &DurableBuildBatch {
                 key,
@@ -565,5 +601,264 @@ impl VectorIndexRegistry {
             }
         }
         Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use contracts::{
+        rdb::RdbErrorCode,
+        slab::{Codec, CompactReport, ContentId, SlabId},
+    };
+    use model::{Error, Result, cdc::Sketch};
+    use parking_lot::Mutex;
+    use std::io::Read;
+    use volume::{Limits, device::Group};
+
+    #[derive(Default)]
+    struct CountingSlab {
+        live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
+        next_off: Mutex<u32>,
+    }
+
+    impl CountingSlab {
+        fn live_extents(&self) -> usize {
+            self.live.lock().len()
+        }
+
+        fn live_refcounts(&self) -> usize {
+            self.live.lock().values().map(|(_, rc)| *rc).sum()
+        }
+    }
+
+    impl SlabPort for CountingSlab {
+        fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
+            let mut off_guard = self.next_off.lock();
+            let off = *off_guard;
+            *off_guard = off.saturating_add(raw.len() as u32 + 64);
+            self.live
+                .lock()
+                .insert(off, (Bytes::copy_from_slice(raw), 1));
+            Ok(ExtentPtr {
+                content_id: ContentId::from_bytes(raw),
+                slab_id: SlabId(1),
+                byte_offset: off,
+                stored_len: raw.len() as u32,
+                raw_len: raw.len() as u32,
+                codec: Codec::Raw,
+                delta_base: None,
+            })
+        }
+
+        fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
+            chunks.iter().map(|(raw, _)| self.put(raw)).collect()
+        }
+
+        fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+            Ok(Vec::new())
+        }
+
+        fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
+            Ok(vec![self.put(raw)?])
+        }
+
+        fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+            if let Some((_, rc)) = self.live.lock().get_mut(&ptr.byte_offset) {
+                *rc += 1;
+                return Ok(*ptr);
+            }
+            Err(Error::NotFound)
+        }
+
+        fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+            self.live
+                .lock()
+                .get(&ptr.byte_offset)
+                .map(|(b, _)| b.clone())
+                .ok_or(Error::NotFound)
+        }
+
+        fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+            ptrs.iter().map(|p| self.get(p)).collect()
+        }
+
+        fn release(&self, ptr: &ExtentPtr) -> Result<()> {
+            let mut live = self.live.lock();
+            if let Some((_, rc)) = live.get_mut(&ptr.byte_offset) {
+                *rc = rc.saturating_sub(1);
+                if *rc == 0 {
+                    live.remove(&ptr.byte_offset);
+                }
+            }
+            Ok(())
+        }
+
+        fn compact(&self) -> Result<CompactReport> {
+            Ok(CompactReport::default())
+        }
+    }
+
+    fn open_test_store(dir: &tempfile::TempDir, name: &str) -> Store {
+        let group = Group::create_image(dir.path().join(name), 16 << 20).unwrap();
+        Store::new(group, Limits::default()).unwrap()
+    }
+
+    fn test_meta(method: IndexMethod, index_oid: u32) -> IndexMeta {
+        IndexMeta {
+            index_oid,
+            db_id: 1,
+            schema_name: "public".into(),
+            table_oid: 10,
+            table_name: "docs".into(),
+            name: format!("docs_emb_{index_oid}"),
+            unique: false,
+            method,
+            columns: vec!["emb".into()],
+            vector_op_class: Some(VectorOpClass::L2),
+            created_at_ms: 0,
+        }
+    }
+
+    fn sample_vectors(count: usize) -> Vec<(Vec<u8>, Vec<f32>)> {
+        (0..count)
+            .map(|i| {
+                let x = i as f32;
+                (
+                    (i as u32).to_be_bytes().to_vec(),
+                    vec![x, x * 0.5, (i % 7) as f32, 1.0],
+                )
+            })
+            .collect()
+    }
+
+    fn rdb_kv_count(store: &Store) -> usize {
+        store
+            .snapshot()
+            .unwrap()
+            .scan_prefix_iter(crate::storage::keys::RDB_NS_PREFIX, volume::tree::MAX_SCAN)
+            .count()
+    }
+
+    #[test]
+    fn build_index_cancels_at_every_preparatory_boundary_without_publishing_or_leaking() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = sample_vectors(VECTOR_BUILD_BATCH_SIZE + 5);
+
+        for (idx, method) in [IndexMethod::Hnsw, IndexMethod::Spfresh]
+            .into_iter()
+            .enumerate()
+        {
+            let meta = test_meta(method, 100 + idx as u32);
+            let key = (meta.db_id, meta.index_oid);
+
+            // Baseline succeeding build to measure the exact number of preparatory
+            // deadline checks across all batches, moved records, record mappings,
+            // and the final pre-publication gate.
+            let baseline_store = open_test_store(&dir, &format!("baseline_{idx}.img"));
+            let baseline_slab = CountingSlab::default();
+            let baseline_reg = VectorIndexRegistry::new();
+            let mut total_checks = 0usize;
+            baseline_reg
+                .build_index_checked(&meta, 4, &initial, &baseline_store, &baseline_slab, || {
+                    total_checks += 1;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                total_checks > initial.len() * 3,
+                "expected per-vector, per-batch, moved-record, record-mapping, and pre-publish checks; got {total_checks}"
+            );
+            assert!(baseline_reg.is_loaded(key));
+            assert!(rdb_kv_count(&baseline_store) > 0);
+            assert!(baseline_slab.live_extents() > 0);
+
+            // Deterministically expire at every phase boundary inside build_index_checked:
+            // entry, first batch upsert prep, pre/post apply_mutations, moved_records,
+            // second batch boundaries, record-mapping collection, and the final check
+            // immediately before persist_full_index.
+            let batch1_pre_apply = 1 + 1 + VECTOR_BUILD_BATCH_SIZE + 1;
+            let sample_boundaries = [
+                1,
+                2,
+                VECTOR_BUILD_BATCH_SIZE / 2,
+                batch1_pre_apply,
+                batch1_pre_apply + 1,
+                batch1_pre_apply + 2,
+                total_checks - initial.len() - 1,
+                total_checks - 2,
+                total_checks - 1,
+                total_checks,
+            ];
+            let store = open_test_store(&dir, &format!("cancel_{idx}.img"));
+            let slab = CountingSlab::default();
+            let registry = VectorIndexRegistry::new();
+            for fail_at in sample_boundaries {
+                let mut seen = 0usize;
+                let err = registry
+                    .build_index_checked(&meta, 4, &initial, &store, &slab, || {
+                        seen += 1;
+                        if seen == fail_at {
+                            return Err(RdbError::new(
+                                RdbErrorCode::QueryCanceled,
+                                "canceling statement due to statement timeout",
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .unwrap_err();
+                assert_eq!(err.code, RdbErrorCode::QueryCanceled, "fail_at={fail_at}");
+                assert!(!registry.is_loaded(key), "fail_at={fail_at}");
+                assert_eq!(rdb_kv_count(&store), 0, "fail_at={fail_at}");
+                assert_eq!(slab.live_extents(), 0, "fail_at={fail_at}");
+                assert_eq!(slab.live_refcounts(), 0, "fail_at={fail_at}");
+            }
+
+            // Expiry after the final pre-publication check does not interrupt durable
+            // persistence or in-memory publication.
+            let mut seen = 0usize;
+            registry
+                .build_index_checked(&meta, 4, &initial, &store, &slab, || {
+                    seen += 1;
+                    if seen > total_checks {
+                        return Err(RdbError::new(
+                            RdbErrorCode::QueryCanceled,
+                            "canceling statement due to statement timeout",
+                        ));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, total_checks);
+            assert!(registry.is_loaded(key));
+            assert!(rdb_kv_count(&store) > 0);
+            assert!(slab.live_extents() > 0);
+        }
+    }
+
+    #[test]
+    fn build_index_honors_expired_instant_deadline_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_test_store(&dir, "expired_deadline.img");
+        let slab = CountingSlab::default();
+        let registry = VectorIndexRegistry::new();
+        let initial = sample_vectors(8);
+
+        for (idx, method) in [IndexMethod::Hnsw, IndexMethod::Spfresh]
+            .into_iter()
+            .enumerate()
+        {
+            let meta = test_meta(method, 200 + idx as u32);
+            let err = registry
+                .build_index(&meta, 4, &initial, Some(Instant::now()), &store, &slab)
+                .unwrap_err();
+            assert_eq!(err.code, RdbErrorCode::QueryCanceled);
+            assert!(!registry.is_loaded((meta.db_id, meta.index_oid)));
+            assert_eq!(rdb_kv_count(&store), 0);
+            assert_eq!(slab.live_extents(), 0);
+            assert_eq!(slab.live_refcounts(), 0);
+        }
     }
 }
