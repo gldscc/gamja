@@ -584,15 +584,30 @@ mod incarnation_fence_tests {
                 crate::engine::schema_cache::global_table_id_key(template.id).unwrap();
             let local_schema_key = crate::keys::meta_key(template.id, b"schema").unwrap();
             let snap = store.snapshot().unwrap();
-            let v2_val = snap
+            let v3_val = snap
                 .get(&global_id_key)
                 .unwrap()
-                .expect("v2 schema present");
-            let v2_bytes = v2_val.as_ref();
-            assert_eq!(v2_bytes[6], 10, "new writes must persist TableSchemaV2");
-            assert!(v2_bytes.len() > 15);
-            let mut v1_bytes = v2_bytes[..v2_bytes.len() - 8].to_vec();
+                .expect("v3 schema present");
+            let v3_bytes = v3_val.as_ref();
+            assert_eq!(v3_bytes[6], 11, "new writes must persist TableSchemaV3");
+            assert!(v3_bytes.len() > 24);
+            // Verify golden pre-upgrade v2 bytes (tag 10, without v3 schema_version + stream_spec
+            // suffix) still decode cleanly with default stream/version fields.
+            let mut v2_bytes = v3_bytes[..v3_bytes.len() - 9].to_vec();
+            v2_bytes[6] = 10; // legacy FrameKind::TableSchemaV2 (v2)
+            let decoded_v2 = contracts::table::decode_table_schema(&v2_bytes).unwrap();
+            assert_ne!(decoded_v2.incarnation, 0);
+            assert_eq!(decoded_v2.schema_version, 0);
+            assert_eq!(decoded_v2.stream_specification, None);
+
+            // Strip v3 suffix (8-byte schema_version + 1-byte None stream_specification) and
+            // v2 incarnation (8 bytes) to synthesize exact pre-upgrade v1 bytes.
+            let mut v1_bytes = v3_bytes[..v3_bytes.len() - 17].to_vec();
             v1_bytes[6] = 2; // legacy FrameKind::TableSchema (v1)
+            let decoded_v1 = contracts::table::decode_table_schema(&v1_bytes).unwrap();
+            assert_eq!(decoded_v1.incarnation, 0);
+            assert_eq!(decoded_v1.schema_version, 0);
+            assert_eq!(decoded_v1.stream_specification, None);
 
             store
                 .commit_kv_ops(
@@ -611,6 +626,8 @@ mod incarnation_fence_tests {
 
         let reopened = engine.get_table_schema(template.id).unwrap();
         assert_eq!(reopened.incarnation, 0);
+        assert_eq!(reopened.schema_version, 0);
+        assert_eq!(reopened.stream_specification, None);
         let table_name = contracts::table::TableName::parse(&template.name).unwrap();
         assert_eq!(
             engine.get_table_schema_by_name(&table_name).unwrap(),
