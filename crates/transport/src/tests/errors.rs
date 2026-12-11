@@ -38,6 +38,7 @@ impl ObjectService for Failing {
             "7" => Error::Io(std::io::Error::other("/secret/internal/path")),
             "8" => Error::backend_message("private backend details"),
             "10" => Error::DatasetRetiring,
+            "11" => Error::FeatureNotActive,
             _ => Error::Unauthorized,
         })
     }
@@ -70,7 +71,7 @@ impl ObjectService for Failing {
 fn domain_errors_and_late_read_failures_fail_closed() -> Result<()> {
     let srv = start_objects(config(), Arc::new(Failing), 1)?;
     let cli = ObjectClient::with_config(ClientConfig::new(srv.address(), TOKEN), 1)?;
-    for kind in 1..=10u128 {
+    for kind in 1..=11u128 {
         let err = cli
             .head_object(DatasetId(7), &kind.to_string())
             .unwrap_err();
@@ -85,6 +86,7 @@ fn domain_errors_and_late_read_failures_fail_closed() -> Result<()> {
             Error::Backend(_) => 8,
             Error::Unauthorized => 9,
             Error::DatasetRetiring => 10,
+            Error::FeatureNotActive => 11,
         };
         assert_eq!(kind, got);
         assert!(

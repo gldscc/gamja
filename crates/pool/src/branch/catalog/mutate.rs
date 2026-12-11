@@ -18,14 +18,14 @@ use crate::{
 use branch::{
     BackfillOp, BackfillReport, BackfillStepReport, ChangePage, ChangeScanStats,
     DEFAULT_BACKFILL_BATCH, MAX_BRANCH_DEPTH,
-    codec::{State, decode_ref, encode_ref},
+    codec::{State, decode_ref, encode_branch_ref},
     keys::{self, HistoryChangeKind},
     view::{get_branch_from_snapshot, resolve_as_of_snapshot},
 };
 use contracts::{
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchStatus, CreateBranchReq,
-        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchId, BranchRef, BranchStatus,
+        CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
     },
     branch_cow::pins::HistoryPinKind,
     storage::tkv1_put_batch_bytes,
@@ -133,6 +133,10 @@ impl BranchStore {
         dataset: Option<DatasetId>,
     ) -> Result<BranchRef> {
         req.validate()?;
+        let frame_format = self.frame_format.current();
+        if frame_format == BranchFrameFormat::Gjbr01 && req.owner.is_some() {
+            return Err(Error::FeatureNotActive);
+        }
         // Write-through fail-closed transition BEFORE settling pending approval-journal objects
         // and committing the pin transaction so no concurrent small PUT or block write can ever
         // observe stale `ABSENT` or bypass `MetadataStore` COW history.
@@ -209,8 +213,9 @@ impl BranchStore {
             created_at_ms: now_ms,
             overlay_key_count: 0,
             status: BranchStatus::Active,
+            owner: req.owner.clone(),
         };
-        let encoded_ref = encode_ref(&branch_ref)?;
+        let encoded_ref = encode_branch_ref(&branch_ref, frame_format)?;
         let state = State {
             base_main_write_gen,
             base_target_overlay_gen,
@@ -294,7 +299,8 @@ impl BranchStore {
             let mut fenced = branch_ref.clone();
             fenced.status = BranchStatus::Deleted;
             let meta_key = keys::branch_meta_key(&req.branch_id);
-            let fence_ops = [OwnedKvOp::Put(meta_key, encode_ref(&fenced)?)];
+            let encoded = encode_branch_ref(&fenced, self.frame_format.current())?;
+            let fence_ops = [OwnedKvOp::Put(meta_key, encoded)];
             commit_branch_ops(&self.store, self.bridge(), &fence_ops, true)?;
         }
 
@@ -404,6 +410,7 @@ impl BranchStore {
             &self.pin_cache,
             req,
             self.now_ms(),
+            self.frame_format.current(),
         )
     }
 

@@ -9,14 +9,15 @@ use crate::branch::commit::{
     OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay, lock_two_overlays,
 };
 use branch::{
-    codec::{State, encode_ref},
+    codec::{State, encode_branch_ref},
     iter::{RangeScanner, ScanRange},
     keys::{self, HistoryChangeKind, OverlayEntry},
     view::{get_branch_from_snapshot, read_base_at},
 };
 use contracts::branch::{
-    BranchDiffEntry, BranchDiffKind, BranchId, BranchRef, BranchStatus, DiffBranchReq,
-    MAX_BRANCH_DIFF_LIMIT, MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
+    BranchDiffEntry, BranchDiffKind, BranchFrameFormat, BranchId, BranchRef, BranchStatus,
+    DiffBranchReq, MAX_BRANCH_DIFF_LIMIT, MergeBranchReq, MergeConflict, MergeReport,
+    MergeStrategy,
 };
 use contracts::storage::KvDurabilityPort;
 use model::{Error, Result};
@@ -223,6 +224,7 @@ pub(super) fn merge_branch(
     pin_cache: &BranchPinPresenceCache,
     req: &MergeBranchReq,
     now_ms: u64,
+    frame_format: BranchFrameFormat,
 ) -> Result<MergeReport> {
     bridge.before_write(0)?;
     let _catalog_guard = lock_catalog();
@@ -295,13 +297,14 @@ pub(super) fn merge_branch(
             &mut tstate,
             &source_entries,
             &mut ops,
+            frame_format,
         )?
     } else {
         (0, 0)
     };
 
     source_ref.status = BranchStatus::Merged;
-    let encoded_src = encode_ref(&source_ref)?;
+    let encoded_src = encode_branch_ref(&source_ref, frame_format)?;
     ops.push(OwnedKvOp::Put(
         keys::branch_meta_key(&req.source_branch),
         encoded_src,
@@ -411,6 +414,7 @@ fn apply_merge_to_branch_ops(
     tstate: &mut State,
     source_entries: &[OverlayRow],
     ops: &mut Vec<OwnedKvOp>,
+    frame_format: BranchFrameFormat,
 ) -> Result<(u64, u64)> {
     let write_gen = tstate
         .last_overlay_gen
@@ -453,7 +457,7 @@ fn apply_merge_to_branch_ops(
         }
     }
     tstate.last_overlay_gen = write_gen;
-    let encoded_tref = encode_ref(tref)?;
+    let encoded_tref = encode_branch_ref(tref, frame_format)?;
     ops.push(OwnedKvOp::Put(
         keys::branch_meta_key(target_branch),
         encoded_tref,

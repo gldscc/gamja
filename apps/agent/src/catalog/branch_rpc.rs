@@ -274,6 +274,13 @@ impl BranchRpcHandler for AgentBranchRpc {
                 self.branch_router.delete_branch(&req)?;
                 Ok(BranchRpcResp::Unit)
             }
+            BranchRpcReq::AdoptLegacyOwner { branch_id, owner } => {
+                self.branch_router.adopt_legacy_owner(&branch_id, &owner)?;
+                Ok(BranchRpcResp::Unit)
+            }
+            BranchRpcReq::GetFrameFormat => Ok(BranchRpcResp::FrameFormat(
+                self.branch_router.branch_frame_format(),
+            )),
             BranchRpcReq::ListBlockVolumes => {
                 let vols = match &self.block_router {
                     Some(router) => router.list_volumes(None, 1024)?,

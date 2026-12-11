@@ -22,6 +22,8 @@ pub mod block;
 pub mod branch;
 #[cfg(feature = "object")]
 pub mod branch_cow;
+#[cfg(feature = "object")]
+mod branch_owner;
 #[cfg(all(feature = "object", feature = "block"))]
 pub mod branch_rpc;
 #[cfg(feature = "object")]
@@ -105,8 +107,9 @@ pub use auto_rag::{
 };
 #[cfg(feature = "object")]
 pub use branch::{
-    AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchPort, BranchRef, BranchScope,
-    BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH,
+    AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchFrameFormat, BranchFrameFormatSource,
+    BranchId, BranchOwner, BranchPort, BranchRef, BranchScope, BranchSelector, BranchStatus,
+    CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH, MAX_BRANCH_OWNER_BYTES,
     MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
 };
 #[cfg(feature = "object")]

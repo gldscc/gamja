@@ -42,9 +42,10 @@ fn open_catalog(
         volume::Limits::default(),
     )?);
     let approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
-    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(Arc::clone(
-        &owner,
-    ))?);
+    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(
+        Arc::clone(&owner),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    )?);
     let catalog = Catalog::open(
         Arc::clone(&owner),
         router,

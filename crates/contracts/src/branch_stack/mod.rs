@@ -327,6 +327,7 @@ pub enum StackBranchError {
     Unauthorized(String),
     InvalidArgument(String),
     UnsupportedService(MemberService),
+    FeatureNotActive,
     Internal(String),
 }
 
@@ -349,6 +350,7 @@ impl fmt::Display for StackBranchError {
             Self::UnsupportedService(svc) => {
                 write!(f, "stack branch service '{svc}' is not supported yet")
             }
+            Self::FeatureNotActive => f.write_str("branch feature not active"),
             Self::Internal(msg) => write!(f, "internal stack branch error: {msg}"),
         }
     }
@@ -377,6 +379,7 @@ impl From<StackBranchError> for Error {
             StackBranchError::UnsupportedService(svc) => Error::InvalidArgument(
                 format!("stack branch service '{svc}' is not supported").into(),
             ),
+            StackBranchError::FeatureNotActive => Error::FeatureNotActive,
             StackBranchError::Internal(msg) => Error::backend_message(msg),
         }
     }

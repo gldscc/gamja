@@ -28,7 +28,11 @@ pub use change_index::{
     prune_history_through_with, prune_unpinned_history, prune_unpinned_history_with,
     prune_unretained_history, prune_unretained_history_with, should_stamp_ready_marker,
 };
-pub use codec::{REF_MAGIC, REF_VERSION, State, decode_ref, encode_ref};
+pub use codec::{
+    REF_MAGIC, REF_MAGIC_V2, REF_VERSION, REF_VERSION_V2, State, decode_ref, decode_ref_v1,
+    encode_branch_ref,
+};
+pub use contracts::branch::{BranchFrameFormat, BranchFrameFormatSource};
 pub use iter::{BaseRangeScanner, HistoryIter, RangeScanner, ScanRange};
 pub use keys::{BRANCH_LOCK_SHARDS, HistoryChangeKind, branch_lock_shard};
 pub use pin_cache::{

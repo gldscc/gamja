@@ -425,7 +425,15 @@ impl TableEngine {
                 kind: WriteOpKind::PutItem,
             },
             |tx, old_item, logical_old| {
-                apply_branch_transition(tx, &branch_id, &schema, &key, old_item, Some(&req.item))?;
+                apply_branch_transition(
+                    tx,
+                    &branch_id,
+                    &schema,
+                    &key,
+                    old_item,
+                    Some(&req.item),
+                    self.branch_frame_format.current(),
+                )?;
                 compute_put_delete_return(req.return_values, logical_old, Some(&req.item))
             },
         )?;
@@ -486,6 +494,7 @@ impl TableEngine {
                     &req.key,
                     old_item,
                     Some(&new_item),
+                    self.branch_frame_format.current(),
                 )?;
                 Ok(returned)
             },
@@ -531,7 +540,15 @@ impl TableEngine {
             },
             |tx, old_item, logical_old| {
                 if old_item.is_some() {
-                    apply_branch_transition(tx, &branch_id, &schema, &req.key, old_item, None)?;
+                    apply_branch_transition(
+                        tx,
+                        &branch_id,
+                        &schema,
+                        &req.key,
+                        old_item,
+                        None,
+                        self.branch_frame_format.current(),
+                    )?;
                 }
                 compute_put_delete_return(req.return_values, logical_old, None)
             },

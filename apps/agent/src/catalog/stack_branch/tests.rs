@@ -133,6 +133,7 @@ impl K4Fixture {
                 disks,
                 16 << 20,
                 Some(fabric),
+                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )
             .unwrap(),
         );

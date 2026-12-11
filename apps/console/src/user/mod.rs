@@ -1,6 +1,7 @@
 //! Tenant-scoped User Space operations for `gamja-console`.
 
 mod autorag;
+pub(crate) mod branch_migration;
 mod branches;
 mod projections;
 pub(crate) mod rdb;

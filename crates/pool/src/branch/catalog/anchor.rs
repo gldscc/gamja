@@ -13,12 +13,14 @@ use super::{
 };
 use crate::branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay};
 use branch::{
-    codec::{State, decode_ref, encode_ref},
+    codec::{State, decode_ref, encode_branch_ref},
     keys,
     view::resolve_as_of_snapshot,
 };
 use contracts::{
-    branch::{AsOfPoint, BranchRef, BranchStatus, CreateBranchReq, DeleteBranchReq},
+    branch::{
+        AsOfPoint, BranchFrameFormat, BranchRef, BranchStatus, CreateBranchReq, DeleteBranchReq,
+    },
     branch_cow::pins::HistoryPinKind,
     branch_stack::stack_anchor_branch_id,
 };
@@ -203,6 +205,10 @@ impl BranchStore {
         dataset: Option<DatasetId>,
     ) -> Result<BranchRef> {
         req.validate()?;
+        let frame_format = self.frame_format.current();
+        if frame_format == BranchFrameFormat::Gjbr01 && req.owner.is_some() {
+            return Err(Error::FeatureNotActive);
+        }
         let _ = validate_stack_id(stack_id)?;
         if req.parent_branch.is_some() {
             return Err(Error::InvalidArgument(
@@ -246,6 +252,7 @@ impl BranchStore {
             if existing.status == BranchStatus::Active
                 && existing.scope == req.scope
                 && existing.base_generation == anchor.base_generation
+                && existing.owner == req.owner
             {
                 return Ok(existing);
             }
@@ -272,8 +279,9 @@ impl BranchStore {
             created_at_ms: now_ms,
             overlay_key_count: 0,
             status: BranchStatus::Active,
+            owner: req.owner.clone(),
         };
-        let encoded_ref = encode_ref(&branch_ref)?;
+        let encoded_ref = encode_branch_ref(&branch_ref, frame_format)?;
         let state = State {
             base_main_write_gen,
             base_target_overlay_gen: 0,
@@ -385,7 +393,8 @@ impl BranchStore {
         if branch_ref.status != BranchStatus::Deleted {
             let mut fenced = branch_ref.clone();
             fenced.status = BranchStatus::Deleted;
-            let fence_ops = [OwnedKvOp::Put(meta_key, encode_ref(&fenced)?)];
+            let encoded = encode_branch_ref(&fenced, self.frame_format.current())?;
+            let fence_ops = [OwnedKvOp::Put(meta_key, encoded)];
             commit_branch_ops(&self.store, self.bridge(), &fence_ops, true)?;
         }
         self.finalize_fenced_branch_delete(&branch_ref)

@@ -26,6 +26,12 @@ const KIND_TABLE_OWNER: &str = "table";
 const KIND_AUTORAG_OWNER: &str = "autorag";
 #[cfg(feature = "user")]
 const KIND_VOLUME_OWNER: &str = "volume";
+#[cfg(feature = "user")]
+const KIND_LEGACY_BRANCH_OWNER: &str = "branch";
+#[cfg(feature = "user")]
+const KIND_BRANCH_OWNER_MIGRATION: &str = "branch_owner_migration";
+#[cfg(feature = "user")]
+const BRANCH_OWNER_MIGRATION_MARKER_ID: &str = "v2_gjbr02_done";
 #[cfg(any(test, feature = "user"))]
 const MAX_OWNER_SCAN_PAGES: usize = 32;
 
@@ -52,6 +58,25 @@ pub(crate) trait OwnerStateBackend: Send + Sync {
     fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>>;
     #[cfg(all(test, feature = "user"))]
     fn save_volume_meta(&self, volume_id: &str, meta: &VolumeOwnerMeta) -> Result<()>;
+    /// Migration-only reader of legacy `_gamja.console.owners` `"branch"` rows (raw bytes so
+    /// non-UTF-8 or non-canonical values fail closed in `BranchOwner::parse`).
+    #[cfg(feature = "user")]
+    fn load_legacy_branch_owners(&self) -> Result<BTreeMap<String, Vec<u8>>>;
+    /// Migration-only point lookup of a single legacy `"branch"` row for pre-activation GJBR01
+    /// read-only authorization.
+    #[cfg(feature = "user")]
+    fn find_legacy_branch_owner(&self, branch_id: &str) -> Result<Option<Vec<u8>>>;
+    /// Delete a legacy `"branch"` row AFTER `adopt_legacy_owner` has durably succeeded.
+    #[cfg(feature = "user")]
+    fn remove_legacy_branch_owner(&self, branch_id: &str) -> Result<()>;
+    #[cfg(all(test, feature = "user"))]
+    fn save_legacy_branch_owner(&self, branch_id: &str, raw_owner: &[u8]) -> Result<()>;
+    /// Returns `true` once the one-shot legacy branch owner migration marker has been persisted.
+    #[cfg(feature = "user")]
+    fn branch_owner_migration_done(&self) -> Result<bool>;
+    /// Persists the one-shot legacy branch owner migration completion marker.
+    #[cfg(feature = "user")]
+    fn mark_branch_owner_migration_done(&self) -> Result<()>;
 }
 
 /// Durable `_gamja.console.owners`-backed User Space metadata backend.
@@ -242,6 +267,55 @@ impl OwnerStateBackend for TableOwnerStateBackend {
         let bytes = serde_json::to_vec(meta).map_err(model::Error::backend)?;
         self.put_record(KIND_VOLUME_OWNER, volume_id, &bytes)
     }
+
+    #[cfg(feature = "user")]
+    fn load_legacy_branch_owners(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut map = BTreeMap::new();
+        for (sk, raw) in self.list_records(KIND_LEGACY_BRANCH_OWNER)? {
+            map.insert(sk, raw);
+        }
+        Ok(map)
+    }
+
+    #[cfg(feature = "user")]
+    fn find_legacy_branch_owner(&self, branch_id: &str) -> Result<Option<Vec<u8>>> {
+        let Some(mut item) = self.get_record(KIND_LEGACY_BRANCH_OWNER, branch_id)? else {
+            return Ok(None);
+        };
+        let Some(AttributeValue::B(raw)) = item.remove("val") else {
+            return Err(Error::corruption("missing legacy branch owner value"));
+        };
+        Ok(Some(raw))
+    }
+
+    #[cfg(feature = "user")]
+    fn remove_legacy_branch_owner(&self, branch_id: &str) -> Result<()> {
+        self.delete_record(KIND_LEGACY_BRANCH_OWNER, branch_id)
+    }
+
+    #[cfg(all(test, feature = "user"))]
+    fn save_legacy_branch_owner(&self, branch_id: &str, raw_owner: &[u8]) -> Result<()> {
+        self.put_record(KIND_LEGACY_BRANCH_OWNER, branch_id, raw_owner)
+    }
+
+    #[cfg(feature = "user")]
+    fn branch_owner_migration_done(&self) -> Result<bool> {
+        Ok(self
+            .get_record(
+                KIND_BRANCH_OWNER_MIGRATION,
+                BRANCH_OWNER_MIGRATION_MARKER_ID,
+            )?
+            .is_some())
+    }
+
+    #[cfg(feature = "user")]
+    fn mark_branch_owner_migration_done(&self) -> Result<()> {
+        self.put_record(
+            KIND_BRANCH_OWNER_MIGRATION,
+            BRANCH_OWNER_MIGRATION_MARKER_ID,
+            b"done",
+        )
+    }
 }
 
 /// Fail-closed User Space metadata backend used when no durable table client is configured.
@@ -298,6 +372,36 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
     fn save_volume_meta(&self, _volume_id: &str, _meta: &VolumeOwnerMeta) -> Result<()> {
         Err(controller_unavailable())
     }
+
+    #[cfg(feature = "user")]
+    fn load_legacy_branch_owners(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        Err(controller_unavailable())
+    }
+
+    #[cfg(feature = "user")]
+    fn find_legacy_branch_owner(&self, _branch_id: &str) -> Result<Option<Vec<u8>>> {
+        Err(controller_unavailable())
+    }
+
+    #[cfg(feature = "user")]
+    fn remove_legacy_branch_owner(&self, _branch_id: &str) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    #[cfg(all(test, feature = "user"))]
+    fn save_legacy_branch_owner(&self, _branch_id: &str, _raw_owner: &[u8]) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    #[cfg(feature = "user")]
+    fn branch_owner_migration_done(&self) -> Result<bool> {
+        Err(controller_unavailable())
+    }
+
+    #[cfg(feature = "user")]
+    fn mark_branch_owner_migration_done(&self) -> Result<()> {
+        Err(controller_unavailable())
+    }
 }
 
 #[cfg(test)]
@@ -308,6 +412,10 @@ struct InMemoryOwnerState {
     autorag_owners: BTreeMap<String, String>,
     #[cfg(feature = "user")]
     volume_meta: BTreeMap<String, VolumeOwnerMeta>,
+    #[cfg(feature = "user")]
+    legacy_branch_owners: BTreeMap<String, Vec<u8>>,
+    #[cfg(feature = "user")]
+    branch_migration_done: bool,
 }
 
 /// Test-only in-memory User Space metadata backend.
@@ -378,6 +486,47 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
             .lock()
             .volume_meta
             .insert(volume_id.to_owned(), meta.clone());
+        Ok(())
+    }
+
+    #[cfg(feature = "user")]
+    fn load_legacy_branch_owners(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        Ok(self.state.lock().legacy_branch_owners.clone())
+    }
+
+    #[cfg(feature = "user")]
+    fn find_legacy_branch_owner(&self, branch_id: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .state
+            .lock()
+            .legacy_branch_owners
+            .get(branch_id)
+            .cloned())
+    }
+
+    #[cfg(feature = "user")]
+    fn remove_legacy_branch_owner(&self, branch_id: &str) -> Result<()> {
+        self.state.lock().legacy_branch_owners.remove(branch_id);
+        Ok(())
+    }
+
+    #[cfg(feature = "user")]
+    fn save_legacy_branch_owner(&self, branch_id: &str, raw_owner: &[u8]) -> Result<()> {
+        self.state
+            .lock()
+            .legacy_branch_owners
+            .insert(branch_id.to_owned(), raw_owner.to_vec());
+        Ok(())
+    }
+
+    #[cfg(feature = "user")]
+    fn branch_owner_migration_done(&self) -> Result<bool> {
+        Ok(self.state.lock().branch_migration_done)
+    }
+
+    #[cfg(feature = "user")]
+    fn mark_branch_owner_migration_done(&self) -> Result<()> {
+        self.state.lock().branch_migration_done = true;
         Ok(())
     }
 }

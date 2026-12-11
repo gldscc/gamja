@@ -370,6 +370,7 @@ fn wave16a_k4_multishard_cow_branch_create_write_diff_merge_delete() -> Result<(
         parent_branch: None,
         scope: BranchScope::Bucket(bucket_name),
         as_of: None,
+        owner: None,
     }))? {
         BranchRpcResp::CreatedBranch(b) => b,
         other => panic!("unexpected CreateBranch resp: {other:?}"),

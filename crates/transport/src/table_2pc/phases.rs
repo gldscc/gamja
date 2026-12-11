@@ -83,6 +83,7 @@ impl PrepareFailure {
                 Self::Indeterminate(err.message().map_or_else(|| err.to_string(), str::to_owned))
             }
             err @ (model::Error::DatasetRetiring
+            | model::Error::FeatureNotActive
             | model::Error::NotFound
             | model::Error::Unauthorized
             | model::Error::Corruption(_)) => Self::Request(err),
@@ -263,7 +264,8 @@ fn is_retryable_commit_error(err: &model::Error) -> bool {
         model::Error::Io(_)
         | model::Error::OutcomeUnknown(_)
         | model::Error::Backend(_)
-        | model::Error::ResourceExhausted(_) => true,
+        | model::Error::ResourceExhausted(_)
+        | model::Error::FeatureNotActive => true,
         model::Error::Conflict(msg) => {
             TableConflictReason::classify(msg) == TableConflictReason::Unavailable
         }

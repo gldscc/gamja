@@ -87,6 +87,7 @@ pub fn get_branch_from_snapshot(snap: &Snapshot, branch_id: &BranchId) -> Result
             created_at_ms: 0,
             overlay_key_count: 0,
             status: BranchStatus::Active,
+            owner: None,
         });
     }
     let key = keys::branch_meta_key(branch_id);
@@ -616,6 +617,7 @@ mod tests {
             created_at_ms: 1_234,
             overlay_key_count: 0,
             status: BranchStatus::Active,
+            owner: None,
         };
         let encoded_meta = encode_ref(&meta).expect("encode meta");
         let meta_key = keys::branch_meta_key(&bid);
@@ -681,6 +683,7 @@ mod tests {
             created_at_ms: 1_000,
             overlay_key_count: 4,
             status: BranchStatus::Active,
+            owner: None,
         };
         let meta_key = keys::branch_meta_key(&bid);
         let encoded_meta = encode_ref(&meta).expect("encode meta");

@@ -107,6 +107,32 @@ impl BranchClient {
                 encode_branch_rpc_req,
                 decode_branch_rpc_resp,
             ),
+            BranchRpcReq::GetFrameFormat => {
+                let pages = fanout_binary_call(
+                    &self.target,
+                    PATH_BRANCH_CALL,
+                    req,
+                    encode_branch_rpc_req,
+                    decode_branch_rpc_resp,
+                )?;
+                let mut all_v2 = !pages.is_empty();
+                for page in pages {
+                    match page {
+                        BranchRpcResp::FrameFormat(fmt) => {
+                            if fmt != contracts::branch::BranchFrameFormat::Gjbr02 {
+                                all_v2 = false;
+                            }
+                        }
+                        _ => return Err(unexpected_rpc_reply("FrameFormat")),
+                    }
+                }
+                let format = if all_v2 {
+                    contracts::branch::BranchFrameFormat::Gjbr02
+                } else {
+                    contracts::branch::BranchFrameFormat::Gjbr01
+                };
+                Ok(BranchRpcResp::FrameFormat(format))
+            }
             other => {
                 let key = branch_shard_key(other);
                 binary_call_keyed(
@@ -197,6 +223,9 @@ fn branch_shard_key(req: &BranchRpcReq) -> Vec<u8> {
         BranchRpcReq::DiffBranches(r) => keyed_bytes(b"branch\0", r.source_branch.as_bytes()),
         BranchRpcReq::MergeBranch(r) => keyed_bytes(b"branch\0", r.source_branch.as_bytes()),
         BranchRpcReq::DeleteBranch(r) => keyed_bytes(b"branch\0", r.branch_id.as_bytes()),
+        BranchRpcReq::AdoptLegacyOwner { branch_id, .. } => {
+            keyed_bytes(b"branch\0", branch_id.as_bytes())
+        }
         BranchRpcReq::GetBlockVolume(vol) => keyed_bytes(b"block\0", vol.to_hex().as_bytes()),
         BranchRpcReq::CreateBlockSnapshot(r) => {
             keyed_bytes(b"block\0", r.source_volume.to_hex().as_bytes())
@@ -204,7 +233,8 @@ fn branch_shard_key(req: &BranchRpcReq) -> Vec<u8> {
         BranchRpcReq::RestoreBlockSnapshot(r) => keyed_bytes(b"block\0", r.volume_id.as_bytes()),
         BranchRpcReq::ListBranches { .. }
         | BranchRpcReq::ListBlockVolumes
-        | BranchRpcReq::ResolveAsOf(_) => Vec::new(),
+        | BranchRpcReq::ResolveAsOf(_)
+        | BranchRpcReq::GetFrameFormat => Vec::new(),
     }
 }
 

@@ -17,6 +17,7 @@ use crate::shared::owner_state::{
 };
 use crate::{
     shared::{hooks_client::HooksClient, resource_catalogs::ResourceCatalogs},
+    user::branch_migration::BranchMigrationMetrics,
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
     user_volumes_hooks::block_client::BlockVolumeCatalog,
 };
@@ -25,7 +26,10 @@ use auth::Authority;
 use contracts::table::PlatformTableClient;
 use model::Result;
 use serde::Serialize;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use transport::{AgentPool, ControllerClient};
 
 #[derive(Clone, Debug, Serialize)]
@@ -54,6 +58,8 @@ pub struct UserOpsService {
     pub(crate) rdb_region: String,
     pub(crate) rdb_allow_insecure_http: bool,
     pub(crate) public_origin: String,
+    branch_migration_done: AtomicBool,
+    pub(crate) branch_migration_metrics: Arc<BranchMigrationMetrics>,
 }
 
 pub struct UserOpsParams {
@@ -95,6 +101,8 @@ impl UserOpsService {
             rdb_region: "us-east-1".to_owned(),
             rdb_allow_insecure_http: false,
             public_origin,
+            branch_migration_done: AtomicBool::new(false),
+            branch_migration_metrics: Arc::new(BranchMigrationMetrics::default()),
         })
     }
 
@@ -112,6 +120,27 @@ impl UserOpsService {
             self.rdb_region = r;
         }
         self.rdb_allow_insecure_http = allow_insecure_http;
+        self
+    }
+
+    pub(crate) fn branch_migration_done_cached(&self) -> bool {
+        self.branch_migration_done.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_branch_migration_done_cached(&self) {
+        self.branch_migration_done.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn branch_migration_metrics(&self) -> Arc<BranchMigrationMetrics> {
+        Arc::clone(&self.branch_migration_metrics)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_branch_catalog(
+        mut self,
+        backend: Arc<dyn contracts::branch::BranchPort>,
+    ) -> Self {
+        self.catalogs.branches = crate::branch_ops::BranchCatalogService::with_backend(backend);
         self
     }
 
@@ -446,10 +475,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn user_branch_routes_enforce_identity_derived_cross_tenant_iam_isolation() {
-        use crate::{
-            branch_ops::{BranchCatalogService, InMemoryBranchBackend},
-            router::user::UserHttpAuth,
-        };
+        use crate::{branch_ops::InMemoryBranchBackend, router::user::UserHttpAuth};
         use contracts::{
             authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
             branch::{
@@ -463,9 +489,12 @@ pub(crate) mod tests {
         };
         use std::collections::BTreeMap;
 
-        let mut ops = test_user_ops(None).await;
-        ops.catalogs.branches =
-            BranchCatalogService::with_backend(Arc::new(InMemoryBranchBackend::default()));
+        let ops = test_user_ops(None)
+            .await
+            .with_owner_state_backend(Arc::new(
+                crate::shared::owner_state::InMemoryOwnerStateBackend::default(),
+            ))
+            .with_branch_catalog(Arc::new(InMemoryBranchBackend::default()));
 
         let actor = auth::authz::ActorAuthority::root();
         let store = ops.authority.authorizer().store();
@@ -559,7 +588,7 @@ pub(crate) mod tests {
             })
             .unwrap();
             UserHttpAuth {
-                principal: user.into(),
+                principal: contracts::branch::BranchOwner::from(&principal).into_inner(),
                 cookie: String::new(),
                 csrf_token: String::new(),
                 signing_access_key: None,
@@ -580,19 +609,28 @@ pub(crate) mod tests {
             authz_principal: None,
         };
 
+        // Complete the one-shot legacy migration so GJBR02 owner-based authorization is active.
+        ops.run_branch_owner_migration().await.unwrap();
+
         // Tenant A creates a bucket branch on `shared-bucket` AND a namespace branch on `tenant-a`.
         let a_bucket_id = BranchId::parse("tenant-a/b1").unwrap();
-        ops.user_create_branch(
-            &tenant_a,
-            CreateBranchReq {
-                branch_id: a_bucket_id.clone(),
-                parent_branch: None,
-                scope: BranchScope::Bucket("shared-bucket".into()),
-                as_of: None,
-            },
-        )
-        .await
-        .expect("tenant-a must create its own bucket branch");
+        let a_created = ops
+            .user_create_branch(
+                &tenant_a,
+                CreateBranchReq {
+                    branch_id: a_bucket_id.clone(),
+                    parent_branch: None,
+                    scope: BranchScope::Bucket("shared-bucket".into()),
+                    as_of: None,
+                    owner: None,
+                },
+            )
+            .await
+            .expect("tenant-a must create its own bucket branch");
+        assert_eq!(
+            a_created.owner.as_ref().map(|o| o.as_str()),
+            Some(tenant_a.principal.as_str())
+        );
 
         let a_ns_id = BranchId::parse("tenant-a/ns-b").unwrap();
         ops.user_create_branch(
@@ -602,6 +640,7 @@ pub(crate) mod tests {
                 parent_branch: None,
                 scope: BranchScope::Namespace("tenant-a".into()),
                 as_of: None,
+                owner: None,
             },
         )
         .await
@@ -609,20 +648,25 @@ pub(crate) mod tests {
 
         // Tenant B creates its own branch on `shared-bucket`.
         let b_bucket_id = BranchId::parse("tenant-b/b2").unwrap();
-        ops.user_create_branch(
-            &tenant_b,
-            CreateBranchReq {
-                branch_id: b_bucket_id.clone(),
-                parent_branch: None,
-                scope: BranchScope::Bucket("shared-bucket".into()),
-                as_of: None,
-            },
-        )
-        .await
-        .expect("tenant-b must create its own branch");
+        let b_created = ops
+            .user_create_branch(
+                &tenant_b,
+                CreateBranchReq {
+                    branch_id: b_bucket_id.clone(),
+                    parent_branch: None,
+                    scope: BranchScope::Bucket("shared-bucket".into()),
+                    as_of: None,
+                    owner: None,
+                },
+            )
+            .await
+            .expect("tenant-b must create its own branch");
+        assert_eq!(
+            b_created.owner.as_ref().map(|o| o.as_str()),
+            Some(tenant_b.principal.as_str())
+        );
 
-        // The legacy ID predates tenant-scoped creation. Access to the shared bucket and
-        // a wildcard branch grant in tenant B's ARN namespace cannot establish its owner.
+        // An unowned (`owner: None`) branch is denied to non-admin users after the migration marker.
         let legacy = BranchId::parse("legacy-shared").unwrap();
         ops.catalogs
             .branches
@@ -631,6 +675,7 @@ pub(crate) mod tests {
                 parent_branch: None,
                 scope: BranchScope::Bucket("shared-bucket".into()),
                 as_of: None,
+                owner: None,
             })
             .unwrap();
         assert!(matches!(
@@ -659,26 +704,45 @@ pub(crate) mod tests {
         });
         assert!(matches!(
             ops.user_create_projection(&tenant_b, attach, false).await,
-            Err(UserApiError::Forbidden("branch has no tenant-scoped ID"))
+            Err(UserApiError::Forbidden(_))
         ));
         assert!(matches!(
             ops.user_delete_branch(&tenant_b, &DeleteBranchReq { branch_id: legacy })
                 .await,
             Err(UserApiError::Forbidden(_))
         ));
-        assert!(matches!(
-            ops.user_create_branch(
+        // Forging an owner field in CreateBranchReq is ignored; owner always comes from the caller.
+        let spoof_id = BranchId::parse("tenant-b/spoofed").unwrap();
+        let spoof_created = ops
+            .user_create_branch(
                 &tenant_b,
                 CreateBranchReq {
-                    branch_id: BranchId::parse("tenant-a/forged").unwrap(),
+                    branch_id: spoof_id.clone(),
                     parent_branch: None,
                     scope: BranchScope::Bucket("shared-bucket".into()),
                     as_of: None,
-                }
+                    owner: Some(contracts::branch::BranchOwner::parse("alice").unwrap()),
+                },
             )
-            .await,
+            .await
+            .unwrap();
+        assert_eq!(
+            spoof_created.owner.as_ref().map(|o| o.as_str()),
+            Some("bob")
+        );
+        assert!(matches!(
+            ops.validate_user_branch_selector(&tenant_a, Some(spoof_id.as_str()))
+                .await,
             Err(UserApiError::Forbidden(_))
         ));
+        ops.user_delete_branch(
+            &tenant_b,
+            &DeleteBranchReq {
+                branch_id: spoof_id,
+            },
+        )
+        .await
+        .unwrap();
 
         // 1. Selector validation: Tenant B MUST be denied on Tenant A's branch even though both can access `shared-bucket`.
         assert!(matches!(
@@ -717,6 +781,7 @@ pub(crate) mod tests {
                     parent_branch: Some(a_bucket_id.clone()),
                     scope: BranchScope::Bucket("shared-bucket".into()),
                     as_of: None,
+                    owner: None,
                 }
             )
             .await,

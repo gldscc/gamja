@@ -14,7 +14,7 @@ use contracts::{
     containers::RetireKind,
 };
 use model::{DatasetId, Error, Result};
-use std::{collections::BTreeSet, ops::ControlFlow};
+use std::ops::ControlFlow;
 use volume::{KvGuard, KvOp, Snapshot};
 
 const RETIRE_HISTORY_BATCH: usize = 64;
@@ -195,35 +195,42 @@ impl BranchStore {
     }
 
     /// Atomically prune Pool-owned `\x82branch_hist/` and `\x82branch_hgen/` entries with
-    /// `write_gen <= max_gen_inclusive` (or all retained Pool history when `None`).
+    /// `write_gen <= max_gen_inclusive` (or all retained Pool history when `None`), and explicitly
+    /// release `\x82branch_ts/` timestamp cuts through the same generation ceiling.
     ///
     /// Leaves RDB-owned (`\x83rdb/*`, which carries TOAST pointers) and Table-owned (`\x82tbl/*`)
     /// history untouched for their respective owners.
     pub fn prune_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
         let _catalog_guard = lock_catalog();
-        branch::prune_history_through_with(
+        let pruned = branch::prune_history_through_with(
             &self.store,
             PruneOwner::Pool,
             max_gen_inclusive,
             DEFAULT_PRUNE_BATCH,
             |keys_to_del| self.commit_delete_keys(keys_to_del),
-        )
+        )?;
+        self.release_timestamps_through(max_gen_inclusive)?;
+        Ok(pruned)
     }
 
-    /// Atomically prune unpinned Pool-owned `\x82branch_hist/` and `\x82branch_hgen/` entries.
+    /// Atomically expire lapsed `\x82branch_ts_pin/` rows and prune Pool-owned `\x82branch_hist/`
+    /// and `\x82branch_hgen/` entries below both the active pin floor and the recorded
+    /// `\x82branch_ts/` timestamp floor.
+    ///
+    /// Shared `\x82branch_ts/` cuts are never removed by pin expiry or ordinary pruning; only
+    /// explicit [`Self::prune_history_through`] releases them.
     ///
     /// Leaves RDB-owned (`\x83rdb/*`, which carries TOAST pointers) and Table-owned (`\x82tbl/*`)
     /// history untouched for their respective owners.
     pub fn prune_unpinned_history(&self) -> Result<usize> {
         let _catalog_guard = lock_catalog();
-        let pruned = branch::prune_unpinned_history_with(
+        self.expire_history_pins()?;
+        branch::prune_unretained_history_with(
             &self.store,
             PruneOwner::Pool,
             DEFAULT_PRUNE_BATCH,
             |keys_to_del| self.commit_delete_keys(keys_to_del),
-        )?;
-        self.prune_obsolete_timestamps()?;
-        Ok(pruned)
+        )
     }
 
     fn commit_delete_keys(&self, keys_to_del: &[Vec<u8>]) -> Result<()> {
@@ -237,36 +244,42 @@ impl BranchStore {
         commit_branch_ops(&self.store, self.bridge(), &owned, false)
     }
 
-    pub(super) fn prune_obsolete_timestamps(&self) -> Result<()> {
+    fn expire_history_pins(&self) -> Result<()> {
         let snap = self.store.snapshot()?;
         let now = self.now_ms();
-        let mut rooted = BTreeSet::new();
-        branch::history_pins::visit_history_pins(&snap, now, |generation| {
-            rooted.insert(generation);
+        let mut ops = Vec::new();
+        crate::scan_prefix_paged(&snap, pins::PREFIX).visit(|key, value| {
+            if !pins::decode(key, value)?.kind.active(now) {
+                ops.push(OwnedKvOp::Delete(key.to_vec()));
+                if ops.len() == RETIRE_HISTORY_BATCH {
+                    commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
+                    ops.clear();
+                }
+            }
             Ok(())
         })?;
+        if !ops.is_empty() {
+            commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
+        }
+        Ok(())
+    }
+
+    fn release_timestamps_through(&self, max_gen_inclusive: Option<u64>) -> Result<()> {
+        let snap = self.store.snapshot()?;
         let mut ops = Vec::new();
-        for prefix in [keys::TS, pins::PREFIX] {
-            crate::scan_prefix_paged(&snap, prefix).visit(|key, value| {
-                let obsolete = if prefix == keys::TS {
-                    let (_, generation) = keys::decode_branch_ts_key(key)?;
-                    !rooted.contains(&generation)
-                } else {
-                    !pins::decode(key, value)?.kind.active(now)
-                };
-                if obsolete {
-                    ops.push(OwnedKvOp::Delete(key.to_vec()));
-                    if ops.len() == RETIRE_HISTORY_BATCH {
-                        commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
-                        ops.clear();
-                    }
+        crate::scan_prefix_paged(&snap, keys::TS).visit(|key, _| {
+            let (_, generation) = keys::decode_branch_ts_key(key)?;
+            if max_gen_inclusive.is_none_or(|max| generation <= max) {
+                ops.push(OwnedKvOp::Delete(key.to_vec()));
+                if ops.len() == RETIRE_HISTORY_BATCH {
+                    commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
+                    ops.clear();
                 }
-                Ok(())
-            })?;
-            if !ops.is_empty() {
-                commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
-                ops.clear();
             }
+            Ok(())
+        })?;
+        if !ops.is_empty() {
+            commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
         }
         Ok(())
     }

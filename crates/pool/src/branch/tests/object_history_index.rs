@@ -19,7 +19,10 @@ fn ready_index_lists_object_mutations_and_prunes_pairs() -> model::Result<()> {
         Limits::default(),
     )?;
     let raw = pool.raw_store();
-    let branches = BranchStore::new(Arc::clone(&raw));
+    let branches = BranchStore::new(
+        Arc::clone(&raw),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let objects = pool.user_objects();
     let ds = DatasetId(77);
     let key = "history";
@@ -81,7 +84,10 @@ fn ready_index_lists_object_mutations_and_prunes_pairs() -> model::Result<()> {
 fn backfill_rejects_an_object_preimage_without_its_index_entry() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let raw = open_test_store(&dir.path().join("object-legacy.img"), 64 << 20);
-    let branches = BranchStore::new(Arc::clone(&raw));
+    let branches = BranchStore::new(
+        Arc::clone(&raw),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let ds = DatasetId(77);
     let user_key = branch_obj_key(ds, "legacy")?;
     let generation = 17;
@@ -131,7 +137,10 @@ fn backfill_preserves_object_put_recorded_before_index_is_ready() -> model::Resu
         Limits::default(),
     )?;
     let raw = pool.raw_store();
-    let branches = BranchStore::new(Arc::clone(&raw));
+    let branches = BranchStore::new(
+        Arc::clone(&raw),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let ds = DatasetId(77);
     let user_key = branch_obj_key(ds, "pending")?;
 
@@ -195,7 +204,10 @@ fn backfill_retries_when_a_live_write_wins_after_planning() -> model::Result<()>
         Limits::default(),
     )?;
     let raw = pool.raw_store();
-    let branches = BranchStore::new(Arc::clone(&raw));
+    let branches = BranchStore::new(
+        Arc::clone(&raw),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let base = raw.snapshot()?.generation();
     let ds = DatasetId(77);
     branches.pin_history(

@@ -8,7 +8,7 @@ use super::{
     registry::StackRow,
 };
 use contracts::{
-    branch::{AsOfPoint, BranchScope, CreateBranchReq, DeleteBranchReq},
+    branch::{AsOfPoint, BranchOwner, BranchScope, CreateBranchReq, DeleteBranchReq},
     branch_stack::{
         CreateStackReq, MemberService, MemberSpec, STACK_SAGA_LEASE_MS, StackAuthContext,
         StackBranchError, StackBranchResult, StackMember, StackRef, StackState,
@@ -27,6 +27,16 @@ impl StackBranchService {
         req: CreateStackReq,
     ) -> StackBranchResult<StackRef> {
         req.validate()?;
+        if !self
+            .branch_router
+            .router()
+            .branch_frame_format()
+            .is_gjbr02()
+        {
+            return Err(StackBranchError::FeatureNotActive);
+        }
+        BranchOwner::parse(&ctx.principal)
+            .map_err(|err| StackBranchError::InvalidArgument(err.to_string()))?;
 
         // Canonicalize member ordering so steps and branch IDs are deterministic.
         let mut sorted_specs = req.members;
@@ -121,6 +131,8 @@ impl StackBranchService {
             row.stack.updated_at_ms = self.now_ms();
             row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
         }
+        let owner = BranchOwner::parse(&row.stack.owner_principal)
+            .map_err(|err| StackBranchError::InvalidArgument(err.to_string()))?;
         let total = row.stack.members.len();
         let start = (row.stack.step as usize).min(total);
 
@@ -264,6 +276,7 @@ impl StackBranchService {
                 &row.stack.stack_id,
                 row.lease_epoch,
                 cut_gen,
+                &owner,
             ) {
                 Ok((base_generation, base_timestamp_ms)) => {
                     row.stack.members[idx].base_generation = base_generation;
@@ -276,6 +289,9 @@ impl StackBranchService {
                     return Err(StackBranchError::StackBusy {
                         state: row.stack.state,
                     });
+                }
+                Err(MemberMutationErr::FeatureNotActive) => {
+                    return Err(StackBranchError::FeatureNotActive);
                 }
                 Err(MemberMutationErr::Failed(msg)) => {
                     return self.enter_compensation(row, &label, msg);
@@ -436,28 +452,20 @@ impl StackBranchService {
     }
 
     fn fence_all_anchors(&self, row: &StackRow, phase: AnchorPhase) -> StackBranchResult<()> {
+        let map_anchor_err = |op: &str, shard_id: u32, err: Error| match err {
+            Error::Conflict(_) => StackBranchError::StackBusy {
+                state: row.stack.state,
+            },
+            other => StackBranchError::Internal(format!("{op} anchor shard {shard_id}: {other}")),
+        };
         for cut in &row.shard_cuts {
             let shard = self
                 .healthy_shard_by_id(cut.shard_id)
                 .map_err(StackBranchError::Internal)?;
-            match shard.branch_store().fence_snapshot_anchor(
-                &row.stack.stack_id,
-                row.lease_epoch,
-                phase,
-            ) {
-                Ok(_) => {}
-                Err(Error::Conflict(_)) => {
-                    return Err(StackBranchError::StackBusy {
-                        state: row.stack.state,
-                    });
-                }
-                Err(err) => {
-                    return Err(StackBranchError::Internal(format!(
-                        "fence anchor shard {}: {err}",
-                        cut.shard_id
-                    )));
-                }
-            }
+            shard
+                .branch_store()
+                .fence_snapshot_anchor(&row.stack.stack_id, row.lease_epoch, phase)
+                .map_err(|err| map_anchor_err("fence", cut.shard_id, err))?;
         }
         Ok(())
     }
@@ -467,23 +475,18 @@ impl StackBranchService {
             let shard = self
                 .healthy_shard_by_id(cut.shard_id)
                 .map_err(StackBranchError::Internal)?;
-            match shard
+            shard
                 .branch_store()
                 .release_snapshot_anchor(&row.stack.stack_id, row.lease_epoch)
-            {
-                Ok(()) => {}
-                Err(Error::Conflict(_)) => {
-                    return Err(StackBranchError::StackBusy {
+                .map_err(|err| match err {
+                    Error::Conflict(_) => StackBranchError::StackBusy {
                         state: row.stack.state,
-                    });
-                }
-                Err(err) => {
-                    return Err(StackBranchError::Internal(format!(
-                        "release anchor shard {}: {err}",
+                    },
+                    other => StackBranchError::Internal(format!(
+                        "release anchor shard {}: {other}",
                         cut.shard_id
-                    )));
-                }
-            }
+                    )),
+                })?;
         }
         Ok(())
     }
@@ -494,6 +497,7 @@ impl StackBranchService {
         stack_id: &str,
         lease_epoch: u64,
         base_generation: u64,
+        owner: &BranchOwner,
     ) -> Result<(u64, u64), MemberMutationErr> {
         let shard = self
             .healthy_shard_by_id(member.shard_id)
@@ -503,6 +507,7 @@ impl StackBranchService {
             parent_branch: None,
             scope: member_scope(member.service, &member.resource),
             as_of: Some(AsOfPoint::Generation(base_generation)),
+            owner: Some(owner.clone()),
         };
         let dataset = member_dataset(member).map_err(MemberMutationErr::Failed)?;
         let _admission = dataset
@@ -516,6 +521,7 @@ impl StackBranchService {
             dataset,
         ) {
             Ok(created) => Ok((created.base_generation, created.base_timestamp_ms)),
+            Err(Error::FeatureNotActive) => Err(MemberMutationErr::FeatureNotActive),
             Err(Error::Conflict(_)) => Err(MemberMutationErr::Fenced),
             Err(err) => Err(MemberMutationErr::Failed(format!(
                 "create member branch: {err}"
@@ -533,21 +539,20 @@ impl StackBranchService {
         let shard = self
             .healthy_shard_by_id(member.shard_id)
             .map_err(StackBranchError::Internal)?;
-        let req = DeleteBranchReq {
-            branch_id: member.branch_id.clone(),
-        };
-        match shard
-            .branch_store()
-            .fenced_delete_branch(&req, stack_id, lease_epoch, phase)
-        {
+        match shard.branch_store().fenced_delete_branch(
+            &DeleteBranchReq {
+                branch_id: member.branch_id.clone(),
+            },
+            stack_id,
+            lease_epoch,
+            phase,
+        ) {
             Ok(()) => Ok(()),
             Err(Error::Conflict(_)) => Err(StackBranchError::StackBusy {
                 state: match phase {
                     AnchorPhase::Compensating => StackState::Compensating,
                     AnchorPhase::Deleting => StackState::Deleting,
-                    AnchorPhase::Active | AnchorPhase::Released | AnchorPhase::Sampling => {
-                        StackState::Creating
-                    }
+                    _ => StackState::Creating,
                 },
             }),
             Err(err) => Err(StackBranchError::Internal(format!(
@@ -595,6 +600,7 @@ impl StackBranchService {
 
 enum MemberMutationErr {
     Fenced,
+    FeatureNotActive,
     Failed(String),
 }
 

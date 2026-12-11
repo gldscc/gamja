@@ -8,8 +8,8 @@ use crate::runtime::microstore_routing::MicroStoreTableRouter;
 use contracts::{
     block::VolumeId,
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchScope, BranchSelector,
-        CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
+        BranchScope, BranchSelector, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
     },
     table::{BranchRpcError, BranchTableRpcResp, TableBranchContext, TableName, TableSchema},
     containers::{Directory, Kind as ContainerKind, RetireKind},
@@ -300,6 +300,15 @@ impl MicroStoreBranchRouter {
         shard.branch_store().delete_branch(req)?;
         self.branch_shards.remove(req.branch_id.as_str());
         Ok(())
+    }
+
+    pub fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()> {
+        let shard = self.shard_for_branch(branch_id)?;
+        shard.branch_store().adopt_legacy_owner(branch_id, owner)
+    }
+
+    pub fn branch_frame_format(&self) -> BranchFrameFormat {
+        self.router.branch_frame_format().current()
     }
 }
 

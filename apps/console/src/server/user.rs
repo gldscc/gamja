@@ -95,6 +95,14 @@ impl ConsoleUserNode {
         let (core, ()) = start_core(&config, None, |_| Ok(())).await?;
         let (uploads_engine, remote_uploads) = build_uploads(&config, &core.backends)?;
         let user_ops = Arc::new(build_user_ops(&config, &core)?);
+        if let Err(err) = user_ops.run_branch_owner_migration().await {
+            model::log::warn(
+                "console::user",
+                "initial legacy branch owner migration deferred; branch authorization stays fail-closed until complete",
+                &[model::log::Field::display("error", &err)],
+            );
+        }
+        let migration_metrics = user_ops.branch_migration_metrics();
         let backends = &core.backends;
         let console_http = Arc::new(ConsoleHttpHandler {
             authority: Arc::clone(&core.authority),
@@ -125,7 +133,13 @@ impl ConsoleUserNode {
             Box::pin(async move { uploads_engine.quiesce(remaining_drain(deadline)).await })
         })];
         Ok(Self {
-            runtime: ConsoleRuntime::launch(core, &config, router, quiesce)?,
+            runtime: ConsoleRuntime::launch_with_extra_metrics(
+                core,
+                &config,
+                router,
+                quiesce,
+                Some(Arc::new(move || migration_metrics.render_openmetrics())),
+            )?,
         })
     }
 

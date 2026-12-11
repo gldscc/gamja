@@ -729,13 +729,17 @@ fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows(
 
     // 4. Active COW branch with base pin + branch overlay receipt + branch overlay row.
     pool.raw_store().seal_active_data_segments()?;
-    let branches = BranchStore::new(pool.raw_store());
+    let branches = BranchStore::new(
+        pool.raw_store(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let branch_id = BranchId::parse("parity-branch")?;
     branches.create_branch(&CreateBranchReq {
         branch_id: branch_id.clone(),
         parent_branch: None,
         scope: BranchScope::Bucket("parity".into()),
         as_of: None,
+        owner: None,
     })?;
     objs.delete_object(DatasetId(1), "base-pinned", ObjectCondition::Any)?;
 
@@ -851,7 +855,10 @@ fn online_gc_classifies_live_dead_stages_retires_dead_and_preserves_branch_rows(
     let reopened = Pool::open(&[image], volume::Limits::default())?;
     let snap = reopened.raw_store().snapshot()?;
     assert_eq!(snap.get(main_row_key)?.unwrap().as_ref(), main_row_data);
-    let r_branches = BranchStore::new(reopened.raw_store());
+    let r_branches = BranchStore::new(
+        reopened.raw_store(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
     let r_view = r_branches.open_view(&branch_id, None)?;
     assert_eq!(r_view.get(br_row_key)?.unwrap().as_ref(), branch_row_data);
     let encoded = r_view.get(b"branch-rcpt")?.unwrap();

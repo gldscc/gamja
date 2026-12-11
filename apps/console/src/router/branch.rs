@@ -7,7 +7,9 @@ use super::{
     codec::{parse_json, parse_query, to_val},
 };
 use crate::branch_ops::parse_scope_query;
-use contracts::branch::{CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq};
+use contracts::branch::{
+    BranchOwner, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq,
+};
 use model::Error;
 
 impl AdminRouterState {
@@ -18,7 +20,7 @@ impl AdminRouterState {
         path: &str,
         query: &str,
         body_bytes: &[u8],
-        _principal: &str,
+        principal: &str,
     ) -> model::Result<serde_json::Value> {
         let branches = &self.catalogs.branches;
         match (is_get, is_post, path) {
@@ -29,7 +31,10 @@ impl AdminRouterState {
                 Ok(serde_json::json!({ "branches": list }))
             }
             (false, true, "/console/api/admin/branches") => {
-                let req: CreateBranchReq = parse_json(body_bytes)?;
+                let mut req: CreateBranchReq = parse_json(body_bytes)?;
+                if req.owner.is_none() {
+                    req.owner = Some(BranchOwner::parse(principal)?);
+                }
                 to_val(branches.create_branch(&req)?)
             }
             (true, false, "/console/api/admin/branches/diff") => {

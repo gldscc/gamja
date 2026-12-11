@@ -235,6 +235,7 @@ impl BranchRpcHandler for MockClusterRpc {
                     created_at_ms: 1_700_000_000_000,
                     overlay_key_count: 2,
                     status: BranchStatus::Active,
+                    owner: r.owner,
                 };
                 self.branches
                     .lock()

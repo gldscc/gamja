@@ -188,7 +188,12 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
             fault: *fault,
             commits: AtomicUsize::new(0),
         });
-        let interrupted = TableEngine::with_bridge(Arc::clone(&primary), bridge, slab);
+        let interrupted = TableEngine::with_bridge(
+            Arc::clone(&primary),
+            bridge,
+            slab,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         let result = interrupted.activate_vector_directory_format();
         match fault {
             Fault::AppliedUnknown | Fault::UnappliedUnknown => {
@@ -238,7 +243,12 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
         };
         let slab: Arc<dyn SlabPort> = cluster.slab.clone();
         let bridge = ReplicatedTableKvBridge::primary(Arc::clone(owner), Arc::clone(replica));
-        let engine = TableEngine::with_bridge(Arc::clone(owner), bridge, slab);
+        let engine = TableEngine::with_bridge(
+            Arc::clone(owner),
+            bridge,
+            slab,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
         let refs_before = slab_live_extent_count(&cluster.slab);
         engine.activate_vector_directory_format()?;
         engine.activate_vector_directory_format()?;

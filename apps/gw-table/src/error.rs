@@ -253,6 +253,9 @@ impl DynamoErrorMapper {
             err @ Error::DatasetRetiring => {
                 DynamoError::new(DynamoErrorCode::ResourceInUseException, err.to_string())
             }
+            err @ Error::FeatureNotActive => {
+                DynamoError::new(DynamoErrorCode::InternalServerError, err.to_string())
+            }
             Error::ResourceExhausted(msg) => DynamoError::throughput_exceeded(msg),
             Error::Corruption(msg) | Error::OutcomeUnknown(msg) => {
                 DynamoError::new(DynamoErrorCode::InternalServerError, msg)

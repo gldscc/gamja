@@ -16,6 +16,29 @@ use std::sync::Arc;
 
 const RETIRE_PAYLOAD_BATCH: usize = 32;
 const RETIRE_KV_BATCH: usize = 64;
+/// Persisted round-robin scheduling cursor (hint only; ownership comes from routing).
+/// Stored outside `retire/` so quota baseline scans of `retire/*` ignore it.
+const RETIRE_CURSOR_KEY: &str = "retire_cursor";
+
+enum PayloadPurgeStep {
+    Complete,
+    MoreWork,
+    Deferred(pool::RetireDeferred),
+}
+
+enum RecordStep {
+    Advanced(Option<DatasetId>),
+    Deferred(pool::RetireDeferred),
+}
+
+fn order_retire_candidates(mut keys: Vec<String>, cursor: Option<&str>) -> Vec<String> {
+    if let Some(after) = cursor
+        && let Some(pos) = keys.iter().position(|k| k.as_str() > after)
+    {
+        keys.rotate_left(pos);
+    }
+    keys
+}
 
 impl Catalog {
     /// Commit `retire/*` bookkeeping through the epoch-advancing catalog write path. Retirement
@@ -87,11 +110,49 @@ impl Catalog {
         tests::arm_finalize_failure(dataset);
     }
 
+    fn list_all_retire_keys(&self) -> Result<Vec<String>> {
+        let mut all = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let (page, next_after) =
+                self.records
+                    .list(RETIRE_RECORD_PREFIX, after.as_deref(), RETIRE_KV_BATCH)?;
+            if page.is_empty() {
+                break;
+            }
+            all.extend(page);
+            match next_after {
+                Some(cursor) => after = Some(cursor),
+                None => break,
+            }
+        }
+        Ok(all)
+    }
+
+    fn load_retire_cursor(&self) -> Result<Option<String>> {
+        Ok(self
+            .records
+            .load(RETIRE_CURSOR_KEY)?
+            .and_then(|raw| String::from_utf8(raw).ok()))
+    }
+
+    fn save_retire_cursor(&self, key: &str, current: Option<&str>) -> Result<()> {
+        if current == Some(key) {
+            return Ok(());
+        }
+        self.commit_retire(vec![put_kv(
+            RETIRE_CURSOR_KEY.to_owned(),
+            key.as_bytes().to_vec(),
+        )])
+    }
+
     /// Whether the next retirement step is `RetirePhase::Finalize` (deterministic fault tests).
     #[cfg(test)]
     pub(crate) fn next_retire_step_is_finalize(&self) -> Result<bool> {
-        let (keys, _) = self.records.list(RETIRE_RECORD_PREFIX, None, 1)?;
-        let Some(key) = keys.first() else {
+        let keys = self.list_all_retire_keys()?;
+        let cursor = self.load_retire_cursor()?;
+        let ordered = order_retire_candidates(keys, cursor.as_deref());
+        let Some(key) = ordered.first() else {
             return Ok(false);
         };
         let Some(bytes) = self.records.load(key)? else {
@@ -107,18 +168,54 @@ impl Catalog {
 
     /// Execute one bounded retirement step; returns `(advanced, finalized_dataset)` where
     /// `finalized_dataset` is `Some(ds)` when `ds` completed `RetirePhase::ReleaseRoute`.
+    ///
+    /// A record blocked by an independent payload root (WORM or projection hold) is left fenced
+    /// and unchanged while selection advances to the next eligible record via the persisted
+    /// round-robin cursor.
     pub fn retire_step_with_finalized(&self) -> Result<(bool, Option<DatasetId>)> {
         let _mutation = self.mutation.lock();
-        let (keys, _) = self.records.list(RETIRE_RECORD_PREFIX, None, 1)?;
-        let Some(key) = keys.first() else {
+        let keys = self.list_all_retire_keys()?;
+        if keys.is_empty() {
+            if self.records.load(RETIRE_CURSOR_KEY)?.is_some() {
+                self.commit_retire(vec![KvMutation {
+                    key: RETIRE_CURSOR_KEY.to_owned(),
+                    condition: KvCondition::Any,
+                    value: None,
+                }])?;
+            }
             return Ok((false, None));
-        };
+        }
+        let cursor = self.load_retire_cursor()?;
+        let ordered = order_retire_candidates(keys, cursor.as_deref());
+        let is_only_record = ordered.len() == 1;
+        let mut last_deferred: Option<String> = None;
+
+        for key in ordered {
+            match self.step_retire_record(&key, cursor.as_deref(), is_only_record)? {
+                RecordStep::Advanced(finalized) => return Ok((true, finalized)),
+                RecordStep::Deferred(_reason) => {
+                    last_deferred = Some(key);
+                }
+            }
+        }
+        if let Some(last) = last_deferred {
+            self.save_retire_cursor(&last, cursor.as_deref())?;
+        }
+        Ok((false, None))
+    }
+
+    fn step_retire_record(
+        &self,
+        key: &str,
+        cursor: Option<&str>,
+        is_only_record: bool,
+    ) -> Result<RecordStep> {
         let Some(bytes) = self.records.load(key)? else {
-            return Ok((false, None));
+            return Ok(RecordStep::Advanced(None));
         };
         let mut retired: RetiredRecord = decode(&bytes)?;
         let ds = DatasetId(retired.dataset);
-        if retired.kind.record_key(ds.0) != *key {
+        if retired.kind.record_key(ds.0) != key {
             return Err(Error::corruption(
                 "dataset retirement record identity mismatch",
             ));
@@ -135,6 +232,7 @@ impl Catalog {
         let owner = self.owning_owner(ds)?;
         owner.runtime().require_writable()?;
         let pool = owner.pool();
+        let cursor_kv = || put_kv(RETIRE_CURSOR_KEY.to_owned(), key.as_bytes().to_vec());
 
         match retired.phase {
             RetirePhase::FenceHistory => {
@@ -151,7 +249,7 @@ impl Catalog {
                     );
                 }
                 retired.phase = RetirePhase::DropHistoryPins;
-                self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
+                self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()])?;
             }
             RetirePhase::DropHistoryPins => {
                 let legacy_scope = retired.container_key.as_deref().and_then(|container| {
@@ -178,7 +276,7 @@ impl Catalog {
                 }
                 retired.history_fenced = true;
                 retired.phase = RetirePhase::DrainPayload;
-                self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
+                self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()])?;
             }
             RetirePhase::DrainPayload => {
                 for shard in &*self.microstore_router.shards() {
@@ -187,13 +285,17 @@ impl Catalog {
                         .purge_dataset_history_batch(ds, retired.kind)?
                         > 0
                     {
-                        return Ok((true, None));
+                        self.save_retire_cursor(key, cursor)?;
+                        return Ok(RecordStep::Advanced(None));
                     }
                 }
                 let outbox_purged = pool.purge_dataset_outbox_batch(ds, RETIRE_KV_BATCH)?;
                 if outbox_purged > 0 {
-                    self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                    return Ok((true, None));
+                    self.commit_retire(vec![
+                        put_kv(key.to_owned(), encode(&retired)?),
+                        cursor_kv(),
+                    ])?;
+                    return Ok(RecordStep::Advanced(None));
                 }
                 if retired.kind == RetireKind::Share {
                     if pool.contains_filesystem(ds)? {
@@ -210,22 +312,34 @@ impl Catalog {
                         // never run the live tree/orphan reaper over that partial namespace.
                         let drained = fs.drain_for_retirement_batch(RETIRE_PAYLOAD_BATCH)?;
                         if drained > 0 {
-                            self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                            return Ok((true, None));
+                            self.commit_retire(vec![
+                                put_kv(key.to_owned(), encode(&retired)?),
+                                cursor_kv(),
+                            ])?;
+                            return Ok(RecordStep::Advanced(None));
                         }
                     }
                     retired.phase = RetirePhase::PurgeMetadata;
-                    self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
+                    self.commit_retire(vec![
+                        put_kv(key.to_owned(), encode(&retired)?),
+                        cursor_kv(),
+                    ])?;
                 } else {
                     retired.phase = RetirePhase::PurgeMetadata;
-                    self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
+                    self.commit_retire(vec![
+                        put_kv(key.to_owned(), encode(&retired)?),
+                        cursor_kv(),
+                    ])?;
                 }
             }
             RetirePhase::PurgeMetadata => {
                 let outbox_deleted = pool.purge_dataset_outbox_batch(ds, RETIRE_KV_BATCH)?;
                 if outbox_deleted > 0 {
-                    self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                    return Ok((true, None));
+                    self.commit_retire(vec![
+                        put_kv(key.to_owned(), encode(&retired)?),
+                        cursor_kv(),
+                    ])?;
+                    return Ok(RecordStep::Advanced(None));
                 }
                 let meta_deleted = pool.purge_dataset_metadata_batch(ds, RETIRE_KV_BATCH)?;
                 if meta_deleted == 0 {
@@ -236,7 +350,7 @@ impl Catalog {
                             RetirePhase::PurgeBlobs
                         };
                 }
-                self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
+                self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()])?;
             }
             RetirePhase::PurgeFilesystem => {
                 self.remove_file_entry(ds.0);
@@ -244,22 +358,32 @@ impl Catalog {
                 if fs_deleted == 0 {
                     retired.phase = RetirePhase::PurgeBlobs;
                 }
-                self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
+                self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()])?;
             }
-            RetirePhase::PurgeBlobs => {
-                if self.purge_retired_payload_step(pool, ds)? {
+            RetirePhase::PurgeBlobs => match self.purge_retired_payload_step(pool, ds)? {
+                PayloadPurgeStep::Complete => {
                     retired.phase = RetirePhase::Finalize;
-                    self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
+                    self.commit_retire(vec![
+                        put_kv(key.to_owned(), encode(&retired)?),
+                        cursor_kv(),
+                    ])?;
                 }
-            }
+                PayloadPurgeStep::MoreWork => {
+                    self.save_retire_cursor(key, cursor)?;
+                }
+                PayloadPurgeStep::Deferred(reason) => return Ok(RecordStep::Deferred(reason)),
+            },
             RetirePhase::Finalize => {
                 self.remove_file_entry(ds.0);
                 pool.evict_dataset_caches(ds);
                 let residuals = pool.dataset_residual_counts(ds)?;
                 if !residuals.storage_is_zero() {
                     retired.phase = RetirePhase::DrainPayload;
-                    self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                    return Ok((true, None));
+                    self.commit_retire(vec![
+                        put_kv(key.to_owned(), encode(&retired)?),
+                        cursor_kv(),
+                    ])?;
+                    return Ok(RecordStep::Advanced(None));
                 }
                 // The route pin stays until the counter is gone, so a failed or interrupted
                 // batch below retries against the same owner regardless of current placement.
@@ -271,13 +395,16 @@ impl Catalog {
                     }
                     if !pool.dataset_residual_counts(ds)?.is_zero() {
                         retired.phase = RetirePhase::DrainPayload;
-                        self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
-                        return Ok((true, None));
+                        self.commit_retire(vec![
+                            put_kv(key.to_owned(), encode(&retired)?),
+                            cursor_kv(),
+                        ])?;
+                        return Ok(RecordStep::Advanced(None));
                     }
                 }
                 let container_key = retired.container_key.take();
                 retired.phase = RetirePhase::ReleaseRoute;
-                let mut changes = vec![put_kv(key.clone(), encode(&retired)?)];
+                let mut changes = vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()];
                 if let Some(container_k) = container_key {
                     changes.push(KvMutation {
                         key: container_k,
@@ -300,8 +427,13 @@ impl Catalog {
                         .branch_store()
                         .fence_dataset_history(ds, retired.kind)?;
                 }
-                if !self.purge_retired_payload_step(pool, ds)? {
-                    return Ok((true, None));
+                match self.purge_retired_payload_step(pool, ds)? {
+                    PayloadPurgeStep::Complete => {}
+                    PayloadPurgeStep::MoreWork => {
+                        self.save_retire_cursor(key, cursor)?;
+                        return Ok(RecordStep::Advanced(None));
+                    }
+                    PayloadPurgeStep::Deferred(reason) => return Ok(RecordStep::Deferred(reason)),
                 }
                 self.microstore_router.unpin_dataset(ds)?;
                 for shard in &*self.microstore_router.shards() {
@@ -309,24 +441,43 @@ impl Catalog {
                         .branch_store()
                         .clear_dataset_history_fence(ds, retired.kind)?;
                 }
-                self.commit_retire(vec![KvMutation {
-                    key: key.clone(),
+                let mut changes = vec![KvMutation {
+                    key: key.to_owned(),
                     condition: KvCondition::Any,
                     value: None,
-                }])?;
-                return Ok((true, Some(ds)));
+                }];
+                if is_only_record {
+                    changes.push(KvMutation {
+                        key: RETIRE_CURSOR_KEY.to_owned(),
+                        condition: KvCondition::Any,
+                        value: None,
+                    });
+                } else {
+                    changes.push(cursor_kv());
+                }
+                self.commit_retire(changes)?;
+                return Ok(RecordStep::Advanced(Some(ds)));
             }
         }
-        Ok((true, None))
+        Ok(RecordStep::Advanced(None))
     }
 
-    fn purge_retired_payload_step(&self, pool: &pool::Pool, dataset: DatasetId) -> Result<bool> {
+    fn purge_retired_payload_step(
+        &self,
+        pool: &pool::Pool,
+        dataset: DatasetId,
+    ) -> Result<PayloadPurgeStep> {
         // On any retry, operations must be gone before the first blob batch can run.
-        Ok(
-            pool.purge_dataset_outbox_batch(dataset, RETIRE_KV_BATCH)? == 0
-                && pool.purge_dataset_metadata_batch(dataset, RETIRE_KV_BATCH)? == 0
-                && pool.purge_dataset_blobs_batch(dataset, RETIRE_KV_BATCH)? == 0,
-        )
+        if pool.purge_dataset_outbox_batch(dataset, RETIRE_KV_BATCH)? > 0
+            || pool.purge_dataset_metadata_batch(dataset, RETIRE_KV_BATCH)? > 0
+        {
+            return Ok(PayloadPurgeStep::MoreWork);
+        }
+        match pool.purge_dataset_blobs_batch(dataset, RETIRE_KV_BATCH)? {
+            pool::BlobPurgeBatch::Purged(0) => Ok(PayloadPurgeStep::Complete),
+            pool::BlobPurgeBatch::Purged(_) => Ok(PayloadPurgeStep::MoreWork),
+            pool::BlobPurgeBatch::Deferred(reason) => Ok(PayloadPurgeStep::Deferred(reason)),
+        }
     }
 
     /// Drain all pending `retire/*` entries up to `max_steps` bounded transitions.

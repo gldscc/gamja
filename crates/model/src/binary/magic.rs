@@ -116,6 +116,8 @@ define_magics! {
     // --- Branch & Objects (crates/branch, crates/objects) ---
     /// Branch reference sealed binary frame (`crates/branch/src/codec.rs`).
     BranchRef => b"GJBR01",
+    /// Branch reference v2 sealed binary frame carrying optional owner (`crates/branch/src/codec.rs`).
+    BranchRefV2 => b"GJBR02",
     /// Branch object record header (`crates/objects/src/branch_codec.rs`).
     BranchObjectRecord => b"\x82BROBJ1\0",
 
