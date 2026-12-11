@@ -1,7 +1,10 @@
 //! Checked deterministic binary codec traits ([`Encode`] / [`Decode`])
 //! and versioned BLAKE3-sealed frame helpers.
 
-use super::{BinaryReader, BinaryWriter, Endian, seal_blake3_frame_with, verify_blake3_frame};
+use super::{
+    BinaryReader, BinaryWriter, Endian, primitives::seal_blake3_frame_with_prefix,
+    verify_blake3_frame,
+};
 use crate::{Error, Result};
 
 /// Checked deterministic binary encoder.
@@ -16,8 +19,7 @@ pub trait Decode: Sized {
     fn decode(reader: &mut BinaryReader<'_>) -> Result<Self>;
 }
 
-/// Build and seal a `magic || version(u16) || body || 32-byte BLAKE3` frame in a single allocation
-/// using [`seal_blake3_frame_with`].
+/// Build and seal a `magic || version(u16) || body || 32-byte BLAKE3` frame in a single buffer.
 pub fn seal_versioned_frame(
     magic: &[u8],
     version: u16,
@@ -25,10 +27,28 @@ pub fn seal_versioned_frame(
     body_len_hint: usize,
     write_body: impl FnOnce(&mut BinaryWriter) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    seal_blake3_frame_with(magic, 2usize.saturating_add(body_len_hint), |out| {
+    seal_versioned_frame_with_prefix(&[], magic, version, endian, body_len_hint, write_body)
+}
+
+/// Encode a prefix and a sealed frame in the same buffer, hashing only the frame.
+/// The body encoder appends to the supplied writer.
+pub fn seal_versioned_frame_with_prefix(
+    prefix: &[u8],
+    magic: &[u8],
+    version: u16,
+    endian: Endian,
+    body_len_hint: usize,
+    write_body: impl FnOnce(&mut BinaryWriter) -> Result<()>,
+) -> Result<Vec<u8>> {
+    seal_blake3_frame_with_prefix(prefix, magic, 2usize.saturating_add(body_len_hint), |out| {
         let mut writer = BinaryWriter::from_vec(std::mem::take(out));
         writer.write_u16(version, endian);
         write_body(&mut writer)?;
+        if !writer.as_bytes().starts_with(prefix) {
+            return Err(Error::InvalidArgument(
+                "frame encoder changed the prefix".into(),
+            ));
+        }
         *out = writer.into_bytes();
         Ok(())
     })

@@ -9,7 +9,7 @@ use crate::{
 };
 use model::{
     Result,
-    binary::{Magic, open_sealed_frame, seal_versioned_frame},
+    binary::{Magic, open_sealed_frame, seal_versioned_frame_with_prefix},
 };
 
 /// Sealed frame magic for [`DocChunkIndexRecord`] records under `\x82rag_idx/`.
@@ -20,51 +20,66 @@ const MAX_CHUNK_ITEM_COUNT: usize = 1_000_000;
 
 /// Encode [`DocChunkIndexRecord`] into a compact BLAKE3-sealed binary frame.
 pub fn encode_chunk_index(record: &DocChunkIndexRecord) -> Result<Vec<u8>> {
+    encode_chunk_index_with_prefix(record, &[])
+}
+
+/// Encode a caller-owned prefix and a chunk index frame in the same buffer.
+pub fn encode_chunk_index_with_prefix(
+    record: &DocChunkIndexRecord,
+    prefix: &[u8],
+) -> Result<Vec<u8>> {
     let hint = 128
         + record.source_chunk_hashes.len().saturating_mul(66)
         + record.chunk_item_keys.len().saturating_mul(64);
-    seal_versioned_frame(AUTO_RAG_IDX_MAGIC, CODEC_VERSION, ENDIAN, hint, |w| {
-        w.write_str_u16(
-            &record.policy_id,
-            MAX_AUTO_RAG_ID_BYTES,
-            "policy_id",
-            ENDIAN,
-        )?;
-        w.write_str_u16(&record.bucket, MAX_BUCKET_BYTES, "bucket", ENDIAN)?;
-        w.write_str_u16(
-            &record.object_key,
-            MAX_OBJECT_KEY_BYTES,
-            "object_key",
-            ENDIAN,
-        )?;
-        w.write_opt_str_u16(
-            record.source_etag.as_deref(),
-            MAX_ETAG_BYTES,
-            "source_etag",
-            ENDIAN,
-        )?;
-        w.write_len_u32(
-            record.source_chunk_hashes.len(),
-            MAX_CHUNK_HASH_COUNT,
-            "source_chunk_hashes",
-            ENDIAN,
-        )?;
-        for hash in &record.source_chunk_hashes {
-            w.write_str_u16(hash, MAX_MODEL_OR_TYPE_BYTES, "source_chunk_hash", ENDIAN)?;
-        }
-        w.write_len_u32(
-            record.chunk_item_keys.len(),
-            MAX_CHUNK_ITEM_COUNT,
-            "chunk_item_keys",
-            ENDIAN,
-        )?;
-        for (pk, sk) in &record.chunk_item_keys {
-            w.write_str_u16(pk, MAX_OBJECT_KEY_BYTES, "chunk_item_pk", ENDIAN)?;
-            w.write_str_u16(sk, MAX_OBJECT_KEY_BYTES, "chunk_item_sk", ENDIAN)?;
-        }
-        w.write_u64(record.updated_at_ms, ENDIAN);
-        Ok(())
-    })
+    seal_versioned_frame_with_prefix(
+        prefix,
+        AUTO_RAG_IDX_MAGIC,
+        CODEC_VERSION,
+        ENDIAN,
+        hint,
+        |w| {
+            w.write_str_u16(
+                &record.policy_id,
+                MAX_AUTO_RAG_ID_BYTES,
+                "policy_id",
+                ENDIAN,
+            )?;
+            w.write_str_u16(&record.bucket, MAX_BUCKET_BYTES, "bucket", ENDIAN)?;
+            w.write_str_u16(
+                &record.object_key,
+                MAX_OBJECT_KEY_BYTES,
+                "object_key",
+                ENDIAN,
+            )?;
+            w.write_opt_str_u16(
+                record.source_etag.as_deref(),
+                MAX_ETAG_BYTES,
+                "source_etag",
+                ENDIAN,
+            )?;
+            w.write_len_u32(
+                record.source_chunk_hashes.len(),
+                MAX_CHUNK_HASH_COUNT,
+                "source_chunk_hashes",
+                ENDIAN,
+            )?;
+            for hash in &record.source_chunk_hashes {
+                w.write_str_u16(hash, MAX_MODEL_OR_TYPE_BYTES, "source_chunk_hash", ENDIAN)?;
+            }
+            w.write_len_u32(
+                record.chunk_item_keys.len(),
+                MAX_CHUNK_ITEM_COUNT,
+                "chunk_item_keys",
+                ENDIAN,
+            )?;
+            for (pk, sk) in &record.chunk_item_keys {
+                w.write_str_u16(pk, MAX_OBJECT_KEY_BYTES, "chunk_item_pk", ENDIAN)?;
+                w.write_str_u16(sk, MAX_OBJECT_KEY_BYTES, "chunk_item_sk", ENDIAN)?;
+            }
+            w.write_u64(record.updated_at_ms, ENDIAN);
+            Ok(())
+        },
+    )
 }
 
 /// Decode a BLAKE3-sealed binary [`DocChunkIndexRecord`] frame. Rejects legacy JSON fail-closed.

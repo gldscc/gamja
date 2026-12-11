@@ -15,7 +15,7 @@ mod writer;
 
 pub use codec::{
     Decode, Encode, decode_sealed_frame, encode_sealed_frame, open_sealed_frame,
-    seal_versioned_frame,
+    seal_versioned_frame, seal_versioned_frame_with_prefix,
 };
 pub use contract::{
     assert_codec_contract, assert_rejects_legacy_json, assert_sealed_codec_contract,

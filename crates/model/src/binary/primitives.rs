@@ -51,15 +51,26 @@ pub fn seal_blake3_frame_with<E>(
     body_len_hint: usize,
     write_body: impl FnOnce(&mut Vec<u8>) -> std::result::Result<(), E>,
 ) -> std::result::Result<Vec<u8>, E> {
+    seal_blake3_frame_with_prefix(&[], magic, body_len_hint, write_body)
+}
+
+pub(super) fn seal_blake3_frame_with_prefix<E>(
+    prefix: &[u8],
+    magic: &[u8],
+    body_len_hint: usize,
+    write_body: impl FnOnce(&mut Vec<u8>) -> std::result::Result<(), E>,
+) -> std::result::Result<Vec<u8>, E> {
     let mut out = Vec::with_capacity(
-        magic
+        prefix
             .len()
+            .saturating_add(magic.len())
             .saturating_add(body_len_hint)
             .saturating_add(BLAKE3_TRAILER_LEN),
     );
+    out.extend_from_slice(prefix);
     out.extend_from_slice(magic);
     write_body(&mut out)?;
-    let digest = blake3::hash(&out);
+    let digest = blake3::hash(&out[prefix.len()..]);
     out.extend_from_slice(digest.as_bytes());
     Ok(out)
 }

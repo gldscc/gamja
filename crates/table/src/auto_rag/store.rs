@@ -2,28 +2,21 @@
 //! `volume::Store` keyspace encoding and `SlabPort`-backed overflow persistence for Auto-RAG.
 
 use super::object_digest_hex;
-use crate::engine::{
-    codec::{
-        ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SLAB_SPILL_THRESHOLD_BYTES, decode_raw_or_slab,
-        encode_raw_or_slab_owned_tx, release_slab_blob_tx,
-    },
-    write_tx::TableWriteTx,
-};
+use crate::engine::codec::{TaggedPayload, decode_tagged_or_slab};
 use contracts::{
     auto_rag::{
         AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
         AutoRagPolicy, AutoRagStats, DocChunkIndexRecord,
         codec::{
             AutoRagDlqRecord, decode_chunk_index, decode_dlq_record, decode_policy, decode_stats,
-            encode_policy, encode_stats,
+            encode_chunk_index_with_prefix, encode_dlq_record_with_prefix, encode_policy,
+            encode_stats,
         },
     },
     slab::SlabPort,
 };
 use model::{Error, Result};
 use volume::{Snapshot, tree::MAX_VALUE_BYTES};
-
-const INLINE_TAG: u8 = 0x00;
 
 fn build_prefixed_key(prefix: &[u8], a: &[u8], b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(prefix.len() + a.len() + 1 + b.len());
@@ -90,41 +83,16 @@ pub(crate) fn encode_stats_inline(stats: &AutoRagStats) -> Result<Vec<u8>> {
     check_inline_bound(encode_stats(stats)?)
 }
 
-pub(crate) fn encode_tagged_record_tx(
-    tx: &mut TableWriteTx,
-    payload: Vec<u8>,
-    old_raw: Option<&[u8]>,
-) -> Result<Vec<u8>> {
-    if payload.len() < SLAB_SPILL_THRESHOLD_BYTES {
-        release_slab_blob_tx(tx, old_raw)?;
-        let mut out = Vec::with_capacity(1 + payload.len());
-        out.push(INLINE_TAG);
-        out.extend_from_slice(&payload);
-        return Ok(out);
-    }
-    encode_raw_or_slab_owned_tx(tx, payload, old_raw)
+pub(crate) fn encode_tagged_dlq(record: &AutoRagDlqRecord) -> Result<TaggedPayload> {
+    TaggedPayload::encode(|prefix| encode_dlq_record_with_prefix(record, prefix))
 }
 
-fn read_tagged_bytes_snap<T>(
-    slab: &dyn SlabPort,
-    raw: &[u8],
-    decode: fn(&[u8]) -> Result<T>,
-) -> Result<T> {
-    let Some((&tag, rest)) = raw.split_first() else {
-        return Err(Error::Corruption("empty tagged Auto-RAG record".into()));
-    };
-    match tag {
-        INLINE_TAG => decode(rest),
-        ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => {
-            let bytes = decode_raw_or_slab(slab, raw)?;
-            decode(&bytes)
-        }
-        _ => Err(Error::Corruption("unknown Auto-RAG record tag".into())),
-    }
+pub(crate) fn encode_tagged_index(record: &DocChunkIndexRecord) -> Result<TaggedPayload> {
+    TaggedPayload::encode(|prefix| encode_chunk_index_with_prefix(record, prefix))
 }
 
 pub(crate) fn read_tagged_dlq_snap(slab: &dyn SlabPort, raw: &[u8]) -> Result<AutoRagDlqRecord> {
-    read_tagged_bytes_snap(slab, raw, decode_dlq_record)
+    decode_dlq_record(&decode_tagged_or_slab(slab, raw)?)
 }
 
 pub(crate) fn load_idx_snap(
@@ -136,7 +104,7 @@ pub(crate) fn load_idx_snap(
 ) -> Result<Option<DocChunkIndexRecord>> {
     let key = idx_key(policy_id, bucket, object_key);
     snap.get_with(&key, |raw| {
-        read_tagged_bytes_snap(slab, raw, decode_chunk_index)
+        decode_chunk_index(&decode_tagged_or_slab(slab, raw)?)
     })
 }
 
@@ -151,4 +119,292 @@ pub(crate) fn load_stats_snap(snap: &Snapshot, policy_id: &str) -> Result<AutoRa
 
 pub(crate) fn load_policy_snap(snap: &Snapshot, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
     snap.get_with(&policy_key(policy_id), decode_policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        engine::{
+            TableEngine,
+            codec::{decode_slab_row_ptrs, release_slab_blob_tx},
+        },
+        test_support::{open_store, slab_live_extent_count, temp_store},
+    };
+    use contracts::{
+        auto_rag::{
+            AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent,
+            codec::{encode_chunk_index, encode_dlq_record},
+        },
+        slab::{Codec, ExtentPtr},
+    };
+    use replication::slab::SlabFabric;
+    use std::sync::Arc;
+    use volume::Store;
+
+    fn fixture(
+        name: &str,
+    ) -> Result<(tempfile::TempDir, Arc<Store>, Arc<SlabFabric>, TableEngine)> {
+        let (dir, store) = temp_store(name, 32 << 20)?;
+        let (slab, engine) = open_engine(&store)?;
+        Ok((dir, store, slab, engine))
+    }
+
+    fn open_engine(store: &Arc<Store>) -> Result<(Arc<SlabFabric>, TableEngine)> {
+        let slab = Arc::new(SlabFabric::open_embedded_container(
+            store.block_container(),
+            None,
+        )?);
+        let engine = TableEngine::new(store.clone(), slab.clone());
+        Ok((slab, engine))
+    }
+
+    fn dlq_record_at_size(size: usize, seed: u8) -> Result<AutoRagDlqRecord> {
+        let mut rec = AutoRagDlqRecord {
+            entry: AutoRagDlqEntry {
+                entry_id: "failure".into(),
+                policy_id: "policy".into(),
+                event_type: "object.put".into(),
+                bucket: "bucket".into(),
+                object_key: "file".into(),
+                error: "embedder unavailable".into(),
+                retry_count: 0,
+                failed_at_ms: 1,
+            },
+            event: AutoRagObjectEvent {
+                event_id: "event".into(),
+                kind: AutoRagEventKind::Put,
+                bucket: "bucket".into(),
+                object_key: "file".into(),
+                etag: None,
+                content_type: None,
+                timestamp_ms: 1,
+                payload: Some(Vec::new()),
+                source_chunks: None,
+            },
+        };
+        let mut body = vec![0; size - encode_dlq_record(&rec)?.len()];
+        blake3::Hasher::new()
+            .update(&[seed])
+            .finalize_xof()
+            .fill(&mut body);
+        rec.event.payload = Some(body);
+        assert_eq!(encode_dlq_record(&rec)?.len(), size);
+        Ok(rec)
+    }
+
+    fn write_record(engine: &TableEngine, key: &[u8], payload: TaggedPayload) -> Result<()> {
+        engine.commit_auto_rag_tx(|tx| {
+            let old = tx.get(key)?;
+            let stored = payload.store_tx(tx, old.as_deref())?;
+            tx.put_auto_rag_kv(key, &stored)
+        })
+    }
+
+    fn delete_record(engine: &TableEngine, key: &[u8]) -> Result<()> {
+        engine.commit_auto_rag_tx(|tx| {
+            let old = tx.get(key)?;
+            release_slab_blob_tx(tx, old.as_deref())?;
+            tx.delete_auto_rag_kv(key)
+        })
+    }
+
+    // Pin the original persisted format independently of the encoder's private
+    // constants: 0x00 || body, 0x03 || ptr, or 0x04 || u16 count || ptrs.
+    fn assert_legacy_envelope(
+        slab: &dyn SlabPort,
+        raw: &[u8],
+        payload: &[u8],
+        tag: u8,
+        chunks: usize,
+    ) -> Result<Vec<ExtentPtr>> {
+        let ptrs = decode_slab_row_ptrs(raw)?;
+        assert_eq!(ptrs.len(), chunks);
+        let mut expected = vec![tag];
+        if chunks == 0 {
+            expected.extend_from_slice(payload);
+        } else {
+            if chunks > 1 {
+                expected.extend_from_slice(&(chunks as u16).to_be_bytes());
+            }
+            for (ptr, body) in ptrs.iter().zip(payload.chunks(256 * 1024)) {
+                ptr.encode_into(&mut expected)?;
+                assert_eq!(slab.get(ptr)?.as_ref(), body);
+            }
+        }
+        assert_eq!(raw, expected);
+        Ok(ptrs)
+    }
+
+    fn assert_released(slab: &dyn SlabPort, ptrs: &[ExtentPtr]) {
+        for ptr in ptrs.iter().filter(|ptr| ptr.codec != Codec::Zero) {
+            assert!(matches!(slab.pin(ptr), Err(Error::NotFound)));
+        }
+    }
+
+    #[test]
+    fn tagged_dlq_bytes_roundtrip_at_spill_boundaries_and_release_exactly() -> Result<()> {
+        let name = "tagged-dlq.img";
+        let (dir, store, slab, engine) = fixture(name)?;
+        let key = dlq_key("policy", "failure");
+        let mut old_ptrs = Vec::new();
+        let cases = [
+            (4095, 0x00, 0),
+            (4096, 0x03, 1),
+            (256 * 1024, 0x03, 1),
+            (256 * 1024 + 1, 0x04, 2),
+            (4095, 0x00, 0),
+            (256 * 1024 + 1, 0x04, 2),
+        ];
+        for (i, (size, tag, chunks)) in cases.into_iter().enumerate() {
+            let rec = dlq_record_at_size(size, i as u8)?;
+            let payload = encode_dlq_record(&rec)?;
+            write_record(&engine, &key, encode_tagged_dlq(&rec)?)?;
+            let raw = store.snapshot()?.get(&key)?.expect("persisted DLQ record");
+            let ptrs = assert_legacy_envelope(slab.as_ref(), &raw, &payload, tag, chunks)?;
+            assert_eq!(read_tagged_dlq_snap(slab.as_ref(), &raw)?, rec);
+
+            assert_released(slab.as_ref(), &old_ptrs);
+            assert_eq!(
+                slab_live_extent_count(&slab),
+                ptrs.iter().filter(|ptr| ptr.codec != Codec::Zero).count() as u64
+            );
+            old_ptrs = ptrs;
+        }
+        let raw = store.snapshot()?.get(&key)?.expect("final DLQ record");
+        drop((engine, slab, store));
+        let store = open_store(&dir.path().join(name));
+        let (slab, engine) = open_engine(&store)?;
+        assert_eq!(store.snapshot()?.get(&key)?.as_deref(), Some(&*raw));
+        assert_eq!(
+            read_tagged_dlq_snap(slab.as_ref(), &raw)?,
+            dlq_record_at_size(256 * 1024 + 1, 5)?
+        );
+        delete_record(&engine, &key)?;
+        assert!(store.snapshot()?.get(&key)?.is_none());
+        assert_released(slab.as_ref(), &old_ptrs);
+        assert_eq!(slab_live_extent_count(&slab), 0);
+        assert_eq!(slab.cas_index().live_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_index_roundtrips_all_envelopes_and_releases_on_delete() -> Result<()> {
+        let (_dir, store, slab, engine) = fixture("tagged-idx.img")?;
+        for (hashes, tag, chunks) in [(1, 0x00, 0), (128, 0x03, 1), (5000, 0x04, 2)] {
+            let rec = DocChunkIndexRecord {
+                policy_id: "policy".into(),
+                bucket: "bucket".into(),
+                object_key: "file".into(),
+                source_etag: None,
+                source_chunk_hashes: (0..hashes).map(|i| format!("{i:064x}")).collect(),
+                chunk_item_keys: Vec::new(),
+                updated_at_ms: 1,
+            };
+            let key = idx_key(&rec.policy_id, &rec.bucket, &rec.object_key);
+            let payload = encode_chunk_index(&rec)?;
+            write_record(&engine, &key, encode_tagged_index(&rec)?)?;
+            let snap = store.snapshot()?;
+            let raw = snap.get(&key)?.expect("persisted chunk index");
+            let ptrs = assert_legacy_envelope(slab.as_ref(), &raw, &payload, tag, chunks)?;
+            assert_eq!(
+                load_idx_snap(
+                    &snap,
+                    slab.as_ref(),
+                    &rec.policy_id,
+                    &rec.bucket,
+                    &rec.object_key
+                )?,
+                Some(rec)
+            );
+            drop(snap);
+            delete_record(&engine, &key)?;
+            assert!(store.snapshot()?.get(&key)?.is_none());
+            assert_released(slab.as_ref(), &ptrs);
+            assert_eq!(slab_live_extent_count(&slab), 0);
+            assert_eq!(slab.cas_index().live_bytes(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_records_fail_closed_and_aborted_replacement_keeps_only_old_extents() -> Result<()> {
+        let (_dir, store, slab, engine) = fixture("tagged-abort.img")?;
+        let key = dlq_key("policy", "failure");
+        let old = dlq_record_at_size(4096, 42)?;
+        let payload = encode_dlq_record(&old)?;
+        for raw in [
+            &[][..],
+            &[0x01],
+            &[0x00],
+            &[0x03],
+            &[0x04, 0, 0],
+            &[0x04, 0, 1],
+            payload.as_slice(), // A valid but untagged metadata frame is not accepted.
+        ] {
+            assert!(matches!(
+                read_tagged_dlq_snap(slab.as_ref(), raw),
+                Err(Error::Corruption(_))
+            ));
+        }
+
+        write_record(&engine, &key, encode_tagged_dlq(&old)?)?;
+        let raw = store.snapshot()?.get(&key)?.expect("old record");
+        let old_ptrs = decode_slab_row_ptrs(&raw)?;
+        let replacement = encode_tagged_dlq(&dlq_record_at_size(256 * 1024 + 1, 43)?)?;
+        let mut aborted_ptrs = Vec::new();
+        let err = engine.commit_auto_rag_tx(|tx| {
+            let prior = tx.get(&key)?;
+            let stored = replacement.store_tx(tx, prior.as_deref())?;
+            aborted_ptrs = decode_slab_row_ptrs(&stored)?;
+            assert_eq!(aborted_ptrs.len(), 2);
+            tx.put_auto_rag_kv(&key, &stored)?;
+            Err(Error::Conflict("abort tagged replacement".into()))
+        });
+        assert!(matches!(err, Err(Error::Conflict(_))));
+        assert_eq!(store.snapshot()?.get(&key)?.as_deref(), Some(&*raw));
+        assert_eq!(read_tagged_dlq_snap(slab.as_ref(), &raw)?, old);
+        assert_released(slab.as_ref(), &aborted_ptrs);
+        assert_eq!(slab_live_extent_count(&slab), 1);
+
+        delete_record(&engine, &key)?;
+        assert!(store.snapshot()?.get(&key)?.is_none());
+        assert_released(slab.as_ref(), &old_ptrs);
+        assert_eq!(slab_live_extent_count(&slab), 0);
+        assert_eq!(slab.cas_index().live_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tagged_inline_reuses_owned_capacity_and_borrows_body() -> Result<()> {
+        let (_dir, _store, slab, engine) = fixture("tagged-inline.img")?;
+        assert!(matches!(
+            TaggedPayload::encode(|_| Ok(Vec::new())),
+            Err(Error::InvalidArgument(_))
+        ));
+        engine.commit_auto_rag_tx(|tx| {
+            let mut original_ptr = None;
+            // Even a body beginning with a slab marker is ordinary tagged inline metadata.
+            let payload = TaggedPayload::encode(|prefix| {
+                let mut bytes = Vec::with_capacity(prefix.len() + 3);
+                bytes.extend_from_slice(prefix);
+                bytes.extend_from_slice(&[0x03, 0x12, 0x34]);
+                original_ptr = Some(bytes.as_ptr());
+                Ok(bytes)
+            })?;
+            let raw = payload.store_tx(tx, None)?;
+            assert_eq!(Some(raw.as_ptr()), original_ptr);
+            assert_eq!(raw, [0x00, 0x03, 0x12, 0x34]);
+            match decode_tagged_or_slab(slab.as_ref(), &raw)? {
+                crate::engine::codec::RawOrSlab::Inline(body) => {
+                    assert_eq!(body.as_ptr(), raw[1..].as_ptr());
+                    assert_eq!(body, &raw[1..]);
+                }
+                other => panic!("expected inline body, got {other:?}"),
+            }
+            Ok(())
+        })?;
+        assert_eq!(slab_live_extent_count(&slab), 0);
+        Ok(())
+    }
 }
