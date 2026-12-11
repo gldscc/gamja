@@ -846,3 +846,78 @@ async fn omitted_checkpoints_evict_to_stay_within_token_budget() {
     assert_eq!(cursors["node-live"].seq, 1);
     assert!(cursors.len() < 129);
 }
+
+#[tokio::test]
+async fn reconnect_replays_pending_event_when_sequence_growth_overflows_checkpoint() {
+    let live = Arc::new(LiveEventRing::new(16));
+    for seq in 1..=11 {
+        assert_eq!(live.push(success(&format!("live-{seq}"))), seq);
+    }
+    let idle = Arc::new(LiveEventRing::new(1));
+    let tail_request = scope().poll_request(true);
+    let mut cursors = ResumePosition::from([(
+        "node-live".into(),
+        cursor(live.poll(&tail_request).ring_id, 9),
+    )]);
+    let idle_cursor = cursor(idle.poll(&tail_request).ring_id, 0);
+    let mut omitted: Vec<_> = (0..64).map(|i| format!("node-omitted-{i:02}")).collect();
+    cursors.extend(
+        omitted
+            .iter()
+            .map(|node| (node.clone(), idle_cursor.clone())),
+    );
+    // Fill the exact wire budget with valid checkpoints, leaving no room for another seq digit.
+    let padding = MAX_LAST_EVENT_ID_BYTES / 4 * 3 - serde_json::to_vec(&cursors).unwrap().len();
+    let omitted_count = omitted.len();
+    for (i, node) in omitted.iter_mut().enumerate() {
+        cursors.remove(node);
+        node.push_str(
+            &"x".repeat(padding / omitted_count + usize::from(i < padding % omitted_count)),
+        );
+        cursors.insert(node.clone(), idle_cursor.clone());
+    }
+    let position = encode_position(&mut cursors, &BTreeMap::new()).unwrap();
+    assert_eq!(position.len(), MAX_LAST_EVENT_ID_BYTES);
+
+    let mut rings = vec![("node-live".into(), live)];
+    rings.extend(omitted.iter().map(|node| (node.clone(), Arc::clone(&idle))));
+    let source: Arc<dyn UserEventsSource> = Arc::new(FlakyNodeEventsSource {
+        rings,
+        omitted_nodes: parking_lot::Mutex::new(omitted.into_iter().collect()),
+    });
+    let authz = allow_arns("acct-a", &["fn-a"]);
+    let (stop, mut body) = open_test_stream(
+        StreamScope {
+            last_event_id: Some(position),
+            ..scope()
+        },
+        Arc::clone(&source),
+        Arc::clone(&authz),
+        UserEventsStreamConfig::default(),
+    )
+    .await;
+
+    let notice = read_frame(&mut body).await;
+    assert!(notice.starts_with("event: resync"));
+    assert!(notice.contains(r#""reason":"resume_position_unavailable""#));
+    let delivered = read_frame(&mut body).await;
+    assert!(delivered.contains(r#""id":"live-10""#));
+    let position = frame_position(&delivered);
+    let checkpoint = decode_position(&position).unwrap();
+    assert_eq!(checkpoint["node-live"].seq, 10);
+    assert_eq!(checkpoint.len(), cursors.len() - 1);
+    drop(body);
+    drop(stop);
+
+    let (_stop, mut body) = open_test_stream(
+        StreamScope {
+            last_event_id: Some(position),
+            ..scope()
+        },
+        source,
+        authz,
+        UserEventsStreamConfig::default(),
+    )
+    .await;
+    assert!(read_frame(&mut body).await.contains(r#""id":"live-11""#));
+}

@@ -51,6 +51,8 @@ const MAX_USER_SSE_SUBSCRIBERS: usize = 128;
 const MAX_QUERY_PARAM_BYTES: usize = 256;
 const MAX_LAST_EVENT_ID_BYTES: usize = 8_000;
 const RESYNC_POSITION: &str = "resync";
+const RESUME_UNAVAILABLE_FRAME: Bytes =
+    Bytes::from_static(b"event: resync\ndata: {\"reason\":\"resume_position_unavailable\"}\n\n");
 type ResumePosition = BTreeMap<String, LiveEventsCursor>;
 type RingReplies = Vec<(String, Option<LiveEventsPollResponse>)>;
 
@@ -376,13 +378,21 @@ impl StreamScope {
     }
 }
 
-fn encode_position(cursors: &ResumePosition) -> Option<String> {
+fn encode_position(cursors: &mut ResumePosition, nodes: &BTreeMap<String, bool>) -> Option<String> {
     let mut json = [0; MAX_LAST_EVENT_ID_BYTES / 4 * 3];
     let capacity = json.len();
-    let mut remaining = json.as_mut_slice();
-    serde_json::to_writer(&mut remaining, cursors).ok()?;
-    let written = capacity - remaining.len();
-    Some(URL_SAFE_NO_PAD.encode(&json[..written]))
+    loop {
+        let mut remaining = json.as_mut_slice();
+        if serde_json::to_writer(&mut remaining, &*cursors).is_ok() {
+            let written = capacity - remaining.len();
+            return Some(URL_SAFE_NO_PAD.encode(&json[..written]));
+        }
+        let unavailable = cursors
+            .keys()
+            .find(|node| nodes.get(*node) == Some(&false))?
+            .clone();
+        cursors.remove(&unavailable);
+    }
 }
 
 fn decode_position(token: &str) -> Option<ResumePosition> {
@@ -501,28 +511,12 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
             ordered.push((sort_time.clone(), node.clone(), item.seq, item.event));
         }
     }
-    // Prune checkpoints only for nodes removed from topology, or evict omitted nodes to stay
-    // within the Last-Event-ID token budget.
     let before_prune = fwd.cursors.len();
     fwd.cursors.retain(|node, _| nodes.contains_key(node));
-    let mut checkpoint_dropped = fwd.cursors.len() < before_prune;
-    while encode_position(&fwd.cursors).is_none()
-        && let Some(evict) = fwd
-            .cursors
-            .keys()
-            .find(|node| !nodes.get(*node).copied().unwrap_or(false))
-            .cloned()
+    if (std::mem::take(&mut fwd.invalid_position) || resume_gap || fwd.cursors.len() < before_prune)
+        && !send_or_stop(&fwd.tx, &mut fwd.stopping, RESUME_UNAVAILABLE_FRAME).await
     {
-        fwd.cursors.remove(&evict);
-        checkpoint_dropped = true;
-    }
-    if std::mem::take(&mut fwd.invalid_position) || resume_gap || checkpoint_dropped {
-        let frame = Bytes::from_static(
-            b"event: resync\ndata: {\"reason\":\"resume_position_unavailable\"}\n\n",
-        );
-        if !send_or_stop(&fwd.tx, &mut fwd.stopping, frame).await {
-            return false;
-        }
+        return false;
     }
     ordered.sort_unstable_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
 
@@ -560,7 +554,13 @@ async fn deliver_batch(fwd: &mut StreamForwarder, replies: RingReplies) -> bool 
         let Ok(json_line) = serde_json::to_string(&event) else {
             return false;
         };
-        let position = encode_position(&fwd.cursors);
+        let before_evict = fwd.cursors.len();
+        let position = encode_position(&mut fwd.cursors, &nodes);
+        if fwd.cursors.len() < before_evict
+            && !send_or_stop(&fwd.tx, &mut fwd.stopping, RESUME_UNAVAILABLE_FRAME).await
+        {
+            return false;
+        }
         let was_too_large = std::mem::replace(&mut fwd.position_too_large, position.is_none());
         if fwd.position_too_large && !was_too_large {
             let frame = Bytes::from(format!(
