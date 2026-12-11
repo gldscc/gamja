@@ -100,12 +100,6 @@ export function AutoRagPanel({
     [policies.scope],
   );
 
-  const handleSwitchToCreate = React.useCallback(() => {
-    setSheetMode('create');
-    setEditingTarget(null);
-    setUnverifiedAck(null);
-  }, []);
-
   const handleSheetOpenChange = React.useCallback((open: boolean) => {
     setSheetOpen(open);
     if (!open) {
@@ -135,6 +129,15 @@ export function AutoRagPanel({
         : existingPolicy !== null
           ? 'present'
           : 'removed';
+
+  const handleSwitchToCreate = React.useCallback(() => {
+    setSheetMode('create');
+    setEditingTarget(null);
+    setUnverifiedAck(null);
+    if (updateTargetStatus === 'scope_changed') {
+      setForm(createInitialAutoRagForm(defaultBucket, availableBuckets));
+    }
+  }, [updateTargetStatus, defaultBucket, availableBuckets]);
 
   const suggestedPolicyId = React.useMemo(
     () => suggestUniqueAutoRagPolicyId(form.policyId, policies.data),

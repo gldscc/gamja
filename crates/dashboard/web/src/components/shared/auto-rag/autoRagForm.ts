@@ -147,7 +147,7 @@ export function buildAutoRagPolicyPayload(
     // Object prefixes are literal, including leading and trailing spaces.
     prefix_filter: form.prefixFilter,
     target_table: form.targetTable.trim(),
-    ...(useSparse && existing?.sparse_index_name
+    ...(existing?.sparse_index_name
       ? { sparse_index_name: existing.sparse_index_name }
       : {}),
     ...(useDense && existing?.vector_index_name
