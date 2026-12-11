@@ -6,6 +6,7 @@ import {
   ApiError,
   getShieldStatus,
   restoreShieldWorm,
+  toError,
   unquarantineShieldPrincipal,
   updateShieldPolicy,
 } from '@/lib/api';
@@ -15,7 +16,10 @@ import {
   normalizeShieldPolicy,
   parseExemptList,
   type GuardedShieldAction,
+  type ShieldLocalAcknowledgement,
 } from './shieldTypes';
+
+type UncertainShieldTarget = Pick<ShieldLocalAcknowledgement, 'action' | 'target'>;
 
 export function useShieldState(csrfToken: string) {
   const { toast } = useToast();
@@ -29,6 +33,10 @@ export function useShieldState(csrfToken: string) {
   const [exemptPrincipalsText, setExemptPrincipalsText] = React.useState('');
   const [exemptBucketsText, setExemptBucketsText] = React.useState('');
   const [savingPolicy, setSavingPolicy] = React.useState(false);
+  const [uncertainTargets, setUncertainTargets] = React.useState<UncertainShieldTarget[]>([]);
+  const [statusError, setStatusError] = React.useState<Error | null>(null);
+  const [statusUpdatedAt, setStatusUpdatedAt] = React.useState<number | null>(null);
+  const [refreshingStatus, setRefreshingStatus] = React.useState(false);
   const statusReq = useLatestRequest();
 
   const syncPolicyDraft = React.useCallback((nextPolicy: ShieldPolicy) => {
@@ -39,22 +47,35 @@ export function useShieldState(csrfToken: string) {
   }, []);
 
   const refreshStatus = React.useCallback(async () => {
+    setRefreshingStatus(true);
     await statusReq.run(
       () => getShieldStatus(),
       (next) => {
         const normalizedPolicy = normalizeShieldPolicy(next.policy);
         setStatus({ ...next, policy: normalizedPolicy });
         syncPolicyDraft(normalizedPolicy);
+        setStatusUpdatedAt(Date.now());
+        setStatusError(null);
+        // Only a successful, current read can reconcile uncertain targets.
+        setUncertainTargets([]);
       },
-      () => {
-        // Keep default/last state if shield status endpoint is unavailable.
-      },
+      (err) => setStatusError(toError(err)),
+      () => setRefreshingStatus(false),
     );
   }, [statusReq, syncPolicyDraft]);
 
   React.useEffect(() => {
     void refreshStatus();
   }, [refreshStatus]);
+
+  const reconcileGuardedAction = React.useCallback(
+    ({ action, target }: UncertainShieldTarget) => {
+      setUncertainTargets((prev) => [...prev, { action, target }]);
+      // Supersede any read that started before the uncertain mutation settled.
+      void refreshStatus();
+    },
+    [refreshStatus],
+  );
 
   const patchPolicyDraft = React.useCallback((patch: Partial<ShieldPolicy>) => {
     setPolicyDraft((prev) => ({ ...prev, ...patch }));
@@ -108,15 +129,24 @@ export function useShieldState(csrfToken: string) {
           csrfToken,
           { signal },
         );
-        toast(t('shield.toast_restored', { lock: lock.lock_id }), 'success');
       } else {
         const { principal } = action;
         await unquarantineShieldPrincipal(principal.principal_id, csrfToken, { signal });
-        toast(t('shield.toast_released', { principal: principal.principal_id }), 'success');
       }
-      await refreshStatus();
     },
-    [csrfToken, toast, refreshStatus],
+    [csrfToken],
+  );
+
+  const onGuardedActionAcknowledged = React.useCallback(
+    (action: GuardedShieldAction) => {
+      if (action.kind === 'restore_worm') {
+        toast(t('shield.toast_restored', { lock: action.lock.lock_id }), 'success');
+      } else {
+        toast(t('shield.toast_released', { principal: action.principal.principal_id }), 'success');
+      }
+      void refreshStatus();
+    },
+    [toast, refreshStatus],
   );
 
   return {
@@ -130,6 +160,12 @@ export function useShieldState(csrfToken: string) {
     updateExemptBucketsText,
     savePolicy,
     refreshStatus,
+    statusError,
+    statusUpdatedAt,
+    refreshingStatus,
+    uncertainTargets,
+    reconcileGuardedAction,
     executeGuardedAction,
+    onGuardedActionAcknowledged,
   };
 }

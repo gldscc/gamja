@@ -71,7 +71,8 @@ export function useAsyncAction(options?: UseAsyncActionOptions): AsyncActionStat
   const seqRef = React.useRef(0);
   const abortRef = React.useRef<AbortController | null>(null);
 
-  React.useEffect(() => {
+  // Invalidate during the unmount commit, before a pending promise can settle.
+  React.useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;

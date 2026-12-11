@@ -49,81 +49,74 @@ export function DecisionAiCardDrawer({
   const decisionAction = useAsyncAction();
   const { reset: resetDecision } = decisionAction;
   const busy = decisionAction.loading;
-  const errorMsg = decisionAction.error;
-  const outcomeUncertain = decisionAction.timedOut;
+  const [unresolvedByCard, setUnresolvedByCard] = React.useState<ReadonlyMap<string, string>>(
+    () => new Map(),
+  );
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     resetDecision();
   }, [open, card?.card_id, prescription?.prescription_id, resetDecision]);
+
+  // Polling publishes a new sync object for each successful authoritative
+  // snapshot (even when its values have not changed). Failed reads and local
+  // transient card updates are not evidence that the outcome was reconciled.
+  React.useLayoutEffect(() => {
+    if (autopilotSync?.status === 'live') {
+      setUnresolvedByCard((prev) => prev.size > 0 ? new Map() : prev);
+    }
+  }, [autopilotSync]);
 
   const { dossier, review, cardId, status, canConfirm } = resolveDecisionPresentation(
     card,
     prescription,
   );
+  const unresolvedMessage = cardId ? unresolvedByCard.get(cardId) : undefined;
+  const errorMsg = unresolvedMessage ?? decisionAction.error;
+  const outcomeUncertain = Boolean(unresolvedMessage) || decisionAction.timedOut;
+  const canSubmit = canConfirm && !busy && !unresolvedMessage;
   const titleText = prescription?.title ?? card?.action_name ?? t('decision_ai.card_fallback_title', undefined, locale);
 
-  async function handleApprove() {
-    if (!cardId || busy) return;
-    let timedOut = false;
-    const res = await decisionAction.run(
-      (signal) => approveAutopilotCard(cardId, csrfToken, { signal }),
-      {
-        mapError: (err) => {
-          if (err instanceof RequestTimeoutError) {
-            return t('decision_ai.approve_timeout', undefined, locale);
-          }
-          return err instanceof ApiError
-            ? t('decision_ai.approve_failed_status', { status: err.status }, locale)
-            : t('decision_ai.approve_failed', undefined, locale);
-        },
-        onError: (err) => {
-          if (err instanceof RequestTimeoutError) {
-            timedOut = true;
-          }
-        },
-      },
-    );
-    if (res.ok) {
-      onAfterDecision?.();
-      onOpenChange(false);
-    } else if (!res.aborted && timedOut) {
-      onAfterDecision?.();
-    }
-  }
-
-  async function handleReject() {
-    if (!cardId || busy) return;
-    let timedOut = false;
-    const res = await decisionAction.run(
+  async function handleDecision(kind: 'approve' | 'reject') {
+    if (!cardId || !canSubmit) return;
+    await decisionAction.run(
       (signal) =>
-        rejectAutopilotCard(
-          cardId,
-          'Rejected by administrator via Decision AI inspector',
-          csrfToken,
-          { signal },
-        ),
+        kind === 'approve'
+          ? approveAutopilotCard(cardId, csrfToken, { signal })
+          : rejectAutopilotCard(
+              cardId,
+              'Rejected by administrator via Decision AI inspector',
+              csrfToken,
+              { signal },
+            ),
       {
         mapError: (err) => {
           if (err instanceof RequestTimeoutError) {
-            return t('decision_ai.reject_timeout', undefined, locale);
+            return t(
+              kind === 'approve' ? 'decision_ai.approve_timeout' : 'decision_ai.reject_timeout',
+              undefined,
+              locale,
+            );
           }
           return err instanceof ApiError
-            ? t('decision_ai.reject_failed_status', { status: err.status }, locale)
-            : t('decision_ai.reject_failed', undefined, locale);
+            ? t(
+                kind === 'approve' ? 'decision_ai.approve_failed_status' : 'decision_ai.reject_failed_status',
+                { status: err.status },
+                locale,
+              )
+            : t(kind === 'approve' ? 'decision_ai.approve_failed' : 'decision_ai.reject_failed', undefined, locale);
         },
-        onError: (err) => {
+        onSuccess: () => {
+          onAfterDecision?.();
+          onOpenChange(false);
+        },
+        onError: (err, message) => {
           if (err instanceof RequestTimeoutError) {
-            timedOut = true;
+            setUnresolvedByCard((prev) => new Map(prev).set(cardId, message));
+            onAfterDecision?.();
           }
         },
       },
     );
-    if (res.ok) {
-      onAfterDecision?.();
-      onOpenChange(false);
-    } else if (!res.aborted && timedOut) {
-      onAfterDecision?.();
-    }
   }
 
   return (
@@ -148,7 +141,7 @@ export function DecisionAiCardDrawer({
               error={autopilotSync.error}
               subject={t('autopilot.title', undefined, locale)}
               updatedAt={autopilotSync.updatedAt}
-              onRetry={onAfterDecision}
+              onRetry={unresolvedMessage ? undefined : onAfterDecision}
               className="mb-3"
             />
           )}
@@ -162,6 +155,17 @@ export function DecisionAiCardDrawer({
               }
             >
               {errorMsg}
+              {unresolvedMessage && onAfterDecision && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="mt-2"
+                  onClick={onAfterDecision}
+                >
+                  {t('nav.refresh', undefined, locale)}
+                </Button>
+              )}
             </div>
           )}
 
@@ -188,8 +192,8 @@ export function DecisionAiCardDrawer({
               type="button"
               variant="outline"
               size="sm"
-              disabled={busy}
-              onClick={() => void handleReject()}
+              disabled={!canSubmit}
+              onClick={() => void handleDecision('reject')}
             >
               {t('decision_ai.reject_card', undefined, locale)}
             </Button>
@@ -197,8 +201,8 @@ export function DecisionAiCardDrawer({
               type="button"
               variant="primary"
               size="sm"
-              disabled={busy}
-              onClick={() => void handleApprove()}
+              disabled={!canSubmit}
+              onClick={() => void handleDecision('approve')}
             >
               {t('decision_ai.approve_card', undefined, locale)}
             </Button>

@@ -1,11 +1,15 @@
 import * as React from 'react';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
+import { StaleNotice } from '@/components/shared/state';
+import { Button } from '@/components/ui/button';
+import { t } from '@/lib/i18n';
 import { QuarantinedPrincipalsCard } from './shield/QuarantinedPrincipalsCard';
 import { ShieldPolicyCard } from './shield/ShieldPolicyCard';
 import { ShieldSummaryCards } from './shield/ShieldSummaryCards';
 import {
   buildShieldLocalAcknowledgement,
   type GuardedShieldAction,
+  type ShieldLocalAcknowledgement,
 } from './shield/shieldTypes';
 import { useShieldState } from './shield/useShieldState';
 import { WormLocksTableCard } from './shield/WormLocksTableCard';
@@ -26,23 +30,61 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
     updateExemptBucketsText,
     savePolicy,
     refreshStatus,
+    statusError,
+    statusUpdatedAt,
+    refreshingStatus,
+    uncertainTargets,
+    reconcileGuardedAction,
     executeGuardedAction,
+    onGuardedActionAcknowledged,
   } = useShieldState(csrfToken);
 
-  const [pendingAction, setPendingAction] = React.useState<GuardedShieldAction | null>(null);
+  const [pending, setPending] = React.useState<{
+    action: GuardedShieldAction;
+    acknowledgement: ShieldLocalAcknowledgement;
+    outcomeUncertain: boolean;
+  } | null>(null);
 
-  const localAcknowledgement = React.useMemo(
-    () => buildShieldLocalAcknowledgement(pendingAction),
-    [pendingAction],
-  );
-
-  async function handleAcknowledge(signal: AbortSignal) {
-    if (!pendingAction) return;
-    await executeGuardedAction(pendingAction, signal);
+  function requestAction(action: GuardedShieldAction) {
+    const acknowledgement = buildShieldLocalAcknowledgement(action);
+    if (!acknowledgement) return;
+    // A confirmation reopened against stale data stays blocked. After a fresh
+    // read the operator must reselect the target from the authoritative table.
+    const outcomeUncertain = uncertainTargets.some(
+      (entry) => entry.action === acknowledgement.action && entry.target === acknowledgement.target,
+    );
+    setPending({ action, acknowledgement, outcomeUncertain });
   }
 
   return (
     <div className="space-y-4">
+      {statusError && (
+        <StaleNotice
+          error={statusError}
+          subject={t('shield.title')}
+          updatedAt={statusUpdatedAt}
+          onRetry={uncertainTargets.length === 0 ? () => void refreshStatus() : undefined}
+          retrying={refreshingStatus}
+        />
+      )}
+      {uncertainTargets.length > 0 && (
+        <div role="alert" className="rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong">
+          <p>{t('op.err_local_timeout')}</p>
+          <ul className="my-2 list-inside list-disc font-code">
+            {uncertainTargets.map(({ action, target }) => (
+              <li key={JSON.stringify([action, target])}>{action}: {target}</li>
+            ))}
+          </ul>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={refreshingStatus}
+            onClick={() => void refreshStatus()}
+          >
+            {t('nav.refresh')}
+          </Button>
+        </div>
+      )}
       <ShieldSummaryCards
         alertsTotal={status.suspected_alerts_total}
         activeLocksCount={status.active_worm_locks.length}
@@ -62,30 +104,32 @@ export function ShieldSection({ csrfToken }: ShieldSectionProps) {
 
       <WormLocksTableCard
         locks={status.active_worm_locks}
-        onRequestRestore={(lock) => setPendingAction({ kind: 'restore_worm', lock })}
+        onRequestRestore={(lock) => requestAction({ kind: 'restore_worm', lock })}
       />
 
       <QuarantinedPrincipalsCard
         principals={status.quarantined_principals}
         onRequestRelease={(principal) =>
-          setPendingAction({ kind: 'release_quarantine', principal })
+          requestAction({ kind: 'release_quarantine', principal })
         }
       />
 
-      {localAcknowledgement && (
+      {pending && (
         <GuardedAdminDialog
           kind="local_acknowledgement"
           open
           onOpenChange={(open) => {
-            if (!open) setPendingAction(null);
+            if (!open) setPending(null);
           }}
-          action={localAcknowledgement.action}
-          target={localAcknowledgement.target}
-          impact={localAcknowledgement.impact}
-          expectedText={localAcknowledgement.expectedText}
-          localTimeoutMs={localAcknowledgement.localTimeoutMs}
-          onAcknowledge={handleAcknowledge}
-          onOutcomeUncertain={() => void refreshStatus()}
+          action={pending.acknowledgement.action}
+          target={pending.acknowledgement.target}
+          impact={pending.acknowledgement.impact}
+          expectedText={pending.acknowledgement.expectedText}
+          localTimeoutMs={pending.acknowledgement.localTimeoutMs}
+          outcomeUncertain={pending.outcomeUncertain}
+          onAcknowledge={(signal) => executeGuardedAction(pending.action, signal)}
+          onAcknowledged={() => onGuardedActionAcknowledged(pending.action)}
+          onOutcomeUncertain={() => reconcileGuardedAction(pending.acknowledgement)}
         />
       )}
     </div>

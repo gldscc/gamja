@@ -37,7 +37,9 @@ type LocalOnlyGuardedKeys =
   | 'impact'
   | 'expectedText'
   | 'localTimeoutMs'
-  | 'onAcknowledge';
+  | 'onAcknowledge'
+  | 'onAcknowledged'
+  | 'outcomeUncertain';
 
 export interface GuardedServerConfirmationProps
   extends ForbiddenProps<LocalOnlyGuardedKeys>,
@@ -64,6 +66,9 @@ export interface GuardedLocalAcknowledgementProps
   expectedText: string;
   localTimeoutMs: number;
   onAcknowledge: (signal: AbortSignal) => Promise<void>;
+  onAcknowledged?: () => void;
+  /** A reopened acknowledgement cannot submit while its previous outcome is unresolved. */
+  outcomeUncertain?: boolean;
   onOutcomeUncertain?: () => void;
 }
 
@@ -130,7 +135,7 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
       : computeRemainingSecsFromDeadlineMs(localDeadlineMsRef.current);
   });
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     setConfirmText('');
     resetAction();
     if (!open) {
@@ -185,16 +190,16 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
   const expired = remainingSecs <= 0;
   const matchesTarget = confirmText.trim() === expected && expected.length > 0;
   const busy = action.loading;
-  const error = action.error;
-  const outcomeUncertain = action.timedOut;
+  const externalUncertainty = kind === 'local_acknowledgement' && Boolean(props.outcomeUncertain);
+  const outcomeUncertain = action.timedOut || externalUncertainty;
+  const error = externalUncertainty ? t('op.err_local_timeout') : action.error;
   const canSubmit = !busy && !expired && !outcomeUncertain && matchesTarget;
 
   async function handleConfirm(event: React.MouseEvent<HTMLButtonElement>) {
     event.preventDefault();
     if (!canSubmit) return;
     if (props.kind === 'server_confirmation') {
-      let timedOut = false;
-      const request = await action.run(
+      await action.run(
         (signal) =>
           executeAdminOp(
             props.op,
@@ -204,25 +209,19 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
             { signal },
           ),
         {
+          onSuccess: (reply) => {
+            // An audited reply consumes the confirmation even if execution
+            // failed; the caller reports the actual outcome.
+            onOpenChange(false);
+            props.onExecuted?.(reply);
+          },
           onError: (err) => {
             if (err instanceof RequestTimeoutError) {
-              timedOut = true;
+              props.onOutcomeUncertain?.();
             }
           },
         },
       );
-      if (!request.ok) {
-        if (!request.aborted && timedOut) {
-          props.onOutcomeUncertain?.();
-        }
-        return;
-      }
-
-      // A resolved audited reply completes the confirmation even if execution
-      // failed. Close the consumed confirmation and let the caller report the
-      // operation outcome; a rejected request keeps the inline error visible.
-      onOpenChange(false);
-      props.onExecuted?.(request.value);
       return;
     }
 
@@ -231,21 +230,17 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
       return;
     }
 
-    let timedOut = false;
-    const request = await action.run((signal) => props.onAcknowledge(signal), {
+    await action.run((signal) => props.onAcknowledge(signal), {
+      onSuccess: () => {
+        props.onAcknowledged?.();
+        onOpenChange(false);
+      },
       onError: (err) => {
         if (err instanceof RequestTimeoutError) {
-          timedOut = true;
+          props.onOutcomeUncertain?.();
         }
       },
     });
-    if (!request.ok) {
-      if (!request.aborted && timedOut) {
-        props.onOutcomeUncertain?.();
-      }
-      return;
-    }
-    onOpenChange(false);
   }
 
   return (
