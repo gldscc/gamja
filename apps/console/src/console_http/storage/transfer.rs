@@ -73,7 +73,8 @@ impl ConsoleHttpHandler {
         if version.len() > 128 {
             return Err(Error::InvalidArgument("invalid file version".into()));
         }
-        let cookie = request_cookie(&request, "gamja_session").unwrap_or_default();
+        let cookie = request_cookie(&request, contracts::headers::CONSOLE_SESSION_COOKIE)
+            .unwrap_or_default();
         let space = Space::from_path(request.uri().path());
         self.storage_access(&cookie, None, space, &share, &path, "get")
             .await?;

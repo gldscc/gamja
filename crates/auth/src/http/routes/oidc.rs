@@ -133,7 +133,7 @@ impl Authority {
         let secure = self.config.network.public_origin.scheme() == "https";
         set_cookie(
             &mut response,
-            "gamja_session",
+            contracts::headers::CONSOLE_SESSION_COOKIE,
             &session.cookie,
             "Strict",
             secure,

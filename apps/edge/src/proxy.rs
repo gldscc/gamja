@@ -266,23 +266,8 @@ impl ProxyHttp for EdgeProxy {
         }
 
         let req = session.req_header();
-        let host = extract_request_host(req);
-        ctx.original_host = host.map(str::to_string);
-
-        let method = req.method.as_str();
-        let path = req.uri.path();
-        let query = req.uri.query();
-        let authorization = header_str(req, "authorization");
-        let amz_target = header_str(req, "x-amz-target");
-
-        let meta = RequestMeta {
-            host: ctx.original_host.as_deref(),
-            method,
-            path,
-            query,
-            authorization,
-            amz_target,
-        };
+        let meta = request_meta(req);
+        ctx.original_host = meta.host.map(str::to_string);
 
         match route(self.role, &self.router, &meta) {
             RouteTarget::Deny { status, reason } => {
@@ -323,7 +308,7 @@ impl ProxyHttp for EdgeProxy {
                     return Ok(true);
                 }
                 ctx.service = Some(service);
-                ctx.is_sse = is_sse_request(method, path);
+                ctx.is_sse = is_sse_request(meta.method, meta.path);
                 ctx.max_body_bytes = max_body;
                 Ok(false)
             }
@@ -492,6 +477,31 @@ impl ProxyHttp for EdgeProxy {
         if e.is_some() {
             self.metrics.inc_upstream_errors();
         }
+    }
+}
+
+pub(crate) fn request_meta(req: &RequestHeader) -> RequestMeta<'_> {
+    let console_session_present = req
+        .headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .flat_map(|header| header.as_bytes().split(|&byte| byte == b';'))
+        .any(|pair| {
+            pair.iter()
+                .position(|&byte| byte == b'=')
+                .is_some_and(|end| {
+                    pair[..end].trim_ascii() == headers::CONSOLE_SESSION_COOKIE.as_bytes()
+                })
+        });
+
+    RequestMeta {
+        host: extract_request_host(req),
+        method: req.method.as_str(),
+        path: req.uri.path(),
+        query: req.uri.query(),
+        authorization: header_str(req, "authorization"),
+        amz_target: header_str(req, headers::amz::TARGET),
+        console_session_present,
     }
 }
 

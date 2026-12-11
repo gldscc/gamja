@@ -1,4 +1,5 @@
 use contracts::public_api::{STS_PATH, ServiceId};
+use contracts::table::denial::validate_request_id;
 use std::borrow::Cow;
 
 use super::{RequestMeta, RouteTarget, RouterConfig, UpstreamService};
@@ -45,6 +46,23 @@ pub(super) fn route_data_by_host(
     }
     if host_matches(Some(h), cfg.id_vault_host.as_deref()) {
         return Some(RouteTarget::Proxy(UpstreamService::IdVault));
+    }
+
+    // On the unified origin, denial API paths can also be path-style S3 objects.
+    // Dispatch cookie-bearing GETs for the denial endpoints to Console for session
+    // verification, preserving the usual Authorization, presign, and X-Amz-Target routing.
+    if cfg.console_host.is_none()
+        && req.console_session_present
+        && req.method.eq_ignore_ascii_case("GET")
+        && is_access_denial_path(req.path)
+        && req.authorization.is_none()
+        && req.amz_target.and_then(route_amz_target).is_none()
+        && !req.query.is_some_and(|query| {
+            model::encoding::parse_urlencoded_pairs(query.as_bytes())
+                .any(|(name, _)| matches!(name.as_str(), "X-Amz-Signature" | "X-Amz-Credential"))
+        })
+    {
+        return Some(RouteTarget::Proxy(UpstreamService::ConsoleUser));
     }
     None
 }
@@ -190,7 +208,8 @@ pub(super) fn is_admin_console_path(path: &str) -> bool {
     if path.starts_with("/console/") {
         return true;
     }
-    path_is_or_under(path, "/auth/v1/authz")
+    is_access_denial_path(path)
+        || path_is_or_under(path, "/auth/v1/authz")
         || path_is_or_under(path, "/auth/scim")
         || path_is_or_under(path, "/scim")
         || path == "/auth/admin/disable"
@@ -218,6 +237,15 @@ pub(super) fn is_user_auth_front_door_path(path: &str) -> bool {
         || path == "/auth/dav/credentials"
         || path == "/auth/revoke"
         || path == "/auth/v1/authz/capabilities"
+}
+
+fn is_access_denial_path(path: &str) -> bool {
+    const LIST_PATH: &str = "/auth/v1/denials";
+    path == LIST_PATH
+        || path
+            .strip_prefix(LIST_PATH)
+            .and_then(|suffix| suffix.strip_prefix('/'))
+            .is_some_and(|request_id| validate_request_id(request_id).is_ok())
 }
 
 fn is_shared_auth_session_path(path: &str) -> bool {

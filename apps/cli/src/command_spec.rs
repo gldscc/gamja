@@ -31,6 +31,7 @@ pub enum LocalCommand {
     Probe,
     Vault,
     Kvstore,
+    Iam,
 }
 
 #[cfg(test)]
@@ -42,6 +43,7 @@ impl LocalCommand {
         Self::Probe,
         Self::Vault,
         Self::Kvstore,
+        Self::Iam,
     ];
 }
 
@@ -491,6 +493,18 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         dispatch: CommandDispatch::Remote(RemoteCommand::Ask),
     },
     CliCommandSpec {
+        name: "iam",
+        category: CommandCategory::ClusterAdmin,
+        summary: "Read access denials using a Console session",
+        usage_lines: &[
+            "iam denials list --addr <https://console-host> [--principal-arn <arn>] [--action <name>] [--since-ms <ms>] [--limit <count>] [--page <cursor>]",
+            "iam denials get <request-id> --addr <https://console-host>",
+        ],
+        subcommands: &["denials"],
+        default_output: OutputFormat::Json,
+        dispatch: CommandDispatch::Local(LocalCommand::Iam),
+    },
+    CliCommandSpec {
         name: "authz",
         category: CommandCategory::ClusterAdmin,
         summary: "Manage pure role-only IAM authz policies and explain decisions",
@@ -702,7 +716,8 @@ mod tests {
                 | LocalCommand::Storage
                 | LocalCommand::Probe
                 | LocalCommand::Vault
-                | LocalCommand::Kvstore => {}
+                | LocalCommand::Kvstore
+                | LocalCommand::Iam => {}
             }
         }
         for &cmd in RemoteCommand::ALL {

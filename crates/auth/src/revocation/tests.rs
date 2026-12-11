@@ -1525,7 +1525,7 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
         q_decision.deny_kind(),
         Some(contracts::authz::DenyKind::Quarantine)
     );
-    assert!(q_decision.trace().is_some());
+    assert!(q_decision.trace().is_none());
 
     // 3. Inject storage read failure ONLY on `_gamja.shield.quarantine`: both public APIs MUST fail closed.
     raw.set_fail_table_reads(Some(q_tid));

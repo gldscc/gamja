@@ -180,6 +180,76 @@ fn control_role_mounts_only_control_services_and_denies_data() {
 }
 
 #[test]
+fn unified_console_denial_routing_preserves_s3_precedence() {
+    use crate::proxy::request_meta;
+    use contracts::headers::CONSOLE_SESSION_COOKIE;
+    use contracts::table::denial::MAX_REQUEST_ID_LEN;
+    use http::header::{AUTHORIZATION, COOKIE, HOST};
+    use pingora_http::RequestHeader;
+
+    let cfg = RouterConfig::unified_default();
+    let console = RouteTarget::Proxy(UpstreamService::ConsoleUser);
+    let s3 = RouteTarget::Proxy(UpstreamService::GwS3);
+    let session = format!("{CONSOLE_SESSION_COOKIE}=session");
+    let mixed = format!("other=abc;  {CONSOLE_SESSION_COOKIE} = session ; theme=dark");
+    let forged = format!("{CONSOLE_SESSION_COOKIE}=forged");
+    let lookalikes = format!(
+        "{CONSOLE_SESSION_COOKIE}_extra=one; {}=two; other={CONSOLE_SESSION_COOKIE}; {CONSOLE_SESSION_COOKIE}",
+        CONSOLE_SESSION_COOKIE.to_ascii_uppercase()
+    );
+    let signature = sigv4_header("s3");
+    let check = |uri: &str, cookies: &[&str], auth: Option<&str>, present, expected| {
+        let mut req = RequestHeader::build("GET", uri.as_bytes(), None).unwrap();
+        req.insert_header(HOST, "localhost").unwrap();
+        for &cookie in cookies {
+            req.append_header(COOKIE, cookie).unwrap();
+        }
+        if let Some(auth) = auth {
+            req.append_header(AUTHORIZATION, auth).unwrap();
+        }
+        let meta = request_meta(&req);
+        assert_eq!(meta.console_session_present, present, "{uri}");
+        assert_eq!(route(EdgeRole::Data, &cfg, &meta), expected, "{uri}");
+    };
+
+    for path in ["/auth/v1/denials", "/auth/v1/denials/01JEXAMPLE"] {
+        check(path, &[&session], None, true, console);
+        check(path, &["first=1", &mixed], None, true, console);
+        check(path, &[&forged], None, true, console);
+        check(path, &[], None, false, s3);
+        check(path, &[&lookalikes], None, false, s3);
+        check(path, &[&session], Some(&signature), true, s3);
+
+        for query in [
+            "X-Amz-Signature=deadbeef",
+            "X-Amz-Credential=AKIAEXAMPLE",
+            "X-Amz-%53ignature=deadbeef",
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAEXAMPLE%2F20261209%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=deadbeef",
+        ] {
+            check(&format!("{path}?{query}"), &[&session], None, true, s3);
+        }
+    }
+
+    let oversized_id = "a".repeat(MAX_REQUEST_ID_LEN + 1);
+    for path in [
+        "/auth/v1/denials/reports/latest.json",
+        "/auth/v1/denials/",
+        &format!("/auth/v1/denials/{oversized_id}"),
+        "/auth/v1/denials-other/report",
+    ] {
+        check(path, &[&session], None, true, s3);
+    }
+    check("/my-bucket/report", &[&session], None, true, s3);
+    check(
+        "/console/api/user/profile",
+        &[&session],
+        None,
+        true,
+        console,
+    );
+}
+
+#[test]
 fn data_role_routes_all_data_services_and_denies_control() {
     let cfg = RouterConfig {
         admin_console_host: Some("admin.gamja.local".into()),
@@ -196,6 +266,50 @@ fn data_role_routes_all_data_services_and_denies_control() {
         unified_root_redirect: true,
         ..RouterConfig::default()
     };
+
+    assert_eq!(
+        route(
+            EdgeRole::Data,
+            &cfg,
+            &RequestMeta {
+                host: Some("shared.gamja.local"),
+                path: "/auth/v1/denials/report",
+                method: "GET",
+                ..RequestMeta::default()
+            }
+        ),
+        RouteTarget::Proxy(UpstreamService::GwS3)
+    );
+
+    for path in ["/auth/v1/denials", "/auth/v1/denials/01JEXAMPLE"] {
+        let query = RequestMeta {
+            path,
+            method: "GET",
+            ..RequestMeta::default()
+        };
+        assert_eq!(
+            route(
+                EdgeRole::Data,
+                &cfg,
+                &RequestMeta {
+                    host: Some("console.gamja.local"),
+                    ..query
+                }
+            ),
+            RouteTarget::Proxy(UpstreamService::ConsoleUser)
+        );
+        assert_eq!(
+            route(
+                EdgeRole::Control,
+                &cfg,
+                &RequestMeta {
+                    host: Some("admin.gamja.local"),
+                    ..query
+                }
+            ),
+            RouteTarget::Proxy(UpstreamService::ConsoleAdmin)
+        );
+    }
 
     assert_eq!(
         route(

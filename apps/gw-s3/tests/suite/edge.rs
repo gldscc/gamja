@@ -148,6 +148,47 @@ async fn edge_request_id_correlates_denied_and_batch_s3_authorization() -> Resul
     );
     assert_authorizer_request_id(&capture, &id, "s3:GetObject", None);
 
+    // The 403 originates from the real S3 HTTP listener. The writer must cross the
+    // GatewayS3 mTLS platform RPC, and the reader uses the independent Console peer.
+    let mut config = auth::Config::new("http://127.0.0.1:8080")?;
+    config.network.allow_insecure_loopback = true;
+    let console = auth::Authority::new(h.console_tables.clone(), config).await?;
+    let session = console
+        .local_login(
+            Ipv4Addr::LOCALHOST.into(),
+            "admin",
+            zeroize::Zeroizing::new("GwS3-Test-Admin-1234!".into()),
+        )
+        .await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let denial = loop {
+        let request = http::Request::get(format!("/auth/v1/denials/{id}"))
+            .header("cookie", format!("gamja_session={}", session.cookie))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = console
+            .handle_buffered_http_request(
+                request,
+                auth::http::front_door::FrontDoorTransport::direct_plaintext(
+                    Ipv4Addr::LOCALHOST.into(),
+                ),
+            )
+            .await;
+        if response.status() == StatusCode::OK {
+            break response.into_body().collect().await.unwrap().to_bytes();
+        }
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "S3 denial {id} never reached the platform table"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let denial: serde_json::Value = serde_json::from_slice(&denial).map_err(Error::backend)?;
+    assert_eq!(denial["request_id"], id);
+    assert_eq!(denial["action"], contracts::iam_actions::s3::GET_OBJECT);
+    console.quiesce(Duration::from_secs(2)).await?;
+
     // DeleteObjects itself is allowed, but per-key DeleteObject is denied by the explicit
     // bucket resource policy. This must reach the blocking batch evaluation, not just the
     // initial request check or its wildcard/probe authorization.

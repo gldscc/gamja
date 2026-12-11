@@ -267,6 +267,11 @@ impl S3GatewayNode {
     }
 
     #[cfg(test)]
+    pub(crate) fn authority(&self) -> &Arc<auth::Authority> {
+        &self.authority
+    }
+
+    #[cfg(test)]
     pub(crate) fn outbox_stats(&self) -> S3OutboxStatsSnapshot {
         self.outbox.stats()
     }

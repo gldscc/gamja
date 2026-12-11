@@ -793,6 +793,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "flate2",
  "getrandom 0.4.3",
  "model",
  "parking_lot 0.13.0",

@@ -162,6 +162,7 @@ pub struct AuthBackendPorts {
     pub webdav: Option<Arc<dyn webdav::Service>>,
     pub memory_reserve: Option<Arc<MemoryReserve>>,
     pub authz_denial_sink: Option<authz::DenialEventSink>,
+    pub authz_denial_record_sink: Option<Arc<dyn authz::DenialRecordSink>>,
 }
 
 pub(super) fn validate_auth_network(url: &url::Url, allow_insecure_loopback: bool) -> Result<()> {

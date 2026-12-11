@@ -275,6 +275,8 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(iam::MANAGE_EMAIL_SETTINGS, "idp", false, &[]),
     spec(iam::SIMULATE_PRINCIPAL_POLICY, "role", true, &[]),
     spec("iam:GetAccountSummary", "account", true, &[]),
+    spec(iam::LIST_ACCESS_DENIALS, "denial", true, &[]),
+    spec(iam::GET_ACCESS_DENIAL, "denial", true, &[]),
     // registry
     spec("registry:Discover", "registry", true, &[]),
     spec("registry:Catalog", "registry", true, &[]),
