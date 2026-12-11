@@ -289,7 +289,7 @@ pub(crate) fn reconcile_direct_tls_with_hooks(
 }
 
 fn finish_leaf_publication(state_dir: &Path, stack: &mut StackState) -> Result<()> {
-    if stack.staged_file.is_some() || !stack.pending_direct_tls_files.is_empty() {
+    if stack.staging.is_some() || !stack.pending_direct_tls_files.is_empty() {
         discard_staged_file(state_dir, stack)?;
         stack
             .owned_files

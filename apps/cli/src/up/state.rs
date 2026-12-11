@@ -9,15 +9,16 @@ pub use dotenv::EnvFile;
 #[cfg(test)]
 pub(crate) use dotenv::interpolate_env_str;
 pub use endpoints::{StackEndpoints, derive_endpoints};
-use owned_files::StagedFileIdentity;
-pub use owned_files::purge_state_dir;
 pub(crate) use owned_files::{
     OWNER_OVERRIDE_FILE_NAME, discard_staged_file, owned_override_path, publish_owner_override,
     stage_owned_file, validate_owner_override_path,
 };
+pub use owned_files::{StagingJournal, purge_state_dir};
 #[cfg(test)]
 pub(crate) use owned_files::{
-    publish_owner_override_with_hook, stage_owned_file_with_hooks, write_owner_override,
+    StagingOwnershipLossReason, StagingOwnershipLost, discard_staged_file_reporting,
+    publish_owner_override_with_hook, purge_state_dir_reporting_staging,
+    stage_owned_file_with_hooks, write_owner_override,
 };
 
 use super::{
@@ -69,12 +70,9 @@ pub struct StackState {
     /// SHA-256 hex digest of the first `compose.owner.yaml` reserved for create-only publication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_owner_override_sha256: Option<String>,
-    /// Exact relative path reserved for the in-flight TLS or Compose override write.
+    /// Exclusive per-run staging directory and ownership nonce for in-flight bootstrap writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub staged_file: Option<String>,
-    /// Identity of the staging file captured from the handle returned by exclusive creation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) staged_file_identity: Option<StagedFileIdentity>,
+    pub staging: Option<StagingJournal>,
 }
 
 impl StackState {

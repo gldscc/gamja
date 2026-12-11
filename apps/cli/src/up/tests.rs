@@ -2257,8 +2257,7 @@ fn round2_finding5_purge_preserves_user_managed_credentials_and_never_follows_sy
             pending_direct_tls_files: BTreeSet::new(),
             node_ids: BTreeMap::new(),
             pending_owner_override_sha256: None,
-            staged_file: None,
-            staged_file_identity: None,
+            staging: None,
         };
         saved.save(&sym_state_dir).unwrap();
 
@@ -3038,8 +3037,7 @@ exit 0
         pending_direct_tls_files: BTreeSet::new(),
         node_ids: BTreeMap::new(),
         pending_owner_override_sha256: None,
-        staged_file: None,
-        staged_file_identity: None,
+        staging: None,
     };
     saved.save(&state_dir).unwrap();
 
@@ -3286,8 +3284,7 @@ fn round4_finding4_first_override_publish_is_create_only_with_proof() {
         pending_direct_tls_files: BTreeSet::new(),
         node_ids: BTreeMap::new(),
         pending_owner_override_sha256: None,
-        staged_file: None,
-        staged_file_identity: None,
+        staging: None,
     };
     let yaml = "services:\n  gamja-agent:\n    labels:\n      io.gamja.bootstrap.owner: \"0123456789abcdef0123456789abcdef\"\n";
 
@@ -3387,130 +3384,432 @@ fn owned_files_preserves_preexisting_staging_directory_on_up_and_purge() {
     model::fs::atomic_write(&state_path, &serde_json::to_vec(&saved).unwrap(), None).unwrap();
 
     let loaded = StackState::load(&state_dir).unwrap().unwrap();
+    let staging_dir_path = state_dir.join(&loaded.staging.as_ref().unwrap().dir);
     state::purge_state_dir(&state_dir, &loaded).unwrap();
     assert_eq!(model::fs::read_bounded(&user_file, 1024).unwrap(), contents);
     assert!(!staged.exists());
+    assert!(!staging_dir_path.exists());
     assert!(!state_path.exists());
 }
 
 #[test]
 fn owned_files_preserves_foreign_file_on_exclusive_staging_conflict() {
-    let tmp = TempDir::new().unwrap();
-    let state_dir = tmp.path();
-    let target = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
-    let mut stack = staging_test_stack();
-    let mut conflict_path = None;
-    let result = state::stage_owned_file_with_hooks(
-        state_dir,
-        &mut stack,
-        &target,
-        state::ENV_FILE_MODE,
-        |staged| {
-            conflict_path = Some(staged.to_path_buf());
-            model::fs::atomic_write(staged, b"foreign bytes", None)
-        },
-        |_| panic!("exclusive creation must fail before writing"),
-    );
-    assert!(matches!(result, Err(Error::Conflict(_))));
-    let saved = StackState::load(state_dir).unwrap().unwrap();
-    assert!(saved.staged_file.is_none());
-    assert!(saved.staged_file_identity.is_none());
-    state::purge_state_dir(state_dir, &saved).unwrap();
-    assert_eq!(
-        model::fs::read_bounded(&conflict_path.unwrap(), 1024).unwrap(),
-        b"foreign bytes"
-    );
+    for precreate_dir in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path();
+        let target = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
+        let mut stack = staging_test_stack();
+        let mut conflict_path = None;
+        let result = state::stage_owned_file_with_hooks(
+            state_dir,
+            &mut stack,
+            &target,
+            state::ENV_FILE_MODE,
+            |staging_dir| {
+                conflict_path = Some(staging_dir.to_path_buf());
+                if precreate_dir {
+                    fs::create_dir_all(staging_dir)?;
+                    model::fs::atomic_write(
+                        &staging_dir.join("keep.txt"),
+                        b"foreign dir bytes",
+                        None,
+                    )
+                } else {
+                    model::fs::atomic_write(staging_dir, b"foreign bytes", None)
+                }
+            },
+            |_| panic!("exclusive mkdirat must fail before writing"),
+        );
+        assert!(matches!(result, Err(Error::Conflict(_))));
+        assert!(stack.staging.is_none());
+        let saved = StackState::load(state_dir).unwrap();
+        assert!(saved.as_ref().and_then(|s| s.staging.as_ref()).is_none());
+        state::purge_state_dir(state_dir, &stack).unwrap();
+        let conflict = conflict_path.unwrap();
+        if precreate_dir {
+            assert_eq!(
+                model::fs::read_bounded(&conflict.join("keep.txt"), 1024).unwrap(),
+                b"foreign dir bytes"
+            );
+        } else {
+            assert_eq!(
+                model::fs::read_bounded(&conflict, 1024).unwrap(),
+                b"foreign bytes"
+            );
+        }
+    }
 }
 
+#[cfg(unix)]
 #[test]
-fn owned_files_retry_and_purge_require_staged_file_identity() {
+fn owned_files_preserves_foreign_replacement_including_same_inode_recycle() {
     use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Interruption {
-        Reserved,
-        PartiallyWritten,
-        Renamed,
+    #[derive(Clone, Copy)]
+    enum ReplacementKind {
+        SameInodeFileAtDirPath,
+        SameInodeFileInForeignDir,
+        ForeignFileInForeignDirWithWrongMarker,
     }
 
     for purge in [false, true] {
-        for interruption in [
-            Interruption::Reserved,
-            Interruption::PartiallyWritten,
-            Interruption::Renamed,
+        for kind in [
+            ReplacementKind::SameInodeFileAtDirPath,
+            ReplacementKind::SameInodeFileInForeignDir,
+            ReplacementKind::ForeignFileInForeignDirWithWrongMarker,
         ] {
             let tmp = TempDir::new().unwrap();
             let state_dir = tmp.path();
-            let target = state_dir.join("publish-target");
+            let target = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
             let mut stack = staging_test_stack();
             let result = state::stage_owned_file_with_hooks(
                 state_dir,
                 &mut stack,
                 &target,
                 state::ENV_FILE_MODE,
-                |_| {
-                    if interruption == Interruption::Reserved {
-                        return Err(Error::backend_message("interruption after reservation"));
-                    }
-                    Ok(())
-                },
+                |_| Ok(()),
                 |file| {
-                    let saved = StackState::load(state_dir).unwrap().unwrap();
-                    assert!(saved.staged_file_identity.is_some());
-                    assert_eq!(file.metadata().unwrap().len(), 0);
-                    if interruption == Interruption::PartiallyWritten {
-                        file.write_all(b"partial")?;
-                        return Err(Error::backend_message("interruption during staged write"));
-                    }
-                    file.write_all(b"bootstrap bytes")?;
-                    Ok(())
+                    file.write_all(b"partial bootstrap bytes")?;
+                    Err(Error::backend_message("interrupted during staged write"))
                 },
             );
+            assert!(result.is_err());
 
             let mut saved = StackState::load(state_dir).unwrap().unwrap();
-            let staged = state_dir.join(saved.staged_file.as_deref().unwrap());
-            assert_eq!(
-                saved.staged_file_identity.is_some(),
-                interruption != Interruption::Reserved
-            );
-            if interruption == Interruption::Renamed {
-                assert_eq!(result.unwrap(), staged);
-                model::fs::atomic_rename(&staged, &target).unwrap();
-            } else {
-                assert!(result.is_err());
+            let journal = saved
+                .staging
+                .clone()
+                .expect("staging journal must be persisted");
+            let staging_dir = state_dir.join(&journal.dir);
+            let staged_file = staging_dir.join("staged");
+            let orig_meta = fs::symlink_metadata(&staged_file).unwrap();
+            let (orig_dev, orig_ino) = (orig_meta.dev(), orig_meta.ino());
+
+            // Preserve the exact inode while replacing the contents in-place so the
+            // same-inode recycle case is deterministic on every Unix filesystem (APFS/ext4/tmpfs).
+            let recycled = state_dir.join("recycled-foreign-holder");
+            fs::rename(&staged_file, &recycled).unwrap();
+            {
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&recycled)
+                    .unwrap();
+                f.write_all(b"foreign recycled-inode bytes").unwrap();
+                f.sync_all().unwrap();
             }
-            if interruption != Interruption::PartiallyWritten {
-                model::fs::atomic_write(&staged, b"foreign bytes", None).unwrap();
-            } else {
-                assert_eq!(model::fs::read_bounded(&staged, 1024).unwrap(), b"partial");
-            }
+            fs::remove_dir_all(&staging_dir).unwrap();
+
+            let (check_path, expected_reason) = match kind {
+                ReplacementKind::SameInodeFileAtDirPath => {
+                    fs::rename(&recycled, &staging_dir).unwrap();
+                    let meta = fs::symlink_metadata(&staging_dir).unwrap();
+                    assert_eq!((meta.dev(), meta.ino()), (orig_dev, orig_ino));
+                    (
+                        staging_dir.clone(),
+                        state::StagingOwnershipLossReason::NotDirectoryOrSymlink,
+                    )
+                }
+                ReplacementKind::SameInodeFileInForeignDir => {
+                    fs::create_dir(&staging_dir).unwrap();
+                    fs::rename(&recycled, &staged_file).unwrap();
+                    let meta = fs::symlink_metadata(&staged_file).unwrap();
+                    assert_eq!((meta.dev(), meta.ino()), (orig_dev, orig_ino));
+                    (
+                        staged_file.clone(),
+                        state::StagingOwnershipLossReason::MarkerMissingOrUnreadable,
+                    )
+                }
+                ReplacementKind::ForeignFileInForeignDirWithWrongMarker => {
+                    fs::create_dir(&staging_dir).unwrap();
+                    model::fs::atomic_write(
+                        &staging_dir.join(".gamja-staging-marker"),
+                        b"ffffffffffffffffffffffffffffffff",
+                        None,
+                    )
+                    .unwrap();
+                    fs::rename(&recycled, &staged_file).unwrap();
+                    let meta = fs::symlink_metadata(&staged_file).unwrap();
+                    assert_eq!((meta.dev(), meta.ino()), (orig_dev, orig_ino));
+                    (
+                        staged_file.clone(),
+                        state::StagingOwnershipLossReason::MarkerMismatch,
+                    )
+                }
+            };
 
             if purge {
-                state::purge_state_dir(state_dir, &saved).unwrap();
+                let (_, warning) =
+                    state::purge_state_dir_reporting_staging(state_dir, &saved).unwrap();
+                assert_eq!(
+                    warning,
+                    Some(state::StagingOwnershipLost {
+                        dir: journal.dir.clone(),
+                        reason: expected_reason,
+                    })
+                );
                 assert!(StackState::load(state_dir).unwrap().is_none());
             } else {
-                state::publish_owner_override(state_dir, &mut saved, "services: {}\n").unwrap();
-                let saved = StackState::load(state_dir).unwrap().unwrap();
-                assert!(saved.staged_file.is_none());
-                assert!(saved.staged_file_identity.is_none());
-            }
-
-            if interruption == Interruption::PartiallyWritten {
-                assert!(!staged.exists());
-            } else {
+                let warning = state::discard_staged_file_reporting(state_dir, &mut saved).unwrap();
                 assert_eq!(
-                    model::fs::read_bounded(&staged, 1024).unwrap(),
-                    b"foreign bytes"
+                    warning,
+                    Some(state::StagingOwnershipLost {
+                        dir: journal.dir.clone(),
+                        reason: expected_reason,
+                    })
+                );
+                assert!(
+                    StackState::load(state_dir)
+                        .unwrap()
+                        .unwrap()
+                        .staging
+                        .is_none()
+                );
+                state::publish_owner_override(state_dir, &mut saved, "services: {}\n").unwrap();
+                assert!(
+                    StackState::load(state_dir)
+                        .unwrap()
+                        .unwrap()
+                        .staging
+                        .is_none()
                 );
             }
-            if interruption == Interruption::Renamed {
-                assert_eq!(
-                    model::fs::read_bounded(&target, 1024).unwrap(),
-                    b"bootstrap bytes"
+
+            assert_eq!(
+                model::fs::read_bounded(&check_path, 1024).unwrap(),
+                b"foreign recycled-inode bytes"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn owned_files_preserves_foreign_directory_or_symlink_at_staging_path() {
+    #[derive(Clone, Copy)]
+    enum Tamper {
+        Missing,
+        ForeignDirNoMarker,
+        ForeignDirWrongMarker,
+        SymlinkToDirWithMatchingMarker,
+        SymlinkMarkerInsideDir,
+        UnexpectedSymlinkEntryInsideDir,
+    }
+
+    for purge in [false, true] {
+        for tamper in [
+            Tamper::Missing,
+            Tamper::ForeignDirNoMarker,
+            Tamper::ForeignDirWrongMarker,
+            Tamper::SymlinkToDirWithMatchingMarker,
+            Tamper::SymlinkMarkerInsideDir,
+            Tamper::UnexpectedSymlinkEntryInsideDir,
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let state_dir = tmp.path().join("state");
+            let outside_dir = tmp.path().join("outside");
+            fs::create_dir_all(&state_dir).unwrap();
+            fs::create_dir_all(&outside_dir).unwrap();
+            let outside_keep = outside_dir.join("keep.txt");
+            model::fs::atomic_write(&outside_keep, b"outside precious bytes", None).unwrap();
+
+            let mut stack = staging_test_stack();
+            let _staged = state::stage_owned_file(
+                &state_dir,
+                &mut stack,
+                &state_dir.join(OWNER_OVERRIDE_FILE_NAME),
+                b"bootstrap staged bytes",
+                state::ENV_FILE_MODE,
+            )
+            .unwrap();
+            let mut saved = StackState::load(&state_dir).unwrap().unwrap();
+            let journal = saved.staging.clone().unwrap();
+            let staging_dir = state_dir.join(&journal.dir);
+            let marker_path = staging_dir.join(".gamja-staging-marker");
+
+            let (expected_reason, protected_file) = match tamper {
+                Tamper::Missing => {
+                    fs::remove_dir_all(&staging_dir).unwrap();
+                    (
+                        state::StagingOwnershipLossReason::Missing,
+                        outside_keep.clone(),
+                    )
+                }
+                Tamper::ForeignDirNoMarker => {
+                    fs::remove_dir_all(&staging_dir).unwrap();
+                    fs::create_dir(&staging_dir).unwrap();
+                    let keep = staging_dir.join("user.txt");
+                    model::fs::atomic_write(&keep, b"foreign dir contents", None).unwrap();
+                    (
+                        state::StagingOwnershipLossReason::MarkerMissingOrUnreadable,
+                        keep,
+                    )
+                }
+                Tamper::ForeignDirWrongMarker => {
+                    fs::remove_dir_all(&staging_dir).unwrap();
+                    fs::create_dir(&staging_dir).unwrap();
+                    model::fs::atomic_write(
+                        &marker_path,
+                        b"00000000000000000000000000000000",
+                        None,
+                    )
+                    .unwrap();
+                    let keep = staging_dir.join("user.txt");
+                    model::fs::atomic_write(&keep, b"wrong marker contents", None).unwrap();
+                    (state::StagingOwnershipLossReason::MarkerMismatch, keep)
+                }
+                Tamper::SymlinkToDirWithMatchingMarker => {
+                    fs::remove_dir_all(&staging_dir).unwrap();
+                    // Even if the symlink target contains a matching marker, O_NOFOLLOW must refuse it.
+                    model::fs::atomic_write(
+                        &outside_dir.join(".gamja-staging-marker"),
+                        journal.nonce.as_bytes(),
+                        None,
+                    )
+                    .unwrap();
+                    std::os::unix::fs::symlink(&outside_dir, &staging_dir).unwrap();
+                    (
+                        state::StagingOwnershipLossReason::NotDirectoryOrSymlink,
+                        outside_keep.clone(),
+                    )
+                }
+                Tamper::SymlinkMarkerInsideDir => {
+                    fs::remove_file(&marker_path).unwrap();
+                    let fake_marker = outside_dir.join("fake-marker");
+                    model::fs::atomic_write(&fake_marker, journal.nonce.as_bytes(), None).unwrap();
+                    std::os::unix::fs::symlink(&fake_marker, &marker_path).unwrap();
+                    (
+                        state::StagingOwnershipLossReason::MarkerMissingOrUnreadable,
+                        staging_dir.join("staged"),
+                    )
+                }
+                Tamper::UnexpectedSymlinkEntryInsideDir => {
+                    std::os::unix::fs::symlink(&outside_keep, staging_dir.join("escape")).unwrap();
+                    (
+                        state::StagingOwnershipLossReason::UnexpectedEntry,
+                        staging_dir.join("staged"),
+                    )
+                }
+            };
+
+            let warning = if purge {
+                let (_, warning) =
+                    state::purge_state_dir_reporting_staging(&state_dir, &saved).unwrap();
+                assert!(StackState::load(&state_dir).unwrap().is_none());
+                warning
+            } else {
+                let warning = state::discard_staged_file_reporting(&state_dir, &mut saved).unwrap();
+                assert!(
+                    StackState::load(&state_dir)
+                        .unwrap()
+                        .unwrap()
+                        .staging
+                        .is_none()
+                );
+                warning
+            };
+            assert_eq!(
+                warning,
+                Some(state::StagingOwnershipLost {
+                    dir: journal.dir.clone(),
+                    reason: expected_reason,
+                })
+            );
+            assert!(
+                protected_file.exists(),
+                "protected file `{}` must remain untouched on ownership loss",
+                protected_file.display()
+            );
+            assert_eq!(
+                model::fs::read_bounded(&outside_keep, 1024).unwrap(),
+                b"outside precious bytes"
+            );
+            if matches!(tamper, Tamper::SymlinkToDirWithMatchingMarker) {
+                assert!(
+                    fs::symlink_metadata(&staging_dir)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink()
                 );
             }
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn owned_files_interrupted_write_retry_cleans_only_own_entries() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path();
+    let unrelated_file = state_dir.join("user-notes.txt");
+    model::fs::atomic_write(&unrelated_file, b"keep user file", None).unwrap();
+    let unrelated_stage_dir = state_dir.join(".gamja-stage-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    fs::create_dir(&unrelated_stage_dir).unwrap();
+    let unrelated_stage_file = unrelated_stage_dir.join("keep.txt");
+    model::fs::atomic_write(&unrelated_stage_file, b"keep foreign stage dir", None).unwrap();
+
+    let target = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
+    let mut stack = staging_test_stack();
+    let interrupted = state::stage_owned_file_with_hooks(
+        state_dir,
+        &mut stack,
+        &target,
+        state::ENV_FILE_MODE,
+        |_| Ok(()),
+        |file| {
+            // Journal must already be persisted before any staged bytes are written.
+            let persisted = StackState::load(state_dir).unwrap().unwrap();
+            let journal = persisted
+                .staging
+                .as_ref()
+                .expect("journal recorded before write");
+            let dir = state_dir.join(&journal.dir);
+            assert_eq!(
+                fs::symlink_metadata(&dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                model::fs::read_bounded(&dir.join(".gamja-staging-marker"), 128).unwrap(),
+                journal.nonce.as_bytes()
+            );
+            file.write_all(b"half-written")?;
+            Err(Error::backend_message("interrupted mid-write"))
+        },
+    );
+    assert!(interrupted.is_err());
+
+    let mut retry_stack = StackState::load(state_dir).unwrap().unwrap();
+    let interrupted_dir = state_dir.join(&retry_stack.staging.as_ref().unwrap().dir);
+    assert!(interrupted_dir.join("staged").is_file());
+
+    // Retry completes publication and cleans up ONLY its own interrupted staging directory.
+    let published =
+        state::publish_owner_override(state_dir, &mut retry_stack, "services: {}\n").unwrap();
+    assert_eq!(published, target);
+    assert_eq!(
+        model::fs::read_bounded(&published, 1024).unwrap(),
+        b"services: {}\n"
+    );
+    assert!(!interrupted_dir.exists());
+    assert!(
+        StackState::load(state_dir)
+            .unwrap()
+            .unwrap()
+            .staging
+            .is_none()
+    );
+    assert_eq!(
+        model::fs::read_bounded(&unrelated_file, 1024).unwrap(),
+        b"keep user file"
+    );
+    assert_eq!(
+        model::fs::read_bounded(&unrelated_stage_file, 1024).unwrap(),
+        b"keep foreign stage dir"
+    );
 }
 
 fn staging_test_stack() -> StackState {
@@ -3524,8 +3823,7 @@ fn staging_test_stack() -> StackState {
         pending_direct_tls_files: BTreeSet::new(),
         node_ids: BTreeMap::new(),
         pending_owner_override_sha256: None,
-        staged_file: None,
-        staged_file_identity: None,
+        staging: None,
     }
 }
 
@@ -3540,7 +3838,7 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
         if source.starts_with(&mount) != target.starts_with(&mount) {
             return Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices).into());
         }
-        assert_eq!(source.parent(), target.parent());
+        assert_eq!(source.parent().and_then(Path::parent), target.parent());
         model::fs::atomic_rename(source, target)
     };
 
@@ -3560,8 +3858,7 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
         pending_direct_tls_files: BTreeSet::new(),
         node_ids: effective_ids.clone(),
         pending_owner_override_sha256: None,
-        staged_file: None,
-        staged_file_identity: None,
+        staging: None,
     };
 
     // Interrupt right after staging `tls.key` and BEFORE renaming it into `secrets/direct-tls/`.
@@ -3583,17 +3880,18 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
     );
     assert!(interrupted.is_err());
     let staged_path = staged_seen.expect("expected staged file before rename");
+    let staging_dir = staged_path.parent().unwrap();
     assert!(
         staged_path.is_file(),
-        "interrupted staged file should remain beside its destination"
+        "interrupted staged file should remain inside its exclusive staging dir"
     );
-    assert_eq!(staged_path.parent().unwrap(), mount.join("direct-tls"));
+    assert_eq!(staging_dir.parent().unwrap(), mount.join("direct-tls"));
 
-    // Retry completes all leaves and cleans up the recorded staged file.
+    // Retry completes all leaves and cleans up the recorded staging directory.
     let mut retry_stack = StackState::load(&state_dir).unwrap().unwrap();
     assert_eq!(
-        state_dir.join(retry_stack.staged_file.as_deref().unwrap()),
-        staged_path
+        state_dir.join(&retry_stack.staging.as_ref().unwrap().dir),
+        staging_dir
     );
     direct_tls::reconcile_direct_tls_with_hooks(
         &state_dir,
@@ -3606,11 +3904,12 @@ fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up()
     )
     .unwrap();
     assert!(!staged_path.exists());
+    assert!(!staging_dir.exists());
     assert!(
         StackState::load(&state_dir)
             .unwrap()
             .unwrap()
-            .staged_file
+            .staging
             .is_none()
     );
 

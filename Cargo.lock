@@ -1672,6 +1672,7 @@ dependencies = [
  "placement",
  "pool",
  "replication",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
@@ -1681,8 +1682,6 @@ dependencies = [
  "toml",
  "transport",
  "volume",
- "winapi-util",
- "windows-sys 0.61.2",
  "zeroize",
  "zstd",
 ]

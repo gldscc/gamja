@@ -333,19 +333,13 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
     let owner_override_yaml =
         render_owner_override_yaml(&compose_dir, profile, &owner_id, &effective_node_ids)?;
 
-    let (
-        pending_direct_tls_files,
-        pending_owner_override_sha256,
-        staged_file,
-        staged_file_identity,
-    ) = match saved {
+    let (pending_direct_tls_files, pending_owner_override_sha256, staging) = match saved {
         Some(state) => (
             state.pending_direct_tls_files,
             state.pending_owner_override_sha256,
-            state.staged_file,
-            state.staged_file_identity,
+            state.staging,
         ),
-        None => (BTreeSet::new(), None, None, None),
+        None => (BTreeSet::new(), None, None),
     };
     let mut stack_state = StackState {
         owner_id,
@@ -357,8 +351,7 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         pending_direct_tls_files,
         node_ids: effective_node_ids.clone(),
         pending_owner_override_sha256,
-        staged_file,
-        staged_file_identity,
+        staging,
     };
     let mut prepared = prepare_state_env(
         &abs_state_dir,
