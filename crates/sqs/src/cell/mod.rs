@@ -257,13 +257,13 @@ impl QueueRuntime {
         self.send_message_inner(queue, req.into(), None)
     }
 
-    pub(crate) fn send_redriven_message<'a>(
+    pub(crate) fn send_message_by_id<'a>(
         &self,
         queue: &QueueRecord,
         req: impl Into<SendMessageInput<'a>>,
-        transfer_id: &str,
+        dedup_id: &str,
     ) -> SqsResult<()> {
-        self.send_message_inner(queue, req.into(), Some(transfer_id))
+        self.send_message_inner(queue, req.into(), Some(dedup_id))
             .map(|_| ())
     }
 
@@ -271,7 +271,7 @@ impl QueueRuntime {
         &self,
         queue: &QueueRecord,
         req: SendMessageInput<'_>,
-        transfer_id: Option<&str>,
+        durable_dedup_id: Option<&str>,
     ) -> SqsResult<SendMessageResp> {
         let _write_guard = self.acquire_write_guard()?;
         let body_len = req.message_body.len();
@@ -308,7 +308,7 @@ impl QueueRuntime {
             let dedup_id = match req
                 .message_deduplication_id
                 .filter(|s| !s.is_empty())
-                .or(transfer_id)
+                .or(durable_dedup_id)
             {
                 Some(d) => d.to_owned(),
                 None if queue.content_based_dedup => {
@@ -325,11 +325,11 @@ impl QueueRuntime {
         } else {
             (req.message_group_id.map(str::to_owned), None)
         };
-        let dedup_info = if let Some(id) = transfer_id {
-            // The source can still be retried after destination expiry, even if its
-            // retention setting is increased after this transfer.
-            let source_max_ms = u64::from(contracts::sqs::validation::MAX_RETENTION_SECS) * 1000;
-            Some((transfer_key(&self.qhash, id), source_max_ms))
+        let dedup_info = if let Some(id) = durable_dedup_id {
+            Some((
+                transfer_key(&self.qhash, id),
+                contracts::sqs::DURABLE_SEND_DEDUP_LIFETIME_MS,
+            ))
         } else {
             let scope = group_id
                 .as_deref()

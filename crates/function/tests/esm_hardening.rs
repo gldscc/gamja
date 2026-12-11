@@ -11,8 +11,6 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::Read,
-    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -24,15 +22,8 @@ use async_trait::async_trait;
 use auth::TemporaryCredentials;
 use bytes::Bytes;
 use contracts::{
-    slab::{CompactReport, ExtentPtr, SlabPort},
     table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyScalar, PartitionId,
-        PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
-        PutItemReq, PutItemResp, QueryReq, QueryResp, TableId, TableKey, TableMetricsSnapshot,
-        TablePort, TransactId, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-        platform_specs::function_platform_table_specs,
+        AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, TableId, TableKey, TablePort,
     },
     test_support::MemTable,
 };
@@ -60,21 +51,16 @@ use function::{
     store::PlatformFunctionMetadataStore,
 };
 use http::{HeaderMap, StatusCode};
-use model::{
-    Error, Result,
-    cdc::Sketch,
-    time::{now_ms, now_secs},
-};
+use model::time::{now_ms, now_secs};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use table::engine::TableEngine;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use volume::{Limits, Store, device::Group};
 
-const SHARD_COUNT: usize = 4;
-const SHARD_SIZE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_PLATFORM_ITEM_BYTES: usize = 2 * 1024 * 1024;
+#[path = "support/esm_tables.rs"]
+mod esm_tables;
+use esm_tables::ShardedEsmTables;
+
 const ESM_TABLE: TableId = TableId(5);
 const ESM_CLAIMS_TABLE: TableId = TableId(6);
 const NS: &str = "acme";
@@ -82,173 +68,6 @@ const REGION: &str = "us-east-1";
 const QUEUE_ARN: &str = "arn:aws:sqs:us-east-1:acme:orders";
 const ROLE_V1: &str = "arn:gamja:iam::acme:role/exec-v1";
 const ROLE_V2: &str = "arn:gamja:iam::acme:role/exec-v2";
-
-struct InlineOnly;
-impl SlabPort for InlineOnly {
-    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-        unreachable!("platform metadata rows stay inline")
-    }
-    fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        unreachable!("platform metadata rows stay inline")
-    }
-    fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        unreachable!("platform metadata rows stay inline")
-    }
-    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-        unreachable!("platform metadata rows stay inline")
-    }
-    fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-        unreachable!("platform metadata rows stay inline")
-    }
-    fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
-        unreachable!("platform metadata rows stay inline")
-    }
-    fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        unreachable!("platform metadata rows stay inline")
-    }
-    fn release(&self, _: &ExtentPtr) -> Result<()> {
-        unreachable!("platform metadata rows stay inline")
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        unreachable!("platform metadata rows stay inline")
-    }
-}
-
-#[derive(Clone)]
-struct ShardedEsmTables(Arc<[TableEngine; SHARD_COUNT]>);
-
-impl ShardedEsmTables {
-    fn open(dir: &Path) -> Self {
-        let engines = std::array::from_fn(|shard| {
-            let path = dir.join(format!("shard-{shard}.img"));
-            let group = if path.exists() {
-                Group::open(&[path]).unwrap()
-            } else {
-                Group::create_image(path, SHARD_SIZE_BYTES).unwrap()
-            };
-            TableEngine::new(
-                Arc::new(Store::new(group, Limits::default()).unwrap()),
-                Arc::new(InlineOnly),
-            )
-        });
-        let tables = Self(Arc::new(engines));
-        for (index, spec) in function_platform_table_specs().iter().enumerate() {
-            let id = TableId(index as u64 + 1);
-            let engine = tables.engine(id);
-            let schema = spec.to_table_schema(id, now_ms()).unwrap();
-            match engine.get_table_schema(id) {
-                Err(Error::NotFound) => engine.create_table(&schema).unwrap(),
-                result => assert!(spec.matches_existing(&result.unwrap())),
-            }
-        }
-        tables
-    }
-
-    fn engine(&self, table: TableId) -> &TableEngine {
-        &self.0[(table.get() as usize - 1) % SHARD_COUNT]
-    }
-}
-
-impl PlatformTableEnsurePort for ShardedEsmTables {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        let specs = function_platform_table_specs();
-        let mut tables = Vec::new();
-        for spec in &req.tables {
-            let index = specs
-                .iter()
-                .position(|entry| entry.name == spec.name)
-                .unwrap();
-            tables.extend(
-                self.0[index % SHARD_COUNT]
-                    .ensure_platform_tables(&EnsurePlatformTablesRequest {
-                        tables: vec![spec.clone()],
-                    })?
-                    .tables,
-            );
-        }
-        Ok(EnsurePlatformTablesReply { tables })
-    }
-}
-
-impl TablePort for ShardedEsmTables {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.engine(req.table_id).put_item(req)
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.engine(req.table_id).get_item(req)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.engine(req.table_id).update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.engine(req.table_id).delete_item(req)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.engine(req.table_id).query(req)
-    }
-    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        unreachable!()
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        unreachable!()
-    }
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
-        let first = req.items[0].table_id();
-        if req.items.iter().all(|action| action.table_id() == first) {
-            return self.engine(first).transact_write(req);
-        }
-        let mut id = [0; 16];
-        getrandom::fill(&mut id).unwrap();
-        let tx_id = TransactId(id);
-        let mut prepared = Vec::new();
-        for (index, action) in req.items.iter().enumerate() {
-            let table_id = action.table_id();
-            let engine = self.engine(table_id);
-            let partition_id = PartitionId(index as u64 + 1);
-            if let Err(error) = engine.prepare_transact_item(&PrepareTransactReq {
-                tx_id,
-                partition_id,
-                action: action.clone(),
-            }) {
-                for (t_id, p_id) in prepared {
-                    self.engine(t_id).abort_transact(&AbortTransactReq {
-                        tx_id,
-                        table_id: t_id,
-                        partition_id: p_id,
-                    })?;
-                }
-                return Err(error);
-            }
-            prepared.push((table_id, partition_id));
-        }
-        for (table_id, partition_id) in prepared {
-            self.engine(table_id).commit_transact(&CommitTransactReq {
-                tx_id,
-                table_id,
-                partition_id,
-            })?;
-        }
-        Ok(TransactWriteResp {
-            committed_at_ms: now_ms(),
-        })
-    }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        unreachable!()
-    }
-    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
-        unreachable!()
-    }
-    fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
-        unreachable!()
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.engine(table_id).table_metrics(table_id)
-    }
-}
 
 struct MemBundles;
 
@@ -355,6 +174,7 @@ fn sample_esm(uuid: &str, fn_name: &str) -> EventSourceMappingRecord {
         uuid: uuid.into(),
         event_source_arn: QUEUE_ARN.into(),
         function_arn: format!("arn:aws:lambda:{REGION}:{NS}:function:{fn_name}"),
+        source: function::esm::EventSource::Sqs,
         function_name: fn_name.into(),
         qualifier: None,
         state: EventSourceMappingState::Enabled,
@@ -418,9 +238,8 @@ fn esm_renderer_rejects_wrong_resource_and_inconsistent_stored_scope() {
 #[tokio::test]
 async fn findings_2_and_10_four_shard_durable_restart_failover_uniqueness_and_zero_residual() {
     let dir = tempfile::tempdir().unwrap();
-    let tables = ShardedEsmTables::open(dir.path());
-    let client = PlatformTableClient::new(Arc::new(tables.clone()), Arc::new(tables.clone()));
-    let store = PlatformFunctionMetadataStore::new(client).unwrap();
+    let tables = ShardedEsmTables::open(dir.path(), Arc::default());
+    let store = PlatformFunctionMetadataStore::new(tables.clone().client()).unwrap();
 
     for name in ["fn-a", "fn-b", "fn-c"] {
         store
@@ -468,9 +287,8 @@ async fn findings_2_and_10_four_shard_durable_restart_failover_uniqueness_and_ze
 
     // Simulate process restart: drop store & engines, reopen from 4-shard disk images.
     drop((store, tables));
-    let reopened = ShardedEsmTables::open(dir.path());
-    let client2 = PlatformTableClient::new(Arc::new(reopened.clone()), Arc::new(reopened.clone()));
-    let store2 = PlatformFunctionMetadataStore::new(client2).unwrap();
+    let reopened = ShardedEsmTables::open(dir.path(), Arc::default());
+    let store2 = PlatformFunctionMetadataStore::new(reopened.clone().client()).unwrap();
 
     // The exact pre-migration claim key must still exist after restart.
     let historical_claim = reopened

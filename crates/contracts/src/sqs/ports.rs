@@ -2,7 +2,7 @@
 //! and the storage-side `crates/sqs` engine over `:7000` `/v1/sqs/*`.
 
 use super::{
-    SendRedrivenMessageReq,
+    SendMessageByIdReq, SendRedrivenMessageReq,
     error::{SqsError, SqsResult},
     types::{
         AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
@@ -93,6 +93,16 @@ pub trait SqsPort: Send + Sync {
         Box::pin(async {
             Err(SqsError::internal(
                 "peek_messages is not implemented by this SqsPort",
+            ))
+        })
+    }
+
+    /// Durably enqueue one message per deduplication ID within the marker lifetime.
+    /// Restricted to internal system callers.
+    fn send_message_by_id<'a>(&'a self, _req: &'a SendMessageByIdReq) -> SqsFuture<'a, ()> {
+        Box::pin(async {
+            Err(SqsError::internal(
+                "send_message_by_id is not implemented by this SqsPort",
             ))
         })
     }

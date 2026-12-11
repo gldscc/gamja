@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 ///   `StartMessageMoveTask` with explicit source and destination, `PeekMessages`, and
 ///   `ClaimMessageByCursor`, and `SendRedrivenMessage`), strictly within `(namespace = "_gamja",
 ///   queue_name = "_gamja.function.*")` and with no cross-queue redrive associations.
+///   `SendMessageById` is restricted to the Function async queue.
 /// - [`PeerRole::GatewaySqs`] and [`PeerRole::GatewayS3`] are strictly denied access to any
 ///   reserved system queue (`namespace == "_gamja"` or `queue_name` starting with `"_gamja."`),
 ///   including across URL, ARN, redrive policy, `ListQueues`, and move-task operations; unresolved
@@ -121,6 +122,14 @@ fn authorize_gateway_function(req: &SqsRpcRequest) -> Result<()> {
         SqsRpcRequest::SendMessage(r) => {
             let (ns, name) = parse_url_identity(&r.queue_url)?;
             require_function_queue(&ns, &name)
+        }
+        SqsRpcRequest::SendMessageById(r) => {
+            let (ns, name) = parse_url_identity(&r.message.queue_url)?;
+            if ns == SYSTEM_QUEUE_NAMESPACE && name == contracts::sqs::FUNCTION_ASYNC_QUEUE_NAME {
+                Ok(())
+            } else {
+                Err(Error::Unauthorized)
+            }
         }
         SqsRpcRequest::ReceiveMessage(r) => {
             let (ns, name) = parse_url_identity(&r.queue_url)?;
@@ -272,7 +281,8 @@ fn authorize_tenant_gateway(engine: &SqsEngine, req: &SqsRpcRequest) -> Result<(
         }
         SqsRpcRequest::PeekMessages(_)
         | SqsRpcRequest::ClaimMessageByCursor(_)
-        | SqsRpcRequest::SendRedrivenMessage(_) => Err(Error::Unauthorized),
+        | SqsRpcRequest::SendRedrivenMessage(_)
+        | SqsRpcRequest::SendMessageById(_) => Err(Error::Unauthorized),
     }
 }
 

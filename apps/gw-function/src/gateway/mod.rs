@@ -171,9 +171,13 @@ impl FunctionGatewayNode {
                 Arc::clone(&service),
                 function::esm::SqsPollerConfig::default(),
             ));
+        let schedule_poller = Arc::new(function::esm::schedule::ScheduleEventSourcePoller::new(
+            Arc::clone(&service),
+            esm_owner_id.clone(),
+        ));
         let esm_supervisor = Some(function::esm::EsmSupervisor::spawn(
             Arc::new(service.metadata().clone()),
-            vec![esm_poller],
+            vec![esm_poller, schedule_poller],
             function::esm::EsmSupervisorConfig::from_gateway(
                 esm_owner_id,
                 config.runtime.max_isolates,

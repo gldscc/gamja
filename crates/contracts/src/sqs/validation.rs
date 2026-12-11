@@ -76,6 +76,8 @@ pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 262_144;
 pub const EXTENDED_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 pub const MIN_RETENTION_SECS: u32 = 60;
 pub const MAX_RETENTION_SECS: u32 = 1_209_600;
+/// Durable send IDs remain valid for the maximum lifetime of a source message.
+pub const DURABLE_SEND_DEDUP_LIFETIME_MS: u64 = MAX_RETENTION_SECS as u64 * 1000;
 pub const DEFAULT_MESSAGE_RETENTION_SECS: u32 = 345_600;
 pub const MAX_WAIT_TIME_SECS: u32 = 20;
 pub const MAX_BATCH_ENTRIES: usize = 10;

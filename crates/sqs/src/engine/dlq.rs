@@ -430,7 +430,7 @@ fn transfer_claimed(
         );
     }
     let transfer_id = contracts::sqs::redrive_transfer_dedup_id(&source.pk, &msg.message_id);
-    dest_rt.send_redriven_message(
+    dest_rt.send_message_by_id(
         dest,
         crate::cell::SendMessageInput {
             message_body: &msg.body,

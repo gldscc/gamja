@@ -108,6 +108,13 @@ pub struct SendMessageReq {
     pub message_group_id: Option<String>,
 }
 
+/// Internal send with a caller-supplied durable idempotency key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendMessageByIdReq {
+    pub message: SendMessageReq,
+    pub dedup_id: String,
+}
+
 /// Internal transfer of a claimed source message to its destination queue owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendRedrivenMessageReq {

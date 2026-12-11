@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Default)]
 pub struct FunctionMetrics {
     events_lost_total: AtomicU64,
+    schedule_dispatches_expired_total: AtomicU64,
     invocation_records_dropped_total: AtomicU64,
 }
 
@@ -14,6 +15,7 @@ impl FunctionMetrics {
     pub const fn new() -> Self {
         Self {
             events_lost_total: AtomicU64::new(0),
+            schedule_dispatches_expired_total: AtomicU64::new(0),
             invocation_records_dropped_total: AtomicU64::new(0),
         }
     }
@@ -36,6 +38,16 @@ impl FunctionMetrics {
             .load(Ordering::Relaxed)
     }
 
+    pub(crate) fn inc_schedule_dispatches_expired(&self) {
+        self.schedule_dispatches_expired_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn schedule_dispatches_expired(&self) -> u64 {
+        self.schedule_dispatches_expired_total
+            .load(Ordering::Relaxed)
+    }
+
     /// Render Prometheus OpenMetrics text for `/metrics`.
     pub fn render_prometheus(&self) -> String {
         format!(
@@ -44,9 +56,13 @@ impl FunctionMetrics {
              function_events_lost_total {}\n\
              # HELP function_invocation_records_dropped_total Total invocation records dropped because the bounded async writer was saturated.\n\
              # TYPE function_invocation_records_dropped_total counter\n\
-             function_invocation_records_dropped_total {}\n",
+             function_invocation_records_dropped_total {}\n\
+             # HELP function_schedule_dispatches_expired_total Total pending schedule dispatches expired before confirmation.\n\
+             # TYPE function_schedule_dispatches_expired_total counter\n\
+             function_schedule_dispatches_expired_total {}\n",
             self.events_lost(),
             self.invocation_records_dropped(),
+            self.schedule_dispatches_expired(),
         )
     }
 }

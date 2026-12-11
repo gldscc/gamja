@@ -1,19 +1,21 @@
 //! Ports implemented by the metadata store, code bundle store, function runtime, and internal
 //! platform bridge.
 
+mod async_invocation;
+
+pub use async_invocation::{AsyncInvocationDelivery, AsyncInvocationQueue};
+
 use crate::{
     aws::{
         error::FunctionResult,
         types::{LogType, SupportedRuntime},
         validation::MIN_MEMORY_MB,
     },
-    dlq::DeadLetterQueue,
     esm::record::{EventSourceMappingRecord, LeasedEventSourceMapping},
     invocations::InvocationRecordStore,
     record::{
-        AliasRecord, AsyncInvocationEnvelope, CodeUpdate, ConfigurationUpdate,
-        EventInvokeConfigRecord, FunctionPolicyRecord, FunctionRecord, FunctionVersionRecord,
-        VersionPublish, VersionRef,
+        AliasRecord, CodeUpdate, ConfigurationUpdate, EventInvokeConfigRecord,
+        FunctionPolicyRecord, FunctionRecord, FunctionVersionRecord, VersionPublish, VersionRef,
     },
 };
 use async_trait::async_trait;
@@ -364,30 +366,6 @@ pub struct EsmLeaseRequest<'a> {
     pub owner: &'a str,
     pub now_ms: u64,
     pub ttl_ms: u64,
-}
-
-/// One polled asynchronous invocation delivery from [`AsyncInvocationQueue`].
-#[derive(Clone, Debug)]
-pub struct AsyncInvocationDelivery {
-    pub receipt_handle: String,
-    pub envelope: AsyncInvocationEnvelope,
-}
-
-/// Durable internal queue backing `InvocationType=Event` asynchronous invocations.
-#[async_trait]
-pub trait AsyncInvocationQueue: DeadLetterQueue + Send + Sync + 'static {
-    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()>;
-
-    async fn poll(
-        &self,
-        max_messages: usize,
-        wait_time_secs: u32,
-        visibility_timeout_secs: u32,
-    ) -> FunctionResult<Vec<AsyncInvocationDelivery>>;
-
-    async fn ack(&self, receipt_handle: &str) -> FunctionResult<()>;
-
-    async fn nack_with_delay(&self, receipt_handle: &str, delay_secs: u32) -> FunctionResult<()>;
 }
 
 /// Digest and size of a stored bundle.
