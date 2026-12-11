@@ -2,6 +2,7 @@
 //! backed by a shard's `volume::Store` with non-blocking fallback to [`TelemetryRingBuffer`].
 #![forbid(unsafe_code)]
 
+mod downsample;
 mod retirement;
 mod storage;
 mod types;
