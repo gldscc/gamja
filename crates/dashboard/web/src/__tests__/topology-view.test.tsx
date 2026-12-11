@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import type { ErasureStatus, PreflightReport } from '@/lib/types';
 import { TopologyView } from '@/views/admin/TopologyView';
+import { ErasureAndTiersSection } from '@/views/admin/topology/ErasureAndTiersSection';
 import { FULL_CLUSTER_SNAPSHOT, LIVE_SYNC } from './fixtures';
 
 const ERASURE: ErasureStatus = {
@@ -210,5 +211,73 @@ describe('Topology secondary resources', () => {
     await advance(20_000);
     expect(requests.erasure).toHaveLength(2);
     expect(requests.preflight).toHaveLength(2);
+  });
+});
+
+describe('ErasureAndTiersSection tier capacity distribution', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  const baseAgent = FULL_CLUSTER_SNAPSHOT.agents[0];
+  const baseReplication = baseAgent.replication ?? {
+    role: 'primary',
+    term: 1,
+    fenced: false,
+    committed_order: 0,
+    applied_order: 0,
+    local_shards: 0,
+    stripe_manifests: 0,
+    local_shard_bytes: 0,
+    last_reconcile: null,
+  };
+
+  it('renders 0% hot and 0% cold segments when total committed bytes is zero', () => {
+    const emptyAgent = {
+      ...baseAgent,
+      disk: { ...baseAgent.disk, committed_bytes: 0 },
+      replication: { ...baseReplication, local_shard_bytes: 0 },
+    };
+
+    const { container } = render(
+      <ErasureAndTiersSection
+        agents={[emptyAgent]}
+        resolvedErasure={ERASURE}
+        preflight={PREFLIGHT}
+        onTriggerAdminOp={vi.fn()}
+      />,
+    );
+
+    const hotBar = container.querySelector('svg rect.fill-ink');
+    const coldBar = container.querySelector('svg rect.fill-accent');
+    expect(hotBar).toHaveAttribute('width', '0');
+    expect(coldBar).toHaveAttribute('width', '0');
+    expect(screen.queryByText(/100/)).not.toBeInTheDocument();
+    expect(screen.getAllByText('0 B (0.0%)')).toHaveLength(2);
+  });
+
+  it('renders accurate hot and cold percentages and bar widths for positive committed bytes', () => {
+    const populatedAgent = {
+      ...baseAgent,
+      disk: { ...baseAgent.disk, committed_bytes: 1000 },
+      replication: { ...baseReplication, local_shard_bytes: 250 },
+    };
+
+    const { container } = render(
+      <ErasureAndTiersSection
+        agents={[populatedAgent]}
+        resolvedErasure={ERASURE}
+        preflight={PREFLIGHT}
+        onTriggerAdminOp={vi.fn()}
+      />,
+    );
+
+    const hotBar = container.querySelector('svg rect.fill-ink');
+    const coldBar = container.querySelector('svg rect.fill-accent');
+    expect(hotBar).toHaveAttribute('width', '80');
+    expect(coldBar).toHaveAttribute('x', '80');
+    expect(coldBar).toHaveAttribute('width', '240');
+    expect(screen.getByText('250 B (25.0%)')).toBeInTheDocument();
+    expect(screen.getByText('750 B (75.0%)')).toBeInTheDocument();
   });
 });

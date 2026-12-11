@@ -28,8 +28,9 @@ export function ErasureAndTiersSection({
   );
   const totalCommittedBytes = agents.reduce((acc, a) => acc + a.disk.committed_bytes, 0);
   const coldTotalBytes = Math.max(0, totalCommittedBytes - hotTotalBytes);
-  const hotPct = percent(hotTotalBytes, Math.max(1, totalCommittedBytes));
-  const coldPct = Math.max(0, 100 - hotPct);
+  const hasCommittedCapacity = totalCommittedBytes > 0;
+  const hotPct = hasCommittedCapacity ? percent(hotTotalBytes, totalCommittedBytes) : 0;
+  const coldPct = hasCommittedCapacity ? Math.max(0, 100 - hotPct) : 0;
 
   const totalStripesHealthy = agents.reduce(
     (acc, a) => acc + (a.replication?.last_reconcile?.stripes_healthy ?? 0),
