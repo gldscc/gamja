@@ -1,10 +1,13 @@
 use super::{
-    LegExecCtx,
+    LegExecCtx, constraint_from_plan,
     dense::{GroupMatchScratch, match_list_group_candidates},
     sparse::{SparseLegInput, run_sparse_leg},
 };
 use crate::{
-    engine::hybrid_search::{HybridSearchScratch, fusion::FilterStage},
+    engine::hybrid_search::{
+        HybridSearchScratch,
+        fusion::{FilterConstraint, FilterStage},
+    },
     test_support::{put, simple_schema, temp_engine},
 };
 use contracts::table::{
@@ -13,6 +16,8 @@ use contracts::table::{
 use model::Result;
 use std::collections::{BTreeMap, HashMap};
 use vector::{
+    DocIdSet, FilterExecutionPlan, OptimizerConfig, PayloadIndex, PayloadPredicate, PayloadValue,
+    plan_filter,
     sparse::{
         BlockMaxWandIndex, Bm25Params, WandSearchScratch, tokenize_for_bm25, tokenize_unicode_cjk,
     },
@@ -125,6 +130,65 @@ fn grouped_candidate_matching_and_sparse_branch_bm25_parity() -> Result<()> {
                 .iter()
                 .zip(&exp)
                 .all(|((bi, bs), (ei, es))| bi == ei && (bs - es).abs() < 1e-5)
+    );
+    Ok(())
+}
+
+#[test]
+fn exact_payload_constraint_moves_planned_ids_without_allocation() -> Result<()> {
+    let mut index = PayloadIndex::new();
+    for id in 0..1_000 {
+        let tier = match id {
+            0 => "one",
+            1..=256 => "exact_limit",
+            257..=513 => "bitmap",
+            _ => "common",
+        };
+        index.upsert_doc(id, &[("tier", PayloadValue::Keyword(tier.into()))])?;
+    }
+    for (tier, lower, upper) in [("missing", 0, 0), ("one", 0, 1), ("exact_limit", 1, 257)] {
+        let predicate = PayloadPredicate::Eq {
+            attribute: "tier".into(),
+            value: PayloadValue::Keyword(tier.into()),
+        };
+        let planned = plan_filter(&index, &predicate, OptimizerConfig::default())?;
+        let count = (upper - lower) as usize;
+        assert_eq!(
+            (planned.plan, planned.matched_count, planned.selectivity_bps),
+            (
+                FilterExecutionPlan::PreFilterExact,
+                count,
+                (count * 10) as u32
+            ),
+        );
+        let DocIdSet::Sorted(ids) = &planned.matches else {
+            panic!("expected sorted IDs");
+        };
+        let allocation = (ids.as_ptr(), ids.capacity());
+        let FilterConstraint::ExactIds(ids) = constraint_from_plan(planned) else {
+            panic!("expected exact IDs");
+        };
+        assert_eq!((ids.as_ptr(), ids.capacity()), allocation);
+        assert!(ids.iter().copied().eq(lower..upper));
+    }
+    let predicate = PayloadPredicate::Eq {
+        attribute: "tier".into(),
+        value: PayloadValue::Keyword("bitmap".into()),
+    };
+    let planned = plan_filter(&index, &predicate, OptimizerConfig::default())?;
+    assert_eq!(
+        (planned.plan, planned.matched_count, planned.selectivity_bps),
+        (FilterExecutionPlan::PostFilterIvfBitmap, 257, 2_570),
+    );
+    let FilterConstraint::Bitmap(bitmap) = constraint_from_plan(planned) else {
+        panic!("expected bitmap");
+    };
+    assert_eq!(bitmap.len(), 257);
+    assert!(
+        !bitmap.contains(256)
+            && bitmap.contains(257)
+            && bitmap.contains(513)
+            && !bitmap.contains(514)
     );
     Ok(())
 }

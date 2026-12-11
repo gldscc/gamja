@@ -357,6 +357,14 @@ impl DocIdSet {
         }
     }
 
+    /// Consumes `self` into a sorted `Vec<u32>`, reusing an owned sorted buffer.
+    pub fn into_sorted_vec(self) -> Vec<u32> {
+        match self {
+            Self::Sorted(v) => v,
+            Self::Bitset(b) => b.to_sorted_vec(),
+        }
+    }
+
     /// Consumes `self` into a dense [`DocBitset`].
     pub fn into_bitset(self) -> DocBitset {
         match self {
