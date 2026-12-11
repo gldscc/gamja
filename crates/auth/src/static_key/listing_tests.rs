@@ -232,7 +232,9 @@ async fn list_static_keys_scales_with_pages_not_records_and_preserves_visibility
     );
 
     // Bounded max_static_keys cap stops after exact page budget (128 + 2 = 130 across 2 queries).
-    let capped_auth = Authority::new(counting.into_client(), test_cfg(130)).await?;
+    let mut capped_cfg = test_cfg(130);
+    capped_cfg.limits.policy_epoch = 2;
+    let capped_auth = Authority::new(counting.into_client(), capped_cfg).await?;
     counting.reset_read_counts();
     counting.query_calls.store(0, Ordering::Release);
     counting.scan_calls.store(0, Ordering::Release);
