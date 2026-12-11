@@ -14,26 +14,75 @@ pub(super) fn segment_text(text: &str, format: ContentFormat) -> Vec<(usize, usi
 
 const MAX_FENCE_INDENT_COLS: usize = 3;
 
-/// Strip up to three CommonMark leading indentation columns (`' '` = 1, `'\t'` = tab stop 4).
-/// Returns `None` when the line is indented four or more columns (an indented code line),
-/// which can neither open nor close a fenced code block.
-fn strip_fence_indent(line: &str) -> Option<&str> {
+/// Measure leading indentation columns (`' '` = 1, `'\t'` = tab stop 4) and return
+/// `(columns, first_non_ws_byte_idx)`.
+fn leading_indent(line: &str) -> (usize, usize) {
     let mut cols = 0usize;
     for (idx, byte) in line.bytes().enumerate() {
         match byte {
             b' ' => cols += 1,
             b'\t' => cols += 4 - (cols % 4),
-            _ => return Some(&line[idx..]),
-        }
-        if cols > MAX_FENCE_INDENT_COLS {
-            return None;
+            _ => return (cols, idx),
         }
     }
-    Some("")
+    (cols, line.len())
 }
 
-fn parse_fence_run(line: &str) -> Option<(u8, usize, &str)> {
-    let rest = strip_fence_indent(line)?;
+/// Parse a CommonMark list item marker starting at `start_col` (`&line[start_idx..]`).
+/// Returns `(content_col, next_col, next_idx)` for the item's content column and
+/// the first non-whitespace byte after the marker (if any).
+fn parse_list_marker(
+    line: &str,
+    start_col: usize,
+    start_idx: usize,
+) -> Option<(usize, usize, usize)> {
+    let rest = &line[start_idx..];
+    let bytes = rest.as_bytes();
+    let first = *bytes.first()?;
+    let marker_len = if matches!(first, b'-' | b'+' | b'*') {
+        1
+    } else if first.is_ascii_digit() {
+        let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 9 || !matches!(bytes.get(digits), Some(b'.' | b')')) {
+            return None;
+        }
+        digits + 1
+    } else {
+        return None;
+    };
+
+    let marker_end_col = start_col + marker_len;
+    let after = &rest[marker_len..];
+    if after.is_empty() {
+        return Some((marker_end_col + 1, marker_end_col + 1, line.len()));
+    }
+    if !matches!(after.as_bytes().first(), Some(b' ' | b'\t')) {
+        return None;
+    }
+
+    let mut col = marker_end_col;
+    let mut ws_bytes = after.len();
+    for (i, byte) in after.bytes().enumerate() {
+        match byte {
+            b' ' => col += 1,
+            b'\t' => col += 4 - (col % 4),
+            _ => {
+                ws_bytes = i;
+                break;
+            }
+        }
+    }
+    let is_blank_after = ws_bytes == after.len();
+    let ws_cols = col - marker_end_col;
+    let content_col = if is_blank_after || ws_cols >= 5 {
+        marker_end_col + 1
+    } else {
+        col
+    };
+    Some((content_col, col, start_idx + marker_len + ws_bytes))
+}
+
+fn parse_fence_run(rest: &str) -> Option<(u8, usize, &str)> {
     let first = *rest.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
@@ -45,23 +94,81 @@ fn parse_fence_run(line: &str) -> Option<(u8, usize, &str)> {
     Some((first, len, &rest[len..]))
 }
 
-fn update_fence_state(active_fence: &mut Option<(u8, usize)>, line: &str) {
-    let Some((marker, len, rest)) = parse_fence_run(line) else {
-        return;
-    };
-    match *active_fence {
-        None => {
-            if marker == b'~' || !rest.as_bytes().contains(&b'`') {
-                *active_fence = Some((marker, len));
-            }
+struct ActiveFence {
+    marker: u8,
+    len: usize,
+    base_col: usize,
+}
+
+#[derive(Default)]
+struct MarkdownFenceState {
+    active_fence: Option<ActiveFence>,
+    list_indents: Vec<usize>,
+}
+
+impl MarkdownFenceState {
+    fn in_fence(&self) -> bool {
+        self.active_fence.is_some()
+    }
+
+    fn update(&mut self, line: &str) {
+        let (leading_cols, content_idx) = leading_indent(line);
+        if content_idx == line.len() {
+            return;
         }
-        Some((open_marker, open_len)) => {
-            if marker == open_marker
-                && len >= open_len
+
+        if let Some(ref fence) = self.active_fence {
+            if leading_cols < fence.base_col
+                || leading_cols - fence.base_col > MAX_FENCE_INDENT_COLS
+            {
+                return;
+            }
+            if let Some((marker, len, rest)) = parse_fence_run(&line[content_idx..])
+                && marker == fence.marker
+                && len >= fence.len
                 && rest.bytes().all(|b| b == b' ' || b == b'\t')
             {
-                *active_fence = None;
+                self.active_fence = None;
             }
+            return;
+        }
+
+        while self
+            .list_indents
+            .last()
+            .is_some_and(|&indent| leading_cols < indent)
+        {
+            self.list_indents.pop();
+        }
+
+        let mut cur_col = leading_cols;
+        let mut cur_idx = content_idx;
+        loop {
+            let base_col = self.list_indents.last().copied().unwrap_or(0);
+            if cur_col < base_col || cur_col - base_col > MAX_FENCE_INDENT_COLS {
+                return;
+            }
+            if let Some((content_col, next_col, next_idx)) =
+                parse_list_marker(line, cur_col, cur_idx)
+            {
+                self.list_indents.push(content_col);
+                if next_idx == line.len() {
+                    return;
+                }
+                cur_col = next_col;
+                cur_idx = next_idx;
+                continue;
+            }
+            if let Some((marker, len, rest)) = parse_fence_run(&line[cur_idx..])
+                && (marker == b'~' || !rest.as_bytes().contains(&b'`'))
+            {
+                self.active_fence = Some(ActiveFence {
+                    marker,
+                    len,
+                    base_col,
+                });
+            }
+            return;
         }
     }
 }
@@ -70,12 +177,12 @@ fn segment_markdown(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut seg_start = 0usize;
     let mut offset = 0usize;
-    let mut active_fence: Option<(u8, usize)> = None;
+    let mut fence_state = MarkdownFenceState::default();
 
     for raw_line in text.split_inclusive('\n') {
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim_start();
-        let in_fence = active_fence.is_some();
+        let in_fence = fence_state.in_fence();
         let is_heading = !in_fence
             && trimmed.starts_with('#')
             && trimmed.trim_start_matches('#').starts_with(' ');
@@ -87,7 +194,7 @@ fn segment_markdown(text: &str) -> Vec<(usize, usize)> {
             spans.push((seg_start, offset));
             seg_start = offset + raw_line.len();
         }
-        update_fence_state(&mut active_fence, line);
+        fence_state.update(line);
         offset += raw_line.len();
     }
     if seg_start < text.len() {
@@ -474,6 +581,30 @@ mod tests {
                     "  ```\n",
                 ),
                 "# After\nBody text.\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn list_item_fence_indentation_is_measured_relative_to_item_content_column() {
+        let doc = concat!(
+            "- Example\n\n",
+            "  ~~~rust\n",
+            "  let x = 1;\n",
+            "    ~~~\n\n",
+            "# After\n",
+            "Body\n",
+        );
+
+        let spans = segment_markdown(doc);
+        let slices: Vec<&str> = spans.iter().map(|&(s, e)| &doc[s..e]).collect();
+
+        assert_eq!(
+            slices,
+            vec![
+                "- Example\n",
+                "  ~~~rust\n  let x = 1;\n    ~~~\n",
+                "# After\nBody\n",
             ]
         );
     }
