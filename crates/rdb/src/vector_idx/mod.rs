@@ -24,7 +24,8 @@ use vector::{
     spfresh::{
         CentroidDirectory, LireOutcome, PostingList, PostingListId, PostingStorage, SearchParams,
         SearchScratch, SpfreshConfig, VectorDelete, VectorUpsert, apply_mutations,
-        lire::apply_mutations_checked, search_spfresh,
+        lire::{LirePhase, apply_mutations_checked},
+        search_spfresh,
     },
 };
 use volume::Store;
@@ -179,7 +180,7 @@ impl VectorIndexRegistry {
     /// Create or replace an index entry, persisting metadata, postings, record mappings, and
     /// `SlabFabric` centroid directory durably while releasing any replaced extent.
     ///
-    /// In-memory preparation honors `deadline` at row, LIRE phase, and pre-publication boundaries.
+    /// In-memory preparation honors `deadline` at row, posting-list, and pre-publication boundaries.
     /// Once durable persistence starts, publication completes non-interruptibly.
     pub fn build_index(
         &self,
@@ -190,7 +191,7 @@ impl VectorIndexRegistry {
         store: &Store,
         slab: &dyn SlabPort,
     ) -> RdbResult<()> {
-        self.build_index_checked(meta, dim, initial, store, slab, || {
+        self.build_index_checked(meta, dim, initial, store, slab, |_| {
             check_statement_deadline(deadline)
         })
     }
@@ -202,9 +203,9 @@ impl VectorIndexRegistry {
         initial: &[(Vec<u8>, Vec<f32>)],
         store: &Store,
         slab: &dyn SlabPort,
-        mut check_deadline: impl FnMut() -> RdbResult<()>,
+        mut check_deadline: impl FnMut(Option<LirePhase>) -> RdbResult<()>,
     ) -> RdbResult<()> {
-        check_deadline()?;
+        check_deadline(None)?;
         let key = (meta.db_id, meta.index_oid);
         let metric = meta
             .vector_op_class
@@ -228,7 +229,7 @@ impl VectorIndexRegistry {
         if !initial.is_empty() {
             let mut upserts = Vec::with_capacity(initial.len());
             for (pk, vec) in initial {
-                check_deadline()?;
+                check_deadline(None)?;
                 if vec.len() != live.dim {
                     return Err(RdbError::invalid_text_rep(format!(
                         "vector dimension {} does not match index dimension {}",
@@ -255,13 +256,13 @@ impl VectorIndexRegistry {
                 &mut live.storage,
                 &upserts,
                 &[],
-                &mut check_deadline,
+                |phase| check_deadline(Some(phase)),
             )?;
-            check_deadline()?;
+            check_deadline(None)?;
             live.storage.apply(&outcome);
             live.directory = outcome.directory;
             for (rec_id, list_id, ver) in outcome.moved_records {
-                check_deadline()?;
+                check_deadline(None)?;
                 if let Some(pk) = live.id_to_pk.get(&rec_id) {
                     live.pk_to_meta
                         .insert(pk.clone(), (rec_id, Some(list_id), ver));
@@ -271,7 +272,7 @@ impl VectorIndexRegistry {
 
         let mut records = Vec::with_capacity(live.pk_to_meta.len());
         for (pk, &(rec_id, list_id, version)) in &live.pk_to_meta {
-            check_deadline()?;
+            check_deadline(None)?;
             records.push((
                 rec_id,
                 RecordMapping {
@@ -285,7 +286,7 @@ impl VectorIndexRegistry {
         let manifest = live.manifest();
         // Final cancellation boundary before the non-interruptible durable
         // persistence and in-memory publication section.
-        check_deadline()?;
+        check_deadline(None)?;
         let new_ptr = persist_full_index(
             &DurableBuildBatch {
                 key,
@@ -869,7 +870,7 @@ mod tests {
             let baseline_reg = VectorIndexRegistry::new();
             let mut total_checks = 0usize;
             baseline_reg
-                .build_index_checked(&meta, 4, &initial, &baseline_store, &baseline_slab, || {
+                .build_index_checked(&meta, 4, &initial, &baseline_store, &baseline_slab, |_| {
                     total_checks += 1;
                     Ok(())
                 })
@@ -891,7 +892,7 @@ mod tests {
             for fail_at in 1..=total_checks {
                 let mut seen = 0usize;
                 let err = registry
-                    .build_index_checked(&meta, 4, &initial, &store, &slab, || {
+                    .build_index_checked(&meta, 4, &initial, &store, &slab, |_| {
                         seen += 1;
                         if seen == fail_at {
                             return Err(RdbError::new(
@@ -913,7 +914,7 @@ mod tests {
             // persistence or in-memory publication.
             let mut seen = 0usize;
             registry
-                .build_index_checked(&meta, 4, &initial, &store, &slab, || {
+                .build_index_checked(&meta, 4, &initial, &store, &slab, |_| {
                     seen += 1;
                     if seen > total_checks {
                         return Err(RdbError::new(
@@ -928,6 +929,62 @@ mod tests {
             assert!(registry.is_loaded(key));
             assert!(rdb_kv_count(&store) > 0);
             assert!(slab.live_extents() > 0);
+        }
+    }
+
+    #[test]
+    fn build_index_cancels_inside_bulk_training_and_rebalance_without_residuals() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_test_store(&dir, "bulk_cancel.img");
+        let slab = CountingSlab::default();
+        let registry = VectorIndexRegistry::new();
+        let meta = test_meta(IndexMethod::Spfresh, 110);
+        let key = (meta.db_id, meta.index_oid);
+
+        // Two distinct clusters with the default 128-row maximum and 16-row
+        // minimum. The large list splits into two 128-row children, and the
+        // 10-row list must merge.
+        let mut initial = sample_vectors(266);
+        for (i, (_, vector)) in initial.iter_mut().enumerate() {
+            vector.fill(if i < 256 { 0.0 } else { 100.0 });
+        }
+        let rows = initial.len();
+        for (phase, fail_at) in [
+            // Trainer entry and sample indexing precede the K-means++ distance pass.
+            (LirePhase::SeedTraining, rows + 16),
+            // The weighted draw inspects 1..=rows samples. This checkpoint
+            // lies within the first Lloyd assignment pass for any draw.
+            (LirePhase::SeedTraining, 3 * rows + 3),
+            // After finding the oversized list, extract its rows for two-means.
+            (LirePhase::Split, 16),
+            // After finding the small list and checking its two siblings,
+            // transfer rows from the small list into the chosen sibling.
+            (LirePhase::Merge, 8),
+        ] {
+            let mut seen = 0;
+            let err = registry
+                .build_index_checked(&meta, 4, &initial, &store, &slab, |current| {
+                    if current != Some(phase) {
+                        seen = 0;
+                        return Ok(());
+                    }
+                    seen += 1;
+                    if seen == fail_at {
+                        return check_statement_deadline(Some(Instant::now()));
+                    }
+                    Ok(())
+                })
+                .expect_err("the deadline must be reached inside the requested phase");
+            assert_eq!(err.code.sqlstate(), "57014", "{phase:?} at {fail_at}");
+            assert_eq!(seen, fail_at, "{phase:?}");
+            assert!(!registry.is_loaded(key), "{phase:?}");
+            assert!(
+                !registry.hydrate_index(key, &store, &slab).unwrap(),
+                "{phase:?}"
+            );
+            assert_eq!(rdb_kv_count(&store), 0, "{phase:?}");
+            assert_eq!(slab.live_extents(), 0, "{phase:?}");
+            assert_eq!(slab.live_refcounts(), 0, "{phase:?}");
         }
     }
 

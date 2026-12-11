@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use model::IntHashSet;
 
-use super::{LireOutcome, PostingStorage, VectorUpsert};
+use super::{LireOutcome, LirePhase, PostingStorage, VectorUpsert};
 use crate::{
     DistanceMetric, Error, KmeansConfig, Result,
-    kmeans::train_kmeans,
+    kmeans::train_kmeans_checked,
     spfresh::{
         CentroidDirectory, DirEntry, PostingListId, VectorRecordId,
         list::{PostingList, PostingListAppendScratch},
@@ -123,9 +123,9 @@ impl LireState {
     pub(super) fn seed_initial_lists<E: From<Error>>(
         &mut self,
         upserts: &[&VectorUpsert<'_>],
-        check: &mut impl FnMut() -> std::result::Result<(), E>,
+        check: &mut impl FnMut(LirePhase) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        check()?;
+        check(LirePhase::Prepare)?;
         let dim = self.dir.config.dim;
         let max_list_size = self.dir.config.max_list_size;
         let seed_nlist = (upserts.len() / max_list_size).max(1).min(upserts.len());
@@ -133,7 +133,7 @@ impl LireState {
         let centroids = if seed_nlist == 1 {
             let mut mean = vec![0.0f64; dim];
             for u in upserts {
-                check()?;
+                check(LirePhase::SeedTraining)?;
                 for (acc, &val) in mean.iter_mut().zip(u.vector.iter()) {
                     *acc += val as f64;
                 }
@@ -147,7 +147,7 @@ impl LireState {
         } else {
             let mut flat = Vec::with_capacity(upserts.len() * dim);
             for u in upserts {
-                check()?;
+                check(LirePhase::Prepare)?;
                 flat.extend_from_slice(u.vector);
             }
             let km_cfg = KmeansConfig {
@@ -158,14 +158,12 @@ impl LireState {
                 tolerance: 1e-5,
                 metric: self.dir.config.metric,
             };
-            check()?;
-            let centroids = train_kmeans(&flat, dim, &km_cfg)?.centroids;
-            check()?;
-            centroids
+            train_kmeans_checked(&flat, dim, &km_cfg, &mut || check(LirePhase::SeedTraining))?
+                .centroids
         };
 
         for idx in 0..seed_nlist {
-            check()?;
+            check(LirePhase::Prepare)?;
             let centroid = centroids[idx * dim..(idx + 1) * dim].to_vec();
             let list_id = self.allocate_list_id()?;
             let list = PostingList::new(&self.dir.config, list_id, 1, centroid.clone());
@@ -182,10 +180,25 @@ impl LireState {
         Ok(())
     }
 
-    pub(super) fn finish(
+    pub(super) fn find_touched_list<E>(
+        &self,
+        matches: impl Fn(usize) -> bool,
+        check: &mut impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<Option<PostingListId>, E> {
+        for &id in &self.touched {
+            check()?;
+            if self.lists.get(&id).is_some_and(|list| matches(list.len())) {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn finish<E: From<Error>>(
         mut self,
         original_list_ids: &BTreeSet<PostingListId>,
-    ) -> Result<LireOutcome> {
+        check: &mut impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<LireOutcome, E> {
         self.dir.entries.sort_by_key(|e| e.list_id);
         if !self.dirty.is_empty()
             || self.splits > 0
@@ -195,7 +208,7 @@ impl LireState {
             self.dir.global_version = self.dir.global_version.saturating_add(1);
         }
 
-        verify_no_duplicate_live_ids(&self.lists)?;
+        verify_no_duplicate_live_ids(&self.lists, check)?;
 
         let live_dir_ids: BTreeSet<PostingListId> =
             self.dir.entries.iter().map(|e| e.list_id).collect();
@@ -203,16 +216,16 @@ impl LireState {
             .difference(&live_dir_ids)
             .copied()
             .collect();
-        let updated_lists: Vec<PostingList> = self
-            .dirty
-            .iter()
-            .filter_map(|id| self.lists.get(id).cloned())
-            .collect();
-        let moved_records: Vec<(VectorRecordId, PostingListId, u64)> = self
-            .moved
-            .into_iter()
-            .map(|(id, (list_id, ver))| (id, list_id, ver))
-            .collect();
+        let mut updated_lists = Vec::with_capacity(self.dirty.len());
+        for id in &self.dirty {
+            check()?;
+            updated_lists.extend(self.lists.remove(id));
+        }
+        let mut moved_records = Vec::with_capacity(self.moved.len());
+        for (id, (list_id, ver)) in self.moved {
+            check()?;
+            moved_records.push((id, list_id, ver));
+        }
 
         Ok(LireOutcome {
             directory: self.dir,
@@ -240,14 +253,16 @@ pub(super) fn load_list_mut<'a, S: PostingStorage>(
     }
 }
 
-pub(super) fn mean_centroid(
+pub(super) fn mean_centroid<E>(
     raw_flat: &[f32],
     dim: usize,
     slots: &[usize],
     metric: DistanceMetric,
-) -> Vec<f32> {
+    check: &mut impl FnMut() -> std::result::Result<(), E>,
+) -> std::result::Result<Vec<f32>, E> {
     let mut acc = vec![0.0f64; dim];
     for &slot in slots {
+        check()?;
         let v = &raw_flat[slot * dim..(slot + 1) * dim];
         for (sum, &val) in acc.iter_mut().zip(v.iter()) {
             *sum += val as f64;
@@ -262,20 +277,23 @@ pub(super) fn mean_centroid(
     if metric == DistanceMetric::Cosine {
         crate::normalize_l2_in_place(&mut out);
     }
-    out
+    Ok(out)
 }
 
-pub(super) fn verify_no_duplicate_live_ids(
+pub(super) fn verify_no_duplicate_live_ids<E: From<Error>>(
     lists: &BTreeMap<PostingListId, PostingList>,
-) -> Result<()> {
+    check: &mut impl FnMut() -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
     let mut seen = IntHashSet::default();
     for list in lists.values() {
         for &id in &list.record_ids {
+            check()?;
             if !seen.insert(id) {
                 return Err(Error::Corruption(
                     format!("duplicate live VectorRecordId {id} across SPFresh posting lists")
                         .into(),
-                ));
+                )
+                .into());
             }
         }
     }

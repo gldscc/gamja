@@ -82,31 +82,40 @@ impl KmeansModel {
 
 /// Trains `config.nlist` coarse centroids over `vectors` (flattened `num_vectors * dim`).
 pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Result<KmeansModel> {
+    train_kmeans_checked(vectors, dim, config, &mut || Ok(()))
+}
+
+pub(crate) fn train_kmeans_checked<E: From<Error>>(
+    vectors: &[f32],
+    dim: usize,
+    config: &KmeansConfig,
+    check: &mut impl FnMut() -> std::result::Result<(), E>,
+) -> std::result::Result<KmeansModel, E> {
+    check()?;
     if dim == 0 {
-        return Err(Error::InvalidArgument(
-            "vector dimension must be >= 1".into(),
-        ));
+        return Err(Error::InvalidArgument("vector dimension must be >= 1".into()).into());
     }
     if !vectors.len().is_multiple_of(dim) {
-        return Err(Error::InvalidArgument(
-            "vectors length must be a multiple of dim".into(),
-        ));
+        return Err(
+            Error::InvalidArgument("vectors length must be a multiple of dim".into()).into(),
+        );
     }
     let total_vecs = vectors.len() / dim;
     if config.nlist == 0 || total_vecs < config.nlist {
-        return Err(Error::InvalidArgument(
-            "nlist must be >= 1 and <= number of vectors".into(),
-        ));
+        return Err(
+            Error::InvalidArgument("nlist must be >= 1 and <= number of vectors".into()).into(),
+        );
     }
 
     let mut rng = SplitMix64::new(config.seed);
-    let sample_indices = select_samples(total_vecs, config.max_train_samples, &mut rng);
-    let samples = TrainingSamples::new(vectors, sample_indices, dim, config.metric);
+    let sample_indices = select_samples(total_vecs, config.max_train_samples, &mut rng, check)?;
+    let samples = TrainingSamples::new(vectors, sample_indices, dim, config.metric, check)?;
     let n_train = samples.len();
 
-    let mut centroids = init_kmeans_pp(&samples, config.nlist, &mut rng);
+    let mut centroids = init_kmeans_pp(&samples, config.nlist, &mut rng, check)?;
     if config.metric == DistanceMetric::Cosine {
         for chunk in centroids.chunks_exact_mut(dim) {
+            check()?;
             crate::normalize_l2_in_place(chunk);
         }
     }
@@ -118,6 +127,7 @@ pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Resul
     let mut inertia = 0.0f64;
 
     for iter in 0..config.max_iters {
+        check()?;
         iters = iter + 1;
         prev_centroids.copy_from_slice(&centroids);
         accum.fill(0.0);
@@ -129,6 +139,7 @@ pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Resul
         let mut worst_dist = f32::NEG_INFINITY;
 
         for i in 0..n_train {
+            check()?;
             let v = samples.row(i);
             let mut best_c = 0usize;
             let mut best_d = f32::INFINITY;
@@ -152,6 +163,7 @@ pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Resul
         }
 
         for c in 0..config.nlist {
+            check()?;
             let dst = &mut centroids[c * dim..(c + 1) * dim];
             if counts[c] == 0 {
                 // Deterministic empty-cluster recovery using highest-error sample.
@@ -172,6 +184,7 @@ pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Resul
 
         let mut max_shift = 0.0f32;
         for c in 0..config.nlist {
+            check()?;
             let shift = simd::l2_squared_f32(
                 &centroids[c * dim..(c + 1) * dim],
                 &prev_centroids[c * dim..(c + 1) * dim],
@@ -218,10 +231,17 @@ enum SampleRows<'a> {
 }
 
 impl<'a> TrainingSamples<'a> {
-    fn new(vectors: &'a [f32], indices: Vec<usize>, dim: usize, metric: DistanceMetric) -> Self {
+    fn new<E>(
+        vectors: &'a [f32],
+        indices: Vec<usize>,
+        dim: usize,
+        metric: DistanceMetric,
+        check: &mut impl FnMut() -> std::result::Result<(), E>,
+    ) -> std::result::Result<Self, E> {
         let rows = if metric == DistanceMetric::Cosine {
             let mut normalized = Vec::with_capacity(indices.len() * dim);
             for idx in indices {
+                check()?;
                 let start = normalized.len();
                 normalized.extend_from_slice(&vectors[idx * dim..(idx + 1) * dim]);
                 crate::normalize_l2_in_place(&mut normalized[start..]);
@@ -230,7 +250,7 @@ impl<'a> TrainingSamples<'a> {
         } else {
             SampleRows::Indexed { vectors, indices }
         };
-        Self { rows, dim }
+        Ok(Self { rows, dim })
     }
 
     fn len(&self) -> usize {
@@ -250,7 +270,12 @@ impl<'a> TrainingSamples<'a> {
     }
 }
 
-fn init_kmeans_pp(samples: &TrainingSamples<'_>, nlist: usize, rng: &mut SplitMix64) -> Vec<f32> {
+fn init_kmeans_pp<E>(
+    samples: &TrainingSamples<'_>,
+    nlist: usize,
+    rng: &mut SplitMix64,
+    check: &mut impl FnMut() -> std::result::Result<(), E>,
+) -> std::result::Result<Vec<f32>, E> {
     let dim = samples.dim;
     let n_train = samples.len();
     let mut centroids = Vec::with_capacity(nlist * dim);
@@ -262,6 +287,7 @@ fn init_kmeans_pp(samples: &TrainingSamples<'_>, nlist: usize, rng: &mut SplitMi
         let last_centroid = &centroids[(c - 1) * dim..c * dim];
         let mut total_weight = 0.0f64;
         for (i, d_min) in min_dist_sq.iter_mut().enumerate() {
+            check()?;
             let d = simd::l2_squared_f32(samples.row(i), last_centroid);
             if d < *d_min {
                 *d_min = d;
@@ -273,6 +299,7 @@ fn init_kmeans_pp(samples: &TrainingSamples<'_>, nlist: usize, rng: &mut SplitMi
             let mut acc = 0.0f64;
             let mut pick = n_train - 1;
             for (i, &w) in min_dist_sq.iter().enumerate() {
+                check()?;
                 acc += w.max(0.0) as f64;
                 if acc >= target {
                     pick = i;
@@ -285,22 +312,34 @@ fn init_kmeans_pp(samples: &TrainingSamples<'_>, nlist: usize, rng: &mut SplitMi
         };
         centroids.extend_from_slice(samples.row(chosen));
     }
-    centroids
+    Ok(centroids)
 }
 
-fn select_samples(total: usize, max_samples: usize, rng: &mut SplitMix64) -> Vec<usize> {
-    if total <= max_samples || max_samples == 0 {
-        return (0..total).collect();
+fn select_samples<E>(
+    total: usize,
+    max_samples: usize,
+    rng: &mut SplitMix64,
+    check: &mut impl FnMut() -> std::result::Result<(), E>,
+) -> std::result::Result<Vec<usize>, E> {
+    let sample_count = if max_samples == 0 {
+        total
+    } else {
+        total.min(max_samples)
+    };
+    let mut samples = Vec::with_capacity(sample_count);
+    for i in 0..sample_count {
+        check()?;
+        samples.push(i);
     }
     // Reservoir sampling (Algorithm R) for uniform bounded subset.
-    let mut res: Vec<usize> = (0..max_samples).collect();
-    for i in max_samples..total {
+    for i in sample_count..total {
+        check()?;
         let j = (rng.next_u64() as usize) % (i + 1);
-        if j < max_samples {
-            res[j] = i;
+        if j < sample_count {
+            samples[j] = i;
         }
     }
-    res
+    Ok(samples)
 }
 
 struct SplitMix64 {
