@@ -54,12 +54,16 @@ export function useRegistryState({
 
   const reposReq = useLatestRequest();
 
-  const selectedRef =
+  const activeSelection =
     selectedManifestScope &&
     selectedManifestScope.repo === selectedRepo &&
     selectedManifestScope.mode === mode
-      ? selectedManifestScope.ref
+      ? selectedManifestScope
       : null;
+  // Retire the previous selection before rendering a new repository or mode.
+  // Merely masking it would revive the old manifest on A -> B -> A.
+  if (selectedManifestScope !== activeSelection) setSelectedManifestScope(activeSelection);
+  const selectedRef = activeSelection?.ref ?? null;
 
   const setSelectedRef = React.useCallback(
     (ref: string | null) => {
@@ -97,7 +101,8 @@ export function useRegistryState({
     [csrfToken, onReposLoaded, reposReq],
   );
 
-  const imagesKey = selectedRepo ? `${selectedRepo}\0${mode}` : '';
+  const repositoryScopePrefix = selectedRepo ? `${selectedRepo}\0` : '';
+  const imagesKey = selectedRepo ? `${repositoryScopePrefix}${mode}` : '';
   const imagesResource = useResource<RegistryQueryResponse | null>(
     async () => {
       if (!selectedRepo) return null;
@@ -110,7 +115,7 @@ export function useRegistryState({
     { key: imagesKey },
   );
 
-  const manifestKey = selectedRepo && selectedRef ? `${selectedRepo}\0${selectedRef}` : '';
+  const manifestKey = selectedRepo && selectedRef ? `${repositoryScopePrefix}${selectedRef}` : '';
   const manifestResource = useResource<RegistryQueryResponse | null>(
     async () => {
       if (!selectedRepo || !selectedRef) return null;
@@ -159,11 +164,10 @@ export function useRegistryState({
         csrfToken,
       );
       toast(t('registry.ref_deleted', { ref: deleteTarget.reference }), 'success');
-      setDeleteTarget(null);
-      if (selectedRef) {
-        setSelectedRef(null);
-      }
-      await imagesResource.reload();
+      setDeleteTarget((current) => (current === deleteTarget ? null : current));
+      setSelectedManifestScope((current) => (current === activeSelection ? null : current));
+      // A deletion affects this repository in either list mode, even after navigation.
+      await imagesResource.scope.invalidate((key) => key?.startsWith(repositoryScopePrefix) ?? false);
     } catch {
       toast(t('registry.ref_delete_failed'), 'error');
     } finally {

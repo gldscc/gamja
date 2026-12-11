@@ -1,5 +1,6 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -27,6 +28,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getUserUsage: vi.fn(),
     getUserEndpoints: vi.fn(),
     getRegistry: vi.fn(),
+    registryCommand: vi.fn(),
     listUserProjections: vi.fn(),
     getUserWebhooks: vi.fn(),
     getUserWebhookDlq: vi.fn(),
@@ -164,6 +166,48 @@ describe('UserVolumesView persistent error, stale refresh, and authoritative emp
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 
+  it('loads direct-route snapshots independently of missing inventory metadata and recovers on retry', async () => {
+    const user = userEvent.setup();
+    let rejectInventory!: (error: Error) => void;
+    vi.mocked(api.getUserVolumes)
+      .mockReturnValueOnce(new Promise((_, reject) => { rejectInventory = reject; }))
+      .mockResolvedValueOnce({ volumes: [SAMPLE_VOLUME] });
+    vi.mocked(api.getUserVolumeSnapshots).mockResolvedValue({ snapshots: [SAMPLE_SNAPSHOT] });
+
+    wrap(
+      <UserVolumesView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedVolumeId="vol-1"
+        onSelectVolumeId={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('snap-1')).toBeInTheDocument();
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+    expect(screen.queryByText('Capacity')).not.toBeInTheDocument();
+    expect(screen.queryByText('Tier')).not.toBeInTheDocument();
+
+    await act(async () => rejectInventory(new api.ApiError(500)));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Could not load Block volumes');
+    expect(alert).toHaveTextContent('(HTTP 500)');
+    expect(screen.getByText('snap-1')).toBeInTheDocument();
+    expect(screen.queryByText('Capacity')).not.toBeInTheDocument();
+    expect(screen.queryByText('Tier')).not.toBeInTheDocument();
+    expect(screen.queryByText('Kubernetes PVC YAML')).not.toBeInTheDocument();
+    expect(screen.queryByText('Not reported by this cluster')).not.toBeInTheDocument();
+
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('pg-data')).toBeInTheDocument();
+    expect(screen.getByText('20.0 GiB')).toBeInTheDocument();
+    expect(screen.getByText('nvme')).toBeInTheDocument();
+    expect(screen.getByText('Kubernetes PVC YAML')).toBeInTheDocument();
+    expect(screen.getByText('snap-1')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(api.getUserVolumeSnapshots).toHaveBeenCalledTimes(1);
+  });
+
   it('renders inline retryable error on snapshot failure, keeps stale snapshots on refresh failure, and isolates volume switches', async () => {
     const user = userEvent.setup();
     vi.mocked(api.getUserVolumes).mockResolvedValue({ volumes: [SAMPLE_VOLUME] });
@@ -213,6 +257,9 @@ describe('UserVolumesView persistent error, stale refresh, and authoritative emp
     );
 
     expect(await screen.findByText('No COW snapshots created.')).toBeInTheDocument();
+    expect(screen.getByText('Not reported by this cluster')).toBeInTheDocument();
+    expect(screen.queryByText('Capacity')).not.toBeInTheDocument();
+    expect(screen.queryByText('Kubernetes PVC YAML')).not.toBeInTheDocument();
     expect(screen.queryByText('snap-1')).not.toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
@@ -313,6 +360,138 @@ describe('RegistryView image list and manifest detail error, stale, and empty st
     vi.mocked(api.getUserEndpoints).mockResolvedValue({});
     vi.mocked(api.listUserProjections).mockResolvedValue([]);
   });
+
+  function NavigableRegistry() {
+    const [repo, setRepo] = useState<string | null>('ml/app');
+    return (
+      <RegistryView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedRepo={repo}
+        onSelectRepo={setRepo}
+      />
+    );
+  }
+
+  it('retires the manifest selection when returning through the repository list or another repository', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getRegistry).mockImplementation(async (params) => {
+      if (!params?.repository) return { configured: true, items: ['ml/app', 'ml/other'] };
+      if (params.reference) return { configured: true, items: [], manifest: SAMPLE_MANIFEST };
+      return {
+        configured: true,
+        items: [params.repository === 'ml/app' ? SAMPLE_IMAGE : { ...SAMPLE_IMAGE, reference: 'v2.0' }],
+      };
+    });
+    wrap(<NavigableRegistry />);
+
+    await user.click(await screen.findByRole('button', { name: 'v1.0' }));
+    expect(await screen.findByText('sha256:layer1')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Registry' }));
+    await user.click(await screen.findByRole('button', { name: 'ml/app' }));
+    expect(await screen.findByRole('button', { name: 'v1.0' })).toBeInTheDocument();
+    expect(screen.queryByText('sha256:layer1')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'v1.0' }));
+    expect(await screen.findByText('sha256:layer1')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Registry' }));
+    await user.click(await screen.findByRole('button', { name: 'ml/other' }));
+    expect(await screen.findByRole('button', { name: 'v2.0' })).toBeInTheDocument();
+    expect(screen.queryByText('sha256:layer1')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Registry' }));
+    await user.click(await screen.findByRole('button', { name: 'ml/app' }));
+    expect(await screen.findByRole('button', { name: 'v1.0' })).toBeInTheDocument();
+    expect(screen.queryByText('sha256:layer1')).not.toBeInTheDocument();
+    expect(vi.mocked(api.getRegistry).mock.calls.filter(([params]) => params?.reference)).toHaveLength(2);
+  });
+
+  it('does not revive a manifest after a direct repository route switch and return', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getRegistry).mockImplementation(async (params) => {
+      if (!params?.repository) return { configured: true, items: ['ml/app', 'ml/other'] };
+      if (params.reference) return { configured: true, items: [], manifest: SAMPLE_MANIFEST };
+      return {
+        configured: true,
+        items: [params.repository === 'ml/app' ? SAMPLE_IMAGE : { ...SAMPLE_IMAGE, reference: 'v2.0' }],
+      };
+    });
+    const selectRepo = vi.fn();
+    const registry = (repo: string) => (
+      <TooltipProvider>
+        <NotificationProvider>
+          <RegistryView csrfToken="csrf-user" locale="en" selectedRepo={repo} onSelectRepo={selectRepo} />
+        </NotificationProvider>
+      </TooltipProvider>
+    );
+    const { rerender } = render(registry('ml/app'));
+
+    await user.click(await screen.findByRole('button', { name: 'v1.0' }));
+    expect(await screen.findByText('sha256:layer1')).toBeInTheDocument();
+    rerender(registry('ml/other'));
+    expect(await screen.findByRole('button', { name: 'v2.0' })).toBeInTheDocument();
+    expect(screen.queryByText('sha256:layer1')).not.toBeInTheDocument();
+    rerender(registry('ml/app'));
+    expect(await screen.findByRole('button', { name: 'v1.0' })).toBeInTheDocument();
+    expect(screen.queryByText('sha256:layer1')).not.toBeInTheDocument();
+    expect(vi.mocked(api.getRegistry).mock.calls.filter(([params]) => params?.reference)).toHaveLength(1);
+  });
+
+  it.each(['mode change', 'repository return', 'different repository'])(
+    'invalidates only the affected active repository after a pending delete and %s',
+    async (transition) => {
+      const user = userEvent.setup();
+      let resolveDelete!: () => void;
+      let deleted = false;
+      vi.mocked(api.registryCommand).mockReturnValueOnce(new Promise<void>((resolve) => { resolveDelete = resolve; }));
+      const otherImage = { ...SAMPLE_IMAGE, reference: 'v2.0' };
+      vi.mocked(api.getRegistry).mockImplementation(async (params) => {
+        if (!params?.repository) return { configured: true, items: ['ml/app', 'ml/other'] };
+        return {
+          configured: true,
+          can_delete: true,
+          items: params.repository === 'ml/app' ? (deleted ? [] : [SAMPLE_IMAGE]) : [otherImage],
+        };
+      });
+      wrap(<NavigableRegistry />);
+
+      await user.click(await screen.findByRole('button', { name: 'Delete v1.0' }));
+      const dialog = await screen.findByRole('alertdialog');
+      await user.click(within(dialog).getByRole('button', { name: 'Delete' }));
+      expect(api.registryCommand).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: 'delete', repository: 'ml/app', reference: 'v1.0' }),
+        'csrf-user',
+      );
+
+      if (transition === 'mode change') {
+        await user.click(screen.getByRole('tab', { name: 'Manifests' }));
+        expect(screen.getByRole('tab', { name: 'Manifests' })).toHaveAttribute('aria-selected', 'true');
+      } else {
+        await user.click(screen.getByRole('button', { name: 'Registry' }));
+        await user.click(await screen.findByRole('button', { name: transition === 'repository return' ? 'ml/app' : 'ml/other' }));
+      }
+
+      const activeRef = transition === 'different repository' ? 'v2.0' : 'v1.0';
+      expect(await screen.findByRole('button', { name: activeRef })).toBeInTheDocument();
+      const callsBeforeDelete = vi.mocked(api.getRegistry).mock.calls.length;
+      await act(async () => {
+        deleted = true;
+        resolveDelete();
+      });
+
+      if (transition === 'different repository') {
+        expect(screen.getByRole('button', { name: 'v2.0' })).toBeInTheDocument();
+        expect(api.getRegistry).toHaveBeenCalledTimes(callsBeforeDelete);
+      } else {
+        expect(await screen.findByText('No tags or manifests found.')).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'v1.0' })).not.toBeInTheDocument();
+        expect(api.getRegistry).toHaveBeenCalledTimes(callsBeforeDelete + 1);
+        expect(api.getRegistry).toHaveBeenLastCalledWith(
+          { repository: 'ml/app', manifests: transition === 'mode change' },
+          { csrf: 'csrf-user' },
+        );
+      }
+    },
+  );
 
   it('shows persistent inline error with retry on image load failure and stale notice on refresh failure', async () => {
     const user = userEvent.setup();
@@ -444,6 +623,35 @@ describe('RegistryView image list and manifest detail error, stale, and empty st
     // Retry clears stale notice
     await user.click(within(stale).getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+  });
+
+  it.each([
+    { configured: true, emptyTitle: 'No tags or manifests found.' },
+    { configured: false, emptyTitle: 'OCI Registry is not configured on this cluster.' },
+  ])('retains last-good empty manifest response on a refresh failure (configured=$configured)', async ({ configured, emptyTitle }) => {
+    const user = userEvent.setup();
+    let manifestCalls = 0;
+    vi.mocked(api.getRegistry).mockImplementation(async (params) => {
+      if (!params?.repository) return { configured: true, items: ['ml/app'] };
+      if (!params.reference) return { configured: true, items: [SAMPLE_IMAGE] };
+      manifestCalls += 1;
+      if (manifestCalls === 2) throw new api.ApiError(503);
+      return { configured, items: [] };
+    });
+    wrap(<NavigableRegistry />);
+
+    await user.click(await screen.findByRole('button', { name: 'v1.0' }));
+    expect(await screen.findByText(emptyTitle)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    const stale = await screen.findByRole('status');
+    expect(stale).toHaveTextContent('Image Manifest could not be refreshed.');
+    expect(screen.getByText(emptyTitle)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await user.click(within(stale).getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
+    expect(screen.getByText(emptyTitle)).toBeInTheDocument();
+    expect(manifestCalls).toBe(3);
   });
 });
 

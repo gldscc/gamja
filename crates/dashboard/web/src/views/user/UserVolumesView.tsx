@@ -58,11 +58,6 @@ export function UserVolumesView({
     }
   }, [volumesResource.data]);
 
-  const activeVolume = React.useMemo(
-    () => (volumesResource.data ?? []).find((v) => v.id === selectedVolumeId) ?? null,
-    [volumesResource.data, selectedVolumeId],
-  );
-
   async function handleCreateSnapshot(name: string): Promise<boolean> {
     if (!selectedVolumeId || !name || busy) return false;
     setBusy(true);
@@ -107,18 +102,9 @@ export function UserVolumesView({
   }
 
   if (selectedVolumeId) {
-    const vol: UserVolume = activeVolume ?? {
-      id: selectedVolumeId,
-      capacity_bytes: 0,
-      tier: 'nvme',
-      mount_state: 'unknown',
-      storage_class: 'gamja-block',
-      pvc_name: selectedVolumeId,
-      namespace: 'default',
-    };
     return (
       <VolumeDetailView
-        volume={vol}
+        volumeId={selectedVolumeId}
         volumesResource={volumesResource}
         locale={locale}
         snapshots={snapshotsResource}

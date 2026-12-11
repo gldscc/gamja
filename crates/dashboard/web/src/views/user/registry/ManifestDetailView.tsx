@@ -2,7 +2,7 @@ import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { ArrowLeft, RefreshCw, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { EmptyState, ErrorState, SkeletonLines, StaleNotice } from '@/components/shared/state';
+import { EmptyState, ResourceView, SkeletonLines } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -92,132 +92,110 @@ export function ManifestDetailView({
     </div>
   );
 
-  if (!m) {
-    if (manifestResource.status === 'error' && manifestResource.error) {
+  function renderManifest() {
+    if (!m) {
       return (
-        <div className="space-y-4">
-          {header}
-          <ErrorState
-            error={manifestResource.error}
-            subject={subject}
-            onRetry={retry}
-            retrying={manifestResource.refreshing}
-          />
-        </div>
-      );
-    }
-    if (manifestResource.status === 'loading' || data === undefined || data === null) {
-      return (
-        <div className="space-y-4">
-          {header}
-          <SkeletonLines lines={5} />
-        </div>
-      );
-    }
-    return (
-      <div className="space-y-4">
-        {header}
         <EmptyState
           title={
-            data.configured === false
+            data?.configured === false
               ? t('empty.registry_unconfigured', undefined, locale)
               : t('empty.images', undefined, locale)
           }
         />
-      </div>
+      );
+    }
+
+    const pagedLayers = paginateSlice(m.layers, layerPage, layerPageSize);
+    return (
+      <>
+        <Card>
+          <CardHeader>
+            <CardTitle>{subject}</CardTitle>
+          </CardHeader>
+          <CardContent className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+            <div>
+              <div className="text-muted">{t('registry.digest', undefined, locale)}</div>
+              <div className="mt-0.5 break-all font-code text-ink">{m.image.digest}</div>
+            </div>
+            <div>
+              <div className="text-muted">{t('registry.media_type', undefined, locale)}</div>
+              <div className="mt-0.5 font-code text-ink">{m.image.media_type}</div>
+            </div>
+            <div>
+              <div className="text-muted">{t('registry.image_manifest_size', undefined, locale)}</div>
+              <div className="mt-0.5 tabular-nums text-ink">
+                {m.image_bytes != null ? byteText(m.image_bytes) : '-'} / {byteText(m.image.manifest_bytes)}
+              </div>
+            </div>
+            <div>
+              <div className="text-muted">{t('user.col_created', undefined, locale)}</div>
+              <div className="mt-0.5 tabular-nums text-ink">{m.created || '-'}</div>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="overflow-hidden">
+          <CardHeader>
+            <CardTitle>{t('registry.layers_count', { count: m.layers.length }, locale)}</CardTitle>
+          </CardHeader>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>{t('registry.digest', undefined, locale)}</TableHead>
+                <TableHead>{t('user.col_size', undefined, locale)}</TableHead>
+                <TableHead>{t('registry.media_type', undefined, locale)}</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {pagedLayers.rows.length === 0 ? (
+                <TableEmptyRow colSpan={3} message={t('empty.layers', undefined, locale)} />
+              ) : (
+                pagedLayers.rows.map((layer) => (
+                  <TableRow key={layer.digest}>
+                    <TableCell className="font-code text-xs">{layer.digest}</TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      {byteText(layer.size)}
+                    </TableCell>
+                    <TableCell className="font-code text-xs text-muted">
+                      {layer.media_type}
+                    </TableCell>
+                  </TableRow>
+                ))
+              )}
+            </TableBody>
+          </Table>
+          <PaginationBar
+            total={m.layers.length}
+            page={pagedLayers.window.page}
+            pageSize={layerPageSize}
+            onPageChange={setLayerPage}
+            onPageSizeChange={setLayerPageSize}
+            ariaLabel={t('registry.layers_pagination', undefined, locale)}
+          />
+        </Card>
+
+        <DeleteReferenceDialog
+          selectedRepo={selectedRepo}
+          deleteTarget={deleteTarget}
+          separator="@"
+          locale={locale}
+          onClose={() => onSetDeleteTarget(null)}
+          onConfirm={onDeleteImage}
+        />
+      </>
     );
   }
-
-  const pagedLayers = paginateSlice(m.layers, layerPage, layerPageSize);
 
   return (
     <div className="space-y-4">
       {header}
-
-      {manifestResource.status === 'error' && manifestResource.error && (
-        <StaleNotice
-          error={manifestResource.error}
-          subject={subject}
-          updatedAt={manifestResource.updatedAt}
-          onRetry={retry}
-          retrying={manifestResource.refreshing}
-        />
-      )}
-
-      <Card>
-        <CardHeader>
-          <CardTitle>{subject}</CardTitle>
-        </CardHeader>
-        <CardContent className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-          <div>
-            <div className="text-muted">{t('registry.digest', undefined, locale)}</div>
-            <div className="mt-0.5 break-all font-code text-ink">{m.image.digest}</div>
-          </div>
-          <div>
-            <div className="text-muted">{t('registry.media_type', undefined, locale)}</div>
-            <div className="mt-0.5 font-code text-ink">{m.image.media_type}</div>
-          </div>
-          <div>
-            <div className="text-muted">{t('registry.image_manifest_size', undefined, locale)}</div>
-            <div className="mt-0.5 tabular-nums text-ink">
-              {m.image_bytes != null ? byteText(m.image_bytes) : '-'} / {byteText(m.image.manifest_bytes)}
-            </div>
-          </div>
-          <div>
-            <div className="text-muted">{t('user.col_created', undefined, locale)}</div>
-            <div className="mt-0.5 tabular-nums text-ink">{m.created || '-'}</div>
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card className="overflow-hidden">
-        <CardHeader>
-          <CardTitle>{t('registry.layers_count', { count: m.layers.length }, locale)}</CardTitle>
-        </CardHeader>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>{t('registry.digest', undefined, locale)}</TableHead>
-              <TableHead>{t('user.col_size', undefined, locale)}</TableHead>
-              <TableHead>{t('registry.media_type', undefined, locale)}</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {pagedLayers.rows.length === 0 ? (
-              <TableEmptyRow colSpan={3} message={t('empty.layers', undefined, locale)} />
-            ) : (
-              pagedLayers.rows.map((layer) => (
-                <TableRow key={layer.digest}>
-                  <TableCell className="font-code text-xs">{layer.digest}</TableCell>
-                  <TableCell className="text-xs tabular-nums">
-                    {byteText(layer.size)}
-                  </TableCell>
-                  <TableCell className="font-code text-xs text-muted">
-                    {layer.media_type}
-                  </TableCell>
-                </TableRow>
-              ))
-            )}
-          </TableBody>
-        </Table>
-        <PaginationBar
-          total={m.layers.length}
-          page={pagedLayers.window.page}
-          pageSize={layerPageSize}
-          onPageChange={setLayerPage}
-          onPageSizeChange={setLayerPageSize}
-          ariaLabel={t('registry.layers_pagination', undefined, locale)}
-        />
-      </Card>
-
-      <DeleteReferenceDialog
-        selectedRepo={selectedRepo}
-        deleteTarget={deleteTarget}
-        separator="@"
-        locale={locale}
-        onClose={() => onSetDeleteTarget(null)}
-        onConfirm={onDeleteImage}
-      />
+      <ResourceView
+        resource={manifestResource}
+        subject={subject}
+        loading={<SkeletonLines lines={5} />}
+      >
+        {renderManifest}
+      </ResourceView>
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { ArrowLeft, Camera, Plus, RefreshCw, RotateCcw } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { StaleNotice, TableStateRow } from '@/components/shared/state';
+import { EmptyState, ResourceView, StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -21,7 +21,7 @@ import { VolumeK8sYamlCards } from './VolumeK8sYamlCards';
 import { VolumeSnapshotDialogs } from './VolumeSnapshotDialogs';
 
 export interface VolumeDetailViewProps {
-  volume: UserVolume;
+  volumeId: string;
   volumesResource: Resource<UserVolume[]>;
   locale: Locale;
   snapshots: Resource<VolumeSnapshot[] | null>;
@@ -32,7 +32,7 @@ export interface VolumeDetailViewProps {
 }
 
 export function VolumeDetailView({
-  volume,
+  volumeId,
   volumesResource,
   locale,
   snapshots,
@@ -47,15 +47,19 @@ export function VolumeDetailView({
   const [snapName, setSnapName] = React.useState('');
   const [restoreTarget, setRestoreTarget] = React.useState<VolumeSnapshot | null>(null);
 
+  const volume = React.useMemo(
+    () => volumesResource.data?.find((v) => v.id === volumeId),
+    [volumesResource.data, volumeId],
+  );
   const hasSnapshots = Array.isArray(snapshots.data);
   const snapshotList: VolumeSnapshot[] = Array.isArray(snapshots.data) ? snapshots.data : [];
 
   React.useEffect(() => {
     setSnapPage(1);
-  }, [volume.id, snapshots.data]);
+  }, [volumeId, snapshots.data]);
 
   const pagedSnaps = paginateSlice(snapshotList, snapPage, snapPageSize);
-  const pvcName = volume.pvc_name || volume.id;
+  const pvcName = volume?.pvc_name || volumeId;
   const snapshotsSubject = t('user.snapshots', undefined, locale);
 
   async function handleCreateSubmit(e: React.FormEvent) {
@@ -112,50 +116,51 @@ export function VolumeDetailView({
         </div>
       </div>
 
-      {volumesResource.error && (
-        <StaleNotice
-          error={volumesResource.error}
-          subject={t('user.volumes', undefined, locale)}
-          updatedAt={volumesResource.updatedAt}
-          onRetry={() => void volumesResource.reload()}
-          retrying={volumesResource.refreshing}
-        />
-      )}
-
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <Card>
-          <CardContent className="p-3.5">
-            <div className="text-2xs font-medium text-muted">{t('volumes.capacity', undefined, locale)}</div>
-            <div className="mt-1 text-base font-semibold tabular-nums">
-              {byteText(volume.capacity_bytes)}
+      <ResourceView
+        resource={volumesResource}
+        subject={t('user.volumes', undefined, locale)}
+      >
+        {() =>
+          volume ? (
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <Card>
+                <CardContent className="p-3.5">
+                  <div className="text-2xs font-medium text-muted">{t('volumes.capacity', undefined, locale)}</div>
+                  <div className="mt-1 text-base font-semibold tabular-nums">
+                    {byteText(volume.capacity_bytes)}
+                  </div>
+                </CardContent>
+              </Card>
+              <Card>
+                <CardContent className="p-3.5">
+                  <div className="text-2xs font-medium text-muted">{t('volumes.tier', undefined, locale)}</div>
+                  <div className="mt-1 font-code text-base font-semibold uppercase">
+                    {volume.tier || '-'}
+                  </div>
+                </CardContent>
+              </Card>
+              <Card>
+                <CardContent className="p-3.5">
+                  <div className="text-2xs font-medium text-muted">{t('volumes.mount_state', undefined, locale)}</div>
+                  <div className="mt-1">
+                    <StatusLabel state={(volume.mount_state ?? '').toLowerCase()} label={volume.mount_state || '-'} />
+                  </div>
+                </CardContent>
+              </Card>
+              <Card>
+                <CardContent className="p-3.5">
+                  <div className="text-2xs font-medium text-muted">{t('volumes.attached_node', undefined, locale)}</div>
+                  <div className="mt-1 truncate font-code text-xs font-medium">
+                    {volume.attached_node || '-'}
+                  </div>
+                </CardContent>
+              </Card>
             </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-3.5">
-            <div className="text-2xs font-medium text-muted">{t('volumes.tier', undefined, locale)}</div>
-            <div className="mt-1 font-code text-base font-semibold uppercase">
-              {volume.tier || '-'}
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-3.5">
-            <div className="text-2xs font-medium text-muted">{t('volumes.mount_state', undefined, locale)}</div>
-            <div className="mt-1">
-              <StatusLabel state={(volume.mount_state ?? '').toLowerCase()} label={volume.mount_state || '-'} />
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent className="p-3.5">
-            <div className="text-2xs font-medium text-muted">{t('volumes.attached_node', undefined, locale)}</div>
-            <div className="mt-1 truncate font-code text-xs font-medium">
-              {volume.attached_node || '-'}
-            </div>
-          </CardContent>
-        </Card>
-      </div>
+          ) : (
+            <EmptyState title={t('state.not_reported', undefined, locale)} />
+          )
+        }
+      </ResourceView>
 
       {hasSnapshots && snapshots.error && (
         <StaleNotice
@@ -233,10 +238,10 @@ export function VolumeDetailView({
         />
       </Card>
 
-      <VolumeK8sYamlCards volume={volume} />
+      {volume && <VolumeK8sYamlCards volume={volume} />}
 
       <VolumeSnapshotDialogs
-        volumeId={volume.id}
+        volumeId={volumeId}
         locale={locale}
         createOpen={createSnapOpen}
         snapName={snapName}
