@@ -122,29 +122,32 @@ async fn run_engine_chunk(conn: &mut ConnState, class: PlaneClass) -> SessionAct
     let engine = Arc::clone(&conn.server.engine);
     let plane = Arc::clone(&conn.server.plane);
     let mut session = conn.session.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let mut replies = Vec::new();
-        let mut reply_bytes = 0usize;
-        let mut cmds = batch.into_iter();
-        let mut initial_permit = Some(first_permit);
-        for cmd in cmds.by_ref() {
-            let permit = match initial_permit.take() {
-                Some(p) => Ok(p),
-                None => plane.try_acquire_post_auth(class),
-            };
-            let reply = match permit {
-                Ok(_permit) => engine.execute(&mut session, &cmd),
-                Err(rej) => resp_rejection_value(rej),
-            };
-            reply_bytes = reply_bytes.saturating_add(encoded_len(&reply, version));
-            replies.push(reply);
-            if reply_bytes >= budget {
-                break;
+    let res = conn
+        .server
+        .executors
+        .run(class, move || {
+            let mut replies = Vec::new();
+            let mut reply_bytes = 0usize;
+            let mut cmds = batch.into_iter();
+            let mut initial_permit = Some(first_permit);
+            for cmd in cmds.by_ref() {
+                let permit = match initial_permit.take() {
+                    Some(p) => Ok(p),
+                    None => plane.try_acquire_post_auth(class),
+                };
+                let reply = match permit {
+                    Ok(_permit) => engine.execute(&mut session, &cmd),
+                    Err(rej) => resp_rejection_value(rej),
+                };
+                reply_bytes = reply_bytes.saturating_add(encoded_len(&reply, version));
+                replies.push(reply);
+                if reply_bytes >= budget {
+                    break;
+                }
             }
-        }
-        (session, replies, cmds.collect::<Vec<_>>())
-    })
-    .await;
+            (session, replies, cmds.collect::<Vec<_>>())
+        })
+        .await;
 
     let Ok((session, replies, rest)) = res else {
         conn.push_frame(&RespValue::error("ERR command worker failed"));

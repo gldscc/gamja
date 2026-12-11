@@ -4,6 +4,7 @@ use crate::{
     auth::{KvAuthVerifier, KvAuthVerifierConfig},
     config::{KvGatewayConfig, KvTlsMode},
     control_api::{ControlApiApp, ControlApiConfig, serve_control_api},
+    executor::PlaneExecutors,
     resp_server::{PreAuthMemoryBudget, RespServer, RespServerLimits, serve_resp},
     tls::resolve_tls_acceptor,
 };
@@ -48,6 +49,7 @@ pub struct KvGatewayNode {
     pubsub: Arc<PubSubBroker>,
     preauth_budget: Arc<PreAuthMemoryBudget>,
     plane: Arc<PlaneIsolation>,
+    executors: Arc<PlaneExecutors>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -130,6 +132,7 @@ impl KvGatewayNode {
         ));
 
         let plane = PlaneIsolation::new(config.effective_plane_isolation())?;
+        let executors = PlaneExecutors::new(config.max_blocking_workers)?;
         let limits = RespServerLimits::new(
             config.preauth_memory_budget_bytes,
             config.max_pipeline_commands,
@@ -146,6 +149,7 @@ impl KvGatewayNode {
             tls_acceptor,
             limits,
             Arc::clone(&plane),
+            Arc::clone(&executors),
         );
 
         let listener = TcpListener::bind(config.bind).await?;
@@ -158,6 +162,7 @@ impl KvGatewayNode {
             Arc::clone(&authority),
             Arc::clone(&sync_tracker),
             Arc::clone(&plane),
+            Arc::clone(&executors),
             ControlApiConfig {
                 region: config.region.clone(),
                 role_claim: config.authz.role_claim.clone(),
@@ -183,6 +188,7 @@ impl KvGatewayNode {
         )?;
         let listener_stop = stop.clone();
         let listener_ready = ready.clone();
+        let listener_plane = Arc::clone(&plane);
         let task = tokio::spawn(async move {
             let resp_fut = serve_resp(listener, resp_server, max_conns, drain, stopping.clone());
             let api_fut = serve_control_api(
@@ -197,6 +203,7 @@ impl KvGatewayNode {
             supervise_listeners(
                 resp_fut,
                 api_fut,
+                listener_plane,
                 listener_stop,
                 listener_ready,
                 started_tx,
@@ -242,6 +249,7 @@ impl KvGatewayNode {
             pubsub,
             preauth_budget,
             plane,
+            executors,
             authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -274,6 +282,11 @@ impl KvGatewayNode {
         &self.plane
     }
 
+    /// Dedicated per-plane bounded blocking executors (`Control` and `Data`).
+    pub fn executors(&self) -> &Arc<PlaneExecutors> {
+        &self.executors
+    }
+
     pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
         self.authority.as_ref()
     }
@@ -287,12 +300,12 @@ impl KvGatewayNode {
         )
     }
 
-    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener & Pub/Sub pollers,
-    /// drain all isolation planes, quiesce `Authority`, and stop probes.
+    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listeners and drain all isolation
+    /// planes concurrently within the shared shutdown budget, stop Pub/Sub pollers,
+    /// quiesce `Authority`, and stop probes.
     pub async fn shutdown(mut self) -> Result<()> {
         let auth = self.authority.take();
         let pubsub = Arc::clone(&self.pubsub);
-        let plane = Arc::clone(&self.plane);
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -305,11 +318,6 @@ impl KvGatewayNode {
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {
-                let _ = tokio::time::timeout(
-                    remaining_drain(deadline).max(Duration::from_millis(50)),
-                    plane.drain(),
-                )
-                .await;
                 pubsub.shutdown().await;
                 if let Some(auth) = auth {
                     auth.quiesce(remaining_drain(deadline)).await?;
@@ -339,9 +347,16 @@ impl Drop for ListenerExit {
     }
 }
 
+enum FirstDone {
+    Resp,
+    Api,
+    Stop,
+}
+
 async fn supervise_listeners(
     resp: impl Future<Output = Result<()>>,
     api: impl Future<Output = Result<()>>,
+    plane: Arc<PlaneIsolation>,
     stop: watch::Sender<bool>,
     ready: Arc<AtomicBool>,
     started: oneshot::Sender<Result<()>>,
@@ -359,32 +374,46 @@ async fn supervise_listeners(
     // their accept loops first yield.
     let early_exit = tokio::select! {
         biased;
-        result = &mut resp => Some((true, result)),
-        result = &mut api => Some((false, result)),
+        result = &mut resp => Some((FirstDone::Resp, result)),
+        result = &mut api => Some((FirstDone::Api, result)),
         () = immediately_ready(()) => None,
     };
-    let (resp_first, first_result) = if let Some((resp_first, result)) = early_exit {
+    let (first_done, first_result) = if let Some((first_done, result)) = early_exit {
         let error = result
             .err()
             .unwrap_or_else(|| Error::backend_message("KVStore listener exited during startup"));
         let _ = started.send(Err(error.duplicate()));
-        (resp_first, Err(error))
+        (first_done, Err(error))
     } else {
         lifecycle.ready.store(true, Ordering::Release);
         let _ = started.send(Ok(()));
+        let mut stop_rx = lifecycle.stop.subscribe();
         tokio::select! {
-            result = &mut resp => (true, result),
-            result = &mut api => (false, result),
+            result = &mut resp => (FirstDone::Resp, result),
+            result = &mut api => (FirstDone::Api, result),
+            _ = stop_rx.wait_for(|&stopped| stopped) => (FirstDone::Stop, Ok(())),
         }
     };
 
     let unexpected = !*lifecycle.stop.borrow();
     lifecycle.ready.store(false, Ordering::Release);
     lifecycle.stop.send_replace(true);
-    // Both listeners implement bounded graceful connection draining using the
-    // same watch channel. Await only the surviving listener.
-    let sibling_result = if resp_first { api.await } else { resp.await };
-    first_result.and(sibling_result)?;
+    // Coordinate listener drain and plane permit drain concurrently within the
+    // single shared shutdown budget enforced by `drain_async_gateway`.
+    match first_done {
+        FirstDone::Stop => {
+            let (resp_result, api_result, ()) = tokio::join!(resp, api, plane.drain());
+            resp_result.and(api_result)?;
+        }
+        FirstDone::Resp => {
+            let (api_result, ()) = tokio::join!(api, plane.drain());
+            first_result.and(api_result)?;
+        }
+        FirstDone::Api => {
+            let (resp_result, ()) = tokio::join!(resp, plane.drain());
+            first_result.and(resp_result)?;
+        }
+    }
     if unexpected {
         return Err(Error::backend_message(
             "KVStore listener exited unexpectedly",
@@ -452,6 +481,7 @@ mod tests {
         let ready = Arc::new(AtomicBool::new(false));
         let (started_tx, started) = oneshot::channel();
         let (exited_tx, exited) = oneshot::channel();
+        let plane = PlaneIsolation::new(gateway_kit::PlaneIsolationLimits::default()).unwrap();
         let result = supervise_listeners(
             async move {
                 stopping.changed().await.map_err(Error::backend)?;
@@ -459,6 +489,7 @@ mod tests {
                 Ok(())
             },
             async { Err(Error::InvalidArgument("injected API startup error".into())) },
+            plane,
             stop.clone(),
             ready.clone(),
             started_tx,
@@ -481,6 +512,7 @@ mod tests {
             let (started_tx, started) = oneshot::channel();
             let (exited_tx, exited) = oneshot::channel();
             let (fail_tx, fail_rx) = oneshot::channel();
+            let plane = PlaneIsolation::new(gateway_kit::PlaneIsolationLimits::default()).unwrap();
             let failure = async move {
                 let _ = fail_rx.await;
                 if clean_exit {
@@ -499,6 +531,7 @@ mod tests {
                 tokio::spawn(supervise_listeners(
                     failure,
                     sibling,
+                    Arc::clone(&plane),
                     stop.clone(),
                     ready.clone(),
                     started_tx,
@@ -508,6 +541,7 @@ mod tests {
                 tokio::spawn(supervise_listeners(
                     sibling,
                     failure,
+                    Arc::clone(&plane),
                     stop.clone(),
                     ready.clone(),
                     started_tx,
@@ -523,6 +557,7 @@ mod tests {
             ));
             assert!(!ready.load(Ordering::Acquire));
             assert!(*stop.borrow());
+            assert!(plane.is_draining());
             assert!(matches!(task.await, Ok(Err(_))));
         }
     }

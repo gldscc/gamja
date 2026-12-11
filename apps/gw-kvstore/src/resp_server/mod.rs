@@ -10,6 +10,7 @@ pub use preauth::{PREAUTH_MAX_REQUEST_BYTES, PREAUTH_MIN_CONN_CHARGE};
 
 use crate::{
     auth::KvAuthVerifier,
+    executor::PlaneExecutors,
     tls::{RespTlsAcceptor, verified_edge_peer},
 };
 use gateway_kit::plane::PlaneIsolation;
@@ -171,10 +172,12 @@ pub struct RespServer {
     pub(crate) tls: RespTlsAcceptor,
     pub(crate) limits: RespServerLimits,
     pub(crate) plane: Arc<PlaneIsolation>,
+    pub(crate) executors: Arc<PlaneExecutors>,
     next_client_id: AtomicU64,
 }
 
 impl RespServer {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Arc<KvEngine>,
         pubsub: Arc<PubSubBroker>,
@@ -183,6 +186,7 @@ impl RespServer {
         tls: RespTlsAcceptor,
         limits: RespServerLimits,
         plane: Arc<PlaneIsolation>,
+        executors: Arc<PlaneExecutors>,
     ) -> Arc<Self> {
         Arc::new(Self {
             engine,
@@ -192,6 +196,7 @@ impl RespServer {
             tls,
             limits,
             plane,
+            executors,
             next_client_id: AtomicU64::new(1),
         })
     }
@@ -263,10 +268,17 @@ pub async fn serve_resp(
         }
     }
 
-    let _ = tokio::time::timeout(drain_timeout, async {
+    if tokio::time::timeout(drain_timeout, async {
         while conns.join_next().await.is_some() {}
     })
-    .await;
+    .await
+    .is_err()
+    {
+        drop(conns);
+        return Err(Error::ResourceExhausted(
+            "RESP listener exceeded drain deadline".into(),
+        ));
+    }
     Ok(())
 }
 

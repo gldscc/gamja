@@ -12,7 +12,7 @@ use common::{
     mint_akia_key_in_ns,
 };
 use gateway_kit::{
-    PlaneBudgetLimits, PlaneClass, PlaneIsolationLimits,
+    PlaneBudgetLimitsWire, PlaneClass, PlaneIsolationLimitsWire,
     http::{
         ClusterTlsReloader, ClusterTlsSlot,
         test_support::{SignedCall, attach_edge_request_id, h2_send, signed_h2_request},
@@ -26,7 +26,8 @@ use model::time::now_secs;
 use serde_json::{Value, json};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Barrier},
+    time::Duration,
 };
 use tokio::net::TcpStream;
 
@@ -101,23 +102,23 @@ fn assert_resp_throttled(val: &RespValue, expected_retry_secs: u64) {
 
 #[tokio::test]
 async fn cp_dp_preauth_isolation_metrics_and_drain() {
-    let limits = PlaneIsolationLimits {
-        preauth: PlaneBudgetLimits {
-            max_concurrent: 2,
-            rate_limit_rps: 0,
-            burst: 0,
-        },
-        control: PlaneBudgetLimits {
-            max_concurrent: 2,
-            rate_limit_rps: 0,
-            burst: 0,
-        },
-        data: PlaneBudgetLimits {
-            max_concurrent: 2,
-            rate_limit_rps: 0,
-            burst: 0,
-        },
-        concurrency_retry_after_secs: 2,
+    let limits = PlaneIsolationLimitsWire {
+        preauth: Some(PlaneBudgetLimitsWire {
+            max_concurrent: Some(2),
+            rate_limit_rps: Some(0),
+            burst: Some(0),
+        }),
+        control: Some(PlaneBudgetLimitsWire {
+            max_concurrent: Some(2),
+            rate_limit_rps: Some(0),
+            burst: Some(0),
+        }),
+        data: Some(PlaneBudgetLimitsWire {
+            max_concurrent: Some(2),
+            rate_limit_rps: Some(0),
+            burst: Some(0),
+        }),
+        concurrency_retry_after_secs: Some(2),
     };
 
     let stack = LiveKvStoreStack::start_with(|cfg| {
@@ -636,4 +637,354 @@ async fn live_cp_revocation_rejects_mutations_immediately_without_sync() {
     );
 
     stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn blocking_worker_isolation_between_control_and_data_planes() {
+    let stack = LiveKvStoreStack::start_with(|cfg| {
+        cfg.max_blocking_workers = 4;
+    })
+    .await;
+
+    let api_addr = stack.pod_a.api_addr();
+    let edge = edge_reloader(&stack);
+    let policy = r#"{
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow",
+            "Action": ["kvstore:*", "elasticache:*"],
+            "Resource": ["*"]
+        }]
+    }"#;
+    let (ak, sk) = mint_akia_key_in_ns(&stack.id_authority, "wrk", "wrk-user", policy).await;
+    stack.sync_all_pods_authz();
+
+    let host = format!("127.0.0.1:{}", stack.pod_a.resp_addr().port());
+    let token = generate_kvstore_auth_token(&PresignTokenParams {
+        host_port: &host,
+        region: "us-east-1",
+        service: "kvstore",
+        user: "u",
+        access_key: &ak,
+        secret_key: &sk,
+        session_token: None,
+        epoch_secs: now_secs(),
+        expires_secs: 600,
+    });
+    let mut resp_client = stack.connect_pod_a_tls().await;
+    assert_eq!(
+        resp_client.cmd(&["AUTH", "u", &token]).await,
+        RespValue::ok()
+    );
+
+    let executors = Arc::clone(stack.pod_a.executors());
+    assert_eq!(executors.control_workers(), 1);
+    assert_eq!(executors.data_workers(), 3);
+
+    // -------------------------------------------------------------------------
+    // Direction 1: Real blocking work occupies EVERY Data worker (+ queued job);
+    // HTTP Control (:8088) and RESP Control (:6379) still succeed immediately.
+    // -------------------------------------------------------------------------
+    {
+        let dp_entered = Arc::new(Barrier::new(executors.data_workers() + 1));
+        let dp_release = Arc::new(Barrier::new(executors.data_workers() + 1));
+        let mut dp_handles = Vec::new();
+        for _ in 0..executors.data_workers() {
+            let ex = Arc::clone(&executors);
+            let entered = Arc::clone(&dp_entered);
+            let release = Arc::clone(&dp_release);
+            dp_handles.push(tokio::spawn(async move {
+                ex.run(PlaneClass::Data, move || {
+                    entered.wait();
+                    release.wait();
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        tokio::task::spawn_blocking({
+            let entered = Arc::clone(&dp_entered);
+            move || entered.wait()
+        })
+        .await
+        .unwrap();
+
+        // Queue extra Data work behind the saturated Data workers.
+        let dp_queued = tokio::spawn({
+            let ex = Arc::clone(&executors);
+            async move { ex.run(PlaneClass::Data, || "queued-dp").await.unwrap() }
+        });
+
+        // :8088 HTTP Control request succeeds promptly while Data workers are 100% blocked.
+        let create_body = json!({ "cluster_id": "wrk-c1" }).to_string();
+        let create_resp = tokio::time::timeout(
+            Duration::from_secs(3),
+            send_signed_h2(
+                &edge,
+                api_addr,
+                &ak,
+                &sk,
+                &SignedCall {
+                    method: Method::POST,
+                    path: "/v1/kvstore/clusters",
+                    service: "kvstore",
+                    region: "us-east-1",
+                    headers: &[("content-type", "application/json")],
+                    body: create_body.as_bytes(),
+                },
+            ),
+        )
+        .await
+        .expect("HTTP Control must not block behind saturated Data workers");
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+
+        // :6379 RESP Control commands succeed promptly while Data workers are 100% blocked.
+        let select_reply =
+            tokio::time::timeout(Duration::from_secs(3), resp_client.cmd(&["SELECT", "1"]))
+                .await
+                .expect("RESP Control SELECT must not block behind saturated Data workers");
+        assert_eq!(select_reply, RespValue::ok());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), resp_client.cmd(&["SELECT", "0"]))
+                .await
+                .unwrap(),
+            RespValue::ok()
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), resp_client.cmd(&["CLIENT", "INFO"]))
+                .await
+                .unwrap(),
+            RespValue::BulkString(_)
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), resp_client.cmd(&["CLIENT", "ID"]))
+                .await
+                .unwrap(),
+            RespValue::Integer(_)
+        ));
+
+        // Release Data workers and verify queued Data work and live Data commands complete.
+        tokio::task::spawn_blocking({
+            let release = Arc::clone(&dp_release);
+            move || release.wait()
+        })
+        .await
+        .unwrap();
+        for h in dp_handles {
+            h.await.unwrap();
+        }
+        assert_eq!(dp_queued.await.unwrap(), "queued-dp");
+    }
+
+    // -------------------------------------------------------------------------
+    // Direction 2: Real blocking work occupies EVERY Control worker (+ queued job);
+    // RESP Data (:6379 SET/GET/DEL) still succeeds immediately.
+    // -------------------------------------------------------------------------
+    {
+        let cp_entered = Arc::new(Barrier::new(executors.control_workers() + 1));
+        let cp_release = Arc::new(Barrier::new(executors.control_workers() + 1));
+        let mut cp_handles = Vec::new();
+        for _ in 0..executors.control_workers() {
+            let ex = Arc::clone(&executors);
+            let entered = Arc::clone(&cp_entered);
+            let release = Arc::clone(&cp_release);
+            cp_handles.push(tokio::spawn(async move {
+                ex.run(PlaneClass::Control, move || {
+                    entered.wait();
+                    release.wait();
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        tokio::task::spawn_blocking({
+            let entered = Arc::clone(&cp_entered);
+            move || entered.wait()
+        })
+        .await
+        .unwrap();
+
+        let cp_queued = tokio::spawn({
+            let ex = Arc::clone(&executors);
+            async move { ex.run(PlaneClass::Control, || "queued-cp").await.unwrap() }
+        });
+
+        // :6379 RESP Data commands succeed promptly while Control workers are 100% blocked.
+        let set_reply = tokio::time::timeout(
+            Duration::from_secs(3),
+            resp_client.cmd(&["SET", "wrk-k", "wrk-v"]),
+        )
+        .await
+        .expect("RESP Data SET must not block behind saturated Control workers");
+        assert_eq!(set_reply, RespValue::ok());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), resp_client.cmd(&["GET", "wrk-k"]))
+                .await
+                .unwrap(),
+            RespValue::bulk("wrk-v")
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), resp_client.cmd(&["DEL", "wrk-k"]))
+                .await
+                .unwrap(),
+            RespValue::integer(1)
+        );
+
+        tokio::task::spawn_blocking({
+            let release = Arc::clone(&cp_release);
+            move || release.wait()
+        })
+        .await
+        .unwrap();
+        for h in cp_handles {
+            h.await.unwrap();
+        }
+        assert_eq!(cp_queued.await.unwrap(), "queued-cp");
+    }
+
+    assert_eq!(resp_client.cmd(&["QUIT"]).await, RespValue::ok());
+    drop(resp_client);
+    stack.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_inflight_blocking_work_and_reports_drain_timeout() {
+    // Part A: In-flight blocking Control work whose awaiting future was dropped completes
+    // within the shared drain budget -> shutdown waits for actual completion and returns Ok.
+    {
+        let stack = LiveKvStoreStack::start_with(|cfg| {
+            cfg.drain_timeout_seconds = 5;
+        })
+        .await;
+        let plane = Arc::clone(stack.pod_a.plane());
+        let executors = Arc::clone(stack.pod_a.executors());
+        let permit = plane.try_acquire_post_auth(PlaneClass::Control).unwrap();
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let work_handle = tokio::spawn({
+            let ex = Arc::clone(&executors);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                let _ = ex
+                    .run_with_permit(PlaneClass::Control, permit, move || {
+                        entered.wait();
+                        release.wait();
+                    })
+                    .await;
+            }
+        });
+        tokio::task::spawn_blocking({
+            let entered = Arc::clone(&entered);
+            move || entered.wait()
+        })
+        .await
+        .unwrap();
+
+        // Simulate a cancelled/dropped HTTP request future while the blocking closure still runs.
+        work_handle.abort();
+        let _ = work_handle.await;
+        assert_eq!(
+            plane.snapshot().control.inflight,
+            1,
+            "dropping request future must not release Control permit while blocking work runs"
+        );
+
+        let shutdown_handle = tokio::spawn(stack.pod_a.shutdown());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            plane.is_draining(),
+            "shutdown must immediately seal PlaneIsolation"
+        );
+        assert!(
+            !shutdown_handle.is_finished(),
+            "shutdown must wait for in-flight blocking work to release its permit"
+        );
+
+        tokio::task::spawn_blocking({
+            let release = Arc::clone(&release);
+            move || release.wait()
+        })
+        .await
+        .unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(3), shutdown_handle)
+            .await
+            .expect("shutdown must finish promptly once in-flight work completes")
+            .unwrap();
+        assert!(
+            res.is_ok(),
+            "clean drain within budget must return Ok: {res:?}"
+        );
+        assert_eq!(plane.snapshot().control.inflight, 0);
+
+        stack
+            .id_authority
+            .quiesce(Duration::from_secs(2))
+            .await
+            .unwrap();
+        stack.pod_b.shutdown().await.unwrap();
+        drop(stack.id_pool);
+        stack.agent.shutdown().unwrap();
+    }
+
+    // Part B: In-flight blocking Data work exceeds the shared drain budget -> shutdown
+    // reports an explicit drain timeout error instead of silently succeeding.
+    {
+        let stack = LiveKvStoreStack::start_with(|cfg| {
+            cfg.drain_timeout_seconds = 5;
+        })
+        .await;
+        let plane = Arc::clone(stack.pod_a.plane());
+        let executors = Arc::clone(stack.pod_a.executors());
+        let permit = plane.try_acquire_post_auth(PlaneClass::Data).unwrap();
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let work_handle = tokio::spawn({
+            let ex = Arc::clone(&executors);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            async move {
+                let _ = ex
+                    .run_with_permit(PlaneClass::Data, permit, move || {
+                        entered.wait();
+                        release.wait();
+                    })
+                    .await;
+            }
+        });
+        tokio::task::spawn_blocking({
+            let entered = Arc::clone(&entered);
+            move || entered.wait()
+        })
+        .await
+        .unwrap();
+        work_handle.abort();
+        let _ = work_handle.await;
+
+        let res = stack.pod_a.shutdown().await;
+        assert!(
+            res.is_err(),
+            "shutdown must report an error when in-flight plane work exceeds the drain deadline"
+        );
+        assert!(plane.is_draining());
+
+        // Release the blocked worker so it exits cleanly before tearing down the rest of the stack.
+        tokio::task::spawn_blocking({
+            let release = Arc::clone(&release);
+            move || release.wait()
+        })
+        .await
+        .unwrap();
+
+        stack
+            .id_authority
+            .quiesce(Duration::from_secs(2))
+            .await
+            .unwrap();
+        stack.pod_b.shutdown().await.unwrap();
+        drop(stack.id_pool);
+        stack.agent.shutdown().unwrap();
+    }
 }

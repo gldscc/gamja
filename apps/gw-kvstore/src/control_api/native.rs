@@ -133,8 +133,8 @@ async fn auth_and_handoff(
     Box<Response<Full<Bytes>>>,
 > {
     let freshness = freshness_for_mutation(is_write);
-    let caller = app
-        .authenticate(req, is_write, true, freshness)
+    let (caller, preauth) = app
+        .authenticate(req, is_write, true, freshness, preauth)
         .await
         .map_err(|e| Box::new(auth_error_response(e, req.req_id)))?;
     let cp_permit = preauth
@@ -148,7 +148,7 @@ async fn handle_create(
     req: &ControlHttpRequest<'_>,
     preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
-    let (caller, _cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
+    let (caller, cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
         Ok(ok) => ok,
         Err(resp) => return *resp,
     };
@@ -168,18 +168,20 @@ async fn handle_create(
     }
     let ns = caller.namespace().to_owned();
     let arn = Arn::kvstore_cluster(&app.region, &ns, &payload.cluster_id).to_gamja_arn();
-    if let Err(e) = app
+    let cp_permit = match app
         .authorize(
-            &caller,
+            caller,
             kvstore_actions::CREATE_CLUSTER,
             arn,
             req.transport,
             freshness,
+            cp_permit,
         )
         .await
     {
-        return auth_error_response(e, req.req_id);
-    }
+        Ok(permit) => permit,
+        Err(e) => return auth_error_response(e, req.req_id),
+    };
 
     let input = CreateClusterInput {
         namespace: ns,
@@ -189,13 +191,16 @@ async fn handle_create(
         tags: payload.tags,
     };
     let store = Arc::clone(&app.store);
-    match tokio::task::spawn_blocking(move || store.create_cluster(input)).await {
-        Ok(Ok(rec)) => json_ok(
+    match app
+        .run_control_store(cp_permit, move || store.create_cluster(input))
+        .await
+    {
+        Ok((Ok(rec), _cp_permit)) => json_ok(
             StatusCode::CREATED,
             &NativeClusterView::from_record(&app.region, rec),
             req.req_id,
         ),
-        Ok(Err(e)) => store_error_response(e, req.req_id),
+        Ok((Err(e), _cp_permit)) => store_error_response(e, req.req_id),
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalError",
@@ -210,36 +215,39 @@ async fn handle_list(
     req: &ControlHttpRequest<'_>,
     preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
-    let (caller, _cp_permit, freshness) = match auth_and_handoff(&app, req, false, preauth).await {
+    let (caller, cp_permit, freshness) = match auth_and_handoff(&app, req, false, preauth).await {
         Ok(ok) => ok,
         Err(resp) => return *resp,
     };
     let ns = caller.namespace().to_owned();
     let arn = Arn::kvstore_cluster(&app.region, &ns, "*").to_gamja_arn();
-    if let Err(e) = app
+    let cp_permit = match app
         .authorize(
-            &caller,
+            caller,
             kvstore_actions::LIST_CLUSTERS,
             arn,
             req.transport,
             freshness,
+            cp_permit,
         )
         .await
     {
-        return auth_error_response(e, req.req_id);
-    }
+        Ok(permit) => permit,
+        Err(e) => return auth_error_response(e, req.req_id),
+    };
 
     let (limit, next_token) = match list_params(req.query) {
         Ok(params) => params,
         Err(err) => return store_error_response(err, req.req_id),
     };
     let store = Arc::clone(&app.store);
-    match tokio::task::spawn_blocking(move || {
-        store.list_clusters(&ns, limit, next_token.as_deref())
-    })
-    .await
+    match app
+        .run_control_store(cp_permit, move || {
+            store.list_clusters(&ns, limit, next_token.as_deref())
+        })
+        .await
     {
-        Ok(Ok(page)) => {
+        Ok((Ok(page), _cp_permit)) => {
             let clusters: Vec<NativeClusterView> = page
                 .records
                 .into_iter()
@@ -251,7 +259,7 @@ async fn handle_list(
                 req.req_id,
             )
         }
-        Ok(Err(e)) => store_error_response(e, req.req_id),
+        Ok((Err(e), _cp_permit)) => store_error_response(e, req.req_id),
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalError",
@@ -290,7 +298,7 @@ async fn handle_get(
     cluster_id: &str,
     preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
-    let (caller, _cp_permit, freshness) = match auth_and_handoff(&app, req, false, preauth).await {
+    let (caller, cp_permit, freshness) = match auth_and_handoff(&app, req, false, preauth).await {
         Ok(ok) => ok,
         Err(resp) => return *resp,
     };
@@ -299,34 +307,39 @@ async fn handle_get(
     }
     let ns = caller.namespace().to_owned();
     let arn = Arn::kvstore_cluster(&app.region, &ns, cluster_id).to_gamja_arn();
-    if let Err(e) = app
+    let cp_permit = match app
         .authorize(
-            &caller,
+            caller,
             kvstore_actions::DESCRIBE_CLUSTERS,
             arn,
             req.transport,
             freshness,
+            cp_permit,
         )
         .await
     {
-        return auth_error_response(e, req.req_id);
-    }
+        Ok(permit) => permit,
+        Err(e) => return auth_error_response(e, req.req_id),
+    };
 
     let store = Arc::clone(&app.store);
     let id = cluster_id.to_owned();
-    match tokio::task::spawn_blocking(move || store.get_cluster(&ns, &id)).await {
-        Ok(Ok(Some(rec))) => json_ok(
+    match app
+        .run_control_store(cp_permit, move || store.get_cluster(&ns, &id))
+        .await
+    {
+        Ok((Ok(Some(rec)), _cp_permit)) => json_ok(
             StatusCode::OK,
             &NativeClusterView::from_record(&app.region, rec),
             req.req_id,
         ),
-        Ok(Ok(None)) => json_error(
+        Ok((Ok(None), _cp_permit)) => json_error(
             StatusCode::NOT_FOUND,
             "NotFound",
             "KVStore cluster not found",
             req.req_id,
         ),
-        Ok(Err(e)) => store_error_response(e, req.req_id),
+        Ok((Err(e), _cp_permit)) => store_error_response(e, req.req_id),
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalError",
@@ -342,7 +355,7 @@ async fn handle_patch(
     cluster_id: &str,
     preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
-    let (caller, _cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
+    let (caller, cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
         Ok(ok) => ok,
         Err(resp) => return *resp,
     };
@@ -362,18 +375,20 @@ async fn handle_patch(
     };
     let ns = caller.namespace().to_owned();
     let arn = Arn::kvstore_cluster(&app.region, &ns, cluster_id).to_gamja_arn();
-    if let Err(e) = app
+    let cp_permit = match app
         .authorize(
-            &caller,
+            caller,
             kvstore_actions::MODIFY_CLUSTER,
             arn,
             req.transport,
             freshness,
+            cp_permit,
         )
         .await
     {
-        return auth_error_response(e, req.req_id);
-    }
+        Ok(permit) => permit,
+        Err(e) => return auth_error_response(e, req.req_id),
+    };
 
     let input = ModifyClusterInput {
         namespace: ns,
@@ -382,13 +397,16 @@ async fn handle_patch(
         tags: payload.tags,
     };
     let store = Arc::clone(&app.store);
-    match tokio::task::spawn_blocking(move || store.modify_cluster(input)).await {
-        Ok(Ok(rec)) => json_ok(
+    match app
+        .run_control_store(cp_permit, move || store.modify_cluster(input))
+        .await
+    {
+        Ok((Ok(rec), _cp_permit)) => json_ok(
             StatusCode::OK,
             &NativeClusterView::from_record(&app.region, rec),
             req.req_id,
         ),
-        Ok(Err(e)) => store_error_response(e, req.req_id),
+        Ok((Err(e), _cp_permit)) => store_error_response(e, req.req_id),
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalError",
@@ -404,7 +422,7 @@ async fn handle_delete(
     cluster_id: &str,
     preauth: PreAuthPermit,
 ) -> Response<Full<Bytes>> {
-    let (caller, _cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
+    let (caller, cp_permit, freshness) = match auth_and_handoff(&app, req, true, preauth).await {
         Ok(ok) => ok,
         Err(resp) => return *resp,
     };
@@ -413,28 +431,33 @@ async fn handle_delete(
     }
     let ns = caller.namespace().to_owned();
     let arn = Arn::kvstore_cluster(&app.region, &ns, cluster_id).to_gamja_arn();
-    if let Err(e) = app
+    let cp_permit = match app
         .authorize(
-            &caller,
+            caller,
             kvstore_actions::DELETE_CLUSTER,
             arn,
             req.transport,
             freshness,
+            cp_permit,
         )
         .await
     {
-        return auth_error_response(e, req.req_id);
-    }
+        Ok(permit) => permit,
+        Err(e) => return auth_error_response(e, req.req_id),
+    };
 
     let store = Arc::clone(&app.store);
     let id = cluster_id.to_owned();
-    match tokio::task::spawn_blocking(move || store.delete_cluster(&ns, &id)).await {
-        Ok(Ok(rec)) => json_ok(
+    match app
+        .run_control_store(cp_permit, move || store.delete_cluster(&ns, &id))
+        .await
+    {
+        Ok((Ok(rec), _cp_permit)) => json_ok(
             StatusCode::OK,
             &NativeClusterView::from_record(&app.region, rec),
             req.req_id,
         ),
-        Ok(Err(e)) => store_error_response(e, req.req_id),
+        Ok((Err(e), _cp_permit)) => store_error_response(e, req.req_id),
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalError",
