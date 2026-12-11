@@ -4,10 +4,8 @@
 //! second deployment manifest.
 
 use contracts::controller::PeerRole;
-use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
 
 pub(crate) const DEFAULT_PROJECT_NAME: &str = "gamja-msa";
 pub(crate) const CONTROLLER_PKI_DIR_IN_CONTAINER: &str = "/var/lib/gamja/controller/pki";
@@ -96,34 +94,45 @@ impl StackProfile {
             Self::Default | Self::Autopilot => &[
                 InitSpec {
                     service: "init-storage",
-                    volume: "agent-data",
+                    kind: InitTargetKind::Storage,
+                    volumes: &["agent-data"],
                 },
                 InitSpec {
                     service: "init-controller",
-                    volume: "controller-state",
+                    kind: InitTargetKind::Controller,
+                    volumes: &["controller-state"],
                 },
             ],
             Self::Ha => &[
                 InitSpec {
                     service: "init-ha-controllers",
-                    volume: "controller-state-1",
+                    kind: InitTargetKind::Controller,
+                    volumes: &[
+                        "controller-state-1",
+                        "controller-state-2",
+                        "controller-state-3",
+                    ],
                 },
                 InitSpec {
                     service: "init-ha-storage-1",
-                    volume: "agent-data-1",
+                    kind: InitTargetKind::Storage,
+                    volumes: &["agent-data-1"],
                 },
                 InitSpec {
                     service: "init-ha-storage-2",
-                    volume: "agent-data-2",
+                    kind: InitTargetKind::Storage,
+                    volumes: &["agent-data-2"],
                 },
                 InitSpec {
                     service: "init-ha-storage-3",
-                    volume: "agent-data-3",
+                    kind: InitTargetKind::Storage,
+                    volumes: &["agent-data-3"],
                 },
             ],
             Self::Direct => &[InitSpec {
                 service: "init-storage",
-                volume: "agent-data",
+                kind: InitTargetKind::Storage,
+                volumes: &["agent-data"],
             }],
         }
     }
@@ -346,11 +355,21 @@ impl OptionalService {
     }
 }
 
-/// One-off Compose initializer service and the named volume it initializes.
+/// Kind of persistent state initialized by a one-off Compose init service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitTargetKind {
+    /// Storage pool image (`/var/lib/gamja/data/pool.img`).
+    Storage,
+    /// Controller PKI + cluster seed (`/var/lib/gamja/controller*/pki`).
+    Controller,
+}
+
+/// One-off Compose initializer service and every named volume it initializes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitSpec {
     pub service: &'static str,
-    pub volume: &'static str,
+    pub kind: InitTargetKind,
+    pub volumes: &'static [&'static str],
 }
 
 /// Metadata for a single enrollable Compose service.
@@ -385,71 +404,26 @@ impl ServiceSpec {
     }
 }
 
-/// Read each service's `GAMJA_JOIN_TOKEN: ${<ENV_KEY>:-}` variable name directly from the
-/// active `deploy/docker/compose*.yaml` files (SSOT).
-pub fn resolve_service_token_env_keys(
-    compose_dir: &Path,
-    profile: StackProfile,
-) -> Result<std::collections::BTreeMap<String, String>> {
-    let mut keys = std::collections::BTreeMap::new();
-    for file in profile.compose_files() {
-        let raw = model::fs::read_text(&compose_dir.join(file), MAX_CONFIG_BYTES)?;
-        extract_join_token_env_keys(&raw, &mut keys);
-    }
-    Ok(keys)
-}
+pub use super::compose_yaml::{
+    compose_project_name, compose_yaml_defines_service, discover_compose_dir,
+    resolve_service_node_ids, resolve_service_token_env_keys, validate_with_services,
+};
 
-fn extract_join_token_env_keys(yaml: &str, out: &mut std::collections::BTreeMap<String, String>) {
-    let mut in_services = false;
-    let mut current_service: Option<&str> = None;
-    for line in yaml.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            in_services = trimmed == "services:";
-            current_service = None;
-            continue;
-        }
-        if !in_services {
-            continue;
-        }
-        if let Some(after_two) = line.strip_prefix("  ")
-            && !after_two.starts_with(' ')
-            && let Some(svc) = after_two.trim_end().strip_suffix(':')
-        {
-            current_service = Some(svc);
-            continue;
-        }
-        if let Some(svc) = current_service
-            && let Some(rest) = trimmed.strip_prefix("GAMJA_JOIN_TOKEN:")
-            && let Some(var) = extract_compose_env_var(rest.trim())
-        {
-            out.insert(svc.to_owned(), var.to_owned());
+/// Every service name that can own a `<state-dir>/secrets/direct-tls/<service>` leaf directory.
+pub fn all_direct_leaf_service_names() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for svc in StackProfile::Direct.base_workloads() {
+        if !svc.direct_uses_root_tls && !names.contains(&svc.service) {
+            names.push(svc.service);
         }
     }
-}
-
-fn extract_compose_env_var(expr: &str) -> Option<&str> {
-    let inner = expr
-        .trim_matches('"')
-        .trim_matches('\'')
-        .strip_prefix("${")?
-        .strip_suffix('}')?;
-    let name = inner
-        .split_once(":-")
-        .or_else(|| inner.split_once('-'))
-        .map_or(inner, |(k, _)| k)
-        .trim();
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-    {
-        return None;
+    for &opt in OptionalService::ALL {
+        let svc = opt.service_spec();
+        if !svc.direct_uses_root_tls && !names.contains(&svc.service) {
+            names.push(svc.service);
+        }
     }
-    Some(name)
+    names
 }
 
 /// Compute all non-controller workloads enabled for `(profile, with)`.
@@ -459,137 +433,4 @@ pub fn enabled_workloads(profile: StackProfile, with: &[OptionalService]) -> Vec
         services.push(extra.service_spec());
     }
     services
-}
-
-/// Verify that every `--with` service is actually defined in `<compose_dir>/compose.yaml`.
-///
-/// Specifically allows `--with kvstore` to work automatically once #701 adds
-/// `gamja-gw-kvstore` to `deploy/docker/compose.yaml`, while failing with a clear message until
-/// then.
-pub fn validate_with_services(compose_dir: &Path, with: &[OptionalService]) -> Result<()> {
-    if with.is_empty() {
-        return Ok(());
-    }
-    let compose_path = compose_dir.join("compose.yaml");
-    let raw = model::fs::read_text(&compose_path, MAX_CONFIG_BYTES)?;
-    for &extra in with {
-        let svc = extra.service_spec().service;
-        if !compose_yaml_defines_service(&raw, svc) {
-            if extra == OptionalService::Kvstore {
-                return Err(Error::InvalidArgument(
-                    "optional service `kvstore` (gamja-gw-kvstore) is not yet defined in deploy/docker/compose.yaml (tracked by #701); remove `kvstore` from --with until #701 lands".into(),
-                ));
-            }
-            return Err(Error::InvalidArgument(
-                format!(
-                    "optional service `{}` ({svc}) is not defined in {}",
-                    extra.compose_profile(),
-                    compose_path.display()
-                )
-                .into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Return true if `compose.yaml` defines `service` under its top-level `services:` mapping.
-pub fn compose_yaml_defines_service(yaml: &str, service: &str) -> bool {
-    let mut in_services = false;
-    let target = format!("{service}:");
-    for line in yaml.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            in_services = trimmed == "services:";
-            continue;
-        }
-        if in_services
-            && let Some(after_indent) = line.strip_prefix("  ")
-            && !after_indent.starts_with(' ')
-            && after_indent.trim_end() == target
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Parse the top-level `name:` field from `compose.yaml`, falling back to `gamja-msa`.
-pub fn compose_project_name(compose_dir: &Path) -> String {
-    let compose_path = compose_dir.join("compose.yaml");
-    let Ok(raw) = model::fs::read_text(&compose_path, MAX_CONFIG_BYTES) else {
-        return DEFAULT_PROJECT_NAME.to_owned();
-    };
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("name:") {
-            let name = rest.trim().trim_matches('"').trim_matches('\'');
-            if !name.is_empty() {
-                return name.to_owned();
-            }
-        }
-    }
-    DEFAULT_PROJECT_NAME.to_owned()
-}
-
-/// Locate the `deploy/docker` directory containing `compose.yaml`.
-pub fn discover_compose_dir(explicit: Option<&Path>, saved: Option<&Path>) -> Result<PathBuf> {
-    if let Some(dir) = explicit {
-        return validate_compose_dir(dir);
-    }
-    if let Ok(env_dir) = std::env::var("GAMJA_COMPOSE_DIR") {
-        let trimmed = env_dir.trim();
-        if !trimmed.is_empty() {
-            return validate_compose_dir(Path::new(trimmed));
-        }
-    }
-    if let Some(dir) = saved
-        && dir.join("compose.yaml").is_file()
-    {
-        return Ok(dir.to_path_buf());
-    }
-    if let Ok(cwd) = std::env::current_dir()
-        && let Some(found) = search_ancestors_for_compose(&cwd)
-    {
-        return Ok(found);
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-        && let Some(found) = search_ancestors_for_compose(parent)
-    {
-        return Ok(found);
-    }
-    Err(Error::InvalidArgument(
-        "could not locate deploy/docker/compose.yaml (run inside the gamja repository or pass --compose-dir <dir>)"
-            .into(),
-    ))
-}
-
-fn validate_compose_dir(dir: &Path) -> Result<PathBuf> {
-    let compose = dir.join("compose.yaml");
-    if !compose.is_file() {
-        return Err(Error::InvalidArgument(
-            format!("compose directory missing compose.yaml: {}", dir.display()).into(),
-        ));
-    }
-    Ok(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()))
-}
-
-fn search_ancestors_for_compose(start: &Path) -> Option<PathBuf> {
-    for ancestor in start.ancestors() {
-        if ancestor.join("compose.yaml").is_file() && ancestor.join(".env.example").is_file() {
-            return Some(
-                ancestor
-                    .canonicalize()
-                    .unwrap_or_else(|_| ancestor.to_path_buf()),
-            );
-        }
-        let nested = ancestor.join("deploy/docker");
-        if nested.join("compose.yaml").is_file() {
-            return Some(nested.canonicalize().unwrap_or(nested));
-        }
-    }
-    None
 }

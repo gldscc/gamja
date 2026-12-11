@@ -4,19 +4,30 @@
 //! [`super::state::redact_join_tokens`] before surfacing any error so join tokens can never
 //! leak to stdout, stderr, or logs.
 
-use super::{
-    spec::{OptionalService, StackProfile},
-    state::redact_join_tokens,
+pub(crate) use super::runner_parse::{
+    PKI_PROBE_SEP, is_compose_v2_version, parse_compose_ps_json, parse_issued_join_token,
+    parse_pki_bundle_probe_output, parse_volume_ls_output, sanitize_docker_env, summarize_failure,
 };
-use contracts::controller::{IssuedJoinToken, JoinTokenSummary, PeerRole};
+#[cfg(test)]
+pub(crate) use super::runner_parse::{is_stripped_docker_env_key, sanitize_docker_env_keys};
+use super::{
+    pki_check::CommittedPkiBundle,
+    spec::{InitTargetKind, OptionalService, StackProfile},
+};
+use contracts::controller::PeerRole;
 use model::{Error, Result};
+use pki::cert_pem_sha256_pin;
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     process::{Command, Output},
 };
+use volume::{PAGE_BYTES, block_container::BlockSuperblock};
 use zeroize::Zeroizing;
+
+pub(crate) const DEFAULT_CLI_IMAGE: &str = "gamja-cli:local";
+pub(crate) const DEFAULT_CONTROLLER_IMAGE: &str = "gamja-controller:local";
 
 /// Resolved Compose invocation parameters shared across runner calls.
 #[derive(Clone, Debug)]
@@ -26,6 +37,21 @@ pub struct ComposeContext {
     pub project: String,
     pub profile: StackProfile,
     pub with: Vec<OptionalService>,
+    pub cli_image: String,
+    pub controller_image: String,
+}
+
+/// Inspected initialization state of a Docker named volume owned by a Compose project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VolumeInitState {
+    /// Volume exists and contains no files (e.g. created before an initializer could write).
+    Empty,
+    /// Storage volume contains only a zero-byte `pool.img` stub from an interrupted create-image.
+    EmptyStorageStub,
+    /// Volume contains complete, validated initialized storage or controller PKI + seed.
+    Initialized { ca_pin: Option<[u8; 32]> },
+    /// Volume contains unexpected, partial, or corrupt data that must not be overwritten.
+    PartialOrCorrupt(String),
 }
 
 /// Container status parsed from `docker compose ps --all --format json`.
@@ -58,7 +84,31 @@ pub struct JoinTokenIssueParams<'a> {
 /// Dependency-inverted Compose execution port (mocked in deterministic unit tests).
 pub trait ComposeRunner {
     fn check_docker(&self) -> Result<()>;
-    fn list_project_volumes(&self, project: &str) -> Result<BTreeSet<String>>;
+    /// Map Compose logical volume name (`com.docker.compose.volume`) to Docker volume name.
+    fn list_project_volumes(&self, project: &str) -> Result<BTreeMap<String, String>>;
+    /// Inspect an existing Docker volume to verify whether initialization completed cleanly.
+    fn inspect_volume_init(
+        &self,
+        ctx: &ComposeContext,
+        docker_volume: &str,
+        kind: InitTargetKind,
+    ) -> Result<VolumeInitState>;
+    /// Safely remove a verified zero-byte `pool.img` stub from an incomplete storage volume.
+    fn remove_empty_storage_stub(&self, ctx: &ComposeContext, docker_volume: &str) -> Result<()>;
+    /// Read the active cluster Root CA PEM from a running healthy controller container.
+    fn read_controller_ca_pem(
+        &self,
+        ctx: &ComposeContext,
+        controller_service: &str,
+        pki_dir: &str,
+    ) -> Result<Vec<u8>>;
+    /// Read the committed generational PKI bundle (`current -> gen-<20d>/{ca.crt,tls.crt,tls.key}`)
+    /// from an existing workload PKI volume, or `None` if no generation is committed.
+    fn read_committed_pki(
+        &self,
+        ctx: &ComposeContext,
+        docker_volume: &str,
+    ) -> Result<Option<CommittedPkiBundle>>;
     fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>>;
     fn compose_run_init(&self, ctx: &ComposeContext, init_service: &str) -> Result<()>;
     fn compose_up_wait(
@@ -67,13 +117,6 @@ pub trait ComposeRunner {
         services: &[&str],
         timeout_secs: u64,
     ) -> Result<()>;
-    fn exec_join_token_list(
-        &self,
-        ctx: &ComposeContext,
-        controller_service: &str,
-        seeds: &str,
-        pki_dir: &str,
-    ) -> Result<Vec<JoinTokenSummary>>;
     fn exec_join_token_issue(
         &self,
         ctx: &ComposeContext,
@@ -94,6 +137,7 @@ pub struct DockerComposeRunner;
 impl DockerComposeRunner {
     fn run_docker(&self, args: &[String], cwd: Option<&PathBuf>) -> Result<Output> {
         let mut cmd = Command::new("docker");
+        sanitize_docker_env(&mut cmd);
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -107,6 +151,37 @@ impl DockerComposeRunner {
                 Error::backend_message(format!("failed to execute docker: {err}"))
             }
         })
+    }
+
+    fn run_volume_probe(
+        &self,
+        cli_image: &str,
+        docker_volume: &str,
+        read_only: bool,
+        script: &str,
+    ) -> Result<Output> {
+        let mount_mode = if read_only { "ro" } else { "rw" };
+        let args = vec![
+            "run".to_owned(),
+            "--rm".to_owned(),
+            "--user".to_owned(),
+            "10001:10001".to_owned(),
+            "--network".to_owned(),
+            "none".to_owned(),
+            "--read-only".to_owned(),
+            "--cap-drop".to_owned(),
+            "ALL".to_owned(),
+            "--security-opt".to_owned(),
+            "no-new-privileges:true".to_owned(),
+            "-v".to_owned(),
+            format!("{docker_volume}:/mnt:{mount_mode}"),
+            "--entrypoint".to_owned(),
+            "/bin/sh".to_owned(),
+            cli_image.to_owned(),
+            "-c".to_owned(),
+            script.to_owned(),
+        ];
+        self.run_docker(&args, None)
     }
 
     fn base_compose_args(ctx: &ComposeContext, extra_profiles: &[&str]) -> Vec<String> {
@@ -180,7 +255,7 @@ impl ComposeRunner for DockerComposeRunner {
         Ok(())
     }
 
-    fn list_project_volumes(&self, project: &str) -> Result<BTreeSet<String>> {
+    fn list_project_volumes(&self, project: &str) -> Result<BTreeMap<String, String>> {
         let out = self.run_docker(
             &[
                 "volume".to_owned(),
@@ -188,7 +263,7 @@ impl ComposeRunner for DockerComposeRunner {
                 "--filter".to_owned(),
                 format!("label=com.docker.compose.project={project}"),
                 "--format".to_owned(),
-                "{{.Label \"com.docker.compose.volume\"}}".to_owned(),
+                "{{.Label \"com.docker.compose.volume\"}}\t{{.Name}}".to_owned(),
             ],
             None,
         )?;
@@ -199,13 +274,186 @@ impl ComposeRunner for DockerComposeRunner {
             )));
         }
         let stdout = String::from_utf8_lossy(&out.stdout);
-        let volumes = stdout
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect();
-        Ok(volumes)
+        Ok(parse_volume_ls_output(&stdout))
+    }
+
+    fn inspect_volume_init(
+        &self,
+        ctx: &ComposeContext,
+        docker_volume: &str,
+        kind: InitTargetKind,
+    ) -> Result<VolumeInitState> {
+        match kind {
+            InitTargetKind::Storage => {
+                const SCRIPT: &str = concat!(
+                    "set -eu; ",
+                    "entries=$(ls -A /mnt); ",
+                    "if [ -z \"$entries\" ]; then exit 10; fi; ",
+                    "if [ -L /mnt/pool.img ] || [ ! -f /mnt/pool.img ]; then exit 12; fi; ",
+                    "if [ ! -s /mnt/pool.img ] && [ \"$entries\" = \"pool.img\" ]; then exit 11; fi; ",
+                    "head -c 8192 /mnt/pool.img"
+                );
+                let out = self.run_volume_probe(&ctx.cli_image, docker_volume, true, SCRIPT)?;
+                match out.status.code() {
+                    Some(10) => Ok(VolumeInitState::Empty),
+                    Some(11) => Ok(VolumeInitState::EmptyStorageStub),
+                    Some(12) => Ok(VolumeInitState::PartialOrCorrupt(format!(
+                        "volume `{docker_volume}` is non-empty and does not contain a valid pool.img"
+                    ))),
+                    Some(0) => {
+                        if out.stdout.len() < 2 * PAGE_BYTES {
+                            return Ok(VolumeInitState::PartialOrCorrupt(format!(
+                                "volume `{docker_volume}` pool.img is truncated ({} bytes < {})",
+                                out.stdout.len(),
+                                2 * PAGE_BYTES,
+                            )));
+                        }
+                        match (
+                            BlockSuperblock::decode(&out.stdout[..PAGE_BYTES]),
+                            BlockSuperblock::decode(&out.stdout[PAGE_BYTES..2 * PAGE_BYTES]),
+                        ) {
+                            (Ok(_), _) | (_, Ok(_)) => {
+                                Ok(VolumeInitState::Initialized { ca_pin: None })
+                            }
+                            (Err(err), Err(_)) => Ok(VolumeInitState::PartialOrCorrupt(format!(
+                                "volume `{docker_volume}` pool.img superblock failed validation: {err}"
+                            ))),
+                        }
+                    }
+                    _ => Err(Error::backend_message(format!(
+                        "failed to inspect storage volume `{docker_volume}`: {}",
+                        summarize_failure(&out)
+                    ))),
+                }
+            }
+            InitTargetKind::Controller => {
+                let script = format!(
+                    "set -eu; \
+                     entries=$(ls -A /mnt); \
+                     if [ -z \"$entries\" ]; then exit 10; fi; \
+                     if [ ! -s /mnt/pki/ca-seed.json ] || [ ! -L /mnt/pki/current ]; then exit 12; fi; \
+                     target=$(readlink /mnt/pki/current); \
+                     dir=\"/mnt/pki/$target\"; \
+                     if [ ! -f \"$dir/ca.crt\" ] || [ ! -f \"$dir/tls.crt\" ] || [ ! -f \"$dir/tls.key\" ]; then exit 12; fi; \
+                     printf '%s\\n%s\\n' \"$target\" '{PKI_PROBE_SEP}'; \
+                     cat \"$dir/ca.crt\"; \
+                     printf '\\n%s\\n' '{PKI_PROBE_SEP}'; \
+                     cat \"$dir/tls.crt\"; \
+                     printf '\\n%s\\n' '{PKI_PROBE_SEP}'; \
+                     cat \"$dir/tls.key\""
+                );
+                let out =
+                    self.run_volume_probe(&ctx.controller_image, docker_volume, true, &script)?;
+                match out.status.code() {
+                    Some(10) => Ok(VolumeInitState::Empty),
+                    Some(12) => Ok(VolumeInitState::PartialOrCorrupt(format!(
+                        "controller volume `{docker_volume}` has incomplete PKI or ca-seed.json"
+                    ))),
+                    Some(0) => {
+                        let stdout =
+                            Zeroizing::new(String::from_utf8_lossy(&out.stdout).into_owned());
+                        let Some(bundle) = parse_pki_bundle_probe_output(&stdout) else {
+                            return Ok(VolumeInitState::PartialOrCorrupt(format!(
+                                "controller volume `{docker_volume}` has malformed committed PKI generation"
+                            )));
+                        };
+                        if pki::tls::client(&bundle.ca_pem, &bundle.cert_pem, &bundle.key_pem)
+                            .is_err()
+                        {
+                            return Ok(VolumeInitState::PartialOrCorrupt(format!(
+                                "controller volume `{docker_volume}` committed PKI failed TLS validation"
+                            )));
+                        }
+                        let Ok(ca_pin) = cert_pem_sha256_pin(&bundle.ca_pem) else {
+                            return Ok(VolumeInitState::PartialOrCorrupt(format!(
+                                "controller volume `{docker_volume}` ca.crt PEM is invalid"
+                            )));
+                        };
+                        Ok(VolumeInitState::Initialized {
+                            ca_pin: Some(ca_pin),
+                        })
+                    }
+                    _ => Err(Error::backend_message(format!(
+                        "failed to inspect controller volume `{docker_volume}`: {}",
+                        summarize_failure(&out)
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn remove_empty_storage_stub(&self, ctx: &ComposeContext, docker_volume: &str) -> Result<()> {
+        const SCRIPT: &str = "set -eu; if [ -f /mnt/pool.img ] && [ ! -L /mnt/pool.img ] && [ ! -s /mnt/pool.img ]; then rm /mnt/pool.img; fi";
+        let out = self.run_volume_probe(&ctx.cli_image, docker_volume, false, SCRIPT)?;
+        if !out.status.success() {
+            return Err(Error::backend_message(format!(
+                "failed to clean zero-byte pool.img stub in `{docker_volume}`: {}",
+                summarize_failure(&out)
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_controller_ca_pem(
+        &self,
+        ctx: &ComposeContext,
+        controller_service: &str,
+        pki_dir: &str,
+    ) -> Result<Vec<u8>> {
+        let ca_path = format!("{}/ca.crt", pki_dir.trim_end_matches('/'));
+        let mut args = Self::base_compose_args(ctx, &[]);
+        args.extend([
+            "exec".to_owned(),
+            "-T".to_owned(),
+            controller_service.to_owned(),
+            "/bin/cat".to_owned(),
+            ca_path,
+        ]);
+        let out = self.run_docker(&args, Some(&ctx.compose_dir))?;
+        if !out.status.success() {
+            return Err(Error::backend_message(format!(
+                "failed to read active cluster CA from `{controller_service}`: {}",
+                summarize_failure(&out)
+            )));
+        }
+        cert_pem_sha256_pin(&out.stdout).map_err(|_| {
+            Error::backend_message(format!(
+                "controller `{controller_service}` returned invalid ca.crt PEM"
+            ))
+        })?;
+        Ok(out.stdout)
+    }
+
+    fn read_committed_pki(
+        &self,
+        ctx: &ComposeContext,
+        docker_volume: &str,
+    ) -> Result<Option<CommittedPkiBundle>> {
+        let script = format!(
+            "set -eu; \
+             if [ ! -L /mnt/current ]; then exit 10; fi; \
+             target=$(readlink /mnt/current); \
+             dir=\"/mnt/$target\"; \
+             if [ ! -f \"$dir/ca.crt\" ] || [ ! -f \"$dir/tls.crt\" ] || [ ! -f \"$dir/tls.key\" ]; then exit 10; fi; \
+             printf '%s\\n%s\\n' \"$target\" '{PKI_PROBE_SEP}'; \
+             cat \"$dir/ca.crt\"; \
+             printf '\\n%s\\n' '{PKI_PROBE_SEP}'; \
+             cat \"$dir/tls.crt\"; \
+             printf '\\n%s\\n' '{PKI_PROBE_SEP}'; \
+             cat \"$dir/tls.key\""
+        );
+        let out = self.run_volume_probe(&ctx.cli_image, docker_volume, true, &script)?;
+        match out.status.code() {
+            Some(10) => Ok(None),
+            Some(0) => {
+                let stdout = Zeroizing::new(String::from_utf8_lossy(&out.stdout).into_owned());
+                Ok(parse_pki_bundle_probe_output(&stdout))
+            }
+            _ => Err(Error::backend_message(format!(
+                "failed to inspect PKI volume `{docker_volume}`: {}",
+                summarize_failure(&out)
+            ))),
+        }
     }
 
     fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>> {
@@ -270,40 +518,6 @@ impl ComposeRunner for DockerComposeRunner {
         Ok(())
     }
 
-    fn exec_join_token_list(
-        &self,
-        ctx: &ComposeContext,
-        controller_service: &str,
-        seeds: &str,
-        pki_dir: &str,
-    ) -> Result<Vec<JoinTokenSummary>> {
-        let mut args = Self::base_compose_args(ctx, &[]);
-        args.extend([
-            "exec".to_owned(),
-            "-T".to_owned(),
-            controller_service.to_owned(),
-            "/usr/local/bin/gamja-controller".to_owned(),
-            "join-token".to_owned(),
-            "list".to_owned(),
-            seeds.to_owned(),
-            pki_dir.to_owned(),
-        ]);
-        let out = self.run_docker(&args, Some(&ctx.compose_dir))?;
-        if !out.status.success() {
-            return Err(Error::backend_message(format!(
-                "failed to list controller join tokens: {}",
-                summarize_failure(&out)
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        serde_json::from_str(&stdout).map_err(|err| {
-            Error::backend_message(format!(
-                "invalid JSON from gamja-controller join-token list: {}",
-                redact_join_tokens(&err.to_string())
-            ))
-        })
-    }
-
     fn exec_join_token_issue(
         &self,
         ctx: &ComposeContext,
@@ -358,89 +572,4 @@ impl ComposeRunner for DockerComposeRunner {
         }
         Ok(())
     }
-}
-
-/// Parse `IssuedJoinToken` JSON output from `gamja-controller join-token issue` without ever
-/// including the token string in error messages.
-pub fn parse_issued_join_token(raw: &str) -> Result<Zeroizing<String>> {
-    let issued: IssuedJoinToken = serde_json::from_str(raw).map_err(|err| {
-        Error::backend_message(format!(
-            "invalid JSON from gamja-controller join-token issue: {}",
-            redact_join_tokens(&err.to_string())
-        ))
-    })?;
-    let token = Zeroizing::new(issued.token);
-    pki::JoinToken::parse(&token).map_err(|_| {
-        Error::backend_message("controller returned malformed join token".to_owned())
-    })?;
-    Ok(token)
-}
-
-/// Parse both NDJSON (Compose v2.21+) and JSON array (older Compose v2) outputs from
-/// `docker compose ps --all --format json`.
-pub fn parse_compose_ps_json(raw: &str) -> Result<Vec<ContainerStatus>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let values: Vec<serde_json::Value> = if trimmed.starts_with('[') {
-        serde_json::from_str(trimmed).map_err(|err| {
-            Error::backend_message(format!("invalid docker compose ps JSON array: {err}"))
-        })?
-    } else {
-        let mut items = Vec::new();
-        for line in trimmed.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let val: serde_json::Value = serde_json::from_str(line).map_err(|err| {
-                Error::backend_message(format!("invalid docker compose ps NDJSON line: {err}"))
-            })?;
-            items.push(val);
-        }
-        items
-    };
-
-    let mut statuses = Vec::with_capacity(values.len());
-    for item in values {
-        let service = json_str(&item, "Service").unwrap_or_default();
-        if service.is_empty() {
-            continue;
-        }
-        statuses.push(ContainerStatus {
-            service,
-            state: json_str(&item, "State").unwrap_or_default(),
-            health: json_str(&item, "Health").unwrap_or_default(),
-            status: json_str(&item, "Status").unwrap_or_default(),
-        });
-    }
-    Ok(statuses)
-}
-
-pub(crate) fn is_compose_v2_version(raw: &str) -> bool {
-    let trimmed = raw.trim().trim_start_matches('v');
-    let major = trimmed
-        .split('.')
-        .next()
-        .and_then(|part| part.parse::<u64>().ok());
-    matches!(major, Some(v) if v >= 2)
-}
-
-fn json_str(val: &serde_json::Value, key: &str) -> Option<String> {
-    val.get(key).and_then(|v| v.as_str()).map(str::to_owned)
-}
-
-fn summarize_failure(out: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stderr_trimmed = stderr.trim();
-    if !stderr_trimmed.is_empty() {
-        return redact_join_tokens(stderr_trimmed);
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stdout_trimmed = stdout.trim();
-    if !stdout_trimmed.is_empty() {
-        return redact_join_tokens(stdout_trimmed);
-    }
-    format!("exit status {}", out.status)
 }

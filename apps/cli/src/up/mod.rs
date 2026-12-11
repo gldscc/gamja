@@ -5,7 +5,13 @@
 //! and strict token secrecy.
 
 mod args;
+mod bootstrap;
+mod compose_yaml;
+mod direct_tls;
+mod down_status;
+mod pki_check;
 mod runner;
+mod runner_parse;
 mod spec;
 mod state;
 #[cfg(test)]
@@ -14,21 +20,23 @@ mod tests;
 use crate::output::OutputFormat;
 use args::{DOWN_USAGE, STATUS_USAGE, UP_USAGE, parse_down_args, parse_status_args, parse_up_args};
 pub use args::{DownArgs, StatusArgs, UpArgs};
-use contracts::controller::JoinTokenSummary;
+use bootstrap::{EnrollmentState, check_workload_enrollment, ensure_initialized_targets};
+pub use down_status::{execute_down, execute_status};
 use model::{Error, Result};
+use pki::cert_pem_sha256_pin;
 use runner::{
-    ComposeContext, ComposeRunner, ContainerStatus, DockerComposeRunner, JoinTokenIssueParams,
+    ComposeContext, ComposeRunner, ContainerStatus, DEFAULT_CLI_IMAGE, DEFAULT_CONTROLLER_IMAGE,
+    DockerComposeRunner, JoinTokenIssueParams,
 };
 use serde::Serialize;
 use spec::{
     CONTROLLER_PKI_DIR_IN_CONTAINER, JOIN_TOKEN_MAX_USES, JOIN_TOKEN_TTL_SECS, OptionalService,
-    ServiceSpec, StackProfile, compose_project_name, compose_yaml_defines_service,
-    discover_compose_dir, enabled_workloads, resolve_service_token_env_keys,
-    validate_with_services,
+    ServiceSpec, StackProfile, compose_project_name, discover_compose_dir, enabled_workloads,
+    resolve_service_token_env_keys, validate_with_services,
 };
 use state::{
     ENV_FILE_NAME, EnvFile, StackEndpoints, StackState, default_state_dir, derive_endpoints,
-    has_local_state_dir, prepare_state_env, purge_state_dir,
+    has_local_state_dir, prepare_state_env,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -127,29 +135,99 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
 
     let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
     let saved = StackState::load(&state_dir)?;
-    let profile = args
-        .profile
-        .or_else(|| saved.as_ref().map(|s| s.profile))
-        .unwrap_or(StackProfile::Default);
-    let with = merge_with_services(saved.as_ref().map(|s| s.with.as_slice()), &args.with);
-    let compose_dir = discover_compose_dir(
-        args.compose_dir.as_deref(),
-        saved.as_ref().map(|s| s.compose_dir.as_path()),
-    )?;
-    validate_with_services(&compose_dir, &with)?;
 
-    let project = args
-        .project
-        .clone()
-        .or_else(|| saved.as_ref().map(|s| s.project.clone()))
-        .unwrap_or_else(|| compose_project_name(&compose_dir));
+    // Reject incompatible profile/project/compose-dir transitions BEFORE mutating any state file.
+    let (profile, compose_dir, project) = if let Some(existing) = saved.as_ref() {
+        if let Some(requested_profile) = args.profile
+            && requested_profile != existing.profile
+        {
+            return Err(Error::Conflict(
+                format!(
+                    "state directory `{}` is already initialized for profile `{}` and cannot be switched to `{}`; use a separate `--dir` or run `gamja down --volumes --purge` first",
+                    state_dir.display(),
+                    existing.profile.as_str(),
+                    requested_profile.as_str(),
+                )
+                .into(),
+            ));
+        }
+        if let Some(requested_project) = args.project.as_deref()
+            && requested_project != existing.project
+        {
+            return Err(Error::Conflict(
+                format!(
+                    "state directory `{}` owns Compose project `{}` and cannot target `{}`; pass matching `--project` or use a separate `--dir`",
+                    state_dir.display(),
+                    existing.project,
+                    requested_project,
+                )
+                .into(),
+            ));
+        }
+        let compose_dir = discover_compose_dir(
+            args.compose_dir.as_deref(),
+            Some(existing.compose_dir.as_path()),
+        )?;
+        if args.compose_dir.is_some() && !paths_match(&compose_dir, &existing.compose_dir) {
+            return Err(Error::Conflict(
+                format!(
+                    "state directory `{}` is bound to compose directory `{}` and cannot switch to `{}`",
+                    state_dir.display(),
+                    existing.compose_dir.display(),
+                    compose_dir.display(),
+                )
+                .into(),
+            ));
+        }
+        (existing.profile, compose_dir, existing.project.clone())
+    } else {
+        let profile = args.profile.unwrap_or(StackProfile::Default);
+        let compose_dir = discover_compose_dir(args.compose_dir.as_deref(), None)?;
+        let project = args
+            .project
+            .clone()
+            .unwrap_or_else(|| compose_project_name(&compose_dir));
+
+        // Refuse to adopt pre-existing Docker Compose resources from an unowned state directory.
+        let existing_volumes = runner.list_project_volumes(&project)?;
+        let env_path = state_dir.join(ENV_FILE_NAME);
+        let probe_env = if env_path.is_file() {
+            env_path
+        } else {
+            compose_dir.join(".env.example")
+        };
+        let probe_ctx = ComposeContext {
+            compose_dir: compose_dir.clone(),
+            env_file: probe_env,
+            project: project.clone(),
+            profile,
+            with: args.with.clone(),
+            cli_image: DEFAULT_CLI_IMAGE.to_owned(),
+            controller_image: DEFAULT_CONTROLLER_IMAGE.to_owned(),
+        };
+        let existing_containers = runner.compose_ps(&probe_ctx)?;
+        if !existing_volumes.is_empty() || !existing_containers.is_empty() {
+            return Err(Error::Conflict(
+                format!(
+                    "Docker Compose project `{project}` already has existing containers or volumes, but state directory `{}` has no `state.json` claiming ownership; pass the owning `--dir`, select a distinct `--project`, or remove the existing project first",
+                    state_dir.display(),
+                )
+                .into(),
+            ));
+        }
+        (profile, compose_dir, project)
+    };
+
+    let with = merge_with_services(saved.as_ref().map(|s| s.with.as_slice()), &args.with);
+    validate_with_services(&compose_dir, &with)?;
 
     let workloads = enabled_workloads(profile, &with);
 
-    // 2. Write or reuse <state-dir>/.env (0600) + admin credentials + .gitignore in git trees.
-    let (mut env_file, env_path, admin_pw_path) =
-        prepare_state_env(&state_dir, &compose_dir, profile, &with, &workloads)?;
-    let abs_state_dir = env_path
+    // 2. Validate node IDs + direct TLS tree, then write or reuse <state-dir>/.env (0600) +
+    //    admin credentials + .gitignore in git trees.
+    let mut prepared = prepare_state_env(&state_dir, &compose_dir, profile, &with, &workloads)?;
+    let abs_state_dir = prepared
+        .env_path
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or(state_dir);
@@ -164,31 +242,24 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
 
     let ctx = ComposeContext {
         compose_dir,
-        env_file: env_path.clone(),
+        env_file: prepared.env_path.clone(),
         project: project.clone(),
         profile,
         with,
+        cli_image: resolve_cli_image(&prepared.env_file),
+        controller_image: resolve_controller_image(&prepared.env_file),
     };
 
     let mut started_services = Vec::new();
     let mut tokens_issued_count = 0usize;
 
     let ps_by_service = index_ps(runner.compose_ps(&ctx)?);
-    let existing_volumes = runner.list_project_volumes(&project)?;
+    let mut existing_volumes = runner.list_project_volumes(&project)?;
 
-    // Run one-off storage/controller initializers only for volumes that do not exist yet.
-    let any_controller_running = profile.controller_services().iter().any(|svc| {
-        ps_by_service
-            .get(*svc)
-            .is_some_and(ContainerStatus::is_running_healthy)
-    });
-    if !any_controller_running {
-        for init in profile.init_targets() {
-            if !existing_volumes.contains(init.volume) {
-                runner.compose_run_init(&ctx, init.service)?;
-            }
-        }
-    }
+    // Verify initialized state across every required init target (including all 3 HA controller
+    // volumes), safely recovering genuinely empty/uninitialized targets and refusing to overwrite
+    // partial or existing storage.
+    ensure_initialized_targets(runner, &ctx, profile, &mut existing_volumes)?;
 
     // 3. Start controller(s) if not already running and healthy, and wait for health.
     let controllers_to_start: Vec<&str> = profile
@@ -206,7 +277,8 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         started_services.extend(controllers_to_start.iter().map(|s| (*s).to_owned()));
     }
 
-    // 4. Identify stopped/missing workloads; issue join tokens ONLY for unenrolled services.
+    // 4. Identify stopped/missing workloads; issue join tokens ONLY when the service lacks valid
+    //    committed PKI bound to the active cluster CA, role, and effective node_id.
     let workloads_to_start: Vec<ServiceSpec> = workloads
         .iter()
         .copied()
@@ -225,17 +297,36 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
             let seeds = profile.controller_seeds().ok_or_else(|| {
                 Error::backend_message("controller profile missing seeds URL".to_owned())
             })?;
-            let token_list = runner.exec_join_token_list(
+
+            existing_volumes = runner.list_project_volumes(&project)?;
+            let controller_ca_pem = runner.read_controller_ca_pem(
                 &ctx,
                 controller_svc,
-                seeds,
                 CONTROLLER_PKI_DIR_IN_CONTAINER,
             )?;
+            let cluster_ca_pin = cert_pem_sha256_pin(&controller_ca_pem).map_err(|_| {
+                Error::backend_message("active controller CA certificate PEM is invalid".to_owned())
+            })?;
 
             let token_keys = resolve_service_token_env_keys(&ctx.compose_dir, profile)?;
             let mut env_dirty = false;
             for svc in &workloads_to_start {
-                if !is_service_enrolled(svc, &existing_volumes, &token_list) {
+                let effective_node_id = prepared
+                    .effective_node_ids
+                    .get(svc.service)
+                    .map(String::as_str)
+                    .unwrap_or(svc.node_id);
+                if matches!(
+                    check_workload_enrollment(
+                        runner,
+                        &ctx,
+                        svc,
+                        effective_node_id,
+                        &existing_volumes,
+                        &cluster_ca_pin,
+                    )?,
+                    EnrollmentState::NeedsEnrollment
+                ) {
                     let env_key = token_keys.get(svc.service).ok_or_else(|| {
                         Error::backend_message(format!(
                             "compose files missing GAMJA_JOIN_TOKEN env interpolation for `{}`",
@@ -249,17 +340,17 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
                             seeds,
                             pki_dir: CONTROLLER_PKI_DIR_IN_CONTAINER,
                             role: svc.role,
-                            node_id: svc.node_id,
+                            node_id: effective_node_id,
                             ttl_secs: JOIN_TOKEN_TTL_SECS,
                             max_uses: JOIN_TOKEN_MAX_USES,
                         },
                     )?;
-                    env_dirty |= env_file.set(env_key, &token);
+                    env_dirty |= prepared.env_file.set(env_key, &token);
                     tokens_issued_count += 1;
                 }
             }
             if env_dirty {
-                env_file.write_atomic(&env_path)?;
+                prepared.env_file.write_atomic(&prepared.env_path)?;
             }
         }
 
@@ -270,7 +361,7 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
     }
 
     // 6. Derive endpoints (file path only for admin password, never the secret) and return summary.
-    let endpoints: StackEndpoints = derive_endpoints(&env_file, &admin_pw_path);
+    let endpoints: StackEndpoints = derive_endpoints(&prepared.env_file, &prepared.admin_pw_path);
     Ok(UpSummary {
         profile: profile.as_str().to_owned(),
         project,
@@ -286,175 +377,29 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
     })
 }
 
-pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownSummary> {
-    runner.check_docker()?;
-
-    let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
-    let abs_state_dir = state_dir
-        .canonicalize()
-        .unwrap_or_else(|_| state_dir.clone());
-    let saved = StackState::load(&abs_state_dir)?;
-    let profile = args
-        .profile
-        .or_else(|| saved.as_ref().map(|s| s.profile))
-        .unwrap_or(StackProfile::Default);
-    let with = saved.as_ref().map(|s| s.with.clone()).unwrap_or_default();
-    let compose_dir = discover_compose_dir(
-        args.compose_dir.as_deref(),
-        saved.as_ref().map(|s| s.compose_dir.as_path()),
-    )?;
-    let project = args
-        .project
-        .clone()
-        .or_else(|| saved.as_ref().map(|s| s.project.clone()))
-        .unwrap_or_else(|| compose_project_name(&compose_dir));
-
-    let env_path = abs_state_dir.join(ENV_FILE_NAME);
-    let env_for_compose = if env_path.is_file() {
-        env_path.clone()
-    } else {
-        compose_dir.join(".env.example")
-    };
-
-    let ctx = ComposeContext {
-        compose_dir: compose_dir.clone(),
-        env_file: env_for_compose,
-        project: project.clone(),
-        profile,
-        with,
-    };
-
-    let down_profiles = all_defined_down_profiles(&compose_dir);
-    runner.compose_down(&ctx, &down_profiles, args.volumes)?;
-
-    let state_purged = if args.purge {
-        purge_state_dir(&abs_state_dir)?;
-        true
-    } else {
-        false
-    };
-    let env_preserved = env_path.is_file();
-
-    Ok(DownSummary {
-        profile: profile.as_str().to_owned(),
-        project,
-        state_dir: abs_state_dir,
-        stopped: true,
-        volumes_removed: args.volumes,
-        state_purged,
-        env_preserved,
-    })
-}
-
-pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<LocalStatusSummary> {
-    runner.check_docker()?;
-
-    let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
-    let abs_state_dir = state_dir
-        .canonicalize()
-        .unwrap_or_else(|_| state_dir.clone());
-    let saved = StackState::load(&abs_state_dir)?;
-    let profile = saved
-        .as_ref()
-        .map(|s| s.profile)
-        .unwrap_or(StackProfile::Default);
-    let with = saved.as_ref().map(|s| s.with.clone()).unwrap_or_default();
-    let compose_dir = discover_compose_dir(
-        args.compose_dir.as_deref(),
-        saved.as_ref().map(|s| s.compose_dir.as_path()),
-    )?;
-    let project = args
-        .project
-        .clone()
-        .or_else(|| saved.as_ref().map(|s| s.project.clone()))
-        .unwrap_or_else(|| compose_project_name(&compose_dir));
-
-    let env_path = abs_state_dir.join(ENV_FILE_NAME);
-    let env_file = EnvFile::load(&env_path)?.unwrap_or_default();
-    let env_for_compose = if env_path.is_file() {
-        env_path
-    } else {
-        compose_dir.join(".env.example")
-    };
-
-    let ctx = ComposeContext {
-        compose_dir,
-        env_file: env_for_compose,
-        project: project.clone(),
-        profile,
-        with: with.clone(),
-    };
-
-    let ps_by_service = index_ps(runner.compose_ps(&ctx)?);
-    let mut expected_services: Vec<&str> = profile.controller_services().to_vec();
-    for svc in enabled_workloads(profile, &with) {
-        expected_services.push(svc.service);
-    }
-
-    let mut rows = Vec::with_capacity(expected_services.len());
-    let mut healthy_count = 0usize;
-    for svc in &expected_services {
-        match ps_by_service.get(*svc) {
-            Some(st) => {
-                if st.is_running_healthy() {
-                    healthy_count += 1;
-                }
-                rows.push(ServiceHealthRow {
-                    service: st.service.clone(),
-                    state: st.state.clone(),
-                    health: st.health.clone(),
-                    status: st.status.clone(),
-                });
-            }
-            None => {
-                rows.push(ServiceHealthRow {
-                    service: (*svc).to_owned(),
-                    state: "not_created".to_owned(),
-                    health: "none".to_owned(),
-                    status: "not created".to_owned(),
-                });
-            }
-        }
-    }
-
-    let admin_pw_path = env_file
-        .get("GAMJA_BOOTSTRAP_PASSWORD_FILE")
+pub(crate) fn resolve_cli_image(env_file: &EnvFile) -> String {
+    env_file
+        .get("GAMJA_CLI_IMAGE")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| abs_state_dir.join("secrets/admin-password"));
-    let endpoints = derive_endpoints(&env_file, &admin_pw_path);
-    let expected_count = expected_services.len();
-
-    Ok(LocalStatusSummary {
-        mode: "local",
-        profile: profile.as_str().to_owned(),
-        project,
-        state_dir: abs_state_dir,
-        all_healthy: expected_count > 0 && healthy_count == expected_count,
-        healthy_count,
-        expected_count,
-        user_console_url: endpoints.user_console_url,
-        admin_console_url: endpoints.admin_console_url,
-        s3_endpoint: endpoints.s3_endpoint,
-        admin_password_file: endpoints.admin_password_file,
-        services: rows,
-    })
+        .unwrap_or(DEFAULT_CLI_IMAGE)
+        .to_owned()
 }
 
-fn is_service_enrolled(
-    svc: &ServiceSpec,
-    existing_volumes: &BTreeSet<String>,
-    token_list: &[JoinTokenSummary],
-) -> bool {
-    if !existing_volumes.contains(svc.pki_volume) {
-        return false;
-    }
-    token_list.iter().any(|tok| {
-        tok.role == svc.role && tok.node_hint.as_deref() == Some(svc.node_id) && tok.used_count > 0
-    })
+pub(crate) fn resolve_controller_image(env_file: &EnvFile) -> String {
+    env_file
+        .get("GAMJA_CONTROLLER_IMAGE")
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_CONTROLLER_IMAGE)
+        .to_owned()
 }
 
-fn index_ps(items: Vec<ContainerStatus>) -> BTreeMap<String, ContainerStatus> {
+pub(crate) fn paths_match(a: &Path, b: &Path) -> bool {
+    let ca = a.canonicalize().unwrap_or_else(|_| a.to_path_buf());
+    let cb = b.canonicalize().unwrap_or_else(|_| b.to_path_buf());
+    ca == cb
+}
+
+pub(crate) fn index_ps(items: Vec<ContainerStatus>) -> BTreeMap<String, ContainerStatus> {
     items
         .into_iter()
         .map(|item| (item.service.clone(), item))
@@ -480,19 +425,4 @@ fn merge_with_services(
         }
     }
     out
-}
-
-fn all_defined_down_profiles(compose_dir: &Path) -> Vec<&'static str> {
-    let mut profiles = vec!["init"];
-    let compose_raw = model::fs::read_text(
-        &compose_dir.join("compose.yaml"),
-        contracts::validation::MAX_CONFIG_BYTES,
-    )
-    .unwrap_or_default();
-    for &opt in OptionalService::ALL {
-        if compose_yaml_defines_service(&compose_raw, opt.service_spec().service) {
-            profiles.push(opt.compose_profile());
-        }
-    }
-    profiles
 }

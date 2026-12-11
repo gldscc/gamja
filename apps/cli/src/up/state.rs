@@ -1,29 +1,31 @@
 //! State directory, `.env` (`0600`), bootstrap credentials, `.gitignore`, and token redaction
 //! for `gamja up` / `gamja down` / `gamja status`.
 
-use super::spec::{OptionalService, ServiceSpec, StackProfile};
-use contracts::{controller::PeerRole, validation::MAX_CONFIG_BYTES};
+use super::{
+    direct_tls::{DIRECT_CA_SEED_FILE_NAME, DIRECT_TLS_DIR_NAME, reconcile_direct_tls_material},
+    spec::{
+        OptionalService, ServiceSpec, StackProfile, all_direct_leaf_service_names,
+        resolve_service_node_ids,
+    },
+};
+use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
-use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
-    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
 pub(crate) const ENV_FILE_NAME: &str = ".env";
 pub(crate) const STATE_FILE_NAME: &str = "state.json";
-const SECRETS_DIR_NAME: &str = "secrets";
+pub(crate) const SECRETS_DIR_NAME: &str = "secrets";
 const ADMIN_PASSWORD_FILE_NAME: &str = "admin-password";
-const DIRECT_TLS_DIR_NAME: &str = "direct-tls";
 const GITIGNORE_FILE_NAME: &str = ".gitignore";
 
-const ENV_FILE_MODE: u32 = 0o600;
+pub(crate) const ENV_FILE_MODE: u32 = 0o600;
 const ADMIN_PASSWORD_MODE: u32 = 0o444;
-const DIRECT_TLS_FILE_MODE: u32 = 0o444;
 const GITIGNORE_MODE: u32 = 0o644;
 
 /// Non-secret metadata persisted at `<state-dir>/state.json` (`0600`) so subsequent
@@ -174,23 +176,29 @@ pub fn has_local_state_dir(state_dir: &Path) -> bool {
     state_dir.join(STATE_FILE_NAME).is_file() || state_dir.join(ENV_FILE_NAME).is_file()
 }
 
+/// Prepared state-directory materials returned by [`prepare_state_env`].
+pub struct PreparedStateEnv {
+    pub env_file: EnvFile,
+    pub env_path: PathBuf,
+    pub admin_pw_path: PathBuf,
+    pub effective_node_ids: BTreeMap<String, String>,
+}
+
 /// Ensure `<state-dir>`, `secrets/admin-password`, `.env` (`0600`), direct TLS (when
 /// `--profile direct`), and `.gitignore` (when inside a git work tree) are initialized.
 ///
-/// Reuses any existing `.env` and `secrets/admin-password` verbatim on later runs.
+/// Validates effective `GAMJA_NODE_ID` values and any existing direct-mode certificate tree before
+/// mutating `.env` or creating credentials on disk. Reuses existing `.env` and
+/// `secrets/admin-password` verbatim on later runs.
 pub fn prepare_state_env(
     state_dir: &Path,
     compose_dir: &Path,
     profile: StackProfile,
     with: &[OptionalService],
     workloads: &[ServiceSpec],
-) -> Result<(EnvFile, PathBuf, PathBuf)> {
-    ensure_private_dir(state_dir)?;
-    let abs_state_dir = state_dir
-        .canonicalize()
-        .unwrap_or_else(|_| state_dir.to_path_buf());
+) -> Result<PreparedStateEnv> {
+    let abs_state_dir = absolutize_path(state_dir);
     let env_path = abs_state_dir.join(ENV_FILE_NAME);
-    let admin_pw_path = ensure_admin_password(&abs_state_dir)?;
 
     let (mut env_file, mut dirty) = match EnvFile::load(&env_path)? {
         Some(existing) => (existing, false),
@@ -206,6 +214,29 @@ pub fn prepare_state_env(
             (template, true)
         }
     };
+
+    // Validate effective per-service GAMJA_NODE_ID values against Compose definitions before
+    // writing any state or credentials.
+    let effective_node_ids = resolve_service_node_ids(compose_dir, profile, workloads, &env_file)?;
+
+    // Validate or reconcile the full direct-mode certificate tree BEFORE mutating `.env` or
+    // creating any new credentials so invalid/incomplete cert trees fail cleanly.
+    let managed_direct_tls_dir = if profile == StackProfile::Direct {
+        Some(reconcile_direct_tls_material(
+            &abs_state_dir,
+            compose_dir,
+            &env_file,
+            workloads,
+            &effective_node_ids,
+        )?)
+    } else {
+        None
+    };
+
+    ensure_private_dir(&abs_state_dir)?;
+    let abs_state_dir = absolutize_path(&abs_state_dir);
+    let env_path = abs_state_dir.join(ENV_FILE_NAME);
+    let admin_pw_path = ensure_admin_password(&abs_state_dir)?;
 
     if env_file
         .get("GAMJA_BOOTSTRAP_PASSWORD_FILE")
@@ -226,14 +257,13 @@ pub fn prepare_state_env(
         dirty |= env_file.set("GAMJA_ID_VAULT_UNSEAL_KEY", &key);
     }
 
-    if profile == StackProfile::Direct {
-        let direct_tls_dir = ensure_direct_tls_material(&abs_state_dir, workloads)?;
-        if env_file
+    if let Some(direct_tls_dir) = managed_direct_tls_dir
+        && env_file
             .get("GAMJA_DIRECT_TLS_DIR")
             .is_none_or(|v| v.is_empty() || v == "./secrets/direct-tls")
-        {
-            dirty |= env_file.set("GAMJA_DIRECT_TLS_DIR", &direct_tls_dir.to_string_lossy());
-        }
+    {
+        let abs_tls_dir = absolutize_path(&direct_tls_dir);
+        dirty |= env_file.set("GAMJA_DIRECT_TLS_DIR", &abs_tls_dir.to_string_lossy());
     }
 
     if dirty || !env_path.is_file() {
@@ -244,13 +274,51 @@ pub fn prepare_state_env(
 
     ensure_gitignore_if_in_git_repo(&abs_state_dir)?;
 
-    let resolved_pw_path = env_file
+    let resolved_pw_path = resolve_admin_password_path(&env_file, compose_dir, &admin_pw_path);
+
+    Ok(PreparedStateEnv {
+        env_file,
+        env_path,
+        admin_pw_path: resolved_pw_path,
+        effective_node_ids,
+    })
+}
+
+/// Resolve `GAMJA_BOOTSTRAP_PASSWORD_FILE` consistently with Docker Compose (relative paths are
+/// resolved against `compose_dir`).
+pub fn resolve_admin_password_path(
+    env_file: &EnvFile,
+    compose_dir: &Path,
+    default_pw_path: &Path,
+) -> PathBuf {
+    match env_file
         .get("GAMJA_BOOTSTRAP_PASSWORD_FILE")
         .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or(admin_pw_path);
+    {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                compose_dir.join(p)
+            }
+        }
+        None => default_pw_path.to_path_buf(),
+    }
+}
 
-    Ok((env_file, env_path, resolved_pw_path))
+/// Return true if purging `.env` while retaining Docker volumes would destroy recovery material
+/// needed to unseal an `id-vault` volume.
+pub fn has_id_vault_recovery_risk(
+    saved: &StackState,
+    env_file: &EnvFile,
+    existing_volumes: &BTreeMap<String, String>,
+) -> bool {
+    saved.with.contains(&OptionalService::IdVault)
+        || env_file
+            .get("GAMJA_ID_VAULT_UNSEAL_KEY")
+            .is_some_and(|v| !v.is_empty())
+        || existing_volumes.contains_key("id-vault-data")
 }
 
 /// Derive the printed User Console URL, Admin Console URL, S3 endpoint, and admin password path
@@ -298,24 +366,56 @@ pub fn derive_endpoints(env_file: &EnvFile, admin_password_file: &Path) -> Stack
     }
 }
 
-/// Remove `.env`, `secrets/`, and `state.json` from `<state-dir>` when `--purge` is given.
+/// Remove only bootstrap-owned files from `<state-dir>` when `--purge` is given.
+///
+/// User-created files inside `secrets/` or `secrets/direct-tls/` are preserved; empty directories
+/// are removed tidily after deleting bootstrap-owned files.
 pub fn purge_state_dir(state_dir: &Path) -> Result<bool> {
     let mut removed_any = false;
     for name in [ENV_FILE_NAME, STATE_FILE_NAME] {
-        let path = state_dir.join(name);
-        match fs::remove_file(&path) {
-            Ok(()) => removed_any = true,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.into()),
-        }
+        removed_any |= remove_file_if_exists(&state_dir.join(name))?;
     }
     let secrets = state_dir.join(SECRETS_DIR_NAME);
-    match fs::remove_dir_all(&secrets) {
-        Ok(()) => removed_any = true,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+    removed_any |= remove_file_if_exists(&secrets.join(ADMIN_PASSWORD_FILE_NAME))?;
+    removed_any |= remove_file_if_exists(&secrets.join(DIRECT_CA_SEED_FILE_NAME))?;
+
+    let direct_tls = secrets.join(DIRECT_TLS_DIR_NAME);
+    for leaf_name in ["ca.crt", "tls.crt", "tls.key"] {
+        removed_any |= remove_file_if_exists(&direct_tls.join(leaf_name))?;
     }
+    for svc in all_direct_leaf_service_names() {
+        let svc_dir = direct_tls.join(svc);
+        for leaf_name in ["ca.crt", "tls.crt", "tls.key"] {
+            removed_any |= remove_file_if_exists(&svc_dir.join(leaf_name))?;
+        }
+        remove_dir_if_empty(&svc_dir)?;
+    }
+    remove_dir_if_empty(&direct_tls)?;
+    remove_dir_if_empty(&secrets)?;
     Ok(removed_any)
+}
+
+fn remove_file_if_exists(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn remove_dir_if_empty(dir: &Path) -> Result<()> {
+    match fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Redact any `gjt1.<...>` join token occurrences so secrets never leak to stdout/stderr/logs.
@@ -398,114 +498,7 @@ fn generate_secret_hex_32() -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(model::hex::encode(&*raw)))
 }
 
-fn ensure_direct_tls_material(state_dir: &Path, workloads: &[ServiceSpec]) -> Result<PathBuf> {
-    let secrets_dir = state_dir.join(SECRETS_DIR_NAME);
-    ensure_private_dir(&secrets_dir)?;
-    let tls_root = secrets_dir.join(DIRECT_TLS_DIR_NAME);
-    if tls_root.join("ca.crt").is_file() && tls_root.join("tls.crt").is_file() {
-        return Ok(tls_root);
-    }
-    fs::create_dir_all(&tls_root)?;
-    let now = model::time::now_secs();
-    let (ca_mat, ca_auth) = CaAuthority::generate("gamja-direct-local", now)?;
-    let mut serial: u64 = 2;
-
-    // Root directory holds the gamja-agent leaf (and is shared by gamja-gw-nfs in compose.direct.yaml).
-    let agent_ips = vec![
-        IpAddr::V4(Ipv4Addr::new(172, 30, 95, 10)),
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-    ];
-    let agent_dns = vec![
-        "gamja-agent".to_owned(),
-        "gamja-agent-1".to_owned(),
-        "localhost".to_owned(),
-    ];
-    write_direct_leaf(
-        &tls_root,
-        &ca_auth,
-        &ca_mat.cert_pem,
-        &DirectLeafParams {
-            serial,
-            role: PeerRole::Agent,
-            node_id: "gamja-agent-1",
-            dns_names: &agent_dns,
-            ip_addrs: &agent_ips,
-            now,
-        },
-    )?;
-    serial += 1;
-
-    for svc in workloads {
-        if svc.direct_uses_root_tls {
-            continue;
-        }
-        let svc_dir = tls_root.join(svc.service);
-        fs::create_dir_all(&svc_dir)?;
-        let dns = vec![svc.service.to_owned(), "localhost".to_owned()];
-        write_direct_leaf(
-            &svc_dir,
-            &ca_auth,
-            &ca_mat.cert_pem,
-            &DirectLeafParams {
-                serial,
-                role: svc.role,
-                node_id: svc.node_id,
-                dns_names: &dns,
-                ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
-                now,
-            },
-        )?;
-        serial += 1;
-    }
-
-    Ok(tls_root)
-}
-
-struct DirectLeafParams<'a> {
-    serial: u64,
-    role: PeerRole,
-    node_id: &'a str,
-    dns_names: &'a [String],
-    ip_addrs: &'a [IpAddr],
-    now: u64,
-}
-
-fn write_direct_leaf(
-    dir: &Path,
-    ca: &CaAuthority,
-    ca_pem: &str,
-    params: &DirectLeafParams<'_>,
-) -> Result<()> {
-    let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
-    let leaf = ca.sign_leaf(&LeafCertSpec {
-        serial: params.serial,
-        role: params.role,
-        node_id: params.node_id,
-        dns_names: params.dns_names,
-        ip_addrs: params.ip_addrs,
-        pubkey_sec1: &kp.pubkey_sec1,
-        ttl_secs: LEAF_CERT_TTL_SECS,
-        now_unix_secs: params.now,
-    })?;
-    model::fs::atomic_write(
-        &dir.join("ca.crt"),
-        ca_pem.as_bytes(),
-        Some(DIRECT_TLS_FILE_MODE),
-    )?;
-    model::fs::atomic_write(
-        &dir.join("tls.crt"),
-        leaf.cert_pem.as_bytes(),
-        Some(DIRECT_TLS_FILE_MODE),
-    )?;
-    model::fs::atomic_write(
-        &dir.join("tls.key"),
-        kp.key_pem.as_bytes(),
-        Some(DIRECT_TLS_FILE_MODE),
-    )?;
-    Ok(())
-}
-
-fn ensure_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     enforce_mode(dir, 0o700)
 }
@@ -529,6 +522,18 @@ fn format_https_origin(host: &str, port: &str) -> String {
     } else {
         format!("https://{host}:{port}")
     }
+}
+
+fn absolutize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn origin_has_explicit_port(origin: &str) -> bool {
