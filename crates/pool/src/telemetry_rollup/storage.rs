@@ -2711,8 +2711,10 @@ mod tests {
     #[test]
     fn low_budget_pruning_advances_past_non_bucket_keys_and_preserves_them() -> Result<()> {
         use super::super::downsample::{DIRTY_1H_PREFIX, DIRTY_5M_PREFIX};
-        use super::super::prune::prune_cost;
-        use volume::budget::WriteCost;
+        use super::super::prune::{MAX_PRUNE_SCAN_ROWS_PER_TICK, prune_cost};
+        use super::super::types::encode_bucket;
+        use std::time::Duration;
+        use volume::{KvOp, budget::WriteCost};
 
         let minute = RollupResolution::OneMinute;
         let five = RollupResolution::FiveMinutes;
@@ -2733,8 +2735,10 @@ mod tests {
             1
         );
 
-        // Seed a run of unrelated / malformed non-bucket keys that sort INSIDE
-        // the expired range BEFORE valid buckets under both 1m/ and 5m/.
+        // Seed a run of unrelated / malformed non-bucket keys exceeding the
+        // per-tick scan budget that sort INSIDE the expired range BEFORE valid
+        // buckets under both 1m/ and 5m/.
+        let non_bucket_run_len = MAX_PRUNE_SCAN_ROWS_PER_TICK + 64;
         let mut non_bucket_keys: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for resolution in [minute, five] {
             let prefix = resolution.prefix();
@@ -2758,13 +2762,21 @@ mod tests {
                 key.extend_from_slice(&suffix);
                 non_bucket_keys.push((key, val.to_vec()));
             }
-        }
-        rollups.store().transaction(|tx| {
-            for (key, value) in &non_bucket_keys {
-                tx.put(key, value)?;
+            for ts in 4..(non_bucket_run_len as u64) {
+                let mut key = prefix.to_vec();
+                key.extend_from_slice(&ts.to_be_bytes());
+                key.extend_from_slice(b"!pad");
+                non_bucket_keys.push((key, b"non-bucket-pad".to_vec()));
             }
-            Ok(())
-        })?;
+        }
+        for batch in non_bucket_keys.chunks(16) {
+            rollups.store().transaction(|tx| {
+                for (key, value) in batch {
+                    tx.put(key, value)?;
+                }
+                Ok(())
+            })?;
+        }
 
         // Record valid samples behind the non-bucket key runs and materialize 5m & 1h.
         for (idx, metric) in ["alpha", "beta", "gamma"].iter().enumerate() {
@@ -2776,19 +2788,56 @@ mod tests {
             (3, 3, 3)
         );
 
-        // At 1m TTL: must advance past the 5 non-bucket 1m keys (even with batch limit 1)
-        // and prune all 3 expired 1m buckets while preserving 5m/1h totals and unrelated keys.
-        let r1 = rollups.downsample_and_prune(start + minute.ttl_ms())?;
-        assert_eq!(r1.pruned_1m, 3);
+        // At 1m TTL: tick 1 exhausts the per-tick scan budget on the non-bucket
+        // prefix without reaching the valid 1m buckets.
+        let r1_tick1 = rollups.downsample_and_prune(start + minute.ttl_ms())?;
+        assert_eq!(r1_tick1.pruned_1m, 0);
+
+        // Insert a newly expired older 1m bucket that sorts BEFORE the retained
+        // cursor so we also verify wrap-around revisits older keys.
+        let late_older_bucket =
+            RollupBucket::from_sample(minute, &TelemetrySample::point("late", 0, 7));
+        let late_older_key = encode_rollup_key(minute, 0, "late");
+        let late_older_bytes = encode_bucket(&late_older_bucket)?;
+        rollups.store().commit_kv_ops(
+            &[KvOp::Put(&late_older_key, &late_older_bytes)],
+            Duration::ZERO,
+        )?;
+
+        // Subsequent ticks resume from the retained cursor, prune all 3 expired
+        // 1m buckets behind the run, and wrap around to prune the older bucket.
+        let mut pruned_1m = r1_tick1.pruned_1m;
+        for _ in 0..3 {
+            pruned_1m += rollups
+                .downsample_and_prune(start + minute.ttl_ms())?
+                .pruned_1m;
+            if pruned_1m == 4 {
+                break;
+            }
+        }
+        assert_eq!(pruned_1m, 4);
         assert!(
             rollups
                 .query(minute, None, 0, start + minute.bucket_ms(), 10)?
                 .is_empty()
         );
 
-        // At 5m TTL: must advance past the 5 non-bucket 5m keys and prune all 3 expired 5m buckets.
-        let r2 = rollups.downsample_and_prune(start + five.ttl_ms())?;
-        assert_eq!(r2.pruned_5m, 3);
+        // At 5m TTL: tick 1 prunes only the folded `ts = 0` ("late") 5m parent
+        // before exhausting the scan budget on the non-bucket run; subsequent
+        // tick(s) resume and prune all 3 expired 5m buckets at `start` while
+        // preserving 1h totals.
+        let r2_tick1 = rollups.downsample_and_prune(start + five.ttl_ms())?;
+        assert_eq!(r2_tick1.pruned_5m, 1);
+        let mut pruned_5m = r2_tick1.pruned_5m;
+        for _ in 0..3 {
+            pruned_5m += rollups
+                .downsample_and_prune(start + five.ttl_ms())?
+                .pruned_5m;
+            if pruned_5m == 4 {
+                break;
+            }
+        }
+        assert_eq!(pruned_5m, 4);
         assert!(
             rollups
                 .query(five, None, 0, start + five.bucket_ms(), 10)?
@@ -2797,9 +2846,10 @@ mod tests {
         let hourly = rollups.query(hour, None, start, start, 10)?;
         assert_eq!(hourly.len(), 3);
 
-        // At 1h TTL: prune 1h rows and verify all unrelated keys are intact with zero residual metadata.
+        // At 1h TTL: prune all 4 1h rows ("late" at 0 plus 3 at `start`) and
+        // verify all unrelated keys are intact with zero residual metadata.
         let r3 = rollups.downsample_and_prune(start + hour.ttl_ms())?;
-        assert_eq!(r3.pruned_1h, 3);
+        assert_eq!(r3.pruned_1h, 4);
         let snap = rollups.store().snapshot()?;
         for (key, expected) in &non_bucket_keys {
             assert_eq!(
@@ -2817,6 +2867,85 @@ mod tests {
         ] {
             assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn transient_backfill_cursor_read_error_allows_flush_and_ring_spill() -> Result<()> {
+        use super::super::downsample::{DIRTY_BACKFILL_KEY, DirtyBackfill};
+        use super::super::retirement::{RETIREMENT_KEY, Retirement};
+        use std::time::Duration;
+        use volume::KvOp;
+
+        let (_dir, rollups) = harness(0)?;
+        let minute = RollupResolution::OneMinute;
+        let t0 = RollupResolution::OneHour.bucket_ms();
+
+        // Mark v1 retirement complete while leaving dirty backfill incomplete,
+        // matching an upgraded store after successful retirement.
+        let complete = Retirement::Complete.encode();
+        rollups
+            .store()
+            .commit_kv_ops(&[KvOp::Put(RETIREMENT_KEY, &complete)], Duration::ZERO)?;
+
+        // Case 1: transient backpressure on DIRTY_BACKFILL_KEY point-read after
+        // snapshot acquisition while store commits are also congested must defer
+        // backfill and spill pending buckets to telemetry.ring instead of failing.
+        rollups.record_sample(TelemetrySample::point("cpu", t0, 42))?;
+        *rollups.test_backfill_read_fault.lock() = Some(Error::ResourceExhausted(
+            "read working memory exhausted".into(),
+        ));
+        rollups.test_fault.store(REFUSE, Ordering::SeqCst);
+
+        let spilled = rollups.flush_pending()?;
+        assert_eq!(spilled.spilled_to_ring, 1);
+        assert_eq!(spilled.flushed_to_store, 0);
+        assert!(rollups.pending.lock().is_empty());
+        assert_eq!(
+            rollups
+                .store()
+                .snapshot()?
+                .get_with(DIRTY_BACKFILL_KEY, DirtyBackfill::decode)?,
+            None,
+            "transient backfill read failure must defer backfill without corrupting cursor"
+        );
+
+        // Once contention clears, the next flush replays the spilled bucket and
+        // completes the deferred backfill.
+        let replayed = rollups.flush_pending()?;
+        assert_eq!(replayed.flushed_to_store, 1);
+        assert_eq!(replayed.spilled_to_ring, 0);
+        assert_eq!(
+            rollups
+                .store()
+                .snapshot()?
+                .get_with(DIRTY_BACKFILL_KEY, DirtyBackfill::decode)?,
+            Some(DirtyBackfill::Complete)
+        );
+        let rows = rollups.query(minute, Some("cpu"), t0, t0, 10)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sum, 42);
+
+        // Case 2: momentary transient backpressure on the backfill point-read
+        // alone must let the normal direct flush path proceed.
+        rollups.record_sample(TelemetrySample::point("mem", t0, 99))?;
+        *rollups.test_backfill_read_fault.lock() = Some(Error::ResourceExhausted(
+            "read working memory exhausted".into(),
+        ));
+        let direct = rollups.flush_pending()?;
+        assert_eq!(direct.flushed_to_store, 1);
+        assert_eq!(direct.spilled_to_ring, 0);
+        assert!(rollups.pending.lock().is_empty());
+
+        // Case 3: permanent corruption on DIRTY_BACKFILL_KEY must still fail closed.
+        rollups
+            .store()
+            .commit_kv_ops(&[KvOp::Put(DIRTY_BACKFILL_KEY, b"corrupt")], Duration::ZERO)?;
+        let err = rollups.flush_pending().unwrap_err();
+        assert!(
+            matches!(err, Error::Corruption(_)),
+            "expected permanent corruption error, got {err:?}"
+        );
         Ok(())
     }
 }

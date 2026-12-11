@@ -402,6 +402,14 @@ impl TelemetryRollupStore {
             .max(1)
     }
 
+    fn read_dirty_backfill_state(&self, snap: &Snapshot) -> Result<Option<DirtyBackfill>> {
+        #[cfg(test)]
+        if let Some(err) = self.test_backfill_read_fault.lock().take() {
+            return Err(err);
+        }
+        snap.get_with(DIRTY_BACKFILL_KEY, DirtyBackfill::decode)
+    }
+
     /// Bounded, resumable, one-time initial dirty-window backfill over existing
     /// v2 `1m` and `5m` rows. Uses its own separately versioned durable cursor
     /// (`DIRTY_BACKFILL_KEY`) so stores that already completed v1 retirement
@@ -422,7 +430,11 @@ impl TelemetryRollupStore {
                 Err(err) if is_transient(&err) => return Ok(None),
                 Err(err) => return Err(err),
             };
-            let current = snap.get_with(DIRTY_BACKFILL_KEY, DirtyBackfill::decode)?;
+            let current = match self.read_dirty_backfill_state(&snap) {
+                Ok(current) => current,
+                Err(err) if is_transient(&err) => return Ok(None),
+                Err(err) => return Err(err),
+            };
             let (resolution, after) = match &current {
                 Some(DirtyBackfill::Complete) => return Ok(Some(scanned_rows)),
                 Some(DirtyBackfill::Scan { resolution, after }) => (*resolution, after.as_deref()),

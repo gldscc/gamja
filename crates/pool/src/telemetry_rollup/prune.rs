@@ -20,7 +20,7 @@ pub(super) const MAX_PRUNE_ROWS_PER_TICK: usize = 256;
 /// Upper bound on total keys scanned per resolution per tick so a run of
 /// unrelated non-bucket keys under a resolution prefix cannot trigger an
 /// unbounded scan.
-const MAX_PRUNE_SCAN_ROWS_PER_TICK: usize = MAX_PRUNE_ROWS_PER_TICK * 4;
+pub(super) const MAX_PRUNE_SCAN_ROWS_PER_TICK: usize = MAX_PRUNE_ROWS_PER_TICK * 4;
 /// Scan page size when advancing past a run of non-bucket keys under a low
 /// write batch limit.
 const SKIP_NON_BUCKET_SCAN_LIMIT: usize = 64;
@@ -77,10 +77,20 @@ impl TelemetryRollupStore {
         let prune_batch_limit =
             self.rollup_batch_limit(prune_cost(resolution), WriteCost::default());
         let end_exclusive = cutoff_end_exclusive(resolution, cutoff_ms);
+        let cursor_slot = resolution.to_wire_tag() as usize;
         let mut deleted = 0usize;
         let mut remaining_prune = MAX_PRUNE_ROWS_PER_TICK;
         let mut remaining_scan = MAX_PRUNE_SCAN_ROWS_PER_TICK;
-        let mut cursor: Option<Vec<u8>> = None;
+        let mut cursor: Option<Vec<u8>> =
+            self.prune_cursors.lock()[cursor_slot]
+                .clone()
+                .filter(|key| {
+                    end_exclusive
+                        .as_deref()
+                        .is_none_or(|end| key.as_slice() < end)
+                });
+        let started_with_cursor = cursor.is_some();
+        let mut wrapped = false;
         let mut skipping_non_buckets = false;
 
         while remaining_prune > 0 && remaining_scan > 0 {
@@ -105,6 +115,12 @@ impl TelemetryRollupStore {
                 Err(err) => return Err(err),
             };
             if page.entries.is_empty() {
+                cursor = None;
+                if started_with_cursor && !wrapped {
+                    wrapped = true;
+                    skipping_non_buckets = false;
+                    continue;
+                }
                 break;
             }
             let mut chunk: Vec<(u64, &str, &[u8])> = Vec::with_capacity(max_chunk);
@@ -129,11 +145,16 @@ impl TelemetryRollupStore {
             if chunk.is_empty() {
                 // Preserve unrelated/non-bucket keys and advance past empty
                 // decoded pages within the bounded per-tick scan budget.
-                skipping_non_buckets = true;
                 cursor = next_cursor;
                 if cursor.is_none() {
+                    if started_with_cursor && !wrapped {
+                        wrapped = true;
+                        skipping_non_buckets = false;
+                        continue;
+                    }
                     break;
                 }
+                skipping_non_buckets = true;
                 continue;
             }
             skipping_non_buckets = false;
@@ -161,9 +182,15 @@ impl TelemetryRollupStore {
             remaining_prune = remaining_prune.saturating_sub(chunk.len());
             cursor = next_cursor;
             if cursor.is_none() {
+                if started_with_cursor && !wrapped {
+                    wrapped = true;
+                    skipping_non_buckets = false;
+                    continue;
+                }
                 break;
             }
         }
+        self.prune_cursors.lock()[cursor_slot] = cursor;
         Ok(deleted)
     }
 
