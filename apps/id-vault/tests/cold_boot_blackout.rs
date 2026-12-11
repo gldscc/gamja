@@ -689,7 +689,7 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
             .expect("metrics listener must be active")
     );
     let (rst, _) = http_call(&client, Method::GET, &format!("{base}/readyz"), &[], vec![]).await?;
-    assert_eq!(rst, 503);
+    assert_eq!(rst, 200);
     let (mrst, _) = http_call(
         &client,
         Method::GET,
@@ -698,7 +698,11 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
         vec![],
     )
     .await?;
-    assert_eq!(mrst, 503);
+    assert_eq!(mrst, 200);
+    // The service endpoint is available for auth and lifecycle operations, not crypto.
+    let (crypto_status, _) =
+        http_call(&client, Method::POST, &format!("{base}/sts"), &[], vec![]).await?;
+    assert_eq!(crypto_status, 503);
 
     let shamir_adm = [
         ("content-type", "application/json"),
@@ -717,7 +721,8 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     let keys = init_json["keys"].as_array().expect("keys");
     assert_eq!(keys.len(), 3);
 
-    // Seal, verify BOTH :8084/readyz and :9090/readyz fail closed with 503, then unseal with 2 of 3 shares.
+    // Seal without withdrawing the initialized auth front door from either readiness endpoint,
+    // verify the crypto gate remains closed, then unseal with 2 of 3 shares.
     let _ = http_call(
         &client,
         Method::POST,
@@ -737,7 +742,10 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
         vec![],
     )
     .await?;
-    assert_eq!((sealed_http, sealed_metrics), (503, 503));
+    assert_eq!((sealed_http, sealed_metrics), (200, 200));
+    let (crypto_status, _) =
+        http_call(&client, Method::POST, &format!("{base}/sts"), &[], vec![]).await?;
+    assert_eq!(crypto_status, 503);
     for key in [keys[0].as_str().expect("k0"), keys[2].as_str().expect("k2")] {
         let _ = http_call(
             &client,

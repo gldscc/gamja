@@ -345,6 +345,17 @@ spec:
       ports:
         - {port: 53, protocol: UDP}
         - {port: 53, protocol: TCP}
+    {{- if .Values.auth.oidc.enabled }}
+    {{- with .Values.idVault.oidcEgressCIDRs }}
+    # Explicit provider discovery, token exchange and JWKS endpoints; HTTPS only.
+    - to:
+        {{- range . }}
+        - ipBlock: {cidr: {{ . | quote }}}
+        {{- end }}
+      ports:
+        - {port: 443, protocol: TCP}
+    {{- end }}
+    {{- end }}
     {{- with .Values.idVault.externalEgressCIDRs }}
     - to:
         {{- range . }}

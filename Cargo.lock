@@ -1868,6 +1868,7 @@ dependencies = [
  "contracts",
  "ed25519-dalek",
  "gamja-edge",
+ "gamja-id",
  "gateway-kit",
  "http",
  "http-body-util",

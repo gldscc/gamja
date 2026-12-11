@@ -61,6 +61,12 @@ impl NodePhase {
         }
     }
 
+    /// The listener and credential authority are initialized even while vault keys are sealed.
+    /// Crypto routes enforce the seal independently of service readiness.
+    pub const fn is_service_ready(self) -> bool {
+        !matches!(self, Self::Bootstrapping)
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Bootstrapping => "Bootstrapping",
@@ -136,7 +142,7 @@ impl IdVaultNode {
                 mbind,
                 Arc::new(move || {
                     let phase = m_slot.current_phase();
-                    let is_ready = r_gate.load(Ordering::Acquire) && phase == NodePhase::Ready;
+                    let is_ready = r_gate.load(Ordering::Acquire) && phase.is_service_ready();
                     MetricsSnapshot {
                         ready: is_ready,
                         fenced: false,
@@ -480,7 +486,7 @@ where
         );
     }
     if req.method() == http::Method::GET && path == "/readyz" {
-        let is_ready = ready_gate.load(Ordering::Acquire) && phase == NodePhase::Ready;
+        let is_ready = ready_gate.load(Ordering::Acquire) && phase.is_service_ready();
         let code = if is_ready {
             StatusCode::OK
         } else {

@@ -1,20 +1,28 @@
 //! Live `gamja-edge` (`PeerRole::Edge`) -> `gw-webdav` cluster HTTP/2 + mTLS hop: WebDAV
 //! `PUT`/`GET`/`PROPFIND`/`PROPPATCH` sent over h2c with only `:authority` must pass the gateway's Host,
-//! Origin and CSRF checks exactly as over HTTP/1.1.
+//! Origin and CSRF checks exactly as over HTTP/1.1. The same dedicated public WebDAV host routes
+//! login, DAV credential issuance and static-key CRUD to the real (sealed) gamja-id listener.
 
 use super::{MemCatalog, mount_tables, test_mtls};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use contracts::{
     containers::{Container, Kind as ContainerKind},
     table::PlatformTableClient,
     test_support::{MemFiles, MemTable},
 };
-use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnderTest};
+use gamja_edge::{
+    config::UpstreamTarget,
+    router::{EdgeRole, RouterConfig},
+    test_support::EdgeUnderTest,
+};
 use gamja_gw_webdav::{WebdavGatewayConfig, WebdavGatewayNode, config::BootstrapSettings};
+use gamja_id::{IdVaultNode, NodePhase, config::IdVaultAppConfig};
 use http::{Method, Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2::SendRequest;
 use model::{DatasetId, Result};
+use serde_json::{Value, json};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -25,8 +33,8 @@ use transport::{
 };
 use xmltree::Element;
 
-const AUTHORITY: &str = "127.0.0.1:8081";
-const ORIGIN: &str = "https://127.0.0.1:8081";
+const DAV_HOST: &str = "dav.gamja.test";
+const ORIGIN: &str = "https://dav.gamja.test";
 const ADMIN_PW: &str = "Webdav-Edge-Pass-1234!";
 
 struct Session {
@@ -36,17 +44,147 @@ struct Session {
 
 impl Session {
     fn request(&self, method: &[u8], path: &str, body: Bytes) -> Request<Full<Bytes>> {
-        Request::builder()
-            .method(Method::from_bytes(method).unwrap())
-            .version(Version::HTTP_2)
-            .uri(format!("http://{AUTHORITY}{path}"))
-            .header("x-forwarded-proto", "https")
-            .header("cookie", &self.cookie)
-            .header("origin", ORIGIN)
-            .header("x-csrf-token", &self.csrf)
-            .body(Full::new(body))
-            .unwrap()
+        let mut req = public_request(method, path, body);
+        req.headers_mut()
+            .insert("cookie", self.cookie.parse().unwrap());
+        req.headers_mut()
+            .insert("x-csrf-token", self.csrf.parse().unwrap());
+        req
     }
+}
+
+fn public_request(method: &[u8], path: &str, body: Bytes) -> Request<Full<Bytes>> {
+    Request::builder()
+        .method(Method::from_bytes(method).unwrap())
+        .version(Version::HTTP_2)
+        .uri(format!("http://{DAV_HOST}{path}"))
+        .header("x-forwarded-proto", "https")
+        .header("origin", ORIGIN)
+        .body(Full::new(body))
+        .unwrap()
+}
+
+fn json_body(value: Value) -> Bytes {
+    Bytes::from(serde_json::to_vec(&value).unwrap())
+}
+
+fn with_json_content_type(mut req: Request<Full<Bytes>>) -> Request<Full<Bytes>> {
+    req.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    req
+}
+
+async fn login(sender: &mut SendRequest<Full<Bytes>>) -> Session {
+    let req = || {
+        with_json_content_type(public_request(
+            b"POST",
+            "/auth/local/login",
+            json_body(json!({"username": "admin", "password": ADMIN_PW})),
+        ))
+    };
+    let mut wrong_origin = req();
+    wrong_origin.headers_mut().insert(
+        http::header::ORIGIN,
+        http::HeaderValue::from_static("https://console.gamja.test"),
+    );
+    assert_eq!(send(sender, wrong_origin).await.0, StatusCode::UNAUTHORIZED);
+    let res = sender.send_request(req()).await.unwrap();
+    assert_eq!(res.version(), Version::HTTP_2);
+    assert_eq!(res.status(), StatusCode::OK);
+    let cookie = res.headers()["set-cookie"].to_str().unwrap();
+    assert!(cookie.starts_with("gamja_session="));
+    for attribute in ["HttpOnly", "Secure", "Path=/", "SameSite=Strict"] {
+        assert!(
+            cookie.split("; ").any(|part| part == attribute),
+            "{attribute}"
+        );
+    }
+    assert!(
+        !cookie.contains("Domain="),
+        "session cookie must be host-only"
+    );
+    let cookie = cookie.split(';').next().unwrap().to_owned();
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        cookie,
+        format!("gamja_session={}", body["cookie"].as_str().unwrap())
+    );
+    Session {
+        cookie,
+        csrf: body["csrf_token"].as_str().unwrap().to_owned(),
+    }
+}
+
+async fn issue_dav_credential(sender: &mut SendRequest<Full<Bytes>>, session: &Session) -> String {
+    let request = || session.request(b"POST", "/auth/dav/credentials", Bytes::new());
+    let mut no_csrf = request();
+    no_csrf.headers_mut().remove("x-csrf-token");
+    assert_eq!(send(sender, no_csrf).await.0, StatusCode::UNAUTHORIZED);
+    let (status, body) = send(sender, request()).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let dav: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(dav["username"], "oidc");
+    let password = dav["password"].as_str().unwrap();
+    assert!(password.starts_with("dav1_"));
+    format!("Basic {}", STANDARD.encode(format!("oidc:{password}")))
+}
+
+async fn assert_static_key_crud(sender: &mut SendRequest<Full<Bytes>>, session: &Session) {
+    let path = "/auth/v1/static-keys";
+    let create = json!({
+        "name": "dav-edge-ci",
+        "description": "dedicated WebDAV host",
+        "policy_json": r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::edge-bucket/*"}]}"#
+    });
+    let (status, body) = send(
+        sender,
+        with_json_content_type(session.request(b"POST", path, json_body(create))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    let key = created["access_key"].as_str().unwrap();
+    assert!(auth::static_key::is_static_access_key(key));
+    let (status, body) = send(sender, session.request(b"GET", path, Bytes::new())).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        listed["static_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["access_key"] == key)
+    );
+
+    let key_path = format!("{path}/{key}");
+    let disabled = json_body(json!({"disabled": true}));
+    let (status, body) = send(
+        sender,
+        with_json_content_type(session.request(b"PATCH", &key_path, disabled)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let patched: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(patched["disabled"], true);
+    assert_eq!(
+        send(sender, session.request(b"DELETE", &key_path, Bytes::new()))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, body) = send(sender, session.request(b"GET", path, Bytes::new())).await;
+    assert_eq!(status, StatusCode::OK);
+    let listed: Value = serde_json::from_slice(&body).unwrap();
+    let entry = listed["static_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["access_key"] == key)
+        .unwrap();
+    assert_eq!(entry["revoked"], true);
 }
 
 async fn send(
@@ -152,18 +290,8 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
         seed_cfg,
     )
     .await?;
-    // The credential authority (`gamja-id` in production) owns login; gw-webdav only verifies.
-    let login = seed_auth
-        .local_login(
-            Ipv4Addr::LOCALHOST.into(),
-            "admin",
-            ADMIN_PW.to_owned().into(),
-        )
-        .await?;
-    let session = Session {
-        cookie: format!("gamja_session={}", login.cookie),
-        csrf: login.csrf_token,
-    };
+    // Seed only the platform auth state, as console bootstrap does in production.
+    // Login and all credential mutations below must pass through the actual edge.
     seed_auth.quiesce(Duration::from_secs(2)).await?;
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(32), files))
@@ -197,12 +325,46 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
     })
     .await?;
 
-    let gw_addr = gw.webdav_addr().to_string();
-    let edge = EdgeUnderTest::start(EdgeRole::Data, mtls.edge_slot(), |up| {
-        up.gw_webdav = UpstreamTarget::new(gw_addr, "localhost");
+    let id = IdVaultNode::start(IdVaultAppConfig {
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        metrics_bind: None,
+        public_origin: ORIGIN.into(),
+        bootstrap: Some(BootstrapSettings {
+            agent_addr: Some(agent.address().to_string()),
+            tls_dir: Some(mtls.id_tls_dir.clone()),
+            ..BootstrapSettings::default()
+        }),
+        ..IdVaultAppConfig::default()
     })
+    .await?;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while id.phase() == NodePhase::Bootstrapping {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("gamja-id authority must initialize");
+    assert_eq!(id.phase(), NodePhase::Sealed, "no auto-unseal configured");
+
+    let gw_addr = gw.webdav_addr().to_string();
+    let id_addr = id.http_addr().to_string();
+    let edge = EdgeUnderTest::start_with_router(
+        EdgeRole::Data,
+        mtls.edge_slot(),
+        RouterConfig {
+            webdav_host: Some(DAV_HOST.into()),
+            ..RouterConfig::unified_default()
+        },
+        |up| {
+            up.gw_webdav = UpstreamTarget::new(gw_addr, "localhost");
+            up.id_vault = UpstreamTarget::new(id_addr, "localhost");
+        },
+    )
     .await;
     let mut sender = edge.h2c::<Full<Bytes>>().await;
+    let session = login(&mut sender).await;
+    let dav_auth = issue_dav_credential(&mut sender, &session).await;
+    assert_static_key_crud(&mut sender, &session).await;
 
     let doc = Bytes::from("webdav-over-edge-h2|".repeat(4096));
     let put = session.request(b"PUT", "/dav/docs/edge.txt", doc.clone());
@@ -214,6 +376,14 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
         session.request(b"GET", "/dav/docs/edge.txt", Bytes::new()),
     )
     .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, doc);
+    // Native DAV clients can use the newly issued credential at the SAME public origin.
+    let mut native = public_request(b"GET", "/dav/docs/edge.txt", Bytes::new());
+    native
+        .headers_mut()
+        .insert(http::header::AUTHORIZATION, dav_auth.parse().unwrap());
+    let (status, body) = send(&mut sender, native).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, doc);
     assert_proppatch_multistatus(&mut sender, &session).await;
@@ -229,7 +399,7 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
     let anon = Request::builder()
         .method(Method::from_bytes(b"PROPFIND").unwrap())
         .version(Version::HTTP_2)
-        .uri(format!("http://{AUTHORITY}/dav/docs/"))
+        .uri(format!("http://{DAV_HOST}/dav/docs/"))
         .header("x-forwarded-proto", "https")
         .body(Full::new(Bytes::new()))
         .unwrap();
@@ -238,6 +408,7 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
     drop(sender);
     edge.stop().await;
     gw.shutdown().await?;
+    id.shutdown().await?;
     agent.shutdown()?;
     Ok(())
 }

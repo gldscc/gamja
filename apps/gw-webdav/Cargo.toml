@@ -29,6 +29,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 gamja-edge = { path = "../edge", features = ["test-support"] }
+gamja-id = { path = "../id-vault" }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 ed25519-dalek.workspace = true

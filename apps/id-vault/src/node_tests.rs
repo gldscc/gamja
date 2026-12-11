@@ -38,6 +38,13 @@ async fn route(method: Method, path: &str, role: PeerRole) -> (StatusCode, Bytes
     (status, resp.into_body().collect().await.unwrap().to_bytes())
 }
 
+#[test]
+fn service_readiness_is_independent_of_the_crypto_seal() {
+    assert!(!NodePhase::Bootstrapping.is_service_ready());
+    assert!(NodePhase::Sealed.is_service_ready());
+    assert!(NodePhase::Ready.is_service_ready());
+}
+
 #[tokio::test]
 async fn bootstrapping_node_answers_peer_rpcs_with_typed_retriable_envelope() {
     for rpc in IdVaultRpc::ALL {

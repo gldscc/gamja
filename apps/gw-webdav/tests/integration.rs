@@ -67,6 +67,7 @@ struct TestMtls {
     edge_cert: Vec<u8>,
     edge_key: Vec<u8>,
     client_tls_dir: std::path::PathBuf,
+    id_tls_dir: std::path::PathBuf,
 }
 
 impl TestMtls {
@@ -113,6 +114,9 @@ fn test_mtls() -> Result<TestMtls> {
     let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
     let client_tls_dir = dir.path().join("client-tls");
     write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
+    let (id_cert, id_key) = issue(13, pki::PeerRole::IdVault, "id-vault-1")?;
+    let id_tls_dir = dir.path().join("id-tls");
+    write_pki_files_atomic(&id_tls_dir, &ca, &id_cert, &id_key)?;
     Ok(TestMtls {
         _dir: dir,
         ca,
@@ -123,6 +127,7 @@ fn test_mtls() -> Result<TestMtls> {
         edge_cert,
         edge_key,
         client_tls_dir,
+        id_tls_dir,
     })
 }
 

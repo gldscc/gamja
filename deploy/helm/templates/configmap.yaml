@@ -212,7 +212,7 @@ data:
   gw-webdav.toml: |
     bind = {{ printf "0.0.0.0:%d" (int .Values.webdav.port) | quote }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.webdav.metricsPort) | quote }}
-    public_origin = {{ .Values.auth.publicOrigin | quote }}
+    public_origin = {{ include "gamja.webdavPublicOrigin" . | quote }}
     share_public_host = {{ printf "%s-gw-nfs" $fullname | quote }}
     share_public_port = {{ int .Values.nfs.port }}
     read_only = {{ .Values.webdav.readOnly }}
@@ -363,7 +363,7 @@ data:
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.idVault.metricsPort) | quote }}
     issuer = {{ default (printf "http://%s-id-vault:%d" $fullname (int .Values.idVault.port)) .Values.idVault.issuer | quote }}
     region = {{ .Values.idVault.region | quote }}
-    public_origin = {{ .Values.auth.publicOrigin | quote }}
+    public_origin = {{ include "gamja.webdavPublicOrigin" . | quote }}
     shamir_threshold = {{ int .Values.idVault.shamirThreshold }}
     shamir_shares = {{ int .Values.idVault.shamirShares }}
     max_connections = {{ int .Values.idVault.maxConnections }}
