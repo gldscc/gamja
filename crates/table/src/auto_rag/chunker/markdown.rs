@@ -82,6 +82,24 @@ fn parse_list_marker(
     Some((content_col, col, start_idx + marker_len + ws_bytes))
 }
 
+fn is_thematic_break(rest: &str) -> bool {
+    let Some(&marker) = rest.as_bytes().first() else {
+        return false;
+    };
+    if !matches!(marker, b'-' | b'_' | b'*') {
+        return false;
+    }
+    let mut count = 0usize;
+    for &byte in rest.as_bytes() {
+        if byte == marker {
+            count += 1;
+        } else if byte != b' ' && byte != b'\t' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
 fn parse_fence_run(rest: &str) -> Option<(u8, usize, &str)> {
     let first = *rest.as_bytes().first()?;
     if first != b'`' && first != b'~' {
@@ -107,30 +125,28 @@ struct MarkdownFenceState {
 }
 
 impl MarkdownFenceState {
-    fn in_fence(&self) -> bool {
-        self.active_fence.is_some()
-    }
-
-    fn update(&mut self, line: &str) {
+    /// Advance container and fence state for `line`, returning whether `line`
+    /// belongs to a fenced code block (opening, body, or closing fence).
+    fn step(&mut self, line: &str) -> bool {
         let (leading_cols, content_idx) = leading_indent(line);
         if content_idx == line.len() {
-            return;
+            return self.active_fence.is_some();
         }
 
         if let Some(ref fence) = self.active_fence {
-            if leading_cols < fence.base_col
-                || leading_cols - fence.base_col > MAX_FENCE_INDENT_COLS
-            {
-                return;
-            }
-            if let Some((marker, len, rest)) = parse_fence_run(&line[content_idx..])
-                && marker == fence.marker
-                && len >= fence.len
-                && rest.bytes().all(|b| b == b' ' || b == b'\t')
-            {
+            if leading_cols < fence.base_col {
                 self.active_fence = None;
+            } else {
+                if leading_cols - fence.base_col <= MAX_FENCE_INDENT_COLS
+                    && let Some((marker, len, rest)) = parse_fence_run(&line[content_idx..])
+                    && marker == fence.marker
+                    && len >= fence.len
+                    && rest.bytes().all(|b| b == b' ' || b == b'\t')
+                {
+                    self.active_fence = None;
+                }
+                return true;
             }
-            return;
         }
 
         while self
@@ -146,14 +162,17 @@ impl MarkdownFenceState {
         loop {
             let base_col = self.list_indents.last().copied().unwrap_or(0);
             if cur_col < base_col || cur_col - base_col > MAX_FENCE_INDENT_COLS {
-                return;
+                return false;
+            }
+            if is_thematic_break(&line[cur_idx..]) {
+                return false;
             }
             if let Some((content_col, next_col, next_idx)) =
                 parse_list_marker(line, cur_col, cur_idx)
             {
                 self.list_indents.push(content_col);
                 if next_idx == line.len() {
-                    return;
+                    return false;
                 }
                 cur_col = next_col;
                 cur_idx = next_idx;
@@ -167,8 +186,9 @@ impl MarkdownFenceState {
                     len,
                     base_col,
                 });
+                return true;
             }
-            return;
+            return false;
         }
     }
 }
@@ -182,7 +202,7 @@ fn segment_markdown(text: &str) -> Vec<(usize, usize)> {
     for raw_line in text.split_inclusive('\n') {
         let line = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim_start();
-        let in_fence = fence_state.in_fence();
+        let in_fence = fence_state.step(line);
         let is_heading = !in_fence
             && trimmed.starts_with('#')
             && trimmed.trim_start_matches('#').starts_with(' ');
@@ -194,7 +214,6 @@ fn segment_markdown(text: &str) -> Vec<(usize, usize)> {
             spans.push((seg_start, offset));
             seg_start = offset + raw_line.len();
         }
-        fence_state.update(line);
         offset += raw_line.len();
     }
     if seg_start < text.len() {
@@ -367,245 +386,5 @@ fn segment_plain(text: &str) -> Vec<(usize, usize)> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::segment_markdown;
-    use crate::auto_rag::chunker::{ContentFormat, chunk_text};
-
-    #[test]
-    fn longer_backtick_fence_keeps_nested_shorter_fences_and_headings_together() {
-        let doc = concat!(
-            "# Intro\n\n",
-            "````markdown\n",
-            "```rust\n",
-            "# Not a heading\n\n",
-            "fn main() {}\n",
-            "```\n",
-            "~~~\n",
-            "## Also not a heading\n",
-            "~~~\n",
-            "````\n\n",
-            "# After\n",
-            "Body text.\n",
-        );
-
-        let spans = segment_markdown(doc);
-        let slices: Vec<&str> = spans.iter().map(|&(s, e)| &doc[s..e]).collect();
-
-        assert_eq!(
-            slices,
-            vec![
-                "# Intro\n",
-                concat!(
-                    "````markdown\n",
-                    "```rust\n",
-                    "# Not a heading\n\n",
-                    "fn main() {}\n",
-                    "```\n",
-                    "~~~\n",
-                    "## Also not a heading\n",
-                    "~~~\n",
-                    "````\n",
-                ),
-                "# After\nBody text.\n",
-            ]
-        );
-    }
-
-    #[test]
-    fn mixed_delimiter_and_shorter_tilde_fences_do_not_close_enclosing_fence() {
-        let doc = concat!(
-            "~~~~md\n",
-            "````\n",
-            "# Inside tilde fence\n\n",
-            "~~~\n",
-            "still inside\n",
-            "~~~~~\n\n",
-            "# Outside\n",
-        );
-
-        let spans = segment_markdown(doc);
-        let slices: Vec<&str> = spans.iter().map(|&(s, e)| &doc[s..e]).collect();
-
-        assert_eq!(
-            slices,
-            vec![
-                concat!(
-                    "~~~~md\n",
-                    "````\n",
-                    "# Inside tilde fence\n\n",
-                    "~~~\n",
-                    "still inside\n",
-                    "~~~~~\n",
-                ),
-                "# Outside\n",
-            ]
-        );
-    }
-
-    #[test]
-    fn closing_fence_requires_empty_trailing_info_and_inline_backticks_do_not_open() {
-        let doc = concat!(
-            "```inline```\n",
-            "# Real Heading\n",
-            "````markdown\n",
-            "````rust\n",
-            "# Still inside fence\n",
-            "````   \r\n",
-            "# After Heading\n",
-        );
-
-        let spans = segment_markdown(doc);
-        let slices: Vec<&str> = spans.iter().map(|&(s, e)| &doc[s..e]).collect();
-
-        assert_eq!(
-            slices,
-            vec![
-                "```inline```\n",
-                concat!(
-                    "# Real Heading\n",
-                    "````markdown\n",
-                    "````rust\n",
-                    "# Still inside fence\n",
-                    "````   \r\n",
-                ),
-                "# After Heading\n",
-            ]
-        );
-    }
-
-    #[test]
-    fn nested_fences_preserve_utf8_boundaries_and_chunk_spans() {
-        let doc = concat!(
-            "# 한글 제목 🚀\n\n",
-            "````markdown\n",
-            "```python\n",
-            "# 주석 제목 — 분할 금지\n\n",
-            "print(\"안녕하세요 🎉\")\n",
-            "```\n",
-            "~~~\n",
-            "끝\n",
-            "````\n\n",
-            "# 다음 섹션\n",
-            "본문입니다.\n",
-        );
-
-        let spans = segment_markdown(doc);
-        assert_eq!(spans.len(), 3);
-        for &(start, end) in &spans {
-            assert!(doc.is_char_boundary(start));
-            assert!(doc.is_char_boundary(end));
-            assert!(start < end);
-        }
-        assert!(doc[spans[1].0..spans[1].1].contains("# 주석 제목 — 분할 금지"));
-        assert!(doc[spans[1].0..spans[1].1].contains("print(\"안녕하세요 🎉\")"));
-
-        let chunks = chunk_text(doc, ContentFormat::Markdown, 256, 0);
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].byte_start, 0);
-        assert_eq!(chunks[0].byte_end, doc.len());
-        assert_eq!(chunks[0].text, doc.trim());
-    }
-
-    #[test]
-    fn indented_code_fence_literals_do_not_open_fence_and_resume_at_heading() {
-        let doc = concat!(
-            "# Markdown Guide\n\n",
-            "    ```python\n",
-            "    ~~~python\n\n",
-            "# Next section\n",
-            "First paragraph.\n\n",
-            "Second paragraph.\n",
-        );
-
-        let spans = segment_markdown(doc);
-        let slices: Vec<&str> = spans.iter().map(|&(s, e)| &doc[s..e]).collect();
-
-        assert_eq!(
-            slices,
-            vec![
-                "# Markdown Guide\n",
-                "    ```python\n    ~~~python\n",
-                "# Next section\nFirst paragraph.\n",
-                "Second paragraph.\n",
-            ]
-        );
-
-        let tab_doc = concat!(
-            "# Tab Guide\n\n",
-            "\t```python\n",
-            " \t~~~python\n\n",
-            "# After tab examples\n",
-            "Resumed paragraph.\n",
-        );
-
-        let tab_spans = segment_markdown(tab_doc);
-        let tab_slices: Vec<&str> = tab_spans.iter().map(|&(s, e)| &tab_doc[s..e]).collect();
-
-        assert_eq!(
-            tab_slices,
-            vec![
-                "# Tab Guide\n",
-                "\t```python\n \t~~~python\n",
-                "# After tab examples\nResumed paragraph.\n",
-            ]
-        );
-    }
-
-    #[test]
-    fn indented_closing_fence_requires_fewer_than_four_columns() {
-        let doc = concat!(
-            "# Intro\n\n",
-            "   ```rust\n",
-            "   # Not a heading\n\n",
-            "    ```\n",
-            "\t```\n",
-            "   # Still inside fence\n",
-            "  ```\n\n",
-            "# After\n",
-            "Body text.\n",
-        );
-
-        let spans = segment_markdown(doc);
-        let slices: Vec<&str> = spans.iter().map(|&(s, e)| &doc[s..e]).collect();
-
-        assert_eq!(
-            slices,
-            vec![
-                "# Intro\n",
-                concat!(
-                    "   ```rust\n",
-                    "   # Not a heading\n\n",
-                    "    ```\n",
-                    "\t```\n",
-                    "   # Still inside fence\n",
-                    "  ```\n",
-                ),
-                "# After\nBody text.\n",
-            ]
-        );
-    }
-
-    #[test]
-    fn list_item_fence_indentation_is_measured_relative_to_item_content_column() {
-        let doc = concat!(
-            "- Example\n\n",
-            "  ~~~rust\n",
-            "  let x = 1;\n",
-            "    ~~~\n\n",
-            "# After\n",
-            "Body\n",
-        );
-
-        let spans = segment_markdown(doc);
-        let slices: Vec<&str> = spans.iter().map(|&(s, e)| &doc[s..e]).collect();
-
-        assert_eq!(
-            slices,
-            vec![
-                "- Example\n",
-                "  ~~~rust\n  let x = 1;\n    ~~~\n",
-                "# After\nBody\n",
-            ]
-        );
-    }
-}
+#[path = "markdown_tests.rs"]
+mod tests;
