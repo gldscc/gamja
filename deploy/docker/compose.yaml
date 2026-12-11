@@ -16,6 +16,17 @@ x-io-uring-security: &io-uring-security
   <<: *security
   security_opt: ["no-new-privileges:true", "seccomp=../seccomp/gamja-io_uring.json"]
 
+# Canonical cold-boot healthcheck policy for stateless gateways, consoles, edge, and id-vault.
+# During cold boot these services wait for `gamja-agent` and the credential authority before
+# binding `/readyz`, so `start_period` keeps them in `starting` across the cold-boot window while
+# `start_interval` promotes them to `healthy` promptly once ready.
+x-gateway-healthcheck: &gateway-healthcheck
+  interval: 10s
+  timeout: 3s
+  retries: 3
+  start_period: 120s
+  start_interval: 2s
+
 services:
   # ---------------------------------------------------------------------------
   # One-off explicit initializers (`--profile init`) — never run automatically
@@ -82,6 +93,7 @@ services:
       timeout: 3s
       retries: 3
       start_period: 15s
+      start_interval: 2s
     stop_grace_period: 30s
     restart: unless-stopped
 
@@ -126,7 +138,8 @@ services:
       interval: 10s
       timeout: 3s
       retries: 3
-      start_period: 25s
+      start_period: 60s
+      start_interval: 2s
     stop_grace_period: ${GAMJA_STOP_GRACE_PERIOD:-90s}
     restart: unless-stopped
 
@@ -172,11 +185,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_CONSOLE_USER_INTERNAL_IP:-172.30.95.40}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-console-user, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -218,11 +228,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_CONSOLE_ADMIN_INTERNAL_IP:-172.30.95.51}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-console-admin, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -258,11 +265,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_S3_INTERNAL_IP:-172.30.95.41}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-gw-s3, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -311,11 +315,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_EDGE_DATA_INTERNAL_IP:-172.30.95.50}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-edge, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -360,11 +361,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_EDGE_CONTROL_INTERNAL_IP:-172.30.95.52}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-edge, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -405,11 +403,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_NFS_INTERNAL_IP:-172.30.95.42}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-gw-nfs, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -445,11 +440,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_REGISTRY_INTERNAL_IP:-172.30.95.43}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-gw-registry, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -486,11 +478,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_WEBDAV_INTERNAL_IP:-172.30.95.44}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-gw-webdav, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -527,11 +516,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_TABLE_INTERNAL_IP:-172.30.95.45}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-gw-table, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -568,11 +554,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_SQS_INTERNAL_IP:-172.30.95.46}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-gw-sqs, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -617,11 +600,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_FUNCTION_INTERNAL_IP:-172.30.95.49}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-gw-function, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 85s
     restart: unless-stopped
 
@@ -658,11 +638,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_ID_VAULT_INTERNAL_IP:-172.30.95.47}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-id, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -702,11 +679,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_RDB_INTERNAL_IP:-172.30.95.48}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-gw-rdb, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
@@ -748,11 +722,8 @@ services:
       gamja-internal:
         ipv4_address: ${GAMJA_GW_KVSTORE_INTERNAL_IP:-172.30.95.53}
     healthcheck:
+      <<: *gateway-healthcheck
       test: [CMD, /usr/local/bin/gamja-gw-kvstore, probe, "http://127.0.0.1:9090/readyz"]
-      interval: 10s
-      timeout: 3s
-      retries: 3
-      start_period: 20s
     stop_grace_period: 45s
     restart: unless-stopped
 
