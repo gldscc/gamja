@@ -352,6 +352,42 @@ pub enum KeyScalar {
     Binary(Vec<u8>),
 }
 
+/// A checked key component whose decimal representation is ready for encoding.
+pub struct ValidatedKeyScalar<'a>(ValidatedKeyValue<'a>);
+
+enum ValidatedKeyValue<'a> {
+    String(&'a str),
+    Number(CanonicalNumber),
+    Binary(&'a [u8]),
+}
+
+impl ValidatedKeyScalar<'_> {
+    /// Append the order-preserving, prefix-free encoding to an existing key buffer.
+    pub fn append_order_key(&self, out: &mut Vec<u8>) {
+        match &self.0 {
+            ValidatedKeyValue::String(s) => {
+                out.push(0x10);
+                encode_escaped_bytes(s.as_bytes(), out);
+            }
+            ValidatedKeyValue::Number(n) => {
+                out.push(0x20);
+                n.encode_order_bytes(out);
+            }
+            ValidatedKeyValue::Binary(b) => {
+                out.push(0x30);
+                encode_escaped_bytes(b, out);
+            }
+        }
+    }
+
+    /// Return the order-preserving, prefix-free encoding.
+    pub fn encode_order_key(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        self.append_order_key(&mut out);
+        out
+    }
+}
+
 impl KeyScalar {
     pub const fn kind(&self) -> AttributeType {
         match self {
@@ -362,25 +398,31 @@ impl KeyScalar {
     }
 
     pub fn validate(&self) -> Result<()> {
-        match self {
+        self.validated().map(|_| ())
+    }
+
+    /// Check scalar bounds and retain the parsed representation for encoding.
+    pub fn validated(&self) -> Result<ValidatedKeyScalar<'_>> {
+        let value = match self {
             Self::String(s) => {
                 if s.len() > MAX_PARTITION_KEY_BYTES {
                     return Err(Error::InvalidArgument(
                         "string key exceeds 2048 bytes".into(),
                     ));
                 }
-                Ok(())
+                ValidatedKeyValue::String(s)
             }
-            Self::Number(n) => CanonicalNumber::parse(n).map(|_| ()),
+            Self::Number(n) => ValidatedKeyValue::Number(CanonicalNumber::parse(n)?),
             Self::Binary(b) => {
                 if b.len() > MAX_PARTITION_KEY_BYTES {
                     return Err(Error::InvalidArgument(
                         "binary key exceeds 2048 bytes".into(),
                     ));
                 }
-                Ok(())
+                ValidatedKeyValue::Binary(b)
             }
-        }
+        };
+        Ok(ValidatedKeyScalar(value))
     }
 
     pub fn to_attribute_value(&self) -> AttributeValue {
@@ -393,23 +435,7 @@ impl KeyScalar {
 
     /// Encode into an order-preserving, prefix-free byte sequence.
     pub fn encode_order_key(&self) -> Result<Vec<u8>> {
-        self.validate()?;
-        let mut out = Vec::with_capacity(64);
-        match self {
-            Self::String(s) => {
-                out.push(0x10);
-                encode_escaped_bytes(s.as_bytes(), &mut out);
-            }
-            Self::Number(n) => {
-                out.push(0x20);
-                CanonicalNumber::parse(n)?.encode_order_bytes(&mut out);
-            }
-            Self::Binary(b) => {
-                out.push(0x30);
-                encode_escaped_bytes(b, &mut out);
-            }
-        }
-        Ok(out)
+        Ok(self.validated()?.encode_order_key())
     }
 
     /// Compare two `KeyScalar` values using canonical ordering (numeric order for `Number`).
@@ -439,9 +465,16 @@ pub struct TableKey {
 
 impl TableKey {
     pub fn validate(&self) -> Result<()> {
-        self.pk.validate()?;
-        if let Some(sk) = &self.sk {
-            sk.validate()?;
+        self.validated_parts().map(|_| ())
+    }
+
+    /// Check both components, including the sort-key limit, and retain them for encoding.
+    pub fn validated_parts(
+        &self,
+    ) -> Result<(ValidatedKeyScalar<'_>, Option<ValidatedKeyScalar<'_>>)> {
+        let pk = self.pk.validated()?;
+        let sk = if let Some(sk) = &self.sk {
+            let validated = sk.validated()?;
             let sk_len = match sk {
                 KeyScalar::String(s) => s.len(),
                 KeyScalar::Number(n) => n.len(),
@@ -450,8 +483,11 @@ impl TableKey {
             if sk_len > MAX_SORT_KEY_BYTES {
                 return Err(Error::InvalidArgument("sort key exceeds 1024 bytes".into()));
             }
-        }
-        Ok(())
+            Some(validated)
+        } else {
+            None
+        };
+        Ok((pk, sk))
     }
 
     pub fn from_item(item: &Item, schema: &KeySchema) -> Result<Self> {
@@ -478,10 +514,10 @@ impl TableKey {
     }
 
     pub fn encode_composite_key(&self) -> Result<Vec<u8>> {
-        self.validate()?;
-        let mut out = self.pk.encode_order_key()?;
-        if let Some(sk) = &self.sk {
-            out.extend_from_slice(&sk.encode_order_key()?);
+        let (pk, sk) = self.validated_parts()?;
+        let mut out = pk.encode_order_key();
+        if let Some(sk) = sk {
+            sk.append_order_key(&mut out);
         }
         Ok(out)
     }

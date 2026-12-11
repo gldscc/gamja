@@ -20,15 +20,15 @@ pub fn vec_delta_index_prefix(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>
 
 /// Returns `\x82tbl/<table_id_be>/vec_delta/<vidx_id_be>/<pk_ord>/`.
 pub fn vec_delta_pk_prefix(table_id: TableId, vidx_id: u32, pk: &KeyScalar) -> Result<Vec<u8>> {
-    indexed_pk_prefix(table_id, VEC_DELTA_TAG, vidx_id, pk)
+    indexed_pk_prefix(table_id, VEC_DELTA_TAG, vidx_id, &pk.validated()?)
 }
 
 /// Returns `\x82tbl/<table_id_be>/vec_delta/<vidx_id_be>/<pk_ord>/<sk_ord>`.
 pub fn vec_delta_key(table_id: TableId, vidx_id: u32, key: &TableKey) -> Result<Vec<u8>> {
-    key.validate()?;
-    let mut out = vec_delta_pk_prefix(table_id, vidx_id, &key.pk)?;
-    if let Some(sk) = &key.sk {
-        out.extend_from_slice(&sk.encode_order_key()?);
+    let (pk, sk) = key.validated_parts()?;
+    let mut out = indexed_pk_prefix(table_id, VEC_DELTA_TAG, vidx_id, &pk)?;
+    if let Some(sk) = sk {
+        sk.append_order_key(&mut out);
     }
     check_key_len(out.len())?;
     Ok(out)

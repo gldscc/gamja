@@ -34,6 +34,171 @@ fn table_and_index_keys_match_golden_bytes() -> Result<()> {
 }
 
 #[test]
+fn numeric_keys_match_golden_bytes() -> Result<()> {
+    let key = TableKey {
+        pk: KeyScalar::Number("-12.30".into()),
+        sk: Some(KeyScalar::Number("+1.250e-2".into())),
+    };
+    let zero = KeyScalar::Number("-0.00".into());
+    let upper = KeyScalar::Number("4e99999".into());
+    let sk = key.sk.as_ref().unwrap();
+
+    assert_eq!(
+        row_pk_prefix(TABLE_ID, &key.pk)?,
+        b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/row/\x20\x01\x7f\xff\xff\xfd\xce\xcd\xcc\xff/",
+    );
+    assert_eq!(
+        key.encode_composite_key()?,
+        b"\x20\x01\x7f\xff\xff\xfd\xce\xcd\xcc\xff\x20\x03\x7f\xff\xff\xff125\0",
+    );
+    assert_eq!(
+        row_key(TABLE_ID, &key)?,
+        b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/row/\x20\x01\x7f\xff\xff\xfd\xce\xcd\xcc\xff/\x20\x03\x7f\xff\xff\xff125\0",
+    );
+    assert_eq!(
+        lsi_key(TABLE_ID, INDEX_ID, &key.pk, &zero, sk)?,
+        b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/lsi/\x11\x22\x33//\x20\x01\x7f\xff\xff\xfd\xce\xcd\xcc\xff/\x20\x02/\x20\x03\x7f\xff\xff\xff125\0",
+    );
+    assert_eq!(
+        gsi_key(TABLE_ID, INDEX_ID, &upper, Some(&zero), &key)?,
+        b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/gsi/\x11\x22\x33//\x20\x03\x80\x01\x86\xa04\0/\x20\x02/\x20\x01\x7f\xff\xff\xfd\xce\xcd\xcc\xff/\x20\x03\x7f\xff\xff\xff125\0",
+    );
+    assert_eq!(
+        ttl_key(TABLE_ID, SEQUENCE, &key)?,
+        b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/ttl/\xf1\x02\x03\x04\x05\x06\x07\x08/\x20\x01\x7f\xff\xff\xfd\xce\xcd\xcc\xff/\x20\x03\x7f\xff\xff\xff125\0",
+    );
+    assert_eq!(
+        mig_key(TABLE_ID, &key)?,
+        b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/mig/\x20\x01\x7f\xff\xff\xfd\xce\xcd\xcc\xff/\x20\x03\x7f\xff\xff\xff125\0",
+    );
+    assert_eq!(
+        vec_delta_key(TABLE_ID, INDEX_ID, &key)?,
+        b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/vec_delta/\x11\x22\x33//\x20\x01\x7f\xff\xff\xfd\xce\xcd\xcc\xff/\x20\x03\x7f\xff\xff\xff125\0",
+    );
+    Ok(())
+}
+
+#[test]
+fn scalar_encoders_enforce_decimal_bounds() -> Result<()> {
+    assert_eq!(
+        KeyScalar::Number("1e-100001".into()).encode_order_key()?,
+        b"\x20\x03\x7f\xfe\x79\x601\0",
+    );
+    let at_limit = format!("{}1", "0".repeat(MAX_NUMBER_STR_BYTES - 1));
+    assert_eq!(
+        KeyScalar::Number(at_limit).encode_order_key()?,
+        b"\x20\x03\x80\0\0\x011\0",
+    );
+    for raw in [
+        String::new(),
+        "１".into(),
+        "1.2.3".into(),
+        "1e+".into(),
+        "1e100000".into(),
+        "1e-100002".into(),
+        format!("{}1", "0".repeat(MAX_NUMBER_STR_BYTES)),
+    ] {
+        let invalid = KeyScalar::Number(raw);
+        let pk = KeyScalar::Number("1".into());
+        let key = TableKey {
+            pk: pk.clone(),
+            sk: Some(invalid.clone()),
+        };
+        let valid_base = TableKey {
+            pk: pk.clone(),
+            sk: None,
+        };
+        let invalid_pk = TableKey {
+            pk: invalid.clone(),
+            sk: None,
+        };
+        for encoded in [
+            invalid.encode_order_key(),
+            invalid_pk.encode_partition_key(),
+            key.encode_composite_key(),
+            encode_scalar_prefix(&invalid),
+            row_pk_prefix(TABLE_ID, &invalid),
+            lsi_pk_prefix(TABLE_ID, INDEX_ID, &invalid),
+            gsi_pk_prefix(TABLE_ID, INDEX_ID, &invalid),
+            vec_delta_pk_prefix(TABLE_ID, INDEX_ID, &invalid),
+            row_key(TABLE_ID, &invalid_pk),
+            row_key(TABLE_ID, &key),
+            lsi_key(TABLE_ID, INDEX_ID, &invalid, &pk, &pk),
+            lsi_key(TABLE_ID, INDEX_ID, &pk, &invalid, &pk),
+            lsi_key(TABLE_ID, INDEX_ID, &pk, &pk, &invalid),
+            gsi_key(TABLE_ID, INDEX_ID, &invalid, None, &valid_base),
+            gsi_key(TABLE_ID, INDEX_ID, &pk, Some(&invalid), &valid_base),
+            gsi_key(TABLE_ID, INDEX_ID, &pk, None, &invalid_pk),
+            gsi_key(TABLE_ID, INDEX_ID, &pk, None, &key),
+            ttl_key(TABLE_ID, SEQUENCE, &key),
+            mig_key(TABLE_ID, &key),
+            vec_delta_key(TABLE_ID, INDEX_ID, &key),
+        ] {
+            assert!(
+                matches!(encoded, Err(Error::InvalidArgument(_))),
+                "{invalid:?}"
+            );
+        }
+    }
+    assert!(matches!(
+        encode_scalar_prefix(&KeyScalar::Number("1".into())),
+        Err(Error::InvalidArgument(_)),
+    ));
+    Ok(())
+}
+
+#[test]
+fn pair_encoders_keep_partition_and_sort_key_limits() -> Result<()> {
+    use contracts::table::{MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES};
+
+    let mut key = TableKey {
+        pk: KeyScalar::Binary(vec![0; MAX_PARTITION_KEY_BYTES]),
+        sk: Some(KeyScalar::String("x".repeat(MAX_SORT_KEY_BYTES))),
+    };
+    row_key(TABLE_ID, &key)?;
+    key.sk = Some(KeyScalar::Binary(vec![0; MAX_SORT_KEY_BYTES]));
+    row_key(TABLE_ID, &key)?;
+    for scalar in [
+        KeyScalar::String("x".repeat(MAX_SORT_KEY_BYTES + 1)),
+        KeyScalar::Binary(vec![0; MAX_SORT_KEY_BYTES + 1]),
+    ] {
+        // A standalone scalar can be valid while the same value exceeds the pair's sort-key bound.
+        scalar.encode_order_key()?;
+        key.sk = Some(scalar);
+        for encoded in [
+            key.encode_composite_key(),
+            row_key(TABLE_ID, &key),
+            gsi_key(
+                TABLE_ID,
+                INDEX_ID,
+                &KeyScalar::Number("0".into()),
+                None,
+                &key,
+            ),
+            ttl_key(TABLE_ID, SEQUENCE, &key),
+            mig_key(TABLE_ID, &key),
+            vec_delta_key(TABLE_ID, INDEX_ID, &key),
+        ] {
+            assert!(matches!(encoded, Err(Error::InvalidArgument(_))));
+        }
+    }
+    for pk in [
+        KeyScalar::String("x".repeat(MAX_PARTITION_KEY_BYTES + 1)),
+        KeyScalar::Binary(vec![0; MAX_PARTITION_KEY_BYTES + 1]),
+    ] {
+        assert!(matches!(
+            row_pk_prefix(TABLE_ID, &pk),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            encode_scalar_prefix(&pk),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn vector_keys_match_golden_bytes() -> Result<()> {
     let key = TableKey {
         pk: KeyScalar::String("p".into()),

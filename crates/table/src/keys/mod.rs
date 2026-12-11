@@ -17,7 +17,7 @@ pub use vector::*;
 
 use contracts::table::{
     KeyScalar, MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, TABLE_KEY_PREFIX, TableId, TableKey,
-    encode_canonical_number,
+    encode_canonical_number, item::ValidatedKeyScalar,
 };
 use model::{Error, Result};
 
@@ -77,9 +77,9 @@ fn indexed_pk_prefix(
     table_id: TableId,
     tag: &[u8],
     index_id: u32,
-    pk: &KeyScalar,
+    pk: &ValidatedKeyScalar<'_>,
 ) -> Result<Vec<u8>> {
-    let pk_ord = pk.encode_order_key()?;
+    let pk_ord = pk.encode_order_key();
     let mut out = indexed_header(table_id, &[tag], index_id, pk_ord.len() + 1)?;
     out.extend_from_slice(&pk_ord);
     out.push(b'/');
@@ -139,10 +139,10 @@ pub fn meta_key(table_id: TableId, suffix: &[u8]) -> Result<Vec<u8>> {
 
 /// Encodes a `String` or `Binary` `KeyScalar` without its trailing terminator for `begins_with` scans.
 pub fn encode_scalar_prefix(scalar: &KeyScalar) -> Result<Vec<u8>> {
-    scalar.validate()?;
-    let mut encoded = scalar.encode_order_key()?;
+    let validated = scalar.validated()?;
     match scalar {
         KeyScalar::String(_) | KeyScalar::Binary(_) => {
+            let mut encoded = validated.encode_order_key();
             if encoded.len() < 3 || !encoded.ends_with(&[0x00, 0x00]) {
                 return Err(Error::Corruption(
                     "unexpected escaped scalar terminator".into(),

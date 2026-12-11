@@ -4,7 +4,7 @@ use super::{
     check_key_len, decode_fixed_suffix, decode_order_key, decode_pk_slash_sk, indexed_header,
     indexed_pk_prefix, prefix_end, table_header,
 };
-use contracts::table::{KeyScalar, TableId, TableKey};
+use contracts::table::{KeyScalar, TableId, TableKey, item::ValidatedKeyScalar};
 use model::{Error, Result, binary::read_u64_be};
 
 const ROW_TAG: &[u8] = b"/row/";
@@ -22,16 +22,24 @@ pub fn row_prefix(table_id: TableId) -> Result<Vec<u8>> {
 
 /// Returns `\x82tbl/<table_id_be>/row/<pk_ord>/`.
 pub fn row_pk_prefix(table_id: TableId, pk: &KeyScalar) -> Result<Vec<u8>> {
-    let pk_ord = pk.encode_order_key()?;
-    table_header(table_id, &[ROW_TAG, &pk_ord, b"/"], 0)
+    table_pk_prefix(table_id, ROW_TAG, &pk.validated()?)
 }
 
 /// Returns `\x82tbl/<table_id_be>/row/<pk_ord>/<sk_ord>`.
 pub fn row_key(table_id: TableId, key: &TableKey) -> Result<Vec<u8>> {
-    key.validate()?;
-    let mut out = row_pk_prefix(table_id, &key.pk)?;
-    if let Some(sk) = &key.sk {
-        out.extend_from_slice(&sk.encode_order_key()?);
+    table_pk_sk_key(table_id, ROW_TAG, key)
+}
+
+fn table_pk_prefix(table_id: TableId, tag: &[u8], pk: &ValidatedKeyScalar<'_>) -> Result<Vec<u8>> {
+    let pk_ord = pk.encode_order_key();
+    table_header(table_id, &[tag, &pk_ord, b"/"], 0)
+}
+
+fn table_pk_sk_key(table_id: TableId, tag: &[u8], key: &TableKey) -> Result<Vec<u8>> {
+    let (pk, sk) = key.validated_parts()?;
+    let mut out = table_pk_prefix(table_id, tag, &pk)?;
+    if let Some(sk) = sk {
+        sk.append_order_key(&mut out);
     }
     check_key_len(out.len())?;
     Ok(out)
@@ -49,7 +57,7 @@ pub fn lsi_index_prefix(table_id: TableId, lsi_id: u32) -> Result<Vec<u8>> {
 
 /// Returns `\x82tbl/<table_id_be>/lsi/<lsi_id_be>/<pk_ord>/`.
 pub fn lsi_pk_prefix(table_id: TableId, lsi_id: u32, pk: &KeyScalar) -> Result<Vec<u8>> {
-    indexed_pk_prefix(table_id, LSI_TAG, lsi_id, pk)
+    indexed_pk_prefix(table_id, LSI_TAG, lsi_id, &pk.validated()?)
 }
 
 /// Returns `\x82tbl/<table_id_be>/lsi/<lsi_id_be>/<pk_ord>/<lsi_sk_ord>/<base_sk_ord>`.
@@ -61,9 +69,9 @@ pub fn lsi_key(
     base_sk: &KeyScalar,
 ) -> Result<Vec<u8>> {
     let mut out = lsi_pk_prefix(table_id, lsi_id, pk)?;
-    out.extend_from_slice(&lsi_sk.encode_order_key()?);
+    lsi_sk.validated()?.append_order_key(&mut out);
     out.push(b'/');
-    out.extend_from_slice(&base_sk.encode_order_key()?);
+    base_sk.validated()?.append_order_key(&mut out);
     check_key_len(out.len())?;
     Ok(out)
 }
@@ -80,7 +88,7 @@ pub fn gsi_index_prefix(table_id: TableId, gsi_id: u32) -> Result<Vec<u8>> {
 
 /// Returns `\x82tbl/<table_id_be>/gsi/<gsi_id_be>/<gsi_pk_ord>/`.
 pub fn gsi_pk_prefix(table_id: TableId, gsi_id: u32, gsi_pk: &KeyScalar) -> Result<Vec<u8>> {
-    indexed_pk_prefix(table_id, GSI_TAG, gsi_id, gsi_pk)
+    indexed_pk_prefix(table_id, GSI_TAG, gsi_id, &gsi_pk.validated()?)
 }
 
 /// Returns `\x82tbl/<table_id_be>/gsi/<gsi_id_be>/<gsi_pk_ord>/<gsi_sk_ord>/<base_pk_ord>/<base_sk_ord>`.
@@ -94,16 +102,16 @@ pub fn gsi_key(
     gsi_sk: Option<&KeyScalar>,
     base_key: &TableKey,
 ) -> Result<Vec<u8>> {
-    base_key.validate()?;
+    let (base_pk, base_sk) = base_key.validated_parts()?;
     let mut out = gsi_pk_prefix(table_id, gsi_id, gsi_pk)?;
     if let Some(sk) = gsi_sk {
-        out.extend_from_slice(&sk.encode_order_key()?);
+        sk.validated()?.append_order_key(&mut out);
     }
     out.push(b'/');
-    out.extend_from_slice(&base_key.pk.encode_order_key()?);
+    base_pk.append_order_key(&mut out);
     out.push(b'/');
-    if let Some(base_sk) = &base_key.sk {
-        out.extend_from_slice(&base_sk.encode_order_key()?);
+    if let Some(sk) = base_sk {
+        sk.append_order_key(&mut out);
     }
     check_key_len(out.len())?;
     Ok(out)
@@ -124,14 +132,14 @@ pub fn ttl_upper_bound(table_id: TableId, now_secs: u64) -> Result<Vec<u8>> {
 
 /// Returns `\x82tbl/<table_id_be>/ttl/<expire_ts_be>/<pk_ord>/<sk_ord>`.
 pub fn ttl_key(table_id: TableId, expire_ts_secs: u64, key: &TableKey) -> Result<Vec<u8>> {
-    key.validate()?;
+    let (pk, sk) = key.validated_parts()?;
     let mut out = ttl_prefix(table_id)?;
     out.extend_from_slice(&expire_ts_secs.to_be_bytes());
     out.push(b'/');
-    out.extend_from_slice(&key.pk.encode_order_key()?);
+    pk.append_order_key(&mut out);
     out.push(b'/');
-    if let Some(sk) = &key.sk {
-        out.extend_from_slice(&sk.encode_order_key()?);
+    if let Some(sk) = sk {
+        sk.append_order_key(&mut out);
     }
     check_key_len(out.len())?;
     Ok(out)
@@ -154,14 +162,7 @@ pub fn mig_prefix(table_id: TableId) -> Result<Vec<u8>> {
 
 /// Returns `\x82tbl/<table_id_be>/mig/<pk_ord>/<sk_ord>`.
 pub fn mig_key(table_id: TableId, key: &TableKey) -> Result<Vec<u8>> {
-    key.validate()?;
-    let pk_ord = key.pk.encode_order_key()?;
-    let mut out = table_header(table_id, &[MIG_TAG, &pk_ord, b"/"], 0)?;
-    if let Some(sk) = &key.sk {
-        out.extend_from_slice(&sk.encode_order_key()?);
-    }
-    check_key_len(out.len())?;
-    Ok(out)
+    table_pk_sk_key(table_id, MIG_TAG, key)
 }
 
 /// Decodes `\x82tbl/<table_id_be>/mig/<pk_ord>/<sk_ord>` into `TableKey`.
