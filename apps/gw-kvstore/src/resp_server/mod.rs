@@ -163,6 +163,13 @@ impl RespServerLimits {
     }
 }
 
+/// Configuration for the RESP listener and its connections.
+pub struct RespServerConfig {
+    pub cluster: String,
+    pub tls: RespTlsAcceptor,
+    pub limits: RespServerLimits,
+}
+
 /// Shared immutable state for the `:6379` RESP2/RESP3 TCP/TLS listener.
 pub struct RespServer {
     pub(crate) engine: Arc<KvEngine>,
@@ -177,14 +184,11 @@ pub struct RespServer {
 }
 
 impl RespServer {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         engine: Arc<KvEngine>,
         pubsub: Arc<PubSubBroker>,
         auth: Arc<KvAuthVerifier>,
-        cluster: impl Into<String>,
-        tls: RespTlsAcceptor,
-        limits: RespServerLimits,
+        config: RespServerConfig,
         plane: Arc<PlaneIsolation>,
         executors: Arc<PlaneExecutors>,
     ) -> Arc<Self> {
@@ -192,9 +196,9 @@ impl RespServer {
             engine,
             pubsub,
             auth,
-            cluster: cluster.into(),
-            tls,
-            limits,
+            cluster: config.cluster,
+            tls: config.tls,
+            limits: config.limits,
             plane,
             executors,
             next_client_id: AtomicU64::new(1),

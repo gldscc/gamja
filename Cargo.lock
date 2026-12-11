@@ -1706,7 +1706,6 @@ dependencies = [
  "hyper-util",
  "kvstore",
  "model",
- "parking_lot 0.13.0",
  "pki",
  "pool",
  "ring",

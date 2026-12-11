@@ -7,18 +7,12 @@
 //! blocking pool.
 
 use gateway_kit::plane::PlaneClass;
-use model::{Error, Result};
-use parking_lot::{Condvar, Mutex};
-use std::{
-    collections::VecDeque,
-    fmt,
-    panic::{AssertUnwindSafe, catch_unwind},
-    sync::Arc,
-    thread,
+use model::Result;
+use std::{fmt, sync::Arc};
+use tokio::{
+    runtime::{Builder, Runtime},
+    task::JoinHandle,
 };
-use tokio::sync::oneshot;
-
-type Job = Box<dyn FnOnce() + Send + 'static>;
 
 /// Failure returned when a plane blocking worker panics or the pool is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,87 +32,52 @@ impl fmt::Display for ExecutorError {
 
 impl std::error::Error for ExecutorError {}
 
-struct QueueState {
-    jobs: VecDeque<Job>,
-    closed: bool,
-}
-
-struct PoolShared {
-    state: Mutex<QueueState>,
-    cv: Condvar,
-}
-
 struct BlockingPool {
     workers: usize,
-    shared: Arc<PoolShared>,
+    runtime: Option<Runtime>,
 }
 
 impl BlockingPool {
-    fn new(label: &'static str, workers: usize) -> Result<Self> {
-        let workers = workers.max(1);
-        let shared = Arc::new(PoolShared {
-            state: Mutex::new(QueueState {
-                jobs: VecDeque::new(),
-                closed: false,
-            }),
-            cv: Condvar::new(),
-        });
-        for idx in 0..workers {
-            let shared_worker = Arc::clone(&shared);
-            thread::Builder::new()
-                .name(format!("kv-{label}-{idx}"))
-                .spawn(move || worker_loop(&shared_worker))
-                .map_err(Error::Io)?;
-        }
-        Ok(Self { workers, shared })
+    fn new(label: &'static str, workers: usize) -> Result<Arc<Self>> {
+        let runtime = Builder::new_current_thread()
+            .max_blocking_threads(workers)
+            .thread_name(format!("kv-{label}"))
+            .build()?;
+        Ok(Arc::new(Self {
+            workers,
+            runtime: Some(runtime),
+        }))
     }
 
-    fn submit(&self, job: Job) -> std::result::Result<(), ExecutorError> {
-        let mut guard = self.shared.state.lock();
-        if guard.closed {
-            return Err(ExecutorError::Closed);
-        }
-        guard.jobs.push_back(job);
-        drop(guard);
-        self.shared.cv.notify_one();
-        Ok(())
+    fn spawn<T, F>(self: &Arc<Self>, f: F) -> std::result::Result<JoinHandle<T>, ExecutorError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let runtime = self.runtime.as_ref().ok_or(ExecutorError::Closed)?;
+        // Keep the runtime alive for queued and running jobs, even if the
+        // caller drops both the join handle and the plane executors.
+        let pool = Arc::clone(self);
+        Ok(runtime.spawn_blocking(move || {
+            let result = f();
+            drop(pool);
+            result
+        }))
     }
 }
 
 impl Drop for BlockingPool {
     fn drop(&mut self) {
-        let mut guard = self.shared.state.lock();
-        guard.closed = true;
-        drop(guard);
-        self.shared.cv.notify_all();
-    }
-}
-
-fn worker_loop(shared: &PoolShared) {
-    loop {
-        let job = {
-            let mut guard = shared.state.lock();
-            loop {
-                if let Some(job) = guard.jobs.pop_front() {
-                    break Some(job);
-                }
-                if guard.closed {
-                    break None;
-                }
-                shared.cv.wait(&mut guard);
-            }
-        };
-        let Some(job) = job else {
-            break;
-        };
-        let _ = catch_unwind(AssertUnwindSafe(job));
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
     }
 }
 
 /// Separate bounded blocking worker pools for `Control` and `Data` planes.
 pub struct PlaneExecutors {
-    control: BlockingPool,
-    data: BlockingPool,
+    control: Arc<BlockingPool>,
+    data: Arc<BlockingPool>,
 }
 
 impl PlaneExecutors {
@@ -135,16 +94,16 @@ impl PlaneExecutors {
     }
 
     #[must_use]
-    pub const fn control_workers(&self) -> usize {
+    pub fn control_workers(&self) -> usize {
         self.control.workers
     }
 
     #[must_use]
-    pub const fn data_workers(&self) -> usize {
+    pub fn data_workers(&self) -> usize {
         self.data.workers
     }
 
-    fn pool_for(&self, class: PlaneClass) -> &BlockingPool {
+    fn pool_for(&self, class: PlaneClass) -> &Arc<BlockingPool> {
         match class {
             PlaneClass::Control => &self.control,
             PlaneClass::Data => &self.data,
@@ -157,16 +116,13 @@ impl PlaneExecutors {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let (tx, rx) = oneshot::channel();
-        self.pool_for(class).submit(Box::new(move || {
-            let outcome = catch_unwind(AssertUnwindSafe(f));
-            let _ = tx.send(outcome);
-        }))?;
-        match rx.await {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(_)) => Err(ExecutorError::Panicked),
-            Err(_) => Err(ExecutorError::Closed),
-        }
+        self.pool_for(class).spawn(f)?.await.map_err(|error| {
+            if error.is_panic() {
+                ExecutorError::Panicked
+            } else {
+                ExecutorError::Closed
+            }
+        })
     }
 
     /// Execute a blocking closure on the dedicated worker pool for `class` while owning
@@ -186,24 +142,7 @@ impl PlaneExecutors {
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let (tx, rx) = oneshot::channel();
-        self.pool_for(class).submit(Box::new(move || {
-            let outcome = catch_unwind(AssertUnwindSafe(f));
-            match outcome {
-                Ok(val) => {
-                    let _ = tx.send(Ok((val, permit)));
-                }
-                Err(_) => {
-                    drop(permit);
-                    let _ = tx.send(Err(ExecutorError::Panicked));
-                }
-            }
-        }))?;
-        match rx.await {
-            Ok(Ok(pair)) => Ok(pair),
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err(ExecutorError::Closed),
-        }
+        self.run(class, move || (f(), permit)).await
     }
 }
 
@@ -326,6 +265,36 @@ mod tests {
             h.await.unwrap();
         }
         assert_eq!(cp_queued.await.unwrap(), 99);
+    }
+
+    #[tokio::test]
+    async fn queued_work_completes_after_last_executor_owner_is_dropped() {
+        let exec = PlaneExecutors::new(1).unwrap();
+        let pool = exec.pool_for(PlaneClass::Control);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let running = pool
+            .spawn(move || {
+                started_tx.send(()).unwrap();
+                release_rx.blocking_recv().unwrap();
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let queued = pool.spawn(|| 42).unwrap();
+        drop(exec);
+        drop(running);
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), queued)
+                .await
+                .unwrap()
+                .unwrap(),
+            42
+        );
     }
 
     #[tokio::test]

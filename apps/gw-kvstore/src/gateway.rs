@@ -5,7 +5,9 @@ use crate::{
     config::{KvGatewayConfig, KvTlsMode},
     control_api::{ControlApiApp, ControlApiConfig, serve_control_api},
     executor::PlaneExecutors,
-    resp_server::{PreAuthMemoryBudget, RespServer, RespServerLimits, serve_resp},
+    resp_server::{
+        PreAuthMemoryBudget, RespServer, RespServerConfig, RespServerLimits, serve_resp,
+    },
     tls::resolve_tls_acceptor,
 };
 use contracts::table::platform_specs::kvstore_platform_table_specs;
@@ -145,9 +147,11 @@ impl KvGatewayNode {
             engine,
             Arc::clone(&pubsub),
             auth_verifier,
-            config.cluster.clone(),
-            tls_acceptor,
-            limits,
+            RespServerConfig {
+                cluster: config.cluster.clone(),
+                tls: tls_acceptor,
+                limits,
+            },
             Arc::clone(&plane),
             Arc::clone(&executors),
         );
