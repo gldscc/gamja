@@ -261,7 +261,7 @@ impl WriterBackend<'_> {
 
     pub(super) fn commit_backend_checked(self) -> Result<bool> {
         match self {
-            Self::Overlay(overlay) => overlay.commit_checked(),
+            Self::Overlay(overlay) => overlay.commit(),
             Self::Native(transaction) => transaction.commit().map(|_| true),
         }
     }

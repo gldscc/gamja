@@ -234,7 +234,7 @@ impl<'db> OverlayWriter<'db> {
     /// Returns `Ok(true)` if all preconditions held and the batch committed, or
     /// `Ok(false)` when a staged precondition failed (leaving the store
     /// unmodified and rolling back commit guards).
-    pub fn commit_checked(self) -> Result<bool> {
+    pub fn commit(self) -> Result<bool> {
         let Self {
             snapshot,
             overlay_guard,

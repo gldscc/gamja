@@ -137,7 +137,7 @@ fn overwrite_requires_headroom_for_the_full_new_value() {
                     Some(old.as_slice())
                 );
                 drop(held);
-                assert!(matches!(writer.commit_checked(), Err(Error::Conflict(_))));
+                assert!(matches!(writer.commit(), Err(Error::Conflict(_))));
             } else {
                 result.unwrap();
                 assert_eq!(
@@ -177,7 +177,7 @@ fn staged_charge_survives_consumed_guard_commit_and_rejection() {
         let mut writer = OverlayWriter::new(&store, store.snapshot().unwrap(), guard).unwrap();
         writer.put(key, &value).unwrap();
 
-        // Exercise the same commit and cleanup boundary as OverlayWriter::commit_checked.
+        // Exercise the same commit and cleanup boundary as OverlayWriter::commit.
         // At this point the staged map is still live, even though commit consumes
         // the Volume session guard and returns its durability classification.
         let OverlayWriter {
@@ -271,7 +271,7 @@ fn guarded_commit_retains_staging_charge_and_rejects_without_leaks() {
         );
 
         let wal_before = store.overlay_wal_used_bytes().unwrap();
-        assert_eq!(writer.commit_checked().unwrap(), allowed);
+        assert_eq!(writer.commit().unwrap(), allowed);
         if !allowed {
             assert_eq!(store.overlay_wal_used_bytes().unwrap(), wal_before);
         }
