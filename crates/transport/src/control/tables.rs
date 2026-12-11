@@ -320,8 +320,8 @@ impl ControllerClient {
 
 impl TableSchemaInstallAuthority for ControllerClient {
     fn authorize_schema_install(&self, target: &TableSchema) -> Result<()> {
-        // DescribeTable is linearizable. A delayed CreateTable or publication
-        // RPC cannot install an incarnation whose catalog entry has been deleted.
+        // DescribeTable is linearizable: reject installs authorized after deletion.
+        // Agents reconcile durable local routes if deletion commits after this read.
         let committed = self
             .describe_table(&DescribeTableRequest::by_id(target.id))?
             .schema;

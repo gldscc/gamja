@@ -1,4 +1,6 @@
 mod control_sync;
+#[cfg(test)]
+pub(super) use control_sync::reconcile_table_schemas;
 mod controller_bootstrap;
 
 use self::control_sync::ControlSyncMailbox;

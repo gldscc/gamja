@@ -215,9 +215,12 @@ impl MicroStoreTableRouter {
             Err(Error::NotFound) => {}
             Err(err) => return Err(err),
         }
+        self.install_table_on_shard(schema)
+    }
+
+    fn install_table_on_shard(&self, schema: &TableSchema) -> Result<()> {
         let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
-        let eng = self.resolve_shard_engine(&shard)?;
-        eng.create_table(schema)?;
+        self.resolve_shard_engine(&shard)?.create_table(schema)?;
         self.name_index.insert(schema.name.clone(), schema.id);
         Ok(())
     }
@@ -227,21 +230,22 @@ impl MicroStoreTableRouter {
         table_id.validate()?;
         let _ddl = self.ddl_lock.lock();
         let eng = self.engine_for_table(table_id)?;
-        let existing_name = eng.get_table_schema(table_id).ok().map(|s| s.name);
-        match eng.delete_table(table_id) {
-            Ok(()) => {
-                if let Some(name) = existing_name {
-                    self.name_index.remove(&name);
-                }
-                self.router.unpin_key(&table_id.0.to_be_bytes())?;
-                Ok(())
-            }
+        match eng.get_table_schema(table_id) {
+            Ok(schema) => self.delete_table_on_shard(&eng, &schema),
             Err(Error::NotFound) => {
                 self.router.unpin_key(&table_id.0.to_be_bytes())?;
                 Err(Error::NotFound)
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn delete_table_on_shard(&self, eng: &TableRuntime, schema: &TableSchema) -> Result<()> {
+        eng.delete_table(schema.id)?;
+        if self.name_index.get(&schema.name) == Some(schema.id) {
+            self.name_index.remove(&schema.name);
+        }
+        self.router.unpin_key(&schema.id.0.to_be_bytes())
     }
 
     /// Fan out `list_tables` across all healthy [`MicroStoreShard`]s in deterministic `TableId` order.
@@ -255,22 +259,27 @@ impl MicroStoreTableRouter {
         Ok(all)
     }
 
-    /// Lists locally hosted non-platform user tables on writable (non-follower) shards.
-    pub fn list_writable_user_tables(&self) -> Result<Vec<TableSchema>> {
-        let mut all = Vec::new();
-        for shard in self.router.healthy_shards() {
-            let eng = self.resolve_shard_engine(&shard)?;
-            if eng.runtime.is_follower() {
-                continue;
-            }
-            all.extend(
-                eng.list_tables()?
-                    .into_iter()
-                    .filter(|s| !s.is_platform_managed()),
-            );
+    pub(in crate::runtime) fn writable_pinned_table_ids(&self) -> Vec<TableId> {
+        // A delete revision must see any install already authorized before the delete.
+        // The installer holds this lock from authorization through pin and descriptor writes.
+        let _ddl = self.ddl_lock.lock();
+        self.router.writable_pinned_table_ids()
+    }
+
+    pub(in crate::runtime) fn drop_deleted_user_table(&self, id: TableId) -> Result<()> {
+        // IDs are never reused. Check under the DDL lock in case a platform table
+        // finished installing after reconciliation observed a pin without a descriptor.
+        let _ddl = self.ddl_lock.lock();
+        if !self.router.is_key_pinned(&id.0.to_be_bytes()) {
+            return Ok(());
         }
-        all.sort_unstable_by_key(|s| s.id);
-        Ok(all)
+        let eng = self.engine_for_table(id)?;
+        match eng.get_table_schema(id) {
+            Ok(schema) if schema.is_platform_managed() => Ok(()),
+            Ok(schema) => self.delete_table_on_shard(&eng, &schema),
+            Err(Error::NotFound) => self.router.unpin_key(&id.0.to_be_bytes()),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
@@ -524,29 +533,20 @@ impl TableSplitPort for MicroStoreTableRouter {
                 // install a missing schema. Check before allocating a pin,
                 // under the same DDL lock as drop_table_schema.
                 self.schema_installs.authorize_schema_install(schema)?;
-                self.install_table(schema)
+                if self.table_ids.owns_local_ddl() {
+                    return self.install_table(schema);
+                }
+                // The controller owns name uniqueness across shards. A missed drop on
+                // another shard must not block installation of a new catalog id.
+                self.install_table_on_shard(schema)
             }
             Err(err) => Err(err),
         }
     }
 
     fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
-        table_id.validate()?;
-        let _ddl = self.ddl_lock.lock();
-        let eng = self.engine_for_table(table_id)?;
-        let existing_name = eng.get_table_schema(table_id).ok().map(|s| s.name);
-        match eng.drop_table_schema(table_id) {
-            Ok(()) => {
-                if let Some(name) = existing_name {
-                    self.name_index.remove(&name);
-                }
-                self.router.unpin_key(&table_id.0.to_be_bytes())?;
-                Ok(())
-            }
-            Err(Error::NotFound) => {
-                self.router.unpin_key(&table_id.0.to_be_bytes())?;
-                Err(Error::NotFound)
-            }
+        match self.delete_table(table_id) {
+            Ok(()) | Err(Error::NotFound) => Ok(()),
             Err(err) => Err(err),
         }
     }

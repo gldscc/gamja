@@ -2,9 +2,12 @@ use super::super::{
     admin::AgentAdminService, microstore_routing::MicroStoreTableRouter, quota::AgentQuotaRuntime,
     shield::AgentShieldRuntime, slab::SlabPlane, tree::TreeSyncState,
 };
-use contracts::controller::ControlDomainRevisions;
+use contracts::{
+    controller::ControlDomainRevisions,
+    table::{TableId, TableSchema},
+};
 use gateway_kit::{ShutdownSignal, WaitOutcome};
-use model::JitterSchedule;
+use model::{Error, JitterSchedule, Result};
 use std::{
     sync::{
         Arc,
@@ -189,53 +192,58 @@ pub(super) fn sync_local_table_schemas(
     controller: &ControllerClient,
     table_router: &MicroStoreTableRouter,
 ) -> bool {
-    let local_tables = match table_router.list_writable_user_tables() {
-        Ok(tables) => tables,
-        Err(_) => return false,
-    };
-    if local_tables.is_empty() {
-        return true;
-    }
+    reconcile_table_schemas(table_router, |id| {
+        controller
+            .describe_table(&DescribeTableRequest::by_id(id))
+            .map(|reply| reply.schema)
+    })
+}
+
+pub(in crate::runtime) fn reconcile_table_schemas(
+    table_router: &MicroStoreTableRouter,
+    describe: impl Fn(TableId) -> Result<TableSchema>,
+) -> bool {
     let mut all_ok = true;
-    for local in local_tables {
-        let req = DescribeTableRequest {
-            table_id: Some(local.id),
-            table_name: None,
-        };
-        match controller.describe_table(&req) {
-            Ok(reply)
-                if reply.schema.incarnation == local.incarnation
-                    && reply.schema.schema_version > local.schema_version =>
-            {
-                if let Err(err) = table_router.sync_table_schema(&reply.schema) {
-                    model::log::warn(
-                        "gamja-agent",
-                        "failed to reconcile local table schema revision",
-                        &[
-                            model::log::Field::display("table_id", &local.id),
-                            model::log::Field::u64("local_version", local.schema_version),
-                            model::log::Field::u64("remote_version", reply.schema.schema_version),
-                            model::log::Field::display("error", &err),
-                        ],
-                    );
-                    all_ok = false;
-                }
-            }
-            Ok(_) | Err(model::Error::NotFound) => {}
-            Err(err) => {
-                model::log::warn(
-                    "gamja-agent",
-                    "failed to fetch authoritative table schema from controller",
-                    &[
-                        model::log::Field::display("table_id", &local.id),
-                        model::log::Field::display("error", &err),
-                    ],
-                );
-                all_ok = false;
-            }
+    for id in table_router.writable_pinned_table_ids() {
+        if let Err(err) = reconcile_table_schema(table_router, id, &describe) {
+            model::log::warn(
+                "gamja-agent",
+                "failed to reconcile local table schema with controller",
+                &[
+                    model::log::Field::display("table_id", &id),
+                    model::log::Field::display("error", &err),
+                ],
+            );
+            all_ok = false;
         }
     }
     all_ok
+}
+
+fn reconcile_table_schema(
+    table_router: &MicroStoreTableRouter,
+    id: TableId,
+    describe: &impl Fn(TableId) -> Result<TableSchema>,
+) -> Result<()> {
+    let local = match table_router.get_table_schema(id) {
+        Ok(schema) if schema.is_platform_managed() => return Ok(()),
+        Ok(schema) => Some(schema),
+        Err(Error::NotFound) => None,
+        Err(err) => return Err(err),
+    };
+    match describe(id) {
+        Ok(remote)
+            if local.is_some_and(|local| {
+                remote.incarnation == local.incarnation
+                    && remote.schema_version > local.schema_version
+            }) =>
+        {
+            table_router.sync_table_schema(&remote)
+        }
+        Ok(_) => Ok(()),
+        Err(Error::NotFound) => table_router.drop_deleted_user_table(id),
+        Err(err) => Err(err),
+    }
 }
 
 pub(super) struct ControlSyncLoopContext<B: ControlSyncBackend> {
