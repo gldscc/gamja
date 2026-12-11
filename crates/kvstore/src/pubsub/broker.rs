@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::{future::poll_fn, task::Poll};
 
 use bytes::Bytes;
 use contracts::table::TablePort;
@@ -311,19 +312,40 @@ impl PubSubBroker {
         &self,
         activations: impl Iterator<Item = watch::Receiver<Activation>>,
     ) -> Result<(), RespValue> {
-        let wait = async {
-            for mut rx in activations {
-                let state = rx
-                    .wait_for(|a| *a != Activation::Priming)
-                    .await
-                    .map(|a| *a)
-                    .map_err(|_| RespValue::error("ERR pubsub stripe stopped during activation"))?;
-                if let Activation::Failed(err) = state {
-                    return Err(err.into_resp());
+        let mut pending: Vec<_> = activations
+            .map(|mut rx| {
+                Box::pin(async move {
+                    let state = rx
+                        .wait_for(|a| *a != Activation::Priming)
+                        .await
+                        .map(|a| *a)
+                        .map_err(|_| {
+                            RespValue::error("ERR pubsub stripe stopped during activation")
+                        })?;
+                    match state {
+                        Activation::Failed(err) => Err(err.into_resp()),
+                        _ => Ok(()),
+                    }
+                })
+            })
+            .collect();
+        // Poll all remaining receivers together (at most PUBSUB_STRIPES). A stripe
+        // retrying back-pressure must not hide another stripe's definitive failure.
+        let wait = poll_fn(|cx| {
+            let mut i = 0;
+            while i < pending.len() {
+                match pending[i].as_mut().poll(cx) {
+                    Poll::Ready(Ok(())) => drop(pending.swap_remove(i)),
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => i += 1,
                 }
             }
-            Ok(())
-        };
+            if pending.is_empty() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        });
         tokio::time::timeout(self.config.activation_timeout, wait)
             .await
             .unwrap_or_else(|_| Err(RespValue::error(ACTIVATION_TIMED_OUT_ERR)))
