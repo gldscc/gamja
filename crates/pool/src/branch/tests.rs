@@ -1041,13 +1041,22 @@ fn branch_ref_binary_frame_hardcut_rejects_corrupt_bad_magic_and_legacy_json() -
         assert_eq!(branch::codec::decode_ref(&encoded)?, *meta);
     }
 
-    // Verify stored catalog entry uses GJBR01 binary frame and rejects tampering / legacy JSON.
+    // Seed a legacy catalog entry to verify reads reject tampering and legacy JSON.
     let branches = BranchStore::new(
         Arc::clone(&store),
         contracts::branch::BranchFrameFormatSource::new_gjbr01(),
     );
     let bid = BranchId::parse("exp/stored")?;
-    let created = create_branch(&branches, &bid, None, BranchScope::Table("t1".into()))?;
+    let created = frame_format::seed_legacy_branch(
+        &store,
+        &CreateBranchReq {
+            branch_id: bid.clone(),
+            parent_branch: None,
+            scope: BranchScope::Table("t1".into()),
+            as_of: None,
+            owner: None,
+        },
+    )?;
     let meta_key = branch::keys::branch_meta_key(&bid);
     let stored = store.get(&meta_key)?.expect("stored branch meta");
     assert!(stored.starts_with(b"GJBR01"));

@@ -183,6 +183,19 @@ fn migrate_legacy_branch_owners_inner(
 }
 
 impl UserOpsService {
+    /// A successful Console create or delete supersedes the legacy row for that name.
+    pub(super) async fn retire_legacy_branch_owner(&self, branch_id: &BranchId) -> Result<()> {
+        if self.branch_migration_done_cached() {
+            return Ok(());
+        }
+        let owners = Arc::clone(&self.catalogs.owners);
+        let branch_id = branch_id.clone();
+        spawn_blocking_mutation("retire legacy branch owner", move || {
+            owners.remove_legacy_branch_owner(branch_id.as_str())
+        })
+        .await
+    }
+
     /// Run migration while Console serves requests, with bounded jittered delays between passes.
     pub(crate) async fn retry_branch_owner_migration(
         self: Arc<Self>,
@@ -652,11 +665,80 @@ mod tests {
         ops.user_delete_branch(
             &alice,
             &DeleteBranchReq {
-                branch_id: legacy_id,
+                branch_id: legacy_id.clone(),
             },
         )
         .await
         .expect("alice allowed to delete at GJBR01 via legacy row");
+        assert_eq!(owners.find_legacy_branch_owner(legacy_id.as_str())?, None);
+        branches.latch_gjbr02();
+        assert_eq!(
+            ops.run_branch_owner_migration().await?,
+            MigrationOutcome::Completed
+        );
+        assert!(owners.branch_owner_migration_done()?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recreate_retires_stale_owner_row_without_granting_old_owner_access() -> Result<()> {
+        let branches = Arc::new(InMemoryBranchBackend::default());
+        let owners = Arc::new(InMemoryOwnerStateBackend::default());
+        let ops = test_user_ops(None)
+            .await
+            .with_branch_catalog(branches.clone())
+            .with_owner_state_backend(owners.clone());
+        let (alice, bob, _) = setup_roles(&ops).await;
+        let branch_id = BranchId::parse("reused-name")?;
+        let req = CreateBranchReq {
+            branch_id: branch_id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("shared-bucket".into()),
+            as_of: None,
+            owner: None,
+        };
+        let delete = DeleteBranchReq {
+            branch_id: branch_id.clone(),
+        };
+        branches.create_branch(&req)?;
+        owners.save_legacy_branch_owner(branch_id.as_str(), alice.principal.as_bytes())?;
+
+        assert!(matches!(
+            ops.user_create_branch(&bob, req.clone()).await,
+            Err(UserApiError::Core(Error::Conflict(_)))
+        ));
+        ops.validate_user_branch_selector(&alice, Some(branch_id.as_str()))
+            .await
+            .expect("rejected create preserves legacy access");
+
+        // Simulate a crash after a successful delete but before legacy row retirement.
+        branches.delete_branch(&delete)?;
+        assert!(matches!(
+            ops.user_delete_branch(&alice, &delete).await,
+            Err(UserApiError::Core(Error::NotFound))
+        ));
+        assert_eq!(
+            owners
+                .find_legacy_branch_owner(branch_id.as_str())?
+                .as_deref(),
+            Some(alice.principal.as_bytes())
+        );
+
+        let created = ops.user_create_branch(&bob, req).await.unwrap();
+        assert_eq!(
+            created.owner.as_ref().map(BranchOwner::as_str),
+            Some(bob.principal.as_str())
+        );
+        assert_eq!(owners.find_legacy_branch_owner(branch_id.as_str())?, None);
+        assert!(matches!(
+            ops.validate_user_branch_selector(&alice, Some(branch_id.as_str()))
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
+        assert_eq!(
+            ops.run_branch_owner_migration().await?,
+            MigrationOutcome::Completed
+        );
         Ok(())
     }
 

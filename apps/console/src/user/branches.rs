@@ -340,9 +340,6 @@ impl UserOpsService {
         mut req: CreateBranchReq,
     ) -> ApiResult<BranchRef> {
         req.validate()?;
-        if self.catalogs.branches.branch_frame_format()? == BranchFrameFormat::Gjbr01 {
-            return Err(UserApiError::Core(Error::FeatureNotActive));
-        }
         let (region, account) = self.resolve_branch_auth_scope(auth).await?;
         let caller = self.resolve_caller_branch_owner(auth).await?;
         self.require_authz(
@@ -360,7 +357,9 @@ impl UserOpsService {
                 .await?;
         }
         req.owner = Some(caller);
-        Ok(self.catalogs.branches.create_branch(&req)?)
+        let branch = self.catalogs.branches.create_branch(&req)?;
+        self.retire_legacy_branch_owner(&branch.branch_id).await?;
+        Ok(branch)
     }
 
     pub async fn user_diff_branches(
@@ -401,7 +400,9 @@ impl UserOpsService {
         req.validate()?;
         self.authorize_branch_id(auth, &req.branch_id, branch_act::DELETE_BRANCH, true)
             .await?;
-        Ok(self.catalogs.branches.delete_branch(req)?)
+        self.catalogs.branches.delete_branch(req)?;
+        self.retire_legacy_branch_owner(&req.branch_id).await?;
+        Ok(())
     }
 
     pub async fn user_resolve_as_of(&self, auth: &UserHttpAuth, pt: AsOfPoint) -> ApiResult<u64> {

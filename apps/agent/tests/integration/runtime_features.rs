@@ -2137,27 +2137,36 @@ fn single_node_startup_latches_gjbr02_and_persists_owned_branch_frames() -> Resu
     ]
     .concat();
 
-    // Seed a legacy GJBR01 unowned branch on the owning shard to simulate upgrade from GJBR01.
+    // Build an unowned catalog record and give it the pre-upgrade GJBR01 frame.
     let legacy_shard = node
         .microstore_router()
         .shard_for_key_healthy(legacy_id.as_str().as_bytes())?;
-    pool::branch::BranchStore::new(
-        legacy_shard.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr01(),
-    )
-    .create_branch(&CreateBranchReq {
-        branch_id: legacy_id.clone(),
-        parent_branch: None,
-        scope: BranchScope::Bucket("single-node-br-bkt".into()),
-        as_of: None,
-        owner: None,
-    })?;
-    let raw_before = legacy_shard
-        .raw_store()
+    legacy_shard
+        .branch_store()
+        .create_branch(&CreateBranchReq {
+            branch_id: legacy_id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("single-node-br-bkt".into()),
+            as_of: None,
+            owner: None,
+        })?;
+    let store = legacy_shard.raw_store();
+    let v2 = store
         .snapshot()?
         .get(&legacy_meta_key)?
-        .expect("legacy branch meta exists");
-    assert_eq!(&raw_before[..6], b"GJBR01");
+        .expect("ownerless branch meta exists");
+    let mut body =
+        model::binary::verify_blake3_frame(&v2, model::binary::Magic::BranchRefV2.as_bytes(), 3)?
+            .to_vec();
+    assert_eq!(body.pop(), Some(0)); // GJBR02's absent owner tag
+    body[..2].copy_from_slice(&1u16.to_be_bytes());
+    let legacy =
+        model::binary::seal_blake3_frame(model::binary::Magic::BranchRef.as_bytes(), &body);
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(&legacy_meta_key, &legacy)],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    drop(store);
 
     let (ca, ctrl_cert, ctrl_key) = pki.ctrl_tls();
     let controller = DirectPeerPool::new_mtls(ca, ctrl_cert, ctrl_key)?

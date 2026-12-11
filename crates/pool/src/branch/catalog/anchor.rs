@@ -18,9 +18,7 @@ use branch::{
     view::resolve_as_of_snapshot,
 };
 use contracts::{
-    branch::{
-        AsOfPoint, BranchFrameFormat, BranchRef, BranchStatus, CreateBranchReq, DeleteBranchReq,
-    },
+    branch::{AsOfPoint, BranchRef, BranchStatus, CreateBranchReq, DeleteBranchReq},
     branch_cow::pins::HistoryPinKind,
     branch_stack::stack_anchor_branch_id,
 };
@@ -205,10 +203,7 @@ impl BranchStore {
         dataset: Option<DatasetId>,
     ) -> Result<BranchRef> {
         req.validate()?;
-        let frame_format = self.frame_format.current();
-        if frame_format == BranchFrameFormat::Gjbr01 && req.owner.is_some() {
-            return Err(Error::FeatureNotActive);
-        }
+        let frame_format = self.branch_create_format()?;
         let _ = validate_stack_id(stack_id)?;
         if req.parent_branch.is_some() {
             return Err(Error::InvalidArgument(

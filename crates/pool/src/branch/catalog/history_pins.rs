@@ -1,6 +1,6 @@
 //! Dataset-scoped COW pin mutations and durable retirement fences.
 
-use super::BranchStore;
+use super::{BranchStore, query::read_main_last_write_gen_snap};
 use crate::branch::commit::{
     OwnedKvOp, commit_branch_ops, commit_conditional_branch_ops, lock_catalog,
 };
@@ -202,14 +202,33 @@ impl BranchStore {
     /// history untouched for their respective owners.
     pub fn prune_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
         let _catalog_guard = lock_catalog();
-        self.release_timestamps_through(max_gen_inclusive)?;
-        branch::prune_history_through_with(
-            &self.store,
-            PruneOwner::Pool,
-            max_gen_inclusive,
-            DEFAULT_PRUNE_BATCH,
-            |keys_to_del| self.commit_delete_keys(keys_to_del),
-        )
+        let snap = self.store.snapshot()?;
+        let frontier = snap.generation().max(read_main_last_write_gen_snap(&snap)?);
+        let ceiling = max_gen_inclusive.map_or(frontier, |requested| requested.min(frontier));
+        self.release_timestamps_through(&snap, ceiling)?;
+
+        // Only reclaim history visible when the timestamp releases were planned. Native writes
+        // can publish new cuts and pre-images while the catalog lock is held.
+        let batch_limit = DEFAULT_PRUNE_BATCH.min(self.store.limits().max_write_operations / 2);
+        let history_lock = branch::history_maintenance_lock(&self.store);
+        let mut cursor = None;
+        let mut total = 0usize;
+        loop {
+            let _history_guard = history_lock.lock();
+            let plan = branch::plan_prune_history_batch_from(
+                &snap,
+                PruneOwner::Pool,
+                Some(ceiling),
+                cursor.as_deref(),
+                batch_limit,
+            )?;
+            self.commit_delete_keys(&plan.delete_keys)?;
+            total = total.saturating_add(plan.pruned_entries);
+            if !plan.has_more {
+                return Ok(total);
+            }
+            cursor = plan.next_cursor;
+        }
     }
 
     /// Atomically expire lapsed `\x82branch_ts_pin/` rows and prune Pool-owned `\x82branch_hist/`
@@ -263,12 +282,11 @@ impl BranchStore {
         Ok(())
     }
 
-    fn release_timestamps_through(&self, max_gen_inclusive: Option<u64>) -> Result<()> {
-        let snap = self.store.snapshot()?;
+    fn release_timestamps_through(&self, snap: &Snapshot, ceiling: u64) -> Result<()> {
         let mut ops = Vec::new();
-        crate::scan_prefix_paged(&snap, keys::TS).visit(|key, _| {
+        crate::scan_prefix_paged(snap, keys::TS).visit(|key, _| {
             let (_, generation) = keys::decode_branch_ts_key(key)?;
-            if max_gen_inclusive.is_none_or(|max| generation <= max) {
+            if generation <= ceiling {
                 ops.push(OwnedKvOp::Delete(key.to_vec()));
                 if ops.len() == RETIRE_HISTORY_BATCH {
                     commit_branch_ops(&self.store, self.bridge(), &ops, false)?;

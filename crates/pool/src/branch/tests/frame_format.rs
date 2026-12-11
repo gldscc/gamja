@@ -31,6 +31,23 @@ fn raw_ref_bytes(store: &Store, id: &BranchId) -> Result<Vec<u8>> {
     Ok(raw.to_vec())
 }
 
+pub(super) fn seed_legacy_branch(
+    store: &Arc<Store>,
+    req: &CreateBranchReq,
+) -> Result<contracts::branch::BranchRef> {
+    let meta = BranchStore::new(Arc::clone(store), BranchFrameFormatSource::new_gjbr02())
+        .create_branch(req)?;
+    let legacy = branch::codec::encode_branch_ref(&meta, BranchFrameFormat::Gjbr01)?;
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(
+            &branch::keys::branch_meta_key(&meta.branch_id),
+            &legacy,
+        )],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    Ok(meta)
+}
+
 fn assert_gjbr01_frame(raw: &[u8], expected_id: &BranchId) {
     assert_eq!(
         &raw[..6],
@@ -96,7 +113,7 @@ fn adopt_legacy_owner_is_cas_idempotent_and_gated_by_gjbr02() -> Result<()> {
     let alice = owner("alice");
     let bob = owner("bob");
 
-    // Pre-activation: owned create and adopt both fail with retryable FeatureNotActive.
+    // Pre-activation: creates with and without an owner are refused.
     assert!(matches!(
         branches.create_branch(&CreateBranchReq {
             branch_id: id.clone(),
@@ -107,13 +124,18 @@ fn adopt_legacy_owner_is_cas_idempotent_and_gated_by_gjbr02() -> Result<()> {
         }),
         Err(Error::FeatureNotActive)
     ));
-    let created = branches.create_branch(&CreateBranchReq {
+    let ownerless = CreateBranchReq {
         branch_id: id.clone(),
         parent_branch: None,
         scope: BranchScope::Bucket("b".into()),
         as_of: None,
         owner: None,
-    })?;
+    };
+    assert!(matches!(
+        branches.create_branch(&ownerless),
+        Err(Error::FeatureNotActive)
+    ));
+    let created = seed_legacy_branch(&store, &ownerless)?;
     assert_eq!(created.owner, None);
     assert_gjbr01_frame(&raw_ref_bytes(&store, &id)?, &id);
     assert!(matches!(
@@ -144,7 +166,7 @@ fn adopt_legacy_owner_is_cas_idempotent_and_gated_by_gjbr02() -> Result<()> {
 }
 
 #[test]
-fn gjbr01_writes_v1_frames_across_all_pool_block_and_projection_paths() -> Result<()> {
+fn gjbr01_mutates_legacy_frames_and_refuses_new_branches() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("gjbr01.img"), 128 << 20, Limits::default())?;
     let store = pool.raw_store();
@@ -152,15 +174,18 @@ fn gjbr01_writes_v1_frames_across_all_pool_block_and_projection_paths() -> Resul
     let branches = BranchStore::new(Arc::clone(&store), source.clone());
     assert_eq!(branches.branch_frame_format()?, BranchFrameFormat::Gjbr01);
 
-    // 1. Create / delete path (system unowned create succeeds at GJBR01; owned create rejected).
+    // 1. Delete an existing GJBR01 branch.
     let b_life = BranchId::parse("sys/v1-life")?;
-    branches.create_branch(&CreateBranchReq {
-        branch_id: b_life.clone(),
-        parent_branch: None,
-        scope: BranchScope::Bucket("b".into()),
-        as_of: None,
-        owner: None,
-    })?;
+    seed_legacy_branch(
+        &store,
+        &CreateBranchReq {
+            branch_id: b_life.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("b".into()),
+            as_of: None,
+            owner: None,
+        },
+    )?;
     assert_gjbr01_frame(&raw_ref_bytes(&store, &b_life)?, &b_life);
     branches.delete_branch(&DeleteBranchReq {
         branch_id: b_life.clone(),
@@ -169,13 +194,16 @@ fn gjbr01_writes_v1_frames_across_all_pool_block_and_projection_paths() -> Resul
 
     // 2. Overlay write + receipt retirement path.
     let b_ov = BranchId::parse("sys/v1-overlay")?;
-    branches.create_branch(&CreateBranchReq {
-        branch_id: b_ov.clone(),
-        parent_branch: None,
-        scope: BranchScope::Bucket("b".into()),
-        as_of: None,
-        owner: None,
-    })?;
+    seed_legacy_branch(
+        &store,
+        &CreateBranchReq {
+            branch_id: b_ov.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("b".into()),
+            as_of: None,
+            owner: None,
+        },
+    )?;
     let ds = DatasetId(501);
     let r1 = pool
         .blob()
@@ -189,37 +217,24 @@ fn gjbr01_writes_v1_frames_across_all_pool_block_and_projection_paths() -> Resul
     view.put_receipt(b"k/1", &r2, b"v2")?;
     assert_gjbr01_frame(&raw_ref_bytes(&store, &b_ov)?, &b_ov);
 
-    // 3. Fenced stack create/delete path (owned rejected, unowned writes GJBR01).
+    // 3. The fenced path shares the admission rule, and can still delete legacy members.
     let b_stk = BranchId::parse("stk/v1-member")?;
-    branches.anchor_snapshot_cut("stack-v1", AsOfPoint::Latest, None, 1)?;
-    assert!(matches!(
-        branches.fenced_create_branch_for_dataset(
-            &CreateBranchReq {
-                branch_id: b_stk.clone(),
-                parent_branch: None,
-                scope: BranchScope::Bucket("b".into()),
-                as_of: None,
-                owner: Some(owner("alice")),
-            },
-            "stack-v1",
-            1,
-            None,
-        ),
-        Err(Error::FeatureNotActive)
-    ));
-    branches.fenced_create_branch_for_dataset(
-        &CreateBranchReq {
-            branch_id: b_stk.clone(),
-            parent_branch: None,
-            scope: BranchScope::Bucket("b".into()),
-            as_of: None,
-            owner: None,
-        },
-        "stack-v1",
-        1,
-        None,
-    )?;
-    assert_gjbr01_frame(&raw_ref_bytes(&store, &b_stk)?, &b_stk);
+    let anchor = branches.anchor_snapshot_cut("stack-v1", AsOfPoint::Latest, None, 1)?;
+    let mut member = CreateBranchReq {
+        branch_id: b_stk.clone(),
+        parent_branch: None,
+        scope: BranchScope::Bucket("b".into()),
+        as_of: Some(AsOfPoint::Generation(anchor.base_generation)),
+        owner: None,
+    };
+    for candidate in [Some(owner("alice")), None] {
+        member.owner = candidate;
+        assert!(matches!(
+            branches.fenced_create_branch_for_dataset(&member, "stack-v1", 1, None),
+            Err(Error::FeatureNotActive)
+        ));
+    }
+    seed_legacy_branch(&store, &member)?;
     branches.fence_snapshot_anchor("stack-v1", 2, crate::branch::AnchorPhase::Deleting)?;
     branches.fenced_delete_branch(
         &DeleteBranchReq {
@@ -233,20 +248,26 @@ fn gjbr01_writes_v1_frames_across_all_pool_block_and_projection_paths() -> Resul
     // 4. Merge path (both source and target metadata stay GJBR01).
     let b_tgt = BranchId::parse("sys/v1-tgt")?;
     let b_src = BranchId::parse("sys/v1-src")?;
-    branches.create_branch(&CreateBranchReq {
-        branch_id: b_tgt.clone(),
-        parent_branch: None,
-        scope: BranchScope::Bucket("b".into()),
-        as_of: None,
-        owner: None,
-    })?;
-    branches.create_branch(&CreateBranchReq {
-        branch_id: b_src.clone(),
-        parent_branch: Some(b_tgt.clone()),
-        scope: BranchScope::Bucket("b".into()),
-        as_of: None,
-        owner: None,
-    })?;
+    seed_legacy_branch(
+        &store,
+        &CreateBranchReq {
+            branch_id: b_tgt.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("b".into()),
+            as_of: None,
+            owner: None,
+        },
+    )?;
+    seed_legacy_branch(
+        &store,
+        &CreateBranchReq {
+            branch_id: b_src.clone(),
+            parent_branch: Some(b_tgt.clone()),
+            scope: BranchScope::Bucket("b".into()),
+            as_of: None,
+            owner: None,
+        },
+    )?;
     let src_view = BranchOverlayView::open(Arc::clone(&store), &b_src, None, source.clone())?;
     src_view.put(b"merge/k", b"merge-v")?;
     branches.merge_branch(&MergeBranchReq {
@@ -257,14 +278,26 @@ fn gjbr01_writes_v1_frames_across_all_pool_block_and_projection_paths() -> Resul
     assert_gjbr01_frame(&raw_ref_bytes(&store, &b_src)?, &b_src);
     assert_gjbr01_frame(&raw_ref_bytes(&store, &b_tgt)?, &b_tgt);
 
-    // 5. Block API clone + open + overlay write.
+    // 5. Block clones are gated. Existing block branches still open and write.
     let block =
         NativeBlockShard::new_for_test_with_format(Arc::clone(&store), ShardId(1), source.clone());
     let vol = VolumeId([0x41; 16]);
     block.create_volume(vol, OwnerEpoch(1), (SECTOR_BYTES * 8) as u64)?;
     let b_blk = BranchId::parse("sys/v1-block")?;
-    let cloned = block.clone_volume_cow_branch(vol, b_blk.clone(), None)?;
-    drop(cloned);
+    assert!(matches!(
+        block.clone_volume_cow_branch(vol, b_blk.clone(), None),
+        Err(Error::FeatureNotActive)
+    ));
+    seed_legacy_branch(
+        &store,
+        &CreateBranchReq {
+            branch_id: b_blk.clone(),
+            parent_branch: None,
+            scope: BranchScope::Volume(model::hex::encode(&vol.0)),
+            as_of: None,
+            owner: None,
+        },
+    )?;
     assert_gjbr01_frame(&raw_ref_bytes(&store, &b_blk)?, &b_blk);
     let opened = block.open_volume_cow_branch(vol, b_blk.clone(), None)?;
     opened.write(0, &vec![0x5A; SECTOR_BYTES])?;
@@ -274,7 +307,25 @@ fn gjbr01_writes_v1_frames_across_all_pool_block_and_projection_paths() -> Resul
     let b_proj = BranchId::parse("sys/v1-proj")?;
     let proj = pool.projection_store(source.clone());
     let pid = ProjectionId::parse("v1-proj")?;
-    proj.create_projection(&make_projection_req(pid.as_str(), &b_proj)?)?;
+    let request = make_projection_req(pid.as_str(), &b_proj)?;
+    assert!(matches!(
+        proj.create_projection(&request),
+        Err(Error::FeatureNotActive)
+    ));
+    assert!(matches!(branches.get_branch(&b_proj), Err(Error::NotFound)));
+    assert!(matches!(proj.get_projection(&pid), Err(Error::NotFound)));
+
+    seed_legacy_branch(
+        &store,
+        &CreateBranchReq {
+            branch_id: b_proj.clone(),
+            parent_branch: None,
+            scope: BranchScope::Namespace(format!("projection:{pid}")),
+            as_of: None,
+            owner: None,
+        },
+    )?;
+    proj.create_projection(&request)?;
     assert_gjbr01_frame(&raw_ref_bytes(&store, &b_proj)?, &b_proj);
     let file = proj.create_overlay_file(&pid, ROOT_INODE, "f.bin", 0o644, "alice", &[])?;
     proj.write_overlay(
@@ -313,13 +364,16 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
     let b_tgt = BranchId::parse("legacy/v2-tgt")?;
     let b_src = BranchId::parse("legacy/v2-src")?;
     for (id, parent) in [(&b_ov, None), (&b_tgt, None), (&b_src, Some(b_tgt.clone()))] {
-        branches.create_branch(&CreateBranchReq {
-            branch_id: id.clone(),
-            parent_branch: parent,
-            scope: BranchScope::Bucket("b".into()),
-            as_of: None,
-            owner: None,
-        })?;
+        seed_legacy_branch(
+            &store,
+            &CreateBranchReq {
+                branch_id: id.clone(),
+                parent_branch: parent,
+                scope: BranchScope::Bucket("b".into()),
+                as_of: None,
+                owner: None,
+            },
+        )?;
         assert_gjbr01_frame(&raw_ref_bytes(&store, id)?, id);
     }
 

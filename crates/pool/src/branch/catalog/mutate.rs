@@ -127,16 +127,20 @@ impl BranchStore {
         self.create_branch_inner(req, Some(dataset))
     }
 
+    pub(super) fn branch_create_format(&self) -> Result<BranchFrameFormat> {
+        match self.frame_format.current() {
+            BranchFrameFormat::Gjbr01 => Err(Error::FeatureNotActive),
+            BranchFrameFormat::Gjbr02 => Ok(BranchFrameFormat::Gjbr02),
+        }
+    }
+
     fn create_branch_inner(
         &self,
         req: &CreateBranchReq,
         dataset: Option<DatasetId>,
     ) -> Result<BranchRef> {
         req.validate()?;
-        let frame_format = self.frame_format.current();
-        if frame_format == BranchFrameFormat::Gjbr01 && req.owner.is_some() {
-            return Err(Error::FeatureNotActive);
-        }
+        let frame_format = self.branch_create_format()?;
         // Write-through fail-closed transition BEFORE settling pending approval-journal objects
         // and committing the pin transaction so no concurrent small PUT or block write can ever
         // observe stale `ABSENT` or bypass `MetadataStore` COW history.

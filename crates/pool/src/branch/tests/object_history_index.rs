@@ -3,6 +3,7 @@ use super::{
 };
 use branch::keys::{HIST, HIST_GEN, HIST_GEN_CURSOR, HistoryChangeKind, branch_hist_pair_keys};
 use contracts::{
+    BlobPort,
     branch_cow::{branch_obj_key, encode_live_overlay_value, encode_object_preimage_bytes},
     storage::{KvCommitStatus, KvDurabilityPort},
 };
@@ -133,6 +134,79 @@ fn timestamp_cut_is_unavailable_after_restart_before_history_reclamation() -> mo
     for prefix in [HIST, HIST_GEN, branch::keys::TS] {
         assert!(snapshot.scan_prefix(prefix, None, 1)?.entries.is_empty());
     }
+    Ok(())
+}
+
+struct AfterRelease<F>(Mutex<Option<F>>);
+
+impl<F: FnOnce(u64) -> model::Result<()> + Send> KvDurabilityPort for AfterRelease<F> {
+    fn after_commit(&self, _scope_id: u64, generation: u64) -> model::Result<()> {
+        let callback = self.0.lock().take();
+        if let Some(callback) = callback {
+            callback(generation)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn timestamp_cut_published_during_release_keeps_its_preimage() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Arc::new(Pool::create_image(
+        dir.path().join("concurrent-cut.img"),
+        128 << 20,
+        Limits::default(),
+    )?);
+    let raw = pool.raw_store();
+    let branches = BranchStore::new(
+        Arc::clone(&raw),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
+    let dataset = DatasetId(77);
+    let key = "history";
+    let user_key = branch_obj_key(dataset, key)?;
+    branches.record_timestamp(1)?;
+    pool.user_objects()
+        .put_object_bytes(dataset, key, b"before", ObjectCondition::Any, &[])?;
+
+    // Publish a cut and overwrite the object after the release batch commits. Native object
+    // writes do not take the catalog lock, so their history can race explicit pruning.
+    let late_timestamp = 2;
+    let writer = Arc::clone(&pool);
+    let writer_store = Arc::clone(&raw);
+    let branches = branches.with_durability(Arc::new(AfterRelease(Mutex::new(Some(
+        move |generation: u64| {
+            let cut = branch::keys::branch_ts_key(late_timestamp, generation);
+            writer_store.commit_kv_ops(
+                &[KvOp::Put(&cut, &generation.to_be_bytes())],
+                DEFAULT_KV_COMMIT_TIMEOUT,
+            )?;
+            writer.user_objects().put_object_bytes(
+                dataset,
+                key,
+                b"after",
+                ObjectCondition::Any,
+                &[],
+            )?;
+            Ok(())
+        },
+    )))));
+    assert_eq!(branches.prune_history_through(None)?, 1);
+    assert!(matches!(
+        branches.resolve_as_of(AsOfPoint::TimestampMs(1)),
+        Err(model::Error::NotFound)
+    ));
+    let view = branches.open_view(
+        &BranchId::main(),
+        Some(AsOfPoint::TimestampMs(late_timestamp)),
+    )?;
+    let value = view.get(&user_key)?.ok_or(model::Error::NotFound)?;
+    let (receipt, _) =
+        crate::branch::keys::decode_receipt_payload(&value)?.ok_or(model::Error::NotFound)?;
+    let mut bytes = Vec::new();
+    pool.blob()
+        .read_range(&receipt, 0, receipt.logical_bytes, &mut bytes)?;
+    assert_eq!(bytes, b"before");
     Ok(())
 }
 
