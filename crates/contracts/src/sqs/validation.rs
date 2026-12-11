@@ -14,6 +14,29 @@ pub const SYSTEM_QUEUE_PREFIX: &str = "_gamja.";
 pub const FUNCTION_SYSTEM_QUEUE_PREFIX: &str = "_gamja.function.";
 /// Internal SQS queue backing Function asynchronous (`InvocationType=Event`) invocations.
 pub const FUNCTION_ASYNC_QUEUE_NAME: &str = "_gamja.function.async";
+/// Internal SQS dead-letter queue prefix/name for Function failed events.
+pub const FUNCTION_DLQ_QUEUE_NAME: &str = "_gamja.function.dlq";
+
+/// Canonical per-account internal Function DLQ name (`_gamja.function.dlq.<namespace>`),
+/// guaranteed to stay within [`MAX_QUEUE_NAME_LEN`] and pass [`validate_queue_name`].
+pub fn function_account_dlq_queue_name(namespace: &str) -> String {
+    let trimmed = namespace.trim();
+    let norm = if trimmed.is_empty() {
+        "root"
+    } else {
+        normalize_account_to_namespace(trimmed)
+    };
+    let valid_seg = !norm.is_empty()
+        && norm
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if valid_seg && FUNCTION_DLQ_QUEUE_NAME.len() + 1 + norm.len() <= MAX_QUEUE_NAME_LEN {
+        format!("{FUNCTION_DLQ_QUEUE_NAME}.{norm}")
+    } else {
+        let digest = model::hex::encode(&model::crypto::sha256(norm.as_bytes())[..8]);
+        format!("{FUNCTION_DLQ_QUEUE_NAME}.h_{digest}")
+    }
+}
 
 pub fn is_system_queue_name(name: &str) -> bool {
     name.starts_with(SYSTEM_QUEUE_PREFIX)

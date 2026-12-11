@@ -8,7 +8,7 @@ pub use async_worker::{AsyncWorkerConfig, AsyncWorkerPool};
 pub(crate) use handler::BODY_PERMIT_BYTES;
 pub use handler::{FunctionGatewayApp, serve_http};
 pub use id_vault::IdVaultRoleAssumer;
-pub use service::build_service;
+pub use service::{GatewayService, build_service};
 
 use crate::config::FunctionGatewayConfig;
 use contracts::sqs::SqsPort;
@@ -20,7 +20,7 @@ use function::{
 use gateway_kit::sigv4::GatewaySigV4Authorizer;
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
-    open_readonly_gateway_authority, remaining_drain, start_gateway_metrics,
+    open_readonly_gateway_authority, remaining_drain, start_gateway_metrics_with_extra,
 };
 use model::Result;
 use std::{
@@ -101,7 +101,7 @@ impl FunctionGatewayNode {
         let objects = Arc::new(pool.pooled_objects(None, Some("protocol:function"))?);
         let sqs_port: Arc<dyn SqsPort> = Arc::new(pool.sqs_client()?);
         let async_queue: Arc<dyn AsyncInvocationQueue> = Arc::new(
-            SqsAsyncInvocationQueue::ensure(sqs_port)
+            SqsAsyncInvocationQueue::ensure(sqs_port, &config.region)
                 .await
                 .map_err(service::startup_error)?,
         );
@@ -149,8 +149,13 @@ impl FunctionGatewayNode {
         let req_timeout = Duration::from_secs(config.request_timeout_seconds);
         let drain = Duration::from_secs(config.drain_timeout_seconds);
         let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, Arc::clone(&ready), pool)?;
+        let metrics_source = Arc::clone(service.metrics());
+        let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
+            config.metrics_bind,
+            Arc::clone(&ready),
+            pool,
+            Some(Arc::new(move || metrics_source.render_prometheus())),
+        )?;
         let async_workers = Some(AsyncWorkerPool::spawn(
             Arc::clone(&service),
             AsyncWorkerConfig::from_gateway(

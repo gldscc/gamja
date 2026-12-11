@@ -420,14 +420,47 @@ mod tests {
             .unwrap(),
             SqsRpcResponse::Ack
         ));
-
-        // 2. Out-of-scope namespaces, prefixes, redrive associations, and non-required ops fail closed.
-        let tenant_arn = queue_gamja_arn("us-east-1", "root", "tenant-dlq");
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewayFunction,
+                &SqsRpcRequest::CreateQueue(CreateQueueReq {
+                    namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                    queue_name: "_gamja.function.dlq.acme".into(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::CreateQueue(_)
+        ));
+        let dlq_arn = queue_gamja_arn(
+            "us-east-1",
+            SYSTEM_QUEUE_NAMESPACE,
+            "_gamja.function.dlq.acme",
+        );
         let sys_arn = queue_gamja_arn(
             "us-east-1",
             SYSTEM_QUEUE_NAMESPACE,
             FUNCTION_ASYNC_QUEUE_NAME,
         );
+        assert!(matches!(
+            call_rpc(
+                &handler,
+                PeerRole::GatewayFunction,
+                &SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                    source_arn: dlq_arn.clone(),
+                    destination_arn: Some(sys_arn.clone()),
+                    max_number_of_messages_per_second: None,
+                }),
+            )
+            .await
+            .unwrap(),
+            SqsRpcResponse::StartMessageMoveTask(_)
+        ));
+
+        // 2. Out-of-scope namespaces, prefixes, redrive associations, and non-required ops fail closed.
+        let tenant_arn = queue_gamja_arn("us-east-1", "root", "tenant-dlq");
         let mut bad_redrive = BTreeMap::new();
         bad_redrive.insert(
             "RedrivePolicy".into(),
@@ -524,6 +557,11 @@ mod tests {
             SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
                 source_arn: sys_arn.clone(),
                 ..Default::default()
+            }),
+            SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                source_arn: dlq_arn,
+                destination_arn: Some(tenant_arn),
+                max_number_of_messages_per_second: None,
             }),
             SqsRpcRequest::ListMessageMoveTasks(ListMessageMoveTasksReq {
                 source_arn: sys_arn,
@@ -675,6 +713,11 @@ mod tests {
             SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
                 source_arn: sys_arn.clone(),
                 ..Default::default()
+            }),
+            SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
+                source_arn: sys_arn.clone(),
+                destination_arn: Some(tenant_arn.clone()),
+                max_number_of_messages_per_second: None,
             }),
             SqsRpcRequest::StartMessageMoveTask(StartMessageMoveTaskReq {
                 source_arn: tenant_arn,

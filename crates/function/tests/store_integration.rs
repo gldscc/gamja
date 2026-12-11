@@ -511,6 +511,42 @@ async fn dispatch_request<C: CodeBundleStore>(
 struct NoopAsyncQueue;
 
 #[async_trait::async_trait]
+impl function::dlq::DeadLetterQueue for NoopAsyncQueue {
+    async fn enqueue_dead_letter(
+        &self,
+        _: &str,
+        _: function::record::AsyncInvocationEnvelope,
+    ) -> FunctionResult<()> {
+        Ok(())
+    }
+
+    async fn list_dead_letters(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: usize,
+    ) -> FunctionResult<function::dlq::ListDeadLettersResponse> {
+        Ok(function::dlq::ListDeadLettersResponse {
+            dead_letters: Vec::new(),
+            next_page: None,
+        })
+    }
+
+    async fn redrive_dead_letters(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<usize>,
+    ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
+        Ok(function::dlq::RedriveDeadLettersResponse {
+            task_handle: None,
+            redriven_count: Some(0),
+        })
+    }
+}
+
+#[async_trait::async_trait]
 impl function::ports::AsyncInvocationQueue for NoopAsyncQueue {
     async fn enqueue(&self, _: function::record::AsyncInvocationEnvelope) -> FunctionResult<()> {
         Ok(())
@@ -867,4 +903,80 @@ async fn concurrent_first_add_permission_preserves_all_statements_in_metadata_st
             .into_iter()
             .collect()
     );
+}
+
+#[tokio::test]
+async fn invocation_records_persist_and_expire_by_ttl() {
+    use contracts::table::platform_specs::function_invocations_spec;
+    use function::{
+        invocations::{InvocationRecordStore, payload_digest},
+        record::{InvocationRecord, InvocationSource, InvocationStatus},
+    };
+    use table::workers::TtlReaper;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sharded = sharded::ShardedTables::open(dir.path());
+    let tables = PlatformTableClient::new(sharded.clone(), sharded.clone());
+    let table_id = tables.ensure_table(&function_invocations_spec()).unwrap();
+    let store = PlatformFunctionMetadataStore::new(tables).unwrap();
+
+    let digest = payload_digest(br#"{"secret":"do-not-store"}"#);
+    assert_eq!(digest.len(), 64);
+    assert!(!digest.contains("secret"));
+
+    let expired = InvocationRecord {
+        namespace: NS.into(),
+        function_name: "ttl-fn".into(),
+        request_id: "req-expired".into(),
+        started_ms: 1_700_000_000_001,
+        status: InvocationStatus::DeadLettered,
+        attempts: 3,
+        duration_ms: 42,
+        source: InvocationSource::Async,
+        error_type: Some("Error".into()),
+        payload_digest: digest.clone(),
+        ttl: 1_000,
+    };
+    let live = InvocationRecord {
+        namespace: NS.into(),
+        function_name: "ttl-fn".into(),
+        request_id: "req-live".into(),
+        started_ms: 1_700_000_000_002,
+        status: InvocationStatus::Succeeded,
+        attempts: 1,
+        duration_ms: 15,
+        source: InvocationSource::Sync,
+        error_type: None,
+        payload_digest: digest.clone(),
+        ttl: 10_000,
+    };
+    store.put_invocation_record(expired.clone()).await.unwrap();
+    store.put_invocation_record(live.clone()).await.unwrap();
+
+    let all = store
+        .list_invocation_records(NS, "ttl-fn", 10)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0], expired);
+    assert_eq!(all[1], live);
+
+    // Reaping at now_secs=5_000 removes only the expired record (ttl=1_000).
+    let reaper = TtlReaper::new(sharded.engine(table_id));
+    let reaped_first = reaper.reap_expired_once(table_id, 5_000, 100).unwrap();
+    assert_eq!(reaped_first, 1);
+    let remaining = store
+        .list_invocation_records(NS, "ttl-fn", 10)
+        .await
+        .unwrap();
+    assert_eq!(remaining, vec![live]);
+
+    // Reaping at now_secs=20_000 removes the remaining record (ttl=10_000).
+    let reaped_second = reaper.reap_expired_once(table_id, 20_000, 100).unwrap();
+    assert_eq!(reaped_second, 1);
+    let after = store
+        .list_invocation_records(NS, "ttl-fn", 10)
+        .await
+        .unwrap();
+    assert!(after.is_empty());
 }

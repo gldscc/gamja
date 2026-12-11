@@ -7,6 +7,7 @@ mod cleanup;
 mod code;
 mod esm;
 mod event_invoke_config;
+mod invocations;
 mod legacy_guard;
 mod metadata;
 mod policy;

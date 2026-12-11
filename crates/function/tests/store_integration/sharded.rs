@@ -55,14 +55,14 @@ impl SlabPort for InlineOnly {
 
 /// Routes requests to four independent volume images, with Lambda tables on
 /// distinct shards. The table engines perform all actual writes and locking.
-struct ShardedTables {
+pub(super) struct ShardedTables {
     shards: [TableEngine; SHARD_COUNT],
     /// Rows returned by queries on the alias table, to prove indexed reads stay bounded.
     alias_rows_read: AtomicUsize,
 }
 
 impl ShardedTables {
-    fn open(dir: &Path) -> Arc<Self> {
+    pub(super) fn open(dir: &Path) -> Arc<Self> {
         let shards = std::array::from_fn(|shard| {
             let path = dir.join(format!("shard-{shard}.img"));
             let group = if path.exists() {
@@ -92,7 +92,7 @@ impl ShardedTables {
         tables
     }
 
-    fn engine(&self, table: TableId) -> &TableEngine {
+    pub(super) fn engine(&self, table: TableId) -> &TableEngine {
         &self.shards[(table.get() as usize - 1) % SHARD_COUNT]
     }
 }

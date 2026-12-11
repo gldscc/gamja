@@ -10,7 +10,10 @@
 #![forbid(unsafe_code)]
 
 pub mod aws;
+pub mod dlq;
 pub mod esm;
+pub mod invocations;
+pub mod metrics;
 pub mod ports;
 pub mod record;
 pub mod runtime;

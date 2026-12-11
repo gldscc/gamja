@@ -9,14 +9,20 @@ use function::{
         AsyncInvocationDelivery, CodeBundleStore, FunctionMetadataStore, InternalCallRequest,
         InternalService,
     },
-    record::AsyncInvocationEnvelope,
+    record::{
+        AsyncInvocationEnvelope, DeadLetterFailure, FailureSource, InvocationSource,
+        InvocationStatus,
+    },
     runtime::V8FunctionRuntime,
-    service::ResolvedAsyncTarget,
+    service::{FailureRouteOutcome, RecordInvocationInput, ResolvedAsyncTarget},
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, header::CONTENT_TYPE};
 use model::time::{format_rfc3339_utc, now_ms};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -173,25 +179,82 @@ async fn process_delivery<M, C>(
     let age_ms = now_ms().saturating_sub(envelope.enqueued_at_ms);
     let max_age_ms = u64::from(effective.maximum_event_age_in_seconds) * 1_000;
     if age_ms > max_age_ms {
-        if let Some(dest) = &effective.destination_config.on_failure
-            && let Ok(target) = service.resolve_async_target(&envelope).await
-        {
-            let record = build_destination_record(
-                &envelope,
-                &target,
-                "EventAgeExceeded",
-                envelope.attempt,
-                None,
-                Value::Null,
-            );
-            dispatch_sqs_destination(service, &envelope, &target, &dest.destination, record).await;
-        }
+        let now = now_ms();
+        let failure = DeadLetterFailure {
+            attempts: envelope.attempt,
+            last_error_type: "EventAgeExceeded".to_owned(),
+            last_error_message: format!(
+                "Event age ({age_ms}ms) exceeded MaximumEventAgeInSeconds ({})",
+                effective.maximum_event_age_in_seconds
+            ),
+            first_attempt_ms: envelope.first_attempt_ms.unwrap_or(envelope.enqueued_at_ms),
+            last_attempt_ms: now,
+            source: FailureSource::Async,
+        };
+        let on_failure = effective
+            .destination_config
+            .on_failure
+            .as_ref()
+            .map(|dest| {
+                let dest_arn = dest.destination.clone();
+                let env_ref = &envelope;
+                move || async move {
+                    let Ok(target) = service.resolve_async_target(env_ref).await else {
+                        return false;
+                    };
+                    let record = build_destination_record(
+                        env_ref,
+                        &target,
+                        "EventAgeExceeded",
+                        env_ref.attempt,
+                        None,
+                        Value::Null,
+                    );
+                    dispatch_sqs_destination(service, env_ref, &target, &dest_arn, record).await
+                }
+            });
+        let routed = service
+            .route_failed_event(&envelope, failure, on_failure)
+            .await;
+        let status = match routed {
+            FailureRouteOutcome::DeliveredToDefaultDlq => InvocationStatus::DeadLettered,
+            FailureRouteOutcome::DeliveredToOnFailure | FailureRouteOutcome::Dropped => {
+                InvocationStatus::Failed
+            }
+        };
+        service.record_invocation(RecordInvocationInput {
+            namespace: &envelope.namespace,
+            function_name: &envelope.function_name,
+            request_id: &envelope.request_id,
+            started_ms: now,
+            duration_ms: 0,
+            status,
+            attempts: envelope.attempt,
+            source: InvocationSource::Async,
+            error_type: Some("EventAgeExceeded".to_owned()),
+            payload: envelope.payload.as_bytes(),
+        });
         ack_or_log(queue.as_ref(), &receipt_handle, &envelope.request_id).await;
         return;
     }
 
+    let started_ms = now_ms();
+    let started_at = Instant::now();
     match service.execute_async_envelope(&envelope).await {
         Ok(exec) if exec.outcome.function_error.is_none() => {
+            let duration_ms = started_at.elapsed().as_millis() as u64;
+            service.record_invocation(RecordInvocationInput {
+                namespace: &envelope.namespace,
+                function_name: &envelope.function_name,
+                request_id: &envelope.request_id,
+                started_ms,
+                duration_ms,
+                status: InvocationStatus::Succeeded,
+                attempts: envelope.attempt + 1,
+                source: InvocationSource::Async,
+                error_type: None,
+                payload: envelope.payload.as_bytes(),
+            });
             if let Some(dest) = &effective.destination_config.on_success {
                 let response_payload =
                     serde_json::from_slice(&exec.outcome.payload).unwrap_or(Value::Null);
@@ -203,7 +266,7 @@ async fn process_delivery<M, C>(
                     None,
                     response_payload,
                 );
-                dispatch_sqs_destination(
+                let _ = dispatch_sqs_destination(
                     service,
                     &envelope,
                     &exec.target,
@@ -215,6 +278,7 @@ async fn process_delivery<M, C>(
             ack_or_log(queue.as_ref(), &receipt_handle, &envelope.request_id).await;
         }
         Ok(exec) => {
+            let duration_ms = started_at.elapsed().as_millis() as u64;
             let error_kind = exec
                 .outcome
                 .function_error
@@ -232,6 +296,8 @@ async fn process_delivery<M, C>(
                     target: Some(exec.target),
                     function_error: error_kind,
                     response_payload,
+                    started_ms,
+                    duration_ms,
                 },
             )
             .await;
@@ -240,6 +306,7 @@ async fn process_delivery<M, C>(
             ack_or_log(queue.as_ref(), &receipt_handle, &envelope.request_id).await;
         }
         Err(err) => {
+            let duration_ms = started_at.elapsed().as_millis() as u64;
             let response_payload = json!({
                 "errorType": err.code(),
                 "errorMessage": err.public_message(),
@@ -255,6 +322,8 @@ async fn process_delivery<M, C>(
                     target,
                     function_error: "Unhandled",
                     response_payload,
+                    started_ms,
+                    duration_ms,
                 },
             )
             .await;
@@ -266,6 +335,23 @@ struct FailureContext<'a> {
     target: Option<ResolvedAsyncTarget>,
     function_error: &'a str,
     response_payload: Value,
+    started_ms: u64,
+    duration_ms: u64,
+}
+
+fn error_type_and_message(payload: &Value, fallback_type: &str) -> (String, String) {
+    let error_type = payload
+        .get("errorType")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_type)
+        .to_owned();
+    let error_message = payload
+        .get("errorMessage")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| payload.to_string());
+    (error_type, error_message)
 }
 
 async fn handle_failure<M, C>(
@@ -280,7 +366,21 @@ async fn handle_failure<M, C>(
     C: CodeBundleStore,
 {
     let queue = service.async_queue();
+    let (error_type, error_message) =
+        error_type_and_message(&failure.response_payload, failure.function_error);
     if envelope.attempt < effective.maximum_retry_attempts {
+        service.record_invocation(RecordInvocationInput {
+            namespace: &envelope.namespace,
+            function_name: &envelope.function_name,
+            request_id: &envelope.request_id,
+            started_ms: failure.started_ms,
+            duration_ms: failure.duration_ms,
+            status: InvocationStatus::Retrying,
+            attempts: envelope.attempt + 1,
+            source: InvocationSource::Async,
+            error_type: Some(error_type),
+            payload: envelope.payload.as_bytes(),
+        });
         let shift = envelope.attempt.min(10);
         let delay = cfg
             .base_backoff_secs
@@ -299,17 +399,64 @@ async fn handle_failure<M, C>(
         return;
     }
 
-    if let (Some(dest), Some(target)) = (&effective.destination_config.on_failure, failure.target) {
-        let record = build_destination_record(
-            envelope,
-            &target,
-            "RetriesExhausted",
-            envelope.attempt + 1,
-            Some(failure.function_error),
-            failure.response_payload,
-        );
-        dispatch_sqs_destination(service, envelope, &target, &dest.destination, record).await;
-    }
+    let first_attempt_ms = if envelope.attempt == 0 {
+        failure.started_ms
+    } else {
+        envelope.first_attempt_ms.unwrap_or(envelope.enqueued_at_ms)
+    };
+    let dlq_failure = DeadLetterFailure {
+        attempts: envelope.attempt + 1,
+        last_error_type: error_type.clone(),
+        last_error_message: error_message,
+        first_attempt_ms,
+        last_attempt_ms: now_ms(),
+        source: FailureSource::Async,
+    };
+    let on_failure = effective
+        .destination_config
+        .on_failure
+        .as_ref()
+        .map(|dest| {
+            let dest_arn = dest.destination.clone();
+            let target = failure.target;
+            let function_error = failure.function_error;
+            let response_payload = failure.response_payload;
+            move || async move {
+                let Some(target) = target else {
+                    return false;
+                };
+                let record = build_destination_record(
+                    envelope,
+                    &target,
+                    "RetriesExhausted",
+                    envelope.attempt + 1,
+                    Some(function_error),
+                    response_payload,
+                );
+                dispatch_sqs_destination(service, envelope, &target, &dest_arn, record).await
+            }
+        });
+    let routed = service
+        .route_failed_event(envelope, dlq_failure, on_failure)
+        .await;
+    let status = match routed {
+        FailureRouteOutcome::DeliveredToDefaultDlq => InvocationStatus::DeadLettered,
+        FailureRouteOutcome::DeliveredToOnFailure | FailureRouteOutcome::Dropped => {
+            InvocationStatus::Failed
+        }
+    };
+    service.record_invocation(RecordInvocationInput {
+        namespace: &envelope.namespace,
+        function_name: &envelope.function_name,
+        request_id: &envelope.request_id,
+        started_ms: failure.started_ms,
+        duration_ms: failure.duration_ms,
+        status,
+        attempts: envelope.attempt + 1,
+        source: InvocationSource::Async,
+        error_type: Some(error_type),
+        payload: envelope.payload.as_bytes(),
+    });
     ack_or_log(queue.as_ref(), receipt_handle, &envelope.request_id).await;
 }
 
@@ -352,7 +499,8 @@ async fn dispatch_sqs_destination<M, C>(
     target: &ResolvedAsyncTarget,
     destination_arn: &str,
     record: Value,
-) where
+) -> bool
+where
     M: FunctionMetadataStore,
     C: CodeBundleStore,
 {
@@ -365,7 +513,7 @@ async fn dispatch_sqs_destination<M, C>(
                 model::log::Field::str("destination", destination_arn),
             ],
         );
-        return;
+        return false;
     };
     let credentials = match service
         .runtime()
@@ -387,7 +535,7 @@ async fn dispatch_sqs_destination<M, C>(
                     model::log::Field::str("error", err.detail()),
                 ],
             );
-            return;
+            return false;
         }
     };
 
@@ -410,7 +558,7 @@ async fn dispatch_sqs_destination<M, C>(
         timeout: DESTINATION_TIMEOUT,
     };
     match service.runtime().internal_bridge().call(req).await {
-        Ok(resp) if resp.status.is_success() => {}
+        Ok(resp) if resp.status.is_success() => true,
         Ok(resp) => {
             model::log::warn(
                 COMPONENT,
@@ -421,6 +569,7 @@ async fn dispatch_sqs_destination<M, C>(
                     model::log::Field::u64("status", u64::from(resp.status.as_u16())),
                 ],
             );
+            false
         }
         Err(err) => {
             model::log::warn(
@@ -432,6 +581,7 @@ async fn dispatch_sqs_destination<M, C>(
                     model::log::Field::str("error", err.detail()),
                 ],
             );
+            false
         }
     }
 }

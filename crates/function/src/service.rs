@@ -8,12 +8,14 @@
 
 mod alias;
 mod cleanup;
+mod dlq;
 mod esm;
 mod event_invoke_config;
 mod invoke;
 mod policy;
 mod version;
 
+pub use dlq::{FailureRouteOutcome, RecordInvocationInput};
 pub use event_invoke_config::EffectiveEventInvokeConfig;
 pub use invoke::{AsyncExecutionResult, InvokeInput, InvokeOutput, ResolvedAsyncTarget};
 
@@ -54,10 +56,12 @@ const RECLAIM_ATTEMPTS: usize = 3;
 
 /// AWS Lambda operations for functions in one region.
 pub struct FunctionService<M, C, R> {
-    metadata: M,
+    metadata: Arc<M>,
     bundles: C,
     runtime: R,
     async_queue: Arc<dyn AsyncInvocationQueue>,
+    invocation_writer: crate::invocations::BoundedInvocationWriter,
+    metrics: Arc<crate::metrics::FunctionMetrics>,
     policy: RuntimePolicyConfig,
     region: String,
     cleanup_cursor: tokio::sync::Mutex<Option<String>>,
@@ -110,16 +114,7 @@ where
         runtime: R,
         async_queue: Arc<dyn AsyncInvocationQueue>,
     ) -> model::Result<Self> {
-        policy.validate()?;
-        Ok(Self {
-            metadata,
-            bundles,
-            runtime,
-            async_queue,
-            policy,
-            region: region.into(),
-            cleanup_cursor: Default::default(),
-        })
+        Self::build(region, policy, metadata, bundles, runtime, async_queue)
     }
 
     pub fn region(&self) -> &str {

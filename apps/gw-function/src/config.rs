@@ -54,6 +54,7 @@ pub struct RuntimeSettings {
     pub max_memory_mb: u32,
     pub max_timeout_seconds: u64,
     pub code_cache_bytes: u64,
+    pub invocation_record_ttl_secs: u64,
 }
 
 impl Default for RuntimeSettings {
@@ -65,6 +66,7 @@ impl Default for RuntimeSettings {
             max_memory_mb: policy.max_memory_mb,
             max_timeout_seconds: policy.max_timeout_seconds,
             code_cache_bytes: policy.code_cache_bytes,
+            invocation_record_ttl_secs: function::invocations::DEFAULT_INVOCATION_RECORD_TTL_SECS,
         }
     }
 }

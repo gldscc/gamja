@@ -78,6 +78,38 @@ impl CodeBundleStore for NoopBundles {
 struct NoopAsyncQueue;
 
 #[async_trait]
+impl function::dlq::DeadLetterQueue for NoopAsyncQueue {
+    async fn enqueue_dead_letter(&self, _: &str, _: AsyncInvocationEnvelope) -> FunctionResult<()> {
+        Ok(())
+    }
+
+    async fn list_dead_letters(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: usize,
+    ) -> FunctionResult<function::dlq::ListDeadLettersResponse> {
+        Ok(function::dlq::ListDeadLettersResponse {
+            dead_letters: Vec::new(),
+            next_page: None,
+        })
+    }
+
+    async fn redrive_dead_letters(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<usize>,
+    ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
+        Ok(function::dlq::RedriveDeadLettersResponse {
+            task_handle: None,
+            redriven_count: Some(0),
+        })
+    }
+}
+
+#[async_trait]
 impl AsyncInvocationQueue for NoopAsyncQueue {
     async fn enqueue(&self, _envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
         Ok(())

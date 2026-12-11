@@ -18,8 +18,9 @@ use std::collections::BTreeMap;
 /// Enforce complete bidirectional queue-scope isolation on `:7000` `/v1/sqs/*` RPCs before dispatch.
 ///
 /// - [`PeerRole::GatewayFunction`] may invoke only the minimal operations required by the internal
-///   async invocation queue (`CreateQueue`, `GetQueueUrl`, `SendMessage`, `ReceiveMessage`,
-///   `DeleteMessage`, `ChangeMessageVisibility`), strictly within `(namespace = "_gamja",
+///   async invocation queue and default DLQ (`CreateQueue`, `GetQueueUrl`, `SendMessage`,
+///   `ReceiveMessage`, `DeleteMessage`, `ChangeMessageVisibility`, and `StartMessageMoveTask`
+///   with explicit source and destination), strictly within `(namespace = "_gamja",
 ///   queue_name = "_gamja.function.*")` and with no cross-queue redrive associations.
 /// - [`PeerRole::GatewaySqs`] and [`PeerRole::GatewayS3`] are strictly denied access to any
 ///   reserved system queue (`namespace == "_gamja"` or `queue_name` starting with `"_gamja."`),
@@ -132,6 +133,13 @@ fn authorize_gateway_function(req: &SqsRpcRequest) -> Result<()> {
             let (ns, name) = parse_url_identity(&r.queue_url)?;
             require_function_queue(&ns, &name)
         }
+        SqsRpcRequest::StartMessageMoveTask(r) => {
+            let (src_ns, src_name) = parse_arn_identity(&r.source_arn)?;
+            require_function_queue(&src_ns, &src_name)?;
+            let dest_arn = r.destination_arn.as_deref().ok_or(Error::Unauthorized)?;
+            let (dst_ns, dst_name) = parse_arn_identity(dest_arn)?;
+            require_function_queue(&dst_ns, &dst_name)
+        }
         SqsRpcRequest::DeleteQueue(_)
         | SqsRpcRequest::GetQueueAttributes(_)
         | SqsRpcRequest::SetQueueAttributes(_)
@@ -146,7 +154,6 @@ fn authorize_gateway_function(req: &SqsRpcRequest) -> Result<()> {
         | SqsRpcRequest::UntagQueue(_)
         | SqsRpcRequest::ListQueueTags(_)
         | SqsRpcRequest::ListDeadLetterSourceQueues(_)
-        | SqsRpcRequest::StartMessageMoveTask(_)
         | SqsRpcRequest::CancelMessageMoveTask(_)
         | SqsRpcRequest::ListMessageMoveTasks(_)
         | SqsRpcRequest::GetQueueAuthzInfo { .. } => Err(Error::Unauthorized),

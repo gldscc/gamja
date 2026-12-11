@@ -212,7 +212,114 @@ impl FunctionPolicyRecord {
     }
 }
 
-/// Durable envelope enqueued into `_gamja.function.async` for `InvocationType=Event`.
+/// Maximum UTF-8 byte length of `DeadLetterFailure::last_error_message` (4 KiB).
+pub const MAX_FAILURE_ERROR_MESSAGE_BYTES: usize = 4 * 1024;
+
+/// Origin of a failed event routed to the default per-account function DLQ.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FailureSource {
+    Async,
+    Esm { mapping_id: String },
+}
+
+/// Structured failure metadata attached to dead-lettered function events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadLetterFailure {
+    pub attempts: u32,
+    pub last_error_type: String,
+    pub last_error_message: String,
+    pub first_attempt_ms: u64,
+    pub last_attempt_ms: u64,
+    pub source: FailureSource,
+}
+
+/// Outcome status of one invocation attempt stored in `_gamja.function.invocations`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvocationStatus {
+    Succeeded,
+    Failed,
+    Retrying,
+    DeadLettered,
+}
+
+impl InvocationStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "Succeeded",
+            Self::Failed => "Failed",
+            Self::Retrying => "Retrying",
+            Self::DeadLettered => "DeadLettered",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "Succeeded" => Some(Self::Succeeded),
+            "Failed" => Some(Self::Failed),
+            "Retrying" => Some(Self::Retrying),
+            "DeadLettered" => Some(Self::DeadLettered),
+            _ => None,
+        }
+    }
+}
+
+/// Trigger source recorded on each `_gamja.function.invocations` row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvocationSource {
+    Sync,
+    Async,
+    Esm { mapping_id: String },
+    S3,
+    Schedule,
+}
+
+impl InvocationSource {
+    pub fn encode_attr(&self) -> String {
+        match self {
+            Self::Sync => "Sync".to_owned(),
+            Self::Async => "Async".to_owned(),
+            Self::Esm { mapping_id } => format!("Esm{{{mapping_id}}}"),
+            Self::S3 => "S3".to_owned(),
+            Self::Schedule => "Schedule".to_owned(),
+        }
+    }
+
+    pub fn decode_attr(raw: &str) -> Option<Self> {
+        match raw {
+            "Sync" => Some(Self::Sync),
+            "Async" => Some(Self::Async),
+            "S3" => Some(Self::S3),
+            "Schedule" => Some(Self::Schedule),
+            other => other
+                .strip_prefix("Esm{")
+                .and_then(|s| s.strip_suffix('}'))
+                .map(|id| Self::Esm {
+                    mapping_id: id.to_owned(),
+                }),
+        }
+    }
+}
+
+/// Durable invocation attempt outcome stored in `_gamja.function.invocations` (no payload).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvocationRecord {
+    pub namespace: String,
+    pub function_name: String,
+    pub started_ms: u64,
+    pub request_id: String,
+    pub status: InvocationStatus,
+    pub attempts: u32,
+    pub duration_ms: u64,
+    pub source: InvocationSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_type: Option<String>,
+    pub payload_digest: String,
+    /// Unix epoch seconds at which this record expires via table TTL.
+    pub ttl: u64,
+}
+
+/// Durable envelope enqueued into `_gamja.function.async` for `InvocationType=Event`,
+/// and (with `failure` populated) into `_gamja.function.dlq.<account>` on terminal failure.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsyncInvocationEnvelope {
     pub request_id: String,
@@ -225,6 +332,10 @@ pub struct AsyncInvocationEnvelope {
     pub enqueued_at_ms: u64,
     #[serde(default)]
     pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_attempt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<DeadLetterFailure>,
 }
 
 /// Replacement `$LATEST` code.

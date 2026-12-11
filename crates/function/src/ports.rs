@@ -7,7 +7,9 @@ use crate::{
         types::{LogType, SupportedRuntime},
         validation::MIN_MEMORY_MB,
     },
+    dlq::DeadLetterQueue,
     esm::record::{EventSourceMappingRecord, LeasedEventSourceMapping},
+    invocations::InvocationRecordStore,
     record::{
         AliasRecord, AsyncInvocationEnvelope, CodeUpdate, ConfigurationUpdate,
         EventInvokeConfigRecord, FunctionPolicyRecord, FunctionRecord, FunctionVersionRecord,
@@ -56,7 +58,7 @@ pub struct CleanupIntent {
 /// - Markers are exclusive lower bounds. `max_items` is at least 1.
 #[async_trait]
 pub trait FunctionMetadataStore:
-    EventSourceMappingStore + FunctionPolicyStore + Send + Sync + 'static
+    EventSourceMappingStore + FunctionPolicyStore + InvocationRecordStore + Send + Sync + 'static
 {
     /// Insert a new function; `ResourceConflict` if `(namespace, name)` exists.
     async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()>;
@@ -363,7 +365,7 @@ pub struct AsyncInvocationDelivery {
 
 /// Durable internal queue backing `InvocationType=Event` asynchronous invocations.
 #[async_trait]
-pub trait AsyncInvocationQueue: Send + Sync + 'static {
+pub trait AsyncInvocationQueue: DeadLetterQueue + Send + Sync + 'static {
     async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()>;
 
     async fn poll(

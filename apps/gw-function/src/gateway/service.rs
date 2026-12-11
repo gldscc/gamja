@@ -79,15 +79,16 @@ pub fn build_service(
         config.egress.policy(),
     )
     .map_err(startup_error)?;
-    FunctionService::new(
+    let service = FunctionService::new(
         &config.region,
         policy,
         metadata,
         bundles,
         runtime,
         async_queue,
-    )
-    .map(Arc::new)
+    )?
+    .with_invocation_record_ttl_secs(config.runtime.invocation_record_ttl_secs);
+    Ok(Arc::new(service))
 }
 
 /// `gw-sqs` / `gw-table` internal calls over the shared cluster mTLS HTTP/2 peer client.
