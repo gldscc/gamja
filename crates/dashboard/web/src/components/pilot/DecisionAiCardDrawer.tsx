@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
+import { StaleNotice } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import {
   Sheet,
@@ -11,17 +12,20 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
+import type { SyncState } from '@/hooks/useConsolePolling';
 import { ApiError, approveAutopilotCard, rejectAutopilotCard } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { AutopilotApprovalCard, DecisionPrescription, Locale } from '@/lib/types';
 import { DossierPanel } from './decision-ai/DossierPanel';
 import { ReviewPanel } from './decision-ai/ReviewPanel';
+import { resolveDecisionPresentation } from './pilotDerivedState';
 
 export interface DecisionAiCardDrawerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   card: AutopilotApprovalCard | null;
   prescription: DecisionPrescription | null;
+  autopilotSync?: SyncState;
   locale: Locale;
   csrfToken: string;
   onAfterDecision?: () => void;
@@ -32,6 +36,7 @@ export function DecisionAiCardDrawer({
   onOpenChange,
   card,
   prescription,
+  autopilotSync,
   locale,
   csrfToken,
   onAfterDecision,
@@ -45,11 +50,10 @@ export function DecisionAiCardDrawer({
     resetDecision();
   }, [open, card?.card_id, prescription?.prescription_id, resetDecision]);
 
-  const dossier = card?.dossier ?? prescription?.dossier ?? null;
-  const review = card?.ai_review ?? prescription?.ai_review ?? null;
-  const cardId = card?.card_id ?? prescription?.approval_card_id ?? null;
-  const status = card?.status ?? prescription?.status ?? 'pending_approval';
-  const isPending = status === 'pending' || status === 'pending_approval';
+  const { dossier, review, cardId, status, canConfirm } = resolveDecisionPresentation(
+    card,
+    prescription,
+  );
   const titleText = prescription?.title ?? card?.action_name ?? t('decision_ai.card_fallback_title', undefined, locale);
 
   async function handleApprove() {
@@ -105,6 +109,15 @@ export function DecisionAiCardDrawer({
         </SheetHeader>
 
         <SheetBody>
+          {autopilotSync?.status === 'error' && autopilotSync.error && (
+            <StaleNotice
+              error={autopilotSync.error}
+              subject={t('autopilot.title', undefined, locale)}
+              updatedAt={autopilotSync.updatedAt}
+              onRetry={onAfterDecision}
+              className="mb-3"
+            />
+          )}
           {errorMsg && (
             <div className="mb-3 rounded-lg border border-danger-line bg-danger-bg px-3 py-2 text-xs text-danger-strong">
               {errorMsg}
@@ -128,7 +141,7 @@ export function DecisionAiCardDrawer({
           </div>
         </SheetBody>
 
-        {cardId && isPending && (
+        {cardId && canConfirm && (
           <SheetFooter>
             <Button
               type="button"

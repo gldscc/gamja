@@ -13,7 +13,8 @@ import {
   FULL_CLUSTER_SNAPSHOT,
   NATIVE_ONLY_AUTOPILOT_STATUS,
   SAMPLE_DOSSIER,
-  SAMPLE_PRESCRIPTIONS, LIVE_SYNC } from './fixtures';
+  LIVE_SYNC,
+} from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -117,10 +118,6 @@ describe('Admin-only pure conversational PilotWidget', () => {
 
   it('opens 392x560 panel in Hybrid mode, renders Active Prescriptions, sends confirm/승인 with 0 buttons inside bubbles & shows BLAKE3 #seq', async () => {
     const user = userEvent.setup();
-    vi.mocked(api.getAutopilotPrescriptions).mockResolvedValue({
-      prescriptions: SAMPLE_PRESCRIPTIONS,
-      total: SAMPLE_PRESCRIPTIONS.length,
-    });
     vi.mocked(api.askAutopilot).mockResolvedValue({
       configured: true,
       mode: 'enabled',
@@ -207,24 +204,6 @@ describe('Admin-only pure conversational PilotWidget', () => {
       created_at_ms: 1_700_000_200_000,
     };
 
-    vi.mocked(api.getAutopilotPrescriptions)
-      .mockResolvedValueOnce({
-        prescriptions: SAMPLE_PRESCRIPTIONS,
-        total: SAMPLE_PRESCRIPTIONS.length,
-      })
-      .mockResolvedValueOnce({
-        prescriptions: SAMPLE_PRESCRIPTIONS,
-        total: SAMPLE_PRESCRIPTIONS.length,
-      })
-      .mockResolvedValueOnce({
-        prescriptions: SAMPLE_PRESCRIPTIONS,
-        total: SAMPLE_PRESCRIPTIONS.length,
-      })
-      .mockResolvedValueOnce({
-        prescriptions: [newRx, ...SAMPLE_PRESCRIPTIONS],
-        total: 3,
-      });
-
     vi.mocked(api.askAutopilot).mockResolvedValue({
       configured: true,
       mode: 'native_only',
@@ -291,6 +270,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(await within(panel).findByText('Inspect high p99 tail latency')).toBeInTheDocument();
     expect(within(panel).getByText('95%')).toBeInTheDocument();
     expect(onAfterAction).toHaveBeenCalled();
+    expect(api.getAutopilotPrescriptions).not.toHaveBeenCalled();
 
     // Zero <button> elements inside any chat bubble
     const decideBubble = within(panel).getByText(/Inspect high p99 tail latency \(rx-003\)/);
@@ -300,10 +280,6 @@ describe('Admin-only pure conversational PilotWidget', () => {
   it('switches Tier2ApprovalMode via Decision AI selector, shows Hourly Breaker, and inspects Tier2EvidenceDossier + OpenRouter verdict', async () => {
     const user = userEvent.setup();
     const onAfterAction = vi.fn();
-    vi.mocked(api.getAutopilotPrescriptions).mockResolvedValue({
-      prescriptions: SAMPLE_PRESCRIPTIONS,
-      total: SAMPLE_PRESCRIPTIONS.length,
-    });
     vi.mocked(api.setDecisionAiMode).mockResolvedValue({
       tier2_approval_mode: 'advisory',
       circuit_breaker: {
@@ -364,10 +340,6 @@ describe('Admin-only pure conversational PilotWidget', () => {
   it('renders air-gapped PendingApproval fallback in DecisionAiCardDrawer and supports human Approve Card action', async () => {
     const user = userEvent.setup();
     const onAfterAction = vi.fn();
-    vi.mocked(api.getAutopilotPrescriptions).mockResolvedValue({
-      prescriptions: NATIVE_ONLY_AUTOPILOT_STATUS.prescriptions ?? [],
-      total: 2,
-    });
     vi.mocked(api.approveAutopilotCard).mockResolvedValue({ ok: true });
 
     render(

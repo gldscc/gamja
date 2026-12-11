@@ -41,10 +41,7 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
     vi.clearAllMocks();
     scrollIntoViewSpy = vi.fn<(arg?: boolean | ScrollIntoViewOptions) => void>();
     HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy;
-    vi.mocked(api.getAutopilotPrescriptions).mockResolvedValue({
-      prescriptions: SAMPLE_PRESCRIPTIONS,
-      total: SAMPLE_PRESCRIPTIONS.length,
-    });
+    vi.mocked(api.getAutopilotPrescriptions).mockClear();
   });
 
   afterEach(() => {
@@ -185,10 +182,6 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
       });
       return clone;
     });
-    vi.mocked(api.getAutopilotPrescriptions).mockResolvedValue({
-      prescriptions: trackedPrescriptions,
-      total: trackedPrescriptions.length,
-    });
     vi.mocked(api.askAutopilot).mockResolvedValue({
       configured: true,
       mode: 'enabled',
@@ -320,7 +313,6 @@ describe('Pilot transcript retention policy and render isolation (#1316)', () =>
     // Sanity-check derivePrescriptionSnapshot ordering (newest first).
     const snapshot = derivePrescriptionSnapshot(
       SAMPLE_PRESCRIPTIONS,
-      null,
       CONFIGURED_AUTOPILOT_STATUS.cards,
     );
     expect(snapshot.activePrescriptions[0]?.created_at_ms).toBeGreaterThanOrEqual(

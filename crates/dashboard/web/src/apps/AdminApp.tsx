@@ -234,6 +234,7 @@ function AdminConsoleApp({ onPortalRedirect = defaultPortalRedirect }: AdminAppP
         locale={sessionState.locale}
         clusterSnapshot={polling.clusterSnapshot}
         autopilotStatus={polling.autopilotStatus}
+        autopilotSync={polling.autopilotSync}
         overlays={overlays}
         onNavigate={navigate}
         onOpExecuted={(reply) => {

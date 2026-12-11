@@ -51,7 +51,7 @@ export function Header({
           className="h-4 w-4 shrink-0"
         />
         <span className="shrink-0 text-xs font-semibold">Pilot</span>
-        <span className="shrink-0 text-2xs text-rail-muted">{modeLabel}</span>
+        {modeLabel && <span className="shrink-0 text-2xs text-rail-muted">{modeLabel}</span>}
         {attachedTarget && (
           <span className="inline-flex min-w-0 items-center gap-1 text-2xs text-rail-secondary">
             <span aria-hidden className="text-rail-muted">·</span>
