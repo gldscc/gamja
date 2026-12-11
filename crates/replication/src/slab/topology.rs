@@ -136,24 +136,25 @@ pub fn plan_placement_with_policy(
     }
 
     let profile = match parse_manual_erasure_profile(policy) {
-        Some(manual) => {
-            if counts.eligible_nodes < manual.total_shards() {
-                return Err(Error::ResourceExhausted(
-                    format!(
-                        "manual erasure profile {manual:?} requires {} eligible disjoint nodes, got {}",
-                        manual.total_shards(),
-                        counts.eligible_nodes
-                    )
-                    .into(),
-                ));
-            }
-            manual
+        Some(manual) => manual,
+        None => {
+            select_profile(counts.total_nodes, counts.policy_eligible_nodes).ok_or_else(|| {
+                Error::ResourceExhausted(
+                    "zero healthy policy-eligible nodes for slab placement".into(),
+                )
+            })?
         }
-        None => select_profile(counts.total_nodes, counts.eligible_nodes).ok_or_else(|| {
-            Error::ResourceExhausted("zero eligible nodes for slab placement".into())
-        })?,
     };
     let total_shards = profile.total_shards();
+    if counts.eligible_nodes < total_shards {
+        return Err(Error::ResourceExhausted(
+            format!(
+                "erasure profile {profile:?} requires {} eligible disjoint nodes with >= {} free bytes, got {} (policy-eligible: {})",
+                total_shards, required_bytes, counts.eligible_nodes, counts.policy_eligible_nodes
+            )
+            .into(),
+        ));
+    }
     let write_quorum = profile.write_quorum(fault_tolerance);
 
     let indices = map.select_primary_seeded_indices(PrimarySeededRequest {

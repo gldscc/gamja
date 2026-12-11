@@ -13,7 +13,7 @@ use super::{
 use contracts::slab::{Codec, ContentId, ExtentPtr};
 use model::Result;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, atomic::Ordering},
 };
 
@@ -82,11 +82,30 @@ impl SlabFabric {
             outcome.committed.len() + outcome.failures.len() + remap_stripes.len(),
         );
         ready.extend(outcome.committed);
-        for failure in outcome.failures {
-            ready.push(self.degrade_write_failure(failure, epoch, slab_pins)?);
+        let protected_slabs: HashSet<contracts::slab::SlabId> =
+            ready.iter().map(|(r, _, _)| r.header.slab_id).collect();
+        let mut remaining_failures = outcome.failures.into_iter();
+        while let Some(failure) = remaining_failures.next() {
+            match self.degrade_write_failure(failure, epoch, slab_pins, &protected_slabs) {
+                Ok(staged) => ready.push(staged),
+                Err(err) => {
+                    let empty = HashSet::new();
+                    for rest in remaining_failures {
+                        self.cleanup_uncommitted_staged_shards(&rest, &empty);
+                    }
+                    self.cleanup_uncommitted_records(ready.iter().map(|(r, _, _)| r.as_ref()));
+                    return Err(err);
+                }
+            }
         }
         for packed in remap_stripes {
-            ready.push(self.remap_to_fresh_slab(packed, epoch, slab_pins)?);
+            match self.remap_to_fresh_slab(packed, epoch, slab_pins) {
+                Ok(staged) => ready.push(staged),
+                Err(err) => {
+                    self.cleanup_uncommitted_records(ready.iter().map(|(r, _, _)| r.as_ref()));
+                    return Err(err);
+                }
+            }
         }
 
         let mut acc = StripeCommitAcc {

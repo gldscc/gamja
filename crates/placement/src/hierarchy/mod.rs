@@ -352,6 +352,9 @@ impl ClusterMap {
 pub struct EligibleNodeCounts {
     pub total_nodes: usize,
     pub healthy_nodes: usize,
+    /// Distinct healthy, non-draining nodes matching policy attributes and tier (ignoring capacity).
+    pub policy_eligible_nodes: usize,
+    /// Distinct healthy, non-draining nodes matching policy attributes, tier, and `required_bytes`.
     pub eligible_nodes: usize,
 }
 

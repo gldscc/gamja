@@ -342,9 +342,10 @@ fn typed_zone_failure_domain_media_and_capacity_agree_across_paths() -> Result<(
         (
             counts.total_nodes,
             counts.healthy_nodes,
+            counts.policy_eligible_nodes,
             counts.eligible_nodes
         ),
-        (8, 8, 3)
+        (8, 8, 3, 3)
     );
 
     let seeded = map.select_primary_seeded_indices(PrimarySeededRequest {
@@ -413,12 +414,9 @@ fn typed_zone_failure_domain_media_and_capacity_agree_across_paths() -> Result<(
         }
     }
     let full_map = ClusterMap::build(2, full_targets, BTreeMap::new())?;
-    assert_eq!(
-        full_map
-            .eligible_node_counts(4096, &relaxed)?
-            .eligible_nodes,
-        0
-    );
+    let full_counts = full_map.eligible_node_counts(4096, &relaxed)?;
+    assert_eq!(full_counts.policy_eligible_nodes, 4);
+    assert_eq!(full_counts.eligible_nodes, 0);
     assert!(matches!(
         full_map.select_target_indices(
             ChunkId::from_bytes(b"cap-check"),

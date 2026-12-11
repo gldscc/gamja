@@ -8,12 +8,15 @@ use super::{
     packer::{PackedStripe, StripePacker},
     store::{PlacementGeneration, SlabFabric},
     topology::{PlacementPlan, plan_placement_with_policy},
-    writer::{StagedStripe, StripeWriteFailure, write_packed_stripe_inner},
+    writer::{StagedStripe, StripeRecord, StripeWriteFailure, write_packed_stripe_inner},
 };
 use contracts::{replication::ReplicaId, slab::SlabId};
 use model::Result;
 use placement::{ClusterMap, replication::ReplicaTarget};
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    collections::HashSet,
+    sync::{Arc, atomic::Ordering},
+};
 
 pub(super) struct DegradedPlacement {
     pub(super) generation: PlacementGeneration,
@@ -33,7 +36,7 @@ impl SlabFabric {
         let (generation, plan) = self.plan_for_admission(new_slab_id)?;
         match self.retry_fresh_slab(packed, new_slab_id, &plan, &generation, epoch)? {
             Ok(out) => Ok(out),
-            Err(failure) => self.degrade_write_failure(failure, epoch, slab_pins),
+            Err(failure) => self.degrade_write_failure(failure, epoch, slab_pins, &HashSet::new()),
         }
     }
 
@@ -111,12 +114,64 @@ impl SlabFabric {
         ))
     }
 
+    /// Best-effort cleanup of partial shard appends left behind by a failed stripe attempt on an
+    /// uncommitted slab (`stripe_index == 0`, absent from `StripeDir`, and not protected by another
+    /// committed stripe in the same batch). Never deletes shards belonging to slabs with live data.
+    pub(super) fn cleanup_uncommitted_staged_shards(
+        &self,
+        failure: &StripeWriteFailure,
+        protected_slabs: &HashSet<SlabId>,
+    ) {
+        let slab_id = failure.packed.header.slab_id;
+        if failure.staged_shards.is_empty()
+            || failure.packed.header.stripe_index != 0
+            || protected_slabs.contains(&slab_id)
+            || self.directory.locate_arc(slab_id).is_some()
+        {
+            return;
+        }
+        for &(replica, sid, shard_index) in &failure.staged_shards {
+            let _ = self.transport.delete_shard(replica, sid, shard_index);
+        }
+    }
+
+    /// Best-effort cleanup of staged shard segments for stripes that succeeded physically but whose
+    /// batch aborted before `MetaWal` publication. Only unlinks slabs with zero live stripes.
+    pub(super) fn cleanup_uncommitted_records<'a>(
+        &self,
+        records: impl IntoIterator<Item = &'a StripeRecord>,
+    ) {
+        let mut cleaned = HashSet::new();
+        for record in records {
+            let slab_id = record.header.slab_id;
+            if record.header.stripe_index != 0
+                || !cleaned.insert(slab_id)
+                || self.directory.locate_arc(slab_id).is_some()
+            {
+                continue;
+            }
+            for (shard_idx, shard) in record.location.shards.iter().enumerate() {
+                if record
+                    .shard_disk_offsets
+                    .get(shard_idx)
+                    .is_some_and(Option::is_some)
+                {
+                    let _ =
+                        self.transport
+                            .delete_shard(ReplicaId(shard.replica), slab_id, shard.index);
+                }
+            }
+        }
+    }
+
     pub(super) fn degrade_write_failure(
         &self,
         failure: StripeWriteFailure,
         epoch: u64,
         slab_pins: &mut SlabWritePinGuard<'_>,
+        protected_slabs: &HashSet<SlabId>,
     ) -> Result<StagedStripe> {
+        self.cleanup_uncommitted_staged_shards(&failure, protected_slabs);
         if let model::Error::ResourceExhausted(ref msg) = failure.error {
             if msg.contains("slot capacity") {
                 self.retired_slabs
@@ -132,7 +187,10 @@ impl SlabFabric {
                 let (generation, plan) = self.plan_for_admission(new_slab_id)?;
                 return self
                     .retry_fresh_slab(*failure.packed, new_slab_id, &plan, &generation, epoch)?
-                    .map_err(|f| f.error);
+                    .map_err(|f| {
+                        self.cleanup_uncommitted_staged_shards(&f, &HashSet::new());
+                        f.error
+                    });
             }
             return Err(failure.error);
         }
@@ -146,6 +204,8 @@ impl SlabFabric {
         match self.retry_fresh_slab(*failure.packed, new_slab_id, &new_plan, &generation, epoch)? {
             Ok(out) => Ok(out),
             Err(f) => {
+                self.cleanup_uncommitted_staged_shards(&f, &HashSet::new());
+                self.slab_plans.lock().remove(&new_slab_id);
                 if !f.failed_replicas.is_empty()
                     && let Err(plan_err) =
                         self.plan_degraded_targets(new_slab_id, &f.failed_replicas)

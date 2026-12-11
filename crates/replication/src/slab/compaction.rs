@@ -329,8 +329,22 @@ impl SlabFabric {
                 &mut new_stripes,
             )?;
         }
-        for failure in outcome.failures {
-            let (record, extents, _) = self.degrade_write_failure(failure, epoch, slab_pins)?;
+        let protected_slabs: std::collections::HashSet<SlabId> =
+            new_stripes.iter().map(|r| r.header.slab_id).collect();
+        let mut remaining_failures = outcome.failures.into_iter();
+        while let Some(failure) = remaining_failures.next() {
+            let (record, extents, _) =
+                match self.degrade_write_failure(failure, epoch, slab_pins, &protected_slabs) {
+                    Ok(staged) => staged,
+                    Err(err) => {
+                        let empty = std::collections::HashSet::new();
+                        for rest in remaining_failures {
+                            self.cleanup_uncommitted_staged_shards(&rest, &empty);
+                        }
+                        self.cleanup_uncommitted_records(new_stripes.iter().map(Arc::as_ref));
+                        return Err(err);
+                    }
+                };
             self.collect_compaction_record(
                 record,
                 extents,

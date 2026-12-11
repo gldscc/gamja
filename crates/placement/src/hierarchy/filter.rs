@@ -112,8 +112,8 @@ impl HierarchicalTree {
             .required_zone
             .as_deref()
             .and_then(|z| self.zone_name_to_idx.get(z).copied());
-        let ctx = ProbeCtx {
-            req_bytes: required_bytes,
+        let policy_ctx = ProbeCtx {
+            req_bytes: 0,
             req_bloom,
             req_zone_idx,
             min_aff: 0,
@@ -122,18 +122,23 @@ impl HierarchicalTree {
         };
         let empty = SelectionState::new();
         let mut healthy_nodes = BTreeSet::new();
+        let mut policy_eligible_nodes = BTreeSet::new();
         let mut eligible_nodes = BTreeSet::new();
         for (l_idx, leaf) in self.leaves.iter().enumerate() {
             if leaf.eligible_base {
                 healthy_nodes.insert(leaf.node_id);
-                if self.leaf_is_eligible(l_idx as u32, leaf, ctx, &empty) {
-                    eligible_nodes.insert(leaf.node_id);
+                if self.leaf_is_eligible(l_idx as u32, leaf, policy_ctx, &empty) {
+                    policy_eligible_nodes.insert(leaf.node_id);
+                    if leaf.free_bytes >= required_bytes {
+                        eligible_nodes.insert(leaf.node_id);
+                    }
                 }
             }
         }
         EligibleNodeCounts {
             total_nodes: self.node_to_id.len(),
             healthy_nodes: healthy_nodes.len(),
+            policy_eligible_nodes: policy_eligible_nodes.len(),
             eligible_nodes: eligible_nodes.len(),
         }
     }
