@@ -155,10 +155,11 @@ fn visit_sorted_batch_chunk(
         let mut cb_err = false;
         let res = snap.visit_inline_sorted(&keys[cursor..], |rel_idx, opt_raw| {
             visited = rel_idx + 1;
-            if let Some(raw) = opt_raw {
-                let item =
+            if let Some(raw) = opt_raw
+                && let Some(item) =
                     decode_and_project_row(snap, ctx.slab, raw, ctx.proj, ctx.max_item_bytes)
-                        .inspect_err(|_| cb_err = true)?;
+                        .inspect_err(|_| cb_err = true)?
+            {
                 let span = &spans[cursor + rel_idx];
                 store_projected_item(item, &keyed[span.start..span.end], results);
             }
@@ -173,7 +174,7 @@ fn visit_sorted_batch_chunk(
                 if overflow_idx >= keys.len() {
                     return res;
                 }
-                if let Some(item) = snap.get_with(keys[overflow_idx], |raw| {
+                if let Some(Some(item)) = snap.get_with(keys[overflow_idx], |raw| {
                     decode_and_project_row(snap, ctx.slab, raw, ctx.proj, ctx.max_item_bytes)
                 })? {
                     let span = &spans[overflow_idx];

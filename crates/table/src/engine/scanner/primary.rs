@@ -4,7 +4,7 @@
 use super::{PageCollector, PreparedQuery, PreparedScan, pk_segment, primary_sk_bounds};
 use crate::{
     engine::{
-        codec::{decode_row_from_snapshot_with_limit, parse_pk_ord_from_row_key},
+        codec::{decode_row_from_snapshot_with_limit, parse_pk_ord_from_row_key, row_is_expired},
         projection::validate_key_against_schema,
         store_io::scan_snapshot_range,
     },
@@ -61,6 +61,9 @@ pub(super) fn execute_primary_query(
             if !page.has_budget() {
                 return Ok(false);
             }
+            if row_is_expired(v) {
+                return Ok(true);
+            }
             let key = keys::decode_row_key(req.table_id, k)?;
             let item = decode_row_from_snapshot_with_limit(snap, slab, v, max_item_bytes)?;
             page.accept(key, item)?;
@@ -89,6 +92,9 @@ pub(super) fn execute_base_scan(
         prepared.start_after.as_deref(),
         true,
         |k, v| {
+            if row_is_expired(v) {
+                return Ok(true);
+            }
             if req.total_segments > 1 {
                 let pk_ord = parse_pk_ord_from_row_key(req.table_id, k)?;
                 if pk_segment(pk_ord, req.total_segments) != req.segment {

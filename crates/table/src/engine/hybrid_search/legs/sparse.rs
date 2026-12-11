@@ -4,7 +4,7 @@ use crate::{
         hybrid_search::{
             HybridSearchScratch,
             fusion::{FilterConstraint, FilterStage},
-            snapshot_rank_key,
+            snapshot_rank_key, with_visible_sparse_candidates,
         },
         sparse::ops::{SparseScoreMode, wand_search_lists_with_scratch},
     },
@@ -80,13 +80,15 @@ pub(super) fn run_sparse_leg(
         },
         contracts::table::SparseMetric::DotProduct => SparseScoreMode::Dot,
     };
-    Ok(wand_search_lists_with_scratch(
-        &refs,
-        mode,
-        input.top_k,
-        |id| filter.allows_doc_id(id),
-        &mut scratch.wand,
-    ))
+    with_visible_sparse_candidates(ctx.engine, ctx.snap, ctx.table_id, |visible| {
+        Ok(wand_search_lists_with_scratch(
+            &refs,
+            mode,
+            input.top_k,
+            |id| filter.allows_doc_id(id) && visible(id),
+            &mut scratch.wand,
+        ))
+    })
 }
 
 pub(super) fn run_multivec_leg(

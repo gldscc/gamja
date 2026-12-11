@@ -7,7 +7,7 @@ use crate::{
         cdc_gate::CdcEmission,
         codec::{
             SplitFenceState, decode_row_from_snapshot_with_limit, decode_slab_row_ptrs,
-            release_slab_blob_tx, stored_row_logical_bytes,
+            release_slab_row_tx, row_is_expired, stored_row_logical_bytes,
         },
         projection::{ItemTransition, apply_item_transition, load_split_state_tx},
         split_codec::{
@@ -127,6 +127,9 @@ impl TableEngine {
             after_row_key,
             true,
             |k, v| {
+                if row_is_expired(v) {
+                    return Ok(true);
+                }
                 let key = keys::decode_row_key(table_id, k)?;
                 let prev_len = out.len();
                 if can_forward_slab_row_zero_copy(slab, v)? {
@@ -357,7 +360,7 @@ impl TableEngine {
                 .map(stored_row_logical_bytes)
                 .transpose()?
                 .unwrap_or(0) as u64;
-            release_slab_blob_tx(tx, old_raw.as_deref())?;
+            release_slab_row_tx(tx, old_raw.as_deref())?;
             let new_bytes = stored_row_logical_bytes(raw)? as u64;
             tx.put_owned(r_key, raw.to_vec())?;
             let mut counters = crate::engine::projection::load_counters_tx(tx, schema.id)?;

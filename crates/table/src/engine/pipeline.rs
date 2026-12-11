@@ -4,7 +4,7 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         cdc_gate::CdcEmission,
-        codec::decode_row_from_snapshot_with_limit,
+        codec::{decode_row_from_snapshot_with_limit, row_is_expired},
         projection::{
             ItemTransition, apply_item_transition, enforce_split_range_snapshot,
             enforce_split_range_tx, load_row_tx_with_limit, validate_key_against_schema,
@@ -73,11 +73,14 @@ pub(super) fn decode_and_project_row(
     raw: &[u8],
     proj: Option<&CompiledProjection>,
     max_item_bytes: usize,
-) -> Result<Item> {
+) -> Result<Option<Item>> {
+    if row_is_expired(raw) {
+        return Ok(None);
+    }
     let doc = decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes)?;
     match proj {
-        Some(p) => p.apply(&doc),
-        None => Ok(doc),
+        Some(p) => p.apply(&doc).map(Some),
+        None => Ok(Some(doc)),
     }
 }
 
@@ -93,6 +96,7 @@ fn load_projected_row(
     snap.get_with(&r_key, |raw| {
         decode_and_project_row(snap, slab, raw, proj, max_item_bytes)
     })
+    .map(Option::flatten)
 }
 
 impl TableEngine {

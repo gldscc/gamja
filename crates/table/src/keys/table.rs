@@ -8,6 +8,13 @@ use contracts::table::{KeyScalar, TableId, TableKey, item::ValidatedKeyScalar};
 use model::{Error, Result, binary::read_u64_be};
 
 const ROW_TAG: &[u8] = b"/row/";
+pub(crate) fn is_row_key(key: &[u8]) -> bool {
+    key.starts_with(contracts::table::TABLE_KEY_PREFIX)
+        && key
+            .get(super::TABLE_HEADER_LEN..)
+            .is_some_and(|suffix| suffix.starts_with(ROW_TAG))
+}
+
 const LSI_TAG: &[u8] = b"/lsi/";
 const GSI_TAG: &[u8] = b"/gsi/";
 const TTL_TAG: &[u8] = b"/ttl/";

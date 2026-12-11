@@ -6,7 +6,7 @@ use super::{
 use crate::{
     engine::{
         TableEngine,
-        codec::decode_row_from_snapshot,
+        codec::{decode_row_from_snapshot, snapshot_row_is_visible},
         projection::{enforce_split_range_snapshot, key_matches_partition},
     },
     expr::CompiledFilter,
@@ -194,6 +194,12 @@ impl TableEngine {
             {
                 continue;
             }
+            let r_key = keys::row_key(req.table_id, &key)?;
+            if schema.ttl.as_ref().is_some_and(|ttl| ttl.enabled)
+                && !snapshot_row_is_visible(snap, &r_key)?
+            {
+                continue;
+            }
             if !req.include_item && filter.is_none() {
                 hits.push(VectorSearchHit {
                     key,
@@ -205,7 +211,6 @@ impl TableEngine {
                 }
                 continue;
             }
-            let r_key = keys::row_key(req.table_id, &key)?;
             self.cold_runtime.perf().record_item_hydration_read();
             let Some(mut item) = snap.get_with(&r_key, |raw_row| {
                 decode_row_from_snapshot(snap, self.slab_port().as_ref(), raw_row)

@@ -2,8 +2,9 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         cdc_gate::CdcEmission,
-        hybrid::proj::prune_expired_sparse_postings_tx,
-        projection::{ItemTransition, apply_item_transition, load_row_tx},
+        codec::{mark_row_expired, row_is_expired},
+        hybrid::proj::{has_sparse_cleanup_tx, prune_expired_sparse_postings_tx},
+        projection::{ItemTransition, apply_item_transition, load_row_tx_with_limit},
         store_io::scan_snapshot_range,
         tx_2pc::enforce_no_active_2pc_lock,
         write_tx::TableWriteTx,
@@ -69,7 +70,7 @@ impl<'a> TtlReaper<'a> {
                 Err(error) if AppendedPageBudgetExceeded::from_error(&error).is_some() => {
                     if chunk_limit > 1 {
                         chunk_limit = chunk_limit.div_ceil(2);
-                    } else if !self.prune_sparse_prefix(&ctx, &chunk[0], now_ms)? {
+                    } else if !self.advance_sparse_cleanup(&ctx, &chunk[0], now_ms)? {
                         return Err(error);
                     } else {
                         // Leave the TTL key pending while later expirations get a turn.
@@ -88,7 +89,7 @@ impl<'a> TtlReaper<'a> {
         Ok(reaped)
     }
 
-    fn prune_sparse_prefix(
+    fn advance_sparse_cleanup(
         &self,
         ctx: &WriteContext,
         (ttl_key, key): &(Vec<u8>, TableKey),
@@ -99,8 +100,19 @@ impl<'a> TtlReaper<'a> {
             let attempt = self.engine.execute_write_tx(ctx.table_id, ctx, |tx| {
                 let schema = self.engine.get_table_schema_for_write(tx, ctx.table_id)?;
                 let can_resume =
-                    if load_expired_row_tx(tx, ctx.table_id, ttl_key, key, now_ms)?.is_some() {
-                        prune_expired_sparse_postings_tx(tx, &schema, key, bucket_limit)?
+                    if load_expired_row_tx(tx, &schema, ttl_key, key, now_ms)?.is_some() {
+                        let row_key = keys::row_key(ctx.table_id, key)?;
+                        let mut raw = tx.get(&row_key)?.ok_or(model::Error::NotFound)?;
+                        if row_is_expired(&raw) {
+                            prune_expired_sparse_postings_tx(tx, &schema, key, bucket_limit)?
+                        } else if has_sparse_cleanup_tx(tx, &schema, key)? {
+                            // Commit the visibility change before any postings can be removed.
+                            mark_row_expired(&mut raw)?;
+                            tx.put_owned(row_key, raw)?;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         true
                     };
@@ -176,7 +188,7 @@ impl<'a> TtlReaper<'a> {
         key: &TableKey,
         now_ms: u64,
     ) -> Result<bool> {
-        let Some((old_item, old_bytes)) = load_expired_row_tx(tx, schema.id, ttl_k, key, now_ms)?
+        let Some((old_item, old_bytes)) = load_expired_row_tx(tx, schema, ttl_k, key, now_ms)?
         else {
             return Ok(false);
         };
@@ -200,7 +212,7 @@ impl<'a> TtlReaper<'a> {
 
 fn load_expired_row_tx(
     tx: &mut TableWriteTx,
-    table_id: TableId,
+    schema: &TableSchema,
     ttl_key: &[u8],
     key: &TableKey,
     now_ms: u64,
@@ -208,13 +220,13 @@ fn load_expired_row_tx(
     if tx.get(ttl_key)?.is_none() {
         return Ok(None);
     }
-    let row_key = keys::row_key(table_id, key)?;
+    let row_key = keys::row_key(schema.id, key)?;
     match enforce_no_active_2pc_lock(tx, &row_key, None, now_ms) {
         Ok(()) => {}
         Err(err) if TableConflict::of(&err) == Some(TableConflict::ItemLocked) => return Ok(None),
         Err(err) => return Err(err),
     }
-    let row = load_row_tx(tx, table_id, key)?;
+    let row = load_row_tx_with_limit(tx, schema.id, key, schema.max_item_bytes())?;
     if row.is_none() {
         tx.delete(ttl_key)?;
     }

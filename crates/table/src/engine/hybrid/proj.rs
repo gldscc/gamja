@@ -89,6 +89,28 @@ pub fn project_hybrid_indexes_tx(
     Ok(())
 }
 
+pub(crate) fn has_sparse_cleanup_tx(
+    tx: &TableWriteTx,
+    schema: &TableSchema,
+    key: &TableKey,
+) -> Result<bool> {
+    if schema.sparse_indexes.is_empty() {
+        return Ok(false);
+    }
+    let map_key = keys::doc_map_key(schema.id, &key.encode_composite_key()?)?;
+    let Some(doc_id) = load_doc_id_tx(tx, &map_key)? else {
+        return Ok(false);
+    };
+    for spec in &schema.sparse_indexes {
+        let doc_key =
+            keys::sparse_doc_key(schema.id, keys::deterministic_index_id(&spec.name), doc_id)?;
+        if tx.with_value(&doc_key, |_| Ok(()))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Removes a bounded set of postings from one index of a still-expired row. The
 /// sparse document retains exactly the remaining term IDs for the next pass.
 /// A regular row write can reproject the complete replacement from this state.

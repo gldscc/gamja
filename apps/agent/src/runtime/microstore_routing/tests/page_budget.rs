@@ -397,6 +397,56 @@ fn seed_legacy_sparse_ttl(replica: &Replica, table_id: TableId) -> Result<()> {
     assert_legacy_sparse_state(replica, table_id, 4, true)
 }
 
+fn assert_legacy_visibility(replica: &Replica, table_id: TableId, visible: bool) -> Result<()> {
+    // Read the same projected store on the primary, followers, and after reopening.
+    let engine = TableEngine::new(
+        replica.router.shard_by_id(3).unwrap().raw_store(),
+        replica.fabric.clone(),
+    );
+    let legacy_key = key("legacy");
+    let row = engine
+        .get_item(&GetItemReq {
+            table_id,
+            key: legacy_key.clone(),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        })?
+        .item;
+    assert_eq!(row.is_some(), visible);
+
+    for index in LEGACY_INDEXES {
+        for include_item in [false, true] {
+            let response = engine.hybrid_query(&HybridQueryReq {
+                table_id,
+                dense_index: None,
+                dense_vector: None,
+                sparse_index: Some(index.into()),
+                sparse_vector: Some(vec![(0, 1.0)]),
+                text_query: None,
+                fusion: FusionStrategy::Rrf { k: 60 },
+                payload_filter: None,
+                top_k: 1,
+                nprobe: None,
+                ef_search: None,
+                consistent_read: true,
+                include_item,
+                explain: false,
+            })?;
+            assert_eq!(
+                response.items.len(),
+                usize::from(visible),
+                "{index}, include_item={include_item}"
+            );
+            if let Some(hit) = response.items.first() {
+                assert_eq!(hit.key, legacy_key);
+                assert_eq!(hit.item.as_ref(), row.as_ref().filter(|_| include_item));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn assert_legacy_sparse_state(
     replica: &Replica,
     table_id: TableId,
@@ -472,6 +522,7 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
     let legacy_id = a.table_id(4000)?;
     for replica in [&a, &b, &c] {
         seed_legacy_sparse_ttl(replica, legacy_id)?;
+        assert_legacy_visibility(replica, legacy_id, true)?;
     }
     b.router.set_all_follower_mode();
     c.router.set_all_follower_mode();
@@ -502,11 +553,26 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
     let tables = a.tables();
     let runtime = tables.engine_for_table(legacy_id)?;
     let before = a.root.last_order();
-    assert_eq!(
-        TtlReaper::new(runtime.engine()).reap_expired_once(legacy_id, 100, BATCH)?,
-        1
-    );
-    assert_eq!(a.root.last_order(), before + 2);
+    let reaper = TtlReaper::new(runtime.engine());
+    // End this wake immediately after committing logical expiration. A subsequent
+    // wake must rediscover the row from its persisted TTL entry.
+    assert_eq!(reaper.reap_expired_once(legacy_id, 99, 1)?, 0);
+    assert_eq!(a.root.last_order(), before + 1);
+    for follower in [&b, &c] {
+        follower.commit_through(before + 1)?;
+    }
+    for replica in [&a, &b, &c] {
+        assert_legacy_sparse_state(replica, legacy_id, 4, true)?;
+        assert_legacy_visibility(replica, legacy_id, false)?;
+    }
+    assert_eq!(reaper.reap_expired_once(legacy_id, 100, BATCH)?, 1);
+    assert_eq!(a.root.last_order(), before + 3);
+    for follower in [&b, &c] {
+        follower.commit_through(before + 2)?;
+        assert_legacy_sparse_state(follower, legacy_id, 3, true)?;
+        assert_legacy_visibility(follower, legacy_id, false)?;
+    }
+    assert_legacy_visibility(&a, legacy_id, false)?;
     drop((runtime, tables));
     let prefix = seed_gsi(&a, gsi_id)?;
     let order = primary.committed_order();
@@ -518,6 +584,7 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
         assert_gsi(replica, gsi_id, prefix)?;
         assert_ttl_drained(replica, ttl_id)?;
         assert_legacy_sparse_state(replica, legacy_id, 3, false)?;
+        assert_legacy_visibility(replica, legacy_id, false)?;
     }
 
     a_workers
@@ -544,8 +611,10 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
     let batches = runtime.gsi_apply_single_wake()?;
     assert!(batches.first().is_some_and(|n| (1..BATCH).contains(n)));
     assert_eq!(batches.into_iter().sum::<usize>(), GSI_ROWS - prefix);
+    assert_legacy_visibility(&b, legacy_id, false)?;
     let reaper = TtlReaper::new(runtime.engine());
     assert_eq!(reaper.reap_expired_once(legacy_id, 100, BATCH)?, 1);
+    assert_legacy_visibility(&b, legacy_id, false)?;
     assert_eq!(reaper.reap_expired_once(legacy_id, 100, BATCH)?, 0);
 
     let order = promoted.committed_order();
@@ -569,6 +638,7 @@ fn replicated_page_budget_keeps_maintenance_and_batch_write_moving() -> Result<(
         assert_gsi(&reopened, gsi_id, GSI_ROWS)?;
         assert_ttl_drained(&reopened, ttl_id)?;
         assert_legacy_sparse_state(&reopened, legacy_id, 0, false)?;
+        assert_legacy_visibility(&reopened, legacy_id, false)?;
     }
     Ok(())
 }

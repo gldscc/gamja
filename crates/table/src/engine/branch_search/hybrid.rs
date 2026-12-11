@@ -10,6 +10,7 @@ use super::{
 use crate::{
     engine::{
         TableEngine,
+        codec::snapshot_row_is_visible,
         hybrid_search::{
             fusion::{FilterConstraint, FilterStage, build_hybrid_plan_info},
             legs::{
@@ -293,6 +294,22 @@ fn run_branch_dense_leg(
                 }
             }
         }
+    }
+
+    if ctx
+        .engine
+        .get_table_schema(ctx.table_id)?
+        .ttl
+        .as_ref()
+        .is_some_and(|ttl| ttl.enabled)
+    {
+        let mut live = Vec::with_capacity(combined.len());
+        for hit in combined {
+            if snapshot_row_is_visible(ctx.snap, &keys::row_key(ctx.table_id, &hit.0)?)? {
+                live.push(hit);
+            }
+        }
+        combined = live;
     }
 
     // Set 2 + Set 3: Exact SIMD scoring of changed rows passing payload filter.

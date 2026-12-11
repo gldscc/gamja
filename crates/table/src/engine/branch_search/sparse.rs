@@ -13,7 +13,10 @@ use crate::{
     engine::{
         TableEngine,
         hybrid::cache::{CachedPayloadIndex, CachedSparseIndex, resolve_doc_key_from_snap},
-        hybrid_search::{HybridSearchScratch, fusion::FilterStage, snapshot_rank_key},
+        hybrid_search::{
+            HybridSearchScratch, fusion::FilterStage, snapshot_rank_key,
+            with_visible_sparse_candidates,
+        },
         sparse::ops::{SparseScoreMode, wand_search_lists_with_df_and_scratch},
     },
     keys,
@@ -201,17 +204,21 @@ pub(super) fn run_branch_sparse_leg(
                 },
                 SparseMetric::DotProduct => SparseScoreMode::Dot,
             };
-            let main_hits = wand_search_lists_with_df_and_scratch(
-                &refs,
-                mode,
-                ctx.leg_k,
-                |doc_id| {
-                    !ctx.shadowed_doc_ids.contains(&(doc_id as u32))
-                        && ctx.filter_stage.allows_doc_id(doc_id)
-                },
-                |doc_id| snapshot_rank_key(ctx.snap, ctx.table_id, doc_id),
-                &mut scratch.keyed_wand,
-            )?;
+            let main_hits =
+                with_visible_sparse_candidates(ctx.engine, ctx.snap, ctx.table_id, |visible| {
+                    wand_search_lists_with_df_and_scratch(
+                        &refs,
+                        mode,
+                        ctx.leg_k,
+                        |doc_id| {
+                            !ctx.shadowed_doc_ids.contains(&(doc_id as u32))
+                                && ctx.filter_stage.allows_doc_id(doc_id)
+                                && visible(doc_id)
+                        },
+                        |doc_id| snapshot_rank_key(ctx.snap, ctx.table_id, doc_id),
+                        &mut scratch.keyed_wand,
+                    )
+                })?;
             for (encoded_key, score) in main_hits {
                 let key = keys::decode_composite_table_key(&encoded_key)?;
                 combined.push((key, score));

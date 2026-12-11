@@ -12,7 +12,12 @@ use self::{
     },
     legs::{LegOutput, SearchLeg, execute_leg},
 };
-use crate::{engine::TableEngine, keys};
+use crate::{
+    engine::{
+        TableEngine, codec::snapshot_row_is_visible, hybrid::cache::resolve_doc_key_from_snap,
+    },
+    keys,
+};
 use contracts::table::{
     ExecutionPath, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp,
     QueryPlanInfo, SparseIndexSpec, TableId, TableSchema, VectorIndexSpec,
@@ -82,6 +87,49 @@ pub(crate) fn snapshot_rank_key(
     let key = keys::doc_key_by_id(table_id, doc_id)?;
     snap.get_with(&key, |raw| Ok(raw.to_vec()))?
         .ok_or_else(|| Error::corruption("table index document is missing its key mapping"))
+}
+
+/// Apply row visibility before sparse candidates consume the top-k budget.
+pub(crate) fn with_visible_sparse_candidates<T>(
+    engine: &TableEngine,
+    snap: &Snapshot,
+    table_id: TableId,
+    search: impl FnOnce(&mut dyn FnMut(u64) -> bool) -> Result<T>,
+) -> Result<T> {
+    if !engine
+        .get_table_schema(table_id)?
+        .ttl
+        .as_ref()
+        .is_some_and(|ttl| ttl.enabled)
+    {
+        return search(&mut |_| true);
+    }
+    let check = |doc_id: u64| -> Result<bool> {
+        let doc_id =
+            u32::try_from(doc_id).map_err(|_| Error::corruption("invalid table document ID"))?;
+        let Some(key) = resolve_doc_key_from_snap(snap, table_id, doc_id)? else {
+            return Ok(false);
+        };
+        snapshot_row_is_visible(snap, &keys::row_key(table_id, &key)?)
+    };
+    let mut read_error = None;
+    let mut visible = |doc_id| {
+        if read_error.is_some() {
+            return false;
+        }
+        match check(doc_id) {
+            Ok(visible) => visible,
+            Err(error) => {
+                read_error = Some(error);
+                false
+            }
+        }
+    };
+    let ranked = search(&mut visible)?;
+    match read_error {
+        Some(error) => Err(error),
+        None => Ok(ranked),
+    }
 }
 
 impl TableEngine {
