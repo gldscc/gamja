@@ -108,12 +108,29 @@ fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()>
                 && approx_token_count(&c.text) > 0)
     );
     let jdoc = serde_json::to_string(&vec![
+        json!("alpha-prefix"),
         json!({"id":1,"t":"서울 복구","b":"a ".repeat(40)}),
+        json!("beta-middle"),
         json!({"id":2,"t":"NVMe","b":"b ".repeat(40)}),
+        json!(42),
         json!({"id":3,"t":"SPFresh","b":"c ".repeat(40)}),
     ])
     .unwrap();
-    assert!(chunk_text(&jdoc, ContentFormat::Json, 48, 8).len() >= 2);
+    let jchunks = chunk_text(&jdoc, ContentFormat::Json, 48, 8);
+    assert!(jchunks.len() >= 2);
+    for needle in [
+        "alpha-prefix",
+        "서울 복구",
+        "beta-middle",
+        "NVMe",
+        "42",
+        "SPFresh",
+    ] {
+        assert!(
+            jchunks.iter().any(|c| c.text.contains(needle)),
+            "missing JSON element {needle} in chunks"
+        );
+    }
     assert!(chunk_bytes(b"", Some("text/plain"), "docs/e.txt", &cpol)?.is_empty());
     assert!(
         chunk_bytes(

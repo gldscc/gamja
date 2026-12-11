@@ -222,96 +222,108 @@ fn segment_markdown(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+#[derive(Default)]
 struct JsonScanState {
     depth: usize,
     in_string: bool,
     escaped: bool,
     item_start: Option<usize>,
-    is_array: bool,
+    item_end: usize,
+    empty_container_start: Option<usize>,
 }
 
 impl JsonScanState {
-    fn step(
-        &mut self,
-        abs_idx: usize,
-        rel_idx: usize,
-        trimmed_len: usize,
-        ch: char,
-        spans: &mut Vec<(usize, usize)>,
-    ) {
+    fn flush(&mut self, spans: &mut Vec<(usize, usize)>) {
+        if let Some(st) = self.item_start.take()
+            && self.item_end > st
+        {
+            spans.push((st, self.item_end));
+            self.empty_container_start = None;
+        }
+    }
+
+    fn step(&mut self, abs_idx: usize, ch: char, spans: &mut Vec<(usize, usize)>) {
+        let end = abs_idx + ch.len_utf8();
         if self.in_string {
+            if self.item_start.is_some() {
+                self.item_end = end;
+            }
             if self.escaped {
                 self.escaped = false;
             } else if ch == '\\' {
                 self.escaped = true;
             } else if ch == '"' {
                 self.in_string = false;
+                if self.depth == 0 {
+                    self.flush(spans);
+                }
             }
             return;
         }
         match ch {
             '"' => {
-                if self.depth == 1 && !self.is_array && self.item_start.is_none() {
+                if self.depth == 0 {
+                    self.flush(spans);
+                    self.item_start = Some(abs_idx);
+                } else if self.depth == 1 && self.item_start.is_none() {
                     self.item_start = Some(abs_idx);
                 }
+                self.item_end = end;
                 self.in_string = true;
             }
             '{' | '[' => {
-                if self.depth == 1 && self.is_array && self.item_start.is_none() {
+                if self.depth == 0 {
+                    self.flush(spans);
+                    self.empty_container_start = Some(abs_idx);
+                } else if self.depth == 1 && self.item_start.is_none() {
                     self.item_start = Some(abs_idx);
+                }
+                if self.depth >= 1 {
+                    self.item_end = end;
                 }
                 self.depth += 1;
             }
             '}' | ']' => {
-                if self.depth == 1
-                    && let Some(st) = self.item_start.take()
-                    && abs_idx > st
-                {
-                    spans.push((st, abs_idx));
-                }
-                self.depth = self.depth.saturating_sub(1);
-                if self.depth == 0 && !self.is_array && rel_idx + ch.len_utf8() < trimmed_len {
-                    // NDJSON: continue scanning subsequent objects.
-                    self.item_start = None;
-                }
-            }
-            ',' if self.depth == 1 => {
-                if let Some(st) = self.item_start.take()
-                    && abs_idx > st
-                {
-                    spans.push((st, abs_idx));
+                if self.depth <= 1 {
+                    self.flush(spans);
+                    if let Some(start) = self.empty_container_start.take() {
+                        spans.push((start, end));
+                    }
+                    self.depth = 0;
+                } else {
+                    self.item_end = end;
+                    self.depth -= 1;
                 }
             }
-            c if self.depth == 1
-                && self.is_array
-                && !c.is_whitespace()
-                && self.item_start.is_none() =>
-            {
-                self.item_start = Some(abs_idx);
+            ',' => {
+                if self.depth <= 1 {
+                    self.flush(spans);
+                } else {
+                    self.item_end = end;
+                }
             }
-            _ => {}
+            c if c.is_whitespace() => {
+                if self.depth == 0 {
+                    self.flush(spans);
+                }
+            }
+            _ => {
+                if self.depth <= 1 && self.item_start.is_none() {
+                    self.item_start = Some(abs_idx);
+                }
+                self.item_end = end;
+            }
         }
     }
 }
 
 fn segment_json(text: &str) -> Vec<(usize, usize)> {
-    let trimmed = text.trim_start();
-    let lead_ws = text.len() - trimmed.len();
-    if !(trimmed.starts_with('[') || trimmed.starts_with('{')) {
-        return segment_plain(text);
-    }
-
     let mut spans = Vec::new();
-    let mut state = JsonScanState {
-        depth: 0,
-        in_string: false,
-        escaped: false,
-        item_start: None,
-        is_array: trimmed.starts_with('['),
-    };
-    for (rel_idx, ch) in trimmed.char_indices() {
-        state.step(lead_ws + rel_idx, rel_idx, trimmed.len(), ch, &mut spans);
+    let mut state = JsonScanState::default();
+    for (idx, ch) in text.char_indices() {
+        state.step(idx, ch, &mut spans);
     }
+    state.flush(&mut spans);
     if spans.is_empty() {
         return segment_plain(text);
     }
