@@ -1,5 +1,5 @@
-//! Per-table RCU/WCU token-bucket admission, active-request concurrency slots,
-//! and aggregate in-flight HTTP request body-byte budgeting.
+//! Per-table RCU/WCU token-bucket admission and aggregate in-flight HTTP
+//! request body-byte budgeting.
 
 use crate::error::DynamoError;
 use contracts::table::{ProvisionedThroughput, TableId};
@@ -11,7 +11,6 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const SHARD_COUNT: usize = model::cache::DEFAULT_SHARDS;
 const PRUNE_TARGET_BUCKETS: usize = 4096;
@@ -282,11 +281,10 @@ impl ShardedBucketStore {
     }
 }
 
-/// Admission guard combining active-request concurrency permits, the single authoritative
-/// process-wide [`BodyByteBudget`], and a sharded per-table RCU/WCU token-bucket store
-/// that preserves depleted quota state across table churn.
+/// Admission guard combining the single authoritative process-wide [`BodyByteBudget`]
+/// and a sharded per-table RCU/WCU token-bucket store that preserves depleted quota
+/// state across table churn.
 pub struct TableAdmissionController {
-    active_requests: Arc<Semaphore>,
     body_budget: Arc<BodyByteBudget>,
     buckets: ShardedBucketStore,
     default_rcu: u64,
@@ -296,14 +294,12 @@ pub struct TableAdmissionController {
 
 impl TableAdmissionController {
     pub fn new(
-        max_active_requests: usize,
         max_total_bytes: usize,
         default_rcu: u64,
         default_wcu: u64,
         burst_seconds: u64,
     ) -> model::Result<Self> {
         Self::with_bucket_limits(
-            max_active_requests,
             max_total_bytes,
             default_rcu,
             default_wcu,
@@ -314,7 +310,6 @@ impl TableAdmissionController {
     }
 
     fn with_bucket_limits(
-        max_active_requests: usize,
         max_total_bytes: usize,
         default_rcu: u64,
         default_wcu: u64,
@@ -322,13 +317,12 @@ impl TableAdmissionController {
         prune_target: usize,
         hard_cap: usize,
     ) -> model::Result<Self> {
-        if max_active_requests == 0 || max_total_bytes == 0 {
+        if max_total_bytes == 0 {
             return Err(Error::InvalidArgument(
-                "table admission request and body-byte limits must be positive".into(),
+                "table admission body-byte limit must be positive".into(),
             ));
         }
         Ok(Self {
-            active_requests: Arc::new(Semaphore::new(max_active_requests)),
             body_budget: Arc::new(BodyByteBudget::new(max_total_bytes)),
             buckets: ShardedBucketStore::new(prune_target, hard_cap),
             default_rcu,
@@ -337,21 +331,9 @@ impl TableAdmissionController {
         })
     }
 
-    /// Acquire an active-request concurrency slot before collecting the HTTP request body.
-    pub fn try_acquire_request_slot(&self) -> Result<OwnedSemaphorePermit, DynamoError> {
-        Arc::clone(&self.active_requests)
-            .try_acquire_owned()
-            .map_err(|_| DynamoError::throughput_exceeded("gateway active request limit reached"))
-    }
-
     /// Single authoritative aggregate buffered-body byte budget shared across concurrent requests.
     pub fn body_budget(&self) -> &Arc<BodyByteBudget> {
         &self.body_budget
-    }
-
-    #[cfg(test)]
-    pub(crate) fn available_request_slots(&self) -> usize {
-        self.active_requests.available_permits()
     }
 
     #[cfg(test)]
@@ -484,7 +466,7 @@ mod tests {
 
     #[test]
     fn sharded_buckets_are_cache_line_aligned_and_isolated() {
-        let controller = TableAdmissionController::new(32, 1024 * 1024, 0, 0, 1).unwrap();
+        let controller = TableAdmissionController::new(1024 * 1024, 0, 0, 1).unwrap();
         assert_eq!(
             controller.buckets.shard_count(),
             model::cache::DEFAULT_SHARDS
@@ -509,7 +491,7 @@ mod tests {
 
     #[test]
     fn churn_beyond_cache_capacity_preserves_exhausted_bucket_until_refill() {
-        let controller = TableAdmissionController::new(32, 1024 * 1024, 0, 0, 2).unwrap();
+        let controller = TableAdmissionController::new(1024 * 1024, 0, 0, 2).unwrap();
         let tp = ProvisionedThroughput {
             read_capacity_units: 2,
             write_capacity_units: 2,
@@ -560,7 +542,7 @@ mod tests {
 
     #[test]
     fn explicit_throughput_updates_and_invalidation_preserve_quota_semantics() {
-        let controller = TableAdmissionController::new(32, 1024 * 1024, 0, 0, 1).unwrap();
+        let controller = TableAdmissionController::new(1024 * 1024, 0, 0, 1).unwrap();
         let tid = TableId(7);
         let peer_in_same_shard = TableId(7 + SHARD_COUNT as u64);
         let t0 = Instant::now();
@@ -613,7 +595,6 @@ mod tests {
     fn hard_cap_fails_closed_without_evicting_depleted_buckets() {
         // 16 shards, prune_target=16 (1/shard), hard_cap=32 (2/shard).
         let controller = TableAdmissionController::with_bucket_limits(
-            32,
             1024 * 1024,
             0,
             0,
@@ -650,7 +631,6 @@ mod tests {
     #[test]
     fn delayed_admission_after_prune_cannot_grant_second_burst() {
         let controller = TableAdmissionController::with_bucket_limits(
-            32,
             1024 * 1024,
             0,
             0,
@@ -696,7 +676,6 @@ mod tests {
     fn hard_cap_bounds_prune_scans_across_increasing_timestamps_and_recovers() {
         // 16 shards, prune_target=16 (1/shard), hard_cap=32 (2/shard).
         let controller = TableAdmissionController::with_bucket_limits(
-            32,
             1024 * 1024,
             0,
             0,
@@ -770,7 +749,7 @@ mod tests {
     #[test]
     fn concurrent_multi_table_admission_across_shards() {
         let controller =
-            Arc::new(TableAdmissionController::new(64, 4 * 1024 * 1024, 100, 100, 1).unwrap());
+            Arc::new(TableAdmissionController::new(4 * 1024 * 1024, 100, 100, 1).unwrap());
         let tp = ProvisionedThroughput {
             read_capacity_units: 10,
             write_capacity_units: 10,

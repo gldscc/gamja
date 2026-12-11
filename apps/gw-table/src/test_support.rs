@@ -300,7 +300,7 @@ pub fn item_key(item: &Item) -> ModelResult<TableKey> {
 }
 
 pub fn test_adm() -> TableAdmissionController {
-    TableAdmissionController::new(16, 1024 * 1024, 0, 0, 1).unwrap()
+    TableAdmissionController::new(1024 * 1024, 0, 0, 1).unwrap()
 }
 
 pub struct ConcurrencyProbe {
@@ -631,12 +631,17 @@ pub async fn start_gateway<
 ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
     let (verifier, ak, sk) = make_auth_verifier(policy_json).await;
     let creds = Some((ak, sk));
-    let adm = Arc::new(TableAdmissionController::new(16, 4 << 20, 0, 0, 5).unwrap());
+    let adm = Arc::new(TableAdmissionController::new(4 << 20, 0, 0, 5).unwrap());
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(16),
+    )
+    .unwrap();
     let app = GatewayApp::new(
         backend.clone(),
         backend.clone(),
         backend,
         adm,
+        plane,
         verifier,
         GatewayLimits::new(4 << 20, Duration::from_secs(10)),
     );

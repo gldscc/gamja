@@ -62,14 +62,12 @@ pub struct GetPolicyResponse {
     pub revision_id: String,
 }
 
-pub(super) fn parse_policy_route(
-    req: &LambdaHttpRequest,
+fn resolve_policy_target(
     query: &Query,
     region: &str,
     namespace: &str,
     raw_name: &str,
-    rest: &[&str],
-) -> FunctionResult<(RouteAuthorization, LambdaRoute)> {
+) -> FunctionResult<(FunctionTarget, String)> {
     let mut target = parse_function_target(raw_name, region, namespace)?;
     if let Some(raw_q) = query.get("Qualifier")? {
         let q = Qualifier::parse(raw_q)?;
@@ -92,31 +90,52 @@ pub(super) fn parse_policy_route(
             .map(|q| q as &dyn std::fmt::Display),
     )
     .to_gamja_arn();
-    match (req.method.as_str(), rest) {
-        ("POST", []) => {
-            let request: AddPermissionRequest = parse_body(&req.body)?;
-            Ok((
-                RouteAuthorization::new(action::ADD_PERMISSION, arn),
-                LambdaRoute::Policy(PolicyRoute::AddPermission { target, request }),
-            ))
-        }
-        ("GET", []) => Ok((
-            RouteAuthorization::new(action::GET_POLICY, arn),
-            LambdaRoute::Policy(PolicyRoute::GetPolicy(target)),
-        )),
-        ("DELETE", [statement_id]) => {
-            let revision_id = query.get("RevisionId")?.map(str::to_owned);
-            Ok((
-                RouteAuthorization::new(action::REMOVE_PERMISSION, arn),
-                LambdaRoute::Policy(PolicyRoute::RemovePermission {
-                    target,
-                    statement_id: (*statement_id).to_owned(),
-                    revision_id,
-                }),
-            ))
-        }
-        _ => Err(FunctionError::ResourceNotFound(
-            "Unknown Lambda API operation".into(),
-        )),
-    }
+    Ok((target, arn))
+}
+
+pub(super) fn parse_add_permission(
+    req: &LambdaHttpRequest,
+    query: &Query,
+    region: &str,
+    namespace: &str,
+    raw_name: &str,
+) -> FunctionResult<(RouteAuthorization, LambdaRoute)> {
+    let (target, arn) = resolve_policy_target(query, region, namespace, raw_name)?;
+    let request: AddPermissionRequest = parse_body(&req.body)?;
+    Ok((
+        RouteAuthorization::new(action::ADD_PERMISSION, arn),
+        LambdaRoute::Policy(PolicyRoute::AddPermission { target, request }),
+    ))
+}
+
+pub(super) fn parse_get_policy(
+    query: &Query,
+    region: &str,
+    namespace: &str,
+    raw_name: &str,
+) -> FunctionResult<(RouteAuthorization, LambdaRoute)> {
+    let (target, arn) = resolve_policy_target(query, region, namespace, raw_name)?;
+    Ok((
+        RouteAuthorization::new(action::GET_POLICY, arn),
+        LambdaRoute::Policy(PolicyRoute::GetPolicy(target)),
+    ))
+}
+
+pub(super) fn parse_remove_permission(
+    query: &Query,
+    region: &str,
+    namespace: &str,
+    raw_name: &str,
+    statement_id: String,
+) -> FunctionResult<(RouteAuthorization, LambdaRoute)> {
+    let (target, arn) = resolve_policy_target(query, region, namespace, raw_name)?;
+    let revision_id = query.get("RevisionId")?.map(str::to_owned);
+    Ok((
+        RouteAuthorization::new(action::REMOVE_PERMISSION, arn),
+        LambdaRoute::Policy(PolicyRoute::RemovePermission {
+            target,
+            statement_id,
+            revision_id,
+        }),
+    ))
 }

@@ -1,4 +1,7 @@
-use super::service::GatewayService;
+use super::{
+    plane::{classify_function_plane, freshness_for_function_route, plane_rejection_response},
+    service::GatewayService,
+};
 use crate::{FunctionGatewayConfig, auth_sigv4, s3_code::S3CodeClient};
 use auth::sigv4::SigV4Request;
 use bytes::Bytes;
@@ -13,6 +16,7 @@ use function::{
 };
 use gateway_kit::{
     http::{ClusterTlsSlot, HttpServerConfig, request_id, serve_api_http, with_request_id_span},
+    plane::{PlaneClass, PlaneIsolation, PreAuthPermit},
     sigv4::{GatewaySigV4Authorizer, QuarantineMode},
 };
 use http::{Method, Request, Response};
@@ -34,8 +38,7 @@ pub struct FunctionGatewayApp {
     service: Arc<GatewayService>,
     verifier: GatewaySigV4Authorizer,
     s3_client: S3CodeClient,
-    active: Arc<Semaphore>,
-    max_active_requests: u32,
+    plane: Arc<PlaneIsolation>,
     request_timeout: Duration,
     body_budget: Arc<Semaphore>,
 }
@@ -45,6 +48,20 @@ impl FunctionGatewayApp {
         service: Arc<GatewayService>,
         verifier: GatewaySigV4Authorizer,
         config: &FunctionGatewayConfig,
+    ) -> Result<Arc<Self>> {
+        let plane = PlaneIsolation::new(
+            config
+                .base
+                .effective_plane_isolation(config.max_active_requests),
+        )?;
+        Self::with_plane(service, verifier, config, plane)
+    }
+
+    pub fn with_plane(
+        service: Arc<GatewayService>,
+        verifier: GatewaySigV4Authorizer,
+        config: &FunctionGatewayConfig,
+        plane: Arc<PlaneIsolation>,
     ) -> Result<Arc<Self>> {
         let request_timeout = Duration::from_secs(config.request_timeout_seconds);
         let body_budget = Arc::new(Semaphore::new(
@@ -63,24 +80,21 @@ impl FunctionGatewayApp {
             service,
             verifier,
             s3_client,
-            active: Arc::new(Semaphore::new(config.max_active_requests)),
-            max_active_requests: config.max_active_requests as u32,
+            plane,
             request_timeout,
             body_budget,
         }))
     }
 
+    pub fn plane(&self) -> &Arc<PlaneIsolation> {
+        &self.plane
+    }
+
     pub(super) async fn drain(&self, remaining: Duration) -> Result<()> {
         let deadline = Instant::now() + remaining;
-        let permits = timeout(
-            remaining,
-            self.active.acquire_many(self.max_active_requests),
-        )
-        .await
-        .map_err(|_| Error::backend_message("Lambda requests exceeded the drain deadline"))?
-        .map_err(Error::backend)?;
-        self.active.close();
-        drop(permits);
+        timeout(remaining, self.plane.drain())
+            .await
+            .map_err(|_| Error::backend_message("Lambda requests exceeded the drain deadline"))?;
         self.service
             .shutdown_invocation_writer(deadline.saturating_duration_since(Instant::now()))
             .await;
@@ -99,11 +113,9 @@ impl FunctionGatewayApp {
         let id = req_id.to_string();
         with_request_id_span(req_id, async move {
             let deadline = Instant::now() + self.request_timeout;
-            let Ok(permit) = Arc::clone(&self.active).try_acquire_owned() else {
-                return LambdaHttpResponse::error(
-                    &FunctionError::TooManyRequests("Gateway active request limit reached".into()),
-                    &id,
-                );
+            let preauth = match self.plane.try_acquire_preauth() {
+                Ok(permit) => permit,
+                Err(rej) => return plane_rejection_response(rej, &id),
             };
             if !self.verifier.has_service_invocation_headers(&parts.headers) {
                 match timeout_at(
@@ -187,9 +199,8 @@ impl FunctionGatewayApp {
             };
             // Keep tracking invocations and writes if the connection drops or the response times out.
             let task = tokio::spawn(with_request_id_span(req_id, async move {
-                let _permit = permit;
                 let mut body_permit = body_permit;
-                self.dispatch(req, req_id, transport, &mut body_permit)
+                self.dispatch(preauth, req, req_id, transport, &mut body_permit)
                     .await
             }));
             match timeout_at(deadline, task).await {
@@ -205,6 +216,7 @@ impl FunctionGatewayApp {
 
     async fn dispatch(
         &self,
+        preauth: PreAuthPermit,
         req: LambdaHttpRequest,
         req_id: contracts::RequestId,
         transport: gateway_kit::security::FrontDoorTransport,
@@ -212,9 +224,11 @@ impl FunctionGatewayApp {
     ) -> LambdaHttpResponse {
         if self.verifier.has_service_invocation_headers(&req.headers) {
             return self
-                .dispatch_service_invocation(req, req_id, transport)
+                .dispatch_service_invocation(preauth, req, req_id, transport)
                 .await;
         }
+        let plane_class = classify_function_plane(&req.method, &req.path, &req.headers);
+        let freshness = freshness_for_function_route(&req.method, &req.path, &req.headers);
         let sig_request = SigV4Request {
             method: req.method.as_str(),
             path: &req.path,
@@ -226,10 +240,11 @@ impl FunctionGatewayApp {
         let is_write = req.method != Method::GET;
         let session = match self
             .verifier
-            .verify_session_at(
+            .verify_session_at_with_freshness(
                 sig_request,
                 QuarantineMode::WriteOrConfiguredReads { is_write },
                 model::time::now_secs(),
+                freshness,
             )
             .await
         {
@@ -260,11 +275,16 @@ impl FunctionGatewayApp {
             resource_policy,
             transport,
             Some(req_id),
+            freshness,
         )
         .await
         {
             return LambdaHttpResponse::error(&error, &req.request_id);
         }
+        let _plane_permit = match preauth.handoff(plane_class) {
+            Ok(permit) => permit,
+            Err(rej) => return plane_rejection_response(rej, &req.request_id),
+        };
         if classified.authorization().s3_code_arn.is_some() {
             // The parsed S3 route owns its inputs. Free the raw JSON and keep a charge for
             // the parsed request at its wire size while the ZIP uses the same budget.
@@ -281,6 +301,7 @@ impl FunctionGatewayApp {
 
     async fn dispatch_service_invocation(
         &self,
+        preauth: PreAuthPermit,
         req: LambdaHttpRequest,
         req_id: contracts::RequestId,
         transport: gateway_kit::security::FrontDoorTransport,
@@ -363,6 +384,10 @@ impl FunctionGatewayApp {
         {
             return LambdaHttpResponse::error(&error, &req.request_id);
         }
+        let _plane_permit = match preauth.handoff(PlaneClass::Data) {
+            Ok(permit) => permit,
+            Err(rej) => return plane_rejection_response(rej, &req.request_id),
+        };
         execute(&self.service, classified, None).await
     }
 }

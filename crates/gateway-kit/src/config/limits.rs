@@ -252,14 +252,14 @@ impl PlaneBudgetLimits {
 }
 
 /// Partial wire-config override for a single [`PlaneBudgetLimits`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaneBudgetLimitsWire {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_rps: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burst: Option<u64>,
 }
 
@@ -285,16 +285,16 @@ impl PlaneBudgetLimitsWire {
 }
 
 /// Wire-config helper for partial TOML/JSON overrides of [`PlaneIsolationLimits`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaneIsolationLimitsWire {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preauth: Option<PlaneBudgetLimitsWire>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<PlaneBudgetLimitsWire>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<PlaneBudgetLimitsWire>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency_retry_after_secs: Option<u64>,
 }
 

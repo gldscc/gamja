@@ -83,11 +83,15 @@ fn start_scripted_rpc_server(
 
 fn make_app(backend: Arc<dyn SqsPort>, max_inflight_response_bytes: usize) -> Arc<SqsGatewayApp> {
     let verifier = Arc::new(SigV4Verifier::new("us-east-1", 300, None).unwrap());
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(8),
+    )
+    .unwrap();
     SqsGatewayApp::new(
         backend,
         verifier,
+        plane,
         SqsGatewayLimits {
-            max_active_requests: 8,
             max_body_bytes: 4096,
             max_inflight_body_bytes: 4096,
             max_inflight_response_bytes,

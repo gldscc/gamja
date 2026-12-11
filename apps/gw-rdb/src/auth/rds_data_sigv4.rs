@@ -6,7 +6,10 @@ use auth::sigv4::{SigV4Error, SigV4ErrorKind, SigV4Request};
 use contracts::iam_actions::secretsmanager as sm_iam;
 use gateway_kit::{
     security::{FrontDoorTransport, SecuritySyncTracker},
-    sigv4::{GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput},
+    sigv4::{
+        GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput,
+        VerificationFreshness,
+    },
 };
 use std::{net::IpAddr, sync::Arc};
 use zeroize::Zeroizing;
@@ -73,17 +76,42 @@ impl RdsDataVerifier {
         secret_arn: Option<&str>,
         transport: FrontDoorTransport,
     ) -> Result<RdsDataIdentity, DataApiError> {
+        self.verify_and_authorize_with_freshness(
+            request,
+            action,
+            resource_arn,
+            secret_arn,
+            transport,
+            VerificationFreshness::CachedDataPlane,
+        )
+        .await
+    }
+
+    pub async fn verify_and_authorize_with_freshness(
+        &self,
+        request: SigV4Request<'_>,
+        action: &str,
+        resource_arn: &str,
+        secret_arn: Option<&str>,
+        transport: FrontDoorTransport,
+        freshness: VerificationFreshness,
+    ) -> Result<RdsDataIdentity, DataApiError> {
         let now_secs = model::time::now_secs();
         let verified = self
             .inner
-            .verify_session_at(request, QuarantineMode::AlwaysBlock, now_secs)
+            .verify_session_at_with_freshness(
+                request,
+                QuarantineMode::AlwaysBlock,
+                now_secs,
+                freshness,
+            )
             .await
             .map_err(map_gateway_error)?;
 
         let request_id = model::log::current_request_id()
             .and_then(|raw| contracts::RequestId::parse_strict(&raw).ok());
         self.inner
-            .authorize_session(
+            .authorize_session_with_freshness(
                 &verified,
                 SigV4AuthzInput {
                     passed_to_service: None,
@@ -97,13 +125,14 @@ impl RdsDataVerifier {
                     deny_message: "caller policy denies requested RDS Data API operation",
                     request_id,
                 },
+                freshness,
             )
             .await
             .map_err(map_gateway_error)?;
 
         if let Some(sec_arn) = secret_arn {
             self.inner
-                .authorize_session(
+                .authorize_session_with_freshness(
                     &verified,
                     SigV4AuthzInput {
                         passed_to_service: None,
@@ -117,6 +146,7 @@ impl RdsDataVerifier {
                         deny_message: "caller policy denies secretsmanager:GetSecretValue for secretArn",
                         request_id,
                     },
+                    freshness,
                 )
                 .await
                 .map_err(map_gateway_error)?;

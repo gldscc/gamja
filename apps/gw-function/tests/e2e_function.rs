@@ -13,6 +13,8 @@ mod esm_authz;
 mod execution_credentials;
 #[path = "e2e_function/id_vault.rs"]
 mod id_vault;
+#[path = "e2e_function/plane_isolation.rs"]
+mod plane_isolation;
 #[path = "e2e_function/s3_code.rs"]
 mod s3_code;
 #[path = "e2e_function/support.rs"]

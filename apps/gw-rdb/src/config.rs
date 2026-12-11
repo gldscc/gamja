@@ -1,9 +1,9 @@
 //! Configuration for stateless `gamja-gw-rdb` (`:5432` PostgreSQL v3 + `:8086` RDS Data API + `:9090` probes).
 
+use contracts::validation::RejectUnknownFields;
 use gateway_kit::{
-    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, check_distinct_port,
-    default_agent_wait_secs, default_connections, default_drain_secs, default_metrics_bind,
-    default_timeout_secs, load_env, loopback_addr, read_config,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, RuntimeLimits, check_distinct_port,
+    default_connections, default_timeout_secs, load_env, loopback_addr, read_config,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -79,16 +79,14 @@ pub struct PgTlsSettings {
 
 /// Top-level configuration for `gamja-gw-rdb`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RdbGatewayConfigWire")]
 pub struct RdbGatewayConfig {
-    /// `:5432` PostgreSQL v3 `pgwire` TCP listener address.
-    #[serde(default = "default_pg_bind")]
-    pub bind: SocketAddr,
+    /// Shared base configuration (`bind` is the `:5432` PostgreSQL v3 `pgwire` TCP listener).
+    #[serde(flatten)]
+    pub base: BaseConfig,
     /// `:8086` AWS RDS Data API (`RDSDataService`) HTTP/1.1 listener address.
     #[serde(default = "default_data_api_bind")]
     pub data_api_bind: SocketAddr,
-    #[serde(default = "default_metrics_bind")]
-    pub metrics_bind: Option<SocketAddr>,
     #[serde(default = "default_region")]
     pub region: String,
     #[serde(default = "default_cluster")]
@@ -102,8 +100,6 @@ pub struct RdbGatewayConfig {
     pub auth: AuthSettings,
     #[serde(default)]
     pub authz: AuthzSettings,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootstrap: Option<BootstrapSettings>,
     #[serde(default = "default_connections")]
     pub max_connections: usize,
     #[serde(default = "default_active_requests")]
@@ -120,29 +116,86 @@ pub struct RdbGatewayConfig {
     pub body_read_timeout_seconds: Option<u64>,
     #[serde(default = "default_timeout_secs")]
     pub request_timeout_seconds: u64,
-    #[serde(default = "default_drain_secs")]
-    pub drain_timeout_seconds: u64,
-    #[serde(default = "default_agent_wait_secs")]
-    pub agent_wait_seconds: u64,
     #[serde(default = "default_clock_skew_secs")]
     pub max_clock_skew_seconds: u64,
 }
 
+#[derive(Deserialize)]
+struct RdbGatewayConfigWire {
+    #[serde(flatten)]
+    base: BaseConfigWire,
+    #[serde(default = "default_data_api_bind")]
+    data_api_bind: SocketAddr,
+    #[serde(default = "default_region")]
+    region: String,
+    #[serde(default = "default_cluster")]
+    cluster: String,
+    #[serde(default)]
+    id_vault_url: Option<String>,
+    #[serde(default)]
+    pg_tls: PgTlsSettings,
+    #[serde(default)]
+    auth: AuthSettings,
+    #[serde(default)]
+    authz: AuthzSettings,
+    #[serde(default = "default_connections")]
+    max_connections: usize,
+    #[serde(default = "default_active_requests")]
+    max_active_requests: usize,
+    #[serde(default = "default_blocking_workers")]
+    max_blocking_workers: usize,
+    #[serde(default)]
+    io_worker_threads: Option<usize>,
+    #[serde(default = "default_max_body_bytes")]
+    max_body_bytes: usize,
+    #[serde(default)]
+    max_inflight_body_bytes: Option<usize>,
+    #[serde(default)]
+    body_read_timeout_seconds: Option<u64>,
+    #[serde(default = "default_timeout_secs")]
+    request_timeout_seconds: u64,
+    #[serde(default = "default_clock_skew_secs")]
+    max_clock_skew_seconds: u64,
+    #[serde(flatten)]
+    _deny_unknown: RejectUnknownFields,
+}
+
+impl From<RdbGatewayConfigWire> for RdbGatewayConfig {
+    fn from(w: RdbGatewayConfigWire) -> Self {
+        Self {
+            base: w.base.into_base(default_pg_bind()),
+            data_api_bind: w.data_api_bind,
+            region: w.region,
+            cluster: w.cluster,
+            id_vault_url: w.id_vault_url,
+            pg_tls: w.pg_tls,
+            auth: w.auth,
+            authz: w.authz,
+            max_connections: w.max_connections,
+            max_active_requests: w.max_active_requests,
+            max_blocking_workers: w.max_blocking_workers,
+            io_worker_threads: w.io_worker_threads,
+            max_body_bytes: w.max_body_bytes,
+            max_inflight_body_bytes: w.max_inflight_body_bytes,
+            body_read_timeout_seconds: w.body_read_timeout_seconds,
+            request_timeout_seconds: w.request_timeout_seconds,
+            max_clock_skew_seconds: w.max_clock_skew_seconds,
+        }
+    }
+}
+
 impl Default for RdbGatewayConfig {
     fn default() -> Self {
-        let base = BaseConfig::with_bind(default_pg_bind());
         let runtime = RuntimeLimits::with_blocking_workers(default_blocking_workers());
         Self {
-            bind: base.bind,
+            base: BaseConfig::with_bind(default_pg_bind()),
             data_api_bind: default_data_api_bind(),
-            metrics_bind: base.metrics_bind,
             region: default_region(),
             cluster: default_cluster(),
             id_vault_url: None,
             pg_tls: PgTlsSettings::default(),
             auth: AuthSettings::default(),
             authz: AuthzSettings::default(),
-            bootstrap: base.bootstrap,
             max_connections: default_connections(),
             max_active_requests: default_active_requests(),
             max_blocking_workers: runtime.max_blocking_workers,
@@ -151,24 +204,12 @@ impl Default for RdbGatewayConfig {
             max_inflight_body_bytes: None,
             body_read_timeout_seconds: None,
             request_timeout_seconds: default_timeout_secs(),
-            drain_timeout_seconds: base.drain_timeout_seconds,
-            agent_wait_seconds: base.agent_wait_seconds,
             max_clock_skew_seconds: default_clock_skew_secs(),
         }
     }
 }
 
 impl RdbGatewayConfig {
-    pub fn base(&self) -> BaseView<'_> {
-        BaseView {
-            bind: self.bind,
-            metrics_bind: self.metrics_bind,
-            drain_timeout_seconds: self.drain_timeout_seconds,
-            agent_wait_seconds: self.agent_wait_seconds,
-            bootstrap: self.bootstrap.as_ref(),
-        }
-    }
-
     pub const fn runtime_limits(&self) -> RuntimeLimits {
         RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
     }
@@ -199,16 +240,6 @@ impl RdbGatewayConfig {
         }
     }
 
-    fn base_mut(&mut self) -> BaseViewMut<'_> {
-        BaseViewMut {
-            bind: &mut self.bind,
-            metrics_bind: &mut self.metrics_bind,
-            drain_timeout_seconds: &mut self.drain_timeout_seconds,
-            agent_wait_seconds: &mut self.agent_wait_seconds,
-            bootstrap: &mut self.bootstrap,
-        }
-    }
-
     pub fn read(path: &Path) -> Result<Self> {
         read_config(
             path,
@@ -233,10 +264,10 @@ impl RdbGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base_mut().apply_env(&env, &BaseSpec::RDB)?;
+        self.base.apply_env(&env, &BaseSpec::RDB)?;
         env.set_parsed(
             gamja_env::RDB_ADDR,
-            &mut self.bind,
+            &mut self.base.bind,
             "invalid GAMJA_RDB_ADDR",
         )?;
         env.set_parsed(
@@ -279,8 +310,7 @@ impl RdbGatewayConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base()
-            .build_bootstrap_config(BaseSpec::RDB.service_name)
+        self.base.build_bootstrap_config(BaseSpec::RDB.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -297,7 +327,7 @@ impl RdbGatewayConfig {
         if let Some(ref url) = self.id_vault_url {
             transport::http_client::parse_http_url(url)?;
         }
-        if self.pg_tls.mode == PgTlsMode::Direct && !self.bind.ip().is_loopback() {
+        if self.pg_tls.mode == PgTlsMode::Direct && !self.base.bind.ip().is_loopback() {
             return Err(Error::InvalidArgument(
                 "direct pgwire mode is restricted to loopback; use edge_mtls".into(),
             ));
@@ -320,17 +350,18 @@ impl RdbGatewayConfig {
             ));
         }
         check_distinct_port(
-            self.bind,
+            self.base.bind,
             Some(self.data_api_bind),
             "RDB pgwire bind and data_api_bind cannot share a port",
         )?;
         check_distinct_port(
             self.data_api_bind,
-            self.metrics_bind,
+            self.base.metrics_bind,
             "RDB data_api_bind and metrics_bind cannot share a port",
         )?;
         self.runtime_limits()
             .validate(128, BaseSpec::RDB.invalid_limits_err)?;
-        self.base().validate(&BaseSpec::RDB)
+        self.base
+            .validate_with_max_active(&BaseSpec::RDB, self.max_active_requests)
     }
 }

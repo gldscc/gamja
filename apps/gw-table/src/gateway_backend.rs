@@ -888,7 +888,7 @@ mod tests {
             srv,
         };
         let coord = TransactCoordinator::new(Arc::clone(&backend) as Arc<dyn PartitionExecutor>);
-        let adm = TableAdmissionController::new(64, 64 * 1024 * 1024, 100, 100, 1).unwrap();
+        let adm = TableAdmissionController::new(64 * 1024 * 1024, 100, 100, 1).unwrap();
 
         // 1. Create table "orders" with pk: String and populate cache via PutItem + GetItem.
         dispatch_target(

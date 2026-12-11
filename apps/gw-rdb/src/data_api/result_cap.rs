@@ -217,6 +217,7 @@ fn build_execute_json(
     .map_err(|e| DataApiError {
         kind: DataApiErrorKind::InternalServerErrorException,
         message: format!("response encode error: {e}"),
+        retry_after_secs: None,
     })
 }
 
