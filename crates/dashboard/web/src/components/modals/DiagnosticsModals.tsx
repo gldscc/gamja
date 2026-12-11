@@ -3,7 +3,13 @@ import type { AdminPage } from '@/components/layout/consoleNav';
 import { isAutopilotActive, PilotWidget } from '@/components/pilot/PilotWidget';
 import { DetailSheet } from '@/components/shared/DetailSheet';
 import { GuardedAdminDialog } from '@/components/shared/GuardedAdminDialog';
-import type { AutopilotStatus, ClusterSnapshot, Locale, Session } from '@/lib/types';
+import type {
+  AdminOpExecuteReply,
+  AutopilotStatus,
+  ClusterSnapshot,
+  Locale,
+  Session,
+} from '@/lib/types';
 import { DoctorDialog } from './diagnostics/DoctorDialog';
 import type { AdminOverlayController } from './diagnostics/types';
 import { useAdminOverlays } from './diagnostics/useAdminOverlays';
@@ -18,7 +24,7 @@ export interface DiagnosticsModalsProps {
   autopilotStatus: AutopilotStatus | null;
   overlays: AdminOverlayController;
   onNavigate: (page: AdminPage) => void;
-  onOpExecuted: (auditSeq: number, detail: string) => void;
+  onOpExecuted: (reply: AdminOpExecuteReply) => void;
   onRefreshAdminState: () => void;
 }
 
@@ -74,7 +80,7 @@ export function DiagnosticsModals({
             op={overlays.pendingOp}
             preview={overlays.pendingPreview}
             csrfToken={session.csrf_token}
-            onExecuted={(reply) => onOpExecuted(reply.audit_seq, reply.detail)}
+            onExecuted={onOpExecuted}
           />
 
           <PilotWidget
