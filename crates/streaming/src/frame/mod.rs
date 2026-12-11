@@ -124,17 +124,12 @@ impl FrameWriter {
         let copy_pool = if let Some(pool) = &self.copy_pool {
             pool
         } else {
-            let config = crate::Config {
-                buffer_bytes: self.pool.size(),
-                buffer_count: self.pool.count(),
-            };
-            let charge = config.buffer_count * (config.buffer_bytes + 256) + 4096;
-            let reservation = self
-                .reserve
-                .as_ref()
-                .map(|reserve| reserve(charge))
-                .transpose()?;
-            self.copy_pool.insert(Pool::new(config, reservation)?)
+            let effective = self.pool.effective_config();
+            let reservation = crate::reserve_pool_memory(
+                effective.reservation_bytes(crate::PoolCapacityMode::Payload),
+                self.reserve.as_ref(),
+            )?;
+            self.copy_pool.insert(Pool::new(effective, reservation)?)
         };
         Ok(copy_pool.acquire()?)
     }

@@ -149,3 +149,83 @@ async fn reservation_survives_eof_zero_length_invalid_limits_and_denial() {
         Err(Error::ResourceExhausted(_))
     ));
 }
+
+#[test]
+fn pool_reservation_charges_across_lengths_modes_and_denial_order() {
+    let cfg = Config {
+        buffer_bytes: 4096,
+        buffer_count: 4,
+    };
+
+    // Zero-length: zero charge and no reserve call for both payload and credit-only pools.
+    let no_res: Arc<MemoryReserve> = Arc::new(|_| panic!("must not reserve"));
+    assert_eq!(cfg.reservation_bytes_for(0).unwrap(), 0);
+    assert_eq!(
+        cfg.effective_for_length(0)
+            .unwrap()
+            .reservation_bytes(PoolCapacityMode::CreditsOnly),
+        0
+    );
+    let _ = channel(cfg, 0, Some(&no_res)).unwrap();
+    let _ = frame_channel(cfg, 0, Some(&no_res)).unwrap();
+
+    // Invalid config fails validation before touching reserve.
+    let invalid = Config {
+        buffer_bytes: 1024,
+        ..cfg
+    };
+    assert!(matches!(
+        channel(invalid, 4096, Some(&no_res)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        frame_channel(invalid, 4096, Some(&no_res)),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Exact charges across sub-buffer truncated, multi-buffer truncated final, and normal full-pool.
+    let cases = [
+        (1500u64, 1500 + 256 + 4096, 256 + 4096),
+        (4096 + 500, 2 * (4096 + 256) + 4096, 2 * 256 + 4096),
+        (16 * 4096, 4 * (4096 + 256) + 4096, 4 * 256 + 4096),
+    ];
+    for (expected_bytes, expected_payload, expected_credits) in cases {
+        assert_eq!(
+            cfg.reservation_bytes_for(expected_bytes).unwrap(),
+            expected_payload
+        );
+
+        let charges = Arc::new(Mutex::new(Vec::new()));
+        let ch = charges.clone();
+        let record: Arc<MemoryReserve> = Arc::new(move |bytes| {
+            ch.lock().unwrap().push(bytes);
+            Ok(Box::new(()))
+        });
+        let _ = channel(cfg, expected_bytes, Some(&record)).unwrap();
+        let _ = frame_channel(cfg, expected_bytes, Some(&record)).unwrap();
+        assert_eq!(
+            charges.lock().unwrap().as_slice(),
+            &[expected_payload, expected_credits]
+        );
+
+        // Admission runs before allocation and surfaces ResourceExhausted with exact charge.
+        let denied_charges = Arc::new(Mutex::new(Vec::new()));
+        let dch = denied_charges.clone();
+        let deny: Arc<MemoryReserve> = Arc::new(move |bytes| {
+            dch.lock().unwrap().push(bytes);
+            Err(Error::ResourceExhausted("quota".into()))
+        });
+        assert!(matches!(
+            channel(cfg, expected_bytes, Some(&deny)),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(matches!(
+            frame_channel(cfg, expected_bytes, Some(&deny)),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert_eq!(
+            denied_charges.lock().unwrap().as_slice(),
+            &[expected_payload, expected_credits]
+        );
+    }
+}

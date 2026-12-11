@@ -17,6 +17,46 @@ pub use writer::Writer;
 
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PoolCapacityMode {
+    Payload,
+    CreditsOnly,
+}
+
+/// Validated effective pool dimensions clamped to a stream's expected byte length.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EffectivePoolConfig {
+    pub(crate) buffer_bytes: usize,
+    pub(crate) buffer_count: usize,
+}
+
+impl EffectivePoolConfig {
+    /// Single authority for streaming pool bookkeeping constants and admission arithmetic.
+    pub(crate) fn reservation_bytes(self, mode: PoolCapacityMode) -> usize {
+        const SLOT_BOOKKEEPING_BYTES: usize = 256;
+        const POOL_BOOKKEEPING_BYTES: usize = 4096;
+
+        if self.buffer_count == 0 {
+            return 0;
+        }
+        let per_slot_bytes = match mode {
+            PoolCapacityMode::Payload => self.buffer_bytes + SLOT_BOOKKEEPING_BYTES,
+            PoolCapacityMode::CreditsOnly => SLOT_BOOKKEEPING_BYTES,
+        };
+        self.buffer_count * per_slot_bytes + POOL_BOOKKEEPING_BYTES
+    }
+}
+
+pub(crate) fn reserve_pool_memory(
+    charge: usize,
+    reserve: Option<&Arc<MemoryReserve>>,
+) -> Result<Option<Box<dyn Send>>> {
+    if charge == 0 {
+        return Ok(None);
+    }
+    reserve.map(|reserve| reserve(charge)).transpose()
+}
+
 #[derive(Clone, Copy)]
 pub struct Config {
     pub buffer_bytes: usize,
@@ -34,15 +74,12 @@ impl Config {
     /// Payload capacity plus a conservative fixed bookkeeping allowance.
     /// This is requested admission, not a claim about allocator RSS overhead.
     pub fn reservation_bytes_for(self, length: u64) -> Result<usize> {
-        self.validate()?;
-        let config = self.for_length(length);
-        Ok(if length == 0 {
-            0
-        } else {
-            config.buffer_count * (config.buffer_bytes + 256) + 4096
-        })
+        Ok(self
+            .effective_for_length(length)?
+            .reservation_bytes(PoolCapacityMode::Payload))
     }
-    fn for_length(self, length: u64) -> Self {
+    pub(crate) fn effective_for_length(self, length: u64) -> Result<EffectivePoolConfig> {
+        self.validate()?;
         let buffer_bytes = length.min(self.buffer_bytes as u64) as usize;
         let buffer_count = if buffer_bytes == 0 {
             0
@@ -51,10 +88,10 @@ impl Config {
                 .div_ceil(buffer_bytes as u64)
                 .min(self.buffer_count as u64) as usize
         };
-        Self {
+        Ok(EffectivePoolConfig {
             buffer_bytes,
             buffer_count,
-        }
+        })
     }
 }
 
@@ -63,15 +100,13 @@ pub fn channel(
     expected_bytes: u64,
     reserve: Option<&Arc<MemoryReserve>>,
 ) -> Result<(Writer, Receiver)> {
-    let charge = config.reservation_bytes_for(expected_bytes)?;
-    let config = config.for_length(expected_bytes);
-    let reservation = if charge == 0 {
-        None
-    } else {
-        reserve.map(|reserve| reserve(charge)).transpose()?
-    };
-    let pool = pool::Pool::new(config, reservation)?;
-    let (sender, receiver) = tokio::sync::mpsc::channel(config.buffer_count.max(1));
+    let effective = config.effective_for_length(expected_bytes)?;
+    let reservation = reserve_pool_memory(
+        effective.reservation_bytes(PoolCapacityMode::Payload),
+        reserve,
+    )?;
+    let pool = pool::Pool::new(effective, reservation)?;
+    let (sender, receiver) = tokio::sync::mpsc::channel(effective.buffer_count.max(1));
     Ok((
         Writer::new(sender, pool.clone(), expected_bytes),
         Receiver::new(receiver, pool, expected_bytes),
@@ -87,20 +122,13 @@ pub fn frame_channel(
     expected_bytes: u64,
     reserve: Option<&Arc<MemoryReserve>>,
 ) -> Result<(FrameWriter, Receiver)> {
-    config.validate()?;
-    let config = config.for_length(expected_bytes);
-    let charge = if expected_bytes == 0 {
-        0
-    } else {
-        config.buffer_count * 256 + 4096
-    };
-    let reservation = if charge == 0 {
-        None
-    } else {
-        reserve.map(|reserve| reserve(charge)).transpose()?
-    };
-    let pool = pool::Pool::credits(config, reservation)?;
-    let (sender, receiver) = tokio::sync::mpsc::channel(config.buffer_count.max(1));
+    let effective = config.effective_for_length(expected_bytes)?;
+    let reservation = reserve_pool_memory(
+        effective.reservation_bytes(PoolCapacityMode::CreditsOnly),
+        reserve,
+    )?;
+    let pool = pool::Pool::credits(effective, reservation)?;
+    let (sender, receiver) = tokio::sync::mpsc::channel(effective.buffer_count.max(1));
     Ok((
         FrameWriter::new(sender, pool.clone(), expected_bytes, reserve.cloned()),
         Receiver::new(receiver, pool, expected_bytes),

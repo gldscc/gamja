@@ -1,4 +1,4 @@
-use crate::Config;
+use crate::{EffectivePoolConfig, PoolCapacityMode};
 use bytes::Bytes;
 use model::{CachePadded, Error, Result};
 use parking_lot::{Condvar, Mutex};
@@ -51,29 +51,36 @@ pub(crate) struct Buffer {
     pub(crate) pool: Arc<Pool>,
 }
 impl Pool {
-    pub fn new(config: Config, reservation: Option<Box<dyn Send>>) -> Result<Arc<Self>> {
-        Self::with_slots(config, reservation, true)
+    pub fn new(
+        config: EffectivePoolConfig,
+        reservation: Option<Box<dyn Send>>,
+    ) -> Result<Arc<Self>> {
+        Self::with_slots(config, reservation, PoolCapacityMode::Payload)
     }
-    pub fn credits(config: Config, reservation: Option<Box<dyn Send>>) -> Result<Arc<Self>> {
-        Self::with_slots(config, reservation, false)
+    pub fn credits(
+        config: EffectivePoolConfig,
+        reservation: Option<Box<dyn Send>>,
+    ) -> Result<Arc<Self>> {
+        Self::with_slots(config, reservation, PoolCapacityMode::CreditsOnly)
     }
     fn with_slots(
-        config: Config,
+        config: EffectivePoolConfig,
         reservation: Option<Box<dyn Send>>,
-        payload: bool,
+        mode: PoolCapacityMode,
     ) -> Result<Arc<Self>> {
         let mut buckets: [Vec<Option<Vec<u8>>>; POOL_SHARDS] = std::array::from_fn(|_| Vec::new());
         let mut initial_mask = 0u16;
         for idx in 0..config.buffer_count {
-            let slot = if !payload {
-                None
-            } else {
-                let mut bytes = Vec::new();
-                bytes.try_reserve_exact(config.buffer_bytes).map_err(|_| {
-                    Error::ResourceExhausted("stream buffer allocation failed".into())
-                })?;
-                bytes.resize(config.buffer_bytes, 0);
-                Some(bytes)
+            let slot = match mode {
+                PoolCapacityMode::CreditsOnly => None,
+                PoolCapacityMode::Payload => {
+                    let mut bytes = Vec::new();
+                    bytes.try_reserve_exact(config.buffer_bytes).map_err(|_| {
+                        Error::ResourceExhausted("stream buffer allocation failed".into())
+                    })?;
+                    bytes.resize(config.buffer_bytes, 0);
+                    Some(bytes)
+                }
             };
             let shard_idx = idx & POOL_SHARD_MASK;
             buckets[shard_idx].push(slot);
@@ -122,8 +129,11 @@ impl Pool {
     pub fn size(&self) -> usize {
         self.buffer_bytes
     }
-    pub fn count(&self) -> usize {
-        self.count
+    pub fn effective_config(&self) -> EffectivePoolConfig {
+        EffectivePoolConfig {
+            buffer_bytes: self.buffer_bytes,
+            buffer_count: self.count,
+        }
     }
     fn pop_free(&self) -> Option<Option<Vec<u8>>> {
         let start = current_shard();
@@ -276,10 +286,12 @@ mod tests {
     #[test]
     fn sharded_pool_recycles_across_threads_and_releases_completed_lifetime() {
         assert_eq!(std::mem::align_of::<FreeShard>(), model::CACHE_LINE_ALIGN);
-        let cfg = Config {
+        let cfg = crate::Config {
             buffer_bytes: 4096,
             buffer_count: 4,
-        };
+        }
+        .effective_for_length(4 * 4096)
+        .unwrap();
         let pool = Pool::new(cfg, None).unwrap();
         let dropped = Arc::new(AtomicUsize::new(0));
         struct Flag(Arc<AtomicUsize>);
