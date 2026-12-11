@@ -276,6 +276,9 @@ pub mod ecr {
 /// Canonical IAM directory and identity management action identifiers.
 pub mod iam {
     pub const ALL: &str = "iam:*";
+    pub const GET_NAMESPACE: &str = "iam:GetNamespace";
+    pub const GET_POLICY: &str = "iam:GetPolicy";
+    pub const GET_ROLE_POLICY: &str = "iam:GetRolePolicy";
     pub const CREATE_USER: &str = "iam:CreateUser";
     pub const CREATE_GROUP: &str = "iam:CreateGroup";
     pub const ADD_USER_TO_GROUP: &str = "iam:AddUserToGroup";

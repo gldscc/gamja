@@ -1377,7 +1377,6 @@ async fn revoke_service_sts_credential_atomic_boundary_under_concurrent_refresh(
 async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fail_closed()
 -> Result<()> {
     use crate::{authz::AuthzRequest, sigv4::SigV4Request};
-    use contracts::authz::{Decision, DenyReason};
     use sha2::Digest;
 
     let idp = MockOidcIdp::start().await;
@@ -1517,14 +1516,16 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
     );
 
     // 2. Public `Authorizer::authorize_with_freshness(..., LiveControlPlane)` MUST deny with Quarantine.
+    let q_decision = gateway.authorizer().authorize_with_freshness(
+        &principal,
+        &write_req,
+        VerificationFreshness::LiveControlPlane,
+    )?;
     assert_eq!(
-        gateway.authorizer().authorize_with_freshness(
-            &principal,
-            &write_req,
-            VerificationFreshness::LiveControlPlane,
-        )?,
-        Decision::Deny(DenyReason::Quarantine)
+        q_decision.deny_kind(),
+        Some(contracts::authz::DenyKind::Quarantine)
     );
+    assert!(q_decision.trace().is_some());
 
     // 3. Inject storage read failure ONLY on `_gamja.shield.quarantine`: both public APIs MUST fail closed.
     raw.set_fail_table_reads(Some(q_tid));

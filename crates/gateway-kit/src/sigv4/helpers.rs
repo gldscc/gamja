@@ -7,7 +7,7 @@ use auth::{
 };
 use contracts::{
     QuarantineSet,
-    authz::{ContextNeeds, Decision, DenyReason, Principal},
+    authz::{ContextNeeds, Decision, DenyKind, DenyReason, Principal},
 };
 use model::crypto::ct_eq;
 use std::sync::Arc;
@@ -112,7 +112,7 @@ where
     let deny_message = input.deny_message;
     let decision = tokio::task::spawn_blocking(move || {
         let eval = || {
-            let mut decision = Decision::Deny(DenyReason::ImplicitDeny);
+            let mut decision = Decision::Deny(DenyReason::IMPLICIT_DENY);
             let candidates =
                 std::iter::once(input.action.as_str()).chain(equivalent_actions.iter().copied());
             for action in candidates {
@@ -133,19 +133,16 @@ where
                 match authorizer.authorize_with_freshness(&principal, &req, freshness)? {
                     Decision::Allow => decision = Decision::Allow,
                     // Candidate-specific "not granted" outcomes leave sibling candidates in play.
-                    Decision::Deny(
-                        DenyReason::ImplicitDeny
-                        | DenyReason::AuthoringBoundary
-                        | DenyReason::PermissionBoundary
-                        | DenyReason::SessionPolicy,
-                    ) => {}
+                    Decision::Deny(ref reason)
+                        if matches!(
+                            reason.kind,
+                            DenyKind::ImplicitDeny
+                                | DenyKind::AuthoringBoundary
+                                | DenyKind::PermissionBoundary
+                                | DenyKind::SessionPolicy
+                        ) => {}
                     // Explicit deny and principal-wide denials are terminal for every candidate.
-                    denied @ Decision::Deny(
-                        DenyReason::ExplicitDeny
-                        | DenyReason::Credential
-                        | DenyReason::Quarantine
-                        | DenyReason::Staleness,
-                    ) => return Ok(denied),
+                    denied @ Decision::Deny(_) => return Ok(denied),
                 }
             }
             Ok::<_, model::Error>(decision)

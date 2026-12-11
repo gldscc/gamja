@@ -1,7 +1,7 @@
 //! Rate-limited `io.gamja.authz.denied` `CloudEvent` emission backed by `ShardedTtlClockCache`.
 
 use contracts::{
-    authz::{DenyReason, Principal},
+    authz::{DenyKind, DenyReason, EvalTrace, Principal},
     events::{CloudEvent, EventSeverity},
 };
 use model::{
@@ -28,7 +28,7 @@ pub type DenialEventSink = Arc<dyn Fn(CloudEvent) + Send + Sync>;
 struct DenialRateKey {
     principal_arn: String,
     action: String,
-    reason: DenyReason,
+    reason: DenyKind,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -40,7 +40,9 @@ struct AuthzDeniedData<'a> {
     auth_method: &'static str,
     action: &'a str,
     resource: &'a str,
-    reason: DenyReason,
+    reason: DenyKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace: Option<&'a EvalTrace>,
 }
 
 /// Rate-limited emitter for `io.gamja.authz.denied` audit CloudEvents.
@@ -65,22 +67,22 @@ impl DenialEmitter {
         }
     }
 
-    pub fn emit(&self, principal: &Principal, action: &str, resource: &str, reason: DenyReason) {
+    pub fn emit(&self, principal: &Principal, action: &str, resource: &str, reason: &DenyReason) {
         let Some(ref sink) = self.sink else {
             return;
         };
         let key = DenialRateKey {
             principal_arn: principal.arn().to_owned(),
             action: action.to_owned(),
-            reason,
+            reason: reason.kind,
         };
         if !self.limiter.insert_if_absent(key, ()) {
             return;
         }
         let now_ms = self.clock.now_ms();
         let seq = self.seq.fetch_add(1, Ordering::AcqRel);
-        let severity = match reason {
-            DenyReason::Quarantine | DenyReason::Staleness => EventSeverity::Critical,
+        let severity = match reason.kind {
+            DenyKind::Quarantine | DenyKind::Staleness => EventSeverity::Critical,
             _ => EventSeverity::Warning,
         };
         let data = AuthzDeniedData {
@@ -90,7 +92,8 @@ impl DenialEmitter {
             auth_method: principal.auth_method().as_str(),
             action,
             resource,
-            reason,
+            reason: reason.kind,
+            trace: reason.trace(),
         };
         let event_id = format!("authz-deny-{now_ms}-{seq}");
         if let Ok(event) = CloudEvent::from_typed(

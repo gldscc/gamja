@@ -12,8 +12,8 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::PlatformTableClient;
 use contracts::{
     authz::{
-        AuthMethod, AuthenticatedPrincipalSpec, AuthzQuotas, ContextNeeds, Decision, DenyReason,
-        Principal, PrincipalKind,
+        AuthMethod, AuthenticatedPrincipalSpec, AuthzQuotas, ContextNeeds, Decision, DenyKind,
+        DenyReason, Principal, PrincipalKind,
     },
     events::CloudEvent,
     security_shield::{QuarantineTarget, QuarantinedPrincipal},
@@ -592,13 +592,12 @@ fn delegation_authority_and_namespace_boundary_enforcement() -> Result<()> {
         )?,
         Decision::Allow
     );
-    assert_eq!(
-        authz.authorize(
-            &p,
-            &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::other/k")
-        )?,
-        Decision::Deny(DenyReason::AuthoringBoundary)
-    );
+    let boundary_deny = authz.authorize(
+        &p,
+        &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::other/k"),
+    )?;
+    assert_eq!(boundary_deny.deny_kind(), Some(DenyKind::AuthoringBoundary));
+    assert!(boundary_deny.trace().is_some());
     Ok(())
 }
 
@@ -703,39 +702,44 @@ fn authorizer_four_stages_rate_limited_denials_lazy_tags_explain_and_capabilitie
     // Stage 1 failures -> Deny(Credential).
     let mut expired = base_spec.clone();
     expired.expires_at = Some(999);
-    assert_eq!(
-        authorizer.authorize(
-            &Principal::authenticated(expired)?,
-            &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
-        )?,
-        Decision::Deny(DenyReason::Credential)
-    );
+    let d_expired = authorizer.authorize(
+        &Principal::authenticated(expired)?,
+        &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k"),
+    )?;
+    assert_eq!(d_expired.deny_kind(), Some(DenyKind::Credential));
+    assert!(d_expired.trace().is_some());
     let mut stale_rev = base_spec.clone();
     stale_rev.revocation_epoch = Some(4);
     assert_eq!(
-        authorizer.authorize(
-            &Principal::authenticated(stale_rev)?,
-            &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
-        )?,
-        Decision::Deny(DenyReason::Credential)
+        authorizer
+            .authorize(
+                &Principal::authenticated(stale_rev)?,
+                &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
+            )?
+            .deny_kind(),
+        Some(DenyKind::Credential)
     );
     let mut scim_off = base_spec.clone();
     scim_off.scim_active = false;
     assert_eq!(
-        authorizer.authorize(
-            &Principal::authenticated(scim_off)?,
-            &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
-        )?,
-        Decision::Deny(DenyReason::Credential)
+        authorizer
+            .authorize(
+                &Principal::authenticated(scim_off)?,
+                &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
+            )?
+            .deny_kind(),
+        Some(DenyKind::Credential)
     );
     let valid_p = Principal::authenticated(base_spec)?;
     issuer_ok.store(0, Ordering::Release);
     assert_eq!(
-        authorizer.authorize(
-            &valid_p,
-            &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
-        )?,
-        Decision::Deny(DenyReason::Credential)
+        authorizer
+            .authorize(
+                &valid_p,
+                &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
+            )?
+            .deny_kind(),
+        Some(DenyKind::Credential)
     );
     issuer_ok.store(1, Ordering::Release);
 
@@ -750,41 +754,43 @@ fn authorizer_four_stages_rate_limited_denials_lazy_tags_explain_and_capabilitie
         quarantined_at_ms: 100,
         quarantined_by: "test".into(),
     })?;
-    assert_eq!(
-        authorizer.authorize(
-            &valid_p,
-            &AuthzRequest::new("s3:PutObject", "arn:aws:s3:::res-bucket/k")
-        )?,
-        Decision::Deny(DenyReason::Quarantine)
-    );
+    let d_quarantine = authorizer.authorize(
+        &valid_p,
+        &AuthzRequest::new("s3:PutObject", "arn:aws:s3:::res-bucket/k"),
+    )?;
+    assert_eq!(d_quarantine.deny_kind(), Some(DenyKind::Quarantine));
+    assert!(d_quarantine.trace().is_some());
     quarantine.unquarantine("alice");
 
     // Stage 3 Staleness > 120s.
     clock.set_ms(1_120_001);
-    assert_eq!(
-        authorizer.authorize(
-            &valid_p,
-            &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
-        )?,
-        Decision::Deny(DenyReason::Staleness)
-    );
+    let d_stale = authorizer.authorize(
+        &valid_p,
+        &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k"),
+    )?;
+    assert_eq!(d_stale.deny_kind(), Some(DenyKind::Staleness));
+    assert!(d_stale.trace().is_some());
     authorizer.record_security_sync();
 
     // Rate limit check on identical denials: multiple Credential/Staleness denies above deduplicated cleanly.
     let count_before = emitted.lock().len();
     assert_eq!(
-        authorizer.authorize(
-            &valid_p,
-            &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
-        )?,
-        Decision::Deny(DenyReason::ImplicitDeny)
+        authorizer
+            .authorize(
+                &valid_p,
+                &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
+            )?
+            .deny_kind(),
+        Some(DenyKind::ImplicitDeny)
     );
     assert_eq!(
-        authorizer.authorize(
-            &valid_p,
-            &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
-        )?,
-        Decision::Deny(DenyReason::ImplicitDeny)
+        authorizer
+            .authorize(
+                &valid_p,
+                &AuthzRequest::new("s3:GetObject", "arn:aws:s3:::res-bucket/k")
+            )?
+            .deny_kind(),
+        Some(DenyKind::ImplicitDeny)
     );
     assert_eq!(emitted.lock().len(), count_before + 1);
     assert_eq!(
@@ -812,7 +818,7 @@ fn authorizer_four_stages_rate_limited_denials_lazy_tags_explain_and_capabilitie
     // Explain + Capabilities (<= 256).
     let explained = authorizer.explain(&valid_p, &req)?;
     assert_eq!(explained.decision, Decision::Allow);
-    assert!(!explained.trace.entries.is_empty());
+    assert!(!explained.sources.is_empty());
 
     let caps = authorizer.capabilities(
         &valid_p,
@@ -822,7 +828,7 @@ fn authorizer_four_stages_rate_limited_denials_lazy_tags_explain_and_capabilitie
         ],
     )?;
     assert_eq!(caps[0].decision, Decision::Allow);
-    assert_eq!(caps[1].decision, Decision::Deny(DenyReason::ImplicitDeny));
+    assert_eq!(caps[1].decision, Decision::Deny(DenyReason::IMPLICIT_DENY));
     Ok(())
 }
 
@@ -1661,7 +1667,10 @@ async fn http_authz_simulation_respects_canonical_action_and_resource_scope() ->
                 let reply: Value = serde_json::from_slice(&response_body).unwrap();
                 if route == "explain" {
                     assert_eq!(reply["decision"], json!("allow"));
-                    assert!(reply["trace"].is_object());
+                    assert!(reply["sources"].is_array());
+                    assert_eq!(reply["sources"][0]["policy_arn"], json!(target));
+                    assert_eq!(reply["sources"][0]["hidden"], json!(true));
+                    assert!(reply["sources"][0].get("statements").is_none());
                 } else {
                     assert_eq!(reply, allowed_results);
                 }
@@ -1971,7 +1980,7 @@ fn denial_emitter_concurrent_identical_denials_emit_once_per_window() -> Result<
                         &principal,
                         &action,
                         "arn:aws:s3:::bucket/k",
-                        DenyReason::ImplicitDeny,
+                        &DenyReason::IMPLICIT_DENY,
                     );
                 });
             }
@@ -2008,7 +2017,8 @@ fn denial_emitter_concurrent_identical_denials_emit_once_per_window() -> Result<
                         &AuthzRequest::new("s3:PutObject", "arn:aws:s3:::bucket/k"),
                     )
                     .expect("authorize must succeed");
-                assert_eq!(decision, Decision::Deny(DenyReason::ImplicitDeny));
+                assert_eq!(decision.deny_kind(), Some(DenyKind::ImplicitDeny));
+                assert!(decision.trace().is_some());
             });
         }
     });
@@ -2030,19 +2040,18 @@ fn denial_emitter_without_sink_skips_limiter_mutation_and_preserves_denials() ->
             &principal,
             &format!("s3:GetObject#{idx}"),
             "arn:aws:s3:::bucket/k",
-            DenyReason::ImplicitDeny,
+            &DenyReason::IMPLICIT_DENY,
         );
     }
     assert_eq!(emitter.limiter_len(), 0);
 
     let authorizer = denial_test_authorizer("ns-sinkless", Arc::clone(&emitter))?;
-    assert_eq!(
-        authorizer.authorize(
-            &principal,
-            &AuthzRequest::new("s3:DeleteObject", "arn:aws:s3:::bucket/k"),
-        )?,
-        Decision::Deny(DenyReason::ImplicitDeny)
-    );
+    let sinkless_deny = authorizer.authorize(
+        &principal,
+        &AuthzRequest::new("s3:DeleteObject", "arn:aws:s3:::bucket/k"),
+    )?;
+    assert_eq!(sinkless_deny.deny_kind(), Some(DenyKind::ImplicitDeny));
+    assert!(sinkless_deny.trace().is_some());
     assert_eq!(emitter.limiter_len(), 0);
     Ok(())
 }
@@ -2071,7 +2080,7 @@ fn denial_emitter_invokes_sink_without_holding_cache_lock() -> Result<()> {
                 &principal_cb,
                 "s3:GetObject",
                 "arn:aws:s3:::bucket/k",
-                DenyReason::ImplicitDeny,
+                &DenyReason::IMPLICIT_DENY,
             );
             assert_eq!(e.limiter_len(), 1);
             e.clear_limiter();
@@ -2085,7 +2094,7 @@ fn denial_emitter_invokes_sink_without_holding_cache_lock() -> Result<()> {
         &principal,
         "s3:GetObject",
         "arn:aws:s3:::bucket/k",
-        DenyReason::ImplicitDeny,
+        &DenyReason::IMPLICIT_DENY,
     );
     assert_eq!(sink_calls.load(Ordering::Acquire), 1);
     Ok(())

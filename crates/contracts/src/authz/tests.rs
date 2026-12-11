@@ -172,7 +172,7 @@ fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
             &RequestContext::new(&star_p, "s3:GetObject", "arn:aws:s3:::shared/axxxbz/k", 100),
             &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     let deny_set = EffectiveSet::build(EffectiveSetInput {
@@ -196,7 +196,7 @@ fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
                 &RequestContext::new(&p, "s3:GetObject", "arn:aws:s3:::shared/other/k", 100),
                 &mut NoTrace
             ),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "Allow must reject unsafe tag {bad_tag:?}"
         );
         assert_eq!(
@@ -205,7 +205,7 @@ fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
                 &RequestContext::new(&p, "s3:GetObject", "arn:aws:s3:::shared/other/k", 100),
                 &mut NoTrace
             ),
-            Decision::Deny(DenyReason::ExplicitDeny),
+            Decision::Deny(DenyReason::EXPLICIT_DENY),
             "Deny must match fail-closed on unsafe tag {bad_tag:?}"
         );
     }
@@ -218,7 +218,7 @@ fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
             &RequestContext::new(&missing_p, "s3:GetObject", "arn:aws:s3:::shared/k", 100),
             &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
         evaluate(
@@ -226,7 +226,7 @@ fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
             &RequestContext::new(&missing_p, "s3:GetObject", "arn:aws:s3:::shared/k", 100),
             &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ExplicitDeny)
+        Decision::Deny(DenyReason::EXPLICIT_DENY)
     );
 
     // Control characters like NUL or \x1e inside claim/tag values must also fail closed.
@@ -299,13 +299,13 @@ fn web_identity_trust_policy_and_principal_matching() {
         evaluate_trust_policy(&trust, "trust-1", &ok_req, &mut recorder),
         Decision::Allow
     );
-    assert!(!recorder.entries.is_empty());
+    assert!(!recorder.sources().is_empty());
 
     let wrong_role = RequestContext::new(&gh_p, "sts:AssumeRoleWithWebIdentity", "*", 100)
         .with_target_role_name(Some("admin"));
     assert_eq!(
         evaluate_trust_policy(&trust, "trust-1", &wrong_role, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // Principal: "*" must NEVER match Anonymous; explicit {"Gamja": "anonymous"} matches Anonymous.
@@ -337,7 +337,7 @@ fn web_identity_trust_policy_and_principal_matching() {
             &RequestContext::new(&anon, "s3:GetObject", "arn:aws:s3:::pub/x", 100),
             &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
         evaluate(
@@ -495,7 +495,7 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
                 .with_source_ip(Some(bad_ip)),
             &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // DynamoDB LeadingKeys enforces ForAllValues fail-closed on empty keys.
@@ -527,7 +527,7 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
             .with_leading_keys(&mixed_keys),
             &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
         evaluate(
@@ -540,7 +540,7 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
             ),
             &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // Session policy narrows dynamodb:GetItem (allowed in identity+boundary, denied by session).
@@ -556,7 +556,7 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
             .with_leading_keys(&good_keys),
             &mut NoTrace
         ),
-        Decision::Deny(DenyReason::SessionPolicy)
+        Decision::Deny(DenyReason::SESSION_POLICY)
     );
 
     // Resource policy ORs with identity Allow for public-bucket, still respecting session policy.
@@ -600,7 +600,7 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
             &RequestContext::new(&p, "s3:PutObject", "arn:aws:s3:::shared/k", 100),
             &mut NoTrace
         ),
-        Decision::Deny(DenyReason::AuthoringBoundary)
+        Decision::Deny(DenyReason::AUTHORING_BOUNDARY)
     );
 }
 
@@ -831,7 +831,7 @@ fn email_verified_condition_and_platform_table_peer_policies() {
             ),
             &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
         evaluate_trust_policy(
@@ -902,7 +902,7 @@ fn email_verified_condition_and_platform_table_peer_policies() {
             ),
             &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // Verify PEER_POLICIES platform-table ACL matrix across Stage 2 roles.
@@ -1307,11 +1307,11 @@ fn service_principal_trust_compilation_and_matching() {
     );
     assert_eq!(
         evaluate_trust_policy(&single, "trust", &req_other, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
         evaluate_trust_policy(&single, "trust", &req_user, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
         evaluate_trust_policy(&multi, "trust", &req_events, &mut NoTrace),
@@ -1319,11 +1319,11 @@ fn service_principal_trust_compilation_and_matching() {
     );
     assert_eq!(
         evaluate_trust_policy(&wildcard, "trust", &req_lambda, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
         evaluate_trust_policy(&wildcard_deny, "trust", &req_lambda, &mut NoTrace),
-        Decision::Deny(DenyReason::ExplicitDeny)
+        Decision::Deny(DenyReason::EXPLICIT_DENY)
     );
     assert_eq!(
         evaluate_trust_policy(&wildcard, "trust", &req_user, &mut NoTrace),
@@ -1331,7 +1331,7 @@ fn service_principal_trust_compilation_and_matching() {
     );
     assert_eq!(
         evaluate_trust_policy(&aws_only, "trust", &req_lambda, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 }
 
@@ -1437,7 +1437,7 @@ fn iam_passed_to_service_condition_and_lambda_actions_and_arns() {
     );
     assert_eq!(
         evaluate(&effective, &deny_pass, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 }
 
@@ -1694,7 +1694,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
             .with_resource_tags(&ok_tags);
         assert_eq!(
             evaluate(&eff, &bad_res_req, &mut NoTrace),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "expected Deny for mismatched resource {mismatch_arn}"
         );
 
@@ -1702,7 +1702,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
             .with_resource_tags(&bad_tags);
         assert_eq!(
             evaluate(&eff, &bad_cond_req, &mut NoTrace),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "expected Deny for mismatched ArnEquals/ArnLike {mismatch_arn}"
         );
     }
@@ -1750,7 +1750,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
                 &RequestContext::new(&caller, "registry:Pull", isolated, 1_700_000_000),
                 &mut NoTrace,
             ),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "explicit ECR policy must reject {isolated}"
         );
     }
@@ -1802,7 +1802,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
     .with_resource_tags(&wrong_tags);
     assert_eq!(
         evaluate(&legacy_eff, &wrong_repo, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // Partial-empty registry patterns must NOT bypass region/account isolation.
@@ -1861,7 +1861,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         let req = RequestContext::new(&caller, "registry:Pull", scoped_runtime_arn, 1_700_000_000);
         assert_eq!(
             evaluate(&aws_unscoped_ecr_eff, &req, &mut NoTrace),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "empty-scoped AWS ECR policy must reject {scoped_runtime_arn}"
         );
     }
@@ -1932,7 +1932,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         let req = RequestContext::new(&caller, action, scoped_runtime_arn, 1_700_000_000);
         assert_eq!(
             evaluate(&unscoped_non_repo_eff, &req, &mut NoTrace),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "unscoped catalog/wildcard registry policy must reject {scoped_runtime_arn}"
         );
     }
@@ -2014,7 +2014,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         let req = RequestContext::new(&caller, "registry:Catalog", denied_arn, 1_700_000_000);
         assert_eq!(
             evaluate(&scoped_wildcard_eff, &req, &mut NoTrace),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "explicitly scoped wildcard policy must reject cross-scope {denied_arn}"
         );
     }
@@ -2059,7 +2059,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
             ),
             &mut NoTrace,
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // 2b. Service-glob patterns match both canonical and AWS-wire service spellings, including in
@@ -2110,7 +2110,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         let req = RequestContext::new(&caller, "dynamodb:DeleteTable", denied_arn, 1_700_000_000);
         assert_eq!(
             evaluate(&service_glob_deny_eff, &req, &mut NoTrace),
-            Decision::Deny(DenyReason::ExplicitDeny),
+            Decision::Deny(DenyReason::EXPLICIT_DENY),
             "service-glob Deny (dynamo*) must explicitly deny {denied_arn}"
         );
     }
@@ -2485,7 +2485,7 @@ fn elasticache_and_kvstore_iam_policies_evaluate_bidirectionally() {
             ),
             &mut NoTrace,
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // Canonical kvstore policy authorizes AWS elasticache requests, and explicit deny applies cross-alias.
@@ -2513,6 +2513,6 @@ fn elasticache_and_kvstore_iam_policies_evaluate_bidirectionally() {
             ),
             &mut NoTrace,
         ),
-        Decision::Deny(DenyReason::ExplicitDeny)
+        Decision::Deny(DenyReason::EXPLICIT_DENY)
     );
 }

@@ -324,6 +324,7 @@ impl Authority {
             .map(PolicyDocInput::into_json_string)
             .transpose()?;
         let authorizer = self.authorizer().clone();
+        let viewer = caller.principal;
         let res = self
             .run_authz_blocking(move || {
                 let mut req = AuthzRequest::new(&body.action, &body.resource);
@@ -332,7 +333,12 @@ impl Authority {
                 req.s3_prefix = body.s3_prefix.as_deref();
                 req.s3_delimiter = body.s3_delimiter.as_deref();
                 req.session_policy_json = session_policy_json.as_deref();
-                authorizer.explain(&target_principal, &req)
+                let trace = authorizer.explain(&target_principal, &req)?;
+                authorizer.filter_trace_for_viewer(
+                    viewer.as_ref(),
+                    target_principal.namespace(),
+                    trace,
+                )
             })
             .await?;
         wire::json(&res)
