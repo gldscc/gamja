@@ -99,6 +99,14 @@ impl ReplicationCluster {
         coordinators: BTreeMap<u32, Arc<QuorumCoordinator>>,
         quorum_endpoints: Option<Vec<PeerEndpoint>>,
     ) -> Result<()> {
+        if let Some(quota) = self.control.quota.load_full()
+            && let Err(err) = quota.reload_durable_counters()
+        {
+            for coord in coordinators.values() {
+                coord.shutdown();
+            }
+            return Err(err);
+        }
         let mut prev_rt_coords = Vec::new();
         for lane in &self.engines.lanes {
             if let Some(coord) = coordinators.get(&lane.shard_id)

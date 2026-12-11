@@ -33,15 +33,11 @@ struct TreeSizeFrame {
     eof: bool,
 }
 
-/// Compute the total regular-file bytes in the tree rooted at `root_inode` using a bounded
-/// iterative DFS walk (no full tree materialization in memory).
-///
-/// When `unlinked_only` is `true`, regular files with `nlink > 1` are excluded because removing
-/// the subtree will not release their storage while other links remain.
-pub(super) fn subtree_regular_file_bytes(
+/// Measure bytes copied, not visible usage: a copy creates a distinct file for every
+/// regular directory entry, even when several source names link to the same inode.
+pub(super) fn subtree_copy_bytes(
     port: &dyn FilesPort,
     root_inode: u64,
-    unlinked_only: bool,
     cancel: &AtomicBool,
 ) -> FilesResult<u64> {
     if cancel.load(Ordering::Acquire) {
@@ -49,12 +45,7 @@ pub(super) fn subtree_regular_file_bytes(
     }
     let root_attrs = port.getattr(root_inode)?;
     match root_attrs.kind {
-        FileKind::File => {
-            if !unlinked_only || root_attrs.nlink <= 1 {
-                return Ok(root_attrs.size);
-            }
-            return Ok(0);
-        }
+        FileKind::File => return Ok(root_attrs.size),
         FileKind::Symlink => return Ok(0),
         FileKind::Directory => {}
     }
@@ -96,9 +87,7 @@ pub(super) fn subtree_regular_file_bytes(
                 };
                 match entry_attrs.kind {
                     FileKind::File => {
-                        if !unlinked_only || entry_attrs.nlink <= 1 {
-                            total_bytes = total_bytes.saturating_add(entry_attrs.size);
-                        }
+                        total_bytes = total_bytes.saturating_add(entry_attrs.size);
                     }
                     FileKind::Directory => {
                         frame.pending_dirs.push_back((
@@ -181,6 +170,11 @@ impl QuotaFilesPort {
         }
     }
 
+    fn settle_delta(&self, scopes: &[pool::QuotaScope], delta: i64, reservation: QuotaReservation) {
+        self.quota
+            .refresh_after_commit(self.dataset, scopes, delta, reservation);
+    }
+
     fn admit_single_write(
         &self,
         inode: u64,
@@ -199,12 +193,7 @@ impl QuotaFilesPort {
         let written = do_write()?;
         let actual_end = offset.saturating_add(written as u64);
         let actual_growth = actual_end.saturating_sub(old_size);
-        self.quota.record_delta(
-            self.dataset,
-            &scopes,
-            signed_delta(actual_growth, 0),
-            reservation,
-        );
+        self.settle_delta(&scopes, signed_delta(actual_growth, 0), reservation);
         Ok(written)
     }
 }
@@ -213,8 +202,35 @@ impl FilesMetaPort for QuotaFilesPort {
     contracts::delegate_files_meta_port!(self => self.inner;
         namespace_read,
         handle,
-        link,
     );
+
+    fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
+        let scopes = self.quota.resolve_scopes(self.dataset, true);
+        let owner = self
+            .quota
+            .catalog
+            .filesystem_by_dataset(self.dataset, false)
+            .map_err(FilesError::from)?;
+        let precondition = owner
+            .link_byte_precondition(inode, directory)
+            .map_err(FilesError::from)?;
+        let reservation = if precondition.add_bytes > 0 {
+            self.quota
+                .admit_known_write(self.dataset, &scopes, precondition.add_bytes, 0)
+                .map_err(Self::map_quota_err)?
+        } else {
+            QuotaReservation::default()
+        };
+        owner
+            .link_with_precondition(inode, directory, name, precondition)
+            .map_err(FilesError::from)?;
+        self.settle_delta(
+            &scopes,
+            signed_delta(precondition.add_bytes, 0),
+            reservation,
+        );
+        Ok(())
+    }
 
     fn create(
         &self,
@@ -233,12 +249,7 @@ impl FilesMetaPort for QuotaFilesPort {
         let inode = self
             .inner
             .create(directory, name, kind, attributes, exclusive_verifier)?;
-        self.quota.record_delta(
-            self.dataset,
-            &scopes,
-            signed_delta(init_size, 0),
-            reservation,
-        );
+        self.settle_delta(&scopes, signed_delta(init_size, 0), reservation);
         Ok(inode)
     }
 
@@ -246,14 +257,7 @@ impl FilesMetaPort for QuotaFilesPort {
         let scopes = self.quota.resolve_scopes(self.dataset, true);
         let freed = self.lookup_unlinked_file_size(directory, name, !scopes.is_empty());
         self.inner.remove(directory, name)?;
-        if freed > 0 {
-            self.quota.record_delta(
-                self.dataset,
-                &scopes,
-                signed_delta(0, freed),
-                QuotaReservation::default(),
-            );
-        }
+        self.settle_delta(&scopes, signed_delta(0, freed), QuotaReservation::default());
         Ok(())
     }
 
@@ -266,14 +270,7 @@ impl FilesMetaPort for QuotaFilesPort {
         let scopes = self.quota.resolve_scopes(self.dataset, true);
         let freed = self.lookup_unlinked_file_size(directory, name, !scopes.is_empty());
         self.inner.remove_checked(directory, name, condition)?;
-        if freed > 0 {
-            self.quota.record_delta(
-                self.dataset,
-                &scopes,
-                signed_delta(0, freed),
-                QuotaReservation::default(),
-            );
-        }
+        self.settle_delta(&scopes, signed_delta(0, freed), QuotaReservation::default());
         Ok(())
     }
 
@@ -292,13 +289,8 @@ impl FilesMetaPort for QuotaFilesPort {
         };
         self.inner
             .rename(source_directory, source, target_directory, target)?;
-        if freed > 0 {
-            self.quota.record_delta(
-                self.dataset,
-                &scopes,
-                signed_delta(0, freed),
-                QuotaReservation::default(),
-            );
+        if source_directory != target_directory || source != target {
+            self.settle_delta(&scopes, signed_delta(0, freed), QuotaReservation::default());
         }
         Ok(())
     }
@@ -326,13 +318,8 @@ impl FilesMetaPort for QuotaFilesPort {
             source_condition,
             target_condition,
         )?;
-        if freed > 0 {
-            self.quota.record_delta(
-                self.dataset,
-                &scopes,
-                signed_delta(0, freed),
-                QuotaReservation::default(),
-            );
+        if source_directory != target_directory || source != target {
+            self.settle_delta(&scopes, signed_delta(0, freed), QuotaReservation::default());
         }
         Ok(())
     }
@@ -352,12 +339,7 @@ impl FilesMetaPort for QuotaFilesPort {
             QuotaReservation::default()
         };
         self.inner.setattr(inode, attributes)?;
-        self.quota.record_delta(
-            self.dataset,
-            &scopes,
-            signed_delta(new_size, old_size),
-            reservation,
-        );
+        self.settle_delta(&scopes, signed_delta(new_size, old_size), reservation);
         Ok(())
     }
 }
@@ -409,7 +391,7 @@ impl FilesIoPort for QuotaFilesPort {
                 input,
             )?;
             self.quota
-                .record_dataset_delta(self.dataset, signed_delta(attrs.size, prev_size));
+                .refresh_dataset_cache(self.dataset, signed_delta(attrs.size, prev_size));
             return Ok(attrs);
         }
         let mut reservation = self
@@ -431,12 +413,7 @@ impl FilesIoPort for QuotaFilesPort {
         };
         match result {
             Ok(attrs) => {
-                self.quota.record_delta(
-                    self.dataset,
-                    &scopes,
-                    signed_delta(attrs.size, prev_size),
-                    reservation,
-                );
+                self.settle_delta(&scopes, signed_delta(attrs.size, prev_size), reservation);
                 Ok(attrs)
             }
             Err(err) => Err(failure.map_or(err, Self::map_quota_err)),
@@ -500,7 +477,7 @@ impl FilesIoPort for QuotaFilesPort {
             let old = base_sizes.get(inode).copied().unwrap_or(0);
             acc.saturating_add(end.saturating_sub(old))
         });
-        self.quota.record_delta(
+        self.quota.refresh_after_commit(
             self.dataset,
             &scopes,
             signed_delta(actual_growth, 0),
@@ -556,13 +533,26 @@ impl FilesTreePort for QuotaFilesPort {
 
         let copy_bytes = match (request.kind, source_inode) {
             (TreeEditKind::CopyTree, Some(inode)) if request.recursive => {
-                subtree_regular_file_bytes(self.inner.as_ref(), inode, false, cancel)?
+                subtree_copy_bytes(self.inner.as_ref(), inode, cancel)?
             }
             _ => 0,
         };
         let prev_target = match target_inode {
-            Some(inode) if !same_inode => {
-                subtree_regular_file_bytes(self.inner.as_ref(), inode, true, cancel)?
+            Some(_) if !same_inode => {
+                // The filesystem owns visibility and retired-link counts, including
+                // internally hard-linked trees and links left by earlier retirements.
+                let owner = self
+                    .quota
+                    .catalog
+                    .filesystem_by_dataset(self.dataset, false)
+                    .map_err(FilesError::from)?;
+                owner
+                    .replacement_tree_bytes(
+                        request.target.parent,
+                        &request.target.name,
+                        request.epoch,
+                    )
+                    .map_err(FilesError::from)?
             }
             _ => 0,
         };
@@ -591,8 +581,7 @@ impl FilesTreePort for QuotaFilesPort {
             TreeEditKind::MoveTree => signed_delta(0, prev_target),
             TreeEditKind::CopyDirectoryProperties => 0,
         };
-        self.quota
-            .record_delta(self.dataset, &scopes, delta, reservation);
+        self.settle_delta(&scopes, delta, reservation);
         Ok(attrs)
     }
 }

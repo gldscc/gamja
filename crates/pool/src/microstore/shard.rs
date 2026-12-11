@@ -246,6 +246,19 @@ impl MicroStoreShard {
         )
     }
 
+    /// Return the exact durable logical byte usage for `dataset` on this shard (persisted
+    /// counter plus any uncheckpointed approval-journal entries at the same snapshot).
+    pub fn durable_dataset_bytes(&self, dataset: model::DatasetId) -> Result<Option<u64>> {
+        self.owner.runtime().durable_dataset_bytes(dataset)
+    }
+
+    /// Return the exact durable logical byte usage for all datasets tracked on this shard.
+    pub fn durable_dataset_bytes_all(
+        &self,
+    ) -> Result<std::collections::BTreeMap<model::DatasetId, u64>> {
+        self.owner.runtime().durable_dataset_bytes_all()
+    }
+
     /// Construct the shard-scoped replication metadata state handle.
     pub fn repl_state(&self) -> replication::ReplState {
         replication::ReplState::with_durability(

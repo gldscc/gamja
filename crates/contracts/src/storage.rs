@@ -44,6 +44,7 @@ pub const PROJ_INODE_PREFIX: &[u8] = b"\x82proj_inode/";
 /// Reserved `volume::Store` keyspace prefixes for container catalog KV records.
 pub const CAT_KEY_PREFIX: &[u8] = b"\x82cat/";
 pub const CATALOG_PROTOCOL_KV_PREFIX: &[u8] = b"\x81pool/protocol/v1/\x0acontainers\0";
+
 /// Reserved `volume::Store` keyspace prefix for replicated immutable WORM lock metadata.
 pub const WORM_KEY_PREFIX: &[u8] = b"\x82worm_";
 /// Reserved `volume::Store` keyspace prefix for block volume metadata and sectors.

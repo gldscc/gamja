@@ -1,126 +1,45 @@
 #![forbid(unsafe_code)]
-//! Lock-free durable per-dataset byte usage ledger and container name lookup cache.
+//! In-memory cache of durable per-dataset byte usage and container name lookups.
 //!
-//! Persists per-dataset logical byte totals under `\x82ops/quota/ds_bytes/<dataset_u64_be>`
-//! through the owning shard's replicated `KvDurabilityPort` so tenant hard byte quotas survive
-//! `gamja-agent` restarts and Primary->Follower failovers, and deletes the ledger row cleanly
-//! when a dataset is retired.
+//! Durable counters live under `QUOTA_DATASET_BYTES_PREFIX` (`\x82ops/quota/ds_bytes/<u64_be>`)
+//! on each dataset's owning shard and are updated atomically inside the owner mutation commit
+//! (`crates/metadata`, `crates/filesystem`, and `crates/pool`); their baselines are established
+//! by the owning Pool at open. This module NEVER writes durable state: it reads durable counters
+//! at startup, on promotion before serving writes, and after each committed mutation.
 
 use super::AgentQuotaRuntime;
-use contracts::{
-    MAX_OBJECT_BATCH,
-    containers::{Directory, Kind as ContainerKind},
-    ops::QUOTA_DATASET_BYTES_PREFIX,
-    storage::KvBatchOp,
-};
-use model::{DatasetId, binary::read_u64_be};
-use pool::{
-    MicroStoreRouter, MicroStoreShard, QuotaDecision, QuotaReservation, QuotaScope,
-    scan_prefix_paged,
-};
+use contracts::containers::{Directory, Kind as ContainerKind};
+use model::{DatasetId, Error, Result};
+use pool::{MicroStoreRouter, QuotaDecision, QuotaReservation, QuotaScope};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-const QUOTA_DATASET_BYTES_KEY_LEN: usize = QUOTA_DATASET_BYTES_PREFIX.len() + 8;
-
-pub(crate) fn quota_dataset_bytes_key(dataset: DatasetId) -> [u8; QUOTA_DATASET_BYTES_KEY_LEN] {
-    let mut key = [0u8; QUOTA_DATASET_BYTES_KEY_LEN];
-    key[..QUOTA_DATASET_BYTES_PREFIX.len()].copy_from_slice(QUOTA_DATASET_BYTES_PREFIX);
-    key[QUOTA_DATASET_BYTES_PREFIX.len()..].copy_from_slice(&dataset.0.to_be_bytes());
-    key
-}
-
-fn decode_quota_dataset_bytes_key(key: &[u8]) -> Option<DatasetId> {
-    let tail = key.strip_prefix(QUOTA_DATASET_BYTES_PREFIX)?;
-    if tail.len() != 8 {
-        return None;
-    }
-    read_u64_be(tail).ok().map(DatasetId)
-}
-
-fn persist_dataset_bytes_on_shard(shard: &MicroStoreShard, dataset: DatasetId, bytes: u64) {
-    if shard.is_fenced() || shard.is_draining() || shard.runtime().is_follower() {
-        return;
-    }
-    let key = quota_dataset_bytes_key(dataset);
-    let val = bytes.to_be_bytes();
-    let _ = shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Put(&key, &val)]);
-}
-
-fn delete_dataset_bytes_on_shard(shard: &MicroStoreShard, dataset: DatasetId) {
-    if shard.is_fenced() || shard.is_draining() || shard.runtime().is_follower() {
-        return;
-    }
-    let key = quota_dataset_bytes_key(dataset);
-    let _ = shard.commit_replicated_kv(dataset.0, &[KvBatchOp::Delete(&key)]);
-}
-
-fn sum_bucket_metadata_bytes(shard: &MicroStoreShard, dataset: DatasetId) -> u64 {
-    let objects = shard.user_objects();
-    let mut total = 0u64;
-    let mut after: Option<String> = None;
-    loop {
-        let Ok(page) = objects.list_objects(dataset, "", after.as_deref(), MAX_OBJECT_BATCH) else {
-            break;
-        };
-        if page.objects.is_empty() {
-            break;
-        }
-        for obj in &page.objects {
-            total = total.saturating_add(obj.size);
-        }
-        after = page.next_cursor;
-        if after.is_none() {
-            break;
-        }
-    }
-    total
-}
-
-/// Seed in-memory per-dataset logical byte totals on startup from durable `\x82ops/quota/ds_bytes/`
-/// counters across all healthy shards, falling back to metadata-only object size summation for
-/// pre-existing buckets that have not yet persisted a ledger counter.
-pub(super) fn seed_durable_dataset_bytes(
+/// Load every durable per-dataset counter (persisted value plus uncheckpointed approval-journal
+/// deltas) from all healthy shards. Missing baselines never exist here: each Pool establishes
+/// them at open, before journal recovery (`pool::Pool` quota baseline initialization).
+fn load_durable_dataset_bytes(
     router: &MicroStoreRouter,
-    initial_buckets: &BTreeMap<DatasetId, String>,
-) -> BTreeMap<DatasetId, Arc<AtomicU64>> {
+) -> Result<BTreeMap<DatasetId, Arc<AtomicU64>>> {
     let mut seeded = BTreeMap::new();
     for shard in router.healthy_shards() {
-        let Ok(snap) = shard.snapshot() else {
-            continue;
-        };
-        if !snap.may_contain_prefix(QUOTA_DATASET_BYTES_PREFIX) {
-            continue;
-        }
-        let _ = scan_prefix_paged(&snap, QUOTA_DATASET_BYTES_PREFIX).visit(|key, value| {
-            if let Some(ds) = decode_quota_dataset_bytes_key(key)
-                && value.len() == 8
-                && let Ok(bytes) = read_u64_be(value)
-            {
-                seeded.insert(ds, Arc::new(AtomicU64::new(bytes)));
-            }
-            Ok(())
-        });
-    }
-    for &dataset in initial_buckets.keys() {
-        if seeded.contains_key(&dataset) {
-            continue;
-        }
-        let Ok(shard) = router.shard_for_dataset_healthy(dataset) else {
-            continue;
-        };
-        let total = sum_bucket_metadata_bytes(&shard, dataset);
-        if total > 0 {
-            seeded.insert(dataset, Arc::new(AtomicU64::new(total)));
-            persist_dataset_bytes_on_shard(&shard, dataset, total);
+        for (dataset, bytes) in shard.durable_dataset_bytes_all()? {
+            seeded.insert(dataset, Arc::new(AtomicU64::new(bytes)));
         }
     }
-    seeded
+    Ok(seeded)
+}
+
+/// Seed in-memory per-dataset logical byte totals on startup from durable counters across all
+/// healthy shards.
+pub(super) fn seed_durable_dataset_bytes(
+    router: &MicroStoreRouter,
+) -> Result<BTreeMap<DatasetId, Arc<AtomicU64>>> {
+    load_durable_dataset_bytes(router)
 }
 
 impl AgentQuotaRuntime {
@@ -131,9 +50,43 @@ impl AgentQuotaRuntime {
             .map_or(0, |a| a.load(Ordering::Acquire))
     }
 
-    /// Evict a retired dataset from in-memory caches and delete its durable byte counter so
-    /// zero orphaned quota keys remain in `volume::Store`.
+    /// Reload durable per-dataset counters from every installed shard and refresh container
+    /// caches and active enforcer usage BEFORE the promoted shard serves writes.
+    pub fn reload_durable_counters(&self) -> Result<()> {
+        let mut buckets = BTreeMap::new();
+        for entry in self.catalog.containers(ContainerKind::Bucket)? {
+            buckets.insert(DatasetId(entry.dataset), entry.name);
+        }
+        let mut shares = BTreeMap::new();
+        for entry in self.catalog.containers(ContainerKind::Share)? {
+            shares.insert(DatasetId(entry.dataset), entry.name);
+        }
+        let reloaded = load_durable_dataset_bytes(&self.router)?;
+        let _usage = self.usage_gate.write();
+        {
+            let _cache = self.cache_write.lock();
+            self.bucket_cache.store(Arc::new(buckets));
+            self.share_cache.store(Arc::new(shares));
+        }
+        {
+            let _bytes = self.dataset_bytes_write.lock();
+            self.dataset_bytes.store(Arc::new(reloaded));
+        }
+        for scope in self.enforcer.active_scopes() {
+            let bytes = self.tracked_bytes_for_scope(&scope).unwrap_or(0);
+            self.enforcer.set_usage(&scope, bytes, bytes);
+        }
+        self.stale_datasets.lock().clear();
+        Ok(())
+    }
+
+    /// Evict a retired dataset from in-memory caches after its durable counter has already been
+    /// deleted by the retirement commit batch.
     pub fn evict_dataset(&self, dataset: DatasetId) {
+        let _refresh = self.dataset_refresh_locks[(dataset.0 as usize) & 15].lock();
+        let _usage = self.usage_gate.read();
+        let delta = contracts::ops::signed_usage_delta(0, self.tracked_dataset_bytes(dataset));
+        self.settle_scopes(dataset, &[], delta, 0, QuotaReservation::default());
         {
             let _guard = self.dataset_bytes_write.lock();
             let current = self.dataset_bytes.load();
@@ -158,26 +111,77 @@ impl AgentQuotaRuntime {
                 self.share_cache.store(Arc::new(next));
             }
         }
-        if let Ok(shard) = self.router.shard_for_dataset_healthy(dataset) {
-            delete_dataset_bytes_on_shard(&shard, dataset);
+        self.stale_datasets.lock().remove(&dataset);
+    }
+
+    fn set_cached_dataset_bytes(&self, dataset: DatasetId, bytes: u64) {
+        if let Some(counter) = self.dataset_bytes.load().get(&dataset) {
+            counter.store(bytes, Ordering::Release);
+            return;
+        }
+        let _guard = self.dataset_bytes_write.lock();
+        let current = self.dataset_bytes.load();
+        if let Some(counter) = current.get(&dataset) {
+            counter.store(bytes, Ordering::Release);
+        } else {
+            let mut next = (**current).clone();
+            next.insert(dataset, Arc::new(AtomicU64::new(bytes)));
+            self.dataset_bytes.store(Arc::new(next));
         }
     }
 
-    /// Settle a write's committed `delta` on every scope and release `reservation` in the same
-    /// per-scope critical section. The soft warning is evaluated on committed usage after the
-    /// settlement, so other writers' pending holds never raise it.
-    pub(super) fn record_delta(
+    fn read_durable_dataset_bytes(&self, dataset: DatasetId) -> Result<u64> {
+        #[cfg(test)]
+        if self.inject_refresh_failure.swap(false, Ordering::AcqRel) {
+            return Err(Error::Conflict(
+                "injected durable quota refresh failure".into(),
+            ));
+        }
+        let shard = self.router.shard_for_dataset_healthy(dataset)?;
+        Ok(shard.durable_dataset_bytes(dataset)?.unwrap_or(0))
+    }
+
+    /// Every scope that has a durable dataset-based seed. These scopes follow the change
+    /// in the cached authoritative total, not a caller's estimate of a mutation's growth.
+    fn dataset_scopes(&self, dataset: DatasetId) -> BTreeSet<QuotaScope> {
+        let tag = format!("dataset-{}", dataset.0);
+        let mut scopes = BTreeSet::from([
+            QuotaScope::Tenant("*".to_owned()),
+            QuotaScope::Tenant(tag.clone()),
+            QuotaScope::Bucket(tag.clone()),
+            QuotaScope::Volume(tag),
+        ]);
+        if let Some(name) = self.bucket_cache.load().get(&dataset) {
+            scopes.insert(QuotaScope::Bucket(name.clone()));
+            scopes.insert(QuotaScope::Tenant(name.clone()));
+        }
+        if let Some(name) = self.share_cache.load().get(&dataset) {
+            scopes.insert(QuotaScope::Volume(name.clone()));
+            scopes.insert(QuotaScope::Tenant(name.clone()));
+        }
+        scopes
+    }
+
+    fn settle_scopes(
         &self,
         dataset: DatasetId,
-        scopes: &[QuotaScope],
-        delta: i64,
+        charged: &[QuotaScope],
+        cache_delta: i64,
+        mutation_delta: i64,
         mut reservation: QuotaReservation,
     ) {
-        if delta != 0 {
-            self.record_dataset_delta(dataset, delta);
+        if !self.enforcer.has_rules() {
+            return;
         }
-        let mut warned_scope: Option<(&QuotaScope, u64)> = None;
-        for scope in scopes {
+        let derived = self.dataset_scopes(dataset);
+        let all: BTreeSet<_> = derived.iter().chain(charged).collect();
+        let mut warned_scope = None;
+        for scope in all {
+            let delta = if derived.contains(scope) {
+                cache_delta
+            } else {
+                mutation_delta
+            };
             let settled = self
                 .enforcer
                 .settle_usage_delta(scope, delta, delta, &mut reservation);
@@ -204,28 +208,124 @@ impl AgentQuotaRuntime {
         }
     }
 
-    pub(super) fn record_dataset_delta(&self, dataset: DatasetId, delta: i64) {
-        if delta == 0 {
-            return;
-        }
-        let updated = if let Some(counter) = self.dataset_bytes.load().get(&dataset) {
-            apply_signed_counter(counter, delta)
-        } else {
-            let _guard = self.dataset_bytes_write.lock();
-            let current = self.dataset_bytes.load();
-            if let Some(counter) = current.get(&dataset) {
-                apply_signed_counter(counter, delta)
-            } else {
-                let mut next = (**current).clone();
-                let initial = u64::try_from(delta).unwrap_or(0);
-                next.insert(dataset, Arc::new(AtomicU64::new(initial)));
-                self.dataset_bytes.store(Arc::new(next));
-                initial
+    /// Publish a cache replacement and the exact same change to every dataset-derived
+    /// enforcement scope, under the admission/sync gate. Existing reservations remain
+    /// in the scope ledgers, including those belonging to concurrently committed writes.
+    fn publish_usage(
+        &self,
+        dataset: DatasetId,
+        bytes: u64,
+        scopes: &[QuotaScope],
+        mutation_delta: i64,
+        reservation: QuotaReservation,
+    ) {
+        let previous = self.tracked_dataset_bytes(dataset);
+        self.set_cached_dataset_bytes(dataset, bytes);
+        self.settle_scopes(
+            dataset,
+            scopes,
+            contracts::ops::signed_usage_delta(bytes, previous),
+            mutation_delta,
+            reservation,
+        );
+    }
+
+    pub(super) fn refresh_dataset_cache(&self, dataset: DatasetId, fallback_delta: i64) {
+        self.refresh_after_commit(dataset, &[], fallback_delta, QuotaReservation::default());
+    }
+
+    /// Settle a committed mutation. A read failure must not change its successful outcome;
+    /// keep the estimated total marked stale and prevent enforcing admission or scope
+    /// installation until the same ledger has been repaired from the durable counter.
+    pub(super) fn refresh_after_commit(
+        &self,
+        dataset: DatasetId,
+        scopes: &[QuotaScope],
+        delta: i64,
+        reservation: QuotaReservation,
+    ) {
+        let _refresh = self.dataset_refresh_locks[(dataset.0 as usize) & 15].lock();
+        match self.read_durable_dataset_bytes(dataset) {
+            Ok(committed) => {
+                let _usage = self.usage_gate.read();
+                self.publish_usage(dataset, committed, scopes, delta, reservation);
+                self.stale_datasets.lock().remove(&dataset);
             }
-        };
-        if let Ok(shard) = self.router.shard_for_dataset_healthy(dataset) {
-            persist_dataset_bytes_on_shard(&shard, dataset, updated);
+            Err(err) => {
+                // An approximate value must become visible only behind an exclusive gate.
+                // Subsequent enforcing admissions either repair it or fail closed.
+                let _usage = self.usage_gate.write();
+                self.stale_datasets.lock().insert(dataset);
+                model::log::warn(
+                    "gamja-agent",
+                    "durable quota usage refresh failed after a committed mutation",
+                    &[
+                        model::log::Field::u64("dataset", dataset.0),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+                let bytes = contracts::ops::apply_signed_usage_delta(
+                    self.tracked_dataset_bytes(dataset),
+                    delta,
+                );
+                self.publish_usage(dataset, bytes, scopes, delta, reservation);
+            }
         }
+    }
+
+    /// Repair both the dataset cache and active enforcing scope usage. The same
+    /// settlement path is used for subsequent successful mutation refreshes.
+    pub fn resync_stale_dataset_caches(&self) -> usize {
+        let stale: Vec<DatasetId> = self.stale_datasets.lock().iter().copied().collect();
+        let mut resynced = 0usize;
+        for dataset in stale {
+            let _refresh = self.dataset_refresh_locks[(dataset.0 as usize) & 15].lock();
+            if !self.stale_datasets.lock().contains(&dataset) {
+                continue;
+            }
+            if let Ok(committed) = self.read_durable_dataset_bytes(dataset) {
+                let _usage = self.usage_gate.write();
+                self.publish_usage(dataset, committed, &[], 0, QuotaReservation::default());
+                self.stale_datasets.lock().remove(&dataset);
+                resynced += 1;
+            }
+        }
+        resynced
+    }
+
+    /// Acquire the usage gate only when all authoritative totals are fresh. Admission
+    /// and controller scope installation must never use an approximate total.
+    pub(super) fn lock_fresh_usage(&self) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
+        let guard = self.usage_gate.read();
+        if self.stale_datasets.lock().is_empty() {
+            return Ok(guard);
+        }
+        drop(guard);
+        self.resync_stale_dataset_caches();
+        let guard = self.usage_gate.read();
+        if !self.stale_datasets.lock().is_empty() {
+            return Err(Error::ResourceExhausted(
+                "durable quota usage is unavailable".into(),
+            ));
+        }
+        Ok(guard)
+    }
+
+    pub(super) fn lock_fresh_usage_for_sync(
+        &self,
+    ) -> Result<parking_lot::RwLockWriteGuard<'_, ()>> {
+        self.resync_stale_dataset_caches();
+        let guard = self.usage_gate.write();
+        if !self.stale_datasets.lock().is_empty() {
+            return Err(Error::ResourceExhausted(
+                "durable quota usage is unavailable".into(),
+            ));
+        }
+        Ok(guard)
+    }
+
+    pub fn stale_dataset_count(&self) -> usize {
+        self.stale_datasets.lock().len()
     }
 
     pub(super) fn resolve_container_name(&self, dataset: DatasetId, is_file: bool) -> String {
@@ -256,57 +356,20 @@ impl AgentQuotaRuntime {
         format!("dataset-{}", dataset.0)
     }
 
+    /// Seed a scope with exactly the datasets whose future cache publications settle it.
+    /// In particular, a named tenant scope may match both a bucket and a share.
     pub(super) fn tracked_bytes_for_scope(&self, scope: &QuotaScope) -> Option<u64> {
         let bytes_map = self.dataset_bytes.load();
-        if bytes_map.is_empty() {
-            return None;
-        }
-        match scope {
-            QuotaScope::Tenant(id) if id == "*" => {
-                let total = bytes_map
-                    .values()
-                    .fold(0u64, |acc, a| acc.saturating_add(a.load(Ordering::Acquire)));
-                Some(total)
+        let mut total = None::<u64>;
+        for (dataset, bytes) in bytes_map.iter() {
+            if self.dataset_scopes(*dataset).contains(scope) {
+                total = Some(
+                    total
+                        .unwrap_or(0)
+                        .saturating_add(bytes.load(Ordering::Acquire)),
+                );
             }
-            QuotaScope::Bucket(name) => self.find_container_bytes(ContainerKind::Bucket, name),
-            QuotaScope::Volume(name) => self.find_container_bytes(ContainerKind::Share, name),
-            QuotaScope::Tenant(name) => self
-                .find_container_bytes(ContainerKind::Bucket, name)
-                .or_else(|| self.find_container_bytes(ContainerKind::Share, name)),
         }
-    }
-
-    fn find_container_bytes(&self, kind: ContainerKind, name: &str) -> Option<u64> {
-        if let Some(rest) = name.strip_prefix("dataset-")
-            && let Ok(id) = rest.parse::<u64>()
-        {
-            return Some(self.tracked_dataset_bytes(DatasetId(id)));
-        }
-        let entries = self.catalog.containers(kind).ok()?;
-        let found = entries.into_iter().find(|c| c.name == name)?;
-        Some(self.tracked_dataset_bytes(DatasetId(found.dataset)))
-    }
-}
-
-pub(super) fn signed_delta(new_bytes: u64, prev_bytes: u64) -> i64 {
-    if new_bytes >= prev_bytes {
-        i64::try_from(new_bytes - prev_bytes).unwrap_or(i64::MAX)
-    } else {
-        -i64::try_from(prev_bytes - new_bytes).unwrap_or(i64::MAX)
-    }
-}
-
-fn apply_signed_counter(atom: &AtomicU64, delta: i64) -> u64 {
-    let mut cur = atom.load(Ordering::Acquire);
-    loop {
-        let next = if delta >= 0 {
-            cur.saturating_add(delta as u64)
-        } else {
-            cur.saturating_sub(delta.unsigned_abs())
-        };
-        match atom.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return next,
-            Err(observed) => cur = observed,
-        }
+        total
     }
 }

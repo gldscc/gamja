@@ -5,6 +5,7 @@ mod checkpoint;
 mod dispatch;
 mod handles;
 mod quorum;
+mod quota;
 #[cfg(test)]
 mod tests;
 mod types;

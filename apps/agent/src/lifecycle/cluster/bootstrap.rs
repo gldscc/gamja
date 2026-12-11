@@ -324,6 +324,7 @@ impl ReplicationCluster {
                 bearer: bearer.map(|b| Zeroizing::new(b.to_owned())),
                 heartbeat_wake,
                 maintenance: ArcSwapOption::empty(),
+                quota: ArcSwapOption::empty(),
             },
             locks: ClusterOpLocks {
                 promote_lock: Mutex::new(()),

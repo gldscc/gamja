@@ -147,7 +147,7 @@ impl MetadataStore {
         } else {
             None
         };
-        let previous = target.previous_generation(&tx, &encoded)?;
+        let (previous, _) = target.previous_state(&tx, &encoded)?;
         if let Some(existing) = &reserved
             && existing.request.expected_generation != previous
         {
@@ -159,7 +159,7 @@ impl MetadataStore {
         // write transaction after `prepare` so a re-entrant or concurrent mutation can never
         // overwrite an existing request-ID mapping or double-publish.
         let post_existing = crate::namespace::publication::pending_in(&tx, request, fingerprint)?;
-        let post_previous = target.previous_generation(&tx, &encoded)?;
+        let (post_previous, post_prev_size) = target.previous_state(&tx, &encoded)?;
         let (reserved_for_publish, insert_mapping) = match (reserved, post_existing) {
             (None, None) => (None, true),
             (Some(_), None) => {
@@ -204,7 +204,7 @@ impl MetadataStore {
         };
         let result =
             target.publish_in(&tx, &encoded, post_previous, receipt, reserved_for_publish)?;
-        if matches!(result, NativeCommit::Published(_)) {
+        if let NativeCommit::Published(ref object) = result {
             if insert_mapping {
                 let pub_key = crate::namespace::publication::key(request);
                 let mut publications =
@@ -215,6 +215,9 @@ impl MetadataStore {
                 let mapping = crate::namespace::publication::encode_mapping(fingerprint, op_id);
                 publications.insert(pub_key.as_slice(), mapping.as_slice())?;
             }
+            let delta =
+                contracts::ops::signed_usage_delta(object.receipt.logical_bytes, post_prev_size);
+            self.stage_dataset_bytes_delta(&tx, request.dataset_id, delta)?;
             tx.commit()?;
         }
         Ok(result)
@@ -245,10 +248,13 @@ impl MetadataStore {
                 return Err(Error::conflict("clone source version or receipt changed"));
             }
         }
-        let previous = target.previous_generation(&tx, &encoded)?;
+        let (previous, prev_size) = target.previous_state(&tx, &encoded)?;
         let receipt = prepare(&tx)?;
+        let dataset = target.dataset;
         let result = target.publish_in(&tx, &encoded, previous, receipt, None)?;
-        if matches!(result, NativeCommit::Published(_)) {
+        if let NativeCommit::Published(ref object) = result {
+            let delta = contracts::ops::signed_usage_delta(object.receipt.logical_bytes, prev_size);
+            self.stage_dataset_bytes_delta(&tx, dataset, delta)?;
             tx.commit()?;
         }
         Ok(result)
@@ -276,6 +282,8 @@ impl MetadataStore {
         if objects.len() != receipts.len() {
             return Err(Error::Corruption("checkpoint receipt count differs".into()));
         }
+        let mut net_deltas: std::collections::BTreeMap<DatasetId, i64> =
+            std::collections::BTreeMap::new();
         for (object, receipt) in objects.iter().zip(receipts) {
             if object.reference != ObjectReference::Blob(receipt.clone()) {
                 return Err(Error::Corruption(
@@ -289,7 +297,7 @@ impl MetadataStore {
                 metadata: &object.application_metadata,
             };
             let encoded = target.encoded_key()?;
-            let previous = target.previous_generation(tx, &encoded)?;
+            let (previous, prev_size) = target.previous_state(tx, &encoded)?;
             if previous.checked_add(1) != Some(object.generation) {
                 return Err(Error::Corruption(
                     "checkpoint changed an acknowledged generation".into(),
@@ -303,6 +311,14 @@ impl MetadataStore {
                     "checkpoint has an occupied operation identity".into(),
                 ));
             }
+            let delta = contracts::ops::signed_usage_delta(object.size, prev_size);
+            if delta != 0 {
+                let entry = net_deltas.entry(object.dataset_id).or_insert(0);
+                *entry = entry.saturating_add(delta);
+            }
+        }
+        for (dataset, delta) in net_deltas {
+            self.stage_dataset_bytes_delta(tx, dataset, delta)?;
         }
         Ok(())
     }
@@ -327,7 +343,7 @@ impl NativeObjectTarget<'_> {
         object_key(self.dataset, self.key)
     }
 
-    fn previous_generation(&self, tx: &kv::WriteTransaction<'_>, encoded: &[u8]) -> Result<u64> {
+    fn previous_state(&self, tx: &kv::WriteTransaction<'_>, encoded: &[u8]) -> Result<(u64, u64)> {
         let current = {
             let objects = tx.open_table(OBJECTS)?;
             objects
@@ -350,11 +366,14 @@ impl NativeObjectTarget<'_> {
                 }
             }
         }
+        let prev_size = current
+            .as_ref()
+            .map_or(0, |object| object.receipt.logical_bytes);
         let previous = current.map_or(0, |object| object.generation);
         if previous == u64::MAX {
             return Err(Error::conflict("namespace generation exhausted"));
         }
-        Ok(previous)
+        Ok((previous, prev_size))
     }
 
     fn publish_in(

@@ -226,9 +226,10 @@ pub(super) fn spawn_background_workers(
 
     // Background catalog retirement & share orphan maintenance thread.
     let maint_catalog = data.catalog.clone();
+    let maint_quota = data.quota.clone();
     let maint_root = storage.root_files.clone();
     workers.spawn("gamja-agent-maint", move |signal| {
-        maintenance_loop(maint_catalog, maint_root, signal);
+        maintenance_loop(maint_catalog, maint_quota, maint_root, signal);
         Ok(())
     })?;
 

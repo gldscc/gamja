@@ -120,6 +120,7 @@ impl AgentQuotaRuntime {
             return Ok(QuotaReservation::default());
         }
         let shard = self.router.shard_for_dataset_healthy(dataset)?;
+        let _usage = self.lock_fresh_usage()?;
         // Reserve capacity across every matching scope first so a hard-limit rejection on a
         // later scope never drains rate-limit tokens on an earlier scope.
         let Some(reservation) = self.enforcer.try_reserve(scopes, net_add_bytes) else {
@@ -154,6 +155,7 @@ impl AgentQuotaRuntime {
         scopes: &[QuotaScope],
         target_bytes: u64,
     ) -> Result<()> {
+        let _usage = self.lock_fresh_usage()?;
         if self.enforcer.try_grow(reservation, scopes, target_bytes) {
             return Ok(());
         }

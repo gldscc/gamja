@@ -22,6 +22,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         tx.commit().map_err(uncertain)
     }
     /// Detach at most limit child entries. Blob reclamation and opened inode protection stay native.
+    /// Retired trees are never visible (private stages or replacements that already accounted
+    /// their visible bytes), so reaping never changes the dataset byte counter.
     pub(crate) fn reap_trees(&self, limit: usize) -> Result<()> {
         if !self
             .lifecycle

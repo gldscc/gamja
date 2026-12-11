@@ -6,9 +6,8 @@ use crate::catalog::Catalog;
 use contracts::{
     ObjectService,
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
-    files::{FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort, FilesPort},
+    files::{FileKind, FileSetAttributes, FilesIoPort, FilesPort},
     ops::{QuotaRule, TenantQuota},
-    test_support::MemFiles,
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, Result};
 use pool::{Pool, QuotaScope};
@@ -71,7 +70,7 @@ pub(super) fn fixture(name: &str, tenant_id: &str) -> Result<Fixture> {
         mode: None,
         creation_token: None,
     })?;
-    let quota = Arc::new(AgentQuotaRuntime::new(router, catalog));
+    let quota = Arc::new(AgentQuotaRuntime::new(router, catalog)?);
     quota.sync_from_quotas(&[TenantQuota {
         tenant_id: tenant_id.into(),
         limits: QuotaRule {
@@ -306,17 +305,17 @@ fn concurrent_file_writers_reserve_before_publish_and_release_on_failure() -> Re
     const WRITERS: usize = 8;
     let fx = fixture("files", "*")?;
     let scope = QuotaScope::tenant("*");
-    let mem = Arc::new(MemFiles::new(1));
-    let root = mem.export_info().unwrap().root;
+    let files = fx.owner.filesystem(fx.dataset, true)?;
+    let root = files.root();
     let attrs = FileSetAttributes {
         mode: Some(0o644),
         ..Default::default()
     };
     let inodes = (0..WRITERS)
-        .map(|i| mem.create(root, &format!("f{i}"), FileKind::File, &attrs, None))
+        .map(|i| files.create_node(root, &format!("f{i}"), FileKind::File, &attrs, None))
         .collect::<std::result::Result<Vec<_>, _>>()
         .unwrap();
-    let port = fx.quota.wrap_files(fx.dataset, mem as Arc<dyn FilesPort>);
+    let port = fx.quota.wrap_files(fx.dataset, files as Arc<dyn FilesPort>);
 
     // A write the backend rejects releases its reservation and commits nothing.
     assert!(port.write(u64::MAX, 0, &[0u8; 500]).is_err());

@@ -1921,7 +1921,7 @@ fn shield_observes_local_publication_once_and_transport_only_forwards() -> Resul
     let quota = Arc::new(AgentQuotaRuntime::new(
         Arc::clone(&fx.router),
         Arc::clone(&catalog),
-    ));
+    )?);
     let user = crate::runtime::start::build_user_object_router(
         &fx.router,
         Some(&files),

@@ -23,7 +23,7 @@ use crate::{
     },
 };
 
-fn evaluate_guards_snapshot(snap: &Snapshot, guards: &[KvGuard<'_>]) -> Result<bool> {
+pub(super) fn evaluate_guards_snapshot(snap: &Snapshot, guards: &[KvGuard<'_>]) -> Result<bool> {
     for &guard in guards {
         let ok = match guard {
             KvGuard::Absent(key) => snap.get_with(key, |_| Ok(()))?.is_none(),
@@ -38,7 +38,7 @@ fn evaluate_guards_snapshot(snap: &Snapshot, guards: &[KvGuard<'_>]) -> Result<b
     Ok(true)
 }
 
-fn evaluate_guards_tx(tx: &mut Transaction<'_>, guards: &[KvGuard<'_>]) -> Result<bool> {
+pub(super) fn evaluate_guards_tx(tx: &mut Transaction<'_>, guards: &[KvGuard<'_>]) -> Result<bool> {
     for &guard in guards {
         let ok = match guard {
             KvGuard::Absent(key) => tx.get(key)?.is_none(),
@@ -51,7 +51,7 @@ fn evaluate_guards_tx(tx: &mut Transaction<'_>, guards: &[KvGuard<'_>]) -> Resul
     Ok(true)
 }
 
-enum EpochBatch<'a> {
+pub(super) enum EpochBatch<'a> {
     Borrowed(&'a [KvOp<'a>]),
     Arena {
         batch: group_commit::ArenaBatch,
@@ -409,7 +409,7 @@ impl Store {
         self.commit_overlay_epoch_inner(EpochBatch::Arena { batch, wal_bytes }, added_bytes)
     }
 
-    fn ensure_epoch_lease<'a>(
+    pub(super) fn ensure_epoch_lease<'a>(
         &'a self,
         mut state: OrderedMutexGuard<'a, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
         op_count: usize,
@@ -466,7 +466,7 @@ impl Store {
         self.commit_locked_overlay_epoch(state, batch, op_count, added_bytes)
     }
 
-    fn commit_locked_overlay_epoch(
+    pub(super) fn commit_locked_overlay_epoch(
         &self,
         mut state: OrderedMutexGuard<'_, LOCK_LEVEL_DELTA_OVERLAY, DeltaOverlayState>,
         batch: EpochBatch<'_>,

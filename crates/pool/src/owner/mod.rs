@@ -18,6 +18,7 @@ mod files_move;
 pub(crate) mod format;
 pub(crate) mod lifecycle;
 mod protocols;
+mod quota_baseline;
 mod retire;
 mod shared_approval;
 pub use shared_approval::SharedPool;
