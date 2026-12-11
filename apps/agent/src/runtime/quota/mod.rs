@@ -47,7 +47,7 @@ use model::{
 use parking_lot::Mutex;
 use pool::{MicroStoreRouter, QuotaEnforcer};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -90,6 +90,10 @@ pub struct AgentQuotaRuntime {
     pub(super) dataset_bytes: ArcSwap<BTreeMap<DatasetId, Arc<AtomicU64>>>,
     pub(super) dataset_bytes_write: Mutex<()>,
     pub(super) dataset_refresh_locks: [Mutex<()>; 16],
+    /// Datasets whose cached usage took a committed fallback delta after a failed durable read.
+    pub(super) stale_datasets: Mutex<BTreeSet<DatasetId>>,
+    #[cfg(test)]
+    pub(super) inject_refresh_failure: std::sync::atomic::AtomicBool,
     /// Serializes size sampling, publication, and settlement per object target.
     object_targets: Arc<ObjectTargets>,
     pub(super) soft_warnings_total: AtomicU64,
@@ -115,7 +119,7 @@ impl AgentQuotaRuntime {
         for entry in catalog.containers(ContainerKind::Share)? {
             initial_shares.insert(DatasetId(entry.dataset), entry.name);
         }
-        let seeded_bytes = seed_durable_dataset_bytes(&router, &initial_buckets, &initial_shares)?;
+        let seeded_bytes = seed_durable_dataset_bytes(&router)?;
         Ok(Self {
             enforcer: Arc::new(QuotaEnforcer::new()),
             router,
@@ -127,6 +131,9 @@ impl AgentQuotaRuntime {
             dataset_bytes: ArcSwap::from_pointee(seeded_bytes),
             dataset_bytes_write: Mutex::new(()),
             dataset_refresh_locks: std::array::from_fn(|_| Mutex::new(())),
+            stale_datasets: Mutex::new(BTreeSet::new()),
+            #[cfg(test)]
+            inject_refresh_failure: std::sync::atomic::AtomicBool::new(false),
             object_targets: Arc::default(),
             soft_warnings_total: AtomicU64::new(0),
             hard_rejections_total: AtomicU64::new(0),

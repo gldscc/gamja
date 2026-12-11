@@ -184,10 +184,13 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 } else {
                     0
                 };
-                self.stage_dataset_bytes_delta(
-                    &tx,
-                    contracts::ops::signed_usage_delta(added_bytes, freed_bytes),
-                )?;
+                // Private copy stages become visible (and accounted) only at their root swap.
+                if !crate::trees::private_in(&tx, &parent_node)? {
+                    self.stage_dataset_bytes_delta(
+                        &tx,
+                        contracts::ops::signed_usage_delta(added_bytes, freed_bytes),
+                    )?;
+                }
                 let result = if let Some(request) = publication {
                     super::StageOutcome::Published {
                         info: super::ledger::commit_in(

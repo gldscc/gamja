@@ -160,10 +160,17 @@ impl MultiShardEnv {
         Ok(DatasetId(c.dataset))
     }
 
+    /// Wait until the background approval workers have checkpointed every pending record
+    /// (a concurrent manual checkpoint would race them and fail with "busy").
     fn checkpoint_all(&self) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         for shard in self.router.healthy_shards() {
-            let limit = shard.runtime().checkpoint_batch_limit();
-            while shard.runtime().checkpoint(limit)? != 0 {}
+            while !shard.runtime().pending_status()?.is_empty() {
+                assert!(std::time::Instant::now() < deadline, "checkpoint stalled");
+                shard
+                    .runtime()
+                    .wait_checkpoint(std::time::Duration::from_millis(20));
+            }
         }
         Ok(())
     }
@@ -405,6 +412,9 @@ fn injected_accounting_failure_commits_neither_payload_nor_counter() -> Result<(
         .write(seed_inode, 0, &[2u8; 128])
         .map_err(Error::from)?;
     assert_eq!(env.quota.tracked_dataset_bytes(share_ds), 128);
+    // Let the background checkpoint materialize the seed records first: an armed failure is
+    // consumed by the next guarded staging for its key, which must be the injected mutation.
+    env.checkpoint_all()?;
 
     // 1. Inject failure on OBJ2 put_object_bytes: neither object nor counter commits.
     pool::inject_next_guarded_counter_failure(b_shard.store_id(), &b_key);
@@ -798,7 +808,7 @@ fn retirement_deletes_counter_and_counts_residual_on_failure_across_four_shards(
 }
 
 #[test]
-fn missing_counter_bootstraps_once_from_metadata_via_assert_absent() -> Result<()> {
+fn legacy_store_without_baseline_marker_initializes_counters_once_at_pool_open() -> Result<()> {
     let (env, dir) = MultiShardEnv::create(4)?;
     let bucket_ds = env.create_bucket("preexisting-bucket")?;
     let share_ds = env.create_share("preexisting-share")?;
@@ -840,17 +850,38 @@ fn missing_counter_bootstraps_once_from_metadata_via_assert_absent() -> Result<(
     drop(files);
     env.checkpoint_all()?;
 
-    // Simulate pre-#1014 datasets by removing both persisted counter keys.
+    // Simulate pre-#1014 stores: no counters and no baseline-ready marker.
     b_shard.runtime().delete_dataset_quota_counter(bucket_ds)?;
     s_shard.runtime().delete_dataset_quota_counter(share_ds)?;
+    for (shard, ds) in [(&b_shard, bucket_ds), (&s_shard, share_ds)] {
+        contracts::storage::KvDurabilityPort::commit_replicated_batch(
+            shard.runtime().as_ref(),
+            ds.0,
+            &[contracts::storage::KvBatchOp::Delete(
+                contracts::ops::QUOTA_BASELINE_READY_KEY,
+            )],
+            64,
+        )?;
+    }
     assert!(b_shard.durable_dataset_bytes(bucket_ds)?.is_none());
     assert!(s_shard.durable_dataset_bytes(share_ds)?.is_none());
+    // Fail closed: an absent counter without the marker is never treated as a zero baseline.
+    assert!(matches!(
+        b_shard.user_objects().put_object_bytes(
+            bucket_ds,
+            "gated",
+            &[7u8; 10],
+            ObjectCondition::Any,
+            &[],
+        ),
+        Err(Error::Corruption(_))
+    ));
 
     drop(b_shard);
     drop(s_shard);
     env.shutdown()?;
 
-    // Reopen: AgentQuotaRuntime::new bootstraps both counters once from metadata via AssertAbsent.
+    // Reopen: Pool open writes both baselines from checkpointed state, then the marker.
     let reopened = MultiShardEnv::open_in(dir.path(), 4, false)?;
     assert_eq!(reopened.quota.tracked_dataset_bytes(bucket_ds), 650);
     assert_eq!(reopened.quota.tracked_dataset_bytes(share_ds), 512);
@@ -1172,5 +1203,156 @@ fn promotion_reloads_durable_counters_before_serving_writes() -> Result<()> {
     drop(f_owner);
     p_workers.shutdown()?;
     f_workers.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn failed_post_commit_refresh_reports_success_and_resyncs_the_stale_cache() -> Result<()> {
+    let env = MultiShardEnv::create_owned(4)?;
+    let bucket_ds = env.create_bucket("refresh-bucket")?;
+    let share_ds = env.create_share("refresh-share")?;
+    let b_shard = env.router.shard_for_dataset_healthy(bucket_ds)?;
+    let s_shard = env.router.shard_for_dataset_healthy(share_ds)?;
+    let objects = env
+        .quota
+        .wrap_objects(Arc::new(MicroStoreObjectRouter::new(Arc::clone(
+            &env.router,
+        ))));
+    let files = env
+        .quota
+        .wrap_files(share_ds, s_shard.files_port(share_ds, true)?);
+    let inject = || {
+        env.quota
+            .inject_refresh_failure
+            .store(true, std::sync::atomic::Ordering::Release)
+    };
+
+    objects.put_object_bytes(bucket_ds, "seed", &[1u8; 100], ObjectCondition::Any, &[])?;
+    // A write the cache never saw (another writer), so the fallback delta below is
+    // observably different from the durable total.
+    b_shard.user_objects().put_object_bytes(
+        bucket_ds,
+        "unseen",
+        &[2u8; 40],
+        ObjectCondition::Any,
+        &[],
+    )?;
+
+    // The put commits; its post-commit durable refresh fails. The caller must see success,
+    // never a pre-commit style rejection for a write that is already durable.
+    inject();
+    objects.put_object_bytes(bucket_ds, "after", &[3u8; 250], ObjectCondition::Any, &[])?;
+    assert_eq!(objects.head_object(bucket_ds, "after")?.size, 250);
+    assert_eq!(b_shard.durable_dataset_bytes(bucket_ds)?, Some(390));
+    assert_eq!(env.quota.tracked_dataset_bytes(bucket_ds), 350);
+    assert_eq!(env.quota.stale_dataset_count(), 1);
+
+    // Same for an approved Files write.
+    let inode = files
+        .create(
+            ROOT_INODE,
+            "f",
+            FileKind::File,
+            &FileSetAttributes::default(),
+            None,
+        )
+        .map_err(Error::from)?;
+    inject();
+    assert_eq!(
+        files.write(inode, 0, &[4u8; 128]).map_err(Error::from)?,
+        128
+    );
+    assert_eq!(files.getattr(inode).map_err(Error::from)?.size, 128);
+    assert_eq!(env.quota.tracked_dataset_bytes(share_ds), 128);
+    assert_eq!(env.quota.stale_dataset_count(), 2);
+
+    // Maintenance resync replaces the fallback with the durable totals.
+    assert_eq!(env.quota.resync_stale_dataset_caches(), 2);
+    assert_eq!(env.quota.stale_dataset_count(), 0);
+    assert_eq!(env.quota.tracked_dataset_bytes(bucket_ds), 390);
+    assert_eq!(env.quota.tracked_dataset_bytes(share_ds), 128);
+
+    drop((files, objects, b_shard, s_shard));
+    env.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn failed_colocated_finalize_keeps_the_route_pin_until_the_counter_is_deleted() -> Result<()> {
+    // A bucket colocated with the catalog (shard 0) whose unpinned placement moves to another
+    // shard once a fifth shard is mounted, so recovery would miss the counter without its pin.
+    let probe = MultiShardEnv::create_owned(5)?;
+    let (env, dir) = MultiShardEnv::create(4)?;
+    let mut chosen = None;
+    for i in 0..64 {
+        let name = format!("moved-{i}");
+        let (ds, rev) = env.create_bucket_with_rev(&name)?;
+        if env.router.shard_for_dataset_healthy(ds)?.shard_id == 0
+            && probe.router.shard_for_dataset_healthy(ds)?.shard_id != 0
+        {
+            chosen = Some((name, ds, rev));
+            break;
+        }
+    }
+    probe.shutdown()?;
+    let (name, ds, rev) = chosen.expect("expected a colocated bucket whose placement moves");
+    let counter_key = quota_dataset_bytes_key(ds);
+
+    let objects = env
+        .quota
+        .wrap_objects(Arc::new(MicroStoreObjectRouter::new(Arc::clone(
+            &env.router,
+        ))));
+    objects.put_object_bytes(ds, "a", &[1u8; 320], ObjectCondition::Any, &[])?;
+    objects.delete_object(ds, "a", ObjectCondition::Any)?;
+    env.checkpoint_all()?;
+    let owner = env.router.shard_for_dataset_healthy(ds)?;
+    assert_eq!(owner.durable_dataset_bytes(ds)?, Some(0));
+    let pins = env.router.pinned_route_count();
+
+    env.catalog.delete(ContainerKind::Bucket, &name, rev)?;
+    for _ in 0..64 {
+        if env.catalog.next_retire_step_is_finalize()? {
+            break;
+        }
+        assert!(env.catalog.retire_step_once()?);
+    }
+    assert!(env.catalog.next_retire_step_is_finalize()?);
+
+    // The colocated Finalize batch (record + counter delete) fails: the counter AND the route
+    // pin both survive, so the retry still resolves the original owner.
+    env.catalog.fail_next_finalize_commit(ds);
+    assert!(env.catalog.retire_step_once().is_err());
+    assert!(env.catalog.next_retire_step_is_finalize()?);
+    assert!(owner.snapshot()?.get(&counter_key)?.is_some());
+    assert_eq!(env.router.pinned_route_count(), pins);
+
+    drop((owner, objects));
+    env.shutdown()?;
+
+    // Recover with a different current placement for `ds`.
+    let reopened = MultiShardEnv::open_in(dir.path(), 5, false)?;
+    let pinned = reopened.router.shard_for_dataset_healthy(ds)?;
+    assert_eq!(
+        pinned.shard_id, 0,
+        "the pin must still route to the original owner"
+    );
+    let pins = reopened.router.pinned_route_count();
+    let (_, finalized) = reopened.catalog.retire_all_with_finalized(128)?;
+    assert_eq!(finalized, vec![ds]);
+    assert!(pinned.snapshot()?.get(&counter_key)?.is_none());
+    let residuals = pinned.pool().dataset_residual_counts(ds)?;
+    assert!(
+        residuals.is_zero(),
+        "expected zero residuals: {residuals:?}"
+    );
+    assert_eq!(reopened.router.pinned_route_count(), pins - 1);
+    for shard in reopened.router.healthy_shards() {
+        assert!(shard.snapshot()?.get(&counter_key)?.is_none());
+    }
+
+    drop(pinned);
+    reopened.shutdown()?;
+    drop(dir);
     Ok(())
 }

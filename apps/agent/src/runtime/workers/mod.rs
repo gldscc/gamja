@@ -230,6 +230,7 @@ pub(super) fn maintenance_loop(
         if let Ok((true, Some(ds))) = catalog.retire_step_with_finalized() {
             quota.evict_dataset(ds);
         }
+        quota.resync_stale_dataset_caches();
         if let Ok(shares) = catalog.containers(ContainerKind::Share) {
             share_cursors.retain(|slot, _| shares.iter().any(|c| c.slot == *slot));
             let managed: Vec<_> = shares.into_iter().filter(|c| c.slot != 0).collect();

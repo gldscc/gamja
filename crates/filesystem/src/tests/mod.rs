@@ -568,3 +568,4 @@ fn readdir_names_returns_snapshot_attrs_with_strict_cursor_and_fails_on_stale_ch
 mod approval;
 mod projection;
 mod properties_trees;
+mod tree_accounting;

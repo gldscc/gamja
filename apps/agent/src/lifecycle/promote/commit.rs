@@ -115,17 +115,7 @@ impl ReplicationCluster {
                 prev_rt_coords.push(old);
             }
         }
-        let post_install = self
-            .engines
-            .microstore_router
-            .reconcile_routes()
-            .and_then(|()| {
-                if let Some(quota) = self.control.quota.load_full() {
-                    quota.bootstrap_missing_counters()?;
-                }
-                Ok(())
-            });
-        if let Err(err) = post_install {
+        if let Err(err) = self.engines.microstore_router.reconcile_routes() {
             let _ = self
                 .engines
                 .microstore_router

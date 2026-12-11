@@ -120,7 +120,7 @@ impl PreparingPut for QuotaPreparingPut {
                 &scopes,
                 signed_delta(info.info().size, prev_size),
                 reservation,
-            )?;
+            );
             Ok(info)
         })
     }
@@ -179,7 +179,7 @@ impl QuotaObjectService {
             &scopes,
             signed_delta(info.as_ref().size, prev_size),
             reservation,
-        )?;
+        );
         Ok(info)
     }
 
@@ -203,7 +203,7 @@ impl QuotaObjectService {
                         scopes,
                         signed_delta(info.info().size, prev_size),
                         reservation,
-                    )?;
+                    );
                 }
                 Ok(info)
             }
@@ -240,7 +240,7 @@ impl ObjectService for QuotaObjectService {
                 .inner
                 .put_object(dataset, key, input, condition, metadata)?;
             self.quota
-                .refresh_dataset_cache(dataset, signed_delta(info.info().size, prev_size))?;
+                .refresh_dataset_cache(dataset, signed_delta(info.info().size, prev_size));
             return Ok(info);
         }
         let mut reservation = self.quota.admit_known_write(dataset, &scopes, 0, 0)?;
@@ -344,7 +344,7 @@ impl ObjectService for QuotaObjectService {
             &scopes,
             signed_delta(0, prev_size),
             QuotaReservation::default(),
-        )?;
+        );
         Ok(())
     }
 
@@ -371,7 +371,7 @@ impl ObjectService for QuotaObjectService {
                 &scopes,
                 signed_delta(0, prev_dest),
                 QuotaReservation::default(),
-            )?;
+            );
         }
         Ok(())
     }
@@ -492,7 +492,7 @@ impl ObjectPublication for QuotaObjectService {
             let info = pub_svc.put_object_once(request, input)?;
             if !matches!(info, model::PutOutcome::Replayed { .. }) {
                 self.quota
-                    .refresh_dataset_cache(dataset, signed_delta(info.info().size, prev_size))?;
+                    .refresh_dataset_cache(dataset, signed_delta(info.info().size, prev_size));
             }
             return Ok(info);
         }

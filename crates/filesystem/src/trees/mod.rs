@@ -1,6 +1,9 @@
 //! Private collection staging, atomic namespace replacement and bounded retirement.
 mod copy;
 mod retire;
+mod usage;
+pub use usage::snapshot_visible_file_bytes;
+pub(crate) use usage::{retire_visible_tree_in, staged_tree_bytes_in};
 pub(crate) const ABORTED: u64 = 1 << 63;
 const OWNER_CLEANUP_BATCH: usize = 64;
 use crate::{FileSystem, format::*, model::*};

@@ -73,12 +73,32 @@ impl Catalog {
     }
 
     /// Execute one bounded retirement step; returns `true` if a pending retirement record was advanced.
+    /// Fail the next Finalize batch commit for `dataset` (deterministic retirement fault tests).
+    #[cfg(test)]
+    pub(crate) fn fail_next_finalize_commit(&self, dataset: DatasetId) {
+        tests::arm_finalize_failure(dataset);
+    }
+
+    /// Whether the next retirement step is `RetirePhase::Finalize` (deterministic fault tests).
+    #[cfg(test)]
+    pub(crate) fn next_retire_step_is_finalize(&self) -> Result<bool> {
+        let (keys, _) = self.records.list("retire/", None, 1)?;
+        let Some(key) = keys.first() else {
+            return Ok(false);
+        };
+        let Some(bytes) = self.records.load(key)? else {
+            return Ok(false);
+        };
+        let retired: RetiredRecord = decode(&bytes)?;
+        Ok(retired.phase == RetirePhase::Finalize)
+    }
+
     pub fn retire_step_once(&self) -> Result<bool> {
         Ok(self.retire_step_with_finalized()?.0)
     }
 
     /// Execute one bounded retirement step; returns `(advanced, finalized_dataset)` where
-    /// `finalized_dataset` is `Some(ds)` when `ds` completed `RetirePhase::Finalize`.
+    /// `finalized_dataset` is `Some(ds)` when `ds` completed `RetirePhase::ReleaseRoute`.
     pub fn retire_step_with_finalized(&self) -> Result<(bool, Option<DatasetId>)> {
         let (keys, _) = self.records.list("retire/", None, 1)?;
         let Some(key) = keys.first() else {
@@ -171,6 +191,8 @@ impl Catalog {
                     self.commit_retire(vec![put_kv(key.clone(), encode(&retired)?)])?;
                     return Ok((true, None));
                 }
+                // The route pin stays until the counter is gone, so a failed or interrupted
+                // batch below retries against the same owner regardless of current placement.
                 let quota_key = quota_dataset_bytes_key(ds);
                 let colocated_on_catalog_shard = Arc::ptr_eq(&owner, &self.pool);
                 if !colocated_on_catalog_shard {
@@ -184,24 +206,31 @@ impl Catalog {
                         return Ok((true, None));
                     }
                 }
-                let mut changes = vec![KvMutation {
-                    key: key.clone(),
-                    condition: KvCondition::Any,
-                    value: None,
-                }];
-                if let Some(container_k) = retired.container_key {
+                let container_key = retired.container_key.take();
+                retired.phase = RetirePhase::ReleaseRoute;
+                let mut changes = vec![put_kv(key.clone(), encode(&retired)?)];
+                if let Some(container_k) = container_key {
                     changes.push(KvMutation {
                         key: container_k,
                         condition: KvCondition::Any,
                         value: None,
                     });
                 }
-                self.microstore_router.unpin_dataset(ds)?;
+                #[cfg(test)]
+                tests::take_finalize_failure(ds)?;
                 if colocated_on_catalog_shard {
                     self.commit_retire_with_raw_deletes(changes, &[&quota_key])?;
                 } else {
                     self.commit_retire(changes)?;
                 }
+            }
+            RetirePhase::ReleaseRoute => {
+                self.microstore_router.unpin_dataset(ds)?;
+                self.commit_retire(vec![KvMutation {
+                    key: key.clone(),
+                    condition: KvCondition::Any,
+                    value: None,
+                }])?;
                 return Ok((true, Some(ds)));
             }
         }
@@ -244,6 +273,26 @@ mod tests {
         containers::{Create, Directory, Kind, UploadActivity},
         files::FileKind,
     };
+
+    static FINALIZE_FAILURES: parking_lot::Mutex<Vec<DatasetId>> =
+        parking_lot::Mutex::new(Vec::new());
+
+    pub(super) fn arm_finalize_failure(dataset: DatasetId) {
+        FINALIZE_FAILURES.lock().push(dataset);
+    }
+
+    pub(super) fn take_finalize_failure(dataset: DatasetId) -> Result<()> {
+        let mut armed = FINALIZE_FAILURES.lock();
+        match armed.iter().position(|armed| *armed == dataset) {
+            Some(index) => {
+                armed.remove(index);
+                Err(Error::Io(std::io::Error::other(
+                    "injected retirement finalize commit failure",
+                )))
+            }
+            None => Ok(()),
+        }
+    }
 
     struct NoUploads;
     impl UploadActivity for NoUploads {

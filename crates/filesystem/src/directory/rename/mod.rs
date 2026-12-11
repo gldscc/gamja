@@ -207,6 +207,7 @@ fn replace_existing_target(
         return Ok(ReplaceTargetOutcome::SameInode);
     }
     let mut other_node = node_in(tx, other)?;
+    let mut retired_bytes = 0u64;
     if (other_node.attrs.kind == FileKind::Directory) != (node.attrs.kind == FileKind::Directory) {
         return Err(if other_node.attrs.kind == FileKind::Directory {
             Error::IsDirectory
@@ -220,6 +221,7 @@ fn replace_existing_target(
         }
         if spec.trees {
             ensure_source_not_under_target(tx, spec.source_parent, other)?;
+            retired_bytes = crate::trees::retire_visible_tree_in(tx, other)?;
             crate::trees::retire_in(tx, other)?;
         }
         other_node.attrs.nlink = 0;
@@ -238,7 +240,7 @@ fn replace_existing_target(
     let freed_bytes = if other_node.attrs.kind == FileKind::File && other_node.attrs.nlink == 0 {
         other_node.attrs.size
     } else {
-        0
+        retired_bytes
     };
     erase_entry(tx, spec.target_parent, spec.target, other_cookie)?;
     other_node.touch(false)?;

@@ -342,10 +342,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 edit.target.condition,
                 existing.as_ref().map(|(_, _, node)| node),
             )?;
+            let mut retired_bytes = 0u64;
             if let Some((id, cookie, mut old)) = existing {
                 if old.attrs.kind != FileKind::Directory {
                     return Err(Error::NotDirectory);
                 }
+                retired_bytes = retire_visible_tree_in(&tx, id)?;
                 old.attrs.nlink = 0;
                 save_node(&tx, &old)?;
                 erase_entry(&tx, to, target, cookie)?;
@@ -363,12 +365,17 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             if stage.is_none_or(|state| state & ABORTED != 0) {
                 return Err(Error::Stale);
             }
+            let published_bytes = staged_tree_bytes_in(&tx, root)?;
             clear_tree_owners_in(&tx, root)?;
             save_node(&tx, &node)?;
             add_entry(&tx, to, target, root)?;
             parent.attrs.nlink = parent.attrs.nlink.checked_add(1).ok_or(Error::Resource)?;
             parent.touch(true)?;
             save_node(&tx, &parent)?;
+            self.stage_dataset_bytes_delta(
+                &tx,
+                contracts::ops::signed_usage_delta(published_bytes, retired_bytes),
+            )?;
             tx.commit().map_err(uncertain)?;
             Ok(node.attrs)
         })

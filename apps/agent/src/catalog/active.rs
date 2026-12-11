@@ -91,6 +91,9 @@ pub enum RetirePhase {
     PurgeMetadata,
     PurgeFilesystem,
     Finalize,
+    /// Storage, quota counter, and container record are gone; release the durable route pin.
+    /// The pin outlives every keyed residual so a retry always resolves the original owner.
+    ReleaseRoute,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
