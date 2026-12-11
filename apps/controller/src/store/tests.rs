@@ -1553,3 +1553,110 @@ fn update_table_schema_compare_and_swap_replays_identically() {
     assert_eq!(reopened.get_table_by_id(tid).unwrap(), Some(expected));
     assert!(reopened.get_table_schema_publication(tid).is_none());
 }
+
+#[test]
+fn batched_schema_stage_then_delete_keeps_catalog_snapshot_in_raft_order() {
+    use contracts::table::{StreamSpecification, StreamViewType, TableSchemaUpdate};
+    let dir = tempdir().unwrap();
+    let group = ReplicaGroupId([9; 16]);
+    let replica = ReplicaId([1; 16]);
+    let store = ControllerStore::open(dir.path(), group, replica).unwrap();
+    let rg = ReplicaGroupId([0x21; 16]);
+    let agent = de::<AgentRecord>(&agent_json(1, "primary", Some(rg)));
+    apply(
+        &store,
+        &de::<Cmd>(&format!(
+            r#"{{"cmd":"upsert_agent","record":{}}}"#,
+            serde_json::to_string(&agent).unwrap()
+        )),
+    );
+
+    // Exercise both activation orderings: enable only stages the pending row;
+    // disable also changes the advertised table descriptor before fan-out.
+    for initially_enabled in [false, true] {
+        let tid = store.allocate_table_id().unwrap();
+        let name = format!("stage-delete-{tid}");
+        let mut schema = de::<TableSchema>(&schema_json(tid.get(), &name));
+        if initially_enabled {
+            schema.stream_specification = Some(StreamSpecification {
+                enabled: true,
+                view_type: Some(StreamViewType::NewImage),
+                label_ms: 1234,
+            });
+        }
+        let directory = PartitionDirectorySnapshot {
+            table_id: tid,
+            epoch: 1,
+            partitions: vec![contracts::table::PartitionRange {
+                id: store.allocate_partition_id(),
+                table_id: tid,
+                start_key: vec![],
+                end_key: None,
+                group_id: rg,
+                epoch: 1,
+            }],
+        };
+        apply(
+            &store,
+            &Cmd::CreateTable {
+                schema: Box::new(schema),
+                directory: Box::new(directory),
+                replica_groups: vec![],
+                audit: None,
+            },
+        );
+        assert!(store.get_table_by_id(tid).unwrap().is_some());
+        let batch = store
+            .stage_leader_batch(
+                AuthorityTerm(1),
+                &Cmd::Batch {
+                    commands: vec![
+                        Cmd::UpdateTableSchema {
+                            table_id: tid,
+                            expected_schema_version: 0,
+                            update: TableSchemaUpdate::SetStreamSpecification(
+                                StreamSpecification {
+                                    enabled: !initially_enabled,
+                                    view_type: (!initially_enabled)
+                                        .then_some(StreamViewType::NewImage),
+                                    label_ms: if initially_enabled { 0 } else { 1234 },
+                                },
+                            ),
+                        },
+                        Cmd::DeleteTable {
+                            table_name: name,
+                            audit: None,
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+        let outcome = store
+            .apply_committed_up_to(batch.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        match outcome {
+            super::commands::ApplyOutcome::Batch(items) => {
+                assert_eq!(items.len(), 2);
+                for item in items {
+                    item.into_result().unwrap();
+                }
+            }
+            other => panic!("expected a Raft batch outcome, got {other:?}"),
+        }
+        assert!(store.get_table_by_id(tid).unwrap().is_none());
+        assert!(store.get_partition_directory(tid).unwrap().is_none());
+        assert!(store.get_table_schema_publication(tid).is_none());
+        assert!(store.list_table_schema_publications().is_empty());
+        assert_parity(&store);
+    }
+
+    let live = store.snapshot.load_full();
+    drop(store);
+    let reopened = ControllerStore::open(dir.path(), group, replica).unwrap();
+    assert_eq!(*live, *reopened.snapshot.load_full());
+    assert!(reopened.list_table_schema_publications().is_empty());
+    assert_parity(&reopened);
+}

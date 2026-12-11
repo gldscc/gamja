@@ -648,6 +648,79 @@ fn first_write_pinning_covers_share_block_import_and_table_paths() -> Result<()>
 }
 
 #[test]
+fn delayed_schema_update_after_drop_leaves_no_schema_keys_or_route_pin() -> Result<()> {
+    use contracts::table::{
+        AttributeValue, PutItemReq, ReturnValues, StreamSpecification, StreamViewType,
+        TableSchemaUpdate,
+    };
+
+    let fx = TestFixture::open(4)?;
+    let router = fx.table_router();
+    let tid = TableId(503);
+    let schema = test_table_schema(tid.0, "delayed_publication");
+    let baseline_pins = fx.router.pinned_route_count();
+    router.sync_table_schema(&schema)?;
+    let mut pending = router.get_table_schema(tid)?;
+    pending.apply_schema_update(
+        0,
+        &TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::NewImage),
+            label_ms: 1,
+        }),
+    )?;
+    router.put_item(&PutItemReq {
+        table_id: tid,
+        item: BTreeMap::from([("pk".into(), AttributeValue::S("before-drop".into()))]),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    router.drop_table_schema(tid)?;
+
+    // The stale publication was already in flight when the lifecycle drop
+    // committed. Updating it must neither recreate a schema nor pin a shard.
+    assert!(matches!(
+        router.sync_table_schema(&pending),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(router.get_table_schema(tid), Err(Error::NotFound)));
+    assert!(router.list_tables()?.is_empty());
+    assert_eq!(fx.router.pinned_route_count(), baseline_pins);
+    let prefix = ::table::keys::table_prefix(tid)?;
+    for shard in fx.router.healthy_shards() {
+        assert!(
+            shard
+                .snapshot()?
+                .scan_prefix(&prefix, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
+
+    // Reusing the ID in a fixture cannot make an old incarnation update valid.
+    let mut replacement = schema;
+    replacement.incarnation = contracts::table::allocate_table_incarnation();
+    router.sync_table_schema(&replacement)?;
+    assert!(matches!(
+        router.sync_table_schema(&pending),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(router.get_table_schema(tid)?, replacement);
+    router.drop_table_schema(tid)?;
+    assert_eq!(fx.router.pinned_route_count(), baseline_pins);
+    for shard in fx.router.healthy_shards() {
+        assert!(
+            shard
+                .snapshot()?
+                .scan_prefix(&prefix, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn retryable_unpin_for_retire_table_drop_and_projection_races() -> Result<()> {
     let fx = TestFixture::open(2)?;
     let cat = fx.open_catalog()?;

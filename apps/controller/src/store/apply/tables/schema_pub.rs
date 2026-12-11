@@ -90,17 +90,28 @@ pub(super) fn apply_update_table_schema(
     }
     drop(split_tbl);
 
+    let mut pub_tbl = tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?;
+    let pending = TABLE_SCHEMA_PUBLICATIONS_TABLE.get_from(&pub_tbl, key.as_slice())?;
+
+    // A disable is advertised before fan-out. Retries of that already-advertised
+    // revision must still drive its durable pending publication to completion.
+    let compare_version = if pending.as_ref().is_some_and(|p| p.target_schema == schema)
+        && expected_schema_version.checked_add(1) == Some(schema.schema_version)
+    {
+        schema.schema_version
+    } else {
+        expected_schema_version
+    };
     let mut candidate = schema.clone();
     let changed = candidate
-        .apply_schema_update(expected_schema_version, update)
+        .apply_schema_update(compare_version, update)
         .map_err(|err| match err {
             model::Error::Conflict(message) => ApplyRejection::conflict(message.to_string()),
             other => ApplyRejection::invalid(other),
         })?;
 
-    let mut pub_tbl = tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?;
-    if let Some(existing) = TABLE_SCHEMA_PUBLICATIONS_TABLE.get_from(&pub_tbl, key.as_slice())? {
-        if changed && same_pending_schema_target(&existing.target_schema, &candidate) {
+    if let Some(existing) = pending {
+        if same_pending_schema_target(&existing.target_schema, &candidate) {
             return Ok((
                 ApplyOutcome::Ok {
                     revision: meta.revision,
@@ -126,6 +137,16 @@ pub(super) fn apply_update_table_schema(
         ));
     }
 
+    // Publication order is directional: all primaries must emit before enabling
+    // the advertised stream, but the catalog must stop advertising it before
+    // ANY primary is permitted to stop emitting. Both orders use the same
+    // durable pending record to resume fan-out after partial failure or restart.
+    let mut upsert_tables = Vec::new();
+    if schema.stream_enabled() && !candidate.stream_enabled() {
+        let mut tbl = tx.open_table(TABLE_CATALOG_TABLE.def())?;
+        TABLE_CATALOG_TABLE.put_into(&mut tbl, candidate.name.as_bytes(), &candidate)?;
+        upsert_tables.push(candidate.clone());
+    }
     let pub_rec = TableSchemaPublication {
         table_id,
         target_schema: candidate,
@@ -137,7 +158,8 @@ pub(super) fn apply_update_table_schema(
     meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     let delta = SnapshotDelta {
         catalog: CatalogSnapshotDelta {
-            upsert_schema_publications: vec![pub_rec],
+            upsert_tables,
+            schema_publications: [(table_id, Some(pub_rec))].into(),
             ..CatalogSnapshotDelta::default()
         },
         ..SnapshotDelta::default()
@@ -236,7 +258,7 @@ pub(super) fn apply_complete_table_schema_publication(
     let delta = SnapshotDelta {
         catalog: CatalogSnapshotDelta {
             upsert_tables: vec![pub_rec.target_schema],
-            delete_schema_publications: vec![table_id],
+            schema_publications: [(table_id, None)].into(),
             ..CatalogSnapshotDelta::default()
         },
         ..SnapshotDelta::default()

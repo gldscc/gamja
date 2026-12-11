@@ -82,6 +82,13 @@ impl TableSplitPort for TableRuntime {
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
         self.runtime.require_healthy()?;
+        // Only the initial catalog revision may install a schema. Publications
+        // are strictly update-only, even when a delayed RPC arrives after drop.
+        if schema.schema_version != 0 {
+            return self
+                .timed_write(|| self.engine.sync_table_schema_revision(schema))
+                .map(|_| ());
+        }
         match self.engine.get_table_schema(schema.id) {
             Ok(_) => {
                 return self

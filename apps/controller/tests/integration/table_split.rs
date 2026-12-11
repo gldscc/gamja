@@ -50,6 +50,7 @@ struct TblState {
     fail_sync_schema_tables: BTreeSet<TableId>,
     on_find_median: Option<Box<dyn FnMut() + Send>>,
     on_export: Option<Box<dyn FnMut() + Send>>,
+    on_sync_schema: Option<Box<dyn FnOnce() + Send>>,
     epoch: u64,
     owner_token: u64,
     retired_op_watermark: u64,
@@ -129,13 +130,19 @@ impl TableSplitPort for MockTableAgent {
             .collect();
         Ok((sorted.len() >= 2).then(|| sorted[sorted.len() / 2].clone()))
     }
-    fn export_range_snapshot(&self, _: TableId, _: &[u8], _: Option<&[u8]>) -> Result<Vec<u8>> {
-        self.0.lock().export_calls += 1;
-        Ok(b"MOCKSNAP".to_vec())
+    fn export_range_snapshot(
+        &self,
+        table_id: TableId,
+        _: &[u8],
+        _: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
+        let mut g = self.0.lock();
+        g.export_calls += 1;
+        encode_table_schema(g.schemas.get(&table_id).ok_or(Error::NotFound)?)
     }
     fn export_range_snapshot_page(
         &self,
-        _: TableId,
+        table_id: TableId,
         _: &[u8],
         _: Option<&[u8]>,
         after: Option<&[u8]>,
@@ -149,19 +156,17 @@ impl TableSplitPort for MockTableAgent {
         if let Some(ref mut cb) = hook {
             cb();
         }
-        if after.is_none() {
-            Ok((b"MOCKSNAP-1".to_vec(), Some(b"cursor-1".to_vec())))
-        } else {
-            Ok((b"MOCKSNAP-2".to_vec(), None))
-        }
+        let g = self.0.lock();
+        let snapshot = encode_table_schema(g.schemas.get(&table_id).ok_or(Error::NotFound)?)?;
+        Ok((snapshot, after.is_none().then(|| b"cursor-1".to_vec())))
     }
-    fn import_range_snapshot(&self, _: &[u8], op_id: u64) -> Result<usize> {
+    fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
+        let schema = decode_table_schema(bytes)?;
         let mut g = self.0.lock();
         if op_id > 0 {
-            let tid = g.synced.last().copied();
-            let (owner_token, retired_op_watermark, current_range) = tid
-                .and_then(|id| g.table_fences.get(&id).cloned())
-                .unwrap_or((
+            let tid = schema.id;
+            let (owner_token, retired_op_watermark, current_range) =
+                g.table_fences.get(&tid).cloned().unwrap_or((
                     g.owner_token,
                     g.retired_op_watermark,
                     g.current_range.clone(),
@@ -182,11 +187,10 @@ impl TableSplitPort for MockTableAgent {
             };
             g.owner_token = op_id;
             g.retired_op_watermark = next_retired;
-            if let Some(id) = tid {
-                g.table_fences
-                    .insert(id, (op_id, next_retired, current_range));
-            }
+            g.table_fences
+                .insert(tid, (op_id, next_retired, current_range));
         }
+        g.schemas.insert(schema.id, schema);
         g.imported += 1;
         Ok(2)
     }
@@ -331,18 +335,29 @@ impl TableSplitPort for MockTableAgent {
         })
     }
     fn sync_table_schema(&self, s: &TableSchema) -> Result<()> {
+        let hook = self.0.lock().on_sync_schema.take();
+        if let Some(cb) = hook {
+            cb();
+        }
         let mut g = self.0.lock();
         if g.fail_sync_schema_tables.contains(&s.id) {
             return Err(Error::Io(std::io::Error::other(
                 "simulated primary schema sync failure",
             )));
         }
+        if s.schema_version != 0 && !g.schemas.contains_key(&s.id) {
+            return Err(Error::NotFound);
+        }
         g.synced.push(s.id);
         g.schemas.insert(s.id, s.clone());
         Ok(())
     }
     fn drop_table_schema(&self, id: TableId) -> Result<()> {
-        self.0.lock().dropped.push(id);
+        let mut g = self.0.lock();
+        g.dropped.push(id);
+        g.schemas.remove(&id);
+        g.cdc_emitted.retain(|(tid, _)| *tid != id);
+        g.table_fences.remove(&id);
         Ok(())
     }
 }
@@ -697,8 +712,8 @@ fn split_outcome_unknown_reconcile_prevents_split_brain_and_permanent_fence() ->
     src_a.seal_split_range(
         &SplitSealReq::conditional(t613, vec![], Some(b"m".to_vec()), 0, 701).with_op_id(701),
     )?;
-    dst_a.0.lock().synced.push(t613);
-    dst_a.import_range_snapshot(b"MOCKSNAP", 701)?;
+    let snapshot = encode_table_schema(&node.store().get_table_by_id(t613)?.unwrap())?;
+    dst_a.import_range_snapshot(&snapshot, 701)?;
     src_a.0.lock().purge_pages_remaining = 2; // 3 total purge pages required!
 
     let flipped_dir = PartitionDirectorySnapshot {
@@ -985,8 +1000,8 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
     src_agent.seal_split_range(
         &SplitSealReq::conditional(t616, vec![], Some(b"m".to_vec()), 0, 801).with_op_id(801),
     )?;
-    dst_agent.0.lock().synced.push(t616);
-    dst_agent.import_range_snapshot(b"MOCKSNAP", 801)?;
+    let snapshot = encode_table_schema(&node.store().get_table_by_id(t616)?.unwrap())?;
+    dst_agent.import_range_snapshot(&snapshot, 801)?;
     let dir2 = PartitionDirectorySnapshot {
         table_id: t616,
         epoch: 2,
@@ -1050,7 +1065,7 @@ fn paused_old_reconciliation_cannot_clobber_subsequent_split_on_old_target() -> 
     );
     // 2. Delayed snapshot import for op 801 on `dst_agent` MUST fail closed.
     assert!(matches!(
-        dst_agent.import_range_snapshot(b"MOCKSNAP", 801),
+        dst_agent.import_range_snapshot(&snapshot, 801),
         Err(Error::Conflict(_))
     ));
     // 3. Once `src_agent` starts a newer split op 803, delayed purge for op 801 MUST fail closed.
@@ -1178,8 +1193,8 @@ fn reconcile_sweep_completes_independent_table_when_earlier_table_fails() -> Res
     m2.seal_split_range(
         &SplitSealReq::conditional(tid_b, vec![], Some(b"m".to_vec()), 0, 902).with_op_id(902),
     )?;
-    m3.0.lock().synced.push(tid_b);
-    m3.import_range_snapshot(b"MOCKSNAP", 902)?;
+    let snapshot = encode_table_schema(&node.store().get_table_by_id(tid_b)?.unwrap())?;
+    m3.import_range_snapshot(&snapshot, 902)?;
     let flipped_dir_b = PartitionDirectorySnapshot {
         table_id: tid_b,
         epoch: 2,
@@ -1341,8 +1356,8 @@ fn reconcile_sweep_table_scoped_seal_failure_completes_sibling_table_on_same_age
     m1.seal_split_range(
         &SplitSealReq::conditional(tid_b, vec![], Some(b"m".to_vec()), 0, 912).with_op_id(912),
     )?;
-    m2.0.lock().synced.push(tid_b);
-    m2.import_range_snapshot(b"MOCKSNAP", 912)?;
+    let snapshot = encode_table_schema(&node.store().get_table_by_id(tid_b)?.unwrap())?;
+    m2.import_range_snapshot(&snapshot, 912)?;
     node.consensus()
         .propose(ControllerCommand::BeginTableSplit {
             op: Box::new(op_b.clone()),
@@ -1558,9 +1573,10 @@ fn schema_publication_recovers_across_partial_fanout_and_controller_restart() ->
         vec![(tid, "p2-after-partial".to_owned())]
     );
 
-    // Part B: Controller restart right after Raft commit of UpdateTableSchema before fan-out.
-    // First disable streams cleanly (v1 -> v2) so we can test re-enabling (v2 -> v3) across crash.
-    let disabled = admin.update_table_schema(&UpdateTableSchemaRequest {
+    // Part B: Partial disable must withdraw the advertised stream before either
+    // primary stops emitting. The still-enabled primary may emit extra records
+    // until autonomous recovery, but no advertised stream can lose a record.
+    let disable_req = UpdateTableSchemaRequest {
         table_id: tid,
         expected_schema_version: 1,
         update: TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
@@ -1568,9 +1584,72 @@ fn schema_publication_recovers_across_partial_fanout_and_controller_restart() ->
             view_type: None,
             label_ms: 0,
         }),
+    };
+    let first_group = node
+        .store()
+        .find_replica_group(split.directory.partitions[0].group_id)?
+        .unwrap();
+    let (first, second) = if first_group.leader_replica == r1 {
+        (&m1, &m2)
+    } else {
+        (&m2, &m1)
+    };
+    first.0.lock().cdc_emitted.clear();
+    second.0.lock().cdc_emitted.clear();
+    put_pk(first, "first-before-disable")?;
+    put_pk(second, "second-before-disable")?;
+    second.0.lock().fail_sync_schema_tables.insert(tid);
+    assert!(admin.update_table_schema(&disable_req).is_err());
+    let disabled = admin.describe_table(&DescribeTableRequest {
+        table_id: Some(tid),
+        table_name: None,
     })?;
     assert_eq!(disabled.schema.schema_version, 2);
     assert!(!disabled.schema.stream_enabled());
+    assert_eq!(
+        node.store()
+            .get_table_schema_publication(tid)
+            .unwrap()
+            .target_schema,
+        disabled.schema
+    );
+    assert_eq!(first.0.lock().schemas.get(&tid).unwrap().schema_version, 2);
+    assert_eq!(second.0.lock().schemas.get(&tid).unwrap().schema_version, 1);
+
+    put_pk(first, "first-during-disable")?;
+    put_pk(second, "second-during-disable")?;
+    assert_eq!(
+        first.0.lock().cdc_emitted,
+        vec![(tid, "first-before-disable".into())]
+    );
+    assert_eq!(
+        second.0.lock().cdc_emitted,
+        vec![
+            (tid, "second-before-disable".into()),
+            (tid, "second-during-disable".into())
+        ]
+    );
+
+    second.0.lock().fail_sync_schema_tables.remove(&tid);
+    gamja_controller::failover::reconcile_once(node.consensus())?;
+    assert!(node.store().get_table_schema_publication(tid).is_none());
+    assert_eq!(first.0.lock().schemas.get(&tid).unwrap().schema_version, 2);
+    assert_eq!(second.0.lock().schemas.get(&tid).unwrap().schema_version, 2);
+    put_pk(first, "first-after-disable")?;
+    put_pk(second, "second-after-disable")?;
+    assert_eq!(
+        first.0.lock().cdc_emitted,
+        vec![(tid, "first-before-disable".into())]
+    );
+    assert_eq!(
+        second.0.lock().cdc_emitted,
+        vec![
+            (tid, "second-before-disable".into()),
+            (tid, "second-during-disable".into())
+        ]
+    );
+
+    // Part C: Controller restart right after Raft commit of UpdateTableSchema before fan-out.
     m1.0.lock().cdc_emitted.clear();
     m2.0.lock().cdc_emitted.clear();
 
@@ -1636,6 +1715,64 @@ fn schema_publication_recovers_across_partial_fanout_and_controller_restart() ->
 
     let _ = (srv1.shutdown(), srv2.shutdown());
     node2.shutdown()
+}
+
+#[test]
+fn delayed_schema_publication_cannot_recreate_deleted_table() -> Result<()> {
+    use transport::control::UpdateTableSchemaRequest;
+
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_manual_reconcile_cluster(dir.path(), "schema-pub-delete")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg)?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let (agent, srv) = spawn_table_agent(&admin, &seeds, "agent-1", replica_id(1))?;
+    reserve_id_floor(&node, 703)?;
+    let created = admin.create_table(&CreateTableRequest {
+        spec: sample_spec("publication_delete"),
+        initial_partitions: 1,
+    })?;
+    let tid = created.schema.id;
+    let deleting_admin = mk_admin(seeds, &init)?;
+    let delete_result = Arc::new(Mutex::new(None));
+    let observed_delete = Arc::clone(&delete_result);
+    agent.0.lock().on_sync_schema = Some(Box::new(move || {
+        *observed_delete.lock() = Some(deleting_admin.delete_table(&DeleteTableRequest {
+            table_id: Some(tid),
+            table_name: None,
+        }));
+    }));
+
+    // Pause the already-sent publication RPC before the agent applies it,
+    // commit DeleteTable and drop its local schema, then resume that stale RPC.
+    let result = admin.update_table_schema(&UpdateTableSchemaRequest {
+        table_id: tid,
+        expected_schema_version: 0,
+        update: TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::NewImage),
+            label_ms: 1_700_000_003_000,
+        }),
+    });
+    assert!(
+        delete_result
+            .lock()
+            .take()
+            .expect("delete hook ran")?
+            .deleted
+    );
+    assert!(matches!(result, Err(Error::NotFound)));
+    assert!(node.store().get_table_by_id(tid)?.is_none());
+    assert!(node.store().get_table_schema_publication(tid).is_none());
+    gamja_controller::failover::reconcile_once(node.consensus())?;
+    let state = agent.0.lock();
+    assert_eq!(state.dropped, vec![tid]);
+    assert!(!state.schemas.contains_key(&tid));
+    assert!(!state.table_fences.contains_key(&tid));
+    assert!(state.cdc_emitted.iter().all(|(id, _)| *id != tid));
+    drop(state);
+    srv.shutdown()?;
+    node.shutdown()
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Bounded time-only CDC reclamation, fenced by the mandatory GSI cursor.
 
-use super::{GsiApplier, INVALID_GSI_ACK};
+use super::{GsiApplier, INVALID_CDC_SEQ, INVALID_GSI_ACK};
 use crate::{
     engine::{
         WriteContext, WriteOpKind,
@@ -33,8 +33,8 @@ impl GsiApplier<'_> {
     }
 
     /// Bounded CDC retention pass that handles nonmonotonic record timestamps across clock
-    /// regressions by advancing a per-table scan cursor with wrap-around instead of terminating
-    /// at the first unexpired sequence.
+    /// regressions by scanning a fixed sequence horizon per sweep. New inserts cannot extend the
+    /// sweep indefinitely or prevent expired records behind the cursor from being revisited.
     pub fn reclaim_expired_cdc_step(
         &self,
         table_id: TableId,
@@ -46,18 +46,30 @@ impl GsiApplier<'_> {
         let schema = self.engine.get_table_schema(table_id)?;
         let incarnation_fp = schema.incarnation_fingerprint();
         let snap = self.engine.store.snapshot()?;
-        let upper = if has_async_gsi(&schema) {
-            read_u64_meta_snap(&snap, table_id, GSI_CURSOR_META, INVALID_GSI_ACK)?
+        let high = read_u64_meta_snap(&snap, table_id, b"cdc_seq", INVALID_CDC_SEQ)?;
+        let eligible_upper = if has_async_gsi(&schema) {
+            high.min(read_u64_meta_snap(
+                &snap,
+                table_id,
+                GSI_CURSOR_META,
+                INVALID_GSI_ACK,
+            )?)
         } else {
-            u64::MAX
+            high
         };
-        if upper == 0 {
+        if eligible_upper == 0 {
             self.engine.clear_cdc_reclaim_cursor(table_id);
             return Ok(CdcReclaimStep::default());
         }
         let now = (self.engine.now_ms)();
         let retention = self.engine.cdc_retention_ms;
         let prefix = keys::cdc_prefix(table_id)?;
+        // Capture only once per logical sweep, even as the CDC tail or GSI cursor advances.
+        let (after, upper) = self
+            .engine
+            .cdc_reclaim_cursor(table_id, incarnation_fp)
+            .filter(|&(after, upper)| after < upper && upper <= eligible_upper)
+            .unwrap_or((0, eligible_upper));
         let end = match upper.checked_add(1) {
             Some(seq) => Some(keys::cdc_key(table_id, seq)?),
             None => keys::prefix_end(&prefix),
@@ -71,63 +83,48 @@ impl GsiApplier<'_> {
         let scan_budget = limit
             .saturating_mul(4)
             .clamp(64, contracts::table::MAX_CDC_POLL_LIMIT * 4);
-        let saved_after = self
-            .engine
-            .cdc_reclaim_cursor(table_id, incarnation_fp)
-            .filter(|&seq| seq < upper);
-        let start = match saved_after {
-            Some(seq) => keys::cdc_key(table_id, seq.saturating_add(1))?,
-            None => prefix.clone(),
-        };
+        let start = keys::cdc_key(table_id, after + 1)?;
 
         let mut candidates = Vec::new();
         let mut scanned = 0usize;
         let mut last_seen_seq = None;
-        let mut scan_segment = |seg_start: &[u8], seg_end: Option<&[u8]>| -> Result<bool> {
-            let mut hit_budget = false;
-            scan_snapshot_range(&snap, seg_start, seg_end, None, true, |k, v| {
-                let record = decode_cdc_from_snapshot_with_limit(
-                    &snap,
-                    self.engine.slab_port().as_ref(),
-                    v,
-                    schema.max_item_bytes(),
-                )?;
-                let sequence_bytes = k
-                    .strip_prefix(prefix.as_slice())
-                    .filter(|suffix| suffix.len() == 8)
-                    .ok_or_else(|| Error::corruption("invalid CDC sequence key"))?;
-                if record.table_id != table_id
-                    || record.sequence != model::binary::read_u64_be(sequence_bytes)?
-                {
-                    return Err(Error::corruption("CDC record does not match its key"));
-                }
-                scanned += 1;
-                last_seen_seq = Some(record.sequence);
-                if is_cdc_stream_expired(record.timestamp_ms, now, retention) {
-                    candidates.push((record.sequence, k.to_vec()));
-                }
-                if candidates.len() >= limit || scanned >= scan_budget {
-                    hit_budget = true;
-                    return Ok(false);
-                }
-                Ok(true)
-            })?;
-            Ok(!hit_budget)
-        };
-
-        let phase1_exhausted = scan_segment(&start, end.as_deref())?;
-        let completed_full_pass = if phase1_exhausted && saved_after.is_some() {
-            scan_segment(&prefix, Some(start.as_slice()))?
-        } else {
-            phase1_exhausted
-        };
+        let mut hit_budget = false;
+        scan_snapshot_range(&snap, &start, end.as_deref(), None, true, |k, v| {
+            let record = decode_cdc_from_snapshot_with_limit(
+                &snap,
+                self.engine.slab_port().as_ref(),
+                v,
+                schema.max_item_bytes(),
+            )?;
+            let sequence_bytes = k
+                .strip_prefix(prefix.as_slice())
+                .filter(|suffix| suffix.len() == 8)
+                .ok_or_else(|| Error::corruption("invalid CDC sequence key"))?;
+            if record.table_id != table_id
+                || record.sequence != model::binary::read_u64_be(sequence_bytes)?
+            {
+                return Err(Error::corruption("CDC record does not match its key"));
+            }
+            scanned += 1;
+            last_seen_seq = Some(record.sequence);
+            if is_cdc_stream_expired(record.timestamp_ms, now, retention) {
+                candidates.push((record.sequence, k.to_vec()));
+            }
+            if candidates.len() >= limit || scanned >= scan_budget {
+                hit_budget = true;
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        // A budget hit exactly at the horizon is also the end of the sweep.
+        let completed_full_pass = !hit_budget || last_seen_seq == Some(upper);
         drop(snap);
 
         if completed_full_pass {
             self.engine.clear_cdc_reclaim_cursor(table_id);
         } else if let Some(seq) = last_seen_seq {
             self.engine
-                .set_cdc_reclaim_cursor(table_id, incarnation_fp, seq);
+                .set_cdc_reclaim_cursor(table_id, incarnation_fp, seq, upper);
         }
 
         if candidates.is_empty() {

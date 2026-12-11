@@ -170,7 +170,7 @@ pub(super) fn apply_delete_table(
             delete_tables: vec![(schema.id, schema.name)],
             delete_directories: vec![schema.id],
             delete_split_ops: vec![schema.id],
-            delete_schema_publications: vec![schema.id],
+            schema_publications: [(schema.id, None)].into(),
             ..CatalogSnapshotDelta::default()
         },
         ..SnapshotDelta::default()

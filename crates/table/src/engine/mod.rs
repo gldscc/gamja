@@ -77,7 +77,7 @@ pub struct TableEngine {
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) tx_lock_ttl_ms: u64,
     pub(crate) cdc_retention_ms: u64,
-    pub(crate) cdc_reclaim_cursors: Arc<model::cache::ShardedCache<TableId, (u64, u64)>>,
+    pub(crate) cdc_reclaim_cursors: Arc<model::cache::ShardedCache<TableId, (u64, u64, u64)>>,
     pub(crate) write_coordinator: Arc<write_tx::combiner::TableWriteCoordinator>,
     ops: Arc<CowMap<TableId, Arc<AtomicTableOps>>>,
     ensure_lock: Arc<Mutex<()>>,
@@ -261,16 +261,26 @@ impl TableEngine {
         self.vector_registry.vec_delta_tracker(table_id, vidx_id)
     }
 
-    pub(crate) fn cdc_reclaim_cursor(&self, table_id: TableId, incarnation_fp: u64) -> Option<u64> {
+    pub(crate) fn cdc_reclaim_cursor(
+        &self,
+        table_id: TableId,
+        incarnation_fp: u64,
+    ) -> Option<(u64, u64)> {
         self.cdc_reclaim_cursors
             .get(&table_id)
-            .filter(|(fp, _)| *fp == incarnation_fp)
-            .map(|(_, seq)| seq)
+            .filter(|(fp, _, _)| *fp == incarnation_fp)
+            .map(|(_, after, upper)| (after, upper))
     }
 
-    pub(crate) fn set_cdc_reclaim_cursor(&self, table_id: TableId, incarnation_fp: u64, seq: u64) {
+    pub(crate) fn set_cdc_reclaim_cursor(
+        &self,
+        table_id: TableId,
+        incarnation_fp: u64,
+        after: u64,
+        upper: u64,
+    ) {
         self.cdc_reclaim_cursors
-            .insert(table_id, (incarnation_fp, seq));
+            .insert(table_id, (incarnation_fp, after, upper));
     }
 
     pub(crate) fn clear_cdc_reclaim_cursor(&self, table_id: TableId) {

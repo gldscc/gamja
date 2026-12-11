@@ -462,11 +462,22 @@ impl TableSplitPort for MicroStoreTableRouter {
 
     fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
         let schema = peek_split_snapshot_schema(bytes)?;
-        let res = self
-            .engine_for_table(schema.id)?
-            .import_range_snapshot(bytes, op_id)?;
-        self.name_index.insert(schema.name, schema.id);
-        Ok(res)
+        // A split snapshot carries the fenced source schema and owns target
+        // installation, including when that schema is no longer revision zero.
+        let _ddl = self.ddl_lock.lock();
+        let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
+        let eng = self.resolve_shard_engine(&shard)?;
+        let res = eng.import_range_snapshot(bytes, op_id);
+        match eng.get_table_schema(schema.id) {
+            Ok(installed) => {
+                self.name_index.insert(installed.name, installed.id);
+            }
+            Err(Error::NotFound) => {
+                self.router.unpin_key(&schema.id.0.to_be_bytes())?;
+            }
+            Err(_) => {} // Preserve a possibly committed pin when health is uncertain.
+        }
+        res
     }
 
     fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
@@ -484,9 +495,14 @@ impl TableSplitPort for MicroStoreTableRouter {
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
         let _ddl = self.ddl_lock.lock();
-        let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
-        self.resolve_shard_engine(&shard)?
-            .sync_table_schema(schema)?;
+        // Revision publication must never allocate a pin for a dropped table.
+        let eng = if schema.schema_version == 0 {
+            let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
+            self.resolve_shard_engine(&shard)?
+        } else {
+            self.engine_for_table(schema.id)?
+        };
+        eng.sync_table_schema(schema)?;
         self.name_index.insert(schema.name.clone(), schema.id);
         Ok(())
     }

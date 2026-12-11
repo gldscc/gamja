@@ -705,7 +705,7 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
         Arc::clone(&dst2_spy) as Arc<dyn SlabPort>,
     );
     // Create table + fence first, then inject commit failure for the row import tx!
-    dst2.create_table(&schema)?;
+    dst2.create_table(src.get_table_schema(tid)?.as_ref())?;
     let table_prefix = keys::table_prefix(tid)?;
     let keys_before = count_prefix(&dst2.store().snapshot()?, &table_prefix)?;
     fail_bridge.fail_commits.store(true, Ordering::SeqCst);
@@ -917,6 +917,84 @@ fn wave16b_reclaim_cursor_advances_across_large_live_prefix_with_bounded_scan() 
         80
     );
     assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 80);
+    Ok(())
+}
+
+#[test]
+fn wave16b_reclaim_fixed_sweeps_revisit_expired_head_under_sustained_writes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_store(&dir.path().join("cdc-sustained.img"));
+    let shard_tx = open_cluster_block_transport(dir.path(), "slabs-sustained")?;
+    let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", 1, &shard_tx)?);
+    let base = 1_700_000_000_000u64;
+    let clock = Arc::new(AtomicU64::new(base));
+    let clock_ref = Arc::clone(&clock);
+    let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>)
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)))
+        .with_cdc_retention_ms(3000);
+    let tid = TableId(1608);
+    let mut schema = simple_schema(tid, "cdc-sustained", "pk", false);
+    schema.stream_specification = Some(contracts::table::StreamSpecification {
+        enabled: true,
+        view_type: Some(contracts::table::StreamViewType::NewImage),
+        label_ms: 1,
+    });
+    engine.create_table(&schema)?;
+    let applier = GsiApplier::new(&engine);
+    // Exactly one scan budget of fresh records per worker tick; the old cursor
+    // would scan only the latest 64 records forever, never revisit seq 1,
+    // and never trigger the catch-up burst.
+    for tick in 0..18u64 {
+        clock.store(base + tick * 1000, Ordering::Relaxed);
+        for n in 0..64 {
+            put(
+                &engine,
+                tid,
+                BTreeMap::from([
+                    ("pk".into(), AttributeValue::S("hot-row".into())),
+                    (
+                        "revision".into(),
+                        AttributeValue::N((tick * 64 + n).to_string()),
+                    ),
+                ]),
+            )?;
+        }
+        loop {
+            let step = applier.reclaim_expired_cdc_step(tid, 16)?;
+            if !step.has_more || step.deleted == 0 {
+                break;
+            }
+        }
+        if tick >= 3 {
+            assert!(store.snapshot()?.get(&keys::cdc_key(tid, 1)?)?.is_none());
+        }
+        if tick == 8 {
+            assert!(
+                store
+                    .snapshot()?
+                    .get(&keys::cdc_key(tid, 64 * 3)?)?
+                    .is_none()
+            );
+        }
+        // The tail is still growing; reclamation must keep storage bounded
+        // during the workload, not merely after producers have stopped.
+        let retained = count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?;
+        assert!(
+            retained <= 64 * 6,
+            "retained {retained} records at tick {tick}"
+        );
+        assert_eq!(
+            engine.table_metrics(tid)?.cdc_events_pending,
+            retained as u64
+        );
+    }
+
+    engine.delete_table(tid)?;
+    assert_eq!(
+        count_prefix(&store.snapshot()?, &keys::table_prefix(tid)?)?,
+        0
+    );
+    assert_eq!(spy.total_live_refs(), 0);
     Ok(())
 }
 

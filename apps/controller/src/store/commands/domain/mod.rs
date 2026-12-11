@@ -40,10 +40,12 @@ pub enum TableSplitPhase {
 
 /// Durable pending schema revision committed in Raft before primary fan-out activation.
 ///
-/// `UpdateTableSchema` stages `target_schema` here without mutating `table_catalog` so
-/// `DescribeTable` never reports a stream revision active while any partition primary still
-/// runs an older descriptor. Once every partition primary has applied `target_schema`,
-/// `CompleteTableSchemaPublication` atomically activates `target_schema` in `table_catalog`
+/// When enabling a stream, `UpdateTableSchema` stages `target_schema` here without mutating
+/// `table_catalog` so `DescribeTable` never reports a stream active while any partition primary
+/// still runs a disabled descriptor. Disablement instead publishes the disabled descriptor
+/// before fan-out, preventing any primary from dropping events while the stream is
+/// advertised as enabled. Once every primary applies `target_schema`,
+/// `CompleteTableSchemaPublication` activates the target (if not already active)
 /// and removes this record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableSchemaPublication {

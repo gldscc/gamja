@@ -77,6 +77,8 @@ pub fn full_schema(
     nlist: u16,
 ) -> TableSchema {
     let mut s = simple_schema(id, name, "pk", true);
+    // A full schema fixture can be installed on multiple replicas of the same table.
+    s.incarnation = contracts::table::allocate_table_incarnation();
     s.lsis = vec![
         LocalSecondaryIndex {
             name: "by-ts".into(),

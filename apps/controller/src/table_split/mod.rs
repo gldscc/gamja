@@ -291,12 +291,10 @@ pub(crate) fn execute_split_partition(
     })?;
     begin_outcome.into_result()?;
 
-    // 1. Warm copy: ensure source & targets match the fenced schema revision, then stream upper half.
+    // 1. Warm copy: ensure the source matches the fenced schema revision.
+    // The snapshot import itself installs or validates that revision on each target.
     let prepare_res = (|| -> std::result::Result<(), ProposeError> {
         source_client.sync_table_schema(&schema)?;
-        for client in &target_clients {
-            client.sync_table_schema(&schema)?;
-        }
         stream_range_snapshot(
             &source_client,
             &target_clients,

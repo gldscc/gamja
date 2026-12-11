@@ -93,6 +93,9 @@ pub struct TableSchema {
     pub incarnation: u64,
     #[serde(default)]
     pub stream_specification: Option<super::StreamSpecification>,
+    /// Zero is the initial installation revision. Positive revisions sent by
+    /// catalog schema synchronization may only update an existing incarnation;
+    /// split targets are installed from their fenced source snapshot instead.
     #[serde(default)]
     pub schema_version: u64,
 }
