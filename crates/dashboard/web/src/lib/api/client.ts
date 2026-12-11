@@ -8,6 +8,14 @@ export class ApiError extends Error {
   }
 }
 
+/** A local request deadline, not an HTTP status or intentional cancellation. */
+export class RequestTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`Request timed out after ${timeoutMs} ms`);
+    this.name = 'RequestTimeoutError';
+  }
+}
+
 export interface RequestOptions extends Omit<RequestInit, 'headers' | 'signal'> {
   timeoutMs?: number;
   responseType?: 'json' | 'text';
@@ -48,7 +56,10 @@ export async function request<T = unknown>(
     ...fetchOptions
   } = options;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(
+    () => controller.abort(new RequestTimeoutError(timeoutMs)),
+    timeoutMs,
+  );
   const abort = () => controller.abort(externalSignal?.reason);
   externalSignal?.addEventListener('abort', abort, { once: true });
   if (externalSignal?.aborted) abort();
@@ -71,6 +82,12 @@ export async function request<T = unknown>(
     if (response.status === 204) return null as T;
     if (responseType === 'text') return (await response.text()) as T;
     return (await response.json()) as T;
+  } catch (err) {
+    // Fetch (especially response body reads) can reject with a generic AbortError.
+    // The controller records the first abort reason, so deadlines stay failures
+    // even if an external cancellation arrives before this catch runs.
+    if (controller.signal.aborted) throw controller.signal.reason;
+    throw err;
   } finally {
     clearTimeout(timer);
     externalSignal?.removeEventListener('abort', abort);
@@ -173,7 +190,10 @@ export function classifyLoadError(err: unknown): LoadErrorKind {
     if (err.status >= 500) return 'server';
     return 'unknown';
   }
-  if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TypeError')) {
+  if (
+    err instanceof RequestTimeoutError ||
+    (err instanceof Error && (err.name === 'AbortError' || err.name === 'TypeError'))
+  ) {
     return 'network';
   }
   return 'unknown';
