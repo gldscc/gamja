@@ -23,6 +23,7 @@ struct ChunkBridge {
     attempts: AtomicUsize,
     fail_on: usize,
     disk_full: bool,
+    reserve_exhausted_on: AtomicUsize,
     fail_after_commit_on: AtomicUsize,
 }
 
@@ -31,6 +32,9 @@ impl KvDurabilityPort for ChunkBridge {
         let attempt = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
         if self.disk_full {
             return Err(Error::resource_exhausted("disk full"));
+        }
+        if attempt == self.reserve_exhausted_on.load(Ordering::Relaxed) {
+            return Err(Error::segment_reserve_exhausted());
         }
         if attempt == self.fail_on {
             return Err(Error::backend_message(
@@ -378,7 +382,9 @@ fn single_item_overflow_is_validation_in_both_write_apis() -> Result<()> {
     Ok(())
 }
 
-fn page_budget_store() -> Result<(tempfile::TempDir, Arc<Store>)> {
+fn page_budget_store_with_op_limit(
+    max_write_operations: usize,
+) -> Result<(tempfile::TempDir, Arc<Store>)> {
     let (dir, engine, _) = setup(512, 0, false, 0)?;
     engine.batch_write(&batch(inline_payload_ops(1, "a")))?;
     create_branch_meta(&engine.store, "pinned", None, "batch-limit", None, 0);
@@ -387,10 +393,15 @@ fn page_budget_store() -> Result<(tempfile::TempDir, Arc<Store>)> {
         Group::open(&[dir.path().join("batch.img")])?,
         Limits {
             max_write_bytes: 8 << 10,
+            max_write_operations,
             ..Limits::default()
         },
     )?;
     Ok((dir, Arc::new(store)))
+}
+
+fn page_budget_store() -> Result<(tempfile::TempDir, Arc<Store>)> {
+    page_budget_store_with_op_limit(Limits::default().max_write_operations)
 }
 
 fn raw_row(store: &Store, index: usize) -> Result<Option<volume::Value>> {
@@ -442,11 +453,13 @@ fn page_budget_rejects_item_and_commits_batch_neighbors() -> Result<()> {
     let engine = TableEngine::new_for_test(Arc::clone(&store));
     let base = store.generation()?;
     let old = raw_row(&store, 0)?.expect("seeded row");
+    let oversized = inline_payload_ops(1, "b").remove(0);
     let mut ops = put_ops(3);
     ops[0] = ops[1].clone();
-    ops[1] = inline_payload_ops(1, "b").remove(0);
+    ops[1] = oversized.clone();
 
-    assert_page_validation(engine.batch_write(&batch(ops)), Some("row-00"));
+    let resp = engine.batch_write(&batch(ops))?;
+    assert_eq!(resp.unprocessed, batch(vec![oversized]).tables);
     assert_eq!(store.generation()?, base + 2);
     assert_eq!(raw_row(&store, 0)?.as_deref(), Some(old.as_ref()));
     assert!(raw_row(&store, 1)?.is_some());
@@ -459,6 +472,15 @@ fn page_budget_rejects_item_and_commits_batch_neighbors() -> Result<()> {
         2
     );
 
+    assert_page_validation(
+        engine.batch_write(&BatchWriteReq {
+            tables: resp.unprocessed,
+        }),
+        Some("row-00"),
+    );
+    assert_eq!(store.generation()?, base + 2);
+    assert_eq!(raw_row(&store, 0)?.as_deref(), Some(old.as_ref()));
+
     drop(engine);
     drop(store);
     let reopened = Store::new(
@@ -469,6 +491,116 @@ fn page_budget_rejects_item_and_commits_batch_neighbors() -> Result<()> {
     assert_eq!(raw_row(&reopened, 0)?.as_deref(), Some(old.as_ref()));
     assert!(raw_row(&reopened, 1)?.is_some());
     assert!(raw_row(&reopened, 2)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn page_budget_singleton_neighbor_commit_and_post_commit_failure_converges_on_retry() -> Result<()>
+{
+    let (dir, store) = page_budget_store_with_op_limit(8)?;
+    let bridge = Arc::new(ChunkBridge::default());
+    // Attempt 1: [row-00] is rejected on the page budget.
+    // Attempt 2: [row-01] commits as its own chunk and fails in after_commit while
+    // [row-02, row-03] remain untouched.
+    bridge.fail_after_commit_on.store(2, Ordering::Relaxed);
+    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
+    let base = store.generation()?;
+    let old = raw_row(&store, 0)?.expect("seeded row");
+    let mut ops = put_ops(4);
+    ops[0] = inline_payload_ops(1, "b").remove(0);
+
+    let first = engine.batch_write(&batch(ops.clone()))?;
+    assert_eq!(bridge.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        first.unprocessed,
+        batch(vec![ops[0].clone(), ops[2].clone(), ops[3].clone()]).tables
+    );
+    assert_eq!(store.generation()?, base + 1);
+    assert_eq!(raw_row(&store, 0)?.as_deref(), Some(old.as_ref()));
+    assert!(raw_row(&store, 1)?.is_some());
+    assert!(raw_row(&store, 2)?.is_none());
+    assert!(raw_row(&store, 3)?.is_none());
+
+    // Retry 1: remaining neighbors commit, leaving only the oversized singleton unprocessed.
+    let second = engine.batch_write(&BatchWriteReq {
+        tables: first.unprocessed,
+    })?;
+    assert_eq!(second.unprocessed, batch(vec![ops[0].clone()]).tables);
+    assert_eq!(raw_row(&store, 0)?.as_deref(), Some(old.as_ref()));
+    assert!(raw_row(&store, 1)?.is_some());
+    assert!(raw_row(&store, 2)?.is_some());
+    assert!(raw_row(&store, 3)?.is_some());
+    let gen_after_neighbors = store.generation()?;
+
+    // Retry 2: oversized item alone receives a definite ValidationException without committing.
+    assert_page_validation(
+        engine.batch_write(&BatchWriteReq {
+            tables: second.unprocessed,
+        }),
+        Some("row-00"),
+    );
+    assert_eq!(store.generation()?, gen_after_neighbors);
+    assert_eq!(raw_row(&store, 0)?.as_deref(), Some(old.as_ref()));
+    assert_eq!(
+        engine
+            .changed_since(Some(&keys::row_prefix(TID)?), base, None, 5)?
+            .keys
+            .len(),
+        3
+    );
+
+    drop(engine);
+    drop(store);
+    let reopened = Store::new(
+        Group::open(&[dir.path().join("batch.img")])?,
+        Limits::default(),
+    )?;
+    assert_eq!(reopened.generation()?, gen_after_neighbors);
+    assert_eq!(raw_row(&reopened, 0)?.as_deref(), Some(old.as_ref()));
+    assert!(raw_row(&reopened, 1)?.is_some());
+    assert!(raw_row(&reopened, 2)?.is_some());
+    assert!(raw_row(&reopened, 3)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn capacity_rejection_after_committed_chunk_returns_exact_unprocessed_suffix() -> Result<()> {
+    let (_dir, engine, bridge) = setup(52, 1, true, 0)?;
+    bridge.reserve_exhausted_on.store(2, Ordering::Relaxed);
+    let base = engine.store.generation()?;
+    let req = batch(put_ops(25));
+
+    let resp = engine.batch_write(&req)?;
+    assert_eq!(bridge.attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        resp.unprocessed,
+        batch(req.tables[0].ops[8..].to_vec()).tables
+    );
+    assert_eq!(assert_committed_items(&engine, base, 8)?, [8]);
+
+    bridge.reserve_exhausted_on.store(0, Ordering::Relaxed);
+    let retry = BatchWriteReq {
+        tables: resp.unprocessed,
+    };
+    assert!(engine.batch_write(&retry)?.unprocessed.is_empty());
+    assert_eq!(assert_committed_items(&engine, base, 25)?, [8, 8, 8, 1]);
+    Ok(())
+}
+
+#[test]
+fn capacity_rejection_before_any_commit_returns_throughput_error() -> Result<()> {
+    let (_dir, engine, bridge) = setup(52, 1, true, 0)?;
+    bridge.reserve_exhausted_on.store(1, Ordering::Relaxed);
+    let base = engine.store.generation()?;
+    let req = batch(put_ops(25));
+
+    let error = engine
+        .batch_write(&req)
+        .expect_err("capacity rejection before commit must return throughput error");
+    assert!(error.is_reserve_exhausted(), "{error}");
+    assert_eq!(bridge.attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(engine.store.generation()?, base);
+    assert!(assert_committed_items(&engine, base, 0)?.is_empty());
     Ok(())
 }
 

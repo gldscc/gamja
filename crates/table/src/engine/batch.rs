@@ -35,6 +35,73 @@ struct BatchDecodeCtx<'a> {
     max_item_bytes: usize,
 }
 
+#[derive(Debug)]
+enum BatchRejectReason {
+    /// Local CoW commit rolled back because this single item exceeded the appended-page budget.
+    PageBudget { key: TableKey },
+    /// Definite pre-commit capacity or local reserve rejection before writing.
+    Capacity,
+}
+
+#[derive(Debug)]
+struct BatchRejectedItem<'a> {
+    table_id: TableId,
+    op: &'a BatchWriteOp,
+    reason: BatchRejectReason,
+}
+
+#[derive(Debug)]
+struct BatchOutcome<'a> {
+    committed: usize,
+    rejected: Vec<BatchRejectedItem<'a>>,
+    untouched: &'a [(TableId, &'a BatchWriteOp)],
+    stop_error: Option<Error>,
+}
+
+impl BatchOutcome<'_> {
+    fn into_batch_write_resp(self) -> Result<BatchWriteResp> {
+        // Single wire rule: did anything commit in this request?
+        if self.committed > 0 {
+            let mut unprocessed = Vec::with_capacity(self.rejected.len() + self.untouched.len());
+            unprocessed.extend(self.rejected.iter().map(|item| (item.table_id, item.op)));
+            unprocessed.extend(self.untouched.iter().copied());
+            return Ok(BatchWriteResp {
+                unprocessed: unprocessed_batch_items(&unprocessed),
+            });
+        }
+        let page_rejected: Vec<_> = self
+            .rejected
+            .iter()
+            .filter_map(|item| match &item.reason {
+                BatchRejectReason::PageBudget { key } => {
+                    Some(format!("item {key:?} in table {}", item.table_id))
+                }
+                BatchRejectReason::Capacity => None,
+            })
+            .collect();
+        if !page_rejected.is_empty() {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "{}: {}",
+                    TableEngine::HISTORY_WRITE_PAGE_LIMIT_ERROR,
+                    page_rejected.join(", ")
+                )
+                .into(),
+            ));
+        }
+        if let Some(error) = self.stop_error {
+            return Err(error);
+        }
+        Ok(BatchWriteResp {
+            unprocessed: unprocessed_batch_items(self.untouched),
+        })
+    }
+}
+
+fn is_ambiguous_batch_error(error: &Error) -> bool {
+    matches!(error, Error::OutcomeUnknown(_)) || AppendedPageBudgetExceeded::is_legacy_error(error)
+}
+
 fn store_projected_item(item: Item, entries: &[(Vec<u8>, usize)], results: &mut [Option<Item>]) {
     if let Some((last, rest)) = entries.split_last() {
         for &(_, orig_idx) in rest {
@@ -236,9 +303,18 @@ impl TableEngine {
     }
 
     fn commit_batch_write(&self, items: &[(TableId, &BatchWriteOp)]) -> Result<BatchWriteResp> {
+        self.execute_batch_write(items)?.into_batch_write_resp()
+    }
+
+    fn execute_batch_write<'a>(
+        &self,
+        items: &'a [(TableId, &'a BatchWriteOp)],
+    ) -> Result<BatchOutcome<'a>> {
         let mut offset = 0;
+        let mut committed = 0;
         let mut chunk_ends = vec![items.len()];
         let mut rejected = Vec::new();
+        let mut stop_error = None;
         let mut validate_request = true;
         while let Some(&end) = chunk_ends.last() {
             let chunk = &items[offset..end];
@@ -291,7 +367,11 @@ impl TableEngine {
                     if staged > 0 && AppendedPageBudgetExceeded::from_error(&error).is_some() =>
                 {
                     if let Some(key) = singleton_key {
-                        rejected.push(format!("item {key:?} in table {primary_tid}"));
+                        rejected.push(BatchRejectedItem {
+                            table_id: primary_tid,
+                            op: chunk[0].1,
+                            reason: BatchRejectReason::PageBudget { key },
+                        });
                         offset += 1;
                     } else {
                         // Retry only the rejected prefix, left half first, before its untouched tail.
@@ -303,21 +383,28 @@ impl TableEngine {
                     }
                     continue;
                 }
-                Err(error)
-                    if offset > 0
-                        && !matches!(
-                            error,
-                            Error::OutcomeUnknown(_) | Error::ResourceExhausted(_)
-                        ) =>
-                {
+                Err(error) if is_ambiguous_batch_error(&error) => return Err(error),
+                Err(error) => {
+                    if matches!(error, Error::ResourceExhausted(_)) {
+                        let rejected_len = if staged > 0 { staged } else { chunk.len() };
+                        rejected.extend(chunk[..rejected_len].iter().map(|&(table_id, op)| {
+                            BatchRejectedItem {
+                                table_id,
+                                op,
+                                reason: BatchRejectReason::Capacity,
+                            }
+                        }));
+                        offset += rejected_len;
+                    }
+                    stop_error = Some(error);
                     break;
                 }
-                Err(error) => return Err(error),
             }
 
-            let committed = &chunk[..staged];
+            let committed_chunk = &chunk[..staged];
+            committed += staged;
             offset += staged;
-            let committed_tables: BTreeSet<_> = committed.iter().map(|(id, _)| *id).collect();
+            let committed_tables: BTreeSet<_> = committed_chunk.iter().map(|(id, _)| *id).collect();
             let notify = self.store.generation().and_then(|generation| {
                 for id in committed_tables {
                     self.record_write(id);
@@ -331,18 +418,11 @@ impl TableEngine {
                 break;
             }
         }
-        if !rejected.is_empty() {
-            return Err(Error::InvalidArgument(
-                format!(
-                    "{}: {}",
-                    Self::HISTORY_WRITE_PAGE_LIMIT_ERROR,
-                    rejected.join(", ")
-                )
-                .into(),
-            ));
-        }
-        Ok(BatchWriteResp {
-            unprocessed: unprocessed_batch_items(&items[offset..]),
+        Ok(BatchOutcome {
+            committed,
+            rejected,
+            untouched: &items[offset..],
+            stop_error,
         })
     }
 
