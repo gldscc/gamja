@@ -30,8 +30,8 @@ import type {
   TableItemsQueryRequest,
   TableOverviewView,
 } from '@/lib/types';
-import { TableItemDialogs } from './TableItemDialogs';
-import { exampleTableKeys, extractItemKey, formatTableItemKey } from './tableUtils';
+import { extractNonKeyAttributes, TableItemDialogs } from './TableItemDialogs';
+import { exampleTableKeys, formatTableItemKey } from './tableUtils';
 
 export const INITIAL_TABLE_ITEMS_QUERY: TableItemsQueryRequest = { mode: 'scan', limit: 100 };
 
@@ -98,7 +98,7 @@ export function TableItemsPanel({
 
   const [itemEditorOpen, setItemEditorOpen] = React.useState(false);
   const [itemEditorMode, setItemEditorMode] = React.useState<'put' | 'update'>('put');
-  const [editingKey, setEditingKey] = React.useState<Record<string, unknown> | null>(null);
+  const [editingItem, setEditingItem] = React.useState<TableItemRecord | null>(null);
   const [itemJson, setItemJson] = React.useState('');
   const [deleteItemTarget, setDeleteItemTarget] = React.useState<TableItemRecord | null>(null);
 
@@ -189,7 +189,7 @@ export function TableItemsPanel({
               size="sm"
               onClick={() => {
                 setItemEditorMode('put');
-                setEditingKey(null);
+                setEditingItem(null);
                 const seed = Object.fromEntries(
                   exampleTableKeys(activeTable).map(({ name, value }) => [name, value]),
                 );
@@ -247,8 +247,10 @@ export function TableItemsPanel({
                             icon: FileJson,
                             onClick: () => {
                               setItemEditorMode('update');
-                              setEditingKey(extractItemKey(item, activeTable));
-                              setItemJson(JSON.stringify(item, null, 2));
+                              setEditingItem(item);
+                              setItemJson(
+                                JSON.stringify(extractNonKeyAttributes(item, activeTable), null, 2),
+                              );
                               setItemEditorOpen(true);
                             },
                           },
@@ -284,7 +286,7 @@ export function TableItemsPanel({
         editorOpen={itemEditorOpen}
         onEditorOpenChange={setItemEditorOpen}
         editorMode={itemEditorMode}
-        editingKey={editingKey}
+        editingItem={editingItem}
         itemJson={itemJson}
         onItemJsonChange={setItemJson}
         deleteTarget={deleteItemTarget}

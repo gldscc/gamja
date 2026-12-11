@@ -1263,8 +1263,8 @@ describe('Browser request scopes reject invalid and superseded time-travel selec
             editorOpen={mode !== 'delete'}
             onEditorOpenChange={vi.fn()}
             editorMode={mode === 'update' ? 'update' : 'put'}
-            editingKey={{ pk: 'doc#historical', sk: 'v1' }}
-            itemJson='{"pk":"doc#historical","sk":"v1"}'
+            editingItem={{ pk: 'doc#historical', sk: 'v1', body: 'before' }}
+            itemJson={mode === 'update' ? '{"body":"after"}' : '{"pk":"doc#historical","sk":"v1"}'}
             onItemJsonChange={vi.fn()}
             deleteTarget={mode === 'delete' ? { pk: 'doc#historical', sk: 'v1' } : null}
             onDeleteTargetChange={vi.fn()}
@@ -1273,7 +1273,8 @@ describe('Browser request scopes reject invalid and superseded time-travel selec
         );
       }
       const { rerender } = wrap(dialog({ asOfMs: 1700000000500 }));
-      const label = mode === 'delete' ? 'Delete' : 'Save Item';
+      const label =
+        mode === 'delete' ? 'Delete' : mode === 'update' ? 'Apply SET Patch' : 'Save Item';
       expect(await screen.findByRole('button', { name: label })).toBeEnabled();
 
       rerender(dialog(null));

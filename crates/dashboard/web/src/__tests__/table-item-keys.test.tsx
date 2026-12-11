@@ -291,11 +291,19 @@ describe('TableItemsPanel and TableItemDialogs schema-aware key formatting', () 
       const rows = screen.getAllByRole('row').slice(1);
       await user.click(within(rows[0]).getByRole('button', { name: 'Edit item' }));
 
-      const editor = await screen.findByRole('textbox', { name: 'Item JSON' });
-      const updates = { ...key, body: 'after' };
+      const dialog = within(await screen.findByRole('dialog'));
+      for (const [keyName, keyValue] of Object.entries(key)) {
+        const keyInput = dialog.getByLabelText(keyName);
+        expect(keyInput).toHaveAttribute('readonly');
+        expect(keyInput).toHaveValue(String(keyValue));
+      }
+
+      const editor = dialog.getByRole('textbox', { name: 'Attribute Patch JSON (SET only)' });
+      expect(JSON.parse((editor as HTMLTextAreaElement).value)).toEqual({ body: 'before' });
+      const updates = { body: 'after' };
       await user.clear(editor);
       await user.paste(JSON.stringify(updates));
-      await user.click(screen.getByRole('button', { name: 'Save Item' }));
+      await user.click(dialog.getByRole('button', { name: 'Apply SET Patch' }));
 
       expect(api.updateUserTableItem).toHaveBeenCalledTimes(1);
       expect(onItemsMutated).toHaveBeenCalledTimes(1);
