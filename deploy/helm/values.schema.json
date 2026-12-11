@@ -544,6 +544,7 @@
         "maxBlockingWorkers": { "type": "integer", "minimum": 1, "maximum": 128 },
         "drainTimeoutSeconds": { "type": "integer", "minimum": 5, "maximum": 600 },
         "externalEgressCIDRs": { "type": "array", "maxItems": 64, "items": { "type": "string", "minLength": 1 } },
+        "oidcEgressCIDRs": { "type": "array", "maxItems": 64, "uniqueItems": true, "items": { "$ref": "#/definitions/cidr" } },
         "unsealKeySecret": { "$ref": "#/definitions/secretKeyRef" },
         "resources": { "type": "object" },
         "affinity": { "type": "object" },

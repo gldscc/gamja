@@ -47,7 +47,7 @@ pub type BootstrapSettings = transport::BootstrapSettings;
 
 pub type OidcSettings = auth::OidcVerifierSettings;
 
-pub type AuthSettings = auth::RegistryAuthFileSettings;
+pub type AuthSettings = auth::VerifierAuthFileSettings;
 
 /// Connection, stream-buffer, manifest, blob, and upload limits for `gamja-gw-registry`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

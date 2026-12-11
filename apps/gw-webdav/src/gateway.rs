@@ -1,4 +1,9 @@
 //! Live stateless `gamja-gw-webdav` runtime: `:8081` WebDAV HTTP + `:9090` probes.
+//!
+//! `gw-webdav` serves the WebDAV protocol (`/dav` and descendants) only. The auth HTTP front door
+//! (login, sessions, `/auth/dav/credentials`, static keys, OIDC/SAML) is owned by `gamja-id`;
+//! `gamja-edge` routes those public paths on the WebDAV host to id-vault. The gateway
+//! [`auth::Authority`] is opened read-only and is used only for credential verification.
 
 use crate::{
     config::WebdavGatewayConfig, role_auth::WebdavRoleGateway, storage::RemoteFilesStorage,
@@ -43,8 +48,8 @@ pub struct WebdavGatewayNode {
 
 impl WebdavGatewayNode {
     /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire `RemoteFilesStorage` (`FilesClient`
-    /// and `CatalogClient`), `_gamja.webdav.locks` and `_gamja.auth.*` platform tables,
-    /// and start `:8081` WebDAV HTTP + optional `:9090` probes.
+    /// and `CatalogClient`), `_gamja.webdav.locks`, a read-only `_gamja.auth.*` verifier
+    /// [`auth::Authority`], and start `:8081` WebDAV HTTP + optional `:9090` probes.
     pub async fn start(config: WebdavGatewayConfig) -> Result<Self> {
         config.validate()?;
         let boot_cfg = config.build_bootstrap_config()?;
@@ -82,7 +87,7 @@ impl WebdavGatewayNode {
         let (authority, sync_tracker) = open_gateway_authority(
             &pool,
             config.authz.security_max_staleness_secs,
-            |auth_tables| async move { auth::Authority::new(auth_tables, auth_cfg).await },
+            |auth_tables| async move { auth::Authority::open_readonly(auth_tables, auth_cfg).await },
         )
         .await?;
         let role_gateway = Arc::new(WebdavRoleGateway::new(
@@ -183,6 +188,7 @@ impl WebdavGatewayNode {
 /// Serve `:8081` WebDAV as HTTP/2 (`h2`, [`gateway_kit::http::Http2Tuning::streaming`]) +
 /// HTTP/1.1 over hot-reloadable cluster mTLS restricted to `PeerRole::Edge`; HTTP/2
 /// `:authority` is normalized into `Host` before `dav-server` `Destination` and origin checks.
+/// Only `/dav` paths are served; every other path fails closed in [`route_webdav_request`].
 async fn serve_webdav_http(
     address: SocketAddr,
     tls: Option<ClusterTlsSlot>,
@@ -212,15 +218,48 @@ async fn serve_webdav_http(
             async move {
                 // Forwarded-trust SSOT: `X-Forwarded-*` only from a verified `PeerRole::Edge`.
                 let transport = request_edge_transport(&request, peer.map(|p| p.ip()));
-                if WebdavRoleGateway::is_role_first_dav_request(&request) {
-                    role_gateway.handle_role_dav(request, transport).await
-                } else {
-                    authority.handle_http_request(request, transport).await
+                match route_webdav_request(&request) {
+                    WebdavRoute::RoleFirst => {
+                        role_gateway.handle_role_dav(request, transport).await
+                    }
+                    WebdavRoute::Credential => {
+                        authority.handle_dav_request(request, transport).await
+                    }
+                    WebdavRoute::NotWebdav => not_webdav_reply(),
                 }
             }
         },
     ));
     Ok((bound, task))
+}
+
+/// Request classes the `:8081` listener serves; there is no auth front-door class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebdavRoute {
+    /// `/dav` with a Role-First bearer JWT or Basic WebIdentity token.
+    RoleFirst,
+    /// `/dav` with a `dav1_` credential, a console-session cookie, or no credential (challenge).
+    Credential,
+    /// Any non-WebDAV path, including every `/auth/*` front-door path (owned by `gamja-id`).
+    NotWebdav,
+}
+
+fn route_webdav_request<B>(request: &hyper::Request<B>) -> WebdavRoute {
+    if !auth::http::is_dav_path(request.uri().path()) {
+        WebdavRoute::NotWebdav
+    } else if WebdavRoleGateway::is_role_first_dav_request(request) {
+        WebdavRoute::RoleFirst
+    } else {
+        WebdavRoute::Credential
+    }
+}
+
+/// Protocol-native fail-closed reply for a non-WebDAV request (`404`, plain text).
+fn not_webdav_reply() -> auth::http::HttpReply {
+    auth::http::boxed_reply(auth::http::text_plain_response(
+        http::StatusCode::NOT_FOUND.as_u16(),
+        "not found: gamja-gw-webdav serves only /dav",
+    ))
 }
 
 #[cfg(test)]

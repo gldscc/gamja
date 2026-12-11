@@ -102,6 +102,40 @@ from the real binary's output.
 {{- end -}}
 {{- end -}}
 
+{{/*
+Fail closed (#962): gw-webdav serves only `/dav`. On a dedicated `ingress.webdavHost` gamja-edge
+routes the user auth front door (`/auth/local/login`, `/auth/dav/credentials`,
+`/auth/v1/static-keys`, ...) to gamja-id, so that host requires `idVault.enabled`.
+*/}}
+{{- define "gamja.dedicatedWebdavHost" -}}
+{{- $v := .Values -}}
+{{- $i := $v.ingress -}}
+{{- if and $v.daemon.enabled $i.enabled $v.webdav.enabled $i.webdavHost (ne (lower $i.webdavHost) (lower $i.consoleHost)) -}}
+{{- lower $i.webdavHost -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Both DAV verification and auth issuance must check the same configured public origin. */}}
+{{- define "gamja.webdavPublicOrigin" -}}
+{{- with include "gamja.dedicatedWebdavHost" . -}}
+{{- printf "https://%s" . -}}
+{{- else -}}
+{{- .Values.auth.publicOrigin -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gamja.validateWebdavAuthFrontDoor" -}}
+{{- $v := .Values -}}
+{{- if include "gamja.dedicatedWebdavHost" . -}}
+{{- if not $v.idVault.enabled -}}
+{{- fail "ingress.webdavHost requires idVault.enabled: gamja-id serves the WebDAV host's /auth/* front door" -}}
+{{- end -}}
+{{- if and $v.networkPolicy.enabled $v.auth.oidc.enabled (empty $v.idVault.oidcEgressCIDRs) -}}
+{{- fail "ingress.webdavHost with OIDC and networkPolicy.enabled requires idVault.oidcEgressCIDRs for approved provider HTTPS endpoints" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* The Admin Console's public origin (its own host); console-user keeps `auth.publicOrigin`. */}}
 {{- define "gamja.adminConsoleOrigin" -}}
 {{- printf "https://%s" .Values.ingress.adminConsoleHost -}}

@@ -144,9 +144,6 @@ impl Authority {
         csrf: &str,
     ) -> Result<Response<Full<Bytes>>> {
         let _request = self.enter()?;
-        if self.config.ports.webdav.is_none() {
-            return Err(Error::NotFound);
-        }
         let (principal, access, expires) = if let Some(ParsedAuthorization::Bearer(tok)) =
             ParsedAuthorization::from_headers(request.headers())?
         {

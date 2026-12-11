@@ -103,12 +103,10 @@ impl Authority {
         }
         let key = format!("{SESSIONS}{}", fields[1]);
         let now = crate::now()?;
+        // Session verification is read-only so read-only verifier authorities (`gw-webdav`) never
+        // write `_gamja.auth.sessions`: expired records are reclaimed by `create_counted` capacity
+        // pruning and the authority expiry maintenance sweep.
         if expires <= now {
-            if let Some((expired, raw)) = self.json::<Session>(key.clone()).await?
-                && expired.expires <= now
-            {
-                let _ = self.delete_counted(Kind::Session, &key, &raw).await;
-            }
             return Err(Error::Unauthorized);
         }
         let (session, raw) = self
@@ -116,9 +114,6 @@ impl Authority {
             .await?
             .ok_or(Error::Unauthorized)?;
         if session.expires != expires || session.expires <= now {
-            if session.expires <= now {
-                let _ = self.delete_counted(Kind::Session, &key, &raw).await;
-            }
             return Err(Error::Unauthorized);
         }
         Ok((key, session, raw))

@@ -168,6 +168,24 @@ impl Authority {
             .unwrap_or_else(|_| boxed_reply(text(503, "request deadline exceeded")))
     }
 
+    /// Serve one WebDAV protocol request (`/dav` and descendants) for an embedding WebDAV gateway:
+    /// `dav1_` credential or console-session cookie verification, then the mounted
+    /// [`crate::webdav::Service`]. Never dispatches an auth front-door route; every other path
+    /// fails closed with `404` so the gateway cannot be used as an auth HTTP front door.
+    pub async fn handle_dav_request(
+        &self,
+        request: Request<Incoming>,
+        transport: FrontDoorTransport,
+    ) -> HttpReply {
+        if !is_dav_path(request.uri().path()) {
+            return boxed_reply(text(404, "not found"));
+        }
+        let timeout = Self::request_timeout(request.uri().path());
+        tokio::time::timeout(timeout, self.dav_response(request, transport))
+            .await
+            .unwrap_or_else(|_| boxed_reply(text(503, "request deadline exceeded")))
+    }
+
     /// Dispatch a buffered in-process HTTP request directly through [`Authority`].
     pub async fn handle_buffered_http_request(
         &self,

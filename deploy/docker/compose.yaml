@@ -638,6 +638,8 @@ services:
       GAMJA_METRICS_BIND: 0.0.0.0:9090
       GAMJA_ID_VAULT_ISSUER: ${GAMJA_ID_VAULT_ISSUER:-https://localhost}
       GAMJA_ID_VAULT_REGION: ${GAMJA_ID_VAULT_REGION:-us-east-1}
+      # Public origin of the user auth front door gamja-id serves (#962).
+      GAMJA_PUBLIC_ORIGIN: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       GAMJA_ID_VAULT_UNSEAL_KEY: ${GAMJA_ID_VAULT_UNSEAL_KEY:-}
       GAMJA_ID_VAULT_MAX_CONNECTIONS: ${GAMJA_ID_VAULT_MAX_CONNECTIONS:-64}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}

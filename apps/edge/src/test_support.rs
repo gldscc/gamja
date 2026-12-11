@@ -38,6 +38,16 @@ impl EdgeUnderTest {
         edge_tls: ClusterTlsSlot,
         upstreams: impl FnOnce(&mut UpstreamEndpoints),
     ) -> Self {
+        Self::start_with_router(role, edge_tls, RouterConfig::unified_default(), upstreams).await
+    }
+
+    /// Start the same live edge harness with an explicit dedicated-host router configuration.
+    pub async fn start_with_router(
+        role: EdgeRole,
+        edge_tls: ClusterTlsSlot,
+        router: RouterConfig,
+        upstreams: impl FnOnce(&mut UpstreamEndpoints),
+    ) -> Self {
         crate::tls::install_rustls_ring_provider();
         let mut cfg = EdgeConfig::for_role(role);
         cfg.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -50,7 +60,7 @@ impl EdgeUnderTest {
         ))];
         cfg.upstream_tls = true;
         cfg.drain_timeout_seconds = 0;
-        cfg.router = RouterConfig::unified_default();
+        cfg.router = router;
         upstreams(&mut cfg.upstreams);
         let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
         let shutdown = Arc::new(Notify::new());
