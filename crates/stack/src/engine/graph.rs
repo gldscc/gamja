@@ -2,7 +2,8 @@
 
 use crate::engine::digest::canonical_json_digest;
 use crate::engine::error::GraphError;
-use crate::engine::types::{Digest, ResourceAddr, ResourceNode};
+use crate::engine::state::InventoryItem;
+use crate::engine::types::{Digest, Live, ResourceAddr, ResourceNode};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Validated, acyclic dependency graph of desired [`ResourceNode`]s.
@@ -153,18 +154,7 @@ impl ResourceGraph {
 
     /// Returns all nodes that transitively depend on `addr`.
     pub fn transitive_dependents(&self, addr: &ResourceAddr) -> BTreeSet<ResourceAddr> {
-        let mut visited = BTreeSet::new();
-        let mut stack: Vec<ResourceAddr> = self.dependents(addr).to_vec();
-        while let Some(curr) = stack.pop() {
-            if visited.insert(curr.clone()) {
-                for next in self.dependents(&curr) {
-                    if !visited.contains(next) {
-                        stack.push(next.clone());
-                    }
-                }
-            }
-        }
-        visited
+        dependent_closure(addr, |curr| self.dependents(curr))
     }
 
     /// Returns the topological level index of `addr`, if present in the graph.
@@ -184,6 +174,104 @@ impl ResourceGraph {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
+}
+
+/// Reverse topological waves for a selected set of live dependency edges. Edges to
+/// resources outside the set do not affect the order. Never execute a cycle as a wave.
+pub(crate) fn reverse_waves<K: Clone + Ord>(
+    edges: &BTreeMap<K, BTreeSet<K>>,
+) -> Option<Vec<Vec<K>>> {
+    let mut waiting: BTreeMap<K, usize> = edges.keys().cloned().map(|key| (key, 0)).collect();
+    for deps in edges.values() {
+        for dep in deps {
+            if let Some(count) = waiting.get_mut(dep) {
+                *count += 1;
+            }
+        }
+    }
+    let mut ready: BTreeSet<K> = waiting
+        .iter()
+        .filter(|&(_, &count)| count == 0)
+        .map(|(key, _)| key.clone())
+        .collect();
+    let mut waves = Vec::new();
+    let mut placed = 0;
+    while !ready.is_empty() {
+        let wave: Vec<_> = ready.into_iter().collect();
+        ready = BTreeSet::new();
+        placed += wave.len();
+        for key in &wave {
+            for dep in &edges[key] {
+                if let Some(count) = waiting.get_mut(dep) {
+                    *count -= 1;
+                    if *count == 0 {
+                        ready.insert(dep.clone());
+                    }
+                }
+            }
+        }
+        waves.push(wave);
+    }
+    (placed == edges.len()).then_some(waves)
+}
+
+/// Old dependency edges use physical observations as well as the last known
+/// inventory edges. Unknown retained resources are treated conservatively.
+pub(crate) fn old_dependency_edges(
+    existing: &BTreeMap<ResourceAddr, InventoryItem>,
+    observations: &BTreeMap<ResourceAddr, Live>,
+) -> BTreeMap<ResourceAddr, BTreeSet<ResourceAddr>> {
+    let ids: BTreeMap<_, _> = existing
+        .iter()
+        .map(|(addr, item)| ((addr.kind, item.id.clone()), addr))
+        .collect();
+    existing
+        .iter()
+        .filter(|(addr, _)| !matches!(observations.get(*addr), Some(Live::Absent)))
+        .map(|(addr, item)| {
+            let deps = item
+                .deps
+                .iter()
+                .cloned()
+                .chain(item.bindings.iter().map(|binding| {
+                    ids.get(&(binding.addr.kind, binding.id.clone()))
+                        .map_or_else(|| binding.addr.clone(), |addr| (*addr).clone())
+                }))
+                .collect();
+            (addr.clone(), deps)
+        })
+        .collect()
+}
+
+pub(crate) fn reverse_edges<K: Clone + Ord>(
+    edges: &BTreeMap<K, BTreeSet<K>>,
+) -> BTreeMap<K, BTreeSet<K>> {
+    let mut reverse = BTreeMap::<K, BTreeSet<K>>::new();
+    for (addr, deps) in edges {
+        for dep in deps {
+            reverse.entry(dep.clone()).or_default().insert(addr.clone());
+        }
+    }
+    reverse
+}
+
+pub(crate) fn dependent_closure<'a, K: Clone + Ord + 'a, I: IntoIterator<Item = &'a K>>(
+    root: &K,
+    adjacent: impl Fn(&K) -> I,
+) -> BTreeSet<K> {
+    let mut found = BTreeSet::new();
+    let mut todo: Vec<_> = adjacent(root).into_iter().cloned().collect();
+    while let Some(addr) = todo.pop() {
+        if found.insert(addr.clone()) {
+            todo.extend(
+                adjacent(&addr)
+                    .into_iter()
+                    .filter(|&next| !found.contains(next))
+                    .cloned(),
+            );
+        }
+    }
+    found
 }
 
 /// Deterministic cycle extraction over nodes that remained unplaced after Kahn's algorithm.

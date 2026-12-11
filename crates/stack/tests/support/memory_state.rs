@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use model::time::{Clock, SystemClock};
 use parking_lot::Mutex;
 use stack::engine::{
-    DeploymentRecord, Digest, InventoryItem, JournalEntry, Lease, StackStatePort, StackTarget,
+    DeploymentRecord, Digest, JournalEntry, Lease, ResourceAddr, StackStatePort, StackTarget,
     StateError,
 };
 use std::collections::BTreeMap;
@@ -16,13 +16,15 @@ use std::time::Duration;
 struct TargetState {
     record: DeploymentRecord,
     lease: Option<Lease>,
+    revoke_after_commit: Option<ResourceAddr>,
 }
 
 /// Test-only in-memory implementation of [`StackStatePort`].
+#[derive(Clone)]
 pub struct InMemoryStackState {
     clock: Arc<dyn Clock>,
-    next_token: AtomicU64,
-    targets: Mutex<BTreeMap<StackTarget, TargetState>>,
+    next_token: Arc<AtomicU64>,
+    targets: Arc<Mutex<BTreeMap<StackTarget, TargetState>>>,
 }
 
 impl Default for InMemoryStackState {
@@ -41,8 +43,8 @@ impl InMemoryStackState {
     pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
-            next_token: AtomicU64::new(1),
-            targets: Mutex::new(BTreeMap::new()),
+            next_token: Arc::new(AtomicU64::new(1)),
+            targets: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -57,6 +59,30 @@ impl InMemoryStackState {
 
     fn ttl_ms(ttl: Duration) -> u64 {
         u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX).max(1)
+    }
+
+    /// Fake authoritative mutation gateway: validation and publication share the
+    /// same lock as takeover, so delayed driver completion cannot cross a fence.
+    pub fn with_lease<T>(
+        &self,
+        target: &StackTarget,
+        lease: &Lease,
+        effect: impl FnOnce() -> T,
+    ) -> Result<T, StateError> {
+        let guard = self.targets.lock();
+        let state = guard.get(target).ok_or_else(|| StateError::LeaseLost {
+            holder: lease.holder.clone(),
+        })?;
+        Self::verify_lease(state, lease, self.clock.now_ms())?;
+        Ok(effect())
+    }
+
+    pub fn revoke_after_inventory_commit(&self, target: &StackTarget, addr: ResourceAddr) {
+        self.targets
+            .lock()
+            .entry(target.clone())
+            .or_default()
+            .revoke_after_commit = Some(addr);
     }
 }
 
@@ -134,6 +160,10 @@ impl StackStatePort for InMemoryStackState {
         Ok(())
     }
 
+    async fn check_lease(&self, target: &StackTarget, lease: &Lease) -> Result<(), StateError> {
+        self.with_lease(target, lease, || ())
+    }
+
     async fn journal(
         &self,
         target: &StackTarget,
@@ -147,35 +177,12 @@ impl StackStatePort for InMemoryStackState {
         })?;
         Self::verify_lease(state, lease, now_ms)?;
 
-        match entry {
-            JournalEntry::Pending(pending) => {
-                state.record.pending.retain(|p| p.addr != pending.addr);
-                state.record.pending.push(pending);
-            }
-            JournalEntry::Committed {
-                addr,
-                id,
-                digest,
-                physical,
-                deletion,
-                deps,
-            } => {
-                state.record.pending.retain(|p| p.addr != addr);
-                state.record.inventory.insert(
-                    addr,
-                    InventoryItem {
-                        id,
-                        digest,
-                        physical,
-                        deletion,
-                        deps,
-                    },
-                );
-            }
-            JournalEntry::Removed { addr } => {
-                state.record.pending.retain(|p| p.addr != addr);
-                state.record.inventory.remove(&addr);
-            }
+        let revoke = matches!(&entry, JournalEntry::Committed { addr, .. }
+            if state.revoke_after_commit.as_ref() == Some(addr));
+        state.record.apply_journal(entry)?;
+        if revoke {
+            state.revoke_after_commit = None;
+            state.lease = None;
         }
         Ok(())
     }
@@ -194,8 +201,9 @@ impl StackStatePort for InMemoryStackState {
         })?;
         Self::verify_lease(state, lease, now_ms)?;
 
-        if !state.record.pending.is_empty() {
-            return Err(StateError::PendingNotEmpty(state.record.pending.len()));
+        let unresolved = state.record.pending.len() + state.record.retiring.len();
+        if unresolved > 0 {
+            return Err(StateError::PendingNotEmpty(unresolved));
         }
 
         let expected = state.record.generation.saturating_add(1);

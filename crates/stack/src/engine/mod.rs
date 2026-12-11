@@ -17,17 +17,18 @@ pub mod types;
 
 pub use apply::apply;
 pub use digest::{canonical_json_bytes, canonical_json_digest};
-pub use driver::{Driver, DriverRegistry};
+pub use driver::{Driver, DriverRegistry, MutationFence};
 pub use error::{DriverError, EngineError, GraphError, PlanError, StateError};
 pub use graph::ResourceGraph;
 pub use plan::{drift, plan};
 pub use state::{
-    DeploymentRecord, InventoryItem, JournalEntry, Lease, Pending, PendingOp, StackStatePort,
-    StackTarget,
+    DeploymentRecord, InventoryItem, JournalEntry, Lease, Pending, PendingOp, Retirement,
+    StackStatePort, StackTarget,
 };
 pub use types::{
     AppliedChange, ApplyOptions, ApplyReport, Change, ChangeAction, ChangeReason,
-    DEFAULT_CONCURRENCY, DEFAULT_LEASE_RENEW_INTERVAL, DEFAULT_LEASE_TTL, DeletionPolicy, Digest,
-    DriftReport, FailedChange, FieldChange, FieldDiff, Live, PLAN_FORMAT_V1, PhysicalId,
-    PhysicalName, Plan, PlanOptions, ReplaceStrategy, ResourceAddr, ResourceKind, ResourceNode,
+    DEFAULT_CONCURRENCY, DEFAULT_LEASE_RENEW_INTERVAL, DEFAULT_LEASE_TTL, DeletionPolicy,
+    DependencyBinding, Digest, DriftReport, FailedChange, FieldChange, FieldDiff, Live,
+    PLAN_FORMAT_V1, PhysicalId, PhysicalName, Plan, PlanOptions, ReplaceStrategy, ResourceAddr,
+    ResourceKind, ResourceNode,
 };

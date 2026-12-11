@@ -305,7 +305,25 @@ pub enum Live {
         id: PhysicalId,
         observed: Value,
         owned_marker: Option<String>,
+        bindings: Vec<DependencyBinding>,
     },
+}
+
+impl Live {
+    pub(crate) fn normalize_bindings(&mut self) {
+        if let Self::Present { bindings, .. } = self {
+            bindings.sort();
+            bindings.dedup();
+        }
+    }
+}
+
+/// A dependency resolved to the actual physical ID a live resource uses.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyBinding {
+    pub addr: ResourceAddr,
+    pub id: PhysicalId,
 }
 
 /// One field-level difference classified as mutable or immutable by a driver.
@@ -381,6 +399,7 @@ pub enum ChangeReason {
     Retained,
     Adopted,
     InSync,
+    DependencyChanged,
 }
 
 /// One resource entry in a [`Plan`].
@@ -404,6 +423,11 @@ pub struct Plan {
     pub plan_digest: Digest,
     pub changes: Vec<Change>,
     pub errors: Vec<PlanError>,
+    /// Resources which must be deleted before live replacements can start.
+    pub detach: Vec<Vec<ResourceAddr>>,
+    /// Superseded identities whose cleanup is still outstanding.
+    pub retire: Vec<crate::engine::state::Retirement>,
+    pub recovery_entries: usize,
 }
 
 impl Plan {
@@ -412,7 +436,9 @@ impl Plan {
     }
 
     pub fn has_changes(&self) -> bool {
-        self.changes.iter().any(|c| c.action != ChangeAction::NoOp)
+        self.recovery_entries > 0
+            || !self.retire.is_empty()
+            || self.changes.iter().any(|c| c.action != ChangeAction::NoOp)
     }
 }
 

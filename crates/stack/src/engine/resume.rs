@@ -1,359 +1,178 @@
-//! Crash-resume resolution of unresolved `Pending` journal entries before new mutations.
+//! Read-only recovery projection of journaled operations. No mutation occurs before validation.
 
-use crate::engine::driver::{Driver, DriverRegistry};
+use crate::engine::driver::DriverRegistry;
 use crate::engine::error::EngineError;
-use crate::engine::graph::ResourceGraph;
-use crate::engine::state::{
-    DeploymentRecord, InventoryItem, JournalEntry, Lease, Pending, PendingOp, StackStatePort,
-    StackTarget,
-};
+use crate::engine::state::{DeploymentRecord, JournalEntry, Pending, PendingOp};
 use crate::engine::types::{Live, PhysicalId, ReplaceStrategy, ResourceNode};
-use serde_json::Value;
-use std::sync::Arc;
 
-/// Resolves every [`Pending`] entry recorded by an interrupted apply via `describe` before
-/// planning or applying any new mutations.
-///
-/// Returns the number of pending entries resolved.
-pub(crate) async fn resolve_pending<S: StackStatePort + ?Sized>(
-    target: &StackTarget,
-    lease: Lease,
-    graph: &ResourceGraph,
+pub(crate) struct Recovery {
+    pub(crate) record: DeploymentRecord,
+    pub(crate) entries: Vec<JournalEntry>,
+}
+
+impl Recovery {
+    fn project(&mut self, entry: JournalEntry) -> Result<(), EngineError> {
+        self.record.apply_journal(entry.clone())?;
+        self.entries.push(entry);
+        Ok(())
+    }
+}
+
+/// Both public planning and apply project precisely the same recovery transitions. Only
+/// apply, after validating the resulting digest and errors, persists these transitions.
+pub(crate) async fn project_pending(
     record: &DeploymentRecord,
-    state: &S,
     drivers: &DriverRegistry,
-) -> Result<usize, EngineError> {
-    if record.pending.is_empty() {
-        return Ok(0);
+) -> Result<Recovery, EngineError> {
+    let mut projected = Recovery {
+        record: record.clone(),
+        entries: Vec::new(),
+    };
+    for pending in &record.pending {
+        let entry = resolve_one(pending, record, drivers).await?;
+        projected.project(entry)?;
     }
-
-    let mut pending_entries = record.pending.clone();
-    pending_entries.sort_by(|a, b| a.addr.cmp(&b.addr));
-
-    let mut resolved = 0usize;
-    for entry in &pending_entries {
-        resolve_one(target, &lease, graph, record, entry, state, drivers).await?;
-        resolved += 1;
+    for retirement in projected.record.retiring.clone() {
+        let probe = retirement.old.probe(retirement.addr.clone());
+        match describe(&probe, &retirement.old.id, drivers).await? {
+            Live::Absent => projected.project(JournalEntry::Retired {
+                addr: retirement.addr,
+                id: retirement.old.id,
+            })?,
+            Live::Present { bindings, .. } => {
+                if let Some(old) = projected
+                    .record
+                    .retiring
+                    .iter_mut()
+                    .find(|r| r.addr == retirement.addr && r.old.id == retirement.old.id)
+                {
+                    old.old.bindings = bindings;
+                }
+            }
+        }
     }
-
-    Ok(resolved)
+    Ok(projected)
 }
 
-async fn resolve_one<S: StackStatePort + ?Sized>(
-    target: &StackTarget,
-    lease: &Lease,
-    graph: &ResourceGraph,
-    record: &DeploymentRecord,
-    pending: &Pending,
-    state: &S,
+async fn describe(
+    node: &ResourceNode,
+    id: &PhysicalId,
     drivers: &DriverRegistry,
-) -> Result<(), EngineError> {
-    let driver = drivers.get(pending.addr.kind)?;
-    let probe = graph
-        .node(&pending.addr)
-        .cloned()
-        .unwrap_or_else(|| ResourceNode {
-            addr: pending.addr.clone(),
-            physical: pending.physical.clone(),
-            desired: Value::Null,
-            desired_digest: pending.desired_digest.clone(),
-            deps: pending.deps.clone(),
-            deletion: pending.deletion,
-            adopt: false,
-        });
-    let existing = record.inventory.get(&pending.addr);
-
-    match &pending.op {
-        PendingOp::Create | PendingOp::Adopt => {
-            let live = driver
-                .describe(&probe, existing.map(|i| &i.id))
-                .await
-                .map_err(|source| EngineError::Driver {
-                    addr: pending.addr.clone(),
-                    source,
-                })?;
-            match live {
-                Live::Present { id, .. } => {
-                    state
-                        .journal(
-                            target,
-                            lease,
-                            JournalEntry::Committed {
-                                addr: pending.addr.clone(),
-                                id,
-                                digest: pending.desired_digest.clone(),
-                                physical: pending.physical.clone(),
-                                deletion: pending.deletion,
-                                deps: pending.deps.clone(),
-                            },
-                        )
-                        .await?;
-                }
-                Live::Absent => {
-                    state
-                        .journal(
-                            target,
-                            lease,
-                            JournalEntry::Removed {
-                                addr: pending.addr.clone(),
-                            },
-                        )
-                        .await?;
-                }
-            }
-        }
-        PendingOp::Update => {
-            let live = driver
-                .describe(&probe, existing.map(|i| &i.id))
-                .await
-                .map_err(|source| EngineError::Driver {
-                    addr: pending.addr.clone(),
-                    source,
-                })?;
-            match live {
-                Live::Present { id, observed, .. } => {
-                    let committed_digest = if graph.node(&pending.addr).is_some()
-                        && driver.diff(&probe, &observed).is_empty()
-                    {
-                        pending.desired_digest.clone()
-                    } else {
-                        existing.map(|i| i.digest.clone()).unwrap_or_default()
-                    };
-                    state
-                        .journal(
-                            target,
-                            lease,
-                            JournalEntry::Committed {
-                                addr: pending.addr.clone(),
-                                id,
-                                digest: committed_digest,
-                                physical: pending.physical.clone(),
-                                deletion: pending.deletion,
-                                deps: pending.deps.clone(),
-                            },
-                        )
-                        .await?;
-                }
-                Live::Absent => {
-                    state
-                        .journal(
-                            target,
-                            lease,
-                            JournalEntry::Removed {
-                                addr: pending.addr.clone(),
-                            },
-                        )
-                        .await?;
-                }
-            }
-        }
-        PendingOp::Replace {
-            old_id,
-            new_id,
-            strategy,
-        } => {
-            let ctx = ReplaceResumeCtx {
-                target,
-                lease,
-                probe: &probe,
-                existing,
-                pending,
-                old_id,
-                new_id: new_id.as_ref(),
-                strategy: *strategy,
-            };
-            resolve_replace_inner(&ctx, state, driver).await?;
-        }
-        PendingOp::Delete { id } => {
-            let live =
-                driver
-                    .describe(&probe, Some(id))
-                    .await
-                    .map_err(|source| EngineError::Driver {
-                        addr: pending.addr.clone(),
-                        source,
-                    })?;
-            match live {
-                Live::Absent => {
-                    state
-                        .journal(
-                            target,
-                            lease,
-                            JournalEntry::Removed {
-                                addr: pending.addr.clone(),
-                            },
-                        )
-                        .await?;
-                }
-                Live::Present { id: live_id, .. } => {
-                    let prev_digest = existing.map(|i| i.digest.clone()).unwrap_or_default();
-                    let prev_deletion = existing.map_or(pending.deletion, |i| i.deletion);
-                    let prev_deps =
-                        existing.map_or_else(|| pending.deps.clone(), |i| i.deps.clone());
-                    state
-                        .journal(
-                            target,
-                            lease,
-                            JournalEntry::Committed {
-                                addr: pending.addr.clone(),
-                                id: live_id,
-                                digest: prev_digest,
-                                physical: pending.physical.clone(),
-                                deletion: prev_deletion,
-                                deps: prev_deps,
-                            },
-                        )
-                        .await?;
-                }
-            }
-        }
-        PendingOp::Orphan => {
-            state
-                .journal(
-                    target,
-                    lease,
-                    JournalEntry::Removed {
-                        addr: pending.addr.clone(),
-                    },
-                )
-                .await?;
-        }
-    }
-
-    Ok(())
-}
-
-struct ReplaceResumeCtx<'a> {
-    target: &'a StackTarget,
-    lease: &'a Lease,
-    probe: &'a ResourceNode,
-    existing: Option<&'a InventoryItem>,
-    pending: &'a Pending,
-    old_id: &'a PhysicalId,
-    new_id: Option<&'a PhysicalId>,
-    strategy: ReplaceStrategy,
-}
-
-async fn resolve_replace_inner<S: StackStatePort + ?Sized>(
-    ctx: &ReplaceResumeCtx<'_>,
-    state: &S,
-    driver: &Arc<dyn Driver>,
-) -> Result<(), EngineError> {
-    // 1. If a replacement ID was already recorded (CreateBeforeDelete after create), verify it.
-    if let Some(nid) = ctx.new_id {
-        let live = driver
-            .describe(ctx.probe, Some(nid))
-            .await
-            .map_err(|source| EngineError::Driver {
-                addr: ctx.pending.addr.clone(),
-                source,
-            })?;
-        if let Live::Present { id, .. } = live {
-            if id != *ctx.old_id {
-                driver
-                    .delete(ctx.old_id)
-                    .await
-                    .map_err(|source| EngineError::Driver {
-                        addr: ctx.pending.addr.clone(),
-                        source,
-                    })?;
-            }
-            state
-                .journal(
-                    ctx.target,
-                    ctx.lease,
-                    JournalEntry::Committed {
-                        addr: ctx.pending.addr.clone(),
-                        id,
-                        digest: ctx.pending.desired_digest.clone(),
-                        physical: ctx.pending.physical.clone(),
-                        deletion: ctx.pending.deletion,
-                        deps: ctx.pending.deps.clone(),
-                    },
-                )
-                .await?;
-            return Ok(());
-        }
-    }
-
-    // 2. For CreateBeforeDelete, check whether a replacement was created right before crashing.
-    if ctx.strategy == ReplaceStrategy::CreateBeforeDelete {
-        let by_name =
-            driver
-                .describe(ctx.probe, None)
-                .await
-                .map_err(|source| EngineError::Driver {
-                    addr: ctx.pending.addr.clone(),
-                    source,
-                })?;
-        if let Live::Present { id, observed, .. } = by_name
-            && (id != *ctx.old_id || driver.diff(ctx.probe, &observed).is_empty())
-        {
-            if id != *ctx.old_id {
-                driver
-                    .delete(ctx.old_id)
-                    .await
-                    .map_err(|source| EngineError::Driver {
-                        addr: ctx.pending.addr.clone(),
-                        source,
-                    })?;
-            }
-            state
-                .journal(
-                    ctx.target,
-                    ctx.lease,
-                    JournalEntry::Committed {
-                        addr: ctx.pending.addr.clone(),
-                        id,
-                        digest: ctx.pending.desired_digest.clone(),
-                        physical: ctx.pending.physical.clone(),
-                        deletion: ctx.pending.deletion,
-                        deps: ctx.pending.deps.clone(),
-                    },
-                )
-                .await?;
-            return Ok(());
-        }
-    }
-
-    // 3. Otherwise inspect the old resource: if still present, restore ownership so re-plan retries;
-    //    if absent (DeleteBeforeCreate completed delete), remove so re-plan creates the replacement.
-    let old_live = driver
-        .describe(ctx.probe, Some(ctx.old_id))
+) -> Result<Live, EngineError> {
+    let mut live = drivers
+        .get(node.addr.kind)?
+        .describe(node, Some(id))
         .await
         .map_err(|source| EngineError::Driver {
-            addr: ctx.pending.addr.clone(),
+            addr: node.addr.clone(),
             source,
         })?;
-    match old_live {
-        Live::Present { id, .. } => {
-            let prev_digest = ctx.existing.map(|i| i.digest.clone()).unwrap_or_default();
-            state
-                .journal(
-                    ctx.target,
-                    ctx.lease,
-                    JournalEntry::Committed {
-                        addr: ctx.pending.addr.clone(),
-                        id,
-                        digest: prev_digest,
-                        physical: ctx.pending.physical.clone(),
-                        deletion: ctx.pending.deletion,
-                        deps: ctx.pending.deps.clone(),
-                    },
-                )
-                .await?;
-        }
-        Live::Absent => {
-            state
-                .journal(
-                    ctx.target,
-                    ctx.lease,
-                    JournalEntry::Removed {
-                        addr: ctx.pending.addr.clone(),
-                    },
-                )
-                .await?;
-        }
+    if let Live::Present { id: actual, .. } = &live
+        && actual != id
+    {
+        return Err(EngineError::Driver {
+            addr: node.addr.clone(),
+            source: crate::engine::error::DriverError::failed(
+                "exact identity lookup returned a different ID",
+            ),
+        });
     }
-    Ok(())
+    live.normalize_bindings();
+    Ok(live)
+}
+
+async fn resolve_one(
+    pending: &Pending,
+    record: &DeploymentRecord,
+    drivers: &DriverRegistry,
+) -> Result<JournalEntry, EngineError> {
+    let removed = || JournalEntry::Removed {
+        addr: pending.addr.clone(),
+    };
+    // Orphan is solely a state transition; it requires no service driver.
+    if pending.op == PendingOp::Orphan {
+        return Ok(removed());
+    }
+    let probe = pending.node();
+    let driver = drivers.get(pending.addr.kind)?;
+    let recover_create = || async {
+        let mut live = driver
+            .recover_create(&probe, &pending.operation_id)
+            .await
+            .map_err(|source| EngineError::Driver {
+                addr: pending.addr.clone(),
+                source,
+            })?;
+        live.normalize_bindings();
+        Ok::<_, EngineError>(live)
+    };
+    match &pending.op {
+        PendingOp::Create => match recover_create().await? {
+            Live::Present { id, bindings, .. } => {
+                let mut item = pending.item(id);
+                item.bindings = bindings;
+                Ok(item.committed(pending.addr.clone()))
+            }
+            Live::Absent => Ok(removed()),
+        },
+        PendingOp::Update { id } | PendingOp::Adopt { id } => {
+            match describe(&probe, id, drivers).await? {
+                Live::Present {
+                    id,
+                    observed,
+                    bindings,
+                    ..
+                } => {
+                    let mut item = pending.item(id);
+                    if !driver.diff(&probe, &observed).is_empty() || bindings != pending.bindings {
+                        item.digest = record
+                            .inventory
+                            .get(&pending.addr)
+                            .map(|i| i.digest.clone())
+                            .unwrap_or_default();
+                    }
+                    item.bindings = bindings;
+                    Ok(item.committed(pending.addr.clone()))
+                }
+                Live::Absent => Ok(removed()),
+            }
+        }
+        PendingOp::Delete { id } => match describe(&probe, id, drivers).await? {
+            Live::Absent => Ok(removed()),
+            Live::Present { .. } => Ok(record
+                .inventory
+                .get(&pending.addr)
+                .cloned()
+                .unwrap_or_else(|| pending.item(id.clone()))
+                .committed(pending.addr.clone())),
+        },
+        PendingOp::Replace { old, strategy } => {
+            if *strategy == ReplaceStrategy::CreateBeforeDelete
+                && let Live::Present { id, bindings, .. } = recover_create().await?
+            {
+                if id == old.id {
+                    return Err(EngineError::Driver {
+                        addr: pending.addr.clone(),
+                        source: crate::engine::error::DriverError::failed(
+                            "replacement creation returned the superseded identity",
+                        ),
+                    });
+                }
+                let mut item = pending.item(id);
+                item.bindings = bindings;
+                return Ok(JournalEntry::ReplacementCreated {
+                    addr: pending.addr.clone(),
+                    item,
+                    old: old.clone(),
+                });
+            }
+            // A failed or interrupted delete-before-create retains old ownership if the
+            // exact old identity is still present. The next plan can retry the replacement.
+            match describe(&old.probe(pending.addr.clone()), &old.id, drivers).await? {
+                Live::Present { .. } => Ok(old.clone().committed(pending.addr.clone())),
+                Live::Absent => Ok(removed()),
+            }
+        }
+        PendingOp::Orphan => Ok(removed()),
+    }
 }

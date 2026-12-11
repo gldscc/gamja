@@ -1,34 +1,53 @@
-//! Read-only planning and drift detection with bounded concurrent `describe`.
+//! Read-only planning, pending-aware validation and drift detection.
 
 use crate::engine::digest::canonical_json_digest;
 use crate::engine::driver::DriverRegistry;
-use crate::engine::error::{EngineError, PlanError};
-use crate::engine::graph::ResourceGraph;
-use crate::engine::state::{DeploymentRecord, StackStatePort, StackTarget};
+use crate::engine::error::{DriverError, EngineError, GraphError, PlanError};
+use crate::engine::graph::{
+    ResourceGraph, dependent_closure, old_dependency_edges, reverse_edges, reverse_waves,
+};
+use crate::engine::resume::project_pending;
+use crate::engine::state::{
+    DeploymentRecord, InventoryItem, JournalEntry, StackStatePort, StackTarget,
+};
 use crate::engine::types::{
-    Change, ChangeAction, ChangeReason, DeletionPolicy, Digest, DriftReport, FieldDiff, Live,
-    PLAN_FORMAT_V1, PhysicalId, Plan, PlanOptions, ReplaceStrategy, ResourceAddr, ResourceNode,
+    Change, ChangeAction, ChangeReason, DeletionPolicy, DependencyBinding, Digest, DriftReport,
+    FieldDiff, Live, PLAN_FORMAT_V1, Plan, PlanOptions, ReplaceStrategy, ResourceAddr,
+    ResourceNode,
 };
 use futures_util::stream::{self, StreamExt};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Internal planning output carrying live IDs and diffs so `apply` avoids duplicate `describe` calls.
 pub(crate) struct EvaluatedPlan {
     pub(crate) plan: Plan,
-    pub(crate) observed_ids: BTreeMap<ResourceAddr, PhysicalId>,
+    pub(crate) record: DeploymentRecord,
+    pub(crate) recovery: Vec<JournalEntry>,
+    pub(crate) existing: BTreeMap<ResourceAddr, InventoryItem>,
     pub(crate) diffs: BTreeMap<ResourceAddr, FieldDiff>,
+    pub(crate) cleanup: Vec<Vec<Cleanup>>,
+}
+
+pub(crate) struct Cleanup {
+    pub(crate) addr: ResourceAddr,
+    pub(crate) item: InventoryItem,
+    /// None denotes an old physical identity, not the current logical inventory item.
+    pub(crate) prune: Option<ChangeAction>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlanDigestInput<'a> {
-    base_generation: u64,
+    original: &'a DeploymentRecord,
+    recovered: &'a DeploymentRecord,
+    observations: Vec<(&'a ResourceAddr, &'a Live)>,
     changes: &'a [Change],
+    errors: &'a [PlanError],
+    detach: &'a [Vec<ResourceAddr>],
     spec_digest: &'a Digest,
 }
 
-/// Computes a deterministic reconcile [`Plan`] without mutating drivers or state.
+/// Computes a deterministic reconcile plan without mutating drivers or state.
 pub async fn plan<S: StackStatePort + ?Sized>(
     target: &StackTarget,
     graph: &ResourceGraph,
@@ -37,11 +56,11 @@ pub async fn plan<S: StackStatePort + ?Sized>(
     opts: &PlanOptions,
 ) -> Result<Plan, EngineError> {
     let record = state.load(target).await?;
-    let evaluated = plan_with_record(graph, &record, drivers, opts.concurrency).await?;
-    Ok(evaluated.plan)
+    Ok(plan_with_record(graph, &record, drivers, opts.concurrency)
+        .await?
+        .plan)
 }
 
-/// Detects drift by running [`plan`] and reporting every non-`NoOp` change as drift.
 pub async fn drift<S: StackStatePort + ?Sized>(
     target: &StackTarget,
     graph: &ResourceGraph,
@@ -50,13 +69,13 @@ pub async fn drift<S: StackStatePort + ?Sized>(
     opts: &PlanOptions,
 ) -> Result<DriftReport, EngineError> {
     let plan = plan(target, graph, state, drivers, opts).await?;
-    let drifted: Vec<Change> = plan
+    let drifted = plan
         .changes
         .iter()
         .filter(|c| c.action != ChangeAction::NoOp)
         .cloned()
         .collect();
-    let has_drift = !drifted.is_empty() || plan.has_errors();
+    let has_drift = plan.has_changes() || plan.has_errors();
     Ok(DriftReport {
         plan,
         drifted,
@@ -64,217 +83,513 @@ pub async fn drift<S: StackStatePort + ?Sized>(
     })
 }
 
-/// Core planner operating against an already-loaded [`DeploymentRecord`].
 pub(crate) async fn plan_with_record(
     graph: &ResourceGraph,
-    record: &DeploymentRecord,
+    original: &DeploymentRecord,
     drivers: &DriverRegistry,
     concurrency: usize,
 ) -> Result<EvaluatedPlan, EngineError> {
-    // Fail closed up front if any required driver is unregistered.
-    for node in graph.nodes().values() {
-        drivers.get(node.addr.kind)?;
-    }
+    let recovery = project_pending(original, drivers).await?;
+    let record = recovery.record;
+    let mut errors = Vec::new();
+    let mut observations = BTreeMap::new();
+    let mut existing = record.inventory.clone();
+
+    // Collect every observation before computing dependency constraints. Retained inventory-only
+    // nodes require no driver, so their recorded dependencies are conservatively preserved.
+    let mut probes: Vec<(ResourceNode, Option<InventoryItem>, bool)> = graph
+        .nodes()
+        .values()
+        .map(|node| {
+            (
+                node.clone(),
+                record.inventory.get(&node.addr).cloned(),
+                true,
+            )
+        })
+        .collect();
     for (addr, item) in &record.inventory {
         if !graph.nodes().contains_key(addr) && item.deletion == DeletionPolicy::Delete {
-            drivers.get(addr.kind)?;
+            probes.push((item.probe(addr.clone()), Some(item.clone()), false));
         }
     }
-
-    let bound = concurrency.max(1);
-    let pending_by_addr: BTreeMap<&ResourceAddr, &crate::engine::state::Pending> =
-        record.pending.iter().map(|p| (&p.addr, p)).collect();
-
-    // Describe all graph nodes with bounded parallelism.
-    let node_list: Vec<&ResourceNode> = graph.nodes().values().collect();
-    let described: Vec<Result<(&ResourceNode, Live), EngineError>> =
-        stream::iter(0..node_list.len())
-            .map(|idx| {
-                let node = node_list[idx];
-                let inv_id = record.inventory.get(&node.addr).map(|i| &i.id);
-                let pending_id = pending_by_addr
-                    .get(&node.addr)
-                    .and_then(|p| p.replacement_new_id());
-                let known_id = pending_id.or(inv_id);
-                describe_one_node(node, known_id, drivers)
-            })
-            .buffer_unordered(bound)
-            .collect()
-            .await;
-
-    let mut changes: Vec<Change> = Vec::with_capacity(graph.len() + record.inventory.len());
-    let mut errors: Vec<PlanError> = Vec::new();
-    let mut observed_ids: BTreeMap<ResourceAddr, PhysicalId> = BTreeMap::new();
-    let mut diffs: BTreeMap<ResourceAddr, FieldDiff> = BTreeMap::new();
-
-    for entry in described {
-        let (node, live) = entry?;
-        let driver = drivers.get(node.addr.kind)?;
-        let inv = record.inventory.get(&node.addr);
-        let pending = pending_by_addr.get(&node.addr).copied();
-
-        match live {
-            Live::Absent => {
-                let reason = if inv.is_some() {
-                    ChangeReason::DriftedDeleted
-                } else {
-                    ChangeReason::Missing
-                };
-                changes.push(Change {
+    let described = stream::iter(probes)
+        .map(|(node, item, desired)| async move {
+            let live = observe(&node, item.as_ref(), desired, drivers).await?;
+            Ok::<_, EngineError>((node, item, live, desired))
+        })
+        .buffer_unordered(concurrency.max(1))
+        .collect::<Vec<_>>()
+        .await;
+    for result in described {
+        let (node, item, mut live, desired) = result?;
+        live.normalize_bindings();
+        if let Live::Present { id, bindings, .. } = &mut live {
+            let owned = item.as_ref().filter(|i| i.id == *id);
+            let mut metadata = owned.cloned().unwrap_or_else(|| InventoryItem {
+                id: id.clone(),
+                digest: Digest::default(),
+                physical: node.physical.clone(),
+                deletion: node.deletion,
+                deps: node.deps.clone(),
+                bindings: Vec::new(),
+            });
+            metadata.bindings = bindings.clone();
+            existing.insert(node.addr.clone(), metadata);
+            if desired && owned.is_none() && !node.adopt {
+                errors.push(PlanError::NotOwned {
                     addr: node.addr.clone(),
                     physical: node.physical.clone(),
-                    action: ChangeAction::Create,
-                    fields: Vec::new(),
-                    reason,
+                    existing_id: id.clone(),
                 });
             }
-            Live::Present { id, observed, .. } => {
-                observed_ids.insert(node.addr.clone(), id.clone());
-                let is_owned = inv.is_some() || pending.is_some_and(|p| p.implies_ownership());
-
-                if !is_owned {
-                    if node.adopt {
-                        let diff = normalize_diff(driver.diff(node, &observed));
-                        if diff.has_immutable() && node.addr.kind.is_data_kind() {
-                            errors.push(PlanError::ImmutableChange {
-                                addr: node.addr.clone(),
-                                fields: diff.immutable_paths(),
-                            });
-                        } else {
-                            changes.push(Change {
-                                addr: node.addr.clone(),
-                                physical: node.physical.clone(),
-                                action: ChangeAction::Adopt,
-                                fields: diff.changes.clone(),
-                                reason: ChangeReason::Adopted,
-                            });
-                            diffs.insert(node.addr.clone(), diff);
-                        }
-                    } else {
-                        errors.push(PlanError::NotOwned {
-                            addr: node.addr.clone(),
-                            physical: node.physical.clone(),
-                            existing_id: id,
-                        });
-                    }
-                    continue;
-                }
-
-                let diff = normalize_diff(driver.diff(node, &observed));
-                if diff.is_empty() {
-                    changes.push(Change {
+            // A rename must not overwrite a separately existing resource at the incoming name.
+            if desired
+                && let Some(old) = owned
+                && old.physical != node.physical
+                && let Live::Present { id: other, .. } = drivers
+                    .get(node.addr.kind)?
+                    .describe(&node, None)
+                    .await
+                    .map_err(|source| EngineError::Driver {
                         addr: node.addr.clone(),
-                        physical: node.physical.clone(),
-                        action: ChangeAction::NoOp,
-                        fields: Vec::new(),
-                        reason: ChangeReason::InSync,
-                    });
-                } else if diff.has_immutable() {
-                    if node.addr.kind.is_data_kind() {
-                        errors.push(PlanError::ImmutableChange {
-                            addr: node.addr.clone(),
-                            fields: diff.immutable_paths(),
-                        });
-                    } else {
-                        if driver.replace_strategy() == ReplaceStrategy::DeleteBeforeCreate {
-                            for dep_addr in graph.transitive_dependents(&node.addr) {
-                                if dep_addr.kind.is_data_kind()
-                                    && (record.inventory.contains_key(&dep_addr)
-                                        || observed_ids.contains_key(&dep_addr))
-                                {
-                                    errors.push(PlanError::DataDependentDetach {
-                                        addr: node.addr.clone(),
-                                        dependent: dep_addr,
-                                    });
-                                }
-                            }
-                        }
-                        changes.push(Change {
-                            addr: node.addr.clone(),
-                            physical: node.physical.clone(),
-                            action: ChangeAction::Replace,
-                            fields: diff.changes.clone(),
-                            reason: ChangeReason::ImmutableFieldChanged,
-                        });
-                        diffs.insert(node.addr.clone(), diff);
-                    }
-                } else {
-                    changes.push(Change {
-                        addr: node.addr.clone(),
-                        physical: node.physical.clone(),
-                        action: ChangeAction::Update,
-                        fields: diff.changes.clone(),
-                        reason: ChangeReason::FieldChanged,
-                    });
-                    diffs.insert(node.addr.clone(), diff);
-                }
+                        source,
+                    })?
+                && other != *id
+            {
+                errors.push(PlanError::NotOwned {
+                    addr: node.addr.clone(),
+                    physical: node.physical.clone(),
+                    existing_id: other,
+                });
             }
+        } else if desired {
+            existing.remove(&node.addr);
         }
+        observations.insert(node.addr, live);
     }
 
-    // Inventory items absent from the desired graph become Delete or Orphan.
+    validate_unique_ownership(graph, &record, &existing, &mut errors);
+    let (mut changes, diffs) = classify(
+        graph,
+        &record,
+        &existing,
+        &observations,
+        drivers,
+        &mut errors,
+    )?;
     for (addr, item) in &record.inventory {
-        if graph.nodes().contains_key(addr) {
-            continue;
+        if !graph.nodes().contains_key(addr) {
+            let (action, reason) = match item.deletion {
+                DeletionPolicy::Delete => (ChangeAction::Delete, ChangeReason::Pruned),
+                DeletionPolicy::Retain => (ChangeAction::Orphan, ChangeReason::Retained),
+            };
+            changes.insert(
+                addr.clone(),
+                Change {
+                    addr: addr.clone(),
+                    physical: item.physical.clone(),
+                    action,
+                    reason,
+                    fields: Vec::new(),
+                },
+            );
         }
-        let (action, reason) = match item.deletion {
-            DeletionPolicy::Delete => (ChangeAction::Delete, ChangeReason::Pruned),
-            DeletionPolicy::Retain => (ChangeAction::Orphan, ChangeReason::Retained),
-        };
-        changes.push(Change {
-            addr: addr.clone(),
-            physical: item.physical.clone(),
-            action,
-            fields: Vec::new(),
-            reason,
-        });
     }
-
-    // Canonical deterministic ordering invariant to concurrent completion order.
-    changes.sort_by(|a, b| a.addr.cmp(&b.addr));
+    let old_edges = old_dependency_edges(&existing, &observations);
+    let detach = validate_detach(
+        graph,
+        &record,
+        &existing,
+        &old_edges,
+        &mut changes,
+        drivers,
+        &mut errors,
+    )?;
+    let cleanup = cleanup_waves(&record, &existing, &changes, &detach, drivers, &mut errors)?;
+    let changes: Vec<_> = changes.into_values().collect();
     errors.sort_by(|a, b| {
         a.addr()
             .cmp(b.addr())
             .then_with(|| a.to_string().cmp(&b.to_string()))
     });
-
+    errors.dedup();
     let plan_digest = canonical_json_digest(&PlanDigestInput {
-        base_generation: record.generation,
+        original,
+        recovered: &record,
+        observations: observations.iter().collect(),
         changes: &changes,
+        errors: &errors,
+        detach: &detach,
         spec_digest: graph.spec_digest(),
     })?;
-
+    let plan = Plan {
+        format: PLAN_FORMAT_V1.to_owned(),
+        base_generation: record.generation,
+        spec_digest: graph.spec_digest().clone(),
+        plan_digest,
+        changes,
+        errors,
+        detach,
+        retire: record.retiring.clone(),
+        recovery_entries: recovery.entries.len(),
+    };
     Ok(EvaluatedPlan {
-        plan: Plan {
-            format: PLAN_FORMAT_V1.to_owned(),
-            base_generation: record.generation,
-            spec_digest: graph.spec_digest().clone(),
-            plan_digest,
-            changes,
-            errors,
-        },
-        observed_ids,
+        plan,
+        record,
+        recovery: recovery.entries,
+        existing,
         diffs,
+        cleanup,
     })
 }
 
-fn normalize_diff(mut diff: FieldDiff) -> FieldDiff {
-    diff.changes.sort_by(|a, b| a.path.cmp(&b.path));
-    diff
+async fn observe(
+    node: &ResourceNode,
+    item: Option<&InventoryItem>,
+    desired: bool,
+    drivers: &DriverRegistry,
+) -> Result<Live, EngineError> {
+    let driver = drivers.get(node.addr.kind)?;
+    let describe = |id| async move {
+        driver
+            .describe(node, id)
+            .await
+            .map_err(|source| EngineError::Driver {
+                addr: node.addr.clone(),
+                source,
+            })
+    };
+    if let Some(item) = item {
+        match describe(Some(&item.id)).await? {
+            Live::Present { id, .. } if id != item.id => {
+                return Err(EngineError::Driver {
+                    addr: node.addr.clone(),
+                    source: DriverError::failed("exact identity lookup returned a different ID"),
+                });
+            }
+            live @ Live::Present { .. } => return Ok(live),
+            Live::Absent if !desired => return Ok(Live::Absent),
+            Live::Absent => {}
+        }
+    }
+    describe(None).await
 }
 
-async fn describe_one_node<'a>(
-    node: &'a ResourceNode,
-    known_id: Option<&'a PhysicalId>,
-    drivers: &'a DriverRegistry,
-) -> Result<(&'a ResourceNode, Live), EngineError> {
-    let driver = drivers.get(node.addr.kind)?;
-    let live = driver
-        .describe(node, known_id)
-        .await
-        .map_err(|source| EngineError::Driver {
-            addr: node.addr.clone(),
-            source,
-        })?;
-    Ok((node, live))
+fn validate_unique_ownership(
+    graph: &ResourceGraph,
+    record: &DeploymentRecord,
+    existing: &BTreeMap<ResourceAddr, InventoryItem>,
+    errors: &mut Vec<PlanError>,
+) {
+    fn claim<K: Ord>(
+        claims: &mut BTreeMap<K, ResourceAddr>,
+        key: K,
+        addr: &ResourceAddr,
+        errors: &mut Vec<PlanError>,
+    ) {
+        if let Some(other) = claims.get(&key) {
+            if other != addr {
+                errors.push(PlanError::PhysicalConflict {
+                    addr: addr.clone(),
+                    other: other.clone(),
+                });
+            }
+        } else {
+            claims.insert(key, addr.clone());
+        }
+    }
+    let mut ids = BTreeMap::new();
+    let mut names = BTreeMap::new();
+    for (addr, item) in record
+        .inventory
+        .iter()
+        .chain(existing)
+        .chain(record.retiring.iter().map(|r| (&r.addr, &r.old)))
+    {
+        claim(&mut ids, (addr.kind, item.id.clone()), addr, errors);
+        claim(&mut names, (addr.kind, item.physical.clone()), addr, errors);
+    }
+    for node in graph.nodes().values() {
+        claim(
+            &mut names,
+            (node.addr.kind, node.physical.clone()),
+            &node.addr,
+            errors,
+        );
+    }
+}
+
+type Changes = BTreeMap<ResourceAddr, Change>;
+type Diffs = BTreeMap<ResourceAddr, FieldDiff>;
+
+fn classify(
+    graph: &ResourceGraph,
+    record: &DeploymentRecord,
+    existing: &BTreeMap<ResourceAddr, InventoryItem>,
+    observations: &BTreeMap<ResourceAddr, Live>,
+    drivers: &DriverRegistry,
+    errors: &mut Vec<PlanError>,
+) -> Result<(Changes, Diffs), EngineError> {
+    let mut changes = Changes::new();
+    let mut diffs = Diffs::new();
+    let mut changing_ids = BTreeSet::new();
+    for level in graph.levels() {
+        for addr in level {
+            let node = &graph.nodes()[addr];
+            let driver = drivers.get(addr.kind)?;
+            let inv = record.inventory.get(addr);
+            let (action, reason, diff) = match &observations[addr] {
+                Live::Absent => (
+                    ChangeAction::Create,
+                    if inv.is_some() {
+                        ChangeReason::DriftedDeleted
+                    } else {
+                        ChangeReason::Missing
+                    },
+                    FieldDiff::empty(),
+                ),
+                Live::Present {
+                    id,
+                    observed,
+                    bindings,
+                    ..
+                } => {
+                    let diff = FieldDiff::from_changes(driver.diff(node, observed).changes);
+                    let owned = inv.is_some_and(|i| i.id == *id);
+                    let physical_changed = owned && existing[addr].physical != node.physical;
+                    let expected_bindings: Vec<_> = node
+                        .deps
+                        .iter()
+                        .filter_map(|dep| {
+                            existing.get(dep).map(|item| DependencyBinding {
+                                addr: dep.clone(),
+                                id: item.id.clone(),
+                            })
+                        })
+                        .collect();
+                    let binding_changed = *bindings != expected_bindings
+                        || node.deps.iter().any(|d| changing_ids.contains(d));
+                    let immutable_binding =
+                        binding_changed && driver.binding_change_requires_replacement(node);
+                    if diff.has_immutable() || physical_changed || immutable_binding {
+                        if addr.kind.is_data_kind() {
+                            let mut fields = diff.immutable_paths();
+                            if physical_changed {
+                                fields.push("/physical".to_owned());
+                            }
+                            if immutable_binding {
+                                fields.push("/dependencies".to_owned());
+                            }
+                            errors.push(PlanError::ImmutableChange {
+                                addr: addr.clone(),
+                                fields,
+                            });
+                        }
+                        (
+                            ChangeAction::Replace,
+                            ChangeReason::ImmutableFieldChanged,
+                            diff,
+                        )
+                    } else if !owned {
+                        (ChangeAction::Adopt, ChangeReason::Adopted, diff)
+                    } else if binding_changed {
+                        (ChangeAction::Update, ChangeReason::DependencyChanged, diff)
+                    } else if diff.is_empty() {
+                        (ChangeAction::NoOp, ChangeReason::InSync, diff)
+                    } else {
+                        (ChangeAction::Update, ChangeReason::FieldChanged, diff)
+                    }
+                }
+            };
+            if matches!(action, ChangeAction::Create | ChangeAction::Replace) {
+                changing_ids.insert(addr.clone());
+            }
+            changes.insert(
+                addr.clone(),
+                Change {
+                    addr: addr.clone(),
+                    physical: node.physical.clone(),
+                    action,
+                    reason,
+                    fields: diff.changes.clone(),
+                },
+            );
+            diffs.insert(addr.clone(), diff);
+        }
+    }
+    Ok((changes, diffs))
+}
+
+fn validate_detach(
+    graph: &ResourceGraph,
+    record: &DeploymentRecord,
+    existing: &BTreeMap<ResourceAddr, InventoryItem>,
+    old_edges: &BTreeMap<ResourceAddr, BTreeSet<ResourceAddr>>,
+    changes: &mut Changes,
+    drivers: &DriverRegistry,
+    errors: &mut Vec<PlanError>,
+) -> Result<Vec<Vec<ResourceAddr>>, EngineError> {
+    let reverse = reverse_edges(old_edges);
+    let mut to_detach = BTreeSet::new();
+    for change in changes
+        .values()
+        .filter(|c| c.action == ChangeAction::Replace)
+    {
+        let root = &change.addr;
+        if drivers.get(root.kind)?.replace_strategy() != ReplaceStrategy::DeleteBeforeCreate {
+            continue;
+        }
+        for dependent in dependent_closure(root, |addr| reverse.get(addr).into_iter().flatten()) {
+            let item = &existing[&dependent];
+            if dependent.kind.is_data_kind() {
+                errors.push(PlanError::DataDependentDetach {
+                    addr: root.clone(),
+                    dependent,
+                });
+            } else if item.deletion == DeletionPolicy::Retain
+                || graph
+                    .node(&dependent)
+                    .is_some_and(|node| node.deletion == DeletionPolicy::Retain)
+            {
+                errors.push(PlanError::RetainedDependentDetach {
+                    addr: root.clone(),
+                    dependent,
+                });
+            } else {
+                to_detach.insert(dependent);
+            }
+        }
+        check_retiring_dependencies(record, existing, root, errors);
+    }
+    for addr in &to_detach {
+        check_retiring_dependencies(record, existing, addr, errors);
+        if graph.nodes().contains_key(addr)
+            && let Some(change) = changes.get_mut(addr)
+        {
+            change.action = ChangeAction::Replace;
+            change.reason = ChangeReason::DependencyChanged;
+        }
+    }
+    // Validate both old detach and cleanup ordering before writes.
+    let selected: BTreeMap<_, _> = old_edges
+        .iter()
+        .filter(|(addr, _)| to_detach.contains(*addr))
+        .map(|(addr, deps)| (addr.clone(), deps.clone()))
+        .collect();
+    reverse_waves(&selected)
+        .ok_or_else(|| EngineError::Graph(GraphError::Cycle(selected.into_keys().collect())))
+}
+
+fn check_retiring_dependencies(
+    record: &DeploymentRecord,
+    existing: &BTreeMap<ResourceAddr, InventoryItem>,
+    root: &ResourceAddr,
+    errors: &mut Vec<PlanError>,
+) {
+    if let Some(item) = existing.get(root) {
+        for retirement in &record.retiring {
+            if retirement
+                .old
+                .bindings
+                .iter()
+                .any(|b| b.addr.kind == root.kind && b.id == item.id)
+            {
+                errors.push(PlanError::RetiringDependentDetach {
+                    addr: root.clone(),
+                    dependent: retirement.addr.clone(),
+                });
+            }
+        }
+    }
+}
+
+fn cleanup_waves(
+    record: &DeploymentRecord,
+    existing: &BTreeMap<ResourceAddr, InventoryItem>,
+    changes: &Changes,
+    detach: &[Vec<ResourceAddr>],
+    drivers: &DriverRegistry,
+    errors: &mut Vec<PlanError>,
+) -> Result<Vec<Vec<Cleanup>>, EngineError> {
+    let detached: BTreeSet<_> = detach.iter().flatten().collect();
+    // Physical (kind, ID) keys allow a current pruned resource and one or more old
+    // replaced resources at the same logical address to participate in one ordering.
+    let mut tasks = BTreeMap::new();
+    for retirement in &record.retiring {
+        tasks.insert(
+            (retirement.addr.kind, retirement.old.id.clone()),
+            Cleanup {
+                addr: retirement.addr.clone(),
+                item: retirement.old.clone(),
+                prune: None,
+            },
+        );
+    }
+    for change in changes.values() {
+        if detached.contains(&change.addr) {
+            continue;
+        }
+        let prune = match change.action {
+            ChangeAction::Delete | ChangeAction::Orphan => Some(change.action),
+            ChangeAction::Replace
+                if drivers.get(change.addr.kind)?.replace_strategy()
+                    == ReplaceStrategy::CreateBeforeDelete =>
+            {
+                None
+            }
+            _ => continue,
+        };
+        if let Some(item) = existing.get(&change.addr) {
+            tasks.insert(
+                (change.addr.kind, item.id.clone()),
+                Cleanup {
+                    addr: change.addr.clone(),
+                    item: item.clone(),
+                    prune,
+                },
+            );
+        }
+    }
+    let edges: BTreeMap<_, BTreeSet<_>> = tasks
+        .iter()
+        .map(|(key, task)| {
+            let deps = task
+                .item
+                .bindings
+                .iter()
+                .map(|b| (b.addr.kind, b.id.clone()))
+                .collect();
+            (key.clone(), deps)
+        })
+        .collect();
+    let reverse = reverse_edges(&edges);
+    // Only retained resources which still refer to a retiring physical identity
+    // (possibly through other cleanup tasks) prevent replacement cleanup. A
+    // dependent already rebound to its successor can safely be orphaned.
+    for (key, task) in tasks.iter().filter(|(_, task)| task.prune.is_none()) {
+        for dependent in dependent_closure(key, |id| reverse.get(id).into_iter().flatten()) {
+            if let Some(retained) = tasks.get(&dependent)
+                && retained.prune == Some(ChangeAction::Orphan)
+            {
+                errors.push(PlanError::RetainedDependentDetach {
+                    addr: task.addr.clone(),
+                    dependent: retained.addr.clone(),
+                });
+            }
+        }
+    }
+    let waves = reverse_waves(&edges).ok_or_else(|| {
+        EngineError::Graph(GraphError::Cycle(
+            tasks.values().map(|t| t.addr.clone()).collect(),
+        ))
+    })?;
+    Ok(waves
+        .into_iter()
+        .map(|wave| {
+            wave.into_iter()
+                .filter_map(|key| tasks.remove(&key))
+                .collect()
+        })
+        .collect())
 }

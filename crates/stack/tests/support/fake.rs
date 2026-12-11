@@ -1,14 +1,15 @@
 //! Deterministic fake drivers and shared cluster harness for testing the reconcile engine.
 
+use super::memory_state::InMemoryStackState;
 use async_trait::async_trait;
 use model::AtomicPeak;
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
-use stack::engine::driver::{Driver, DriverRegistry};
+use stack::engine::driver::{Driver, DriverRegistry, MutationFence};
 use stack::engine::error::DriverError;
 use stack::engine::types::{
-    FieldChange, FieldDiff, Live, PhysicalId, PhysicalName, ReplaceStrategy, ResourceAddr,
-    ResourceKind, ResourceNode,
+    DependencyBinding, Digest, FieldChange, FieldDiff, Live, PhysicalId, PhysicalName,
+    ReplaceStrategy, ResourceAddr, ResourceKind, ResourceNode,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -43,6 +44,8 @@ pub struct FakeLiveResource {
     pub observed: Value,
     pub owned_marker: Option<String>,
     pub seq: u64,
+    pub bindings: Vec<DependencyBinding>,
+    pub operation_id: Option<Digest>,
 }
 
 /// Crash-injection trigger that suspends the driver immediately after mutation `target_seq`
@@ -53,9 +56,20 @@ pub struct CrashTrigger {
     pub reached: Arc<Notify>,
 }
 
+/// Pauses a remote mutation before it reaches the authoritative lease check.
+/// The remote task outlives cancellation of the apply future.
+#[derive(Clone)]
+pub struct RemoteGate {
+    pub op: FakeOp,
+    pub started: Arc<Notify>,
+    pub resume: Arc<Notify>,
+    pub finished: Arc<Notify>,
+}
+
 #[derive(Default)]
 struct ClusterState {
     resources: BTreeMap<PhysicalId, FakeLiveResource>,
+    aliases: BTreeMap<(ResourceKind, PhysicalName), PhysicalId>,
     events: Vec<FakeEvent>,
     create_counts: BTreeMap<ResourceAddr, usize>,
     update_counts: BTreeMap<ResourceAddr, usize>,
@@ -64,8 +78,11 @@ struct ClusterState {
     fail_update_once: BTreeSet<ResourceAddr>,
     fail_delete_once: BTreeSet<PhysicalId>,
     describe_latency: Duration,
+    describe_latency_by_kind: BTreeMap<ResourceKind, Duration>,
     mutation_latency: Duration,
     crash_trigger: Option<CrashTrigger>,
+    remote_gate: Option<RemoteGate>,
+    strict_dependency_deletes: bool,
 }
 
 /// Shared in-memory live cloud backend backing a set of [`FakeDriver`] instances.
@@ -95,10 +112,10 @@ impl FakeCluster {
     }
 
     /// Builds a [`DriverRegistry`] containing a [`FakeDriver`] for all 12 [`ResourceKind`]s.
-    pub fn registry(self: &Arc<Self>) -> DriverRegistry {
+    pub fn registry(self: &Arc<Self>, authority: &InMemoryStackState) -> DriverRegistry {
         let mut reg = DriverRegistry::new();
         for kind in ResourceKind::ALL {
-            reg.register(Arc::new(FakeDriver::new(Arc::clone(self), kind)));
+            reg.register(Arc::new(FakeDriver::new(Arc::clone(self), kind, authority)));
         }
         reg
     }
@@ -106,6 +123,21 @@ impl FakeCluster {
     /// Sets artificial latency injected into every `describe` call.
     pub fn set_describe_latency(&self, latency: Duration) {
         self.state.lock().describe_latency = latency;
+    }
+
+    pub fn set_kind_describe_latency(&self, kind: ResourceKind, latency: Duration) {
+        self.state
+            .lock()
+            .describe_latency_by_kind
+            .insert(kind, latency);
+    }
+
+    pub fn enforce_dependencies(&self) {
+        self.state.lock().strict_dependency_deletes = true;
+    }
+
+    pub fn set_remote_gate(&self, gate: RemoteGate) {
+        self.state.lock().remote_gate = Some(gate);
     }
 
     /// Sets artificial latency injected into every mutating driver call.
@@ -153,8 +185,22 @@ impl FakeCluster {
                 observed,
                 owned_marker: None,
                 seq,
+                bindings: Vec::new(),
+                operation_id: None,
             },
         );
+    }
+
+    pub fn seed_alias(&self, kind: ResourceKind, name: PhysicalName, id: PhysicalId) {
+        self.state.lock().aliases.insert((kind, name), id);
+    }
+
+    pub fn bind_live(&self, id: &PhysicalId, bindings: Vec<DependencyBinding>) {
+        let mut state = self.state.lock();
+        let Some(resource) = state.resources.get_mut(id) else {
+            panic!("missing seeded resource {id}");
+        };
+        resource.bindings = bindings;
     }
 
     /// Mutates a live resource out-of-band to simulate external drift.
@@ -250,11 +296,16 @@ pub struct FakeDriver {
     kind: ResourceKind,
     replace_strategy: ReplaceStrategy,
     immutable_fields: BTreeSet<String>,
+    authority: InMemoryStackState,
 }
 
 impl FakeDriver {
     /// Creates a fake driver with sensible default strategy and immutable fields for `kind`.
-    pub fn new(cluster: Arc<FakeCluster>, kind: ResourceKind) -> Self {
+    pub fn new(
+        cluster: Arc<FakeCluster>,
+        kind: ResourceKind,
+        authority: &InMemoryStackState,
+    ) -> Self {
         let replace_strategy = match kind {
             ResourceKind::Function | ResourceKind::Trigger => ReplaceStrategy::CreateBeforeDelete,
             _ => ReplaceStrategy::DeleteBeforeCreate,
@@ -276,6 +327,7 @@ impl FakeDriver {
             kind,
             replace_strategy,
             immutable_fields,
+            authority: authority.clone(),
         }
     }
 
@@ -283,6 +335,53 @@ impl FakeDriver {
     pub fn with_replace_strategy(mut self, strategy: ReplaceStrategy) -> Self {
         self.replace_strategy = strategy;
         self
+    }
+
+    async fn remote_mutation<T, F>(
+        &self,
+        op: FakeOp,
+        fence: &dyn MutationFence,
+        effect: F,
+    ) -> Result<T, DriverError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut ClusterState, &FakeCluster) -> Result<T, DriverError> + Send + 'static,
+    {
+        let cluster = Arc::clone(&self.cluster);
+        let authority = self.authority.clone();
+        let target = fence.target().clone();
+        let lease = fence.lease();
+        // Simulate an independently executing service request, not cancellation-safe local work.
+        tokio::spawn(async move {
+            let (latency, gate) = {
+                let mut state = cluster.state.lock();
+                let gate = if state.remote_gate.as_ref().is_some_and(|g| g.op == op) {
+                    state.remote_gate.take()
+                } else {
+                    None
+                };
+                (state.mutation_latency, gate)
+            };
+            if let Some(gate) = &gate {
+                gate.started.notify_one();
+                gate.resume.notified().await;
+            }
+            if !latency.is_zero() {
+                tokio::time::sleep(latency).await;
+            }
+            let result = authority
+                .with_lease(&target, &lease, || {
+                    // Authority lock -> live mutation lock is the only nested lock order.
+                    effect(&mut cluster.state.lock(), &cluster)
+                })
+                .map_err(|err| DriverError::failed(err.to_string()));
+            if let Some(gate) = &gate {
+                gate.finished.notify_one();
+            }
+            result?
+        })
+        .await
+        .map_err(|err| DriverError::failed(err.to_string()))?
     }
 }
 
@@ -310,7 +409,14 @@ impl Driver for FakeDriver {
             counter: &self.cluster.in_flight_describes,
         };
 
-        let latency = self.cluster.state.lock().describe_latency;
+        let latency = {
+            let state = self.cluster.state.lock();
+            state
+                .describe_latency_by_kind
+                .get(&self.kind)
+                .copied()
+                .unwrap_or(state.describe_latency)
+        };
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;
         }
@@ -324,12 +430,23 @@ impl Driver for FakeDriver {
                     id: pid.clone(),
                     observed: res.observed.clone(),
                     owned_marker: res.owned_marker.clone(),
+                    bindings: res.bindings.clone(),
                 });
             }
             return Ok(Live::Absent);
         }
 
         // Lookup by (kind, physical) returning the most recently created matching resource.
+        if let Some(pid) = guard.aliases.get(&(self.kind, node.physical.clone()))
+            && let Some(res) = guard.resources.get(pid)
+        {
+            return Ok(Live::Present {
+                id: pid.clone(),
+                observed: res.observed.clone(),
+                owned_marker: res.owned_marker.clone(),
+                bindings: res.bindings.clone(),
+            });
+        }
         let found = guard
             .resources
             .iter()
@@ -341,9 +458,33 @@ impl Driver for FakeDriver {
                 id: pid.clone(),
                 observed: res.observed.clone(),
                 owned_marker: res.owned_marker.clone(),
+                bindings: res.bindings.clone(),
             }),
             None => Ok(Live::Absent),
         }
+    }
+
+    async fn recover_create(
+        &self,
+        node: &ResourceNode,
+        operation_id: &Digest,
+    ) -> Result<Live, DriverError> {
+        let guard = self.cluster.state.lock();
+        let found = guard.resources.iter().find(|(_, resource)| {
+            resource.kind == self.kind
+                && resource.addr.as_ref() == Some(&node.addr)
+                && resource.physical == node.physical
+                && resource.operation_id.as_ref() == Some(operation_id)
+        });
+        Ok(match found {
+            Some((id, resource)) => Live::Present {
+                id: id.clone(),
+                observed: resource.observed.clone(),
+                owned_marker: resource.owned_marker.clone(),
+                bindings: resource.bindings.clone(),
+            },
+            None => Live::Absent,
+        })
     }
 
     fn diff(&self, node: &ResourceNode, live: &Value) -> FieldDiff {
@@ -379,64 +520,59 @@ impl Driver for FakeDriver {
         self.replace_strategy
     }
 
-    async fn create(&self, node: &ResourceNode) -> Result<PhysicalId, DriverError> {
-        let latency = self.cluster.state.lock().mutation_latency;
-        if !latency.is_zero() {
-            tokio::time::sleep(latency).await;
-        }
+    fn binding_change_requires_replacement(&self, _node: &ResourceNode) -> bool {
+        false
+    }
 
-        let (id, seq) = {
-            let mut guard = self.cluster.state.lock();
+    async fn create(
+        &self,
+        node: &ResourceNode,
+        bindings: &[DependencyBinding],
+        operation_id: &Digest,
+        fence: &dyn MutationFence,
+    ) -> Result<PhysicalId, DriverError> {
+        let node = node.clone();
+        let bindings = bindings.to_vec();
+        let operation_id = operation_id.clone();
+        let strategy = self.replace_strategy;
+        let kind = self.kind;
+        let (id, seq) = self.remote_mutation(FakeOp::Create, fence, move |guard, cluster| {
             if guard.fail_create_once.remove(&node.addr) {
-                return Err(DriverError::retryable(format!(
-                    "injected create failure for {}",
-                    node.addr
-                )));
+                return Err(DriverError::retryable(format!("injected create failure for {}", node.addr)));
             }
-
-            let id_seq = self.cluster.next_id.fetch_add(1, Ordering::Relaxed);
-            let id = match self.replace_strategy {
-                ReplaceStrategy::CreateBeforeDelete => PhysicalId(format!(
-                    "{}:{}:{id_seq}",
-                    self.kind.as_str(),
-                    node.physical.as_str()
-                )),
+            if let Some((id, _)) = guard.resources.iter().find(|(_, res)| {
+                res.operation_id.as_ref() == Some(&operation_id)
+            }) {
+                return Ok((id.clone(), None));
+            }
+            validate_bindings(guard, &bindings)?;
+            let id_seq = cluster.next_id.fetch_add(1, Ordering::Relaxed);
+            let id = match strategy {
+                ReplaceStrategy::CreateBeforeDelete =>
+                    PhysicalId(format!("{}:{}:{id_seq}", kind.as_str(), node.physical.as_str())),
                 ReplaceStrategy::DeleteBeforeCreate => {
-                    let candidate =
-                        PhysicalId(format!("{}:{}", self.kind.as_str(), node.physical.as_str()));
+                    let candidate = PhysicalId(format!("{}:{}", kind.as_str(), node.physical.as_str()));
                     if guard.resources.contains_key(&candidate) {
-                        return Err(DriverError::failed(format!(
-                            "resource `{candidate}` already exists (DeleteBeforeCreate conflict)"
-                        )));
+                        return Err(DriverError::failed(format!("resource `{candidate}` already exists (DeleteBeforeCreate conflict)")));
                     }
                     candidate
                 }
             };
-
-            guard.resources.insert(
-                id.clone(),
-                FakeLiveResource {
-                    kind: self.kind,
-                    addr: Some(node.addr.clone()),
-                    physical: node.physical.clone(),
-                    observed: node.desired.clone(),
-                    owned_marker: Some(node.addr.to_key()),
-                    seq: id_seq,
-                },
-            );
+            guard.resources.insert(id.clone(), FakeLiveResource {
+                kind, addr: Some(node.addr.clone()), physical: node.physical.clone(),
+                observed: node.desired.clone(), owned_marker: Some(node.addr.to_key()),
+                seq: id_seq, bindings, operation_id: Some(operation_id),
+            });
             *guard.create_counts.entry(node.addr.clone()).or_insert(0) += 1;
             guard.events.push(FakeEvent {
-                op: FakeOp::Create,
-                kind: self.kind,
-                addr: Some(node.addr.clone()),
-                physical: Some(node.physical.clone()),
-                id: id.clone(),
+                op: FakeOp::Create, kind, addr: Some(node.addr), physical: Some(node.physical), id: id.clone(),
             });
-            let mut_seq = self.cluster.total_mutations.fetch_add(1, Ordering::SeqCst) + 1;
-            (id, mut_seq)
-        };
-
-        self.cluster.maybe_trigger_crash(seq).await;
+            let seq = cluster.total_mutations.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok((id, Some(seq)))
+        }).await?;
+        if let Some(seq) = seq {
+            self.cluster.maybe_trigger_crash(seq).await;
+        }
         Ok(id)
     }
 
@@ -445,70 +581,97 @@ impl Driver for FakeDriver {
         node: &ResourceNode,
         id: &PhysicalId,
         _diff: &FieldDiff,
+        bindings: &[DependencyBinding],
+        fence: &dyn MutationFence,
     ) -> Result<(), DriverError> {
-        let latency = self.cluster.state.lock().mutation_latency;
-        if !latency.is_zero() {
-            tokio::time::sleep(latency).await;
-        }
-
-        let seq = {
-            let mut guard = self.cluster.state.lock();
-            if guard.fail_update_once.remove(&node.addr) {
-                return Err(DriverError::retryable(format!(
-                    "injected update failure for {}",
-                    node.addr
-                )));
-            }
-
-            let res = guard
-                .resources
-                .get_mut(id)
-                .ok_or_else(|| DriverError::NotFound(id.0.clone()))?;
-            res.observed = node.desired.clone();
-            res.owned_marker = Some(node.addr.to_key());
-            *guard.update_counts.entry(node.addr.clone()).or_insert(0) += 1;
-            guard.events.push(FakeEvent {
-                op: FakeOp::Update,
-                kind: self.kind,
-                addr: Some(node.addr.clone()),
-                physical: Some(node.physical.clone()),
-                id: id.clone(),
-            });
-            self.cluster.total_mutations.fetch_add(1, Ordering::SeqCst) + 1
-        };
-
+        let node = node.clone();
+        let id = id.clone();
+        let bindings = bindings.to_vec();
+        let kind = self.kind;
+        let seq = self
+            .remote_mutation(FakeOp::Update, fence, move |guard, cluster| {
+                if guard.fail_update_once.remove(&node.addr) {
+                    return Err(DriverError::retryable(format!(
+                        "injected update failure for {}",
+                        node.addr
+                    )));
+                }
+                validate_bindings(guard, &bindings)?;
+                let res = guard
+                    .resources
+                    .get_mut(&id)
+                    .ok_or_else(|| DriverError::NotFound(id.0.clone()))?;
+                res.observed = node.desired.clone();
+                res.owned_marker = Some(node.addr.to_key());
+                res.bindings = bindings;
+                *guard.update_counts.entry(node.addr.clone()).or_insert(0) += 1;
+                guard.events.push(FakeEvent {
+                    op: FakeOp::Update,
+                    kind,
+                    addr: Some(node.addr),
+                    physical: Some(node.physical),
+                    id,
+                });
+                Ok(cluster.total_mutations.fetch_add(1, Ordering::SeqCst) + 1)
+            })
+            .await?;
         self.cluster.maybe_trigger_crash(seq).await;
         Ok(())
     }
 
-    async fn delete(&self, id: &PhysicalId) -> Result<(), DriverError> {
-        let latency = self.cluster.state.lock().mutation_latency;
-        if !latency.is_zero() {
-            tokio::time::sleep(latency).await;
-        }
-
-        let seq = {
-            let mut guard = self.cluster.state.lock();
-            if guard.fail_delete_once.remove(id) {
-                return Err(DriverError::retryable(format!(
-                    "injected delete failure for {id}"
-                )));
-            }
-
-            // Absent counts as success per Driver contract.
-            let removed = guard.resources.remove(id);
-            *guard.delete_counts.entry(id.clone()).or_insert(0) += 1;
-            guard.events.push(FakeEvent {
-                op: FakeOp::Delete,
-                kind: self.kind,
-                addr: removed.as_ref().and_then(|r| r.addr.clone()),
-                physical: removed.as_ref().map(|r| r.physical.clone()),
-                id: id.clone(),
-            });
-            self.cluster.total_mutations.fetch_add(1, Ordering::SeqCst) + 1
-        };
-
+    async fn delete(&self, id: &PhysicalId, fence: &dyn MutationFence) -> Result<(), DriverError> {
+        let id = id.clone();
+        let kind = self.kind;
+        let seq = self
+            .remote_mutation(FakeOp::Delete, fence, move |guard, cluster| {
+                if guard.fail_delete_once.remove(&id) {
+                    return Err(DriverError::retryable(format!(
+                        "injected delete failure for {id}"
+                    )));
+                }
+                if guard.strict_dependency_deletes
+                    && guard.resources.values().any(|res| {
+                        res.bindings
+                            .iter()
+                            .any(|binding| binding.addr.kind == kind && binding.id == id)
+                    })
+                {
+                    return Err(DriverError::failed(format!(
+                        "cannot delete {id} while live dependents reference it"
+                    )));
+                }
+                let removed = guard.resources.remove(&id);
+                *guard.delete_counts.entry(id.clone()).or_insert(0) += 1;
+                guard.events.push(FakeEvent {
+                    op: FakeOp::Delete,
+                    kind,
+                    addr: removed.as_ref().and_then(|r| r.addr.clone()),
+                    physical: removed.as_ref().map(|r| r.physical.clone()),
+                    id,
+                });
+                Ok(cluster.total_mutations.fetch_add(1, Ordering::SeqCst) + 1)
+            })
+            .await?;
         self.cluster.maybe_trigger_crash(seq).await;
         Ok(())
     }
+}
+
+fn validate_bindings(
+    state: &ClusterState,
+    bindings: &[DependencyBinding],
+) -> Result<(), DriverError> {
+    for binding in bindings {
+        if !state
+            .resources
+            .get(&binding.id)
+            .is_some_and(|resource| resource.kind == binding.addr.kind)
+        {
+            return Err(DriverError::failed(format!(
+                "missing physical binding for {}",
+                binding.addr
+            )));
+        }
+    }
+    Ok(())
 }

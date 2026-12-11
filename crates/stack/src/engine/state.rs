@@ -2,10 +2,12 @@
 
 use crate::engine::error::StateError;
 use crate::engine::types::{
-    DeletionPolicy, Digest, PhysicalId, PhysicalName, ReplaceStrategy, ResourceAddr,
+    DeletionPolicy, DependencyBinding, Digest, PhysicalId, PhysicalName, ReplaceStrategy,
+    ResourceAddr, ResourceNode,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
@@ -39,7 +41,8 @@ impl fmt::Display for StackTarget {
     }
 }
 
-/// Exclusive deployment lease token guarding journal and commit mutations.
+/// Exclusive deployment lease token guarding journal, commit and driver mutations.
+/// Tokens must be unique across acquisitions of the same deployment, including after restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lease {
@@ -53,17 +56,20 @@ pub struct Lease {
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum PendingOp {
     Create,
-    Update,
+    Update {
+        id: PhysicalId,
+    },
     Replace {
-        old_id: PhysicalId,
-        new_id: Option<PhysicalId>,
+        old: InventoryItem,
         strategy: ReplaceStrategy,
     },
     Delete {
         id: PhysicalId,
     },
     Orphan,
-    Adopt,
+    Adopt {
+        id: PhysicalId,
+    },
 }
 
 /// One unresolved write-ahead journal entry persisted before a driver mutation.
@@ -74,26 +80,35 @@ pub struct Pending {
     pub op: PendingOp,
     pub physical: PhysicalName,
     pub desired_digest: Digest,
+    pub desired: Value,
+    /// Idempotency identity of the journaled mutation, not of the incoming specification.
+    pub operation_id: Digest,
     pub deletion: DeletionPolicy,
-    #[serde(default)]
     pub deps: Vec<ResourceAddr>,
+    pub bindings: Vec<DependencyBinding>,
 }
 
 impl Pending {
-    /// Returns `true` when this pending operation establishes or presupposes ownership
-    /// of a live resource for `addr`.
-    pub fn implies_ownership(&self) -> bool {
-        matches!(
-            self.op,
-            PendingOp::Create | PendingOp::Update | PendingOp::Replace { .. } | PendingOp::Adopt
-        )
+    pub(crate) fn node(&self) -> ResourceNode {
+        ResourceNode {
+            addr: self.addr.clone(),
+            physical: self.physical.clone(),
+            desired: self.desired.clone(),
+            desired_digest: self.desired_digest.clone(),
+            deletion: self.deletion,
+            deps: self.deps.clone(),
+            adopt: false,
+        }
     }
 
-    /// Returns the newly created ID recorded during a two-phase replace, if any.
-    pub fn replacement_new_id(&self) -> Option<&PhysicalId> {
-        match &self.op {
-            PendingOp::Replace { new_id, .. } => new_id.as_ref(),
-            _ => None,
+    pub(crate) fn item(&self, id: PhysicalId) -> InventoryItem {
+        InventoryItem {
+            id,
+            digest: self.desired_digest.clone(),
+            physical: self.physical.clone(),
+            deletion: self.deletion,
+            deps: self.deps.clone(),
+            bindings: self.bindings.clone(),
         }
     }
 }
@@ -104,11 +119,44 @@ impl Pending {
 pub struct InventoryItem {
     pub id: PhysicalId,
     pub digest: Digest,
-    #[serde(default)]
     pub physical: PhysicalName,
     pub deletion: DeletionPolicy,
-    #[serde(default)]
     pub deps: Vec<ResourceAddr>,
+    pub bindings: Vec<DependencyBinding>,
+}
+
+impl InventoryItem {
+    pub(crate) fn committed(self, addr: ResourceAddr) -> JournalEntry {
+        JournalEntry::Committed {
+            addr,
+            id: self.id,
+            digest: self.digest,
+            physical: self.physical,
+            deletion: self.deletion,
+            deps: self.deps,
+            bindings: self.bindings,
+        }
+    }
+
+    pub(crate) fn probe(&self, addr: ResourceAddr) -> ResourceNode {
+        ResourceNode {
+            addr,
+            physical: self.physical.clone(),
+            desired: Value::Null,
+            desired_digest: self.digest.clone(),
+            deps: self.deps.clone(),
+            deletion: self.deletion,
+            adopt: false,
+        }
+    }
+}
+
+/// An old physical resource awaiting dependency-safe cleanup after its successor exists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Retirement {
+    pub addr: ResourceAddr,
+    pub old: InventoryItem,
 }
 
 /// Write-ahead journal mutation applied atomically to a [`DeploymentRecord`].
@@ -123,9 +171,20 @@ pub enum JournalEntry {
         physical: PhysicalName,
         deletion: DeletionPolicy,
         deps: Vec<ResourceAddr>,
+        bindings: Vec<DependencyBinding>,
     },
     Removed {
         addr: ResourceAddr,
+    },
+    /// Atomically publish the new inventory identity and retain the superseded physical identity.
+    ReplacementCreated {
+        addr: ResourceAddr,
+        item: InventoryItem,
+        old: InventoryItem,
+    },
+    Retired {
+        addr: ResourceAddr,
+        id: PhysicalId,
     },
 }
 
@@ -139,6 +198,91 @@ pub struct DeploymentRecord {
     #[serde(with = "inventory_serde")]
     pub inventory: BTreeMap<ResourceAddr, InventoryItem>,
     pub pending: Vec<Pending>,
+    pub retiring: Vec<Retirement>,
+}
+
+impl DeploymentRecord {
+    /// Canonical journal transition, used both by state stores and read-only recovery projection.
+    pub fn apply_journal(&mut self, entry: JournalEntry) -> Result<(), StateError> {
+        match entry {
+            JournalEntry::Pending(pending) => {
+                self.pending.retain(|p| p.addr != pending.addr);
+                self.pending.push(pending);
+                self.pending.sort_by(|a, b| a.addr.cmp(&b.addr));
+            }
+            JournalEntry::Committed {
+                addr,
+                id,
+                digest,
+                physical,
+                deletion,
+                deps,
+                bindings,
+            } => {
+                self.check_identity(&addr, &id)?;
+                self.pending.retain(|p| p.addr != addr);
+                self.inventory.insert(
+                    addr,
+                    InventoryItem {
+                        id,
+                        digest,
+                        physical,
+                        deletion,
+                        deps,
+                        bindings,
+                    },
+                );
+            }
+            JournalEntry::Removed { addr } => {
+                self.pending.retain(|p| p.addr != addr);
+                self.inventory.remove(&addr);
+            }
+            JournalEntry::ReplacementCreated { addr, item, old } => {
+                self.check_identity(&addr, &item.id)?;
+                self.check_identity(&addr, &old.id)?;
+                if item.id == old.id {
+                    return Err(StateError::PhysicalOwnershipConflict {
+                        addr: addr.clone(),
+                        other: addr,
+                        id: item.id,
+                    });
+                }
+                self.pending.retain(|p| p.addr != addr);
+                self.inventory.insert(addr.clone(), item);
+                self.retiring.push(Retirement { addr, old });
+                self.retiring
+                    .sort_by(|a, b| a.addr.cmp(&b.addr).then_with(|| a.old.id.cmp(&b.old.id)));
+            }
+            JournalEntry::Retired { addr, id } => {
+                self.retiring.retain(|r| r.addr != addr || r.old.id != id);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_identity(&self, addr: &ResourceAddr, id: &PhysicalId) -> Result<(), StateError> {
+        // A normal commit may update its own current inventory item, but cannot claim
+        // anyone else's physical identity or reuse a superseded identity awaiting cleanup.
+        let other = self
+            .inventory
+            .iter()
+            .find(|(other, item)| *other != addr && other.kind == addr.kind && item.id == *id)
+            .map(|(other, _)| other)
+            .or_else(|| {
+                self.retiring
+                    .iter()
+                    .find(|r| r.addr.kind == addr.kind && r.old.id == *id)
+                    .map(|r| &r.addr)
+            });
+        if let Some(other) = other {
+            return Err(StateError::PhysicalOwnershipConflict {
+                addr: addr.clone(),
+                other: other.clone(),
+                id: id.clone(),
+            });
+        }
+        Ok(())
+    }
 }
 
 mod inventory_serde {
@@ -193,7 +337,8 @@ pub trait StackStatePort: Send + Sync {
         ttl: Duration,
     ) -> Result<Lease, StateError>;
 
-    /// Extends an active lease held by the caller, or returns [`StateError::LeaseLost`].
+    /// Extends an active lease held by the caller without changing its fencing token,
+    /// or returns [`StateError::LeaseLost`].
     async fn renew_lease(
         &self,
         target: &StackTarget,
@@ -204,7 +349,12 @@ pub trait StackStatePort: Send + Sync {
     /// Releases an active lease if still owned by `lease`.
     async fn release_lease(&self, target: &StackTarget, lease: &Lease) -> Result<(), StateError>;
 
-    /// Applies one lease-fenced write-ahead journal entry to the target's deployment record.
+    /// Checks the current authoritative lease without writing state. This is a pre-dispatch
+    /// checkpoint; a driver must additionally enforce the lease at remote mutation commit.
+    async fn check_lease(&self, target: &StackTarget, lease: &Lease) -> Result<(), StateError>;
+
+    /// Applies one lease-fenced write-ahead journal entry to the target's deployment record
+    /// atomically, using the canonical `DeploymentRecord::apply_journal` transition.
     async fn journal(
         &self,
         target: &StackTarget,
@@ -212,7 +362,7 @@ pub trait StackStatePort: Send + Sync {
         entry: JournalEntry,
     ) -> Result<(), StateError>;
 
-    /// Finalizes a generation after all mutations have settled (`pending` must be empty).
+    /// Finalizes a generation after all mutations have settled (`pending` and `retiring` must be empty).
     async fn commit(
         &self,
         target: &StackTarget,

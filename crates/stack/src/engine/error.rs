@@ -21,6 +21,18 @@ pub enum PlanError {
         addr: ResourceAddr,
         dependent: ResourceAddr,
     },
+    RetainedDependentDetach {
+        addr: ResourceAddr,
+        dependent: ResourceAddr,
+    },
+    PhysicalConflict {
+        addr: ResourceAddr,
+        other: ResourceAddr,
+    },
+    RetiringDependentDetach {
+        addr: ResourceAddr,
+        dependent: ResourceAddr,
+    },
 }
 
 impl PlanError {
@@ -28,7 +40,10 @@ impl PlanError {
         match self {
             Self::ImmutableChange { addr, .. }
             | Self::NotOwned { addr, .. }
-            | Self::DataDependentDetach { addr, .. } => addr,
+            | Self::DataDependentDetach { addr, .. }
+            | Self::RetainedDependentDetach { addr, .. }
+            | Self::PhysicalConflict { addr, .. }
+            | Self::RetiringDependentDetach { addr, .. } => addr,
         }
     }
 }
@@ -54,6 +69,18 @@ impl fmt::Display for PlanError {
             Self::DataDependentDetach { addr, dependent } => write!(
                 f,
                 "cannot detach stateful data dependent `{dependent}` to replace `{addr}` via DeleteBeforeCreate"
+            ),
+            Self::RetainedDependentDetach { addr, dependent } => write!(
+                f,
+                "cannot detach retained dependent `{dependent}` to replace `{addr}`"
+            ),
+            Self::PhysicalConflict { addr, other } => write!(
+                f,
+                "physical ownership collision between `{addr}` and `{other}`"
+            ),
+            Self::RetiringDependentDetach { addr, dependent } => write!(
+                f,
+                "cannot detach `{addr}` while retiring dependent `{dependent}` still uses it"
             ),
         }
     }
@@ -127,10 +154,23 @@ impl std::error::Error for DriverError {}
 /// Errors returned by [`crate::engine::StackStatePort`] implementations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateError {
-    StackBusy { holder: String, expires_at_ms: u64 },
-    LeaseLost { holder: String },
-    GenerationConflict { expected: u64, actual: u64 },
+    StackBusy {
+        holder: String,
+        expires_at_ms: u64,
+    },
+    LeaseLost {
+        holder: String,
+    },
+    GenerationConflict {
+        expected: u64,
+        actual: u64,
+    },
     PendingNotEmpty(usize),
+    PhysicalOwnershipConflict {
+        addr: ResourceAddr,
+        other: ResourceAddr,
+        id: PhysicalId,
+    },
     Storage(String),
 }
 
@@ -155,6 +195,10 @@ impl fmt::Display for StateError {
                     "cannot commit deployment with {n} unresolved pending entries"
                 )
             }
+            Self::PhysicalOwnershipConflict { addr, other, id } => write!(
+                f,
+                "cannot publish physical ID `{id}` for `{addr}`; it is already tracked by `{other}`"
+            ),
             Self::Storage(msg) => write!(f, "state store error: {msg}"),
         }
     }
