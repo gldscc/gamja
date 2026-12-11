@@ -4,6 +4,27 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { t } from '@/lib/i18n';
 
+class ViewImportError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : '', {
+      cause,
+    });
+  }
+}
+
+/** Mark loader failures at their source, retaining React.lazy's concrete view type. */
+export function lazyView<View extends React.ComponentType<any>>(
+  load: () => Promise<{ default: View }>,
+): React.LazyExoticComponent<View> {
+  return React.lazy<View>(async () => {
+    try {
+      return await load();
+    } catch (cause) {
+      throw new ViewImportError(cause);
+    }
+  });
+}
+
 export function ViewLoadingFallback() {
   return (
     <Card aria-busy="true">
@@ -42,27 +63,40 @@ export class ViewErrorBoundary extends React.Component<
   }
 
   private handleReset = () => {
+    if (this.state.error instanceof ViewImportError) {
+      // React.lazy caches the rejection, and the browser may cache the failed
+      // import for this document. Reload the current URL (including its hash)
+      // only on explicit user request, rather than retrying the same rejection.
+      window.location.reload();
+      return;
+    }
     this.setState({ error: null });
     this.props.onReset?.();
   };
 
   render() {
     if (this.state.error) {
+      const needsReload = this.state.error instanceof ViewImportError;
       return (
         <Card role="alert">
           <CardContent className="flex flex-col gap-3 p-6 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-start gap-3">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
               <div className="space-y-1">
-                <div className="text-sm font-semibold text-ink">{t('view.render_failed')}</div>
+                <div className="text-sm font-semibold text-ink">
+                  {needsReload ? t('view.load_failed', 'View failed to load') : t('view.render_failed')}
+                </div>
                 <div className="font-code text-xs text-muted">
-                  {this.state.error.message || t('view.render_failed_desc')}
+                  {this.state.error.message ||
+                    (needsReload
+                      ? t('view.load_failed_desc', 'Reload the page to retry loading this view.')
+                      : t('view.render_failed_desc'))}
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-2">
               <Button variant="secondary" size="sm" onClick={this.handleReset} icon={RefreshCw}>
-                {t('state.retry')}
+                {needsReload ? t('view.reload_page', 'Reload page') : t('state.retry')}
               </Button>
             </div>
           </CardContent>
