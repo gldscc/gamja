@@ -166,6 +166,18 @@ pub struct UpdatePlan {
     pub deletes: Vec<DeleteAction>,
 }
 
+impl UpdatePlan {
+    /// Borrows the target paths of all update actions.
+    pub fn paths(&self) -> impl Iterator<Item = &AttrPath> {
+        self.sets
+            .iter()
+            .map(|action| &action.path)
+            .chain(&self.removes)
+            .chain(self.adds.iter().map(|action| &action.path))
+            .chain(self.deletes.iter().map(|action| &action.path))
+    }
+}
+
 /// Extracted sort-key predicate from a `KeyConditionExpression`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SortKeyCondition {

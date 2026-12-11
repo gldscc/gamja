@@ -8,6 +8,8 @@ use contracts::table::{AttributeValue, Item};
 use model::{Error, Result};
 use std::{borrow::Borrow, collections::BTreeMap};
 
+const PROJECTION_OVERLAP: &str = "two document paths overlap in a single projection expression";
+
 /// Compiled `ProjectionExpression` with lexicographically sorted, disjoint paths.
 #[derive(Clone, Debug)]
 pub struct CompiledProjection {
@@ -18,7 +20,7 @@ impl CompiledProjection {
     /// Resolves aliases and rejects overlapping paths before reading any item.
     pub fn compile(projection_expr: &str, names: &BTreeMap<String, String>) -> Result<Self> {
         let mut paths = parser::parse_projection(projection_expr, names)?;
-        sort_disjoint_paths(&mut paths)?;
+        sort_disjoint_paths(&mut paths, PROJECTION_OVERLAP)?;
         Ok(Self { paths })
     }
 
@@ -43,20 +45,21 @@ fn apply_uncompiled_projection<'a>(
     paths: impl Iterator<Item = &'a AttrPath>,
 ) -> Result<Item> {
     let mut paths: Vec<_> = paths.filter(|path| path.top_attr().is_some()).collect();
-    sort_disjoint_paths(&mut paths)?;
+    sort_disjoint_paths(&mut paths, PROJECTION_OVERLAP)?;
     Ok(project_map(item, &paths, 0))
 }
 
-fn sort_disjoint_paths<P: Borrow<AttrPath>>(paths: &mut [P]) -> Result<()> {
+pub(crate) fn sort_disjoint_paths<P: Borrow<AttrPath>>(
+    paths: &mut [P],
+    overlap_message: &'static str,
+) -> Result<()> {
     paths.sort_unstable_by(|a, b| a.borrow().0.cmp(&b.borrow().0));
     // A path precedes its descendants, which immediately follow it as a group.
     if paths
         .windows(2)
         .any(|pair| pair[0].borrow().overlaps(pair[1].borrow()))
     {
-        return Err(Error::InvalidArgument(
-            "two document paths overlap in a single projection expression".into(),
-        ));
+        return Err(Error::InvalidArgument(overlap_message.into()));
     }
     Ok(())
 }
