@@ -491,6 +491,185 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     expect(screen.getAllByText('0 ops/s')).toHaveLength(2);
     expect(screen.queryByText(/B\/s/)).not.toBeInTheDocument();
   });
+
+  it('preserves preferred measured 0 rates, capacity, and memory over lower-priority positive fallbacks', () => {
+    const nodeSnap = makeNodeSnapshot();
+    const idleTelemetry = {
+      ...FULL_TELEMETRY,
+      total_capacity_bytes: 100 * 1024 ** 3,
+      used_capacity_bytes: 0,
+      total_iops: 0,
+      total_bandwidth_bps: 0,
+      elastic_memory: {
+        budget: 1024 * 1024 * 1024,
+        used: 0,
+      },
+      nodes: FULL_TELEMETRY.nodes.map((n) => ({
+        ...n,
+        iops_read: 0,
+        iops_write: 0,
+        throughput_read_bps: 0,
+        throughput_write_bps: 0,
+      })),
+    };
+
+    // Preferred telemetry reports measured 0 while agents, nodeSnap, and read_write_series hold positive values.
+    const metrics = computeOverviewMetrics(FULL_CLUSTER_SNAPSHOT, idleTelemetry, nodeSnap);
+    expect(metrics.totalCap).toBe(100 * 1024 ** 3);
+    expect(metrics.usedCap).toBe(0);
+    expect(metrics.capPct).toBe(0);
+    expect(metrics.memBudget).toBe(1024 * 1024 * 1024);
+    expect(metrics.memUsed).toBe(0);
+    expect(metrics.memPct).toBe(0);
+    expect(metrics.readIops).toBe(0);
+    expect(metrics.writeIops).toBe(0);
+    expect(metrics.totalIops).toBe(0);
+    expect(metrics.readBps).toBe(0);
+    expect(metrics.writeBps).toBe(0);
+    expect(metrics.totalBps).toBe(0);
+
+    // Preferred nodeSnap performance reports measured 0 (and -0) while history / series hold positive values.
+    const idleNodeSnap: Snapshot = {
+      ...nodeSnap,
+      performance: {
+        ...nodeSnap.performance,
+        read_iops: -0,
+        write_iops: 0,
+        read_bytes_per_second: 0,
+        write_bytes_per_second: -0,
+      },
+    };
+    const snapMetrics = computeOverviewMetrics(
+      { ...EMPTY_CLUSTER_SNAPSHOT, read_write_series: FULL_TELEMETRY.read_write_series },
+      null,
+      idleNodeSnap,
+    );
+    expect(Object.is(snapMetrics.readIops, 0)).toBe(true);
+    expect(snapMetrics.writeIops).toBe(0);
+    expect(snapMetrics.totalIops).toBe(0);
+    expect(snapMetrics.readBps).toBe(0);
+    expect(Object.is(snapMetrics.writeBps, 0)).toBe(true);
+    expect(snapMetrics.totalBps).toBe(0);
+  });
+
+  it('resolves all-absent candidates to null instead of synthetic 0 even when denominators exist', () => {
+    const partialTelemetry = {
+      ...FULL_TELEMETRY,
+      total_capacity_bytes: 100 * 1024 ** 3,
+      used_capacity_bytes: undefined as unknown as number,
+      total_iops: 0,
+      total_bandwidth_bps: 0,
+      nodes: [],
+      read_write_series: { '15m': [], '1h': [], '6h': [] },
+      elastic_memory: {
+        budget: 1024 * 1024 * 1024,
+        used: null as unknown as number,
+      },
+    };
+
+    const metrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, partialTelemetry, null);
+    expect(metrics.totalCap).toBe(100 * 1024 ** 3);
+    expect(metrics.usedCap).toBeNull();
+    expect(metrics.capPct).toBeNull();
+    expect(metrics.memBudget).toBe(1024 * 1024 * 1024);
+    expect(metrics.memUsed).toBeNull();
+    expect(metrics.memPct).toBeNull();
+    expect(metrics.readIops).toBeNull();
+    expect(metrics.writeIops).toBeNull();
+    expect(metrics.totalIops).toBeNull();
+    expect(metrics.readBps).toBeNull();
+    expect(metrics.writeBps).toBeNull();
+    expect(metrics.totalBps).toBeNull();
+
+    // Non-finite and negative candidates are ignored and resolve to null when no valid candidate exists.
+    const baseNodeSnap = makeNodeSnapshot();
+    const invalidNodeSnap: Snapshot = {
+      ...baseNodeSnap,
+      volume: { ...baseNodeSnap.volume, capacity_bytes: 200 * 1024 ** 3, committed_bytes: Number.NaN },
+      memory: { ...baseNodeSnap.memory, budget_bytes: 2 * 1024 ** 3, accounted_bytes: -1 },
+      performance: {
+        ...baseNodeSnap.performance,
+        read_iops: -5,
+        write_iops: Number.POSITIVE_INFINITY,
+        read_bytes_per_second: Number.NaN,
+        write_bytes_per_second: null,
+      },
+      history: [],
+      history_hour: [],
+      history_six_hours: [],
+    };
+    const invalidMetrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, null, invalidNodeSnap);
+    expect(invalidMetrics.totalCap).toBe(200 * 1024 ** 3);
+    expect(invalidMetrics.usedCap).toBeNull();
+    expect(invalidMetrics.capPct).toBeNull();
+    expect(invalidMetrics.memBudget).toBe(2 * 1024 ** 3);
+    expect(invalidMetrics.memUsed).toBeNull();
+    expect(invalidMetrics.memPct).toBeNull();
+    expect(invalidMetrics.readIops).toBeNull();
+    expect(invalidMetrics.writeIops).toBeNull();
+    expect(invalidMetrics.totalIops).toBeNull();
+    expect(invalidMetrics.readBps).toBeNull();
+    expect(invalidMetrics.writeBps).toBeNull();
+    expect(invalidMetrics.totalBps).toBeNull();
+
+    render(
+      <TooltipProvider>
+        <OverviewKpiGrid metrics={metrics} />
+        <OverviewChartsGrid metrics={metrics} quorumSize={3} onOpenDetail={vi.fn()} />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByText('0 B')).not.toBeInTheDocument();
+    expect(screen.queryByText('0 B/s')).not.toBeInTheDocument();
+  });
+
+  it('keeps positive-only denominator guards intact across zero and fallback sources', () => {
+    const zeroDenominatorTelemetry = {
+      ...FULL_TELEMETRY,
+      total_capacity_bytes: 0,
+      used_capacity_bytes: 0,
+      p50_ms: 0,
+      p99_ms: 0,
+      p99_latency_us: 0,
+      capacity_waterfall: { logical: 0, fastcdc: 0, zstd: 0, physical: 0 },
+      elastic_memory: { budget: 0, used: 0 },
+      nodes: [],
+      total_iops: 0,
+      total_bandwidth_bps: 0,
+      read_write_series: { '15m': [], '1h': [], '6h': [] },
+    };
+
+    // With no fallback sources, zero denominators stay null (never divide by 0 or synthesize 0%).
+    const emptyMetrics = computeOverviewMetrics(
+      EMPTY_CLUSTER_SNAPSHOT,
+      zeroDenominatorTelemetry,
+      null,
+    );
+    expect(emptyMetrics.totalCap).toBeNull();
+    expect(emptyMetrics.usedCap).toBeNull();
+    expect(emptyMetrics.capPct).toBeNull();
+    expect(emptyMetrics.logicalCap).toBeNull();
+    expect(emptyMetrics.waterfall).toBeNull();
+    expect(emptyMetrics.memBudget).toBeNull();
+    expect(emptyMetrics.memUsed).toBeNull();
+    expect(emptyMetrics.memPct).toBeNull();
+    expect(emptyMetrics.p50Ms).toBeNull();
+    expect(emptyMetrics.p99Ms).toBeNull();
+
+    // When a lower-priority source reports positive denominators, zero-denominator defaults do not poison fallback usage.
+    const fallbackMetrics = computeOverviewMetrics(
+      FULL_CLUSTER_SNAPSHOT,
+      zeroDenominatorTelemetry,
+      null,
+    );
+    expect(fallbackMetrics.totalCap).toBe(SAMPLE_AGENT.disk.capacity_bytes);
+    expect(fallbackMetrics.usedCap).toBe(SAMPLE_AGENT.disk.committed_bytes);
+    expect(fallbackMetrics.capPct).toBe(40);
+    expect(fallbackMetrics.memBudget).toBe(SAMPLE_AGENT.memory.budget_bytes);
+    expect(fallbackMetrics.memUsed).toBe(SAMPLE_AGENT.memory.used_bytes);
+    expect(fallbackMetrics.memPct).toBe(50);
+    expect(fallbackMetrics.p50Ms).toBe(SAMPLE_AGENT.p50_ms);
+    expect(fallbackMetrics.p99Ms).toBe(SAMPLE_AGENT.p99_ms);
+  });
 });
 
 describe('PaginationBar computePageWindow & paginateSlice boundary cases', () => {

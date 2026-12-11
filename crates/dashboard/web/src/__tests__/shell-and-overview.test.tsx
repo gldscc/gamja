@@ -376,7 +376,7 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     expect(buildHeatmapSlots([cells[0]], [])[0]).toEqual(telemetryOnly);
   });
 
-  it('falls back to latest read_write_series point for Throughput when node throughput is 0', () => {
+  it('preserves measured 0 throughput instead of falling back to stale read_write_series, and falls back only when node telemetry is absent', () => {
     const zeroNodeTelemetry = {
       ...FULL_TELEMETRY,
       total_bandwidth_bps: 0,
@@ -387,11 +387,33 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
       })),
     };
 
-    render(
+    const { rerender } = render(
       <TooltipProvider>
         <OverviewView
           snapshot={FULL_CLUSTER_SNAPSHOT}
           telemetry={zeroNodeTelemetry}
+          csrfToken="csrf"
+          onOpenDetail={vi.fn()}
+          onTriggerAdminOp={vi.fn()}
+          onRefresh={vi.fn()}
+          telemetrySync={LIVE_SYNC}
+          onNavigate={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByText('0 B/s')).toBeInTheDocument();
+    expect(screen.getByText('0 B/s read · 0 B/s write')).toBeInTheDocument();
+    expect(screen.queryByText('450 MB/s')).toBeNull();
+
+    rerender(
+      <TooltipProvider>
+        <OverviewView
+          snapshot={{
+            ...FULL_CLUSTER_SNAPSHOT,
+            read_write_series: FULL_TELEMETRY.read_write_series,
+          }}
+          telemetry={null}
           csrfToken="csrf"
           onOpenDetail={vi.fn()}
           onTriggerAdminOp={vi.fn()}

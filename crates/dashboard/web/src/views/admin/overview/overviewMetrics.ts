@@ -60,44 +60,57 @@ export interface OverviewMetrics {
 
 const SPARK_POINTS = 16;
 
-function isMeasuredRate(v: number | null | undefined): v is number {
+function isPositive(v: number | null | undefined): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0;
+}
+
+function isFiniteNonNegative(v: number | null | undefined): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
 function mapSamplesToPoints(samples: TelemetrySample[]): ReadWriteChartPoint[] {
   return samples
-    .filter((s) => isMeasuredRate(s.read_iops) || isMeasuredRate(s.write_iops))
+    .filter((s) => isFiniteNonNegative(s.read_iops) || isFiniteNonNegative(s.write_iops))
     .map((s) => ({
       ts_ms: s.at_ms,
       read_bps: null,
       write_bps: null,
-      read_iops: isMeasuredRate(s.read_iops) ? s.read_iops : 0,
-      write_iops: isMeasuredRate(s.write_iops) ? s.write_iops : 0,
+      read_iops: isFiniteNonNegative(s.read_iops) ? s.read_iops : 0,
+      write_iops: isFiniteNonNegative(s.write_iops) ? s.write_iops : 0,
     }));
 }
 
-/** First strictly positive candidate, or `null` when no source reports one. */
+/** First strictly positive candidate (denominators, latency), or `null` when unavailable. */
 function firstPositive(...candidates: Array<number | null | undefined>): number | null {
   for (const v of candidates) {
-    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v;
+    if (isPositive(v)) return v;
   }
   return null;
 }
 
-/** First positive measured rate, falling back to measured zero, or `null` when unavailable. */
-function firstMeasuredRate(...candidates: Array<number | null | undefined>): number | null {
-  let zero: number | null = null;
+/** First finite non-negative measurement (preserving `0`), or `null` when all sources are absent. */
+function firstFiniteNonNegative(...candidates: Array<number | null | undefined>): number | null {
   for (const v of candidates) {
-    if (!isMeasuredRate(v)) continue;
-    if (v > 0) return v;
-    if (zero === null) zero = 0;
+    if (isFiniteNonNegative(v)) return v === 0 ? 0 : v;
   }
-  return zero;
+  return null;
 }
 
-function sumOrNull<T>(items: readonly T[] | undefined, pick: (item: T) => number): number | null {
+function sumOrNull<T>(
+  items: readonly T[] | undefined,
+  pick: (item: T) => number | null | undefined,
+): number | null {
   if (!items || items.length === 0) return null;
-  return items.reduce((acc, item) => acc + pick(item), 0);
+  let total = 0;
+  let count = 0;
+  for (const item of items) {
+    const v = pick(item);
+    if (isFiniteNonNegative(v)) {
+      total += v;
+      count += 1;
+    }
+  }
+  return count > 0 && Number.isFinite(total) ? total : null;
 }
 
 /** A sparkline needs at least two points in its bounded window. */
@@ -111,20 +124,23 @@ function computeCapacityMetrics(
   nodeSnap: Snapshot | null,
 ) {
   const bandWaterfall = ext?.capacity_waterfall ?? snapshot.capacity_waterfall;
+  const agentTotalCap = sumOrNull(snapshot.agents, (a) => a.disk.capacity_bytes);
   const totalCap = firstPositive(
     ext?.total_capacity_bytes,
-    sumOrNull(snapshot.agents, (a) => a.disk.capacity_bytes),
+    agentTotalCap,
     nodeSnap?.volume.capacity_bytes,
   );
-  // Used capacity is meaningful (possibly 0) only when some source reports capacity.
+  // Used capacity is paired with sources that report positive total capacity; measured 0 is preserved.
   const usedCap =
     totalCap === null
       ? null
-      : (firstPositive(
-          ext?.used_capacity_bytes,
-          sumOrNull(snapshot.agents, (a) => a.disk.committed_bytes),
-          nodeSnap?.volume.committed_bytes,
-        ) ?? 0);
+      : firstFiniteNonNegative(
+          isPositive(ext?.total_capacity_bytes) ? ext?.used_capacity_bytes : null,
+          isPositive(agentTotalCap)
+            ? sumOrNull(snapshot.agents, (a) => a.disk.committed_bytes)
+            : null,
+          isPositive(nodeSnap?.volume.capacity_bytes) ? nodeSnap?.volume.committed_bytes : null,
+        );
   const capPct = totalCap !== null && usedCap !== null ? percent(usedCap, totalCap) : null;
 
   const analysis = nodeSnap?.analysis;
@@ -190,49 +206,43 @@ function computeThroughputAndLatency(
   const latestRwPoint = rwSeries['15m'].at(-1) ?? rwSeries['1h'].at(-1) ?? rwSeries['6h'].at(-1);
 
   const telNodes = ext?.nodes && ext.nodes.length > 0 ? ext.nodes : null;
-  const sumNodes = (pick: (n: NonNullable<typeof telNodes>[number]) => number) =>
-    telNodes ? telNodes.reduce((acc, n) => acc + pick(n), 0) : null;
 
-  const readIops = firstMeasuredRate(
-    sumNodes((n) => n.iops_read),
+  const readIops = firstFiniteNonNegative(
+    sumOrNull(ext?.nodes, (n) => n.iops_read),
     nodeSnap?.performance.read_iops,
     latestRwPoint?.read_iops,
   );
-  const writeIops = firstMeasuredRate(
-    sumNodes((n) => n.iops_write),
+  const writeIops = firstFiniteNonNegative(
+    sumOrNull(ext?.nodes, (n) => n.iops_write),
     nodeSnap?.performance.write_iops,
     latestRwPoint?.write_iops,
   );
   const combinedIops =
     readIops !== null || writeIops !== null ? (readIops ?? 0) + (writeIops ?? 0) : null;
-  const totalIops = firstMeasuredRate(
+  const totalIops = firstFiniteNonNegative(
     telNodes ? ext?.total_iops : firstPositive(ext?.total_iops),
     combinedIops,
   );
 
-  const readBps = firstMeasuredRate(
-    sumNodes((n) => n.throughput_read_bps),
+  const readBps = firstFiniteNonNegative(
+    sumOrNull(ext?.nodes, (n) => n.throughput_read_bps),
     nodeSnap?.performance.read_bytes_per_second,
     latestRwPoint?.read_bps,
   );
-  const writeBps = firstMeasuredRate(
-    sumNodes((n) => n.throughput_write_bps),
+  const writeBps = firstFiniteNonNegative(
+    sumOrNull(ext?.nodes, (n) => n.throughput_write_bps),
     nodeSnap?.performance.write_bytes_per_second,
     latestRwPoint?.write_bps,
   );
   const combinedBps =
     readBps !== null || writeBps !== null ? (readBps ?? 0) + (writeBps ?? 0) : null;
-  const totalBps = firstMeasuredRate(
+  const totalBps = firstFiniteNonNegative(
     telNodes ? ext?.total_bandwidth_bps : firstPositive(ext?.total_bandwidth_bps),
     combinedBps,
   );
 
-  const agentP99s = snapshot.agents
-    .map((a) => a.p99_ms)
-    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
-  const agentP50s = snapshot.agents
-    .map((a) => a.p50_ms)
-    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+  const agentP99s = snapshot.agents.map((a) => a.p99_ms).filter(isPositive);
+  const agentP50s = snapshot.agents.map((a) => a.p50_ms).filter(isPositive);
 
   const p99Ms = firstPositive(
     bandP99,
@@ -274,19 +284,22 @@ function computeMemoryAndMaintenance(
   const s3Misses = snapshot.agents.reduce((acc, a) => acc + a.memory.s3_fifo_misses_total, 0);
   const s3HitRate = s3Hits + s3Misses > 0 ? (s3Hits / (s3Hits + s3Misses)) * 100 : null;
 
+  const agentMemBudget = sumOrNull(snapshot.agents, (a) => a.memory.budget_bytes);
   const memBudget = firstPositive(
     bandElastic?.budget,
-    sumOrNull(snapshot.agents, (a) => a.memory.budget_bytes),
+    agentMemBudget,
     nodeSnap?.memory.budget_bytes,
   );
   const memUsed =
     memBudget === null
       ? null
-      : (firstPositive(
-          bandElastic?.used,
-          sumOrNull(snapshot.agents, (a) => a.memory.used_bytes),
-          nodeSnap?.memory.accounted_bytes,
-        ) ?? 0);
+      : firstFiniteNonNegative(
+          isPositive(bandElastic?.budget) ? bandElastic?.used : null,
+          isPositive(agentMemBudget)
+            ? sumOrNull(snapshot.agents, (a) => a.memory.used_bytes)
+            : null,
+          isPositive(nodeSnap?.memory.budget_bytes) ? nodeSnap?.memory.accounted_bytes : null,
+        );
   const memPct = memBudget !== null && memUsed !== null ? percent(memUsed, memBudget) : null;
 
   const tm = snapshot.table_telemetry;
@@ -341,7 +354,7 @@ export function computeOverviewMetrics(
   const iopsSpark = spark(recentPoints.map((p) => p.read_iops + p.write_iops));
   const bwSpark = spark(
     recentPoints
-      .filter((p) => isMeasuredRate(p.read_bps) || isMeasuredRate(p.write_bps))
+      .filter((p) => isFiniteNonNegative(p.read_bps) || isFiniteNonNegative(p.write_bps))
       .map((p) => (p.read_bps ?? 0) + (p.write_bps ?? 0)),
   );
   const latSpark = spark(
