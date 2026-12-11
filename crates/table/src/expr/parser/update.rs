@@ -2,8 +2,9 @@
 
 use super::Parser;
 use crate::expr::{
-    ast::{AddAction, AttrPath, DeleteAction, SetAction, UpdatePlan, UpdateValueExpr},
+    ast::{AddAction, DeleteAction, SetAction, UpdatePlan, UpdateValueExpr},
     lexer::{Token, TokenKind},
+    projection::sort_disjoint_paths,
 };
 use model::{Error, Result};
 
@@ -146,22 +147,9 @@ impl<'a> Parser<'a> {
 }
 
 pub(super) fn validate_disjoint_update_paths(plan: &UpdatePlan) -> Result<()> {
-    let mut paths: Vec<&AttrPath> = Vec::with_capacity(
-        plan.sets.len() + plan.removes.len() + plan.adds.len() + plan.deletes.len(),
-    );
-    paths.extend(plan.sets.iter().map(|s| &s.path));
-    paths.extend(plan.removes.iter());
-    paths.extend(plan.adds.iter().map(|a| &a.path));
-    paths.extend(plan.deletes.iter().map(|d| &d.path));
-
-    for i in 0..paths.len() {
-        for j in (i + 1)..paths.len() {
-            if paths[i].overlaps(paths[j]) {
-                return Err(Error::InvalidArgument(
-                    "two document paths overlap in a single update expression".into(),
-                ));
-            }
-        }
-    }
-    Ok(())
+    let mut paths: Vec<_> = plan.paths().collect();
+    sort_disjoint_paths(
+        &mut paths,
+        "two document paths overlap in a single update expression",
+    )
 }

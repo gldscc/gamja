@@ -597,6 +597,151 @@ fn condition_filter_key_projection_and_update_expressions() {
     assert_eq!(update::decimal_add("42.5", "42.5", true).unwrap(), "0");
 }
 
+#[test]
+fn update_rejects_overlapping_targets_after_alias_resolution() {
+    let names = BTreeMap::from([
+        ("#doc".into(), "doc".into()),
+        ("#same".into(), "doc".into()),
+        ("#literal".into(), "doc.child".into()),
+    ]);
+    let values = BTreeMap::from([(":v".into(), AttributeValue::N("1".into()))]);
+
+    for expression in [
+        "SET doc = :v, doc = :v",
+        "SET #doc = :v ADD count :v DELETE #same :v",
+        "SET doc.child = :v REMOVE #doc",
+        "SET #doc = :v REMOVE doc.child",
+        "REMOVE doc[1].child ADD #doc[01] :v",
+        "ADD #doc[1] :v DELETE doc[01] :v",
+    ] {
+        let error = parser::parse_update(expression, &names, &values).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::InvalidArgument(ref message)
+                    if message.as_ref() == "two document paths overlap in a single update expression"
+            ),
+            "{expression}: {error:?}"
+        );
+    }
+
+    parser::parse_update(
+        "SET #literal = doc.child, doc.child = :v, doc.other = :v REMOVE doc0 ADD count :v DELETE tags :v",
+        &names,
+        &values,
+    )
+    .unwrap();
+}
+
+#[test]
+fn update_rejects_primary_key_targets_in_every_clause() {
+    let schema = simple_schema(TableId(1), "t", "pk", true).key_schema;
+    let key = tkey("user#1", Some(100));
+    let item = sample_item();
+
+    for (target, attribute) in [
+        ("#key", "pk"),
+        ("#key.child", "pk"),
+        ("#key", "sk"),
+        ("#key[0]", "sk"),
+    ] {
+        for (expression, value) in [
+            (
+                format!("SET {target} = :v"),
+                Some(AttributeValue::N("1".into())),
+            ),
+            (format!("REMOVE {target}"), None),
+            (
+                format!("ADD {target} :v"),
+                Some(AttributeValue::N("1".into())),
+            ),
+            (
+                format!("DELETE {target} :v"),
+                Some(AttributeValue::Ss(vec!["tag".into()])),
+            ),
+        ] {
+            let update = UpdateExpr {
+                expression,
+                expr_attr_names: BTreeMap::from([("#key".into(), attribute.into())]),
+                expr_attr_values: value
+                    .into_iter()
+                    .map(|value| (":v".into(), value))
+                    .collect(),
+            };
+            let error = CompiledUpdate::compile(&update)
+                .unwrap()
+                .apply(Some(&item), &key, &schema, ReturnValues::None)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::InvalidArgument(ref message)
+                        if message.as_ref() == "update expression cannot modify primary key attributes"
+                ),
+                "{} ({attribute}): {error:?}",
+                update.expression
+            );
+        }
+    }
+}
+
+#[test]
+fn update_returns_only_the_target_attributes_from_each_clause() {
+    let schema = simple_schema(TableId(1), "t", "pk", true).key_schema;
+    let key = tkey("user#1", Some(100));
+    let item = sample_item();
+    let update = UpdateExpr {
+        expression:
+            "DELETE #tags :subset REMOVE #meta.items[1] ADD count :inc SET #meta.note = #key".into(),
+        expr_attr_names: BTreeMap::from([
+            ("#tags".into(), "tags".into()),
+            ("#meta".into(), "meta".into()),
+            ("#key".into(), "pk".into()),
+        ]),
+        expr_attr_values: BTreeMap::from([
+            (":subset".into(), AttributeValue::Ss(vec!["rust".into()])),
+            (":inc".into(), AttributeValue::N("2".into())),
+        ]),
+    };
+    let compiled = CompiledUpdate::compile(&update).unwrap();
+
+    let (_, old) = compiled
+        .apply(Some(&item), &key, &schema, ReturnValues::UpdatedOld)
+        .unwrap();
+    assert_eq!(
+        old,
+        Some(BTreeMap::from([
+            ("count".into(), item["count"].clone()),
+            ("tags".into(), item["tags"].clone()),
+            (
+                "meta".into(),
+                AttributeValue::M(BTreeMap::from([
+                    ("note".into(), AttributeValue::S("hello world".into())),
+                    (
+                        "items".into(),
+                        AttributeValue::L(vec![AttributeValue::S("second".into())]),
+                    ),
+                ])),
+            ),
+        ]))
+    );
+
+    let (_, new) = compiled
+        .apply(Some(&item), &key, &schema, ReturnValues::UpdatedNew)
+        .unwrap();
+    assert_eq!(
+        new,
+        Some(BTreeMap::from([
+            ("count".into(), AttributeValue::N("12".into())),
+            ("tags".into(), AttributeValue::Ss(vec!["storage".into()])),
+            (
+                "meta".into(),
+                AttributeValue::M(BTreeMap::from([("note".into(), item["pk"].clone())])),
+            ),
+        ]))
+    );
+}
+
 const THREE_ACTION_ORDERS: [[usize; 3]; 6] = [
     [0, 1, 2],
     [0, 2, 1],

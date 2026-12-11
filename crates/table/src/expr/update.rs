@@ -125,22 +125,12 @@ fn compute_update_return(
             let Some(old) = old_item else {
                 return Ok(None);
             };
-            apply_projection_refs(old, &updated_paths(plan))?
+            let paths: Vec<_> = plan.paths().collect();
+            apply_projection_refs(old, &paths)?
         }
         ReturnValues::UpdatedNew => apply_projection(new_item, &updated.resolved)?,
     };
     Ok((!projected.is_empty()).then_some(projected))
-}
-
-fn updated_paths(plan: &UpdatePlan) -> Vec<&AttrPath> {
-    let mut out = Vec::with_capacity(
-        plan.sets.len() + plan.removes.len() + plan.adds.len() + plan.deletes.len(),
-    );
-    out.extend(plan.sets.iter().map(|s| &s.path));
-    out.extend(plan.removes.iter());
-    out.extend(plan.adds.iter().map(|a| &a.path));
-    out.extend(plan.deletes.iter().map(|d| &d.path));
-    out
 }
 
 fn seed_item_from_key(key: &TableKey, schema: &KeySchema) -> Item {
@@ -157,27 +147,14 @@ fn seed_item_from_key(key: &TableKey, schema: &KeySchema) -> Item {
 
 fn reject_key_mutation(plan: &UpdatePlan, schema: &KeySchema) -> Result<()> {
     let sk_name = schema.sort_key.as_ref().map(|s| s.name.as_str());
-    let check = |path: &AttrPath| -> Result<()> {
-        if let Some(top) = path.top_attr()
-            && (top == schema.partition_key.name || sk_name == Some(top))
-        {
-            return Err(Error::InvalidArgument(
-                "update expression cannot modify primary key attributes".into(),
-            ));
-        }
-        Ok(())
-    };
-    for s in &plan.sets {
-        check(&s.path)?;
-    }
-    for r in &plan.removes {
-        check(r)?;
-    }
-    for a in &plan.adds {
-        check(&a.path)?;
-    }
-    for d in &plan.deletes {
-        check(&d.path)?;
+    if plan
+        .paths()
+        .filter_map(AttrPath::top_attr)
+        .any(|top| top == schema.partition_key.name || sk_name == Some(top))
+    {
+        return Err(Error::InvalidArgument(
+            "update expression cannot modify primary key attributes".into(),
+        ));
     }
     Ok(())
 }
