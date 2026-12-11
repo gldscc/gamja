@@ -2,14 +2,15 @@
 """Unit tests for scripts/ci/metrics.py (pure Python 3 stdlib unittest)."""
 from __future__ import annotations
 
+import builtins
 import copy
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
@@ -95,7 +96,7 @@ class CollectMetricsTests(unittest.TestCase):
         self.assertIs(metrics.REQUIRED_BINARIES, deploy.REQUIRED_BINARIES)
         self.assertGreaterEqual(len(metrics.REQUIRED_BINARIES), 14)
 
-    def test_collect_merges_hotpath_binaries_and_cargo_lock_fast(self) -> None:
+    def test_collect_merges_hotpath_binaries_and_cargo_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             hotpath_path = root / "hotpath.json"
@@ -106,17 +107,47 @@ class CollectMetricsTests(unittest.TestCase):
             write_mock_cargo_lock(cargo_lock, package_count=123)
             out_path = root / "nested" / "metrics-current.json"
 
-            start = time.monotonic()
-            result = metrics.collect_metrics(
-                hotpath_path=hotpath_path,
-                bin_dir=bin_dir,
-                cargo_lock_path=cargo_lock,
-                commit="abcdef1234567890",
-                out_path=out_path,
-            )
-            elapsed = time.monotonic() - start
+            opened_paths: list[Path] = []
+            real_builtins_open = builtins.open
+            real_io_open = io.open
+            real_path_open = Path.open
 
-            self.assertLess(elapsed, 0.5)
+            def record_path(file: object) -> None:
+                if isinstance(file, (str, bytes, os.PathLike)):
+                    opened_paths.append(Path(os.fsdecode(file)).resolve())
+
+            def tracked_builtins_open(file, *args, **kwargs):
+                record_path(file)
+                return real_builtins_open(file, *args, **kwargs)
+
+            def tracked_io_open(file, *args, **kwargs):
+                record_path(file)
+                return real_io_open(file, *args, **kwargs)
+
+            def tracked_path_open(self_path, *args, **kwargs):
+                record_path(self_path)
+                return real_path_open(self_path, *args, **kwargs)
+
+            with (
+                patch("builtins.open", side_effect=tracked_builtins_open),
+                patch("io.open", side_effect=tracked_io_open),
+                patch.object(Path, "open", tracked_path_open),
+            ):
+                result = metrics.collect_metrics(
+                    hotpath_path=hotpath_path,
+                    bin_dir=bin_dir,
+                    cargo_lock_path=cargo_lock,
+                    commit="abcdef1234567890",
+                    out_path=out_path,
+                )
+
+            resolved_bin_dir = bin_dir.resolve()
+            opened_under_bin = [
+                path for path in opened_paths if path.is_relative_to(resolved_bin_dir)
+            ]
+            self.assertEqual(opened_under_bin, [])
+            self.assertIn(hotpath_path.resolve(), opened_paths)
+            self.assertIn(cargo_lock.resolve(), opened_paths)
             self.assertTrue(out_path.is_file())
             written = json.loads(out_path.read_text(encoding="utf-8"))
             self.assertEqual(written, result)
