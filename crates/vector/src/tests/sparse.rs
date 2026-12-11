@@ -169,10 +169,12 @@ fn block_max_wand_bm25_dot_scratch_and_codec() {
             .is_err()
     );
 
-    // 3. Block / list / full-index codec roundtrip & tamper checks.
+    // 3. Block / list / full-index codec roundtrip & tamper checks (including an empty-text doc).
     let mut cidx = BlockMaxWandIndex::with_default_bm25();
     for id in 0..300u64 {
-        let (tfs, dl) = tokenize_for_bm25(if id % 15 == 0 {
+        let (tfs, dl) = tokenize_for_bm25(if id == 0 {
+            ""
+        } else if id % 15 == 0 {
             "distributed vector database sparse bm25"
         } else {
             "distributed storage engine"
@@ -197,6 +199,7 @@ fn block_max_wand_bm25_dot_scratch_and_codec() {
     let ib = encode_wand_index(&cidx).unwrap();
     assert_eq!(&ib[..8], &SPARSE_INDEX_MAGIC);
     let dec = decode_wand_index(&ib).unwrap();
+    assert_eq!(dec, cidx);
     let tq = tokenize_unicode_cjk("vector sparse bm25");
     assert_eq!(
         (dec.num_docs(), dec.total_postings()),
@@ -212,4 +215,127 @@ fn block_max_wand_bm25_dot_scratch_and_codec() {
         encode_wand_index,
         decode_wand_index,
     );
+}
+
+#[test]
+fn sparse_index_codec_roundtrip_empty_single_and_mixed_corpora() {
+    // Empty index round-trip.
+    let empty_index = BlockMaxWandIndex::with_default_bm25();
+    model::binary::assert_sealed_codec_contract(
+        &empty_index,
+        model::binary::Magic::VectorSparseIndex,
+        encode_wand_index,
+        decode_wand_index,
+    );
+
+    // Empty-term-only corpus via empty text, punctuation-only text, zero tf, and zero dot weights.
+    let mut empty_terms = BlockMaxWandIndex::with_default_bm25();
+    let (tfs_blank, dl_blank) = tokenize_for_bm25("");
+    empty_terms
+        .upsert_bm25_doc(1, &tfs_blank, dl_blank)
+        .unwrap();
+    let (tfs_punct, dl_punct) = tokenize_for_bm25("   !@#$%^&*()   ");
+    empty_terms
+        .upsert_bm25_doc(2, &tfs_punct, dl_punct)
+        .unwrap();
+    empty_terms.upsert_bm25_doc(3, &[(42, 0)], 5).unwrap();
+    empty_terms.upsert_doc(4, &[], 0).unwrap();
+    empty_terms.upsert_doc(5, &[(7, 0.0)], 4).unwrap();
+    assert_eq!(
+        (empty_terms.num_docs(), empty_terms.total_postings()),
+        (5, 0)
+    );
+    assert!(empty_terms.doc_terms.is_empty());
+
+    let empty_bytes = encode_wand_index(&empty_terms).unwrap();
+    let mut empty_decoded = decode_wand_index(&empty_bytes).unwrap();
+    assert_eq!(empty_decoded, empty_terms);
+    assert_eq!(encode_wand_index(&empty_decoded).unwrap(), empty_bytes);
+    model::binary::assert_sealed_codec_contract(
+        &empty_terms,
+        model::binary::Magic::VectorSparseIndex,
+        encode_wand_index,
+        decode_wand_index,
+    );
+
+    // Verify wire layout stability for the GJSIDX01 v1 frame (magic + v1 header + sorted doc_lens + BLAKE3).
+    let expected_empty_bytes =
+        model::binary::seal_blake3_frame_with(&SPARSE_INDEX_MAGIC, 56 + 5 * 12, |out| {
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&1.2f32.to_le_bytes());
+            out.extend_from_slice(&0.75f32.to_le_bytes());
+            out.extend_from_slice(&(1u64 + 1 + 5 + 1 + 4).to_le_bytes());
+            out.extend_from_slice(&5u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            for (doc_id, dl) in [(1u64, 1u32), (2, 1), (3, 5), (4, 1), (5, 4)] {
+                out.extend_from_slice(&doc_id.to_le_bytes());
+                out.extend_from_slice(&dl.to_le_bytes());
+            }
+            Ok::<(), crate::Error>(())
+        })
+        .unwrap();
+    assert_eq!(empty_bytes, expected_empty_bytes);
+
+    // Post-decode CRUD parity on empty-term docs.
+    assert!(empty_terms.remove_doc(3) && empty_decoded.remove_doc(3));
+    assert!(!empty_terms.remove_doc(3) && !empty_decoded.remove_doc(3));
+    assert_eq!(empty_decoded, empty_terms);
+
+    // Single-term corpus round-trip.
+    let mut single_term = BlockMaxWandIndex::with_default_bm25();
+    let (tfs_single, dl_single) = tokenize_for_bm25("rust");
+    single_term
+        .upsert_bm25_doc(10, &tfs_single, dl_single)
+        .unwrap();
+    model::binary::assert_sealed_codec_contract(
+        &single_term,
+        model::binary::Magic::VectorSparseIndex,
+        encode_wand_index,
+        decode_wand_index,
+    );
+
+    // Mixed corpus with empty-term, single-term, multi-term docs, and transitions between empty/non-empty.
+    let mut mixed = BlockMaxWandIndex::with_default_bm25();
+    mixed.upsert_bm25_doc(1, &[], 0).unwrap();
+    mixed.upsert_bm25_doc(2, &[(10, 2)], 2).unwrap();
+    mixed.upsert_bm25_doc(3, &[(10, 1), (20, 3)], 6).unwrap();
+    mixed.upsert_doc(4, &[(30, 0.0)], 3).unwrap();
+    // Overwrite non-empty doc -> empty-term doc; old doc_terms entry must be purged.
+    mixed.upsert_bm25_doc(5, &[(10, 4), (40, 2)], 8).unwrap();
+    mixed.upsert_bm25_doc(5, &[], 2).unwrap();
+    // Overwrite empty-term doc -> non-empty doc.
+    mixed.upsert_bm25_doc(6, &[], 1).unwrap();
+    mixed.upsert_bm25_doc(6, &[(20, 1), (50, 2)], 5).unwrap();
+    assert!(!mixed.doc_terms.contains_key(&1));
+    assert!(!mixed.doc_terms.contains_key(&4));
+    assert!(!mixed.doc_terms.contains_key(&5));
+    assert_eq!(mixed.doc_terms.get(&6), Some(&vec![20, 50]));
+
+    let mixed_bytes = encode_wand_index(&mixed).unwrap();
+    let mut mixed_decoded = decode_wand_index(&mixed_bytes).unwrap();
+    assert_eq!(mixed_decoded, mixed);
+    assert_eq!(encode_wand_index(&mixed_decoded).unwrap(), mixed_bytes);
+    model::binary::assert_sealed_codec_contract(
+        &mixed,
+        model::binary::Magic::VectorSparseIndex,
+        encode_wand_index,
+        decode_wand_index,
+    );
+
+    // Search and mutation parity after round-trip.
+    let bm25_q = [(10u32, 1u32), (20, 2)];
+    assert_eq!(
+        mixed_decoded.search_bm25(&bm25_q, 5, |_| true).unwrap(),
+        mixed.search_bm25(&bm25_q, 5, |_| true).unwrap()
+    );
+    let dot_q = [(20u32, 1.5f32), (50, 0.5)];
+    assert_eq!(
+        mixed_decoded
+            .search_sparse_dot(&dot_q, 5, |_| true)
+            .unwrap(),
+        mixed.search_sparse_dot(&dot_q, 5, |_| true).unwrap()
+    );
+    assert!(mixed.remove_doc(5) && mixed_decoded.remove_doc(5));
+    assert!(mixed.remove_doc(3) && mixed_decoded.remove_doc(3));
+    assert_eq!(mixed_decoded, mixed);
 }

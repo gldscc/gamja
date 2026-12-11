@@ -278,7 +278,11 @@ pub fn decode_wand_index(bytes: &[u8]) -> Result<BlockMaxWandIndex> {
     }
 
     let mut lists = BTreeMap::new();
-    let mut doc_terms: IntHashMap<u64, Vec<u32>> = int_hash_map_with_capacity(doc_lens.len());
+    let mut doc_terms: IntHashMap<u64, Vec<u32>> = if term_count == 0 {
+        IntHashMap::default()
+    } else {
+        int_hash_map_with_capacity(doc_lens.len())
+    };
     for _ in 0..term_count {
         let term_id = cur.read_u32_le()?;
         let doc_freq = cur.read_u64_le()?;
