@@ -163,20 +163,42 @@ pub(crate) fn decode_overlay_receipt_operation(key: &[u8], prefix: &[u8]) -> Res
     model::binary::read_u128_be(suffix)
 }
 
-fn projection_record_suffix(key: &[u8]) -> Option<&[u8]> {
-    let rest = key.strip_prefix(PROJ_INODE_PREFIX)?;
-    let sep = rest.iter().position(|&b| b == 0)?;
-    rest[sep + 1..].get(INCARNATION_BYTES..)
+/// Role of a persisted `\x82proj_inode/` record, derived from its mount-incarnation key layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectionRecordKey {
+    /// `<incarnation>i<inode>`: the receipt-reachability authority for GC.
+    Inode,
+    /// `<incarnation>r<inode>\0<operation>`: a receipt index row, never an independent root.
+    OverlayReceipt,
+    /// Dentry, inode allocator, or retirement intent rows; they carry no receipts.
+    Namespace,
 }
 
-/// Returns `true` if `key` encodes a `\x82proj_inode/<id>\0<incarnation_be>i<inode_u64_be>` record.
-pub fn is_inode_record_key(key: &[u8]) -> bool {
-    projection_record_suffix(key).is_some_and(|suffix| suffix.len() == 9 && suffix[0] == b'i')
-}
-
-pub(crate) fn is_overlay_receipt_record_key(key: &[u8]) -> bool {
-    projection_record_suffix(key)
-        .is_some_and(|suffix| suffix.len() == 26 && suffix[0] == b'r' && suffix[9] == 0)
+/// Classify a key for GC and history reachability.
+///
+/// Returns `Ok(None)` for keys outside `\x82proj_inode/`. Every key inside that keyspace must
+/// match the mount-incarnation layout exactly; anything else (including pre-incarnation
+/// records) is incompatible persisted storage and fails closed so GC can never silently omit
+/// projection roots and reclaim their data.
+pub(crate) fn classify_projection_record_key(key: &[u8]) -> Result<Option<ProjectionRecordKey>> {
+    let Some(rest) = key.strip_prefix(PROJ_INODE_PREFIX) else {
+        return Ok(None);
+    };
+    let incompatible =
+        || Error::Corruption("incompatible projection record key layout; refusing GC".into());
+    let sep = rest.iter().position(|&b| b == 0).ok_or_else(incompatible)?;
+    let suffix = rest[sep + 1..]
+        .get(INCARNATION_BYTES..)
+        .ok_or_else(incompatible)?;
+    let (&tag, body) = suffix.split_first().ok_or_else(incompatible)?;
+    let kind = match (tag, body.len()) {
+        (b'i', 8) => ProjectionRecordKey::Inode,
+        (b'r', 25) if body[8] == 0 => ProjectionRecordKey::OverlayReceipt,
+        (b'd', len) if len > 9 && body[8] == 0 => ProjectionRecordKey::Namespace,
+        (b'n', 0) | (b'c', 8) => ProjectionRecordKey::Namespace,
+        _ => return Err(incompatible()),
+    };
+    Ok(Some(kind))
 }
 
 /// The inode span list is the reachability authority for projection overlay receipts.
@@ -576,10 +598,19 @@ mod tests {
             assert_eq!(key.as_slice(), *expected);
         }
 
-        assert!(is_inode_record_key(&persisted[1].0));
-        assert!(!is_inode_record_key(&persisted[2].0));
-        assert!(is_overlay_receipt_record_key(&persisted[4].0));
-        assert!(!is_overlay_receipt_record_key(&persisted[1].0));
+        let kinds = persisted
+            .iter()
+            .map(|(key, _)| classify_projection_record_key(key))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(kinds[0], None);
+        assert_eq!(kinds[1], Some(ProjectionRecordKey::Inode));
+        assert_eq!(kinds[2], Some(ProjectionRecordKey::Namespace));
+        assert_eq!(kinds[3], Some(ProjectionRecordKey::Namespace));
+        assert_eq!(kinds[4], Some(ProjectionRecordKey::OverlayReceipt));
+        assert_eq!(
+            classify_projection_record_key(&proj_retirement_key(&id, inc, inode))?,
+            Some(ProjectionRecordKey::Namespace)
+        );
 
         assert_eq!(proj_inode_prefix(&id), b"\x82proj_inode/p1\0");
         assert_eq!(
@@ -610,5 +641,26 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn pre_incarnation_projection_keys_fail_closed() {
+        // Pre-incarnation layouts: `<id>\0i<inode>`, `<id>\0n`, `<id>\0r<inode>\0<op>`.
+        let legacy: [&[u8]; 4] = [
+            b"\x82proj_inode/p1\0i\x01\x02\x03\x04\x05\x06\x07\x08",
+            b"\x82proj_inode/p1\0n",
+            b"\x82proj_inode/p1\0r\x01\x02\x03\x04\x05\x06\x07\x08\0\
+              \x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10",
+            b"\x82proj_inode/p1",
+        ];
+        for key in legacy {
+            assert!(
+                matches!(
+                    classify_projection_record_key(key),
+                    Err(Error::Corruption(_))
+                ),
+                "{key:?}"
+            );
+        }
     }
 }

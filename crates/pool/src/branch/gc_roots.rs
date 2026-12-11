@@ -105,7 +105,8 @@ fn visit_overlay_receipts(
             keys::OHIST => keys::decode_branch_ohist_key(key)?.1,
             _ => return Err(Error::Corruption("invalid branch receipt keyspace".into())),
         };
-        if projection_keys::is_inode_record_key(user_key) {
+        let projection_record = projection_keys::classify_projection_record_key(user_key)?;
+        if projection_record == Some(projection_keys::ProjectionRecordKey::Inode) {
             // The atomic namespace mutation changes reachability immediately. A pending
             // retirement intent may leave receipt index rows behind, but those rows are never
             // independent roots. Historical inode pre-images retain every pinned child's data.
@@ -120,7 +121,7 @@ fn visit_overlay_receipts(
                     })?;
                 }
             }
-        } else if !projection_keys::is_overlay_receipt_record_key(user_key)
+        } else if projection_record != Some(projection_keys::ProjectionRecordKey::OverlayReceipt)
             && let Some((receipt, _)) = pool_keys::decode_receipt_payload(payload)?
         {
             emit(RootReference {

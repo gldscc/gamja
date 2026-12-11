@@ -1803,3 +1803,115 @@ fn remount_onto_child_branch_isolates_ancestor_overlay_state() -> Result<()> {
     );
     Ok(())
 }
+
+/// Rewrites every mount-incarnation inode key of `pid` into the pre-incarnation
+/// `<id>\0i<inode>` layout (or back), reproducing an incompatible persisted image.
+fn swap_projection_inode_layout(pool: &Pool, pid: &ProjectionId, to_legacy: bool) -> Result<usize> {
+    let store = pool.raw_store();
+    let snap = store.snapshot()?;
+    let inc = keys::decode_catalog_record(
+        snap.get(&keys::proj_meta_key(pid))?
+            .ok_or(Error::NotFound)?
+            .as_ref(),
+    )?
+    .incarnation;
+    let prefix = keys::proj_inode_prefix(pid);
+    let scan = snap.scan_prefix(&prefix, None, 128)?;
+    let mut moves = Vec::new();
+    for (key, value) in scan.entries.iter() {
+        let suffix = &key[prefix.len()..];
+        let inode = match (to_legacy, suffix.len()) {
+            (true, 25) if suffix[16] == b'i' => &suffix[17..],
+            (false, 9) if suffix[0] == b'i' => &suffix[1..],
+            _ => continue,
+        };
+        let inode = model::binary::read_u64_be(inode)?;
+        let mut legacy = prefix.clone();
+        legacy.push(b'i');
+        legacy.extend_from_slice(&inode.to_be_bytes());
+        let current = keys::proj_inode_key(pid, inc, inode);
+        let (from, to) = if to_legacy {
+            (current, legacy)
+        } else {
+            (legacy, current)
+        };
+        moves.push((from, to, value.to_vec()));
+    }
+    let mut ops = Vec::with_capacity(moves.len() * 2);
+    for (from, to, value) in &moves {
+        ops.push(volume::KvOp::Delete(from));
+        ops.push(volume::KvOp::Put(to, value));
+    }
+    let guard = store.begin_overlay_write_wait(crate::WRITE_WAIT)?;
+    guard
+        .commit_kv_ops(&ops, crate::WRITE_WAIT)
+        .map_err(volume::KvCommitFailure::into_error)?;
+    Ok(moves.len())
+}
+
+#[test]
+fn online_gc_refuses_pre_incarnation_projection_roots_without_reclaiming_data() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("legacy-roots.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+    let pid = ProjectionId::parse("legacy-roots")?;
+    let file_bytes = pattern_bytes(64 * 1024, 77);
+    let objects = pool.user_objects();
+    let obj = objects
+        .put_object(
+            DatasetId(1),
+            "legacy/data.bin",
+            &mut Cursor::new(&file_bytes),
+            ObjectCondition::Any,
+            &[],
+        )?
+        .into_info();
+    let ObjectReference::Blob(receipt) = obj.reference else {
+        panic!("expected blob reference")
+    };
+    let span = ProjectedChunkSpan::from_receipt(0, file_bytes.len() as u64, &receipt);
+    let proj = pool.projection_store();
+    proj.create_projection(&mount_spec(
+        pid.as_str(),
+        "/legacy-roots",
+        ProjectionMode::ReadOnly,
+        false,
+        vec![entry("data.bin", file_bytes.len(), vec![span])],
+    ))?;
+    let inode = proj.lookup(&pid, 1, "data.bin", "alice", &[])?.inode;
+    // The projection is now the only root keeping the object's data alive.
+    objects.delete_object(DatasetId(1), "legacy/data.bin", ObjectCondition::Any)?;
+
+    assert!(swap_projection_inode_layout(&pool, &pid, true)? >= 2);
+    let snap = pool.raw_store().snapshot()?;
+    assert!(matches!(
+        visit_projection_live_receipts(&snap, &mut |_| Ok(())),
+        Err(Error::Corruption(_))
+    ));
+    pool.raw_store().seal_active_data_segments()?;
+    assert!(matches!(
+        OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+            .run_once(OnlineGcRequest::default()),
+        Err(Error::Corruption(_))
+    ));
+
+    // GC refused before sweeping: restoring the current layout recovers every byte.
+    assert!(swap_projection_inode_layout(&pool, &pid, false)? >= 2);
+    let mut out = Vec::new();
+    proj.read_range(
+        &pid,
+        inode,
+        0,
+        file_bytes.len() as u64,
+        ProjectionActor::new("alice", &[]),
+        &mut out,
+    )?;
+    assert_eq!(out, file_bytes);
+    let gc = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
+        .run_once(OnlineGcRequest::default())?;
+    assert!(gc.ran && gc.reclaimed_bytes == 0);
+    Ok(())
+}

@@ -975,3 +975,54 @@ fn exact_fixed_batch_byte_and_transfer_limit_publishes_and_resumes_cleanup() -> 
     }
     Ok(())
 }
+
+#[test]
+fn branch_history_gc_refuses_pre_incarnation_projection_inode_roots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("legacy-branch.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+    let proj = pool.projection_store();
+    let pid = ProjectionId::parse("legacy-branch")?;
+    let branch = BranchId::parse("legacy-b")?;
+    proj.create_projection(&cow_projection_req(pid.as_str(), branch.as_str())?)?;
+    let inode = proj
+        .create_overlay_file(&pid, ROOT_INODE, "data.bin", 0o644, "alice", &[])?
+        .inode;
+    proj.write_overlay(
+        &pid,
+        inode,
+        0,
+        b"legacy-root-data",
+        ProjectionActor::new("alice", &[]),
+    )?;
+    let live_op = live_overlay_receipt_ops(&pool, &branch, &pid, inode)?[0];
+    assert!(branch_gc_root_ops(&pool)?.contains(&live_op));
+
+    // Reproduce a pre-incarnation `<id>\0i<inode>` overlay row holding the receipt root.
+    let inc = mount_incarnation(&pool, &pid)?;
+    let view = BranchOverlayView::open(pool.raw_store(), &branch, None)?;
+    let current = keys::proj_inode_key(&pid, inc, inode);
+    let value = view.get(&current)?.ok_or(Error::NotFound)?;
+    let mut legacy = keys::proj_inode_prefix(&pid);
+    legacy.push(b'i');
+    legacy.extend_from_slice(&inode.to_be_bytes());
+    view.write_batch(&[
+        (current.as_slice(), None),
+        (legacy.as_slice(), Some(value.as_slice())),
+    ])?;
+
+    assert!(matches!(
+        branch_gc_root_ops(&pool),
+        Err(Error::Corruption(_))
+    ));
+    pool.raw_store().seal_active_data_segments()?;
+    assert!(matches!(
+        crate::gc::OnlineGcEngine::for_pool(&pool, crate::gc::OnlineGcConfig::default())?
+            .run_once(contracts::agent::OnlineGcRequest::default()),
+        Err(Error::Corruption(_))
+    ));
+    Ok(())
+}

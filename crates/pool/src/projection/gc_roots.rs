@@ -21,7 +21,7 @@ pub fn visit_projection_live_receipts(
 ) -> Result<()> {
     let mut seen_ops: HashSet<(u64, u128)> = HashSet::new();
     scan_prefix_paged(source, keys::PROJ_INODE_PREFIX).visit(|key, value| {
-        if !keys::is_inode_record_key(key) {
+        if keys::classify_projection_record_key(key)? != Some(keys::ProjectionRecordKey::Inode) {
             return Ok(());
         }
         let inode = keys::decode_inode(value)?;
