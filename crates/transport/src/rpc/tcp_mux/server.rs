@@ -814,12 +814,20 @@ mod tests {
         struct Leases {
             acquired: AtomicUsize,
             live: AtomicUsize,
+            work_live: AtomicUsize,
             changed: Notify,
         }
         struct Hold(Arc<Leases>);
         impl Drop for Hold {
             fn drop(&mut self) {
                 self.0.live.fetch_sub(1, Ordering::AcqRel);
+                self.0.changed.notify_one();
+            }
+        }
+        struct WorkHold(Arc<Leases>);
+        impl Drop for WorkHold {
+            fn drop(&mut self) {
+                self.0.work_live.fetch_sub(1, Ordering::AcqRel);
                 self.0.changed.notify_one();
             }
         }
@@ -846,7 +854,8 @@ mod tests {
                         leases.changed.notify_one();
                         Ok(Box::new(Hold(leases.clone())))
                     } else {
-                        Ok(Box::new(()))
+                        leases.work_live.fetch_add(1, Ordering::AcqRel);
+                        Ok(Box::new(WorkHold(leases.clone())))
                     }
                 }
             }));
@@ -1088,13 +1097,17 @@ mod tests {
                     .unwrap(),
                 Some(io::ErrorKind::ConnectionAborted),
             );
+            // Wait for both ingress slab leases and the canceled upload's Work
+            // reservation (dropped after Work's worker permit) before probing P0.
             tokio::time::timeout(Duration::from_secs(2), async {
-                while leases.live.load(Ordering::Acquire) != 0 {
+                while leases.live.load(Ordering::Acquire) != 0
+                    || leases.work_live.load(Ordering::Acquire) != 0
+                {
                     leases.changed.notified().await;
                 }
             })
             .await
-            .expect("reset must release every pending receive lease");
+            .expect("reset must release every pending receive lease and worker permit");
             drop(upload_tx);
 
             // In the FIN case the sole worker must be free again, and the connection

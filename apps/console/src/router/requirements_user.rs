@@ -4,7 +4,7 @@
 use super::requirements::{
     MethodMatch as M, ResourceBinding as B, RouteRule, exact_r, get, get_post, pfx, post, psfx,
 };
-use contracts::iam_actions::{s3 as s3_actions, sts as sts_actions};
+use contracts::iam_actions::{lambda as lambda_actions, s3 as s3_actions, sts as sts_actions};
 
 /// User Portal routes, compiled only into `gamja-console-user`.
 pub(super) const USER_ROUTES: &[RouteRule] = &[
@@ -280,4 +280,10 @@ pub(super) const USER_ROUTES: &[RouteRule] = &[
     ),
     pfx(M::Get, "/console/api/user/registry/", "registry:Catalog"),
     pfx(M::Post, "/console/api/user/registry/", "registry:Push"),
+    exact_r(
+        M::Get,
+        "/console/api/user/events/stream",
+        lambda_actions::GET_FUNCTION,
+        B::BodyScoped,
+    ),
 ];

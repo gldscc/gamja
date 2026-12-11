@@ -17,8 +17,12 @@ use gateway_kit::http::ClusterTlsSlot;
 use http::Request;
 use hyper::body::Incoming;
 use model::{Error, Result};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::net::TcpListener;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, atomic::AtomicUsize},
+    time::Duration,
+};
+use tokio::{net::TcpListener, sync::watch};
 
 pub struct UserRouterParams {
     pub bind: SocketAddr,
@@ -26,6 +30,7 @@ pub struct UserRouterParams {
     pub console_http: Arc<ConsoleHttpHandler>,
     pub user_ops: Arc<UserOpsService>,
     pub cfg: RouterConfig,
+    pub function_region: String,
     pub drain_timeout: Duration,
     /// Hot-reloadable cluster mTLS listener slot (`None`: loopback-only plaintext).
     pub tls: Option<ClusterTlsSlot>,
@@ -38,16 +43,20 @@ pub async fn start_user_router(params: UserRouterParams) -> Result<ConsoleHttpSe
         console_http,
         user_ops,
         cfg,
+        function_region,
         drain_timeout,
         tls,
     } = params;
     let listener = TcpListener::bind(bind).await.map_err(Error::backend)?;
-    serve_surface(listener, tls, drain_timeout, move |_stopping| {
+    serve_surface(listener, tls, drain_timeout, move |stopping| {
         UserRouterState {
             authority,
             console_http,
             user_ops,
             cfg,
+            function_region,
+            stopping,
+            active_sse_subscribers: Arc::new(AtomicUsize::new(0)),
         }
     })
 }
@@ -57,6 +66,9 @@ pub(in crate::router) struct UserRouterState {
     console_http: Arc<ConsoleHttpHandler>,
     pub(in crate::router) user_ops: Arc<UserOpsService>,
     pub(in crate::router) cfg: RouterConfig,
+    pub(in crate::router) function_region: String,
+    pub(in crate::router) stopping: watch::Receiver<bool>,
+    pub(in crate::router) active_sse_subscribers: Arc<AtomicUsize>,
 }
 
 /// `true` for paths the user binary must never serve or delegate: every non-portal Console API

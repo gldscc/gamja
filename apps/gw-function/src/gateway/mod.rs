@@ -10,7 +10,7 @@ pub use async_worker::{AsyncWorkerConfig, AsyncWorkerPool};
 pub(crate) use handler::BODY_PERMIT_BYTES;
 pub use handler::{FunctionGatewayApp, serve_http};
 pub use id_vault::IdVaultRoleAssumer;
-pub use service::{GatewayService, build_service};
+pub use service::{GatewayService, GatewayServiceExtras, build_service, build_service_with_events};
 
 use crate::config::FunctionGatewayConfig;
 use contracts::sqs::SqsPort;
@@ -36,7 +36,7 @@ use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
 };
-use transport::{BootstrapHandle, BootstrapMode, MetricsServerHandle};
+use transport::{AsyncLiveEventPublisher, BootstrapHandle, BootstrapMode, MetricsServerHandle};
 
 const COMPONENT: &str = "gamja-gw-function";
 
@@ -54,6 +54,7 @@ pub struct FunctionGatewayNode {
     cleanup_task: JoinHandle<()>,
     async_workers: Option<AsyncWorkerPool>,
     esm_supervisor: Option<function::esm::EsmSupervisor>,
+    live_events_publisher: Arc<AsyncLiveEventPublisher>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -107,7 +108,10 @@ impl FunctionGatewayNode {
                 .await
                 .map_err(service::startup_error)?,
         );
-        let service = build_service(
+        let live_events_publisher = pool
+            .live_events_client()?
+            .into_async_publisher(tokio::runtime::Handle::current());
+        let service = build_service_with_events(
             &config,
             metadata,
             objects,
@@ -122,7 +126,11 @@ impl FunctionGatewayNode {
                 denied_read_paths,
             },
             async_queue,
-            tls.clone(),
+            GatewayServiceExtras {
+                cluster_tls: tls.clone(),
+                event_publisher: Arc::clone(&live_events_publisher)
+                    as Arc<dyn contracts::events::TraceEventPublisher>,
+            },
         )?;
         let verifier = GatewaySigV4Authorizer::new(
             config.region.clone(),
@@ -213,6 +221,7 @@ impl FunctionGatewayNode {
             cleanup_task,
             async_workers,
             esm_supervisor,
+            live_events_publisher,
             authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -243,6 +252,7 @@ impl FunctionGatewayNode {
         let mut cleanup = self.cleanup_task;
         let async_workers = self.async_workers.take();
         let esm_supervisor = self.esm_supervisor.take();
+        let live_events_publisher = self.live_events_publisher;
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -269,6 +279,7 @@ impl FunctionGatewayNode {
                     let _ = cleanup.await;
                 }
                 app.drain(remaining_drain(deadline)).await?;
+                live_events_publisher.shutdown();
                 if let Some(auth) = auth {
                     auth.quiesce(remaining_drain(deadline)).await?;
                 }

@@ -46,7 +46,7 @@ where
         .map(Bytes::from)
 }
 
-fn wire_route<Req, Resp, F>(
+pub(super) fn wire_route<Req, Resp, F>(
     path: &str,
     qos: QosTier,
     io_class: Class,

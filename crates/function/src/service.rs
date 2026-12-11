@@ -11,12 +11,14 @@ mod cleanup;
 mod dlq;
 mod esm;
 mod event_invoke_config;
+mod events;
 mod invoke;
 mod policy;
 mod version;
 
 pub use dlq::{FailureRouteOutcome, RecordInvocationInput};
 pub use event_invoke_config::EffectiveEventInvokeConfig;
+pub use events::{EsmBatchTracer, EsmEventInput, InvocationEventInput, TraceFailure};
 pub use invoke::{AsyncExecutionResult, InvokeInput, InvokeOutput, ResolvedAsyncTarget};
 
 use crate::{
@@ -61,6 +63,7 @@ pub struct FunctionService<M, C, R> {
     runtime: R,
     async_queue: Arc<dyn AsyncInvocationQueue>,
     invocation_writer: crate::invocations::BoundedInvocationWriter,
+    event_publisher: Arc<dyn contracts::events::TraceEventPublisher>,
     metrics: Arc<crate::metrics::FunctionMetrics>,
     policy: RuntimePolicyConfig,
     region: String,

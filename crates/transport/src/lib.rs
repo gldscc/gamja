@@ -41,8 +41,9 @@ pub use control::{
     UnquarantineRequest,
 };
 pub use ext_rpc::{
-    AutoRagClient, BranchClient, BranchTableClient, ProjectionClient, ShieldClient, ShieldRpcReq,
-    ShieldRpcResp,
+    AsyncLiveEventPublisher, AutoRagClient, BranchClient, BranchTableClient, LiveEventsClient,
+    LiveEventsRpcExtension, LiveEventsRpcHandler, PATH_LIVE_EVENTS_POLL, PATH_LIVE_EVENTS_PUBLISH,
+    ProjectionClient, ShieldClient, ShieldRpcReq, ShieldRpcResp,
     handlers::{
         AutoRagRpcExtension, AutoRagRpcHandler, BranchRpcExtension, BranchRpcHandler,
         ProjectionRpcExtension, ProjectionRpcHandler, ShieldRpcExtension, ShieldRpcHandler,

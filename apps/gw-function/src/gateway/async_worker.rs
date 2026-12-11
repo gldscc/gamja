@@ -12,7 +12,8 @@ use function::{
     },
     runtime::V8FunctionRuntime,
     service::{
-        EffectiveEventInvokeConfig, FailureRouteOutcome, RecordInvocationInput, ResolvedAsyncTarget,
+        EffectiveEventInvokeConfig, FailureRouteOutcome, RecordInvocationInput,
+        ResolvedAsyncTarget, TraceFailure,
     },
 };
 use model::time::now_ms;
@@ -248,6 +249,7 @@ async fn process_delivery<M, C>(
             &envelope,
             instance_id.as_deref(),
             TerminalFailure {
+                trace_failure: TraceFailure::EventAgeExceeded,
                 failure,
                 started_ms: now,
                 duration_ms: 0,
@@ -260,9 +262,11 @@ async fn process_delivery<M, C>(
 
     let started_ms = now_ms();
     let started_at = Instant::now();
+    service.publish_async_started(&envelope);
     match service.execute_async_envelope(&envelope).await {
         Ok(exec) if exec.outcome.function_error.is_none() => {
             let duration_ms = started_at.elapsed().as_millis() as u64;
+            service.publish_async_succeeded(&envelope, duration_ms);
             service.record_invocation(RecordInvocationInput {
                 namespace: &envelope.namespace,
                 function_name: &envelope.function_name,
@@ -316,6 +320,11 @@ async fn process_delivery<M, C>(
                 FailureContext {
                     target: Some(exec.target),
                     function_error: error_kind,
+                    trace_failure: exec
+                        .outcome
+                        .function_error
+                        .map(TraceFailure::from)
+                        .unwrap_or(TraceFailure::Unhandled),
                     response_payload,
                     started_ms,
                     duration_ms,
@@ -340,6 +349,7 @@ async fn process_delivery<M, C>(
                 &envelope,
                 instance_id.as_deref(),
                 TerminalFailure {
+                    trace_failure: TraceFailure::ResourceNotFound,
                     failure,
                     started_ms,
                     duration_ms,
@@ -364,6 +374,7 @@ async fn process_delivery<M, C>(
                 FailureContext {
                     target,
                     function_error: "Unhandled",
+                    trace_failure: TraceFailure::RuntimeError,
                     response_payload,
                     started_ms,
                     duration_ms,
@@ -377,12 +388,14 @@ async fn process_delivery<M, C>(
 struct FailureContext<'a> {
     target: Option<ResolvedAsyncTarget>,
     function_error: &'a str,
+    trace_failure: TraceFailure,
     response_payload: Value,
     started_ms: u64,
     duration_ms: u64,
 }
 
 struct TerminalFailure {
+    trace_failure: TraceFailure,
     failure: DeadLetterFailure,
     started_ms: u64,
     duration_ms: u64,
@@ -458,6 +471,13 @@ async fn route_terminal_failure<M, C, F, Fut>(
             InvocationStatus::Failed
         }
     };
+    service.publish_async_terminal(
+        envelope,
+        routed,
+        terminal.duration_ms,
+        attempts,
+        terminal.trace_failure,
+    );
     if let Some(instance_id) = function_instance_id {
         service.record_invocation(RecordInvocationInput {
             namespace: &envelope.namespace,
@@ -497,6 +517,7 @@ async fn handle_failure<M, C>(
         error_type_and_message(&failure.response_payload, failure.function_error);
     let instance_id = resolve_instance_id(service, envelope, failure.target.as_ref()).await;
     if envelope.attempt < effective.maximum_retry_attempts {
+        service.publish_async_retrying(envelope, failure.duration_ms, failure.trace_failure);
         if let Some(instance_id) = instance_id.as_deref() {
             service.record_invocation(RecordInvocationInput {
                 namespace: &envelope.namespace,
@@ -568,6 +589,7 @@ async fn handle_failure<M, C>(
         envelope,
         instance_id.as_deref(),
         TerminalFailure {
+            trace_failure: failure.trace_failure,
             failure: dlq_failure,
             started_ms: failure.started_ms,
             duration_ms: failure.duration_ms,
