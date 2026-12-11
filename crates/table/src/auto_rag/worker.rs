@@ -11,8 +11,9 @@ use crate::{
         store::{
             dlq_identity, dlq_key, dlq_policy_prefix, dlq_prefix, encode_policy_inline,
             encode_stats_inline, encode_tagged_dlq, encode_tagged_index, idx_key,
-            idx_policy_prefix, list_dlq_page, load_idx_snap, load_policy_snap, load_stats_snap,
-            next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key, validate_dlq_entry_key,
+            idx_policy_prefix, list_dlq_page, list_policy_dlq_page, load_idx_snap,
+            load_policy_snap, load_stats_snap, next_dlq_policy, policy_key, read_tagged_dlq_snap,
+            stats_key, validate_dlq_entry_key,
         },
     },
     engine::{
@@ -23,7 +24,8 @@ use crate::{
 };
 use contracts::auto_rag::{
     AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent,
-    AutoRagPolicy, AutoRagStats, AutoRagStatusReply, DLQ_PAGE_SIZE, DocChunkIndexRecord,
+    AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats, AutoRagStatusReply, DLQ_PAGE_SIZE,
+    DocChunkIndexRecord,
     codec::{AutoRagDlqRecord, bound_dlq_error, decode_policy},
 };
 #[cfg(test)]
@@ -206,6 +208,22 @@ impl AutoRagWorker {
         let snap = self.engine.store().snapshot()?;
         list_dlq_page(
             &snap,
+            self.engine.slab_port().as_ref(),
+            policy_id,
+            limit,
+            after,
+        )
+    }
+
+    /// Read policy resources and a DLQ page from the same storage snapshot.
+    pub fn list_policy_dlq(
+        &self,
+        policy_id: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<AutoRagPolicyDlqPage> {
+        list_policy_dlq_page(
+            &self.engine.store().snapshot()?,
             self.engine.slab_port().as_ref(),
             policy_id,
             limit,

@@ -676,12 +676,25 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(AutoRagRpcResp::Statuses(statuses))
             }
-            AutoRagRpcReq::ListDlq {
-                policy_id,
-                limit,
-                after,
-            } => {
+            req @ (AutoRagRpcReq::ListAllDlq { .. } | AutoRagRpcReq::ListPolicyDlq { .. }) => {
+                let (policy_id, limit, after) = match req {
+                    AutoRagRpcReq::ListAllDlq { limit, after } => (None, limit, after),
+                    AutoRagRpcReq::ListPolicyDlq {
+                        policy_id,
+                        limit,
+                        after,
+                    } => (Some(policy_id), limit, after),
+                    _ => unreachable!(),
+                };
                 let g = self.records.lock().unwrap();
+                let policy = policy_id
+                    .as_ref()
+                    .map(|id| {
+                        g.get(id)
+                            .map(|record| (&record.policy).into())
+                            .ok_or(Error::NotFound)
+                    })
+                    .transpose()?;
                 let limit = limit.unwrap_or(DLQ_PAGE_SIZE);
                 let mut entries: Vec<_> = g
                     .values()
@@ -704,10 +717,16 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
                     .last()
                     .filter(|_| has_more)
                     .map(|entry| entry.cursor());
-                Ok(AutoRagRpcResp::Dlq(AutoRagDlqPage {
+                let page = AutoRagDlqPage {
                     entries: entries.into_iter().cloned().collect(),
                     next_cursor,
-                }))
+                };
+                Ok(match policy {
+                    Some(policy) => {
+                        AutoRagRpcResp::PolicyDlq(AutoRagPolicyDlqPage { policy, page })
+                    }
+                    None => AutoRagRpcResp::Dlq(page),
+                })
             }
             AutoRagRpcReq::QueueStats => Ok(AutoRagRpcResp::QueueStats(Default::default())),
             AutoRagRpcReq::UpsertPolicy(mut next)

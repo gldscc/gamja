@@ -250,11 +250,7 @@ impl AutoRagClient {
             AutoRagRpcReq::GetStatuses { policy_ids } => {
                 self.get_statuses(policy_ids).map(AutoRagRpcResp::Statuses)
             }
-            AutoRagRpcReq::ListDlq {
-                policy_id: None,
-                limit,
-                ..
-            } => {
+            AutoRagRpcReq::ListAllDlq { limit, .. } => {
                 let pages = fanout_binary_call(
                     &self.target,
                     PATH_AUTORAG_READ,
@@ -445,11 +441,9 @@ fn autorag_policy_key(policy_id: &str) -> Vec<u8> {
 
 fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
     match req {
-        AutoRagRpcReq::GetStatus { policy_id }
-        | AutoRagRpcReq::ListDlq {
-            policy_id: Some(policy_id),
-            ..
-        } => (PATH_AUTORAG_READ, autorag_policy_key(policy_id)),
+        AutoRagRpcReq::GetStatus { policy_id } | AutoRagRpcReq::ListPolicyDlq { policy_id, .. } => {
+            (PATH_AUTORAG_READ, autorag_policy_key(policy_id))
+        }
         AutoRagRpcReq::UpsertPolicy(p) => (PATH_AUTORAG_ADMIN, autorag_policy_key(&p.policy_id)),
         AutoRagRpcReq::EnsureTableAndUpsertPolicy { policy, .. } => {
             (PATH_AUTORAG_ADMIN, autorag_policy_key(&policy.policy_id))
@@ -478,9 +472,7 @@ fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
         }
         AutoRagRpcReq::ListPolicies
         | AutoRagRpcReq::GetStatuses { .. }
-        | AutoRagRpcReq::ListDlq {
-            policy_id: None, ..
-        }
+        | AutoRagRpcReq::ListAllDlq { .. }
         | AutoRagRpcReq::QueueStats => (PATH_AUTORAG_READ, Vec::new()),
         AutoRagRpcReq::ReplayDlq {
             policy_id: None, ..

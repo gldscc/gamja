@@ -8,7 +8,8 @@
 
 use crate::shared::{controller_unavailable, now_ms};
 use contracts::auto_rag::{
-    AutoRagDlqPage, AutoRagPolicy, AutoRagStatusReply, CreateAutoRagPolicyReq,
+    AutoRagDlqPage, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply,
+    CreateAutoRagPolicyReq,
     rpc::{AutoRagRpcReq, AutoRagRpcResp},
     validate_policy_id,
 };
@@ -42,12 +43,13 @@ pub(crate) trait AutoRagBackend: Send + Sync {
     fn list_policies(&self) -> Result<Vec<AutoRagPolicy>>;
     fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply>;
     fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>>;
-    fn list_dlq(
+    fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage>;
+    fn list_policy_dlq(
         &self,
-        policy_id: Option<&str>,
+        policy_id: &str,
         limit: Option<usize>,
         after: Option<&str>,
-    ) -> Result<AutoRagDlqPage>;
+    ) -> Result<AutoRagPolicyDlqPage>;
     fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagStatusReply>;
     fn delete_policy(&self, policy_id: &str) -> Result<()>;
     fn replay_dlq(&self, policy_id: &str, entry_id: Option<&str>) -> Result<AutoRagReplayReply>;
@@ -105,22 +107,32 @@ impl AutoRagBackend for RpcAutoRagBackend {
         }
     }
 
-    fn list_dlq(
-        &self,
-        policy_id: Option<&str>,
-        limit: Option<usize>,
-        after: Option<&str>,
-    ) -> Result<AutoRagDlqPage> {
-        if let Some(pid) = policy_id {
-            validate_policy_id(pid)?;
-        }
-        match self.client.call(&AutoRagRpcReq::ListDlq {
-            policy_id: policy_id.map(str::to_owned),
+    fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage> {
+        match self.client.call(&AutoRagRpcReq::ListAllDlq {
             limit,
             after: after.map(str::to_owned),
         })? {
             AutoRagRpcResp::Dlq(page) => Ok(page),
             _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Dlq")),
+        }
+    }
+
+    fn list_policy_dlq(
+        &self,
+        policy_id: &str,
+        limit: Option<usize>,
+        after: Option<&str>,
+    ) -> Result<AutoRagPolicyDlqPage> {
+        validate_policy_id(policy_id)?;
+        match self.client.call(&AutoRagRpcReq::ListPolicyDlq {
+            policy_id: policy_id.to_owned(),
+            limit,
+            after: after.map(str::to_owned),
+        })? {
+            AutoRagRpcResp::PolicyDlq(reply) if reply.policy.policy_id == policy_id => Ok(reply),
+            _ => Err(unexpected_rpc_reply(
+                "AutoRagRpcResp::PolicyDlq for the requested policy",
+            )),
         }
     }
 
@@ -187,12 +199,16 @@ impl AutoRagBackend for UnavailableAutoRagBackend {
         Err(controller_unavailable())
     }
 
-    fn list_dlq(
+    fn list_dlq(&self, _limit: Option<usize>, _after: Option<&str>) -> Result<AutoRagDlqPage> {
+        Err(controller_unavailable())
+    }
+
+    fn list_policy_dlq(
         &self,
-        _policy_id: Option<&str>,
+        _policy_id: &str,
         _limit: Option<usize>,
         _after: Option<&str>,
-    ) -> Result<AutoRagDlqPage> {
+    ) -> Result<AutoRagPolicyDlqPage> {
         Err(controller_unavailable())
     }
 
@@ -214,6 +230,29 @@ impl AutoRagBackend for UnavailableAutoRagBackend {
 #[derive(Default)]
 pub(crate) struct InMemoryAutoRagBackend {
     records: parking_lot::Mutex<std::collections::BTreeMap<String, AutoRagStatusReply>>,
+}
+
+#[cfg(test)]
+fn in_memory_dlq_page<'a>(
+    entries: impl Iterator<Item = &'a contracts::auto_rag::AutoRagDlqEntry>,
+    limit: Option<usize>,
+    after: Option<&str>,
+) -> AutoRagDlqPage {
+    let mut entries: Vec<_> = entries
+        .filter(|entry| after.is_none_or(|cursor| entry.cursor().as_str() > cursor))
+        .collect();
+    entries.sort_by_cached_key(|entry| entry.cursor());
+    let limit = limit.unwrap_or(contracts::auto_rag::DLQ_PAGE_SIZE);
+    let has_more = entries.len() > limit;
+    entries.truncate(limit);
+    let next_cursor = entries
+        .last()
+        .filter(|_| has_more)
+        .map(|entry| entry.cursor());
+    AutoRagDlqPage {
+        entries: entries.into_iter().cloned().collect(),
+        next_cursor,
+    }
 }
 
 #[cfg(test)]
@@ -252,33 +291,27 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
             .collect())
     }
 
-    fn list_dlq(
+    fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage> {
+        let guard = self.records.lock();
+        Ok(in_memory_dlq_page(
+            guard.values().flat_map(|rec| &rec.dlq_entries),
+            limit,
+            after,
+        ))
+    }
+
+    fn list_policy_dlq(
         &self,
-        policy_id: Option<&str>,
+        policy_id: &str,
         limit: Option<usize>,
         after: Option<&str>,
-    ) -> Result<AutoRagDlqPage> {
-        if let Some(pid) = policy_id {
-            validate_policy_id(pid)?;
-        }
+    ) -> Result<AutoRagPolicyDlqPage> {
+        validate_policy_id(policy_id)?;
         let guard = self.records.lock();
-        let mut entries: Vec<_> = guard
-            .values()
-            .filter(|rec| policy_id.is_none_or(|pid| rec.policy.policy_id == pid))
-            .flat_map(|rec| &rec.dlq_entries)
-            .filter(|entry| after.is_none_or(|cursor| entry.cursor().as_str() > cursor))
-            .collect();
-        entries.sort_by_cached_key(|entry| entry.cursor());
-        let limit = limit.unwrap_or(contracts::auto_rag::DLQ_PAGE_SIZE);
-        let has_more = entries.len() > limit;
-        entries.truncate(limit);
-        let next_cursor = entries
-            .last()
-            .filter(|_| has_more)
-            .map(|entry| entry.cursor());
-        Ok(AutoRagDlqPage {
-            entries: entries.into_iter().cloned().collect(),
-            next_cursor,
+        let rec = guard.get(policy_id).ok_or(Error::NotFound)?;
+        Ok(AutoRagPolicyDlqPage {
+            policy: (&rec.policy).into(),
+            page: in_memory_dlq_page(rec.dlq_entries.iter(), limit, after),
         })
     }
 
@@ -423,22 +456,19 @@ impl AutoRagCatalogService {
         limit: Option<usize>,
         after: Option<&str>,
     ) -> Result<AutoRagDlqPage> {
-        self.backend.list_dlq(policy_id, limit, after)
+        match policy_id {
+            Some(id) => Ok(self.list_policy_dlq(id, limit, after)?.page),
+            None => self.backend.list_dlq(limit, after),
+        }
     }
 
     pub(crate) fn list_policy_dlq(
         &self,
-        status: AutoRagStatusReply,
+        policy_id: &str,
         limit: Option<usize>,
         after: Option<&str>,
-    ) -> Result<AutoRagDlqPage> {
-        if limit.is_none() && after.is_none() {
-            return Ok(AutoRagDlqPage {
-                entries: status.dlq_entries,
-                next_cursor: status.dlq_next_cursor,
-            });
-        }
-        self.list_dlq(Some(&status.policy.policy_id), limit, after)
+    ) -> Result<AutoRagPolicyDlqPage> {
+        self.backend.list_policy_dlq(policy_id, limit, after)
     }
 
     pub fn upsert_policy(&self, req: &CreateAutoRagPolicyReq) -> Result<AutoRagStatusReply> {

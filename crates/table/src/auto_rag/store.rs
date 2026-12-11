@@ -9,8 +9,8 @@ use crate::{
 use contracts::{
     auto_rag::{
         AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
-        AutoRagDlqEntry, AutoRagDlqPage, AutoRagPolicy, AutoRagStats, DLQ_PAGE_SIZE,
-        DocChunkIndexRecord,
+        AutoRagDlqEntry, AutoRagDlqPage, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats,
+        DLQ_PAGE_SIZE, DocChunkIndexRecord,
         codec::{
             AutoRagDlqRecord, decode_chunk_index, decode_dlq_record, decode_policy, decode_stats,
             encode_chunk_index_with_prefix, encode_dlq_record_with_prefix, encode_policy,
@@ -146,6 +146,21 @@ pub(crate) fn list_dlq_page(
     Ok(AutoRagDlqPage {
         entries,
         next_cursor,
+    })
+}
+
+pub(crate) fn list_policy_dlq_page(
+    snap: &Snapshot,
+    slab: &dyn SlabPort,
+    policy_id: &str,
+    limit: usize,
+    after: Option<&str>,
+) -> Result<AutoRagPolicyDlqPage> {
+    let policy = load_policy_snap(snap, policy_id)?.ok_or(Error::NotFound)?;
+    let page = list_dlq_page(snap, slab, Some(policy_id), limit, after)?;
+    Ok(AutoRagPolicyDlqPage {
+        policy: (&policy).into(),
+        page,
     })
 }
 
@@ -518,13 +533,26 @@ mod tests {
         let status = worker.status("policy")?;
         assert_eq!(status.dlq_entries, expected[1..=DLQ_PAGE_SIZE]);
         assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 2);
+        let before_last = status.dlq_entries[DLQ_PAGE_SIZE - 2].cursor();
+        let continuation = worker.list_policy_dlq("policy", 1, Some(&before_last))?;
+        assert_eq!(continuation.policy, (&status.policy).into());
+        assert_eq!(
+            continuation.page.entries,
+            expected[DLQ_PAGE_SIZE..=DLQ_PAGE_SIZE]
+        );
+        assert_eq!(continuation.page.next_cursor, status.dlq_next_cursor);
+        assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 1);
+
         let cursor = status
             .dlq_next_cursor
             .as_deref()
             .expect("status continuation");
-        let tail = worker.list_dlq(Some("policy"), 1, Some(cursor))?;
-        assert_eq!(tail.entries, expected[DLQ_PAGE_SIZE + 1..DLQ_PAGE_SIZE + 2]);
-        assert_eq!(tail.next_cursor, None);
+        let tail = worker.list_policy_dlq("policy", 1, Some(cursor))?;
+        assert_eq!(
+            tail.page.entries,
+            expected[DLQ_PAGE_SIZE + 1..DLQ_PAGE_SIZE + 2]
+        );
+        assert_eq!(tail.page.next_cursor, None);
         assert_eq!(counted.reads.swap(0, Ordering::Relaxed), 1);
 
         let first = worker.list_dlq(None, DLQ_PAGE_SIZE, None)?;

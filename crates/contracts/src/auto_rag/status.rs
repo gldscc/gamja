@@ -84,6 +84,33 @@ pub struct AutoRagDlqPage {
     pub next_cursor: Option<String>,
 }
 
+/// Policy identity and resources used to authorize a policy-scoped DLQ page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRagPolicySnapshot {
+    pub policy_id: String,
+    pub source_bucket: String,
+    pub prefix_filter: String,
+    pub target_table: String,
+}
+
+impl From<&AutoRagPolicy> for AutoRagPolicySnapshot {
+    fn from(policy: &AutoRagPolicy) -> Self {
+        Self {
+            policy_id: policy.policy_id.clone(),
+            source_bucket: policy.source_bucket.clone(),
+            prefix_filter: policy.prefix_filter.clone(),
+            target_table: policy.target_table.clone(),
+        }
+    }
+}
+
+/// Policy resources and DLQ summaries read from the same agent snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoRagPolicyDlqPage {
+    pub policy: AutoRagPolicySnapshot,
+    pub page: AutoRagDlqPage,
+}
+
 /// Combined policy, stats, and pending DLQ entries returned by Auto-RAG status queries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -11,8 +11,8 @@ mod status;
 pub use crate::ssrf::validate_external_url as validate_embed_url;
 pub use policy::{AutoRagPolicy, CreateAutoRagPolicyReq, EmbedEndpointConfig, validate_policy_id};
 pub use status::{
-    AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagStats,
-    AutoRagStatusReply, DLQ_PAGE_SIZE, DocChunkIndexRecord,
+    AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicyDlqPage,
+    AutoRagPolicySnapshot, AutoRagStats, AutoRagStatusReply, DLQ_PAGE_SIZE, DocChunkIndexRecord,
 };
 
 use crate::validation::validate_identifier;

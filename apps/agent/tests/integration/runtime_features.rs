@@ -1082,12 +1082,12 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
     assert!(wait_for(5, || rt
         .list_auto_rag_dlq(Some("console-dlq-1"), DLQ_PAGE_SIZE, None)
         .is_ok_and(|page| page.entries.len() == 1)));
-    let dlq_via_rpc = match rag_rpc.call(&AutoRagRpcReq::ListDlq {
-        policy_id: Some("console-dlq-1".into()),
+    let dlq_via_rpc = match rag_rpc.call(&AutoRagRpcReq::ListPolicyDlq {
+        policy_id: "console-dlq-1".into(),
         limit: None,
         after: None,
     })? {
-        AutoRagRpcResp::Dlq(page) => page.entries,
+        AutoRagRpcResp::PolicyDlq(reply) => reply.page.entries,
         other => panic!("unexpected autorag reply: {other:?}"),
     };
     assert_eq!(dlq_via_rpc.len(), 1);

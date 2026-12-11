@@ -142,11 +142,40 @@ impl UserOpsService {
         limit: Option<usize>,
         after: Option<&str>,
     ) -> ApiResult<AutoRagDlqPage> {
-        let status = self.user_get_autorag_status(auth, policy_id).await?;
-        Ok(self
+        self.require_authz(
+            auth,
+            "storage:AutoRagList",
+            &autorag_arn(policy_id),
+            "Auto-RAG policy access denied by IAM policy",
+        )
+        .await?;
+        let owners = &self.catalogs.owners;
+        let owner = owners.find_autorag_owner(policy_id)?;
+        if owner.as_ref().is_some_and(|owner| owner != &auth.principal)
+            && !self.is_autorag_admin(auth, false).await?
+        {
+            return Err(UserApiError::Forbidden(
+                "cross-tenant Auto-RAG policy access denied",
+            ));
+        }
+        let reply = self
             .catalogs
             .autorag
-            .list_policy_dlq(status, limit, after)?)
+            .list_policy_dlq(policy_id, limit, after)?;
+        self.authorize_autorag_resources(
+            auth,
+            &reply.policy.source_bucket,
+            &reply.policy.prefix_filter,
+            &reply.policy.target_table,
+            false,
+        )
+        .await?;
+        if owners.find_autorag_owner(policy_id)? != owner {
+            return Err(UserApiError::Forbidden(
+                "Auto-RAG policy owner changed during DLQ listing",
+            ));
+        }
+        Ok(reply.page)
     }
 
     pub async fn user_upsert_autorag(
@@ -247,5 +276,241 @@ impl UserOpsService {
         )
         .await?;
         Ok(self.catalogs.autorag.replay_dlq(policy_id, entry_id)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        autorag_ops::AutoRagCatalogService,
+        shared::{owner_state::OwnerStateBackend, tests::test_tables},
+        user_ops::tests::test_user_ops,
+    };
+    use contracts::{
+        authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
+        auto_rag::{
+            AutoRagDlqEntry, AutoRagPolicyDlqPage, AutoRagPolicySnapshot,
+            rpc::{AutoRagRpcReq, AutoRagRpcResp},
+        },
+    };
+    use model::{Error, Result};
+    use parking_lot::Mutex;
+    use std::{collections::BTreeMap, sync::Arc};
+    use transport::{
+        AgentEndpoint, AgentPool, AutoRagRpcExtension, AutoRagRpcHandler, MultiplexServices,
+    };
+
+    const POLICY_ID: &str = "rag-1";
+    const OWNER: &str = "alice";
+
+    struct DlqRpcFixture {
+        owners: Arc<dyn OwnerStateBackend>,
+        policy: Mutex<AutoRagPolicySnapshot>,
+        change_bucket: bool,
+        owner_change: Option<Option<&'static str>>,
+        calls: Mutex<Vec<AutoRagRpcReq>>,
+    }
+
+    impl AutoRagRpcHandler for DlqRpcFixture {
+        fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
+            self.calls.lock().push(req.clone());
+            let AutoRagRpcReq::ListPolicyDlq { policy_id, .. } = req else {
+                return Err(Error::InvalidArgument("unexpected Auto-RAG call".into()));
+            };
+            match self.owner_change {
+                Some(Some(owner)) => self.owners.save_autorag_owner(&policy_id, owner)?,
+                Some(None) => self.owners.remove_autorag_owner(&policy_id)?,
+                None => {}
+            }
+            let mut policy = self.policy.lock();
+            if self.change_bucket {
+                policy.source_bucket = "restricted-bucket".into();
+            }
+            Ok(AutoRagRpcResp::PolicyDlq(AutoRagPolicyDlqPage {
+                policy: policy.clone(),
+                page: AutoRagDlqPage {
+                    entries: vec![AutoRagDlqEntry {
+                        entry_id: "failure-2".into(),
+                        policy_id,
+                        event_type: "PutObject".into(),
+                        bucket: policy.source_bucket.clone(),
+                        object_key: "public/doc".into(),
+                        error: "index failed".into(),
+                        retry_count: 1,
+                        failed_at_ms: 1,
+                    }],
+                    next_cursor: Some("rag-1/failure-2".into()),
+                },
+            }))
+        }
+    }
+
+    fn tenant_auth(ops: &UserOpsService) -> UserHttpAuth {
+        let actor = auth::authz::ActorAuthority::root();
+        let store = ops.authority.authorizer().store();
+        store
+            .upsert_namespace(
+                &actor,
+                auth::authz::UpsertNamespaceInput {
+                    namespace: "root".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+        store
+            .upsert_role(
+                &actor,
+                auth::authz::UpsertRoleInput {
+                    namespace: "root".into(),
+                    name: "dlq-reader".into(),
+                    description: None,
+                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                    attached_policies: vec![],
+                    inline_policy_json: Some(
+                        r#"{"Version":"2012-10-17","Statement":[
+                            {"Effect":"Allow","Action":["storage:AutoRagList","tables-console:Query"],"Resource":"*"},
+                            {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":["arn:gamja:s3:::public-bucket","arn:gamja:s3:::public-bucket/*"]}
+                        ]}"#.into(),
+                    ),
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+            kind: PrincipalKind::RoleSession,
+            arn: "arn:gamja:iam::root:role/dlq-reader".into(),
+            namespace: "root".into(),
+            userid: OWNER.into(),
+            role_name: Some("dlq-reader".into()),
+            role_session_name: Some(OWNER.into()),
+            source_identity: None,
+            issuer: Some("https://idp".into()),
+            sub: Some(OWNER.into()),
+            aud: Vec::new(),
+            tags: BTreeMap::new(),
+            transitive_tag_keys: Vec::new(),
+            claims: BTreeMap::new(),
+            auth_method: AuthMethod::OidcCookie,
+            expires_at: None,
+            revocation_epoch: None,
+            scim_active: true,
+            access_key_id: None,
+            service_account_id: None,
+            peer_node_id: None,
+        })
+        .unwrap();
+        UserHttpAuth {
+            principal: OWNER.into(),
+            cookie: String::new(),
+            csrf_token: String::new(),
+            signing_access_key: None,
+            signing_credential: None,
+            authz_principal: Some(principal),
+        }
+    }
+
+    async fn read_dlq(
+        initial_owner: Option<&str>,
+        change_bucket: bool,
+        owner_change: Option<Option<&'static str>>,
+    ) -> ApiResult<AutoRagDlqPage> {
+        let mut ops = test_user_ops(Some(test_tables())).await;
+        let auth = tenant_auth(&ops);
+        ops.authorize_autorag_resources(&auth, "public-bucket", "public/", "chunks", false)
+            .await
+            .unwrap();
+        if let Some(owner) = initial_owner {
+            ops.catalogs
+                .owners
+                .save_autorag_owner(POLICY_ID, owner)
+                .unwrap();
+        }
+        let fixture = Arc::new(DlqRpcFixture {
+            owners: Arc::clone(&ops.catalogs.owners),
+            policy: Mutex::new(AutoRagPolicySnapshot {
+                policy_id: POLICY_ID.into(),
+                source_bucket: "public-bucket".into(),
+                prefix_filter: "public/".into(),
+                target_table: "chunks".into(),
+            }),
+            change_bucket,
+            owner_change,
+            calls: Mutex::default(),
+        });
+        let mtls = crate::test_mtls::get();
+        let extension = AutoRagRpcExtension::new(fixture.clone());
+        let server = mtls
+            .serve(
+                MultiplexServices::default()
+                    .with_extension(&extension)
+                    .unwrap(),
+            )
+            .unwrap();
+        let pool =
+            AgentPool::direct(AgentEndpoint::direct(server.address()), mtls.pool_cfg()).unwrap();
+        ops.catalogs.autorag = AutoRagCatalogService::new(Some(pool.autorag_client().unwrap()));
+
+        let after = "rag-1/failure-1";
+        let result = ops
+            .user_list_autorag_dlq(&auth, POLICY_ID, Some(1), Some(after))
+            .await;
+        assert_eq!(
+            fixture.calls.lock().as_slice(),
+            &[AutoRagRpcReq::ListPolicyDlq {
+                policy_id: POLICY_ID.into(),
+                limit: Some(1),
+                after: Some(after.into()),
+            }],
+        );
+        server.shutdown().unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn dlq_authorizes_the_resources_returned_by_the_agent() {
+        let result = read_dlq(Some(OWNER), true, None).await;
+        assert!(
+            matches!(
+                result,
+                Err(UserApiError::Forbidden(
+                    "Auto-RAG source bucket access denied by IAM policy"
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dlq_rejects_an_owner_change_during_the_fetch() {
+        for (initial, after) in [
+            (Some(OWNER), Some("bob")),
+            (None, Some(OWNER)),
+            (Some(OWNER), None),
+        ] {
+            let result = read_dlq(initial, false, Some(after)).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(UserApiError::Forbidden(
+                        "Auto-RAG policy owner changed during DLQ listing"
+                    ))
+                ),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dlq_returns_the_requested_page_from_one_agent_call() {
+        let page = read_dlq(Some(OWNER), false, None).await.unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].entry_id, "failure-2");
+        assert_eq!(page.next_cursor.as_deref(), Some("rag-1/failure-2"));
     }
 }

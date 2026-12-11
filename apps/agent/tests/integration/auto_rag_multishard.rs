@@ -183,12 +183,12 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         };
         assert_eq!(drained, 1);
 
-        let dlq = match rag_rpc.handle(AutoRagRpcReq::ListDlq {
-            policy_id: Some("pol-precreate".into()),
+        let dlq = match rag_rpc.handle(AutoRagRpcReq::ListPolicyDlq {
+            policy_id: "pol-precreate".into(),
             limit: None,
             after: None,
         })? {
-            AutoRagRpcResp::Dlq(page) => page.entries,
+            AutoRagRpcResp::PolicyDlq(reply) => reply.page.entries,
             other => panic!("unexpected dlq resp: {other:?}"),
         };
         assert!(
@@ -550,13 +550,12 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
         );
         assert_retryable_unavailable(
             rag_rpc
-                .handle(AutoRagRpcReq::ListDlq {
-                    policy_id: None,
+                .handle(AutoRagRpcReq::ListAllDlq {
                     limit: None,
                     after: None,
                 })
                 .unwrap_err(),
-            "ListDlq",
+            "ListAllDlq",
         );
         assert_retryable_unavailable(
             rag_rpc.handle(AutoRagRpcReq::QueueStats).unwrap_err(),

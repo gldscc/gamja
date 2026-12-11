@@ -3,8 +3,8 @@ use crate::table_runtime::embedder::HttpChunkEmbedder;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     auto_rag::{
-        AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagStats,
-        AutoRagStatusReply,
+        AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagPolicyDlqPage,
+        AutoRagStats, AutoRagStatusReply,
     },
     events::CloudEvent,
     table::{TableId, TableSchema},
@@ -272,6 +272,16 @@ impl AutoRagRuntime {
 
     pub fn status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
         self.zero_egress_worker().status(policy_id)
+    }
+
+    pub(super) fn list_policy_dlq(
+        &self,
+        policy_id: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<AutoRagPolicyDlqPage> {
+        self.zero_egress_worker()
+            .list_policy_dlq(policy_id, limit, after)
     }
 
     /// Replay pending DLQ entries (using each policy's configured Mode 1 or Mode 2 embedder).

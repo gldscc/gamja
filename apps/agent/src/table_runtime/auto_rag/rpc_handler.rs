@@ -290,21 +290,28 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                     authority.auto_rag().status(id)
                 })
             }
-            AutoRagRpcReq::ListDlq {
-                policy_id,
-                limit,
-                after,
-            } => {
-                if let Some(pid) = policy_id.as_deref() {
-                    validate_policy_id(pid)?;
-                }
+            AutoRagRpcReq::ListAllDlq { limit, after } => {
                 let authority = self.authority_engine()?;
                 let page = authority.auto_rag().list_dlq(
-                    policy_id.as_deref(),
+                    None,
                     limit.unwrap_or(DLQ_PAGE_SIZE),
                     after.as_deref(),
                 )?;
                 Ok(AutoRagRpcResp::Dlq(page))
+            }
+            AutoRagRpcReq::ListPolicyDlq {
+                policy_id,
+                limit,
+                after,
+            } => {
+                validate_policy_id(&policy_id)?;
+                let authority = self.authority_engine()?;
+                let reply = authority.auto_rag().list_policy_dlq(
+                    &policy_id,
+                    limit.unwrap_or(DLQ_PAGE_SIZE),
+                    after.as_deref(),
+                )?;
+                Ok(AutoRagRpcResp::PolicyDlq(reply))
             }
             AutoRagRpcReq::QueueStats => {
                 let authority = self.authority_engine()?;

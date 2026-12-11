@@ -46,8 +46,7 @@ impl AdminRouterState {
                 let params = parse_query(query);
                 let limit = parse_dlq_limit(&params)?;
                 let after = query_param(&params, "after");
-                let status = autorag.get_status(&policy_id)?;
-                let page = autorag.list_policy_dlq(status, limit, after)?;
+                let page = autorag.list_dlq(Some(&policy_id), limit, after)?;
                 Ok(serde_json::json!({
                     "policy_id": policy_id,
                     "entries": page.entries,
