@@ -16,7 +16,32 @@ import { ApiError, executeAdminOp } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { AdminOpExecuteReply, AdminOpPreviewReply, ConsoleAdminOp } from '@/lib/types';
 
-export interface GuardedServerConfirmationProps {
+type ForbiddenProps<K extends PropertyKey> = { readonly [P in K]?: never };
+
+type RemovedLegacyGuardedProps = ForbiddenProps<'onConfirmOverride'>;
+
+type ServerOnlyGuardedKeys =
+  | 'op'
+  | 'preview'
+  | 'csrfToken'
+  | 'onExecuted'
+  | 'expected_confirmation'
+  | 'confirmation_token'
+  | 'confirmation_digest'
+  | 'expires_at'
+  | 'ttl_seconds';
+
+type LocalOnlyGuardedKeys =
+  | 'action'
+  | 'target'
+  | 'impact'
+  | 'expectedText'
+  | 'localTimeoutMs'
+  | 'onAcknowledge';
+
+export interface GuardedServerConfirmationProps
+  extends ForbiddenProps<LocalOnlyGuardedKeys>,
+    RemovedLegacyGuardedProps {
   kind: 'server_confirmation';
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -26,7 +51,9 @@ export interface GuardedServerConfirmationProps {
   onExecuted?: (reply: AdminOpExecuteReply) => void;
 }
 
-export interface GuardedLocalAcknowledgementProps {
+export interface GuardedLocalAcknowledgementProps
+  extends ForbiddenProps<ServerOnlyGuardedKeys>,
+    RemovedLegacyGuardedProps {
   kind: 'local_acknowledgement';
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -42,9 +69,19 @@ export type GuardedAdminDialogProps =
   | GuardedServerConfirmationProps
   | GuardedLocalAcknowledgementProps;
 
-function computeLocalTimeoutSecs(localTimeoutMs: number): number {
-  if (!Number.isFinite(localTimeoutMs) || localTimeoutMs <= 0) return 0;
-  return Math.ceil(localTimeoutMs / 1000);
+function computeLocalDeadlineMs(localTimeoutMs: number, nowMs = Date.now()): number | null {
+  if (!Number.isFinite(localTimeoutMs) || localTimeoutMs <= 0) return null;
+  return nowMs + localTimeoutMs;
+}
+
+function computeRemainingSecsFromDeadlineMs(
+  deadlineMs: number | null,
+  nowMs = Date.now(),
+): number {
+  if (deadlineMs === null) return 0;
+  const remainingMs = deadlineMs - nowMs;
+  if (remainingMs <= 0) return 0;
+  return Math.ceil(remainingMs / 1000);
 }
 
 function computeServerRemainingSecs(preview: AdminOpPreviewReply): number {
@@ -53,13 +90,6 @@ function computeServerRemainingSecs(preview: AdminOpPreviewReply): number {
     return Math.max(0, preview.expires_at - nowSecs);
   }
   return Math.max(0, preview.ttl_seconds);
-}
-
-function computeInitialRemainingSecs(props: GuardedAdminDialogProps): number {
-  if (!props.open) return 0;
-  return props.kind === 'server_confirmation'
-    ? computeServerRemainingSecs(props.preview)
-    : computeLocalTimeoutSecs(props.localTimeoutMs);
 }
 
 export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
@@ -81,17 +111,29 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
     },
   });
   const { reset: resetAction } = action;
-  const [remainingSecs, setRemainingSecs] = React.useState(() => computeInitialRemainingSecs(props));
+  const localDeadlineMsRef = React.useRef<number | null>(
+    props.open && props.kind === 'local_acknowledgement'
+      ? computeLocalDeadlineMs(props.localTimeoutMs)
+      : null,
+  );
+  const [remainingSecs, setRemainingSecs] = React.useState(() => {
+    if (!props.open) return 0;
+    return props.kind === 'server_confirmation'
+      ? computeServerRemainingSecs(props.preview)
+      : computeRemainingSecsFromDeadlineMs(localDeadlineMsRef.current);
+  });
 
   React.useEffect(() => {
     setConfirmText('');
     resetAction();
     if (!open) {
+      localDeadlineMsRef.current = null;
       setRemainingSecs(0);
       return;
     }
 
     if (serverPreview) {
+      localDeadlineMsRef.current = null;
       setRemainingSecs(computeServerRemainingSecs(serverPreview));
       const interval = setInterval(() => {
         setRemainingSecs((prev) => {
@@ -102,9 +144,19 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
       return () => clearInterval(interval);
     }
 
-    setRemainingSecs(computeLocalTimeoutSecs(localTimeoutMs));
+    const deadlineMs = computeLocalDeadlineMs(localTimeoutMs);
+    localDeadlineMsRef.current = deadlineMs;
+    setRemainingSecs(computeRemainingSecsFromDeadlineMs(deadlineMs));
+    if (deadlineMs === null) {
+      return;
+    }
+
     const interval = setInterval(() => {
-      setRemainingSecs((prev) => Math.max(0, prev - 1));
+      const nextRemaining = computeRemainingSecsFromDeadlineMs(deadlineMs);
+      setRemainingSecs(nextRemaining);
+      if (nextRemaining <= 0) {
+        clearInterval(interval);
+      }
     }, 1000);
     return () => clearInterval(interval);
   }, [
@@ -148,6 +200,11 @@ export function GuardedAdminDialog(props: GuardedAdminDialogProps) {
       // operation outcome; a rejected request keeps the inline error visible.
       onOpenChange(false);
       props.onExecuted?.(request.value);
+      return;
+    }
+
+    if (computeRemainingSecsFromDeadlineMs(localDeadlineMsRef.current) <= 0) {
+      setRemainingSecs(0);
       return;
     }
 

@@ -56,8 +56,9 @@ const SERVER_EXEC_REPLY: AdminOpExecuteReply = {
   detail: 'Drained node-7',
 };
 
-// Compile-time type contract checks: the discriminated union makes it impossible
-// to supply server confirmation metadata on a local acknowledgement or mix branches.
+// Compile-time type contract checks: the discriminated union with explicit
+// `never` exclusions rejects opposite-branch metadata and removed legacy props
+// for fresh object literals, preconstructed prop objects, and JSX spreads.
 function _typeContractAssertions() {
   const baseLocal = {
     kind: 'local_acknowledgement' as const,
@@ -71,8 +72,21 @@ function _typeContractAssertions() {
     onAcknowledge: async () => {},
   };
 
-  const validLocal: GuardedAdminDialogProps = baseLocal;
+  const baseServer = {
+    kind: 'server_confirmation' as const,
+    open: true,
+    onOpenChange: (_open: boolean) => {},
+    op: SERVER_OP,
+    preview: SERVER_PREVIEW,
+    csrfToken: 'csrf-token',
+  };
 
+  const validLocal: GuardedAdminDialogProps = baseLocal;
+  const validServer: GuardedAdminDialogProps = baseServer;
+  const validLocalSpread = <GuardedAdminDialog {...baseLocal} />;
+  const validServerSpread = <GuardedAdminDialog {...baseServer} />;
+
+  // Fresh object literal checks
   const invalidLocalDigest: GuardedAdminDialogProps = {
     ...baseLocal,
     // @ts-expect-error local_acknowledgement cannot carry confirmation_digest
@@ -97,36 +111,81 @@ function _typeContractAssertions() {
     ttl_seconds: 60,
   };
 
+  // @ts-expect-error local_acknowledgement cannot carry AdminOpPreviewReply
   const invalidLocalPreview: GuardedAdminDialogProps = {
     ...baseLocal,
-    // @ts-expect-error local_acknowledgement cannot carry AdminOpPreviewReply
     preview: SERVER_PREVIEW,
   };
 
   const invalidRemovedOverride: GuardedAdminDialogProps = {
-    kind: 'server_confirmation',
-    open: true,
-    onOpenChange: (_open: boolean) => {},
-    op: SERVER_OP,
-    preview: SERVER_PREVIEW,
-    csrfToken: 'csrf-token',
+    ...baseServer,
     // @ts-expect-error onConfirmOverride was removed from GuardedAdminDialogProps
     onConfirmOverride: async () => {},
   };
 
+  // @ts-expect-error server_confirmation cannot carry localTimeoutMs
   const invalidServerLocalTimeout: GuardedAdminDialogProps = {
-    kind: 'server_confirmation',
-    open: true,
-    onOpenChange: (_open: boolean) => {},
-    op: SERVER_OP,
-    preview: SERVER_PREVIEW,
-    csrfToken: 'csrf-token',
-    // @ts-expect-error server_confirmation cannot carry localTimeoutMs
+    ...baseServer,
     localTimeoutMs: 60_000,
   };
 
+  // Preconstructed object & JSX spread checks (bypass excess-property checking)
+  const preconstructedLocalPreview = { ...baseLocal, preview: SERVER_PREVIEW };
+  // @ts-expect-error preconstructed local props cannot carry server preview
+  const invalidPreconstructedLocalPreview: GuardedAdminDialogProps = preconstructedLocalPreview;
+  // @ts-expect-error JSX spread local props cannot carry server preview
+  const invalidSpreadLocalPreview = <GuardedAdminDialog {...preconstructedLocalPreview} />;
+
+  const preconstructedLocalDigest = { ...baseLocal, confirmation_digest: 'fabricated-digest' };
+  // @ts-expect-error preconstructed local props cannot carry confirmation_digest
+  const invalidPreconstructedLocalDigest: GuardedAdminDialogProps = preconstructedLocalDigest;
+  // @ts-expect-error JSX spread local props cannot carry confirmation_digest
+  const invalidSpreadLocalDigest = <GuardedAdminDialog {...preconstructedLocalDigest} />;
+
+  const preconstructedLocalToken = { ...baseLocal, confirmation_token: 'fabricated-token' };
+  // @ts-expect-error preconstructed local props cannot carry confirmation_token
+  const invalidPreconstructedLocalToken: GuardedAdminDialogProps = preconstructedLocalToken;
+  // @ts-expect-error JSX spread local props cannot carry confirmation_token
+  const invalidSpreadLocalToken = <GuardedAdminDialog {...preconstructedLocalToken} />;
+
+  const preconstructedLocalExpiry = { ...baseLocal, expires_at: 1_900_000_000 };
+  // @ts-expect-error preconstructed local props cannot carry expires_at
+  const invalidPreconstructedLocalExpiry: GuardedAdminDialogProps = preconstructedLocalExpiry;
+  // @ts-expect-error JSX spread local props cannot carry expires_at
+  const invalidSpreadLocalExpiry = <GuardedAdminDialog {...preconstructedLocalExpiry} />;
+
+  const preconstructedLocalTtl = { ...baseLocal, ttl_seconds: 60 };
+  // @ts-expect-error preconstructed local props cannot carry ttl_seconds
+  const invalidPreconstructedLocalTtl: GuardedAdminDialogProps = preconstructedLocalTtl;
+  // @ts-expect-error JSX spread local props cannot carry ttl_seconds
+  const invalidSpreadLocalTtl = <GuardedAdminDialog {...preconstructedLocalTtl} />;
+
+  const preconstructedLocalOverride = { ...baseLocal, onConfirmOverride: async () => {} };
+  // @ts-expect-error preconstructed local props cannot carry removed onConfirmOverride
+  const invalidPreconstructedLocalOverride: GuardedAdminDialogProps = preconstructedLocalOverride;
+  // @ts-expect-error JSX spread local props cannot carry removed onConfirmOverride
+  const invalidSpreadLocalOverride = <GuardedAdminDialog {...preconstructedLocalOverride} />;
+
+  const preconstructedServerOverride = { ...baseServer, onConfirmOverride: async () => {} };
+  // @ts-expect-error preconstructed server props cannot carry removed onConfirmOverride
+  const invalidPreconstructedServerOverride: GuardedAdminDialogProps = preconstructedServerOverride;
+  // @ts-expect-error JSX spread server props cannot carry removed onConfirmOverride
+  const invalidSpreadServerOverride = <GuardedAdminDialog {...preconstructedServerOverride} />;
+
+  const preconstructedServerLocalTimeout = { ...baseServer, localTimeoutMs: 60_000 };
+  // @ts-expect-error preconstructed server props cannot carry localTimeoutMs
+  const invalidPreconstructedServerLocalTimeout: GuardedAdminDialogProps =
+    preconstructedServerLocalTimeout;
+  const invalidSpreadServerLocalTimeout = (
+    // @ts-expect-error JSX spread server props cannot carry localTimeoutMs
+    <GuardedAdminDialog {...preconstructedServerLocalTimeout} />
+  );
+
   return [
     validLocal,
+    validServer,
+    validLocalSpread,
+    validServerSpread,
     invalidLocalDigest,
     invalidLocalToken,
     invalidLocalExpiry,
@@ -134,6 +193,22 @@ function _typeContractAssertions() {
     invalidLocalPreview,
     invalidRemovedOverride,
     invalidServerLocalTimeout,
+    invalidPreconstructedLocalPreview,
+    invalidSpreadLocalPreview,
+    invalidPreconstructedLocalDigest,
+    invalidSpreadLocalDigest,
+    invalidPreconstructedLocalToken,
+    invalidSpreadLocalToken,
+    invalidPreconstructedLocalExpiry,
+    invalidSpreadLocalExpiry,
+    invalidPreconstructedLocalTtl,
+    invalidSpreadLocalTtl,
+    invalidPreconstructedLocalOverride,
+    invalidSpreadLocalOverride,
+    invalidPreconstructedServerOverride,
+    invalidSpreadServerOverride,
+    invalidPreconstructedServerLocalTimeout,
+    invalidSpreadServerLocalTimeout,
   ];
 }
 void _typeContractAssertions;
@@ -325,6 +400,90 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
     expect(within(dialog).queryByText(/Confirmation token expired/i)).not.toBeInTheDocument();
     fireEvent.click(executeBtn);
     expect(onAcknowledge).not.toHaveBeenCalled();
+  });
+
+  it('tracks elapsed wall-clock time for local_acknowledgement when interval callbacks are delayed', () => {
+    vi.useFakeTimers();
+    const startMs = 1_700_000_000_000;
+    vi.setSystemTime(startMs);
+    const onAcknowledge = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <GuardedAdminDialog
+        kind="local_acknowledgement"
+        open
+        onOpenChange={vi.fn()}
+        action="RestoreWormSnapshot"
+        target="worm-lock-42"
+        impact="Restore bucket:finance to generation 42."
+        expectedText="worm-lock-42"
+        localTimeoutMs={SHIELD_LOCAL_ACK_TIMEOUT_MS}
+        onAcknowledge={onAcknowledge}
+      />,
+    );
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(within(dialog).getByText('60s')).toBeInTheDocument();
+
+    // Simulate a backgrounded/throttled tab: 44s of wall-clock time elapse without
+    // interval callbacks firing, then a single 1s interval tick runs at +45s.
+    act(() => {
+      vi.setSystemTime(startMs + 44_000);
+      vi.advanceTimersByTime(1_000);
+    });
+
+    expect(within(dialog).getByText('15s')).toBeInTheDocument();
+
+    // Another delayed interval callback fires after the 60s deadline has passed.
+    act(() => {
+      vi.setSystemTime(startMs + 60_000);
+      vi.advanceTimersByTime(1_000);
+    });
+
+    expect(within(dialog).getByText('0s')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Execute' })).toBeDisabled();
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Local acknowledgement timed out. Reopen to try again.',
+    );
+  });
+
+  it('blocks local_acknowledgement submission against the deadline even if no interval tick fired', () => {
+    vi.useFakeTimers();
+    const startMs = 1_700_000_000_000;
+    vi.setSystemTime(startMs);
+    const onAcknowledge = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <GuardedAdminDialog
+        kind="local_acknowledgement"
+        open
+        onOpenChange={vi.fn()}
+        action="RestoreWormSnapshot"
+        target="worm-lock-42"
+        impact="Restore bucket:finance to generation 42."
+        expectedText="worm-lock-42"
+        localTimeoutMs={SHIELD_LOCAL_ACK_TIMEOUT_MS}
+        onAcknowledge={onAcknowledge}
+      />,
+    );
+
+    const dialog = screen.getByRole('alertdialog');
+    fireEvent.change(within(dialog).getByPlaceholderText('worm-lock-42'), {
+      target: { value: 'worm-lock-42' },
+    });
+    const executeBtn = within(dialog).getByRole('button', { name: 'Execute' });
+    expect(executeBtn).toBeEnabled();
+
+    // Advance wall-clock time past the 60s deadline without running any interval callback.
+    vi.setSystemTime(startMs + SHIELD_LOCAL_ACK_TIMEOUT_MS + 1_000);
+    fireEvent.click(executeBtn);
+
+    expect(onAcknowledge).not.toHaveBeenCalled();
+    expect(within(dialog).getByText('0s')).toBeInTheDocument();
+    expect(executeBtn).toBeDisabled();
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Local acknowledgement timed out. Reopen to try again.',
+    );
   });
 
   it('starts expired when localTimeoutMs is non-positive and blocks submission', () => {
