@@ -73,7 +73,11 @@ export function createPollingController<T>(
       options.onSuccess(data);
       return true;
     } catch (err) {
-      if (disposed || controller.signal.aborted || mySeq !== seq || isAbortError(err)) {
+      const wasAborted = controller.signal.aborted;
+      if (!wasAborted) {
+        controller.abort();
+      }
+      if (disposed || wasAborted || mySeq !== seq || isAbortError(err)) {
         return false;
       }
       options.onError?.(err);
@@ -91,5 +95,35 @@ export function createPollingController<T>(
     dispose,
     isInFlight: () => inFlightController !== null,
     getSequence: () => seq,
+  };
+}
+
+export interface PollingGroup {
+  run: (mode?: PollingRunMode) => Promise<boolean[]>;
+  abort: () => void;
+  dispose: () => void;
+  isInFlight: () => boolean;
+}
+
+/**
+ * Coordinates independent polling controllers under shared refresh and
+ * lifecycle controls so each source settles, deduplicates, and cancels
+ * without head-of-line blocking or overlapping sibling requests.
+ */
+export function createPollingGroup(controllers: readonly PollingController[]): PollingGroup {
+  return {
+    run: (mode: PollingRunMode = 'single-flight') =>
+      Promise.all(controllers.map((controller) => controller.run(mode))),
+    abort: () => {
+      for (const controller of controllers) {
+        controller.abort();
+      }
+    },
+    dispose: () => {
+      for (const controller of controllers) {
+        controller.dispose();
+      }
+    },
+    isInFlight: () => controllers.some((controller) => controller.isInFlight()),
   };
 }

@@ -30,6 +30,16 @@ vi.mock('@/lib/api', async (importOriginal) => {
   };
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 // Model fetch's abort rejection, including browsers that omit signal.reason.
 function hangingFetch(_input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   return new Promise((_resolve, reject) => {
@@ -168,6 +178,24 @@ describe('lib/polling helpers', () => {
     expect(ctrl.getSequence()).toBe(4);
     ctrl.dispose();
     expect(await ctrl.run('supersede')).toBe(false);
+  });
+
+  it('aborts its signal when fetcher rejects with a non-abort error', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const onError = vi.fn();
+    const ctrl = createPollingController({
+      fetcher: (signal) => {
+        capturedSignal = signal;
+        return Promise.reject(new Error('primary failed'));
+      },
+      onSuccess: vi.fn(),
+      onError,
+    });
+
+    expect(await ctrl.run('single-flight')).toBe(false);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(ctrl.isInFlight()).toBe(false);
+    expect(onError).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -502,5 +530,156 @@ describe('hooks/useConsolePolling', () => {
       await result.current.refreshAdminState();
     });
     expect(vi.mocked(api.getClusterSnapshot).mock.calls.length).toBe(callsBefore);
+  });
+
+  it('commits primary clusterSnapshot immediately without awaiting slow secondary sources', async () => {
+    const slowTelemetry = deferred<typeof FULL_TELEMETRY>();
+    const slowAutopilot = deferred<typeof CONFIGURED_AUTOPILOT_STATUS>();
+    vi.mocked(api.getOpsTelemetry).mockReturnValueOnce(slowTelemetry.promise);
+    vi.mocked(api.getAutopilotStatus).mockReturnValueOnce(slowAutopilot.promise);
+
+    const { result } = renderHook(() =>
+      useConsolePolling({
+        phase: 'ready',
+        session: ADMIN_SESSION,
+        workspace: 'admin',
+        onSessionExpired: vi.fn(),
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.clusterSnapshot?.cluster_id).toBe('gamja-prod');
+      expect(result.current.adminSync.status).toBe('live');
+    });
+    expect(result.current.telemetry).toBeNull();
+    expect(result.current.telemetrySync.status).toBe('loading');
+    expect(result.current.autopilotStatus).toBeNull();
+    expect(result.current.autopilotSync.status).toBe('loading');
+
+    await act(async () => {
+      slowTelemetry.resolve(FULL_TELEMETRY);
+      slowAutopilot.reject(new api.ApiError(503));
+      await Promise.resolve();
+    });
+    expect(result.current.telemetry?.total_iops).toBe(18500);
+    expect(result.current.telemetrySync.status).toBe('live');
+    expect(result.current.autopilotStatus).toBeNull();
+    expect(result.current.autopilotSync.status).toBe('error');
+    expect(result.current.adminSync.status).toBe('live');
+  });
+
+  it('bounds periodic concurrency per source across primary failures and cancels prior work on manual supersede', async () => {
+    vi.useFakeTimers();
+    hiddenGetter = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+
+    const tel1 = deferred<typeof FULL_TELEMETRY>();
+    const tel2 = deferred<typeof FULL_TELEMETRY>();
+    const ap1 = deferred<typeof CONFIGURED_AUTOPILOT_STATUS>();
+    const ap2 = deferred<typeof CONFIGURED_AUTOPILOT_STATUS>();
+    const telSignals: AbortSignal[] = [];
+    const apSignals: AbortSignal[] = [];
+
+    vi.mocked(api.getClusterSnapshot)
+      .mockRejectedValueOnce(new api.ApiError(500))
+      .mockResolvedValue(FULL_CLUSTER_SNAPSHOT);
+    vi.mocked(api.getOpsTelemetry)
+      .mockImplementationOnce((_w, opts) => {
+        if (opts?.signal) telSignals.push(opts.signal);
+        return tel1.promise;
+      })
+      .mockImplementationOnce((_w, opts) => {
+        if (opts?.signal) telSignals.push(opts.signal);
+        return tel2.promise;
+      });
+    vi.mocked(api.getAutopilotStatus)
+      .mockImplementationOnce((opts) => {
+        if (opts?.signal) apSignals.push(opts.signal);
+        return ap1.promise;
+      })
+      .mockImplementationOnce((opts) => {
+        if (opts?.signal) apSignals.push(opts.signal);
+        return ap2.promise;
+      });
+
+    const { result, unmount } = renderHook(() =>
+      useConsolePolling({
+        phase: 'ready',
+        session: ADMIN_SESSION,
+        workspace: 'admin',
+        onSessionExpired: vi.fn(),
+      }),
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(result.current.adminSync.status).toBe('error');
+    expect(api.getClusterSnapshot).toHaveBeenCalledTimes(1);
+    expect(api.getOpsTelemetry).toHaveBeenCalledTimes(1);
+    expect(api.getAutopilotStatus).toHaveBeenCalledTimes(1);
+
+    // Next 5s periodic tick retries the failed snapshot without overlapping in-flight secondaries.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(api.getClusterSnapshot).toHaveBeenCalledTimes(2);
+    expect(result.current.adminSync.status).toBe('live');
+    expect(api.getOpsTelemetry).toHaveBeenCalledTimes(1);
+    expect(api.getAutopilotStatus).toHaveBeenCalledTimes(1);
+    expect(telSignals[0]?.aborted).toBe(false);
+    expect(apSignals[0]?.aborted).toBe(false);
+
+    // Manual refresh supersedes and aborts the still-pending secondary requests.
+    let refreshPromise!: Promise<void>;
+    act(() => {
+      refreshPromise = result.current.refreshAdminState();
+    });
+    expect(telSignals[0]?.aborted).toBe(true);
+    expect(apSignals[0]?.aborted).toBe(true);
+    expect(api.getOpsTelemetry).toHaveBeenCalledTimes(2);
+    expect(api.getAutopilotStatus).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      tel2.resolve({ ...FULL_TELEMETRY, total_iops: 42000 });
+      ap2.resolve(CONFIGURED_AUTOPILOT_STATUS);
+      tel1.resolve({ ...FULL_TELEMETRY, total_iops: 999 });
+      ap1.reject(new Error('late stale error'));
+      await refreshPromise;
+    });
+    expect(result.current.telemetry?.total_iops).toBe(42000);
+    expect(result.current.telemetrySync.status).toBe('live');
+    expect(result.current.autopilotSync.status).toBe('live');
+    unmount();
+  });
+
+  it('preserves independent good results when either primary or secondary fails on a later poll', async () => {
+    const { result } = renderHook(() =>
+      useConsolePolling({
+        phase: 'ready',
+        session: ADMIN_SESSION,
+        workspace: 'admin',
+        onSessionExpired: vi.fn(),
+      }),
+    );
+
+    await waitFor(() => {
+      expect(result.current.adminSync.status).toBe('live');
+      expect(result.current.telemetrySync.status).toBe('live');
+      expect(result.current.autopilotSync.status).toBe('live');
+    });
+    const firstAdminUpdatedAt = result.current.adminSync.updatedAt;
+
+    // Primary fails while telemetry succeeds with fresh data.
+    vi.mocked(api.getClusterSnapshot).mockRejectedValueOnce(new api.ApiError(500));
+    vi.mocked(api.getOpsTelemetry).mockResolvedValueOnce({ ...FULL_TELEMETRY, total_iops: 25000 });
+    await act(async () => {
+      await result.current.refreshAdminState();
+    });
+    expect(result.current.clusterSnapshot?.cluster_id).toBe('gamja-prod');
+    expect(result.current.adminSync.status).toBe('error');
+    expect(result.current.adminSync.updatedAt).toBe(firstAdminUpdatedAt);
+    expect(result.current.telemetry?.total_iops).toBe(25000);
+    expect(result.current.telemetrySync.status).toBe('live');
+    expect(result.current.autopilotSync.status).toBe('live');
   });
 });

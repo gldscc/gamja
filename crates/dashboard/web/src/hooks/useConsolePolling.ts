@@ -6,10 +6,13 @@ import {
   getAutopilotStatus,
   getClusterSnapshot,
   getOpsTelemetry,
-  settle,
   toError,
 } from '@/lib/api';
-import { createPollingController, type PollingController } from '@/lib/polling';
+import {
+  createPollingController,
+  createPollingGroup,
+  type PollingGroup,
+} from '@/lib/polling';
 import type {
   AutopilotStatus,
   ClusterSnapshot,
@@ -54,47 +57,26 @@ export function useConsolePolling({
   const [telemetrySync, setTelemetrySync] = React.useState<SyncState>(INITIAL_SYNC);
   const [autopilotSync, setAutopilotSync] = React.useState<SyncState>(INITIAL_SYNC);
 
-  const adminPollControllerRef = React.useRef<PollingController | null>(null);
+  const adminPollGroupRef = React.useRef<PollingGroup | null>(null);
   const onSessionExpiredRef = React.useRef(onSessionExpired);
   onSessionExpiredRef.current = onSessionExpired;
 
   React.useEffect(() => {
     if (phase !== 'ready' || !session?.is_admin) {
-      adminPollControllerRef.current?.dispose();
-      adminPollControllerRef.current = null;
+      adminPollGroupRef.current?.dispose();
+      adminPollGroupRef.current = null;
       return;
     }
 
-    const controller = createPollingController({
-      fetcher: async (signal) => {
-        // The snapshot is required; telemetry and autopilot are secondary sources whose
-        // failures are kept as values (an abort still rejects through the snapshot call).
-        const [snap, tel, ap] = await Promise.all([
-          getClusterSnapshot({ signal }),
-          settle(getOpsTelemetry('1m', { signal })),
-          settle(getAutopilotStatus({ signal })),
-        ]);
-        return { snap, tel, ap };
-      },
-      onSuccess: ({ snap, tel, ap }) => {
+    const snapshotController = createPollingController({
+      fetcher: (signal) => getClusterSnapshot({ signal }),
+      onSuccess: (snap) => {
         setClusterSnapshot(snap);
         setAdminSync(syncSucceeded());
-        // A failed secondary source keeps its last good value, marked stale by its sync state.
-        if (tel.ok) {
-          setTelemetry(tel.value);
-          setTelemetrySync(syncSucceeded());
-        } else {
-          setTelemetrySync((prev) => syncFailed(prev, tel.error));
-        }
-        if (ap.ok) {
-          setAutopilotStatus(ap.value);
-          setAutopilotSync(syncSucceeded());
-        } else {
-          setAutopilotSync((prev) => syncFailed(prev, ap.error));
-        }
       },
       onError: (err) => {
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          group.abort();
           onSessionExpiredRef.current();
           return;
         }
@@ -102,43 +84,68 @@ export function useConsolePolling({
         setAdminSync((prev) => syncFailed(prev, err));
       },
     });
-    adminPollControllerRef.current = controller;
+    const telemetryController = createPollingController({
+      fetcher: (signal) => getOpsTelemetry('1m', { signal }),
+      onSuccess: (tel) => {
+        setTelemetry(tel);
+        setTelemetrySync(syncSucceeded());
+      },
+      onError: (err) => {
+        setTelemetrySync((prev) => syncFailed(prev, err));
+      },
+    });
+    const autopilotController = createPollingController({
+      fetcher: (signal) => getAutopilotStatus({ signal }),
+      onSuccess: (ap) => {
+        setAutopilotStatus(ap);
+        setAutopilotSync(syncSucceeded());
+      },
+      onError: (err) => {
+        setAutopilotSync((prev) => syncFailed(prev, err));
+      },
+    });
+    const group = createPollingGroup([
+      snapshotController,
+      telemetryController,
+      autopilotController,
+    ]);
+    adminPollGroupRef.current = group;
 
     return () => {
-      if (adminPollControllerRef.current === controller) {
-        adminPollControllerRef.current = null;
+      if (adminPollGroupRef.current === group) {
+        adminPollGroupRef.current = null;
       }
-      controller.dispose();
+      group.dispose();
     };
   }, [phase, session?.is_admin]);
 
   const refreshAdminState = React.useCallback(async () => {
     if (!session?.is_admin) return;
-    const controller = adminPollControllerRef.current;
-    if (!controller) return;
-    await controller.run('supersede');
+    const group = adminPollGroupRef.current;
+    if (!group) return;
+    await group.run('supersede');
   }, [session?.is_admin]);
 
   React.useEffect(() => {
     if (phase !== 'ready' || !session?.is_admin || workspace !== 'admin') {
-      adminPollControllerRef.current?.abort();
+      adminPollGroupRef.current?.abort();
       return;
     }
-    const controller = adminPollControllerRef.current;
-    if (!controller) return;
-    void controller.run('supersede');
+    const group = adminPollGroupRef.current;
+    if (!group) return;
+    void group.run('supersede');
     const timer = setInterval(() => {
-      if (!document.hidden) void controller.run('single-flight');
+      if (!document.hidden) void group.run('single-flight');
     }, 5000);
     return () => {
       clearInterval(timer);
-      controller.abort();
+      group.abort();
     };
   }, [phase, session?.is_admin, workspace]);
 
   const disposeAdminPolling = React.useCallback(() => {
-    adminPollControllerRef.current?.dispose();
-    adminPollControllerRef.current = null;
+    adminPollGroupRef.current?.dispose();
+    adminPollGroupRef.current = null;
   }, []);
 
   const clearAdminData = React.useCallback(() => {
