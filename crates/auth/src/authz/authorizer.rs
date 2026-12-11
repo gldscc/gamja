@@ -2,20 +2,21 @@
 
 use super::{
     cache::{EffectiveCacheKey, EffectiveSetCache, session_digest},
+    context::{build_request_context, cache_identity_key},
     denial::DenialEmitter,
     store::AuthzStore,
     types::{
-        AuthzRequest, CapabilityResult, ExplainResult, LazyResourceContext, MAX_CAPABILITIES_BATCH,
+        AuthzRequest, CapabilityResult, ExplainResult, MAX_CAPABILITIES_BATCH,
         extract_s3_bucket_from_resource,
     },
 };
+use crate::VerificationFreshness;
 use contracts::{
     QuarantineSet,
     authz::{
         AuthMethod, AuthzDoc, Decision, DenyReason, EffectiveSet, EffectiveSetInput, EvalStage,
-        NoTrace, PolicyKind, Principal, PrincipalKind, Recorder, RequestContext, StageOutcome,
-        Tracer, arn_pattern_may_overlap_prefix, builtin::peer_policy_for_role_name, evaluate,
-        needs,
+        NoTrace, PolicyKind, Principal, PrincipalKind, Recorder, StageOutcome, Tracer,
+        arn_pattern_may_overlap_prefix, builtin::peer_policy_for_role_name, evaluate, needs,
     },
     iam_actions::is_read_only_action,
 };
@@ -47,6 +48,7 @@ pub struct Authorizer {
     max_staleness_ms: u64,
     last_security_sync_ms: Arc<AtomicU64>,
     revocation_epoch: Arc<AtomicU64>,
+    local_authz_epoch: Arc<AtomicU64>,
     is_issuer_active: ActiveIssuerCheck,
     is_credential_revoked: CredentialRevokedCheck,
 }
@@ -61,6 +63,7 @@ impl Authorizer {
     ) -> Self {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let now_ms = clock.now_ms();
+        let local_authz_epoch = store.local_epoch_handle();
         Self {
             store,
             cache: Arc::new(EffectiveSetCache::new(cache_max_bytes)),
@@ -70,6 +73,7 @@ impl Authorizer {
             max_staleness_ms,
             last_security_sync_ms: Arc::new(AtomicU64::new(now_ms)),
             revocation_epoch: Arc::new(AtomicU64::new(0)),
+            local_authz_epoch,
             is_issuer_active: Arc::new(|_| true),
             is_credential_revoked: Arc::new(|_| false),
         }
@@ -94,6 +98,11 @@ impl Authorizer {
     ) -> Self {
         self.last_security_sync_ms = last_security_sync_ms;
         self.revocation_epoch = revocation_epoch;
+        self
+    }
+
+    pub fn with_authz_epoch(mut self, local_authz_epoch: Arc<AtomicU64>) -> Self {
+        self.local_authz_epoch = local_authz_epoch;
         self
     }
 
@@ -122,9 +131,22 @@ impl Authorizer {
         self.record_security_sync_at(self.clock.now_ms());
     }
 
-    /// Execute the canonical 4-stage pipeline (`Credential` -> `Quarantine` -> `Staleness` -> `Policy`).
+    /// Execute the canonical 4-stage pipeline (`Credential` -> `Quarantine` -> `Staleness` -> `Policy`)
+    /// on the steady-state cached Data-Plane path.
     pub fn authorize(&self, principal: &Principal, req: &AuthzRequest<'_>) -> Result<Decision> {
-        let decision = self.evaluate_inner(principal, req, &mut NoTrace)?;
+        self.authorize_with_freshness(principal, req, VerificationFreshness::CachedDataPlane)
+    }
+
+    /// Execute the 4-stage pipeline honoring `freshness` (`CachedDataPlane` reads synced
+    /// `local_authz_epoch`; `LiveControlPlane` reads live `consistent_read: true` `store.epoch()`).
+    pub fn authorize_with_freshness(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+        freshness: VerificationFreshness,
+    ) -> Result<Decision> {
+        let authz_epoch = self.resolve_authz_epoch(freshness)?;
+        let decision = self.evaluate_inner(principal, req, authz_epoch, &mut NoTrace)?;
         if let Decision::Deny(reason) = decision {
             self.denials
                 .emit(principal, req.action, req.resource, reason);
@@ -134,8 +156,19 @@ impl Authorizer {
 
     /// Execute the 4-stage pipeline with bounded [`Recorder`] trace (`<= 4096` entries).
     pub fn explain(&self, principal: &Principal, req: &AuthzRequest<'_>) -> Result<ExplainResult> {
+        self.explain_with_freshness(principal, req, VerificationFreshness::CachedDataPlane)
+    }
+
+    /// Execute the 4-stage pipeline with bounded [`Recorder`] trace and explicit `freshness`.
+    pub fn explain_with_freshness(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+        freshness: VerificationFreshness,
+    ) -> Result<ExplainResult> {
+        let authz_epoch = self.resolve_authz_epoch(freshness)?;
         let mut tracer = Recorder::new();
-        let decision = self.evaluate_inner(principal, req, &mut tracer)?;
+        let decision = self.evaluate_inner(principal, req, authz_epoch, &mut tracer)?;
         Ok(ExplainResult {
             decision,
             trace: tracer,
@@ -148,14 +181,26 @@ impl Authorizer {
         principal: &Principal,
         reqs: &[AuthzRequest<'_>],
     ) -> Result<Vec<CapabilityResult>> {
+        self.capabilities_with_freshness(principal, reqs, VerificationFreshness::CachedDataPlane)
+    }
+
+    /// Batch-evaluate up to 256 `(action, resource)` capability checks, resolving `authz_epoch`
+    /// once per batch scope so `LiveControlPlane` incurs at most one consistent epoch read.
+    pub fn capabilities_with_freshness(
+        &self,
+        principal: &Principal,
+        reqs: &[AuthzRequest<'_>],
+        freshness: VerificationFreshness,
+    ) -> Result<Vec<CapabilityResult>> {
         if reqs.len() > MAX_CAPABILITIES_BATCH {
             return Err(Error::InvalidArgument(
                 "capabilities batch exceeds maximum of 256 checks".into(),
             ));
         }
+        let authz_epoch = self.resolve_authz_epoch(freshness)?;
         let mut out = Vec::with_capacity(reqs.len());
         for req in reqs {
-            let decision = self.evaluate_inner(principal, req, &mut NoTrace)?;
+            let decision = self.evaluate_inner(principal, req, authz_epoch, &mut NoTrace)?;
             out.push(CapabilityResult {
                 action: req.action.to_owned(),
                 resource: req.resource.to_owned(),
@@ -165,10 +210,20 @@ impl Authorizer {
         Ok(out)
     }
 
+    fn resolve_authz_epoch(&self, freshness: VerificationFreshness) -> Result<u64> {
+        match freshness {
+            VerificationFreshness::CachedDataPlane => {
+                Ok(self.local_authz_epoch.load(Ordering::Acquire))
+            }
+            VerificationFreshness::LiveControlPlane => self.store.epoch(),
+        }
+    }
+
     fn evaluate_inner<T: Tracer>(
         &self,
         principal: &Principal,
         req: &AuthzRequest<'_>,
+        authz_epoch: u64,
         tracer: &mut T,
     ) -> Result<Decision> {
         let now_ms = self.clock.now_ms();
@@ -205,7 +260,7 @@ impl Authorizer {
         }
 
         // Stage 4: Policy evaluation over cached, indexed EffectiveSet + lazy tag loading.
-        let effective = self.load_or_build_effective_set(principal, req)?;
+        let effective = self.load_or_build_effective_set(principal, req, authz_epoch)?;
         let ctx_needs = needs(&effective, req.action);
         let lazy = if (ctx_needs.needs_resource_tags
             || ctx_needs.needs_existing_object_tags
@@ -357,8 +412,8 @@ impl Authorizer {
         &self,
         principal: &Principal,
         req: &AuthzRequest<'_>,
+        authz_epoch: u64,
     ) -> Result<Arc<EffectiveSet>> {
-        let authz_epoch = self.store.epoch()?;
         let bucket = extract_s3_bucket_from_resource(req.resource);
         let principal_or_role_id = cache_identity_key(principal);
         let sess_digest = session_digest(
@@ -526,49 +581,4 @@ impl Authorizer {
 
         Ok(input)
     }
-}
-
-fn cache_identity_key(principal: &Principal) -> String {
-    match principal.kind() {
-        PrincipalKind::RoleSession => format!(
-            "role:{}:{}",
-            principal.namespace(),
-            principal.role_name().unwrap_or("")
-        ),
-        PrincipalKind::Peer => format!("peer:{}", principal.role_name().unwrap_or("")),
-        PrincipalKind::StaticKey => format!("static:{}", principal.arn()),
-        PrincipalKind::Service => format!("service:{}", principal.userid()),
-        PrincipalKind::Anonymous => "anonymous".to_owned(),
-    }
-}
-
-fn build_request_context<'a>(
-    principal: &'a Principal,
-    req: &'a AuthzRequest<'a>,
-    now_secs: u64,
-    lazy: Option<&'a LazyResourceContext>,
-) -> RequestContext<'a> {
-    let resource_tags = lazy
-        .filter(|l| !l.resource_tags.is_empty())
-        .map_or(req.resource_tags, |l| &l.resource_tags);
-    let existing_object_tags = lazy
-        .filter(|l| !l.existing_object_tags.is_empty())
-        .map_or(req.existing_object_tags, |l| &l.existing_object_tags);
-    let leading_keys = lazy
-        .filter(|l| !l.leading_keys.is_empty())
-        .map_or(req.leading_keys, |l| l.leading_keys.as_slice());
-
-    RequestContext::new(principal, req.action, req.resource, now_secs)
-        .with_source_ip(req.source_ip)
-        .with_source_arn(req.source_arn)
-        .with_source_account(req.source_account)
-        .with_secure_transport(req.secure_transport)
-        .with_passed_to_service(req.passed_to_service)
-        .with_request_tags(req.request_tags)
-        .with_resource_tags(resource_tags)
-        .with_existing_object_tags(existing_object_tags)
-        .with_s3_list(req.s3_prefix, req.s3_delimiter, req.s3_max_keys)
-        .with_leading_keys(leading_keys)
-        .with_allow_console_admin(req.allow_console_admin)
-        .with_email_verified(req.email_verified)
 }

@@ -12,6 +12,7 @@ use crate::{
     },
     tables::{VaultStore, decode_payload, set_ttl},
 };
+use auth::Authority;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::table::AttributeValue;
 use model::{
@@ -48,11 +49,16 @@ pub struct CreateUserReq {
 pub struct DirectoryService {
     pub store: VaultStore,
     pub keys: Arc<KeyHierarchy>,
+    pub authority: Arc<Authority>,
 }
 
 impl DirectoryService {
-    pub fn new(store: VaultStore, keys: Arc<KeyHierarchy>) -> Self {
-        Self { store, keys }
+    pub fn new(store: VaultStore, keys: Arc<KeyHierarchy>, authority: Arc<Authority>) -> Self {
+        Self {
+            store,
+            keys,
+            authority,
+        }
     }
 
     pub fn upsert_tenant(
@@ -312,10 +318,14 @@ impl DirectoryService {
         user_id: &str,
         status: UserStatus,
     ) -> Result<UserRecord> {
-        self.update_user_cas(tenant, user_id, |user| {
+        let updated = self.update_user_cas(tenant, user_id, |user| {
             user.status = status;
             Ok(())
-        })
+        })?;
+        if status == UserStatus::Suspended {
+            self.authority.revoke_sts_sessions_for_user(user_id)?;
+        }
+        Ok(updated)
     }
 
     pub fn create_group(

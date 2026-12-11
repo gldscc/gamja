@@ -10,6 +10,7 @@ pub mod external;
 pub mod file_settings;
 pub mod http;
 pub mod identity;
+mod live_verify;
 pub mod local;
 pub mod oidc;
 mod records;
@@ -42,7 +43,7 @@ pub use file_settings::{
     SamlFileSettings, ScimFileSettings, VerifierAuthFileSettings,
 };
 pub use oidc::OidcConfig;
-pub use revocation::AUTH_REVOCATION_EPOCH_KEY;
+pub use revocation::{AUTH_REVOCATION_EPOCH_KEY, VerificationFreshness};
 pub use saml::{SamlConfig, SamlCore};
 pub use scim::ScimConfig;
 pub use session::{ConsoleSession, LoginStart};

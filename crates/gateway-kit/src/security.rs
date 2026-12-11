@@ -576,7 +576,7 @@ mod tests {
     #[derive(Default)]
     pub(super) struct ToggleShieldTable {
         inner: MemTable,
-        fail_queries: AtomicBool,
+        pub(super) fail_queries: AtomicBool,
         #[cfg_attr(not(feature = "authority"), allow(dead_code))]
         pub(super) get_item_error_mode: AtomicU8,
         max_page_size: AtomicUsize,

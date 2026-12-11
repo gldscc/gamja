@@ -5,7 +5,7 @@ use super::{
     trust,
 };
 use crate::{
-    Authority,
+    Authority, VerificationFreshness,
     authz::RoleRecord,
     identity::{Identity, IdentityProvider},
     sigv4::{SigV4PresignedRequest, SigV4Request, SigV4Verifier},
@@ -102,6 +102,7 @@ impl Authority {
             allowed_services,
             max_clock_skew_secs,
             now_secs,
+            VerificationFreshness::CachedDataPlane,
         )
         .await
     }
@@ -123,7 +124,12 @@ impl Authority {
             .map_err(SigV4SessionError::SigV4)?;
         let access_key = validated.access_key().to_owned();
         let session = self
-            .load_and_check_sigv4_session(&access_key, validated.session_token(), now_secs)
+            .load_and_check_sigv4_session(
+                &access_key,
+                validated.session_token(),
+                now_secs,
+                VerificationFreshness::CachedDataPlane,
+            )
             .await?;
         validated
             .verify_signature(session.credential.secret_key.expose_secret())
@@ -387,13 +393,14 @@ impl Authority {
         })
     }
 
-    async fn verify_sigv4_session_detailed_inner(
+    pub(crate) async fn verify_sigv4_session_detailed_inner(
         &self,
         request: SigV4Request<'_>,
         region: &str,
         allowed_services: &[&str],
         max_clock_skew_secs: u64,
         now_secs: u64,
+        freshness: VerificationFreshness,
     ) -> std::result::Result<(String, SigningSession), SigV4SessionError> {
         let verifier = SigV4Verifier::new(region, allowed_services, max_clock_skew_secs);
         let validated = verifier
@@ -405,7 +412,7 @@ impl Authority {
         )?;
         let access_key = validated.access_key().to_owned();
         let session = self
-            .load_and_check_sigv4_session(&access_key, supplied_token, now_secs)
+            .load_and_check_sigv4_session(&access_key, supplied_token, now_secs, freshness)
             .await?;
         validated
             .verify_signature(session.credential.secret_key.expose_secret())
@@ -418,9 +425,10 @@ impl Authority {
         access_key: &str,
         supplied_token: Option<&str>,
         now_secs: u64,
+        freshness: VerificationFreshness,
     ) -> std::result::Result<SigningSession, SigV4SessionError> {
         let session = self
-            .signing_session_inner(access_key)
+            .signing_session_inner_with_freshness(access_key, freshness)
             .await
             .map_err(SigV4SessionError::Backend)?
             .ok_or(SigV4SessionError::UnknownAccessKey)?;
@@ -452,6 +460,7 @@ impl Authority {
             allowed_services,
             STS_SIGV4_CLOCK_SKEW_SECS,
             now_secs,
+            VerificationFreshness::CachedDataPlane,
         )
         .await
         .map_err(Error::from)

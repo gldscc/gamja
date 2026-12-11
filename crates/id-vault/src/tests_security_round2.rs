@@ -749,4 +749,171 @@ mod round2_tests {
         assert!(matches!(res, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn suspending_user_immediately_revokes_active_sts_sessions_and_bumps_epoch() -> Result<()>
+    {
+        let h = open_vault(None).await?;
+        let svc = &h.svc;
+
+        seed_user_and_client(
+            svc,
+            "acme",
+            "bob",
+            "bob@acme.test",
+            true,
+            "cli-1",
+            BTreeMap::new(),
+        )?;
+
+        // Seed a role and issue an ASIA... STS session for user_id "bob".
+        let actor = ActorAuthority::root();
+        svc.authority.authz_store().upsert_namespace(
+            &actor,
+            UpsertNamespaceInput {
+                namespace: "123456789012".into(),
+                display_name: None,
+                description: None,
+                boundary_policy_json: None,
+            },
+        )?;
+        svc.authority.authz_store().upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: "123456789012".into(),
+                name: "bob-role".into(),
+                description: None,
+                trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+                attached_policies: vec![],
+                inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#.into()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )?;
+        let creds = svc
+            .authority
+            .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+                identity: auth::identity::Identity {
+                    provider: auth::identity::IdentityProvider::Oidc,
+                    issuer: "https://id-vault.example.test".into(),
+                    subject: "bob".into(),
+                    groups: vec![],
+                    ..Default::default()
+                },
+                token_exp: now_secs() + 3600,
+                email_verified: Some(true),
+                role_arn: "arn:aws:iam::123456789012:role/bob-role",
+                session_name: "bob-sess",
+                duration_seconds: Some(900),
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await?
+            .credentials;
+
+        // Warm authority's local STS session cache before suspending.
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &creds.access_key_id,
+                    auth::VerificationFreshness::CachedDataPlane,
+                )
+                .await?
+                .is_some()
+        );
+        let epoch_before = svc.authority.local_revocation_epoch();
+
+        // Suspend user "bob" — must immediately revoke active STS sessions and bump epoch.
+        svc.dir
+            .set_user_status("acme", "bob", crate::idp::types::UserStatus::Suspended)?;
+        assert!(
+            svc.authority.local_revocation_epoch() > epoch_before,
+            "suspending user must bump auth/revocation_epoch"
+        );
+
+        // Both LiveControlPlane and CachedDataPlane must immediately reject the revoked STS session.
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &creds.access_key_id,
+                    auth::VerificationFreshness::LiveControlPlane,
+                )
+                .await?
+                .is_none(),
+            "suspended user's STS session must be rejected immediately under LiveControlPlane"
+        );
+        assert!(
+            svc.authority
+                .signing_session_with_freshness(
+                    &creds.access_key_id,
+                    auth::VerificationFreshness::CachedDataPlane,
+                )
+                .await?
+                .is_none(),
+            "suspended user's STS session must be evicted from local cache"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn id_vault_iam_bridge_fails_closed_when_security_sync_tracker_is_stale() -> Result<()> {
+        let h = open_vault(None).await?;
+        let stale_tracker = Arc::new(gateway_kit::security::SecuritySyncTracker::new(0, 1_000));
+        let stale_bridge =
+            crate::authz_bridge::IamBridge::new(Arc::clone(&h.svc.authority), "us-east-1")
+                .with_sync_tracker(stale_tracker);
+
+        let verify_res = stale_bridge
+            .verify_sigv4_with_peer(
+                auth::sigv4::SigV4Request {
+                    method: "GET",
+                    path: "/v1/vault/status",
+                    query: "",
+                    headers: &HeaderMap::new(),
+                    body: &[],
+                },
+                &["sts"],
+                gateway_kit::FrontDoorTransport::resolved(None, Some(true)),
+            )
+            .await;
+        let Err(verify_err) = verify_res else {
+            panic!("stale tracker must fail closed on verify_sigv4_with_peer");
+        };
+        assert!(
+            verify_err.to_string().contains("security sync stale"),
+            "expected security sync stale error, got: {verify_err}"
+        );
+
+        let dummy_caller = crate::authz_bridge::VerifiedCaller {
+            principal: contracts::authz::Principal::anonymous(),
+            account_id: "123456789012".into(),
+            role_arn: None,
+            inline_policy_json: None,
+            session_policy_json: None,
+            email_verified: None,
+            chain_depth: 0,
+            expires_at_sec: None,
+            access_key_id: None,
+            signing_session: None,
+            source_ip: None,
+            secure_transport: Some(true),
+        };
+        let authz_err = stale_bridge
+            .authorize_caller(
+                &dummy_caller,
+                "vault:ReadSecret",
+                "arn:aws:secretsmanager:us-east-1:123456789012:secret:test",
+                &BTreeMap::new(),
+            )
+            .expect_err("stale tracker must fail closed on authorize_caller");
+        assert!(
+            authz_err.to_string().contains("security sync stale"),
+            "expected security sync stale error, got: {authz_err}"
+        );
+        Ok(())
+    }
 }

@@ -3,6 +3,7 @@
 pub mod authorizer;
 pub mod bootstrap;
 pub mod cache;
+mod context;
 pub mod denial;
 pub mod http;
 pub mod pure_eval;

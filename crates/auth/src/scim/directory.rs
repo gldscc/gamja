@@ -78,6 +78,17 @@ impl Authority {
         Ok(dir.enrichment(identity))
     }
 
+    /// Live `consistent_read: true` SCIM enrichment bypassing `ScimDirectoryCache`
+    /// (`VerificationFreshness::LiveControlPlane`).
+    pub(crate) async fn scim_enrichment_live(
+        &self,
+        identity: &Identity,
+    ) -> Result<Option<ScimEnrichment>> {
+        let users = self.load_all_scim_users().await?;
+        let snapshot = super::cache::CachedScimDirectory::build(0, users, Vec::new());
+        Ok(snapshot.enrichment(identity))
+    }
+
     pub async fn issue_scim_token(
         &self,
         cookie: &str,

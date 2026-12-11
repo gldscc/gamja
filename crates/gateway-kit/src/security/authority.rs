@@ -1,7 +1,8 @@
 //! Canonical `auth::Authority` security-sync loop shared by every stateless protocol gateway.
 //!
-//! [`auth::Authority::sync_authz_epoch`] is the single owner of
-//! `Authorizer::record_security_sync`; gateways never record the sync timestamp themselves.
+//! [`sync_authority_security_state`] is the single owner of advancing
+//! `Authorizer::last_security_sync_ms`, recording sync freshness only when the composite
+//! quarantine + revocation-epoch + authz-epoch pass succeeds (`SecuritySyncStatus::all_ok`).
 
 use super::{
     DEFAULT_SECURITY_SYNC_INTERVAL, SecuritySyncStatus, SecuritySyncTracker,
@@ -15,19 +16,26 @@ use tokio::{sync::watch, task::JoinHandle};
 use transport::AgentPool;
 
 /// Run one tracked quarantine + revocation-epoch + authz-epoch sync pass against `authority`.
+///
+/// Advances `authority`'s `last_security_sync_ms` ONLY when all three hooks succeed
+/// (`status.all_ok()`), preventing partial-sync staleness masking.
 pub fn sync_authority_security_state(
     tracker: &SecuritySyncTracker,
     pool: &AgentPool,
     authority: &Authority,
     apply_quarantine: impl FnOnce(Vec<QuarantinedPrincipal>) -> Result<()>,
 ) -> (SecuritySyncStatus, Result<()>) {
-    sync_security_state_tracked(
+    let (status, res) = sync_security_state_tracked(
         tracker,
         pool,
         apply_quarantine,
         || authority.sync_revocation_epoch().map(|_| ()),
         || authority.sync_authz_epoch().map(|_| ()),
-    )
+    );
+    if status.all_ok() {
+        authority.record_security_sync_at(tracker.last_sync_at_ms());
+    }
+    (status, res)
 }
 
 /// Spawn the canonical periodic `security-sync` task for a gateway `authority`.
@@ -296,6 +304,57 @@ mod tests {
             .await
             .expect("spawned security-sync loop did not stop cleanly on shutdown")
             .expect("spawned security-sync task panicked");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_authority_security_state_quarantine_only_failure_does_not_mask_staleness()
+    -> Result<()> {
+        let fx = setup_fixture().await?;
+        let tracker = SecuritySyncTracker::new(0, 1_000);
+
+        // Initial healthy sync establishes baseline timestamps.
+        let (ok_status, ok_res) =
+            sync_authority_security_state(&tracker, &fx.pool, &fx.authority, |records| {
+                fx.authority.replace_quarantine_list(records)
+            });
+        ok_res?;
+        assert!(ok_status.all_ok());
+        let last_good_tracker_ms = tracker.last_sync_at_ms();
+        let last_good_auth_ms = fx.authority.last_security_sync_ms();
+        assert_eq!(last_good_tracker_ms, last_good_auth_ms);
+
+        // Inject a quarantine-only failure (shield query fails while revocation/authz get_item succeeds).
+        fx.shield_table
+            .set_quarantine_list(vec![quarantine_record("mallory")])?;
+        fx.shield_table.fail_queries.store(true, Ordering::Release);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+
+        let (partial_status, partial_res) =
+            sync_authority_security_state(&tracker, &fx.pool, &fx.authority, |records| {
+                fx.authority.replace_quarantine_list(records)
+            });
+        assert!(partial_res.is_err());
+        assert!(!partial_status.quarantine_ok);
+        assert!(partial_status.revocation_ok);
+        assert!(partial_status.authz_epoch_ok);
+        assert!(!partial_status.all_ok());
+
+        // Neither tracker nor authority sync timestamp may advance on partial failure.
+        assert_eq!(
+            tracker.last_sync_at_ms(),
+            last_good_tracker_ms,
+            "quarantine-only failure must not advance tracker timestamp"
+        );
+        assert_eq!(
+            fx.authority.last_security_sync_ms(),
+            last_good_auth_ms,
+            "quarantine-only failure must not mask staleness by advancing authority sync timestamp"
+        );
+        assert!(
+            tracker.is_stale_configured(last_good_tracker_ms.saturating_add(1_001)),
+            "tracker must trip fail-closed staleness once max_staleness_ms elapses"
+        );
         Ok(())
     }
 }

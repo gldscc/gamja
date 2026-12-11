@@ -49,6 +49,7 @@ pub(crate) fn attempt_shard_index(ip: IpAddr) -> usize {
 }
 
 pub struct Authority {
+    pub(crate) tables: PlatformTableClient,
     pub(crate) records: AuthTable,
     pub(crate) idp_oidc: Arc<oidc::IdpOidcStore>,
     pub(crate) idp_directory: Arc<scim::IdpDirectoryStore>,
@@ -73,7 +74,7 @@ pub struct Authority {
     pub(crate) sts_cache: sts::StsSessionCache,
     pub(crate) scim_cache: scim::ScimDirectoryCache,
     pub(crate) local_revocation_epoch: Arc<AtomicU64>,
-    pub(crate) local_authz_epoch: AtomicU64,
+    pub(crate) local_authz_epoch: Arc<AtomicU64>,
     closing: AtomicBool,
 }
 
@@ -135,6 +136,7 @@ impl Authority {
         ));
         let last_security_sync_ms = Arc::new(AtomicU64::new(model::time::now_ms()));
         let local_revocation_epoch = Arc::new(AtomicU64::new(0));
+        let local_authz_epoch = authz_store.local_epoch_handle();
         let trusted_local_issuers = Arc::new(RwLock::new(BTreeSet::new()));
         let issuer_ext = initial_external_auth.clone();
         let issuer_idp_oidc = Arc::clone(&idp_oidc);
@@ -154,6 +156,7 @@ impl Authority {
                 last_security_sync_ms.clone(),
                 local_revocation_epoch.clone(),
             )
+            .with_authz_epoch(local_authz_epoch.clone())
             .with_issuer_check(Arc::new(move |issuer| {
                 let norm = issuer.trim_end_matches('/');
                 if matches!(norm, "" | "local" | "scim://directory" | "sts") {
@@ -182,6 +185,7 @@ impl Authority {
             })),
         );
         let this = Arc::new(Self {
+            tables,
             records,
             idp_oidc,
             idp_directory,
@@ -210,20 +214,22 @@ impl Authority {
             sts_cache: sts::StsSessionCache::new(max_credentials),
             scim_cache: scim::ScimDirectoryCache::new(),
             local_revocation_epoch,
-            local_authz_epoch: AtomicU64::new(0),
+            local_authz_epoch,
             closing: AtomicBool::new(false),
         });
         let cur_authz_epoch = this.authz_store.epoch()?;
         this.local_authz_epoch
             .store(cur_authz_epoch, Ordering::Release);
         this.authz_store.verify_no_legacy_rbac_keys()?;
-        if let Some(raw) = this
-            .load(revocation::AUTH_REVOCATION_EPOCH_KEY.into(), 8)
+        let initial_rev_epoch = {
+            let store = this.records.clone();
+            this.run_state_blocking("revocation epoch boot load failed", move || {
+                revocation::load_remote_epoch(&store)
+            })
             .await?
-        {
-            let epoch = revocation::decode_epoch(&raw)?;
-            this.local_revocation_epoch.store(epoch, Ordering::Release);
-        }
+        };
+        this.local_revocation_epoch
+            .store(initial_rev_epoch, Ordering::Release);
         if !seed_workload_oidc.is_empty() {
             let store = Arc::clone(&this.idp_oidc);
             let allow_http = this.config.network.allow_insecure_loopback;
@@ -501,10 +507,17 @@ impl Authority {
         self.last_security_sync_ms.load(Ordering::Acquire)
     }
 
+    /// Record a completed composite security-sync pass (quarantine + revocation epoch + authz epoch).
+    pub fn record_security_sync_at(&self, now_ms: u64) {
+        self.authorizer.record_security_sync_at(now_ms);
+    }
+
     /// Poll `authz/v1/epoch` and invalidate compiled `EffectiveSet` cache if changed.
+    ///
+    /// Note: does NOT advance `Authorizer::last_security_sync_ms`; composite security sync
+    /// records sync freshness only when quarantine, revocation epoch, and authz epoch all succeed.
     pub fn sync_authz_epoch(&self) -> Result<bool> {
         let remote = self.authz_store.epoch()?;
-        self.authorizer.record_security_sync();
         let prev = self.local_authz_epoch.swap(remote, Ordering::AcqRel);
         if remote > prev {
             self.authorizer.invalidate_cache();
@@ -542,26 +555,6 @@ impl Authority {
             return Err(contracts::QuarantineSet::denied_error());
         }
         Ok(())
-    }
-
-    /// Enforce read inspection policy when a principal is quarantined.
-    pub fn check_read_allowed(&self, principal_id: &str, subject: Option<&str>) -> Result<()> {
-        if self.quarantine.block_reads()
-            && (self.quarantine.is_quarantined(principal_id)
-                || subject.is_some_and(|s| self.quarantine.is_quarantined(s)))
-        {
-            return Err(contracts::QuarantineSet::denied_error());
-        }
-        Ok(())
-    }
-
-    /// Enforce wait-free quarantine on a SigV4-authenticated S3/service action.
-    pub fn check_sigv4_allowed(&self, principal_id: &str, action: &str) -> Result<()> {
-        if contracts::iam_actions::is_read_only_s3_action(action) {
-            self.check_read_allowed(principal_id, None)
-        } else {
-            self.check_write_allowed(principal_id, None)
-        }
     }
 
     pub async fn status(&self) -> Result<Status> {

@@ -10,10 +10,9 @@ use crate::{
     Authority,
     identity::{Identity, IdentityProvider},
     records,
-    table_store::{AuthRecordMutation, RecordCondition},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use model::{ChunkId, Error, Result};
+use model::{Error, Result};
 use std::borrow::Cow;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -315,52 +314,30 @@ impl Authority {
         validate_expires_at(req.expires_at.flatten(), now)?;
 
         let key = static_storage_key(access_key)?;
-        let summary = crate::cas::cas_mutate_authority(
-            self,
-            crate::cas::DEFAULT_CAS_RETRIES,
-            "static access key update contention",
-            || async {
-                let (mut record, raw) = self
-                    .json::<StaticKeyRecord>(key.clone())
-                    .await?
-                    .ok_or(Error::NotFound)?;
-                if !access.is_admin && !record.is_owned_by(&caller) {
-                    return Err(Error::Unauthorized);
-                }
-                if record.revoked {
-                    return Err(Error::Conflict(
-                        "cannot modify revoked static access key".into(),
-                    ));
-                }
-                if let Some(ref name) = new_name {
-                    record.name = name.clone();
-                }
-                if let Some(ref desc) = new_description {
-                    record.description = desc.clone();
-                }
-                if let Some(ref policy_opt) = req.policy_json {
-                    record.policy_json = policy_opt.clone();
-                }
-                if let Some(exp_opt) = req.expires_at {
-                    record.expires_at = exp_opt;
-                }
-                if let Some(disabled) = req.disabled {
-                    record.disabled = disabled;
-                }
-                let summary = record.to_summary();
-                Ok(crate::cas::CasStep::Apply {
-                    changes: vec![AuthRecordMutation::put(
-                        key.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                        records::encode(&record)?,
-                    )],
-                    output: summary,
-                })
-            },
-        )
-        .await?;
-        self.bump_revocation_epoch_for_access(access_key).await?;
-        Ok(summary)
+        self.commit_static_key_update(&key, access_key, req.disabled, |record| {
+            if !access.is_admin && !record.is_owned_by(&caller) {
+                return Err(Error::Unauthorized);
+            }
+            if record.revoked {
+                return Err(Error::Conflict(
+                    "cannot modify revoked static access key".into(),
+                ));
+            }
+            if let Some(ref name) = new_name {
+                record.name = name.clone();
+            }
+            if let Some(ref desc) = new_description {
+                record.description = desc.clone();
+            }
+            if let Some(ref policy_opt) = req.policy_json {
+                record.policy_json = policy_opt.clone();
+            }
+            if let Some(exp_opt) = req.expires_at {
+                record.expires_at = exp_opt;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Permanently revoke a static IAM access key (`DELETE /auth/v1/static-keys/{access_key}`).
@@ -376,35 +353,12 @@ impl Authority {
         let caller = Self::static_key_owner_identity(&access, identity_opt);
 
         let key = static_storage_key(access_key)?;
-        crate::cas::cas_mutate_authority(
-            self,
-            crate::cas::DEFAULT_CAS_RETRIES,
-            "static access key revocation contention",
-            || async {
-                let (mut record, raw) = self
-                    .json::<StaticKeyRecord>(key.clone())
-                    .await?
-                    .ok_or(Error::NotFound)?;
-                if !access.is_admin && !record.is_owned_by(&caller) {
-                    return Err(Error::Unauthorized);
-                }
-                if record.revoked {
-                    return Ok(crate::cas::CasStep::Done(()));
-                }
-                record.revoked = true;
-                record.disabled = true;
-                Ok(crate::cas::CasStep::Apply {
-                    changes: vec![AuthRecordMutation::put(
-                        key.clone(),
-                        RecordCondition::Revision(ChunkId::from_bytes(&raw)),
-                        records::encode(&record)?,
-                    )],
-                    output: (),
-                })
-            },
-        )
-        .await?;
-        self.bump_revocation_epoch_for_access(access_key).await?;
-        Ok(())
+        self.commit_static_key_revocation(&key, access_key, |record| {
+            if !access.is_admin && !record.is_owned_by(&caller) {
+                return Err(Error::Unauthorized);
+            }
+            Ok(())
+        })
+        .await
     }
 }

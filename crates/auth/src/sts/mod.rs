@@ -13,8 +13,7 @@ pub use assume::SigV4SessionError;
 pub(crate) use cache::{
     CachedSigningSession, CachedStaticKeyInput, SigningSessionPayload, StsSessionCache,
 };
-pub(super) use token::Issued;
-pub(crate) use token::key;
+pub(crate) use token::{CREDENTIAL_PREFIX, Issued, key};
 pub use token::{
     STS_ACCESS_KEY_LEN, STS_ACCESS_KEY_PREFIX, SigningCredential, SigningSession,
     TemporaryCredentials, is_sts_access_key,
@@ -428,7 +427,19 @@ impl Authority {
             self.sts_cache.invalidate_access(access);
             return Ok(None);
         }
-        let authz_principal = match &authz_role {
+        let cached = self.build_cached_sts_session(access, issued, authz_role.as_ref())?;
+        self.sts_cache
+            .insert_if_epoch(access, Arc::clone(&cached), cache_epoch);
+        Ok(Some(self.signing_session_from_cached(&cached)))
+    }
+
+    pub(crate) fn build_cached_sts_session(
+        &self,
+        access: &str,
+        issued: Issued,
+        authz_role: Option<&RoleRecord>,
+    ) -> Result<Arc<CachedSigningSession>> {
+        let authz_principal = match authz_role {
             Some(role) => trust::build_sts_authz_principal(access, &issued, role, true)?,
             None => build_inline_sts_principal(access, &issued)?,
         };
@@ -441,7 +452,7 @@ impl Authority {
             .clone();
         let principal = issued.principal()?.to_owned();
         let user_id = format!("{access}:{}", issued.session_name);
-        let cached = Arc::new(CachedSigningSession {
+        Ok(Arc::new(CachedSigningSession {
             secret_key: contracts::SecretString::new(self.secret(access)),
             session_token: Some(self.token(access)),
             expires_at: Some(issued.expires),
@@ -461,13 +472,10 @@ impl Authority {
             }),
             #[cfg(test)]
             cached_at: Instant::now(),
-        });
-        self.sts_cache
-            .insert_if_epoch(access, Arc::clone(&cached), cache_epoch);
-        Ok(Some(self.signing_session_from_cached(&cached)))
+        }))
     }
 
-    async fn load_signing_session_record(
+    pub(crate) async fn load_signing_session_record(
         &self,
         key: String,
     ) -> Result<Option<(Issued, Option<RoleRecord>)>> {
@@ -599,21 +607,7 @@ impl Authority {
         let _permit = self.enter()?;
         self.authorize_privileged_action(cookie, Some(csrf), "iam:DeleteAccessKey", access)
             .await?;
-        let key = key(access)?;
-        let (mut issued, raw) = self
-            .json::<Issued>(key.clone())
-            .await?
-            .ok_or(Error::NotFound)?;
-        issued.normalize_loaded_role()?;
-        issued.revoked = true;
-        self.apply(vec![crate::table_store::AuthRecordMutation::put(
-            key,
-            crate::table_store::RecordCondition::Revision(model::ChunkId::from_bytes(&raw)),
-            records::encode(&issued)?,
-        )])
-        .await?;
-        self.bump_revocation_epoch_for_access(access).await?;
-        Ok(())
+        self.commit_sts_session_revocation(access).await
     }
 }
 

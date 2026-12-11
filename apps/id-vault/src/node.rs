@@ -281,7 +281,14 @@ async fn activate_cluster_vault(
 
     let tp: Arc<dyn TablePort> = client;
     let vstore = VaultStore::new(tp, ids);
-    let svc = IdVaultService::new(vstore, Arc::clone(&authority), unseal, svc_cfg, None);
+    let svc = IdVaultService::new_with_sync_tracker(
+        vstore,
+        Arc::clone(&authority),
+        unseal,
+        svc_cfg,
+        None,
+        Some(Arc::clone(&tracker)),
+    );
     let svc_boot = Arc::clone(&svc);
     tokio::task::spawn_blocking(move || svc_boot.bootstrap_auto_unseal())
         .await

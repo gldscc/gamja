@@ -17,11 +17,11 @@ use std::sync::Arc;
 const DENY_ALL_POLICY_JSON: &str =
     r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#;
 
-struct ResolvedStaticKey {
-    record: StaticKeyRecord,
-    inline_policy_json: Option<String>,
-    session_policy_json: Option<String>,
-    authz_principal: Principal,
+pub(crate) struct ResolvedStaticKey {
+    pub(crate) record: StaticKeyRecord,
+    pub(crate) inline_policy_json: Option<String>,
+    pub(crate) session_policy_json: Option<String>,
+    pub(crate) authz_principal: Principal,
 }
 
 impl Authority {
@@ -75,15 +75,13 @@ impl Authority {
         )))
     }
 
-    fn cache_static_key_session(
+    pub(crate) fn build_cached_static_key_session(
         &self,
-        access: &str,
         resolved: ResolvedStaticKey,
-        cache_epoch: u64,
-    ) -> SigningSession {
+    ) -> Arc<CachedSigningSession> {
         let record = &resolved.record;
         let secret = self.derive_static_key_secret(&record.access_key, &record.secret_salt);
-        let cached = Arc::new(CachedSigningSession::from_static_key(
+        Arc::new(CachedSigningSession::from_static_key(
             CachedStaticKeyInput {
                 access_key: record.access_key.clone(),
                 secret_key: contracts::SecretString::new(secret.as_str().to_owned()),
@@ -95,14 +93,23 @@ impl Authority {
                 session_policy_json: resolved.session_policy_json,
                 authz_principal: Some(resolved.authz_principal),
             },
-        ));
+        ))
+    }
+
+    fn cache_static_key_session(
+        &self,
+        access: &str,
+        resolved: ResolvedStaticKey,
+        cache_epoch: u64,
+    ) -> SigningSession {
+        let cached = self.build_cached_static_key_session(resolved);
         self.sts_cache
             .insert_if_epoch(access, Arc::clone(&cached), cache_epoch);
         self.signing_session_from_cached(&cached)
     }
 }
 
-fn load_static_key_bundle(
+pub(crate) fn load_static_key_bundle(
     store: &AuthTable,
     authz_store: &AuthzStore,
     storage_key: &str,

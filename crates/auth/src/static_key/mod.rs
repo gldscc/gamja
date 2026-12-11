@@ -2,10 +2,8 @@
 //! AWS-standard Static IAM Access Keys (`AKIA...`, 20 chars) persisted in `_gamja.auth.sessions`.
 
 mod routes;
-#[cfg(any(feature = "scim-admin", test))]
-mod scim_link;
 mod store;
-mod verify;
+pub(crate) mod verify;
 
 use crate::access_key::{ACCESS_KEY_LEN, AccessKey, AccessKeyKind};
 use crate::identity::{Identity, IdentityProvider};
