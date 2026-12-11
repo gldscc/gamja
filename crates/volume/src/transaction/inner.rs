@@ -286,10 +286,12 @@ pub(crate) enum Kind {
 pub struct OverlayWriteGuard<'a> {
     pub(super) store: &'a super::Store,
     pub(super) active: bool,
+    pub(super) staging_lease: crate::budget::MemoryLease,
 }
 
 impl Drop for OverlayWriteGuard<'_> {
     fn drop(&mut self) {
+        let _ = self.staging_lease.resize(0);
         if !self.active {
             return;
         }

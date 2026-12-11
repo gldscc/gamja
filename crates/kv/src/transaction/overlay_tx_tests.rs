@@ -1,0 +1,281 @@
+use std::sync::{Arc, Barrier};
+
+use crate::{Database, Error, database::WRITE_SHARDS};
+use volume::{Limits, Store, device::Group, transaction::OverlayWriteGuard, tree::MAX_VALUE_BYTES};
+
+fn test_store(path: std::path::PathBuf, memory_bytes: usize) -> Arc<Store> {
+    let limits = Limits {
+        cache_bytes: 0,
+        ..Limits::for_memory_budget(memory_bytes).unwrap()
+    };
+    Arc::new(Store::new(Group::create_image(path, 32 << 20).unwrap(), limits).unwrap())
+}
+
+fn distinct_shard_keys(count: usize) -> Vec<u64> {
+    let mut keys = Vec::with_capacity(count);
+    let mut seen = Vec::with_capacity(count);
+    for candidate in 0u64.. {
+        let shard = (candidate.wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize) % WRITE_SHARDS;
+        if !seen.contains(&shard) {
+            seen.push(shard);
+            keys.push(candidate);
+            if keys.len() == count {
+                break;
+            }
+        }
+    }
+    keys
+}
+
+#[test]
+fn staging_put_overwrite_delete_and_abort_account_exact_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = test_store(dir.path().join("staging-exact.img"), 4 << 20);
+    let db = Database::raw(store.clone(), b"staging-test").unwrap();
+
+    let baseline = store.budget_stats().used_bytes;
+    {
+        let tx = db.begin_write_for(1).unwrap();
+        let tx_baseline = store.budget_stats().used_bytes;
+
+        let k1 = b"key-one";
+        let v1_init = vec![0x11u8; 4096];
+        let v1_grow = vec![0x22u8; 16 * 1024];
+        let v1_shrink = vec![0x33u8; 512];
+        let k2 = b"key-two";
+        let v2 = vec![0x44u8; 2048];
+
+        // Initial put charges key + value + map entry overhead.
+        tx.with_raw_kv(|raw| raw.put(k1, &v1_init)).unwrap();
+        let expected =
+            OverlayWriteGuard::staging_entry_bytes(k1.len(), Some(v1_init.len())).unwrap();
+        assert_eq!(store.budget_stats().used_bytes - tx_baseline, expected);
+
+        // Growing overwrite adjusts delta without double-charging key or map overhead.
+        tx.with_raw_kv(|raw| raw.put(k1, &v1_grow)).unwrap();
+        let expected =
+            OverlayWriteGuard::staging_entry_bytes(k1.len(), Some(v1_grow.len())).unwrap();
+        assert_eq!(store.budget_stats().used_bytes - tx_baseline, expected);
+
+        // Shrinking overwrite releases the excess bytes back to the owner budget.
+        tx.with_raw_kv(|raw| raw.put(k1, &v1_shrink)).unwrap();
+        let expected =
+            OverlayWriteGuard::staging_entry_bytes(k1.len(), Some(v1_shrink.len())).unwrap();
+        assert_eq!(store.budget_stats().used_bytes - tx_baseline, expected);
+
+        // Deleting a staged key drops its value charge while retaining tombstone overhead.
+        tx.with_raw_kv(|raw| raw.delete(k1)).unwrap();
+        let k1_tombstone = OverlayWriteGuard::staging_entry_bytes(k1.len(), None).unwrap();
+        assert_eq!(store.budget_stats().used_bytes - tx_baseline, k1_tombstone);
+
+        // Deleting an unstaged key reserves tombstone overhead once.
+        tx.with_raw_kv(|raw| raw.delete(k2)).unwrap();
+        let k2_tombstone = OverlayWriteGuard::staging_entry_bytes(k2.len(), None).unwrap();
+        assert_eq!(
+            store.budget_stats().used_bytes - tx_baseline,
+            k1_tombstone + k2_tombstone
+        );
+
+        // Repeated delete on an already-staged tombstone does not double-charge.
+        tx.with_raw_kv(|raw| raw.delete(k2)).unwrap();
+        assert_eq!(
+            store.budget_stats().used_bytes - tx_baseline,
+            k1_tombstone + k2_tombstone
+        );
+
+        // Putting over a staged tombstone adds only the new value bytes.
+        tx.with_raw_kv(|raw| raw.put(k2, &v2)).unwrap();
+        let k2_put = OverlayWriteGuard::staging_entry_bytes(k2.len(), Some(v2.len())).unwrap();
+        assert_eq!(
+            store.budget_stats().used_bytes - tx_baseline,
+            k1_tombstone + k2_put
+        );
+    }
+
+    // Abort (drop without commit) releases every staging and view reservation with zero leaks.
+    assert_eq!(store.budget_stats().used_bytes, baseline);
+}
+
+#[test]
+fn concurrent_sharded_writers_respect_aggregate_memory_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = test_store(dir.path().join("sharded-admission.img"), 4 << 20);
+    let db = Database::raw(store.clone(), b"sharded-test").unwrap();
+    let baseline = store.budget_stats().used_bytes;
+
+    let shard_keys = distinct_shard_keys(4);
+    let tx1 = db.begin_write_for(shard_keys[0]).unwrap();
+    let tx2 = db.begin_write_for(shard_keys[1]).unwrap();
+    let tx3 = db.begin_write_for(shard_keys[2]).unwrap();
+
+    // Leave only 192 KiB of aggregate owner memory headroom across all open writers,
+    // even though each writer's per-tx logical write limit is 1 MiB.
+    let available = store.limits().memory_bytes - store.budget_stats().used_bytes;
+    let held = store.reserve_memory(available - (192 << 10)).unwrap();
+
+    let chunk = vec![0xABu8; 64 * 1024];
+    // Writer 1 stages 64 KiB + overhead -> admitted.
+    tx1.with_raw_kv(|raw| raw.put(b"w1:k1", &chunk)).unwrap();
+    // Writer 2 stages 64 KiB + overhead -> admitted (aggregate ~128 KiB).
+    tx2.with_raw_kv(|raw| raw.put(b"w2:k1", &chunk)).unwrap();
+    // Writer 3 tries to stage 64 KiB + overhead -> exceeds 192 KiB aggregate budget because
+    // 3 * (64 KiB + 69 B) > 192 KiB.
+    let denied = tx3.with_raw_kv(|raw| raw.put(b"w3:k1", &chunk));
+    assert!(
+        matches!(denied, Err(Error::ResourceExhausted(_))),
+        "expected aggregate owner memory exhaustion, got {denied:?}"
+    );
+    drop(tx3);
+
+    // Aborting writer 1 frees its staging reservation, allowing a new writer to stage.
+    drop(tx1);
+    let tx4 = db.begin_write_for(shard_keys[3]).unwrap();
+    tx4.with_raw_kv(|raw| raw.put(b"w4:k1", &chunk)).unwrap();
+
+    // Release the artificial headroom pin so commits can allocate WAL overlay runs, then commit.
+    drop(held);
+    tx2.commit().unwrap();
+    tx4.commit().unwrap();
+
+    // Staging reservations are released on commit; only committed overlay entries remain charged.
+    assert_eq!(
+        store.budget_stats().used_bytes,
+        baseline + store.overlay_pending_bytes()
+    );
+    store.flush_delta_overlay().unwrap();
+    assert_eq!(store.budget_stats().used_bytes, baseline);
+}
+
+#[test]
+fn failed_mutations_release_staging_reservation_without_leaks() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = test_store(dir.path().join("failed-mutations.img"), 4 << 20);
+    let db = Database::raw(store.clone(), b"fail-test").unwrap();
+    let baseline = store.budget_stats().used_bytes;
+
+    // Case 1: validation failure (value > MAX_VALUE_BYTES) reserves nothing for the rejected op
+    // and releases all prior staged bytes when the failed transaction finishes.
+    {
+        let tx = db.begin_write_for(1).unwrap();
+        let valid = vec![0x5Au8; 8192];
+        tx.with_raw_kv(|raw| raw.put(b"k:valid", &valid)).unwrap();
+        let after_valid = store.budget_stats().used_bytes;
+
+        let oversized = vec![0xFFu8; MAX_VALUE_BYTES + 1];
+        let err = tx.with_raw_kv(|raw| raw.put(b"k:too-big", &oversized));
+        assert!(matches!(err, Err(Error::InvalidArgument(_))));
+        assert_eq!(store.budget_stats().used_bytes, after_valid);
+
+        let commit_err = tx.commit();
+        assert!(matches!(commit_err, Err(Error::Conflict(_))));
+    }
+    assert_eq!(store.budget_stats().used_bytes, baseline);
+
+    // Case 2: memory budget exhaustion on second put reserves nothing for the rejected op
+    // and releases all prior staged bytes on drop.
+    {
+        let tx = db.begin_write_for(2).unwrap();
+        let first = vec![0x77u8; 32 * 1024];
+        tx.with_raw_kv(|raw| raw.put(b"k:first", &first)).unwrap();
+        let after_first = store.budget_stats().used_bytes;
+
+        let available = store.limits().memory_bytes - after_first;
+        let held = store.reserve_memory(available - 4096).unwrap();
+
+        let second = vec![0x88u8; 16 * 1024];
+        let err = tx.with_raw_kv(|raw| raw.put(b"k:second", &second));
+        assert!(matches!(err, Err(Error::ResourceExhausted(_))));
+        drop(held);
+        assert_eq!(store.budget_stats().used_bytes, after_first);
+        drop(tx);
+    }
+    assert_eq!(store.budget_stats().used_bytes, baseline);
+
+    // Case 3: logical write operation limit failure reserves nothing for the rejected op
+    // and releases all prior staged bytes on drop.
+    {
+        let limits = Limits {
+            cache_bytes: 0,
+            max_write_operations: 1,
+            ..Limits::for_memory_budget(4 << 20).unwrap()
+        };
+        let op_store = Arc::new(
+            Store::new(
+                Group::create_image(dir.path().join("op-limit.img"), 32 << 20).unwrap(),
+                limits,
+            )
+            .unwrap(),
+        );
+        let op_db = Database::raw(op_store.clone(), b"op-limit").unwrap();
+        let op_baseline = op_store.budget_stats().used_bytes;
+        let tx = op_db.begin_write_for(3).unwrap();
+        tx.with_raw_kv(|raw| raw.put(b"k:1", b"val-1")).unwrap();
+        let after_first = op_store.budget_stats().used_bytes;
+
+        let err = tx.with_raw_kv(|raw| raw.put(b"k:2", b"val-2"));
+        assert!(matches!(err, Err(Error::ResourceExhausted(_))));
+        assert_eq!(op_store.budget_stats().used_bytes, after_first);
+        drop(tx);
+        assert_eq!(op_store.budget_stats().used_bytes, op_baseline);
+    }
+}
+
+#[test]
+fn multi_writer_group_commit_releases_staging_and_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("group-commit-reopen.img");
+    let shard_keys = distinct_shard_keys(4);
+
+    {
+        let store = test_store(img.clone(), 8 << 20);
+        let db = Arc::new(Database::raw(store.clone(), b"gc-test").unwrap());
+        let baseline = store.budget_stats().used_bytes;
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::with_capacity(4);
+        for (idx, shard_key) in shard_keys.into_iter().enumerate() {
+            let db = Arc::clone(&db);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let tx = db.begin_write_for(shard_key).unwrap();
+                let key = format!("writer:{idx}:k");
+                let del_key = format!("writer:{idx}:tmp");
+                let val = vec![idx as u8 + 1; 4096];
+                tx.with_raw_kv(|raw| {
+                    raw.put(key.as_bytes(), b"initial")?;
+                    raw.put(key.as_bytes(), &val)?;
+                    raw.put(del_key.as_bytes(), b"ephemeral")?;
+                    raw.delete(del_key.as_bytes())?;
+                    Ok(())
+                })
+                .unwrap();
+                barrier.wait();
+                tx.commit().unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        // All staging leases are released; only committed overlay entries remain charged.
+        assert_eq!(
+            store.budget_stats().used_bytes,
+            baseline + store.overlay_pending_bytes()
+        );
+    }
+
+    // Reopen and verify WAL replay durability for all 4 writers.
+    let reopened = Store::open(
+        std::slice::from_ref(&img),
+        Limits::for_memory_budget(8 << 20).unwrap(),
+    )
+    .unwrap();
+    let snap = reopened.snapshot().unwrap();
+    for idx in 0..4usize {
+        let key = format!("writer:{idx}:k");
+        let del_key = format!("writer:{idx}:tmp");
+        let got = snap.get(key.as_bytes()).unwrap().expect("committed key");
+        assert_eq!(got.as_slice(), vec![idx as u8 + 1; 4096].as_slice());
+        assert!(snap.get(del_key.as_bytes()).unwrap().is_none());
+    }
+}

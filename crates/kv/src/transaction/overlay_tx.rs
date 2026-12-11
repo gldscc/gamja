@@ -34,8 +34,9 @@ pub(crate) struct OverlayWriter<'db> {
     snapshot: Option<Snapshot>,
     store_id: [u8; 16],
     snapshot_generation: u64,
-    overlay_guard: OverlayWriteGuard<'db>,
+    /// Must drop before `overlay_guard` so staged buffers are freed before releasing their lease.
     staged: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    overlay_guard: OverlayWriteGuard<'db>,
     operations: usize,
     logical_bytes: usize,
     write_limit: WriteCost,
@@ -54,8 +55,8 @@ impl<'db> OverlayWriter<'db> {
             snapshot: Some(snapshot),
             store_id,
             snapshot_generation,
-            overlay_guard,
             staged: BTreeMap::new(),
+            overlay_guard,
             operations: 0,
             logical_bytes: 0,
             write_limit,
@@ -129,6 +130,9 @@ impl<'db> OverlayWriter<'db> {
     }
 
     pub fn load_shard_deltas(&mut self, delta_prefix: &[u8]) -> Result<(i128, Vec<Vec<u8>>)> {
+        if self.failed {
+            return Err(Error::Conflict("raw transaction is already failed".into()));
+        }
         let mut sum = 0i128;
         let mut keys = Vec::new();
         {
@@ -162,17 +166,47 @@ impl<'db> OverlayWriter<'db> {
             .ok_or_else(|| Error::InvalidArgument("raw mutation length overflow".into()))?;
         self.run(bytes, |writer| {
             validate_kv_bounds(key, Some(value))?;
-            writer.staged.insert(key.to_vec(), Some(value.to_vec()));
-            Ok(())
+            writer.stage_mutation(key, Some(value))
         })
     }
 
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
         self.run(key.len(), |writer| {
             validate_kv_bounds(key, None)?;
-            writer.staged.insert(key.to_vec(), None);
-            Ok(())
+            writer.stage_mutation(key, None)
         })
+    }
+
+    fn stage_mutation(&mut self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        let new_charge = OverlayWriteGuard::staging_entry_bytes(key.len(), value.map(<[u8]>::len))?;
+        let old_charge = match self.staged.get(key) {
+            Some(prev) => {
+                OverlayWriteGuard::staging_entry_bytes(key.len(), prev.as_ref().map(Vec::len))?
+            }
+            None => 0,
+        };
+        let current = self.overlay_guard.staging_bytes();
+        let next_staged = current
+            .checked_sub(old_charge)
+            .and_then(|base| base.checked_add(new_charge))
+            .ok_or_else(|| {
+                Error::ResourceExhausted("overlay staging memory budget overflow".into())
+            })?;
+
+        if next_staged > current {
+            self.overlay_guard.resize_staging_lease(next_staged)?;
+        }
+
+        if let Some(slot) = self.staged.get_mut(key) {
+            *slot = value.map(<[u8]>::to_vec);
+        } else {
+            self.staged.insert(key.to_vec(), value.map(<[u8]>::to_vec));
+        }
+
+        if next_staged < current {
+            self.overlay_guard.resize_staging_lease(next_staged)?;
+        }
+        Ok(())
     }
 
     pub fn scan(
@@ -209,10 +243,13 @@ impl<'db> OverlayWriter<'db> {
         // Release the read view pin and memory lease before acquiring WAL commit resources.
         drop(snapshot);
         if failed {
+            drop(staged);
             drop(overlay_guard);
             return Err(Error::Conflict("native facade transaction failed".into()));
         }
         if staged.is_empty() {
+            drop(staged);
+            drop(overlay_guard);
             commit_guards.disarm_all();
             return Ok(false);
         }
@@ -223,7 +260,10 @@ impl<'db> OverlayWriter<'db> {
                 None => KvOp::Delete(key.as_slice()),
             })
             .collect();
-        match overlay_guard.commit_kv_ops(&ops, COMMIT_TIMEOUT) {
+        let result = overlay_guard.commit_kv_ops(&ops, COMMIT_TIMEOUT);
+        drop(ops);
+        drop(staged);
+        match result {
             Ok(()) => {
                 commit_guards.disarm_all();
                 Ok(true)
@@ -285,3 +325,7 @@ fn validate_kv_bounds(key: &[u8], value: Option<&[u8]>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "overlay_tx_tests.rs"]
+mod tests;
