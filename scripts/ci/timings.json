@@ -49,6 +49,7 @@
   "replication": {"fast": 13.2, "durability": 1.2, "fast_max": 5.6, "durability_max": 0.3},
   "s3": {"fast": 5.0, "durability": 0.0, "fast_max": 0.9, "durability_max": 0.0},
   "sqs": {"fast": 13.9, "durability": 0.0, "fast_max": 2.7, "durability_max": 0.0},
+  "stack": {"fast": 0.0, "durability": 0.0},
   "streaming": {"fast": 0.1, "durability": 0.0, "fast_max": 0.0, "durability_max": 0.0},
   "table": {"fast": 14.8, "durability": 0.0, "fast_max": 2.1, "durability_max": 0.0},
   "transport": {"fast": 18.8, "durability": 30.4, "fast_max": 5.7, "durability_max": 30.2},

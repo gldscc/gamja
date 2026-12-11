@@ -56,6 +56,7 @@ CRATE_GROUPS: dict[str, tuple[str, ...]] = {
         "replication",
         "placement",
         "pool",
+        "stack",
     ),
     "data-engines": (
         "metadata",
