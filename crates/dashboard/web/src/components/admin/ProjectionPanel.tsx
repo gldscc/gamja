@@ -3,6 +3,7 @@ import * as React from 'react';
 import { Copy, Layers, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { formatProjectionSource } from '@/components/shared/ProjectionMountSection';
+import { useCopyProjectionExportPath } from '@/components/shared/useProjectionMount';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
@@ -24,7 +25,6 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { ApiError, deleteAdminProjection, listAdminProjections } from '@/lib/api';
-import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { useResource } from '@/hooks/useResource';
 import { byteText } from '@/lib/format';
 import { t } from '@/lib/i18n';
@@ -39,7 +39,7 @@ export function ProjectionPanel({
   refreshSignal = 0,
 }: ProjectionPanelProps) {
   const { toast } = useToast();
-  const { copy } = useCopyToClipboard();
+  const copyExportPath = useCopyProjectionExportPath();
   const { status, data, error, updatedAt, refreshing, reload } = useResource(
     listAdminProjections,
     [refreshSignal],
@@ -148,11 +148,7 @@ export function ProjectionPanel({
                         icon={Copy}
                         label={t('projections.copy_export')}
                         aria-label={t('projections.copy_export_label', { id: p.projection_id })}
-                        onClick={() =>
-                          void copy(p.export_path, {
-                            onSuccess: () => toast(t('common.copied', { value: p.export_path })),
-                          })
-                        }
+                        onClick={() => copyExportPath(p.export_path)}
                       />
                     </div>
                   </TableCell>

@@ -730,7 +730,7 @@ export const en = {
   'projections.toast_exists': 'Projection ID already exists.',
   'projections.toast_mount_failed': 'Failed to mount unified projection.',
   'projections.toast_unmount_denied': 'Access denied for unmount.',
-  'projections.toast_copied': 'Copied {text}',
+  'projections.toast_copy_failed': 'Could not copy export path.',
   'projections.toast_unmount_projection_failed': 'Failed to unmount projection.',
   'projections.pagination': 'Projections pagination',
   'tables.mv_index': 'Multi-Vector Index',

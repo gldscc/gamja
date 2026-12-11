@@ -48,7 +48,6 @@ export function ProjectionMountSection({
         busy={state.busy}
         onPageChange={state.setPage}
         onPageSizeChange={state.setPageSize}
-        onCopyExportPath={state.copyExportPath}
         onUnmount={(id) => void state.handleUnmount(id)}
         onMount={showMountAction ? () => onMountOpenChange(true) : undefined}
       />

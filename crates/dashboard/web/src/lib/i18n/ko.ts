@@ -732,7 +732,7 @@ export const ko = {
   'projections.toast_exists': '프로젝션 ID가 이미 존재합니다.',
   'projections.toast_mount_failed': '통합 프로젝션을 마운트하지 못했습니다.',
   'projections.toast_unmount_denied': '마운트 해제 권한이 없습니다.',
-  'projections.toast_copied': '{text} 복사됨',
+  'projections.toast_copy_failed': '내보내기 경로를 복사하지 못했습니다.',
   'projections.toast_unmount_projection_failed': '프로젝션을 마운트 해제하지 못했습니다.',
   'projections.pagination': '프로젝션 페이지 이동',
   'tables.mv_index': '다중 벡터 인덱스',
