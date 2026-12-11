@@ -401,7 +401,7 @@ describe('UserRdbView (Phase D5 Console RDB browser)', () => {
     expect(screen.queryByText('alpha_table')).not.toBeInTheDocument();
     expect(screen.queryByText('alpha-row')).not.toBeInTheDocument();
 
-    // Resolve the stale collections and SQL responses from alpha — neither may appear on beta.
+    // Resolve the stale collections and SQL responses from alpha and verify beta stays unchanged.
     resolveDelayedCollections!(
       jsonResponse({
         collections: [
