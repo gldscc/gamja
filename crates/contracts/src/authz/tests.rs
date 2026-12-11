@@ -2241,6 +2241,10 @@ fn builtin_peer_allows(role: &str, action: &str, resource: &str) -> bool {
 #[test]
 fn stateless_gateways_never_write_auth_sessions_and_only_gateway_table_reaches_user_tables() {
     const SESSIONS: &str = "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions";
+    const IDP_DIRECTORY: &str = "arn:gamja:platform-table:::service/idp/_gamja.idp.directory";
+    const IDP_OIDC: &str = "arn:gamja:platform-table:::service/idp/_gamja.idp.oidc";
+    const SHIELD_QUARANTINE: &str =
+        "arn:gamja:platform-table:::service/shield/_gamja.shield.quarantine";
     const TABLE_OP: &str = "arn:gamja:rpc:::/v1/table/op";
     // Exactly two tracked exceptions; `assert_eq!` below also fails once a listed role loses the
     // grant, so an exception cannot outlive its fix.
@@ -2268,6 +2272,18 @@ fn stateless_gateways_never_write_auth_sessions_and_only_gateway_table_reaches_u
             assert!(
                 builtin_peer_allows(role, "peer:PlatformTableRead", SESSIONS),
                 "{role} must keep read-only Authority verification"
+            );
+        }
+        // Real-time revocation (#798) requires every gateway to read SCIM directory, OIDC, and
+        // shield quarantine tables without ever receiving write grants to them.
+        for ro_table in [IDP_DIRECTORY, IDP_OIDC, SHIELD_QUARANTINE] {
+            assert!(
+                builtin_peer_allows(role, "peer:PlatformTableRead", ro_table),
+                "{role} must allow read-only access to {ro_table} for real-time revocation"
+            );
+            assert!(
+                !builtin_peer_allows(role, "peer:PlatformTableWrite", ro_table),
+                "{role} must never write {ro_table}"
             );
         }
         for other in ["idp", "vault", "console", "autopilot"] {

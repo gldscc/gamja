@@ -6,7 +6,7 @@
 
 use super::{
     DEFAULT_SECURITY_SYNC_INTERVAL, SecuritySyncStatus, SecuritySyncTracker,
-    sync_security_state_tracked,
+    open_gateway_authority, sync_security_state_tracked,
 };
 use auth::Authority;
 use contracts::security_shield::QuarantinedPrincipal;
@@ -14,6 +14,23 @@ use model::Result;
 use std::sync::Arc;
 use tokio::{sync::watch, task::JoinHandle};
 use transport::AgentPool;
+
+/// Open the canonical read-only stateless-gateway [`Authority`] handle alongside its
+/// [`SecuritySyncTracker`] (`#798`, `#968`).
+///
+/// Every stateless protocol gateway (`gw-s3`, `gw-table`, `gw-sqs`, `gw-registry`, `gw-webdav`,
+/// `gw-rdb`, `gw-function`, `gw-kvstore`) boots through this single entry point so none can
+/// accidentally invoke writable [`Authority::new`].
+pub async fn open_readonly_gateway_authority(
+    pool: &AgentPool,
+    security_max_staleness_secs: u64,
+    auth_cfg: auth::Config,
+) -> Result<(Arc<Authority>, Arc<SecuritySyncTracker>)> {
+    open_gateway_authority(pool, security_max_staleness_secs, |tables| async move {
+        Authority::open_readonly(tables, auth_cfg).await
+    })
+    .await
+}
 
 /// Run one tracked quarantine + revocation-epoch + authz-epoch sync pass against `authority`.
 ///
@@ -355,6 +372,205 @@ mod tests {
             tracker.is_stale_configured(last_good_tracker_ms.saturating_add(1_001)),
             "tracker must trip fail-closed staleness once max_staleness_ms elapses"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stateless_gateway_boot_authorization_and_realtime_revocation_across_all_roles()
+    -> Result<()> {
+        use auth::{revocation::VerificationFreshness, static_key::CreateStaticKeyRequest};
+        use contracts::table::platform_specs::{idp_directory_spec, idp_oidc_spec};
+        use model::Error;
+        use pki::PeerRole;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let shield_table = Arc::new(ToggleShieldTable::default());
+        let mtls = test_mtls()?;
+        let agent = start_multiplex_tls(
+            ServerConfig::mtls(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            MultiplexServices::default().with_table(mount_shield_table(Arc::clone(&shield_table))),
+            &mtls.srv_cert,
+            &mtls.srv_key,
+            &mtls.ca,
+        )?;
+        let make_cfg = || -> Result<auth::Config> {
+            let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
+            cfg.network.allow_insecure_loopback = true;
+            Ok(cfg)
+        };
+        let pool_for_role = |serial: u64, role: PeerRole, node: &str| -> Result<AgentPool> {
+            let (cert, key) = mtls.issue_client(serial, role, node)?;
+            AgentPool::direct(
+                AgentEndpoint::direct(agent.address()),
+                AgentPoolConfig::mtls(&mtls.ca, &cert, &key)?,
+            )
+        };
+
+        // 1. Cold boot before Console initializes `_gamja.auth.sessions`:
+        //    - Writable `Authority::new` under `GatewayFunction` fails closed with `Unauthorized`
+        //      (must never write `_gamja.auth.sessions`).
+        //    - Canonical `open_readonly_gateway_authority` fails with retryable `ResourceExhausted`.
+        let fn_pool_cold = pool_for_role(20, PeerRole::GatewayFunction, "gw-function-cold")?;
+        let new_cold_err = Authority::new(fn_pool_cold.platform_tables(), make_cfg()?)
+            .await
+            .err()
+            .expect("GatewayFunction must not be able to run writable Authority::new");
+        assert!(
+            matches!(new_cold_err, Error::Unauthorized),
+            "expected Unauthorized for GatewayFunction Authority::new on cold boot, got: {new_cold_err:?}"
+        );
+        let ro_cold_err = open_readonly_gateway_authority(&fn_pool_cold, 120, make_cfg()?)
+            .await
+            .err()
+            .expect("open_readonly_gateway_authority must fail closed before credential authority seeds");
+        assert!(
+            matches!(ro_cold_err, Error::ResourceExhausted(_)),
+            "expected retryable ResourceExhausted before seed, got: {ro_cold_err:?}"
+        );
+
+        // 2. Credential authority (`Console`) seeds `_gamja.auth.sessions`, `_gamja.idp.directory`,
+        //    `_gamja.idp.oidc`, a static key, and bumps the cluster revocation epoch.
+        let console_pool = pool_for_role(21, PeerRole::Console, "console-seed")?;
+        let mut seed_cfg = make_cfg()?;
+        seed_cfg.providers.bootstrap_admin_password = Some("boot-secret-123".to_owned().into());
+        let seeder = Authority::new(console_pool.platform_tables(), seed_cfg).await?;
+        let dir_spec = idp_directory_spec();
+        let oidc_spec = idp_oidc_spec();
+        console_pool.platform_tables().ensure_table(&dir_spec)?;
+        console_pool.platform_tables().ensure_table(&oidc_spec)?;
+        let initial_epoch = seeder.bump_revocation_epoch()?;
+        assert_eq!(initial_epoch, 1);
+
+        let created_key = seeder
+            .create_static_key_as_root(CreateStaticKeyRequest {
+                name: "gw-boot-revocation-test".into(),
+                description: String::new(),
+                namespace: Some("root".into()),
+                role_arn: None,
+                policy_json: None,
+                expires_at: None,
+            })
+            .await?;
+
+        // 3. Even after `_gamja.auth.sessions` and `_gamja.idp.directory` exist, writable
+        //    `Authority::new` under `GatewayFunction` still fails closed (`Unauthorized`) because
+        //    SCIM lookup-index backfill requires write permission that stateless gateways never hold.
+        let new_warm_err = Authority::new(fn_pool_cold.platform_tables(), make_cfg()?)
+            .await
+            .err()
+            .expect("GatewayFunction must not write SCIM lookup index on warm Authority::new");
+        assert!(
+            matches!(new_warm_err, Error::Unauthorized),
+            "expected Unauthorized for GatewayFunction Authority::new on warm boot, got: {new_warm_err:?}"
+        );
+
+        // 4. Every stateless protocol gateway boots identically through
+        //    `open_readonly_gateway_authority`, hydrates the cluster revocation epoch, reads both
+        //    real-time revocation IdP tables, completes composite security sync, and sees live
+        //    revocations at t = 0ms.
+        let gateway_roles = [
+            (PeerRole::GatewayS3, "gw-s3-1"),
+            (PeerRole::GatewayTable, "gw-table-1"),
+            (PeerRole::GatewayRegistry, "gw-registry-1"),
+            (PeerRole::GatewayWebdav, "gw-webdav-1"),
+            (PeerRole::GatewaySqs, "gw-sqs-1"),
+            (PeerRole::GatewayRdb, "gw-rdb-1"),
+            (PeerRole::GatewayFunction, "gw-function-1"),
+            (PeerRole::GatewayKvstore, "gw-kvstore-1"),
+        ];
+        let mut booted = Vec::with_capacity(gateway_roles.len());
+        for (idx, (role, node)) in gateway_roles.into_iter().enumerate() {
+            let pool = pool_for_role(30 + idx as u64, role, node)?;
+            let (authority, tracker) =
+                open_readonly_gateway_authority(&pool, 120, make_cfg()?).await?;
+            assert_eq!(
+                authority.local_revocation_epoch(),
+                initial_epoch,
+                "{role:?} must hydrate cluster revocation epoch at boot"
+            );
+            assert!(
+                pool.platform_tables()
+                    .resolve_readonly(&dir_spec.name)?
+                    .is_some(),
+                "{role:?} must be authorized to read `_gamja.idp.directory`"
+            );
+            assert!(
+                pool.platform_tables()
+                    .resolve_readonly(&oidc_spec.name)?
+                    .is_some(),
+                "{role:?} must be authorized to read `_gamja.idp.oidc`"
+            );
+            let (status, sync_res) =
+                sync_authority_security_state(&tracker, &pool, &authority, |records| {
+                    authority.replace_quarantine_list(records)
+                });
+            sync_res?;
+            assert!(
+                status.all_ok(),
+                "{role:?} initial composite security sync must succeed"
+            );
+            assert!(
+                authority
+                    .signing_session_with_freshness(
+                        &created_key.access_key,
+                        VerificationFreshness::LiveControlPlane,
+                    )
+                    .await?
+                    .is_some(),
+                "{role:?} must verify active static key before revocation"
+            );
+            booted.push((role, pool, authority, tracker));
+        }
+
+        // 5. Revoke the static key through the credential authority and assert every stateless
+        //    gateway rejects it immediately on live control-plane verification and picks up the
+        //    bumped revocation epoch on sync.
+        let session = seeder
+            .local_login(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "admin",
+                "boot-secret-123".to_owned().into(),
+            )
+            .await?;
+        seeder
+            .revoke_static_key(
+                &session.cookie,
+                &session.csrf_token,
+                &created_key.access_key,
+            )
+            .await?;
+        let revoked_epoch = seeder.local_revocation_epoch();
+        assert!(
+            revoked_epoch > initial_epoch,
+            "static key revocation must advance the cluster revocation epoch"
+        );
+
+        for (role, pool, authority, tracker) in &booted {
+            assert!(
+                authority
+                    .signing_session_with_freshness(
+                        &created_key.access_key,
+                        VerificationFreshness::LiveControlPlane,
+                    )
+                    .await?
+                    .is_none(),
+                "{role:?} must reject revoked static key immediately under LiveControlPlane"
+            );
+            let (status, sync_res) =
+                sync_authority_security_state(tracker, pool, authority, |records| {
+                    authority.replace_quarantine_list(records)
+                });
+            sync_res?;
+            assert!(
+                status.all_ok(),
+                "{role:?} post-revocation sync must succeed"
+            );
+            assert_eq!(
+                authority.local_revocation_epoch(),
+                revoked_epoch,
+                "{role:?} must advance local_revocation_epoch after revocation sync"
+            );
+        }
         Ok(())
     }
 }

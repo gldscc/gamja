@@ -80,8 +80,8 @@ pub struct Authority {
 }
 
 impl Authority {
-    /// Credential-authority boot (id-vault, console, function runtime, webdav front door): may
-    /// create the auth master secret on first start and run configured bootstrap seeding.
+    /// Credential-authority boot (id-vault, console): may create the auth master secret on first
+    /// start, run configured bootstrap seeding, and backfill the SCIM lookup index if present.
     pub async fn new(tables: PlatformTableClient, config: Config) -> Result<Arc<Self>> {
         config.validate()?;
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);

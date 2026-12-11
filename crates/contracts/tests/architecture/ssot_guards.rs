@@ -8788,3 +8788,68 @@ fn canonical_revocation_owner_detector_catches_synthetic_violations_and_ignores_
             .is_empty()
     );
 }
+
+/// #798/#968: Every stateless gateway (`apps/gw-*`) MUST boot its `auth::Authority` through
+/// `gateway_kit::open_readonly_gateway_authority` (never writable `Authority::new`, raw
+/// `Authority::open_readonly`, or ad-hoc `open_gateway_authority` closures).
+fn scan_stateless_gateway_authority_boot(rel: &str, content: &str) -> Vec<String> {
+    if !rel.starts_with("apps/gw-") {
+        return Vec::new();
+    }
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        let idents = rust_identifiers(masked.trim());
+        if idents.contains(&"open_gateway_authority") {
+            violations.push(format!(
+                "{rel}:{line_no}: stateless gateways must use `gateway_kit::open_readonly_gateway_authority` instead of `open_gateway_authority`"
+            ));
+        }
+        if masked.contains("Authority::new") || masked.contains("Authority::open_readonly") {
+            violations.push(format!(
+                "{rel}:{line_no}: stateless gateways must boot via `gateway_kit::open_readonly_gateway_authority` rather than calling `Authority::{{new,open_readonly}}` directly"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn stateless_gateways_boot_via_open_readonly_gateway_authority_ssot() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+    for (rel, path) in &collect_production_rs_files(&root) {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_stateless_gateway_authority_boot(rel, &content));
+    }
+    assert!(
+        violations.is_empty(),
+        "stateless gateway authority boot SSOT violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn stateless_gateway_authority_boot_detector_catches_synthetic_violations() {
+    let synthetic = r#"
+        async fn start() {
+            let _ = open_gateway_authority(&pool, 120, |t| async move { auth::Authority::new(t, cfg).await }).await;
+            let _ = auth::Authority::open_readonly(t, cfg).await;
+            // open_gateway_authority Authority::new Authority::open_readonly
+        }
+        #[cfg(test)]
+        mod tests {
+            async fn t() { let _ = auth::Authority::new(t, cfg).await; }
+        }
+    "#;
+    let hits =
+        scan_stateless_gateway_authority_boot("apps/gw-function/src/gateway/mod.rs", synthetic);
+    assert_eq!(hits.len(), 3, "unexpected synthetic hits: {hits:?}");
+    assert!(
+        scan_stateless_gateway_authority_boot("apps/id-vault/src/node.rs", synthetic).is_empty()
+    );
+}

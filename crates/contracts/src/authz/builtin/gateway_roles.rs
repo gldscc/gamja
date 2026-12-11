@@ -327,6 +327,8 @@ pub(super) const GATEWAY_FUNCTION_POLICY_JSON: &str = r#"{
       "Action": "peer:PlatformTableRead",
       "Resource": [
         "arn:gamja:platform-table:::service/auth/*",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
+        "arn:gamja:platform-table:::service/idp/_gamja.idp.oidc",
         "arn:gamja:platform-table:::service/shield/*"
       ]
     }
