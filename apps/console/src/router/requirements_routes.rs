@@ -25,6 +25,8 @@ pub(super) const SESSION_ROUTES: &[RouteRule] = &[
         P::Exact("/auth/v1/authz/capabilities"),
         C::Authenticated,
     ),
+    rule(M::Get, P::Exact("/auth/v1/denials"), C::Authenticated),
+    rule(M::Get, P::Prefix("/auth/v1/denials/"), C::Authenticated),
     get("/auth/v1/static-keys", "iam:ListAccessKeys"),
     post("/auth/v1/static-keys", "iam:CreateAccessKey"),
     pfx(M::Get, "/auth/v1/static-keys/", "iam:ListAccessKeys"),

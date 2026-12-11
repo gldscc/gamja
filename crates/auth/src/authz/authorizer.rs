@@ -505,6 +505,10 @@ impl Authorizer {
         }
     }
 
+    pub(crate) fn security_is_stale(&self) -> bool {
+        self.check_staleness_stage(self.clock.now_ms())
+    }
+
     fn check_staleness_stage(&self, now_ms: u64) -> bool {
         if self.max_staleness_ms == 0 {
             return false;

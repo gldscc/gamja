@@ -21,12 +21,25 @@ pub struct EncodedTrace {
 /// Serialize `trace` to JSON and compress with gzip without applying any size cap.
 pub fn compress_trace_raw(trace: &EvalTrace) -> Result<Vec<u8>> {
     let json = serde_json::to_vec(trace).map_err(Error::backend)?;
+    compress_json(&json)
+}
+
+fn compress_json(json: &[u8]) -> Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&json).map_err(Error::backend)?;
+    encoder.write_all(json).map_err(Error::backend)?;
     encoder.finish().map_err(Error::backend)
 }
 
-/// Compress `trace` with gzip and enforce the `64 KiB` compressed cap.
+fn compress_if_fits(trace: &EvalTrace, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    let json = serde_json::to_vec(trace).map_err(Error::backend)?;
+    if json.len() > MAX_DECOMPRESSED_TRACE_BYTES {
+        return Ok(None);
+    }
+    let bytes = compress_json(&json)?;
+    Ok((bytes.len() <= max_bytes).then_some(bytes))
+}
+
+/// Compress `trace` with gzip and enforce the compressed and decoded caps.
 ///
 /// When the compressed payload exceeds [`MAX_DENIAL_TRACE_BYTES`], statements and (if needed)
 /// sources are pruned deterministically while prioritizing deciding deny statements, setting
@@ -37,8 +50,8 @@ pub fn encode_trace(trace: &EvalTrace) -> Result<EncodedTrace> {
 
 /// Compress `trace` with gzip and enforce an explicit compressed byte `max_bytes` cap.
 pub fn encode_trace_with_cap(trace: &EvalTrace, max_bytes: usize) -> Result<EncodedTrace> {
-    let raw = compress_trace_raw(trace)?;
-    if raw.len() <= max_bytes {
+    let max_bytes = max_bytes.min(MAX_DENIAL_TRACE_BYTES);
+    if let Some(raw) = compress_if_fits(trace, max_bytes)? {
         return Ok(EncodedTrace {
             bytes: raw,
             truncated: trace.truncated,
@@ -60,16 +73,14 @@ pub fn encode_trace_with_cap(trace: &EvalTrace, max_bytes: usize) -> Result<Enco
     // 1. Keep all deciding statements and binary-search how many non-deciding statements fit.
     let mut best: Option<Vec<u8>> = None;
     let candidate_deciding_only = build_pruned_trace(trace, deciding_total, 0);
-    let deciding_only_bytes = compress_trace_raw(&candidate_deciding_only)?;
-    if deciding_only_bytes.len() <= max_bytes {
+    if let Some(deciding_only_bytes) = compress_if_fits(&candidate_deciding_only, max_bytes)? {
         best = Some(deciding_only_bytes);
         let mut lo = 1usize;
         let mut hi = other_total;
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
             let candidate = build_pruned_trace(trace, deciding_total, mid);
-            let bytes = compress_trace_raw(&candidate)?;
-            if bytes.len() <= max_bytes {
+            if let Some(bytes) = compress_if_fits(&candidate, max_bytes)? {
                 best = Some(bytes);
                 lo = mid + 1;
             } else if mid == 0 {
@@ -92,8 +103,7 @@ pub fn encode_trace_with_cap(trace: &EvalTrace, max_bytes: usize) -> Result<Enco
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
         let candidate = build_pruned_trace(trace, mid, 0);
-        let bytes = compress_trace_raw(&candidate)?;
-        if bytes.len() <= max_bytes {
+        if let Some(bytes) = compress_if_fits(&candidate, max_bytes)? {
             best = Some(bytes);
             lo = mid + 1;
         } else if mid == 0 {
@@ -115,8 +125,7 @@ pub fn encode_trace_with_cap(trace: &EvalTrace, max_bytes: usize) -> Result<Enco
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
         let candidate = build_sources_only_trace(trace, mid);
-        let bytes = compress_trace_raw(&candidate)?;
-        if bytes.len() <= max_bytes {
+        if let Some(bytes) = compress_if_fits(&candidate, max_bytes)? {
             best = Some(bytes);
             lo = mid + 1;
         } else if mid == 0 {

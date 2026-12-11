@@ -4,7 +4,7 @@ use crate::{
     Authority,
     authz::{
         AccessDenialPage, AccessDenialRecord, ListDenialsQuery, MAX_DENIAL_PAGE_LIMIT,
-        types::AuthzRequest,
+        denial::store::denial_owner_id, types::AuthzRequest,
     },
     http::wire,
 };
@@ -18,6 +18,8 @@ use http_body_util::Full;
 use model::{Error, Result};
 
 const MAX_REQUEST_ID_LEN: usize = 128;
+const DENIAL_CURSOR_PAYLOAD: usize = 2 + MAX_REQUEST_ID_LEN;
+const DENIAL_CURSOR_DOMAIN: &str = "denial-cursor-v1";
 
 impl Authority {
     /// Handle `GET /auth/v1/denials` (`ListAccessDenials`).
@@ -83,12 +85,16 @@ impl Authority {
         let viewer = caller_principal.cloned();
 
         self.run_authz_blocking(move || {
-            let Some(mut record) = store.get_denial(&caller_account, &request_id_owned)? else {
-                return Ok(None);
-            };
-            if let Some(ref principal) = viewer
-                && record.principal_arn != principal.arn()
-            {
+            if authorizer.security_is_stale() {
+                return Err(Error::Unauthorized);
+            }
+            let authorize = |record_owner: Option<&str>| {
+                let Some(principal) = &viewer else {
+                    return Ok(());
+                };
+                if record_owner.is_some() && denial_owner_id(principal).as_deref() == record_owner {
+                    return Ok(());
+                }
                 let resource = Arn::iam_denial(&caller_account, &request_id_owned).to_gamja_arn();
                 let decision = authorizer.authorize(
                     principal,
@@ -97,7 +103,13 @@ impl Authority {
                 if decision != Decision::Allow {
                     return Err(Error::Unauthorized);
                 }
-            }
+                Ok(())
+            };
+            let Some(mut record) =
+                store.get_denial(&caller_account, &request_id_owned, authorize)?
+            else {
+                return Ok(None);
+            };
             record.trace = authorizer.filter_trace_for_viewer(
                 viewer.as_ref(),
                 &record.account,
@@ -125,51 +137,84 @@ impl Authority {
         let authorizer = self.authorizer().clone();
         let viewer = caller_principal.cloned();
 
-        self.run_authz_blocking(move || {
-            if let Some(ref principal) = viewer {
-                let resource = Arn::iam_denial(&caller_account, "*").to_gamja_arn();
-                match query.principal_arn.as_deref() {
-                    Some(target) if target == principal.arn() => {}
-                    Some(_) => {
-                        let decision = authorizer.authorize(
-                            principal,
-                            &AuthzRequest::new(iam::LIST_ACCESS_DENIALS, &resource),
-                        )?;
-                        if decision != Decision::Allow {
-                            return Err(Error::Unauthorized);
-                        }
-                    }
-                    None => {
-                        let caps = authorizer.capabilities(
-                            principal,
-                            &[AuthzRequest::new(iam::LIST_ACCESS_DENIALS, &resource)],
-                        )?;
-                        let allowed = caps.first().is_some_and(|c| c.decision.is_allow());
-                        if !allowed {
-                            query.principal_arn = Some(principal.arn().to_owned());
-                        }
-                    }
+        let owner = viewer
+            .as_ref()
+            .map(|principal| denial_owner_id(principal).ok_or(Error::Unauthorized))
+            .transpose()?;
+        let cursor_subject = owner.clone().unwrap_or_else(|| "local-root".to_owned());
+        let scope = serde_json::to_string(&(
+            &caller_account,
+            &query.principal_arn,
+            &query.action,
+            query.since_ms,
+        ))
+        .map_err(Error::backend)?;
+        query.page = query
+            .page
+            .as_deref()
+            .map(|token| {
+                self.open_position::<DENIAL_CURSOR_PAYLOAD>(
+                    DENIAL_CURSOR_DOMAIN,
+                    &cursor_subject,
+                    &scope,
+                    token,
+                )
+            })
+            .transpose()?;
+        let mut page = self
+            .run_authz_blocking(move || {
+                if authorizer.security_is_stale() {
+                    return Err(Error::Unauthorized);
                 }
-            }
-            let mut page = store.list_denials(&caller_account, &query)?;
-            for record in &mut page.items {
-                let trace = std::mem::replace(
-                    &mut record.trace,
-                    contracts::authz::EvalTrace {
-                        decision: contracts::authz::Decision::Deny(
-                            contracts::authz::DenyReason::new(record.deny_reason),
-                        ),
-                        deciding_stage: contracts::authz::EvalStage::FinalDecision,
-                        sources: Vec::new(),
-                        truncated: record.truncated,
-                    },
-                );
-                record.trace =
-                    authorizer.filter_trace_for_viewer(viewer.as_ref(), &record.account, trace)?;
-            }
-            Ok(page)
-        })
-        .await
+                let required_owner = if let Some(principal) = &viewer {
+                    let resource = Arn::iam_denial(&caller_account, "*").to_gamja_arn();
+                    let caps = authorizer.capabilities(
+                        principal,
+                        &[AuthzRequest::new(iam::LIST_ACCESS_DENIALS, &resource)],
+                    )?;
+                    if caps.first().is_some_and(|cap| cap.decision.is_allow()) {
+                        None
+                    } else {
+                        owner.as_deref()
+                    }
+                } else {
+                    None
+                };
+                let mut page = store.list_denials(&caller_account, &query, required_owner)?;
+                for record in &mut page.items {
+                    let trace = std::mem::replace(
+                        &mut record.trace,
+                        contracts::authz::EvalTrace {
+                            decision: contracts::authz::Decision::Deny(
+                                contracts::authz::DenyReason::new(record.deny_reason),
+                            ),
+                            deciding_stage: contracts::authz::EvalStage::FinalDecision,
+                            sources: Vec::new(),
+                            truncated: record.truncated,
+                        },
+                    );
+                    record.trace = authorizer.filter_trace_for_viewer(
+                        viewer.as_ref(),
+                        &record.account,
+                        trace,
+                    )?;
+                }
+                Ok(page)
+            })
+            .await?;
+        page.next_page = page
+            .next_page
+            .as_deref()
+            .map(|position| {
+                self.seal_position::<DENIAL_CURSOR_PAYLOAD>(
+                    DENIAL_CURSOR_DOMAIN,
+                    &cursor_subject,
+                    &scope,
+                    position,
+                )
+            })
+            .transpose()?;
+        Ok(page)
     }
 }
 

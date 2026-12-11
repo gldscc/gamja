@@ -11,6 +11,7 @@ use model::{
 };
 use parking_lot::{Mutex, RwLock};
 use std::{
+    cell::Cell,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -107,9 +108,11 @@ struct RateWindow {
     count: u32,
 }
 
+type RateCache = ClockCache<String, Cell<RateWindow>>;
+
 /// Bounded-memory, sharded, clock-driven per-principal fixed-window rate limiter.
 struct PrincipalRateLimiter {
-    shards: [CachePadded<Mutex<ClockCache<String, RateWindow>>>; RATE_LIMITER_SHARDS],
+    shards: [CachePadded<Mutex<RateCache>>; RATE_LIMITER_SHARDS],
     max_per_sec: u32,
 }
 
@@ -129,27 +132,27 @@ impl PrincipalRateLimiter {
         }
         let shard_idx = shard_for_str(principal_arn);
         let mut cache = self.shards[shard_idx].lock();
-        if let Some(&window) = cache.get(principal_arn)
-            && window.second == now_secs
-        {
-            if window.count >= self.max_per_sec {
+        if let Some(entry) = cache.get(principal_arn) {
+            let window = entry.get();
+            if window.second == now_secs && window.count >= self.max_per_sec {
                 return false;
             }
-            cache.insert(
-                principal_arn.to_owned(),
-                RateWindow {
-                    second: now_secs,
-                    count: window.count + 1,
+            entry.set(RateWindow {
+                second: now_secs,
+                count: if window.second == now_secs {
+                    window.count + 1
+                } else {
+                    1
                 },
-            );
+            });
             return true;
         }
         cache.insert(
             principal_arn.to_owned(),
-            RateWindow {
+            Cell::new(RateWindow {
                 second: now_secs,
                 count: 1,
-            },
+            }),
         );
         true
     }
@@ -274,33 +277,38 @@ impl DenialWriter {
 
     /// Non-blocking enqueue respecting per-principal rate limit and bounded queue capacity.
     pub fn try_enqueue(&self, record: AccessDenialRecord) -> EnqueueOutcome {
-        let now_secs = self.clock.now_secs();
-        if !self.limiter.allow(&record.principal_arn, now_secs) {
+        let principal_arn = record.principal_arn.clone();
+        self.try_enqueue_with(&principal_arn, || record)
+    }
+
+    fn try_enqueue_with(
+        &self,
+        principal_arn: &str,
+        build: impl FnOnce() -> AccessDenialRecord,
+    ) -> EnqueueOutcome {
+        if !self.limiter.allow(principal_arn, self.clock.now_secs()) {
             self.metrics
                 .rate_limited_total
                 .fetch_add(1, Ordering::Relaxed);
             return EnqueueOutcome::RateLimited;
         }
-        let guard = self.tx.read();
-        let Some(ref tx) = *guard else {
+        let guard = self.tx.try_read();
+        let Some(tx) = guard.as_deref().and_then(Option::as_ref) else {
             self.metrics.dropped_total.fetch_add(1, Ordering::Relaxed);
             return EnqueueOutcome::DroppedClosed;
         };
-        // Increment before sending so the worker can never decrement before the enqueue registers.
-        self.pending.fetch_add(1, Ordering::AcqRel);
-        match tx.try_send(record) {
-            Ok(()) => EnqueueOutcome::Queued,
+        match tx.try_reserve() {
+            Ok(permit) => {
+                let record = build();
+                self.pending.fetch_add(1, Ordering::AcqRel);
+                permit.send(record);
+                EnqueueOutcome::Queued
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
-                if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    self.drained.notify_waiters();
-                }
                 self.metrics.dropped_total.fetch_add(1, Ordering::Relaxed);
                 EnqueueOutcome::DroppedFull
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    self.drained.notify_waiters();
-                }
                 self.metrics.dropped_total.fetch_add(1, Ordering::Relaxed);
                 EnqueueOutcome::DroppedClosed
             }
@@ -330,18 +338,27 @@ impl DenialWriter {
     }
 
     /// Close the submission channel and wait up to `timeout` for the background worker to drain.
-    pub async fn flush_and_shutdown(&self, timeout: Duration) {
-        let sender = self.tx.write().take();
-        drop(sender);
-        let handle = self.worker.lock().await.take();
-        if let Some(handle) = handle {
-            let _ = tokio::time::timeout(timeout, handle).await;
-        }
+    /// A timed-out or canceled wait leaves the handle in place for the next caller.
+    pub async fn flush_and_shutdown(&self, timeout: Duration) -> model::Result<()> {
+        tokio::time::timeout(timeout, async {
+            self.tx.write().take();
+            let mut worker = self.worker.lock().await;
+            if let Some(handle) = worker.as_mut() {
+                let result = handle.await;
+                worker.take();
+                result.map_err(model::Error::backend)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            model::Error::ResourceExhausted("denial writer did not drain before deadline".into())
+        })?
     }
 }
 
 impl DenialRecordSink for DenialWriter {
-    fn record(&self, denial: AccessDenialRecord) {
-        let _ = self.try_enqueue(denial);
+    fn record(&self, principal_arn: &str, build: &mut dyn FnMut() -> AccessDenialRecord) {
+        let _ = self.try_enqueue_with(principal_arn, build);
     }
 }

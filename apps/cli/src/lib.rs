@@ -21,6 +21,7 @@ mod completions;
 mod context;
 mod diag;
 mod http_client;
+mod iam;
 mod kvstore;
 mod lifecycle_cmd;
 mod mount_cmd;
@@ -173,6 +174,7 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
         },
         CommandDispatch::Local(LocalCommand::Vault) => vault_cmd::run(rest, format),
         CommandDispatch::Local(LocalCommand::Kvstore) => kvstore::run(rest, format),
+        CommandDispatch::Local(LocalCommand::Iam) => iam::run(rest, format),
         CommandDispatch::Remote(remote_cmd) => {
             remote::run_command(remote_cmd, rest, global.context.as_deref(), format)
         }

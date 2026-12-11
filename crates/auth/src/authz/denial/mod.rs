@@ -45,7 +45,7 @@ pub type DenialEventSink = Arc<dyn Fn(CloudEvent) + Send + Sync>;
 
 /// Infallible non-blocking sink receiving structured [`AccessDenialRecord`] entries from `Authorizer`.
 pub trait DenialRecordSink: Send + Sync {
-    fn record(&self, denial: AccessDenialRecord);
+    fn record(&self, principal_arn: &str, build: &mut dyn FnMut() -> AccessDenialRecord);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -157,8 +157,9 @@ impl DenialEmitter {
     ) {
         self.emit(principal, req.action, req.resource, reason);
         if let Some(ref record_sink) = self.record_sink {
-            let record = AccessDenialRecord::from_deny(principal, req, reason, at_ms);
-            record_sink.record(record);
+            record_sink.record(principal.arn(), &mut || {
+                AccessDenialRecord::from_deny(principal, req, reason, at_ms)
+            });
         }
     }
 

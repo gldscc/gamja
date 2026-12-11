@@ -285,8 +285,7 @@ impl Authority {
             let _state = self.state_slots.acquire_many(STATE_SLOTS).await;
             let _jwt = self.jwt_slots.acquire_many(JWT_SLOTS).await;
             let _argon = self.argon.acquire_many(ARGON_SLOTS).await;
-            self.denials.writer.flush_and_shutdown(timeout).await;
-            Ok::<(), Error>(())
+            self.denials.writer.flush_and_shutdown(timeout).await
         })
         .await
         .map_err(|_| {

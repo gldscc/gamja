@@ -8,9 +8,11 @@ use crate::{
     server::{ResponseBody, ServerState, dispatch::RpcRequest, rbac, reply_error, work},
 };
 use contracts::table::{
-    MAX_PLATFORM_WIRE_FRAME_BYTES, TableRpcRequest, TableRpcResponse, TableWireVersion,
-    decode_ensure_platform_tables_request, decode_platform_rpc_request,
-    encode_ensure_platform_tables_reply, encode_platform_rpc_response_versioned,
+    MAX_PLATFORM_WIRE_FRAME_BYTES, PlatformService, ReturnValues, TableRpcRequest,
+    TableRpcResponse, TableWireVersion, decode_ensure_platform_tables_request,
+    decode_platform_rpc_request, encode_ensure_platform_tables_reply,
+    encode_platform_rpc_response_versioned,
+    platform_specs::{AUTH_DENIALS_TABLE, auth_denials_insert_condition, auth_denials_spec},
 };
 use hyper::Response;
 use model::{Error, Result, io::Class};
@@ -108,6 +110,9 @@ fn dispatch_platform_ensure(
     let req = decode_ensure_platform_tables_request(bytes)?;
     req.validate()?;
     for spec in &req.tables {
+        if role == Some(PeerRole::GatewayS3) && *spec == auth_denials_spec() {
+            continue;
+        }
         if let Some(peer_role) = role {
             rbac::authorize_platform_table_peer(peer_role, spec.service, &spec.name, true)?;
         }
@@ -115,6 +120,18 @@ fn dispatch_platform_ensure(
     let ensure = require_platform_ensure(services)?;
     let reply = model::io::with_class(Class::Control, || ensure.ensure_platform_tables(&req))?;
     encode_ensure_platform_tables_reply(&reply)
+}
+
+// The pooled client needs schema and directory metadata to route the insert to its shard.
+fn permits_denial_ingestion(req: &TableRpcRequest) -> bool {
+    match req {
+        TableRpcRequest::GetTableSchema(_) | TableRpcRequest::GetDirectory(_) => true,
+        TableRpcRequest::PutItem(put) => {
+            put.return_values == ReturnValues::None
+                && put.condition.as_ref() == Some(&auth_denials_insert_condition())
+        }
+        _ => false,
+    }
 }
 
 fn authorize_platform_request(
@@ -149,8 +166,79 @@ fn authorize_platform_request(
             return Err(Error::Unauthorized);
         };
         if let Some(peer_role) = role {
+            if service == PlatformService::Auth && schema.name == AUTH_DENIALS_TABLE {
+                match peer_role {
+                    PeerRole::GatewayS3 if permits_denial_ingestion(req) => continue,
+                    PeerRole::Agent
+                    | PeerRole::Controller
+                    | PeerRole::Console
+                    | PeerRole::IdVault => {}
+                    _ => return Err(Error::Unauthorized),
+                }
+            }
             rbac::authorize_platform_table_peer(peer_role, service, &schema.name, is_write)?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{
+        table::{
+            EnsurePlatformTablesRequest, GetItemReq, KeyScalar, PlatformTableEnsurePort,
+            PutItemReq, TableKey,
+        },
+        test_support::MemTable,
+    };
+
+    #[test]
+    fn s3_denial_grant_permits_only_insert_and_routing_metadata() -> Result<()> {
+        let tables = Arc::new(MemTable::new());
+        let ensured = tables.ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: vec![auth_denials_spec()],
+        })?;
+        let table_id = ensured.tables[0].table_id;
+        let mut services = TableServices::new(tables.clone());
+        services.directory = Some(tables);
+        let authorize =
+            |req| authorize_platform_request(&services, Some(PeerRole::GatewayS3), &req);
+        let mut insert = PutItemReq {
+            table_id,
+            item: Default::default(),
+            condition: Some(auth_denials_insert_condition()),
+            return_values: ReturnValues::None,
+        };
+        authorize(TableRpcRequest::GetTableSchema(table_id))?;
+        authorize(TableRpcRequest::GetDirectory(table_id))?;
+        authorize(TableRpcRequest::PutItem(insert.clone()))?;
+        insert.return_values = ReturnValues::AllOld;
+        assert!(matches!(
+            authorize(TableRpcRequest::PutItem(insert.clone())),
+            Err(Error::Unauthorized)
+        ));
+        insert.return_values = ReturnValues::None;
+        insert.condition = None;
+        assert!(matches!(
+            authorize(TableRpcRequest::PutItem(insert)),
+            Err(Error::Unauthorized)
+        ));
+        let get = TableRpcRequest::GetItem(GetItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String("root".into()),
+                sk: Some(KeyScalar::String("request".into())),
+            },
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+            consistent_read: false,
+        });
+        assert!(matches!(
+            authorize_platform_request(&services, Some(PeerRole::GatewayS3), &get),
+            Err(Error::Unauthorized)
+        ));
+        authorize_platform_request(&services, Some(PeerRole::Console), &get)?;
+        Ok(())
+    }
 }

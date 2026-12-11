@@ -6,7 +6,10 @@ use super::{
     AuthzStore, DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC, DENIAL_QUEUE_CAPACITY, DenialEmitter,
     DenialStoragePort, DenialWriter, EnqueueOutcome, ListDenialsQuery, MAX_DENIAL_TRACE_BYTES,
     UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput,
-    denial::codec::{compress_trace_raw, decode_trace, encode_trace},
+    denial::{
+        codec::{compress_trace_raw, decode_trace, encode_trace},
+        store::denial_owner_id,
+    },
     types::AuthzRequest,
 };
 use crate::{
@@ -25,7 +28,8 @@ use contracts::{
     },
     iam_actions::{iam, s3},
     table::{
-        AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, TableKey,
+        AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
+        TableKey,
         platform_specs::{AUTH_DENIALS_TTL_ATTR, auth_denials_spec},
     },
     test_support::MemTable,
@@ -76,6 +80,24 @@ fn mem_tables() -> PlatformTableClient {
 }
 
 fn role_principal(ns: &str, role: &str, session: &str) -> Principal {
+    test_principal(
+        ns,
+        role,
+        session,
+        session,
+        "https://idp.test",
+        AuthMethod::OidcCookie,
+    )
+}
+
+fn test_principal(
+    ns: &str,
+    role: &str,
+    session: &str,
+    subject: &str,
+    issuer: &str,
+    method: AuthMethod,
+) -> Principal {
     Principal::authenticated(AuthenticatedPrincipalSpec {
         kind: PrincipalKind::RoleSession,
         arn: format!("arn:gamja:sts::{ns}:assumed-role/{role}/{session}"),
@@ -84,13 +106,13 @@ fn role_principal(ns: &str, role: &str, session: &str) -> Principal {
         role_name: Some(role.to_owned()),
         role_session_name: Some(session.to_owned()),
         source_identity: None,
-        issuer: Some("https://idp.test".into()),
-        sub: Some(session.to_owned()),
+        issuer: Some(issuer.to_owned()),
+        sub: Some(subject.to_owned()),
         aud: Vec::new(),
         tags: BTreeMap::new(),
         transitive_tag_keys: Vec::new(),
         claims: BTreeMap::new(),
-        auth_method: AuthMethod::OidcCookie,
+        auth_method: method,
         expires_at: None,
         revocation_epoch: None,
         scim_active: true,
@@ -107,7 +129,7 @@ fn trust_all_policy() -> String {
         "Statement": [{
             "Effect": "Allow",
             "Principal": { "Federated": "https://idp.test" },
-            "Action": "sts:AssumeRole"
+            "Action": ["sts:AssumeRole", "sts:AssumeRoleWithWebIdentity"]
         }]
     })
     .to_string()
@@ -120,6 +142,7 @@ fn sample_denial(account: &str, principal_arn: &str, at_ms: u64) -> AccessDenial
         request_id: req_id,
         at_ms,
         principal_arn: principal_arn.to_owned(),
+        owner_id: None,
         action: s3::GET_OBJECT.to_owned(),
         resource: "arn:gamja:s3:::corp-bucket/secret.txt".to_owned(),
         service: "s3".to_owned(),
@@ -272,6 +295,80 @@ fn trace_cap_exact_64kib_and_64kib_plus_1_sets_truncated() -> Result<()> {
 
     let oversized = vec![0u8; MAX_DENIAL_TRACE_BYTES + 1];
     assert!(decode_trace(&oversized).is_err());
+    Ok(())
+}
+
+#[test]
+fn compressible_trace_over_decoded_cap_round_trips_after_pruning() -> Result<()> {
+    let mut trace = sample_denial("acme", "example", 0).trace;
+    let mut statement = trace.sources[0].statements[0].clone();
+    statement.effect = Effect::Allow;
+    statement.outcome = StageOutcome::NotMatched;
+    statement.sid = Some("x".repeat(2048));
+    trace.sources[0]
+        .statements
+        .extend(std::iter::repeat_n(statement, 1100));
+    let raw = compress_trace_raw(&trace)?;
+    assert!(raw.len() < MAX_DENIAL_TRACE_BYTES);
+    assert!(decode_trace(&raw).is_err());
+
+    let encoded = encode_trace(&trace)?;
+    let decoded = decode_trace(&encoded.bytes)?;
+    assert!(encoded.truncated && decoded.truncated);
+    assert_eq!(
+        decoded.sources[0].statements[0].sid.as_deref(),
+        Some("DecidingExplicitDeny")
+    );
+    assert!(decoded.sources[0].statements.len() < trace.sources[0].statements.len());
+    Ok(())
+}
+
+#[tokio::test]
+async fn timed_out_drain_keeps_the_worker_for_a_second_call() -> Result<()> {
+    struct BlockingStorage {
+        entered: tokio::sync::Notify,
+        release: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl DenialStoragePort for BlockingStorage {
+        fn put_denial(&self, _: &AccessDenialRecord) -> Result<()> {
+            self.entered.notify_one();
+            self.release
+                .lock()
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(Error::backend)
+        }
+    }
+
+    let (release, recv) = std::sync::mpsc::channel();
+    let storage = Arc::new(BlockingStorage {
+        entered: tokio::sync::Notify::new(),
+        release: parking_lot::Mutex::new(recv),
+    });
+    let writer = DenialWriter::spawn(storage.clone());
+    assert_eq!(
+        writer.try_enqueue(sample_denial("acme", "example", 0)),
+        EnqueueOutcome::Queued
+    );
+    tokio::time::timeout(Duration::from_secs(2), storage.entered.notified())
+        .await
+        .map_err(Error::backend)?;
+    assert!(matches!(
+        writer.flush_and_shutdown(Duration::from_millis(5)).await,
+        Err(Error::ResourceExhausted(_))
+    ));
+    assert_eq!(writer.pending_count(), 1);
+    let second = writer.flush_and_shutdown(Duration::from_secs(2));
+    tokio::pin!(second);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(5), &mut second)
+            .await
+            .is_err()
+    );
+    release.send(()).map_err(Error::backend)?;
+    second.await?;
+    assert_eq!(writer.metrics().written_total(), 1);
+    assert_eq!(writer.pending_count(), 0);
     Ok(())
 }
 
@@ -478,7 +575,7 @@ async fn decision_unchanged_when_sink_fails() -> Result<()> {
     assert!(writer.wait_drained(Duration::from_secs(5)).await);
     assert_eq!(writer.metrics().write_errors_total(), 1);
     assert_eq!(writer.metrics().written_total(), 0);
-    writer.flush_and_shutdown(Duration::from_secs(5)).await;
+    writer.flush_and_shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }
 
@@ -519,10 +616,14 @@ fn ttl_is_set_to_7_days_and_records_expire_after_ttl() -> Result<()> {
 
     // One second before TTL expiry: record is still returned.
     clock.set_ms((expected_ttl - 1) * 1_000);
-    assert!(store.get_denial("acme", &record.request_id)?.is_some());
+    assert!(
+        store
+            .get_denial("acme", &record.request_id, |_| Ok(()))?
+            .is_some()
+    );
     assert_eq!(
         store
-            .list_denials("acme", &ListDenialsQuery::default())?
+            .list_denials("acme", &ListDenialsQuery::default(), None)?
             .items
             .len(),
         1
@@ -530,10 +631,14 @@ fn ttl_is_set_to_7_days_and_records_expire_after_ttl() -> Result<()> {
 
     // At TTL boundary: record has expired and is no longer returned.
     clock.set_ms(expected_ttl * 1_000);
-    assert!(store.get_denial("acme", &record.request_id)?.is_none());
     assert!(
         store
-            .list_denials("acme", &ListDenialsQuery::default())?
+            .get_denial("acme", &record.request_id, |_| Ok(()))?
+            .is_none()
+    );
+    assert!(
+        store
+            .list_denials("acme", &ListDenialsQuery::default(), None)?
             .items
             .is_empty()
     );
@@ -552,7 +657,7 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
     cfg.ports.authz_denial_sink = Some(Arc::new(move |ev| {
         events_sink.lock().push(ev);
     }));
-    let auth = Authority::new(tables, cfg).await?;
+    let auth = Authority::new(tables.clone(), cfg).await?;
     let store = auth.authz_store();
     let root = ActorAuthority::root();
 
@@ -723,8 +828,33 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
     }
     auth.sync_authz_epoch()?;
 
-    // Simulate denied S3 GetObject for alice with explicit request_id and source_ip.
-    let alice_principal = role_principal("acme", "alice", "alice-subj");
+    let role_arn = Arn::iam_role("acme", "alice").to_gamja_arn();
+    let issued = auth
+        .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+            identity: Identity {
+                provider: IdentityProvider::Oidc,
+                issuer: "https://idp.test".into(),
+                subject: "alice-subj".into(),
+                ..Identity::default()
+            },
+            token_exp: model::time::now_secs() + 3600,
+            email_verified: None,
+            role_arn: &role_arn,
+            session_name: "sigv4-session-name",
+            duration_seconds: None,
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
+        })
+        .await?;
+    let signing = auth
+        .signing_session(&issued.credentials.access_key_id)
+        .await?
+        .expect("issued key must resolve");
+    let alice_principal = signing
+        .authz_principal()
+        .expect("issued key must represent Alice");
     let req_id = RequestId::try_new().unwrap();
     let mut s3_req = AuthzRequest::new(
         s3::GET_OBJECT,
@@ -732,7 +862,7 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
     )
     .with_request_id(req_id);
     s3_req.source_ip = Some(IpAddr::V4(Ipv4Addr::new(10, 99, 1, 7)));
-    let decision = auth.authorizer().authorize(&alice_principal, &s3_req)?;
+    let decision = auth.authorizer().authorize(alice_principal, &s3_req)?;
     assert_eq!(decision.deny_kind(), Some(DenyKind::ExplicitDeny));
     // Gateways discard DenyReason content and only inspect `is_allow()`.
     assert!(!decision.is_allow());
@@ -832,6 +962,44 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
     let list: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
 
+    // A console session for the same subject may read an STS denial even when its display ARN differs.
+    let console_alice = role_principal("acme", "alice", "alice-subj");
+    let filtered = auth
+        .list_access_denials(
+            Some(&console_alice),
+            ListDenialsQuery {
+                principal_arn: Some(alice_principal.arn().to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(filtered.items[0].request_id, req_id.to_string());
+    assert_ne!(console_alice.arn(), alice_principal.arn());
+    let collision = test_principal(
+        "acme",
+        "alice",
+        "sigv4-session-name",
+        "alice-subj",
+        "https://other-idp.test",
+        AuthMethod::OidcCookie,
+    );
+    assert_eq!(collision.arn(), alice_principal.arn());
+    assert!(matches!(
+        auth.get_access_denial(Some(&collision), &req_id.to_string())
+            .await,
+        Err(Error::Unauthorized)
+    ));
+    let listing = auth
+        .list_access_denials(
+            Some(&collision),
+            ListDenialsQuery {
+                principal_arn: Some(alice_principal.arn().to_owned()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(listing.items.is_empty());
+
     // 2. Cross-principal read denied without iam:GetAccessDenial / iam:ListAccessDenials.
     let (status, _) = http_get(
         "acme",
@@ -841,7 +1009,7 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
     )
     .await?;
     assert_eq!(status, 401);
-    let (status, _) = http_get(
+    let (status, body) = http_get(
         "acme",
         "bob",
         "bob-subj",
@@ -851,7 +1019,9 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
         ),
     )
     .await?;
-    assert_eq!(status, 401);
+    assert_eq!(status, 200);
+    let filtered: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(filtered["items"], json!([]));
     let (status, body) = http_get("acme", "bob", "bob-subj", "/auth/v1/denials".into()).await?;
     assert_eq!(status, 200);
     let bob_list: Value = serde_json::from_slice(&body).unwrap();
@@ -973,7 +1143,209 @@ async fn denied_s3_get_object_self_read_cross_principal_trace_filter_and_cross_a
     assert_eq!(ids2.len(), 2);
     assert!(ids1.iter().all(|id| !ids2.contains(id)));
 
+    // A self-read page can exhaust its scan budget without finding a visible record.
+    // Populate a recent range with another issuer that shares the display ARN.
+    for i in 0..20 {
+        let mut record = sample_denial("acme", console_alice.arn(), model::time::now_ms());
+        record.owner_id = denial_owner_id(&collision);
+        record.request_id = format!("Z-foreign-{i:02}");
+
+        auth.denial_store().put_denial(&record)?;
+    }
+    // A corrupt trace in another owner's row must not poison a self-read page.
+    let table_id = tables.ensure_table(&auth_denials_spec())?;
+    let mut corrupt = tables
+        .tables()
+        .get_item(&GetItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String("acme".into()),
+                sk: Some(KeyScalar::String("Z-foreign-19".into())),
+            },
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+        })?
+        .item
+        .expect("foreign record");
+    corrupt.insert("trace".into(), AttributeValue::B(vec![0]));
+    tables.tables().put_item(&PutItemReq {
+        table_id,
+        item: corrupt,
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+
+    let first = auth
+        .list_access_denials(
+            Some(&console_alice),
+            ListDenialsQuery {
+                limit: Some(1),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(first.items.is_empty());
+    let cursor = first
+        .next_page
+        .expect("bounded scan must return a continuation");
+    assert!(cursor.starts_with("c1."));
+    assert!(!cursor.contains("Z-foreign"));
+    let query = ListDenialsQuery {
+        limit: Some(1),
+        page: Some(cursor),
+        ..Default::default()
+    };
+    assert!(matches!(
+        auth.list_access_denials(Some(&collision), query.clone())
+            .await,
+        Err(Error::InvalidArgument(_))
+    ));
+    let next = auth
+        .list_access_denials(Some(&console_alice), query)
+        .await?;
+
+    assert_eq!(next.items[0].request_id, req_id.to_string());
+    auth.last_security_sync_ms.store(0, Ordering::Release);
+    assert!(matches!(
+        auth.get_access_denial(Some(&console_alice), &req_id.to_string())
+            .await,
+        Err(Error::Unauthorized)
+    ));
+
     auth.quiesce(Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run in release mode on an unloaded host to measure the 5% p99 budget"]
+async fn denial_persistence_p99_budget() -> Result<()> {
+    use std::{hint::black_box, time::Instant};
+
+    const BURST: usize = 64;
+    const SAMPLES: usize = 48;
+    let clock = MockClock::new(model::time::now_ms());
+    let tables = mem_tables();
+    let store = Arc::new(AuthzStore::new(tables.clone(), AuthzQuotas::default())?);
+    let root = ActorAuthority::root();
+    store.upsert_namespace(
+        &root,
+        UpsertNamespaceInput {
+            namespace: "acme".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    let mut statements = (0..48)
+        .map(|i| {
+            json!({
+                "Sid": format!("AllowPrefix{i}"),
+                "Effect": "Allow", "Action": s3::GET_OBJECT,
+                "Resource": format!("arn:gamja:s3:::corp-bucket/public-{i}/*"),
+            })
+        })
+        .collect::<Vec<_>>();
+    statements.push(json!({
+        "Sid": "DenyPrivate",
+        "Effect": "Deny", "Action": s3::GET_OBJECT, "Resource": "arn:gamja:s3:::corp-bucket/private/*",
+    }));
+    store.upsert_role(
+        &root,
+        UpsertRoleInput {
+            namespace: "acme".into(),
+            name: "bench".into(),
+            description: None,
+            trust_policy_json: trust_all_policy(),
+            attached_policies: Vec::new(),
+            inline_policy_json: Some(
+                json!({"Version": "2012-10-17", "Statement": statements}).to_string(),
+            ),
+            permission_boundary: None,
+            max_session_secs: 3600,
+            allow_console_admin: false,
+            enabled: true,
+        },
+    )?;
+
+    let build_authorizer = |sink: Option<Arc<DenialWriter>>| {
+        let mut emitter = DenialEmitter::with_clock(Duration::from_secs(60), None, clock.clone());
+        if let Some(writer) = sink {
+            emitter = emitter.with_record_sink(writer);
+        }
+        let authorizer = Authorizer::new(
+            store.clone(),
+            Arc::new(QuarantineSet::new()),
+            Arc::new(emitter),
+            120_000,
+            4 * 1024 * 1024,
+        )
+        .with_clock(clock.clone());
+        authorizer.record_security_sync();
+        authorizer
+    };
+    let writer = Arc::new(DenialWriter::spawn_with_config(
+        Arc::new(AccessDenialStore::with_clock(tables, clock.clone())),
+        BURST,
+        u32::MAX,
+        clock.clone(),
+    ));
+    let (saturated, _held_receiver) = DenialWriter::new_unpolled(1, u32::MAX, clock.clone());
+    let saturated = Arc::new(saturated);
+    let baseline = build_authorizer(None);
+    let persistence = build_authorizer(Some(writer.clone()));
+    let full_queue = build_authorizer(Some(saturated.clone()));
+    let principal = role_principal("acme", "bench", "session");
+    let evaluate = |authorizer: &Authorizer, samples: &mut Vec<Duration>| -> Result<()> {
+        for _ in 0..BURST {
+            // Mint the request ID outside the timed section, as the edge/S3 listener does.
+            let id = RequestId::try_new().map_err(Error::backend)?;
+            let req =
+                AuthzRequest::new(s3::GET_OBJECT, "arn:gamja:s3:::corp-bucket/private/report")
+                    .with_request_id(id);
+            let start = Instant::now();
+            let decision = black_box(authorizer.authorize(&principal, &req)?);
+            samples.push(start.elapsed());
+            assert_eq!(decision.deny_kind(), Some(DenyKind::ExplicitDeny));
+        }
+        Ok(())
+    };
+
+    let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+    let authorizers = [&baseline, &persistence, &full_queue];
+    for i in 0..(SAMPLES + 4) {
+        for slot in [i % 3, (i + 1) % 3, (i + 2) % 3] {
+            evaluate(authorizers[slot], &mut samples[slot])?;
+            if slot == 1 {
+                assert!(writer.wait_drained(Duration::from_secs(5)).await);
+            }
+        }
+        if i < 4 {
+            for times in &mut samples {
+                times.clear();
+            }
+        }
+    }
+    writer.flush_and_shutdown(Duration::from_secs(5)).await?;
+    assert_eq!(
+        writer.metrics().written_total(),
+        ((SAMPLES + 4) * BURST) as u64
+    );
+    assert_eq!(
+        saturated.metrics().dropped_total(),
+        ((SAMPLES + 4) * BURST - 1) as u64
+    );
+
+    let p99 = samples.each_mut().map(|times| {
+        times.sort_unstable();
+        times[(times.len() * 99).div_ceil(100) - 1]
+    });
+    eprintln!(
+        "deny p99 baseline={:?}, persistence={:?}, full queue={:?}",
+        p99[0], p99[1], p99[2]
+    );
+    let budget = p99[0].as_nanos() * 105 / 100;
+    assert!(p99[1..].iter().all(|latency| latency.as_nanos() <= budget));
     Ok(())
 }
 

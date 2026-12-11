@@ -122,6 +122,15 @@ pub fn auth_sessions_spec() -> EnsurePlatformTableSpec {
     )
 }
 
+/// Denial ingestion may insert a request once. Every gateway shares this wire condition.
+pub fn auth_denials_insert_condition() -> super::ConditionExpr {
+    super::ConditionExpr {
+        expression: "attribute_not_exists(request_id)".to_owned(),
+        expr_attr_names: Default::default(),
+        expr_attr_values: Default::default(),
+    }
+}
+
 /// Canonical access-denial audit table (`_gamja.auth.denials`), keyed by `(account, request_id)`
 /// with a 7-day native TTL attribute (`ttl`).
 pub fn auth_denials_spec() -> EnsurePlatformTableSpec {

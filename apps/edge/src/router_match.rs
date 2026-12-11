@@ -190,7 +190,8 @@ pub(super) fn is_admin_console_path(path: &str) -> bool {
     if path.starts_with("/console/") {
         return true;
     }
-    path_is_or_under(path, "/auth/v1/authz")
+    path_is_or_under(path, "/auth/v1/denials")
+        || path_is_or_under(path, "/auth/v1/authz")
         || path_is_or_under(path, "/auth/scim")
         || path_is_or_under(path, "/scim")
         || path == "/auth/admin/disable"
@@ -214,6 +215,7 @@ pub(super) fn is_user_console_path(path: &str) -> bool {
 /// revocation, and the session capability probe.
 pub(super) fn is_user_auth_front_door_path(path: &str) -> bool {
     is_shared_auth_session_path(path)
+        || path_is_or_under(path, "/auth/v1/denials")
         || path.starts_with("/auth/v1/static-keys")
         || path == "/auth/dav/credentials"
         || path == "/auth/revoke"

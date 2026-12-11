@@ -31,6 +31,7 @@ const ATTR_ACCOUNT: &str = "account";
 const ATTR_REQUEST_ID: &str = "request_id";
 const ATTR_AT_MS: &str = "at_ms";
 const ATTR_PRINCIPAL_ARN: &str = "principal_arn";
+const ATTR_OWNER_ID: &str = "owner_id";
 const ATTR_ACTION: &str = "action";
 const ATTR_RESOURCE: &str = "resource";
 const ATTR_SERVICE: &str = "service";
@@ -47,6 +48,8 @@ pub struct AccessDenialRecord {
     pub request_id: String,
     pub at_ms: u64,
     pub principal_arn: String,
+    #[serde(skip)]
+    pub(crate) owner_id: Option<String>,
     pub action: String,
     pub resource: String,
     pub service: String,
@@ -97,6 +100,7 @@ impl AccessDenialRecord {
             request_id,
             at_ms,
             principal_arn: principal.arn().to_owned(),
+            owner_id: denial_owner_id(principal),
             action: req.action.to_owned(),
             resource: req.resource.to_owned(),
             service,
@@ -107,6 +111,26 @@ impl AccessDenialRecord {
             ttl: Self::ttl_for_at_ms(at_ms),
         }
     }
+}
+
+/// Use authenticated issuer and subject across session and credential types. Keys without
+/// a federated identity only match the exact credential, and anonymous denials have no owner.
+pub(crate) fn denial_owner_id(principal: &Principal) -> Option<String> {
+    if !principal.is_authenticated() {
+        return None;
+    }
+    let identity = match (principal.issuer(), principal.sub()) {
+        (Some(issuer), Some(sub)) => ("subject", issuer, sub),
+        _ => ("access_key", "", principal.access_key_id()?),
+    };
+    // Length framing keeps distinct issuer/subject tuples distinct even with delimiters in claims.
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(b"gamja-denial-owner-v1\0");
+    digest.update(identity.0.as_bytes());
+    digest.update(&(identity.1.len() as u64).to_be_bytes());
+    digest.update(identity.1.as_bytes());
+    digest.update(identity.2.as_bytes());
+    Some(model::hex::encode(digest.finish().as_ref()))
 }
 
 /// Filter and pagination parameters for `ListAccessDenials`.
@@ -173,6 +197,12 @@ impl AccessDenialStore {
             ATTR_PRINCIPAL_ARN.to_owned(),
             AttributeValue::S(record.principal_arn.clone()),
         );
+        if let Some(owner_id) = &record.owner_id {
+            attrs.insert(
+                ATTR_OWNER_ID.to_owned(),
+                AttributeValue::S(owner_id.clone()),
+            );
+        }
         attrs.insert(
             ATTR_ACTION.to_owned(),
             AttributeValue::S(record.action.clone()),
@@ -207,17 +237,18 @@ impl AccessDenialStore {
         self.tables.tables().put_item(&PutItemReq {
             table_id,
             item: attrs,
-            condition: None,
+            condition: Some(contracts::table::platform_specs::auth_denials_insert_condition()),
             return_values: ReturnValues::None,
         })?;
         Ok(())
     }
 
     /// Fetch a non-expired access denial by `(account, request_id)`.
-    pub fn get_denial(
+    pub(crate) fn get_denial(
         &self,
         account: &str,
         request_id: &str,
+        authorize: impl FnOnce(Option<&str>) -> Result<()>,
     ) -> Result<Option<AccessDenialRecord>> {
         let Some(table_id) = self.tables.ensure_or_resolve(&auth_denials_spec())? else {
             return Ok(None);
@@ -235,18 +266,19 @@ impl AccessDenialStore {
         let Some(item) = resp.item else {
             return Ok(None);
         };
-        let record = decode_item(&item)?;
-        if is_expired(&record, self.clock.now_secs()) {
+        if req_u64(&item, ATTR_TTL)? <= self.clock.now_secs() {
             return Ok(None);
         }
-        Ok(Some(record))
+        authorize(owner_id(&item))?;
+        decode_item(&item).map(Some)
     }
 
     /// List non-expired access denials for `account`, newest `request_id` first, with bounded scan work.
-    pub fn list_denials(
+    pub(crate) fn list_denials(
         &self,
         account: &str,
         query: &ListDenialsQuery,
+        required_owner: Option<&str>,
     ) -> Result<AccessDenialPage> {
         if let Some(ref cursor) = query.page
             && (cursor.is_empty() || cursor.len() > 128 || cursor.chars().any(char::is_control))
@@ -294,10 +326,13 @@ impl AccessDenialStore {
             let batch_len = resp.items.len();
             let mut stopped_early = false;
             for (idx, item) in resp.items.into_iter().enumerate() {
-                let record = decode_item(&item)?;
-                if is_expired(&record, now_secs) || !matches_query(&record, query) {
+                if required_owner.is_some_and(|id| owner_id(&item) != Some(id))
+                    || req_u64(&item, ATTR_TTL)? <= now_secs
+                    || !matches_query(&item, query)?
+                {
                     continue;
                 }
+                let record = decode_item(&item)?;
                 let cursor_id = record.request_id.clone();
                 items.push(record);
                 if items.len() >= limit {
@@ -337,38 +372,41 @@ impl DenialStoragePort for AccessDenialStore {
     }
 }
 
-fn is_expired(record: &AccessDenialRecord, now_secs: u64) -> bool {
-    record.ttl <= now_secs
+fn owner_id(item: &Item) -> Option<&str> {
+    match item.get(ATTR_OWNER_ID) {
+        Some(AttributeValue::S(id)) => Some(id),
+        _ => None,
+    }
 }
 
-fn matches_query(record: &AccessDenialRecord, query: &ListDenialsQuery) -> bool {
+fn matches_query(item: &Item, query: &ListDenialsQuery) -> Result<bool> {
     if let Some(ref principal_arn) = query.principal_arn
-        && record.principal_arn != *principal_arn
+        && req_str(item, ATTR_PRINCIPAL_ARN)? != principal_arn.as_str()
     {
-        return false;
+        return Ok(false);
     }
     if let Some(ref action) = query.action
-        && !record.action.eq_ignore_ascii_case(action)
+        && !req_str(item, ATTR_ACTION)?.eq_ignore_ascii_case(action)
     {
-        return false;
+        return Ok(false);
     }
     if let Some(since_ms) = query.since_ms
-        && record.at_ms < since_ms
+        && req_u64(item, ATTR_AT_MS)? < since_ms
     {
-        return false;
+        return Ok(false);
     }
-    true
+    Ok(true)
 }
 
 fn decode_item(item: &Item) -> Result<AccessDenialRecord> {
-    let account = req_str(item, ATTR_ACCOUNT)?;
-    let request_id = req_str(item, ATTR_REQUEST_ID)?;
+    let account = req_str(item, ATTR_ACCOUNT)?.to_owned();
+    let request_id = req_str(item, ATTR_REQUEST_ID)?.to_owned();
     let at_ms = req_u64(item, ATTR_AT_MS)?;
-    let principal_arn = req_str(item, ATTR_PRINCIPAL_ARN)?;
-    let action = req_str(item, ATTR_ACTION)?;
-    let resource = req_str(item, ATTR_RESOURCE)?;
-    let service = req_str(item, ATTR_SERVICE)?;
-    let deny_reason = parse_deny_kind(&req_str(item, ATTR_DENY_REASON)?)?;
+    let principal_arn = req_str(item, ATTR_PRINCIPAL_ARN)?.to_owned();
+    let action = req_str(item, ATTR_ACTION)?.to_owned();
+    let resource = req_str(item, ATTR_RESOURCE)?.to_owned();
+    let service = req_str(item, ATTR_SERVICE)?.to_owned();
+    let deny_reason = parse_deny_kind(req_str(item, ATTR_DENY_REASON)?)?;
     let trace_bytes = match item.get(ATTR_TRACE) {
         Some(AttributeValue::B(bytes)) => bytes.as_slice(),
         _ => {
@@ -404,6 +442,7 @@ fn decode_item(item: &Item) -> Result<AccessDenialRecord> {
         request_id,
         at_ms,
         principal_arn,
+        owner_id: owner_id(item).map(str::to_owned),
         action,
         resource,
         service,
@@ -415,9 +454,9 @@ fn decode_item(item: &Item) -> Result<AccessDenialRecord> {
     })
 }
 
-fn req_str(item: &Item, attr: &str) -> Result<String> {
+fn req_str<'a>(item: &'a Item, attr: &str) -> Result<&'a str> {
     match item.get(attr) {
-        Some(AttributeValue::S(s)) => Ok(s.clone()),
+        Some(AttributeValue::S(s)) => Ok(s),
         _ => Err(Error::Corruption(
             format!("missing or invalid string attribute '{attr}' in denial item").into(),
         )),
