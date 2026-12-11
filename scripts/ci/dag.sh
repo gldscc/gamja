@@ -108,6 +108,7 @@ check_forbidden gamja-gw-table    all    pool replication volume kv filesystem e
 check_forbidden gamja-gw-sqs      all    pool replication volume kv filesystem erasure table rdb vector s3 nfs registry webdav dashboard tonic hooks autopilot id-vault
 check_forbidden gamja-gw-function   all    pool replication volume kv metadata branch filesystem objects erasure table rdb vector s3 nfs registry webdav dashboard tonic hooks autopilot id-vault
 check_forbidden gamja-gw-rdb      normal pool replication volume kv filesystem objects erasure table rdb vector s3 nfs registry webdav sqs dashboard tonic hooks autopilot id-vault gamja-agent
+check_forbidden gamja-gw-kvstore  normal pool replication volume kv filesystem objects erasure table rdb vector s3 nfs registry webdav sqs dashboard tonic hooks autopilot id-vault gamja-agent
 check_forbidden gamja-console     all    pool replication volume kv filesystem erasure table rdb vector nfs webdav objects metadata tonic autopilot id-vault
 check_forbidden_feature gamja-console user  placement
 check_forbidden_feature gamja-console admin s3

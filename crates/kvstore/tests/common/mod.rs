@@ -48,6 +48,7 @@ impl Clock for MockClock {
 }
 
 type WriteHook = Box<dyn FnOnce() + Send>;
+type QueryObserver = Box<dyn FnMut(usize, &QueryReq) + Send>;
 
 /// Faithful in-memory `TablePort` enforcing DDB key/item/frame/batch/tx/CAS limits.
 #[derive(Default)]
@@ -74,6 +75,9 @@ pub struct InMemoryTablePort {
     /// Optional one-shot hook invoked right before executing a `query`
     /// to deterministically pause cleanup after tombstone publication.
     before_query_hook: Mutex<Option<WriteHook>>,
+    /// Optional persistent observer invoked on every `query` with the 1-based call count
+    /// and request before rows are read (used to inject rows between paginated queries).
+    query_observer: Mutex<Option<QueryObserver>>,
 }
 
 impl InMemoryTablePort {
@@ -136,6 +140,12 @@ impl InMemoryTablePort {
         *self.before_query_hook.lock() = Some(hook);
     }
 
+    /// Install a persistent observer invoked on every `query` with `(1-based call, &QueryReq)`.
+    #[allow(dead_code)]
+    pub fn set_query_observer(&self, observer: QueryObserver) {
+        *self.query_observer.lock() = Some(observer);
+    }
+
     fn run_before_write_hook(&self) {
         let hook = self.before_write_hook.lock().take();
         if let Some(h) = hook {
@@ -147,6 +157,17 @@ impl InMemoryTablePort {
         let hook = self.before_query_hook.lock().take();
         if let Some(h) = hook {
             h();
+        }
+    }
+
+    fn run_query_observer(&self, call: usize, req: &QueryReq) {
+        let mut obs = self.query_observer.lock().take();
+        if let Some(ref mut f) = obs {
+            f(call, req);
+            let mut slot = self.query_observer.lock();
+            if slot.is_none() {
+                *slot = obs;
+            }
         }
     }
 
@@ -254,7 +275,8 @@ impl TablePort for InMemoryTablePort {
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         self.run_before_query_hook();
-        self.query_calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.query_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        self.run_query_observer(call, req);
         let Some(AttributeValue::S(target_pk)) = req.key_condition.expr_attr_values.get(":pk")
         else {
             return Err(Error::InvalidArgument("query missing :pk".into()));
@@ -295,6 +317,11 @@ impl TablePort for InMemoryTablePort {
                     (Some(AttributeValue::S(lo)), Some(AttributeValue::S(hi))) => {
                         sk >= lo && sk <= hi
                     }
+                    _ => false,
+                }
+            } else if req.key_condition.expression.contains("sk > :after") {
+                match req.key_condition.expr_attr_values.get(":after") {
+                    Some(AttributeValue::S(after)) => sk > after,
                     _ => false,
                 }
             } else {
@@ -505,6 +532,7 @@ impl TablePort for InMemoryTablePort {
 }
 
 /// Execute a string-slice command against `KvEngine`.
+#[allow(dead_code)]
 pub fn exec(engine: &KvEngine, session: &mut SessionState, parts: &[&str]) -> RespValue {
     let args: Vec<Bytes> = parts
         .iter()

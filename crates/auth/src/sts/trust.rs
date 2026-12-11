@@ -1,6 +1,8 @@
 //! Role Trust evaluation, Principal construction, and STS session tag merging/validation.
 
-use super::{Issued, SigningSession, assume::parse_role_account_and_name};
+use super::{
+    Issued, SigningSession, ValidatedAssumeRoleInput, assume::parse_role_account_and_name,
+};
 use crate::authz::{Authorizer, RoleRecord};
 use contracts::authz::{
     AuthMethod, AuthenticatedPrincipalSpec, MAX_PRINCIPAL_TAGS, NoTrace, PolicyKind, Principal,
@@ -266,4 +268,80 @@ pub(super) fn validate_and_merge_tags(
         transitive: merged_transitive,
         request: request_tags,
     })
+}
+
+/// Merge web-identity tags and source identity, construct the authenticated role-session
+/// [`Principal`], and enforce the target role's `sts:AssumeRoleWithWebIdentity` trust policy.
+pub(super) fn finalize_web_identity_principal(
+    authorizer: &Authorizer,
+    role: &RoleRecord,
+    validated: &ValidatedAssumeRoleInput<'_>,
+    identity: &mut crate::identity::Identity,
+    now_secs: u64,
+    expires: u64,
+    email_verified: Option<bool>,
+) -> Result<Principal> {
+    let merged = validate_and_merge_tags(
+        &identity.tags,
+        &identity.transitive_tag_keys,
+        validated.tags,
+        validated.transitive_tag_keys,
+    )?;
+    let final_source_identity = match (identity.source_identity.clone(), validated.source_identity)
+    {
+        (Some(existing), Some(explicit)) if existing != explicit => {
+            return Err(Error::Unauthorized);
+        }
+        (Some(existing), _) => Some(existing),
+        (None, Some(explicit)) => Some(explicit.to_owned()),
+        (None, None) => None,
+    };
+    identity.tags = merged.merged;
+    identity.transitive_tag_keys = merged.transitive;
+    identity.source_identity = final_source_identity;
+    identity.validate()?;
+
+    let trust_arn = format_assumed_role_user_arn(validated.role_arn, validated.role_session_name)?;
+    let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+        kind: PrincipalKind::RoleSession,
+        arn: trust_arn,
+        namespace: role.namespace.clone(),
+        userid: identity.subject.clone(),
+        role_name: Some(role.name.clone()),
+        role_session_name: Some(validated.role_session_name.to_owned()),
+        source_identity: identity.source_identity.clone(),
+        issuer: (!identity.issuer.is_empty()).then(|| identity.issuer.clone()),
+        sub: (!identity.subject.is_empty()).then(|| identity.subject.clone()),
+        aud: identity.aud.clone(),
+        tags: identity.tags.clone(),
+        transitive_tag_keys: identity.transitive_tag_keys.clone(),
+        claims: crate::authz::principal_claims(identity),
+        auth_method: match identity.provider {
+            crate::identity::IdentityProvider::Saml => AuthMethod::SamlCookie,
+            _ => AuthMethod::OidcBearer,
+        },
+        expires_at: Some(expires),
+        revocation_epoch: None,
+        scim_active: true,
+        access_key_id: None,
+        service_account_id: None,
+        peer_node_id: None,
+    })?;
+    let require_tag_session =
+        !validated.tags.is_empty() || !validated.transitive_tag_keys.is_empty();
+    evaluate_role_trust(
+        authorizer,
+        role,
+        &principal,
+        &TrustEvalParams {
+            action: contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY,
+            role_arn: validated.role_arn,
+            now_secs,
+            request_tags: &merged.request,
+            external_id: None,
+            email_verified,
+            require_tag_session,
+        },
+    )?;
+    Ok(principal)
 }

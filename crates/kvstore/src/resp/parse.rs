@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
-use super::decoder::{MAX_ARRAY_LEN, MAX_FRAME_BYTES, MAX_INLINE_LINE_BYTES, RespDecodeError};
+use super::decoder::{MAX_FRAME_BYTES, MAX_INLINE_LINE_BYTES, RespDecodeError};
 use super::value::RespValue;
 
 pub(crate) enum ParsedSpan {
@@ -259,7 +259,10 @@ pub(crate) fn finish_bulk(data: &[u8], bulk: PendingBulk) -> Result<ParsedSpan, 
     Ok(span)
 }
 
-pub(crate) fn scan_inline(data: &[u8]) -> Result<Option<(ParsedSpan, usize)>, RespDecodeError> {
+pub(crate) fn scan_inline(
+    data: &[u8],
+    max_args: usize,
+) -> Result<Option<(ParsedSpan, usize)>, RespDecodeError> {
     let Some((line_end, next_pos)) = find_crlf(data, 0)? else {
         return Ok(None);
     };
@@ -273,10 +276,10 @@ pub(crate) fn scan_inline(data: &[u8]) -> Result<Option<(ParsedSpan, usize)>, Re
         if i >= line.len() {
             break;
         }
-        if args.len() >= MAX_ARRAY_LEN {
+        if args.len() >= max_args {
             return Err(RespDecodeError::ArrayTooLarge {
                 len: args.len() + 1,
-                max: MAX_ARRAY_LEN,
+                max: max_args,
             });
         }
         if line[i] == b'"' {

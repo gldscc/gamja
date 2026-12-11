@@ -96,6 +96,7 @@ CRATE_GROUPS: dict[str, tuple[str, ...]] = {
         "gamja-gw-function",
         "gamja-gw-rdb",
         "gamja-gw-table",
+        "gamja-gw-kvstore",
         "gamja-gw-nfs",
         "gamja-gw-registry",
         "gamja-gw-webdav",

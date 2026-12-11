@@ -3,7 +3,7 @@
 use bytes::{Bytes, BytesMut};
 use kvstore::resp::{
     MAX_ARRAY_LEN, MAX_BULK_BYTES, MAX_INLINE_LINE_BYTES, MAX_NESTING_DEPTH, RespDecodeError,
-    RespValue, RespVersion, decode_frame, encode_frame, encode_to_bytes,
+    RespValue, RespVersion, decode_frame, encode_frame, encode_to_bytes, encoded_len,
 };
 
 fn decode_all(raw: &[u8]) -> Result<Vec<RespValue>, RespDecodeError> {
@@ -243,5 +243,57 @@ fn malformed_and_corrupted_frames_rejected() {
             "expected error for malformed input {:?}",
             String::from_utf8_lossy(raw)
         );
+    }
+}
+
+#[test]
+fn encoded_len_matches_wire_bytes_for_every_variant_and_version() {
+    let nested = RespValue::Array(vec![
+        RespValue::Integer(i64::MIN),
+        RespValue::Integer(0),
+        RespValue::Integer(1_234_567),
+        RespValue::Null,
+        RespValue::NullArray,
+        RespValue::BulkString(Bytes::from(vec![b'x'; 1_000])),
+    ]);
+    let samples = vec![
+        RespValue::SimpleString(Bytes::from_static(b"OK")),
+        RespValue::SimpleError(Bytes::from_static(b"ERR boom")),
+        RespValue::Integer(-42),
+        RespValue::BulkString(Bytes::new()),
+        RespValue::Null,
+        RespValue::NullArray,
+        RespValue::Boolean(true),
+        RespValue::Boolean(false),
+        RespValue::Double(1.5),
+        RespValue::Double(f64::INFINITY),
+        RespValue::Double(f64::NEG_INFINITY),
+        RespValue::Double(f64::NAN),
+        RespValue::BigNumber(Bytes::from_static(
+            b"3492890328409238509324850943850943825024385",
+        )),
+        RespValue::BulkError(Bytes::from_static(b"SYNTAX invalid")),
+        RespValue::VerbatimString {
+            format: *b"txt",
+            data: Bytes::from_static(b"Some string"),
+        },
+        RespValue::Map(vec![(RespValue::bulk("k"), nested.clone())]),
+        RespValue::Set(vec![RespValue::bulk("a"), RespValue::Integer(7)]),
+        RespValue::Push(vec![
+            RespValue::bulk("pmessage"),
+            RespValue::bulk("orders.*"),
+            RespValue::bulk("orders.created"),
+            RespValue::BulkString(Bytes::from(vec![0u8; 70_000])),
+        ]),
+        nested,
+    ];
+    for value in &samples {
+        for version in [RespVersion::Resp2, RespVersion::Resp3] {
+            assert_eq!(
+                encoded_len(value, version),
+                encode_to_bytes(value, version).len(),
+                "{value:?} {version:?}"
+            );
+        }
     }
 }

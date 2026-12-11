@@ -11,9 +11,11 @@ bytes = { workspace = true }
 contracts = { path = "../contracts", features = ["table"] }
 model = { path = "../model" }
 serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 parking_lot = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true
