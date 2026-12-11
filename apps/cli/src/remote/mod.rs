@@ -307,7 +307,7 @@ pub fn run_command(
 ) -> Result<()> {
     let (conn, rest) = ConnectionFlags::parse_with_context(args, context_name)?;
     match command {
-        RemoteCommand::Status => cmd_status(&conn, format),
+        RemoteCommand::Status => cmd_status(&conn, &rest, format),
         RemoteCommand::Nodes => cmd_nodes(&conn, format),
         RemoteCommand::JoinToken => cmd_join_token(&conn, &rest, format),
         RemoteCommand::Audit => cmd_audit(&conn, &rest, format),
@@ -336,11 +336,28 @@ pub fn run_command(
     }
 }
 
-fn cmd_status(conn: &ConnectionFlags, format: OutputFormat) -> Result<()> {
-    match conn.connect_target()? {
-        RemoteTarget::Controller(ctrl) => format.present(&ctrl.cluster_snapshot()?),
-        RemoteTarget::Agent(agent) => format.present(&agent.status()?),
+fn cmd_status(conn: &ConnectionFlags, rest: &[OsString], format: OutputFormat) -> Result<()> {
+    if !rest.is_empty() {
+        if conn.has_controller() || conn.has_agent() {
+            return Err(Error::InvalidArgument(
+                "cannot combine remote --controller/--agent with local status flags".into(),
+            ));
+        }
+        return crate::up::run_status(rest, format);
     }
+    if conn.has_controller() || conn.has_agent() {
+        return match conn.connect_target()? {
+            RemoteTarget::Controller(ctrl) => format.present(&ctrl.cluster_snapshot()?),
+            RemoteTarget::Agent(agent) => format.present(&agent.status()?),
+        };
+    }
+    if crate::up::has_default_local_state() {
+        return crate::up::run_status(&[], format);
+    }
+    Err(Error::InvalidArgument(
+        "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent), or run `gamja up` to start a local stack"
+            .into(),
+    ))
 }
 
 fn cmd_nodes(conn: &ConnectionFlags, format: OutputFormat) -> Result<()> {

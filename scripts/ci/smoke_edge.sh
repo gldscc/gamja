@@ -91,6 +91,10 @@ cleanup() {
       compose --profile init down -v --remove-orphans >/dev/null 2>&1 || true
     fi
   fi
+  if [[ -f "${WORK}/up-e2e/.env" && "${GAMJA_SMOKE_KEEP:-0}" != 1 ]]; then
+    docker compose -p "gamja-up-smoke" --env-file "${WORK}/up-e2e/.env" -f "${DOCKER_DIR}/compose.yaml" \
+      --profile init down -v --remove-orphans >/dev/null 2>&1 || true
+  fi
   [[ "${GAMJA_SMOKE_KEEP:-0}" == 1 ]] || rm -rf "${WORK}"
   exit "${code}"
 }
@@ -471,6 +475,156 @@ assert_plaintext_rejected() {
   done
 }
 
+assert_gamja_up_lifecycle() {
+  local gamja_bin="${GAMJA_UP_BIN:-}"
+  if [[ -z "${gamja_bin}" && -x "${TARGET_DIR}/ci-smoke/gamja" && "$(uname -s)" == Linux ]]; then
+    gamja_bin="${TARGET_DIR}/ci-smoke/gamja"
+  fi
+  if [[ -z "${gamja_bin}" ]]; then
+    gamja_bin="$(command -v gamja || true)"
+  fi
+  [[ -n "${gamja_bin}" && -x "${gamja_bin}" ]] || fail "gamja CLI binary not found for gamja up E2E check"
+
+  # Free host ports from the edge smoke project before bringing up the default `gamja up` stack.
+  compose --profile init down -v --remove-orphans >/dev/null 2>&1 || true
+
+  local up_dir="${WORK}/up-e2e" up_proj="gamja-up-smoke"
+  local up_out="${WORK}/up-1.out" up_err="${WORK}/up-1.err"
+  "${gamja_bin}" --output json up --dir "${up_dir}" --project "${up_proj}" --compose-dir "${DOCKER_DIR}" \
+    >"${up_out}" 2>"${up_err}" || fail "gamja up failed: $(cat "${up_err}")"
+
+  # AC #4: tokens never appear in stdout, stderr, or compose logs.
+  if grep -q 'gjt1\.' "${up_out}" "${up_err}"; then
+    fail "gamja up leaked a join token in stdout/stderr"
+  fi
+  if docker compose -p "${up_proj}" --env-file "${up_dir}/.env" -f "${DOCKER_DIR}/compose.yaml" logs --no-color 2>&1 | grep -q 'gjt1\.'; then
+    fail "gamja up stack logs contain a join token"
+  fi
+
+  local s3_endpoint admin_console_url pw_file admin_origin pw
+  s3_endpoint="$(jq -r '.s3_endpoint' "${up_out}")"
+  admin_console_url="$(jq -r '.admin_console_url' "${up_out}")"
+  pw_file="$(jq -r '.admin_password_file' "${up_out}")"
+  [[ -n "${s3_endpoint}" && "${s3_endpoint}" != null ]] || fail "gamja up missing s3_endpoint"
+  [[ -f "${pw_file}" ]] || fail "gamja up admin_password_file missing: ${pw_file}"
+  pw="$(cat "${pw_file}")"
+  if grep -Fq "${pw}" "${up_out}" "${up_err}"; then
+    fail "gamja up leaked admin password in output"
+  fi
+  admin_origin="${admin_console_url%/console/}"
+
+  # Export Edge CA bundles and run an authenticated S3 PutObject + GetObject round trip via the printed endpoint.
+  docker compose -p "${up_proj}" --env-file "${up_dir}/.env" -f "${DOCKER_DIR}/compose.yaml" \
+    cp gamja-edge-data:/run/gamja/pki/edge-tls/edge.crt "${WORK}/up-data-ca.crt"
+  docker compose -p "${up_proj}" --env-file "${up_dir}/.env" -f "${DOCKER_DIR}/compose.yaml" \
+    cp gamja-edge-control:/run/gamja/pki/edge-tls/edge.crt "${WORK}/up-control-ca.crt"
+
+  local jar="${WORK}/up-admin.cookies" login csrf key_json ak sk
+  login="$(jq -cn --arg pw "${pw}" '{username: "admin", password: $pw}')"
+  curl -fsS --noproxy '*' --cacert "${WORK}/up-control-ca.crt" \
+    --resolve "admin.localhost:8445:127.0.0.1" -c "${jar}" -H "Origin: ${admin_origin}" \
+    -H 'Content-Type: application/json' --data "${login}" \
+    "${admin_origin}/auth/local/login" -o "${WORK}/up-login.json" || fail "gamja up admin login failed"
+  csrf="$(jq -r '.csrf_token' "${WORK}/up-login.json")"
+  curl -fsS --noproxy '*' --cacert "${WORK}/up-control-ca.crt" \
+    --resolve "admin.localhost:8445:127.0.0.1" -b "${jar}" -X PUT \
+    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${csrf}" -H 'Content-Type: application/json' \
+    --data '{"display_name":"Up Smoke"}' "${admin_origin}/auth/v1/authz/namespaces/up-smoke" >/dev/null
+  curl -fsS --noproxy '*' --cacert "${WORK}/up-control-ca.crt" \
+    --resolve "admin.localhost:8445:127.0.0.1" -b "${jar}" -X PUT \
+    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${csrf}" -H 'Content-Type: application/json' \
+    --data '{"policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}}' \
+    "${admin_origin}/auth/v1/authz/policies/up-smoke/s3-rw" >/dev/null
+  curl -fsS --noproxy '*' --cacert "${WORK}/up-control-ca.crt" \
+    --resolve "admin.localhost:8445:127.0.0.1" -b "${jar}" -X PUT \
+    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${csrf}" -H 'Content-Type: application/json' \
+    --data '{"trust_policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"*"},"Action":"sts:AssumeRoleWithWebIdentity"}]},"attached_policies":["s3-rw"],"max_session_secs":3600}' \
+    "${admin_origin}/auth/v1/authz/roles/up-smoke/s3-user" >/dev/null
+  key_json="$(curl -fsS --noproxy '*' --cacert "${WORK}/up-control-ca.crt" \
+    --resolve "admin.localhost:8445:127.0.0.1" -b "${jar}" -X POST \
+    -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${csrf}" -H 'Content-Type: application/json' \
+    --data '{"name":"up-smoke-key","namespace":"up-smoke","role_arn":"arn:gamja:iam::up-smoke:role/s3-user"}' \
+    "${admin_origin}/auth/v1/static-keys")"
+  ak="$(jq -r '.access_key' <<<"${key_json}")"
+  sk="$(jq -r '.secret_access_key' <<<"${key_json}")"
+  [[ -n "${ak}" && "${ak}" != null && -n "${sk}" && "${sk}" != null ]] || fail "failed to create S3 static key"
+
+  local attempt ok=0
+  for attempt in 1 2 3 4 5 6; do
+    if curl -fsS --noproxy '*' --cacert "${WORK}/up-data-ca.crt" \
+      --resolve "localhost:443:127.0.0.1" --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
+      -X PUT "${s3_endpoint}/up-smoke-bkt" >/dev/null 2>&1; then
+      ok=1
+      break
+    fi
+    sleep 2
+  done
+  [[ ${ok} -eq 1 ]] || fail "S3 CreateBucket against printed endpoint ${s3_endpoint} failed"
+  curl -fsS --noproxy '*' --cacert "${WORK}/up-data-ca.crt" \
+    --resolve "localhost:443:127.0.0.1" --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
+    -X PUT --data-binary 'gamja-up-e2e-ok' "${s3_endpoint}/up-smoke-bkt/hello.txt" >/dev/null \
+    || fail "S3 PutObject against printed endpoint ${s3_endpoint} failed"
+  local body
+  body="$(curl -fsS --noproxy '*' --cacert "${WORK}/up-data-ca.crt" \
+    --resolve "localhost:443:127.0.0.1" --user "${ak}:${sk}" --aws-sigv4 "aws:amz:us-east-1:s3" \
+    "${s3_endpoint}/up-smoke-bkt/hello.txt")" || fail "S3 GetObject against printed endpoint ${s3_endpoint} failed"
+  [[ "${body}" == "gamja-up-e2e-ok" ]] || fail "S3 GetObject payload mismatch: ${body}"
+
+  # AC #2 part 1: second `gamja up` is a no-op on a healthy stack.
+  local started_before started_after other_before other_after
+  started_before="$(docker ps -q --filter "label=com.docker.compose.project=${up_proj}" \
+    | xargs -r docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{.ID}} {{.State.StartedAt}}' | sort)"
+  "${gamja_bin}" --output json up --dir "${up_dir}" --project "${up_proj}" --compose-dir "${DOCKER_DIR}" \
+    >"${WORK}/up-2.out" 2>"${WORK}/up-2.err" || fail "second gamja up failed"
+  if grep -q 'gjt1\.' "${WORK}/up-2.out" "${WORK}/up-2.err"; then
+    fail "second gamja up leaked a join token"
+  fi
+  [[ "$(jq -r '.started_services | length' "${WORK}/up-2.out")" == "0" ]] || fail "second gamja up was not a no-op"
+  [[ "$(jq -r '.tokens_issued_count' "${WORK}/up-2.out")" == "0" ]] || fail "second gamja up re-issued tokens"
+  started_after="$(docker ps -q --filter "label=com.docker.compose.project=${up_proj}" \
+    | xargs -r docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{.ID}} {{.State.StartedAt}}' | sort)"
+  [[ "${started_before}" == "${started_after}" ]] || fail "second gamja up modified running containers"
+
+  # AC #2 part 2: stopping gamja-gw-s3 restarts ONLY gamja-gw-s3.
+  other_before="$(grep -v '^gamja-gw-s3 ' <<<"${started_after}")"
+  docker compose -p "${up_proj}" --env-file "${up_dir}/.env" -f "${DOCKER_DIR}/compose.yaml" stop gamja-gw-s3 >/dev/null
+  "${gamja_bin}" --output json up --dir "${up_dir}" --project "${up_proj}" --compose-dir "${DOCKER_DIR}" \
+    >"${WORK}/up-3.out" 2>"${WORK}/up-3.err" || fail "gamja up after stopping gamja-gw-s3 failed"
+  if grep -q 'gjt1\.' "${WORK}/up-3.out" "${WORK}/up-3.err"; then
+    fail "third gamja up leaked a join token"
+  fi
+  [[ "$(jq -c '.started_services' "${WORK}/up-3.out")" == '["gamja-gw-s3"]' ]] \
+    || fail "expected only gamja-gw-s3 restarted, got $(jq -c '.started_services' "${WORK}/up-3.out")"
+  [[ "$(jq -r '.tokens_issued_count' "${WORK}/up-3.out")" == "0" ]] \
+    || fail "already-enrolled gamja-gw-s3 should not re-issue a token"
+  other_after="$(docker ps -q --filter "label=com.docker.compose.project=${up_proj}" \
+    | xargs -r docker inspect --format '{{index .Config.Labels "com.docker.compose.service"}} {{.ID}} {{.State.StartedAt}}' \
+    | sort | grep -v '^gamja-gw-s3 ')"
+  [[ "${other_before}" == "${other_after}" ]] || fail "restarting gamja-gw-s3 unexpectedly restarted other services"
+
+  # `gamja status` reports all healthy and leaks no tokens.
+  "${gamja_bin}" --output json status --dir "${up_dir}" >"${WORK}/up-status.out" 2>"${WORK}/up-status.err" \
+    || fail "gamja status failed"
+  if grep -q 'gjt1\.' "${WORK}/up-status.out" "${WORK}/up-status.err"; then
+    fail "gamja status leaked a join token"
+  fi
+  [[ "$(jq -r '.all_healthy' "${WORK}/up-status.out")" == "true" ]] || fail "gamja status reported unhealthy"
+
+  # AC #3: `gamja down --volumes` removes containers + volumes, keeps `.env` until `--purge`.
+  "${gamja_bin}" --output json down --volumes --dir "${up_dir}" >"${WORK}/down-1.out" 2>"${WORK}/down-1.err" \
+    || fail "gamja down --volumes failed"
+  [[ -f "${up_dir}/.env" ]] || fail "gamja down --volumes must keep .env without --purge"
+  [[ -z "$(docker ps -aq --filter "label=com.docker.compose.project=${up_proj}")" ]] \
+    || fail "gamja down --volumes left containers behind"
+  [[ -z "$(docker volume ls -q --filter "label=com.docker.compose.project=${up_proj}")" ]] \
+    || fail "gamja down --volumes left volumes behind"
+
+  "${gamja_bin}" --output json down --volumes --purge --dir "${up_dir}" >"${WORK}/down-2.out" 2>"${WORK}/down-2.err" \
+    || fail "gamja down --volumes --purge failed"
+  [[ ! -e "${up_dir}/.env" ]] || fail "gamja down --purge must remove .env"
+  log "PASS: gamja up/status/down lifecycle, S3 round trip, idempotency, token secrecy, and --volumes/--purge verified"
+}
+
 main() {
   command -v docker >/dev/null || fail "docker is required"
   command -v jq >/dev/null || fail "jq is required"
@@ -487,7 +641,8 @@ main() {
   assert_control_and_isolation
   assert_edge_metric
   assert_plaintext_rejected
-  log "PASS: verified public TLS hostname, pgwire TLS, kvstore RESP/TLS & control API, API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-edge-{data,control} rustls TLS -> mTLS; data/control isolation enforced; id-vault management rejected; metric > 0; plaintext rejected"
+  assert_gamja_up_lifecycle
+  log "PASS: verified public TLS hostname, pgwire TLS, kvstore RESP/TLS & control API, API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-edge-{data,control} rustls TLS -> mTLS; data/control isolation enforced; id-vault management rejected; metric > 0; plaintext rejected; gamja up/down lifecycle"
 }
 
 main "$@"

@@ -33,6 +33,8 @@ pub enum LocalCommand {
     Vault,
     Kvstore,
     Iam,
+    Up,
+    Down,
 }
 
 #[cfg(test)]
@@ -46,6 +48,8 @@ impl LocalCommand {
         Self::Vault,
         Self::Kvstore,
         Self::Iam,
+        Self::Up,
+        Self::Down,
     ];
 }
 
@@ -217,8 +221,11 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
     CliCommandSpec {
         name: "status",
         category: CommandCategory::ClusterAdmin,
-        summary: "Show cluster or direct agent status",
-        usage_lines: &["status [--controller <url> --pki-dir <dir> | --agent <host:port>]"],
+        summary: "Show cluster, direct agent, or local bootstrap stack status",
+        usage_lines: &[
+            "status [--controller <url> --pki-dir <dir> | --agent <host:port>]",
+            "status [--dir <state-dir>]",
+        ],
         subcommands: &[],
         default_output: OutputFormat::Json,
         dispatch: CommandDispatch::Remote(RemoteCommand::Status),
@@ -582,6 +589,26 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         default_output: OutputFormat::Json,
         dispatch: CommandDispatch::Local(LocalCommand::Kvstore),
     },
+    CliCommandSpec {
+        name: "up",
+        category: CommandCategory::OperabilityLifecycle,
+        summary: "Bootstrap a local Docker Compose stack with automatic join tokens",
+        usage_lines: &[
+            "up [--profile default|ha|direct|autopilot] [--dir <state-dir>] [--with kvstore,rdb,...]",
+        ],
+        subcommands: &[],
+        default_output: OutputFormat::Table,
+        dispatch: CommandDispatch::Local(LocalCommand::Up),
+    },
+    CliCommandSpec {
+        name: "down",
+        category: CommandCategory::OperabilityLifecycle,
+        summary: "Stop a local Docker Compose stack and optionally remove volumes or state",
+        usage_lines: &["down [--volumes] [--purge] [--dir <state-dir>]"],
+        subcommands: &[],
+        default_output: OutputFormat::Table,
+        dispatch: CommandDispatch::Local(LocalCommand::Down),
+    },
 ];
 
 const USAGE_HEADER: &str =
@@ -729,7 +756,9 @@ mod tests {
                 | LocalCommand::Probe
                 | LocalCommand::Vault
                 | LocalCommand::Kvstore
-                | LocalCommand::Iam => {}
+                | LocalCommand::Iam
+                | LocalCommand::Up
+                | LocalCommand::Down => {}
             }
         }
         for &cmd in RemoteCommand::ALL {
