@@ -1,6 +1,7 @@
 import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { saveBackupSchedule } from '@/components/admin/adminApi';
+import { FormField } from '@/components/shared/FormField';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -78,57 +79,67 @@ export function ScheduleCreateSheet({
         </SheetHeader>
         <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-4">
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-ink">{t('schedules.schedule_id')}</label>
-              <Input
-                required
-                value={schedId}
-                onChange={(e) => setSchedId(e.target.value)}
-                placeholder="hourly-prod-datasets"
-                className="font-code"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-ink">{t('schedules.dataset')}</label>
-              <Input
-                required
-                value={schedDataset}
-                onChange={(e) => setSchedDataset(e.target.value)}
-                placeholder="prod-tables"
-                className="font-code"
-              />
-            </div>
+            <FormField label={t('schedules.schedule_id')}>
+              {({ id }) => (
+                <Input
+                  id={id}
+                  required
+                  value={schedId}
+                  onChange={(e) => setSchedId(e.target.value)}
+                  placeholder="hourly-prod-datasets"
+                  className="font-code"
+                />
+              )}
+            </FormField>
+            <FormField label={t('schedules.dataset')}>
+              {({ id }) => (
+                <Input
+                  id={id}
+                  required
+                  value={schedDataset}
+                  onChange={(e) => setSchedDataset(e.target.value)}
+                  placeholder="prod-tables"
+                  className="font-code"
+                />
+              )}
+            </FormField>
             <div className="grid grid-cols-3 gap-3">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">{t('schedules.interval_s')}</label>
-                <Input
-                  type="number"
-                  min={60}
-                  value={schedIntervalSecs}
-                  onChange={(e) => setSchedIntervalSecs(e.target.value)}
-                  className="font-code tabular-nums"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">{t('schedules.keep_last')}</label>
-                <Input
-                  type="number"
-                  min={1}
-                  value={schedKeepLast}
-                  onChange={(e) => setSchedKeepLast(e.target.value)}
-                  className="font-code tabular-nums"
-                />
-              </div>
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">{t('schedules.max_age_s')}</label>
-                <Input
-                  type="number"
-                  min={60}
-                  value={schedMaxAgeSecs}
-                  onChange={(e) => setSchedMaxAgeSecs(e.target.value)}
-                  className="font-code tabular-nums"
-                />
-              </div>
+              <FormField label={t('schedules.interval_s')}>
+                {({ id }) => (
+                  <Input
+                    id={id}
+                    type="number"
+                    min={60}
+                    value={schedIntervalSecs}
+                    onChange={(e) => setSchedIntervalSecs(e.target.value)}
+                    className="font-code tabular-nums"
+                  />
+                )}
+              </FormField>
+              <FormField label={t('schedules.keep_last')}>
+                {({ id }) => (
+                  <Input
+                    id={id}
+                    type="number"
+                    min={1}
+                    value={schedKeepLast}
+                    onChange={(e) => setSchedKeepLast(e.target.value)}
+                    className="font-code tabular-nums"
+                  />
+                )}
+              </FormField>
+              <FormField label={t('schedules.max_age_s')}>
+                {({ id }) => (
+                  <Input
+                    id={id}
+                    type="number"
+                    min={60}
+                    value={schedMaxAgeSecs}
+                    onChange={(e) => setSchedMaxAgeSecs(e.target.value)}
+                    className="font-code tabular-nums"
+                  />
+                )}
+              </FormField>
             </div>
           </SheetBody>
           <SheetFooter>

@@ -5,6 +5,7 @@ import { Plus } from 'lucide-react';
 import { saveQuota } from '@/components/admin/adminApi';
 import type { TenantQuota } from '@/components/admin/types';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { FormField } from '@/components/shared/FormField';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -35,11 +36,7 @@ interface TenantQuotaCardProps {
   onSaved: () => Promise<void>;
 }
 
-export function TenantQuotaCard({
-  quotas,
-  csrfToken,
-  onSaved,
-}: TenantQuotaCardProps) {
+export function TenantQuotaCard({ quotas, csrfToken, onSaved }: TenantQuotaCardProps) {
   const { toast } = useToast();
   const [quotaPage, setQuotaPage] = React.useState(1);
   const [quotaPageSize, setQuotaPageSize] = React.useState(5);
@@ -116,9 +113,7 @@ export function TenantQuotaCard({
                     <TableCell className="tabular-nums text-xs">
                       {byteText(q.soft_bytes)} / {byteText(q.hard_bytes)}
                     </TableCell>
-                    <TableCell className="tabular-nums">
-                      {number(q.max_iops)}
-                    </TableCell>
+                    <TableCell className="tabular-nums">{number(q.max_iops)}</TableCell>
                     <TableCell className="tabular-nums">
                       {byteText(q.max_bandwidth_bps, true)}/s
                     </TableCell>
@@ -146,59 +141,69 @@ export function TenantQuotaCard({
           </SheetHeader>
           <form onSubmit={handleSaveQuota} className="flex flex-1 flex-col overflow-hidden">
             <SheetBody className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">{t('quota.tenant_id')}</label>
-                <Input
-                  required
-                  value={qTenant}
-                  onChange={(e) => setQTenant(e.target.value)}
-                  placeholder="acme-prod"
-                  className="font-code"
-                />
+              <FormField label={t('quota.tenant_id')}>
+                {({ id }) => (
+                  <Input
+                    id={id}
+                    required
+                    value={qTenant}
+                    onChange={(e) => setQTenant(e.target.value)}
+                    placeholder="acme-prod"
+                    className="font-code"
+                  />
+                )}
+              </FormField>
+              <div className="grid grid-cols-2 gap-3">
+                <FormField label={t('quota.soft_limit')}>
+                  {({ id }) => (
+                    <Input
+                      id={id}
+                      type="number"
+                      min={0}
+                      value={qSoftGiB}
+                      onChange={(e) => setQSoftGiB(e.target.value)}
+                      className="font-code tabular-nums"
+                    />
+                  )}
+                </FormField>
+                <FormField label={t('quota.hard_limit')}>
+                  {({ id }) => (
+                    <Input
+                      id={id}
+                      type="number"
+                      min={0}
+                      value={qHardGiB}
+                      onChange={(e) => setQHardGiB(e.target.value)}
+                      className="font-code tabular-nums"
+                    />
+                  )}
+                </FormField>
               </div>
               <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">{t('quota.soft_limit')}</label>
-                  <Input
-                    type="number"
-                    min={0}
-                    value={qSoftGiB}
-                    onChange={(e) => setQSoftGiB(e.target.value)}
-                    className="font-code tabular-nums"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">{t('quota.hard_limit')}</label>
-                  <Input
-                    type="number"
-                    min={0}
-                    value={qHardGiB}
-                    onChange={(e) => setQHardGiB(e.target.value)}
-                    className="font-code tabular-nums"
-                  />
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">{t('quota.col_max_iops')}</label>
-                  <Input
-                    type="number"
-                    min={0}
-                    value={qMaxIops}
-                    onChange={(e) => setQMaxIops(e.target.value)}
-                    className="font-code tabular-nums"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">{t('quota.max_bw_mbs')}</label>
-                  <Input
-                    type="number"
-                    min={0}
-                    value={qMaxBwMBs}
-                    onChange={(e) => setQMaxBwMBs(e.target.value)}
-                    className="font-code tabular-nums"
-                  />
-                </div>
+                <FormField label={t('quota.col_max_iops')}>
+                  {({ id }) => (
+                    <Input
+                      id={id}
+                      type="number"
+                      min={0}
+                      value={qMaxIops}
+                      onChange={(e) => setQMaxIops(e.target.value)}
+                      className="font-code tabular-nums"
+                    />
+                  )}
+                </FormField>
+                <FormField label={t('quota.max_bw_mbs')}>
+                  {({ id }) => (
+                    <Input
+                      id={id}
+                      type="number"
+                      min={0}
+                      value={qMaxBwMBs}
+                      onChange={(e) => setQMaxBwMBs(e.target.value)}
+                      className="font-code tabular-nums"
+                    />
+                  )}
+                </FormField>
               </div>
             </SheetBody>
             <SheetFooter>
