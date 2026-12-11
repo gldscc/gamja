@@ -341,7 +341,28 @@ pub fn peer_writer_identity(client_certificate_pem: &[u8]) -> Result<[u8; 16]> {
 /// `ca_pem` and within its validity period at `now_unix_secs` using the same
 /// [`WebPkiClientVerifier`] enforced during mTLS handshakes.
 pub fn verify_client_cert_chain(ca_pem: &[u8], cert_pem: &[u8], now_unix_secs: u64) -> Result<()> {
-    let roots = parse_root_cert_store(ca_pem)?;
+    verify_client_chain(parse_root_cert_store(ca_pem)?, cert_pem, now_unix_secs)
+}
+
+/// Verify a client chain using only the first CA certificate, whose fingerprint must match the pin.
+pub fn verify_pinned_client_cert_chain(
+    ca_pem: &[u8],
+    expected_ca_pin: &[u8; 32],
+    cert_pem: &[u8],
+    now_unix_secs: u64,
+) -> Result<()> {
+    let anchor = CertificateDer::from_pem_slice(ca_pem).map_err(|_| invalid())?;
+    if !model::crypto::ct_eq_32(&crate::cert_sha256_pin(anchor.as_ref()), expected_ca_pin) {
+        return Err(Error::InvalidArgument(
+            "committed CA certificate does not match the active cluster CA".into(),
+        ));
+    }
+    let mut roots = RootCertStore::empty();
+    roots.add(anchor).map_err(|_| invalid())?;
+    verify_client_chain(roots, cert_pem, now_unix_secs)
+}
+
+fn verify_client_chain(roots: RootCertStore, cert_pem: &[u8], now_unix_secs: u64) -> Result<()> {
     let certs = parse_cert_chain(cert_pem)?;
     let (leaf, intermediates) = certs.split_first().ok_or_else(invalid)?;
     let verifier =

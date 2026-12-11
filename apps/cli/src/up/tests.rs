@@ -135,6 +135,8 @@ impl MockDockerState {
 
 struct FakeComposeRunner {
     state: Mutex<MockDockerState>,
+    locks: TempDir,
+    up_during_down: Mutex<Option<UpArgs>>,
 }
 
 impl FakeComposeRunner {
@@ -144,6 +146,8 @@ impl FakeComposeRunner {
                 docker_ok: true,
                 ..MockDockerState::default()
             }),
+            locks: TempDir::new().unwrap(),
+            up_during_down: Mutex::new(None),
         }
     }
 
@@ -154,6 +158,8 @@ impl FakeComposeRunner {
                 docker_err: Some(msg.to_owned()),
                 ..MockDockerState::default()
             }),
+            locks: TempDir::new().unwrap(),
+            up_during_down: Mutex::new(None),
         }
     }
 
@@ -221,6 +227,19 @@ impl FakeComposeRunner {
 }
 
 impl ComposeRunner for FakeComposeRunner {
+    fn lock_project(&self, project: &str) -> Result<fs::File> {
+        runner::lock_project_file(self.locks.path(), "fake-daemon", project)
+    }
+
+    fn resolve_node_ids(
+        &self,
+        ctx: &ComposeContext,
+        workloads: &[ServiceSpec],
+    ) -> Result<BTreeMap<String, String>> {
+        let env = EnvFile::load(&ctx.env_file)?.unwrap_or_default();
+        resolve_service_node_ids(&ctx.compose_dir, ctx.profile, workloads, &env)
+    }
+
     fn check_docker(&self) -> Result<()> {
         let st = self.state.lock();
         if st.docker_ok {
@@ -552,6 +571,10 @@ impl ComposeRunner for FakeComposeRunner {
         all_profiles: &[&str],
         volumes: bool,
     ) -> Result<()> {
+        if let Some(replacement) = self.up_during_down.lock().take() {
+            let err = execute_up(self, &replacement).unwrap_err();
+            assert!(matches!(err, Error::Conflict(ref why) if why.contains("lifecycle operation")));
+        }
         let mut st = self.state.lock();
         st.down_calls.push((
             volumes,
@@ -614,6 +637,17 @@ fn default_up_args(state_dir: &Path, compose_dir: &Path) -> UpArgs {
         compose_dir: Some(compose_dir.to_path_buf()),
         project: Some("gamja-test".to_owned()),
         timeout_secs: 60,
+    }
+}
+
+fn purge_args(args: &UpArgs) -> DownArgs {
+    DownArgs {
+        profile: args.profile,
+        project: args.project.clone(),
+        state_dir: args.state_dir.clone(),
+        compose_dir: args.compose_dir.clone(),
+        volumes: true,
+        purge: true,
     }
 }
 
@@ -877,35 +911,33 @@ fn git_worktree_state_dir_lists_env_in_gitignore_without_duplication() {
 }
 
 #[test]
-fn with_kvstore_fails_clearly_until_701_and_succeeds_once_defined_in_compose() {
-    // Current repo compose.yaml does not define gamja-gw-kvstore yet (#701).
-    let err = validate_with_services(&repo_docker_dir(), &[OptionalService::Kvstore]).unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("kvstore") && msg.contains("#701"),
-        "expected clear #701 error message, got: {msg}"
-    );
-
-    // Synthetic compose dir that defines gamja-gw-kvstore works automatically.
+fn with_kvstore_rejects_missing_service_and_starts_from_repository_compose() {
     let tmp = TempDir::new().unwrap();
-    let compose_dir = tmp.path().join("docker");
-    fs::create_dir_all(&compose_dir).unwrap();
-    let compose_yaml = model::fs::read_text(&repo_docker_dir().join("compose.yaml"), 256 * 1024)
-        .unwrap()
-        .replacen(
-            "services:\n",
-            "services:\n  gamja-gw-kvstore:\n    profiles: [kvstore]\n    environment:\n      GAMJA_JOIN_TOKEN: ${GAMJA_GW_KVSTORE_JOIN_TOKEN:-}\n",
-            1,
-        );
+    let custom_compose_dir = tmp.path().join("custom");
+    fs::create_dir_all(&custom_compose_dir).unwrap();
+    let custom_compose_path = custom_compose_dir.join("compose.yaml");
     model::fs::atomic_write(
-        &compose_dir.join("compose.yaml"),
-        compose_yaml.as_bytes(),
+        &custom_compose_path,
+        b"services:\n  gamja-gw-s3:\n    image: gamja-gw-s3:local\n",
         None,
     )
     .unwrap();
-    let env_ex = model::fs::read_text(&repo_docker_dir().join(".env.example"), 256 * 1024).unwrap();
-    model::fs::atomic_write(&compose_dir.join(".env.example"), env_ex.as_bytes(), None).unwrap();
+    let err = validate_with_services(&custom_compose_dir, &[OptionalService::Kvstore]).unwrap_err();
+    assert!(matches!(
+        err,
+        Error::InvalidArgument(message)
+            if message == format!(
+                "optional service `kvstore` (gamja-gw-kvstore) is not defined in {}",
+                custom_compose_path.display()
+            )
+    ));
 
+    let compose_dir = repo_docker_dir();
+    let compose_yaml = model::fs::read_text(
+        &compose_dir.join("compose.yaml"),
+        contracts::validation::MAX_CONFIG_BYTES,
+    )
+    .unwrap();
     assert!(compose_yaml_defines_service(
         &compose_yaml,
         "gamja-gw-kvstore"
@@ -1777,7 +1809,39 @@ fn round2_finding1_storage_probe_distinguishes_interrupted_init_from_usable_pool
         "container-only image without Pool format/binding must be PartialOrCorrupt, got {state:?}"
     );
 
-    // 4. Truncated image (observed length < declared superblock capacity).
+    // 4. The Pool root and both synced journal headers are present, but the binding transaction
+    // aborts at its publication callback.
+    let interrupted_dir = TempDir::new().unwrap();
+    let interrupted_img = interrupted_dir.path().join("pool.img");
+    let pool = pool::Pool::initialize_store_with_slab(
+        volume::device::Group::create_image(&interrupted_img, capacity).unwrap(),
+        volume::Limits::default(),
+        None,
+    )
+    .unwrap();
+    let store = pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire());
+    let container = store.block_container().clone();
+    let result = volume::journal::Shard::create_embedded_pair_with_binding(
+        &container,
+        store.clone(),
+        [0, 1],
+        |_, _| {
+            Err(Error::backend_message(
+                "interrupt before shared binding commit",
+            ))
+        },
+    );
+    assert!(
+        matches!(result, Err(err) if err.to_string().contains("interrupt before shared binding commit"))
+    );
+    drop((container, store, pool));
+    let state = volume_probe::inspect_storage_dir(interrupted_dir.path()).unwrap();
+    assert!(
+        matches!(state, VolumeInitState::PartialOrCorrupt(ref msg) if msg.contains("no committed shared approval binding")),
+        "both journal headers must pass, then the missing binding must fail the probe: {state:?}"
+    );
+
+    // 5. Truncated image (observed length < declared superblock capacity).
     let trunc_dir = TempDir::new().unwrap();
     let trunc_img = trunc_dir.path().join("pool.img");
     {
@@ -1791,6 +1855,90 @@ fn round2_finding1_storage_probe_distinguishes_interrupted_init_from_usable_pool
     assert!(
         matches!(state, VolumeInitState::PartialOrCorrupt(ref msg) if msg.contains("smaller than declared capacity")),
         "truncated image must report capacity mismatch, got {state:?}"
+    );
+}
+
+#[test]
+fn storage_probe_uses_the_witnessed_binding_when_a_newer_root_was_only_prepared() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use volume::{
+        PAGE_BYTES,
+        block_container::BlockSuperblock,
+        device::Group,
+        format::{DeviceHeader, ROOT_OFFSETS, Root, WITNESS_BANKS},
+    };
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("pool.img");
+    drop(pool::Pool::create_image(&path, 16 << 20, volume::Limits::default()).unwrap());
+
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut page = [0; PAGE_BYTES];
+    file.read_exact(&mut page).unwrap();
+    let base = BlockSuperblock::decode(&page)
+        .unwrap()
+        .layout()
+        .unwrap()
+        .btree_region
+        .offset;
+    file.seek(SeekFrom::Start(base)).unwrap();
+    file.read_exact(&mut page).unwrap();
+    let header = DeviceHeader::decode(&page).unwrap();
+    let committed = Group::inspect_committed_root_buffered(&mut file, base, &header).unwrap();
+    assert!(committed.app_root.is_some());
+
+    let committed_slot = ROOT_OFFSETS
+        .iter()
+        .position(|offset| {
+            file.seek(SeekFrom::Start(base + offset)).unwrap();
+            file.read_exact(&mut page).unwrap();
+            Root::decode(&page).is_ok_and(|root| root == committed)
+        })
+        .unwrap();
+    let candidate_offset = base + ROOT_OFFSETS[1 - committed_slot];
+    file.seek(SeekFrom::Start(candidate_offset)).unwrap();
+    file.read_exact(&mut page).unwrap();
+    let prior = Root::decode(&page).unwrap();
+
+    let mut candidate = committed.clone();
+    candidate.generation += 1;
+    candidate.app_root = None;
+    file.seek(SeekFrom::Start(candidate_offset)).unwrap();
+    file.write_all(&candidate.encode().unwrap()).unwrap();
+    file.sync_all().unwrap();
+    file.seek(SeekFrom::Start(candidate_offset)).unwrap();
+    file.read_exact(&mut page).unwrap();
+    assert_eq!(Root::decode(&page).unwrap(), candidate);
+    drop(file);
+
+    assert_eq!(
+        volume_probe::inspect_storage_dir(dir.path()).unwrap(),
+        VolumeInitState::Initialized { ca_pin: None },
+        "the witness must select the older committed root containing the binding"
+    );
+
+    // Restore the root immediately before binding, then remove the binding root's witnesses.
+    // This leaves the binding in a valid newer candidate that recovery must never publish.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("pool.img"))
+        .unwrap();
+    file.seek(SeekFrom::Start(candidate_offset)).unwrap();
+    file.write_all(&prior.encode().unwrap()).unwrap();
+    for offset in WITNESS_BANKS[committed_slot] {
+        file.seek(SeekFrom::Start(base + offset)).unwrap();
+        file.write_all(&[0; PAGE_BYTES]).unwrap();
+    }
+    file.sync_all().unwrap();
+    drop(file);
+    assert!(
+        matches!(volume_probe::inspect_storage_dir(dir.path()).unwrap(),
+            VolumeInitState::PartialOrCorrupt(ref why) if why.contains("no committed shared approval binding")),
+        "binding bytes in an unwitnessed candidate must not mark storage initialized"
     );
 }
 
@@ -2102,6 +2250,7 @@ fn round2_finding5_purge_preserves_user_managed_credentials_and_never_follows_sy
             compose_dir: repo_docker_dir(),
             project: "sym-proj".to_owned(),
             owned_files: owned,
+            pending_direct_tls_files: BTreeSet::new(),
         };
         saved.save(&sym_state_dir).unwrap();
 
@@ -2169,10 +2318,35 @@ fn round2_finding6_pki_check_aligns_with_runtime_loader_and_validates_signature_
         "corrupted leaf signature must fail cryptographic chain validation, got {tampered_res:?}"
     );
 
-    // 3. Valid leaf signed by CA passes.
+    // Both roots are valid, but only the first one identifies the active cluster.
+    let (other_ca, _) = CaAuthority::generate("other-root", now).unwrap();
+    let root_bundle = format!("{}{}", other_ca.cert_pem, ca_mat.cert_pem);
+    let other_pin = cert_pem_sha256_pin(other_ca.cert_pem.as_bytes()).unwrap();
+    pki::tls::verify_client_cert_chain(root_bundle.as_bytes(), valid_leaf.cert_pem.as_bytes(), now)
+        .unwrap();
+    let committed = TempDir::new().unwrap();
+    transport::bootstrap::write_pki_files_atomic(
+        committed.path(),
+        root_bundle.as_bytes(),
+        valid_leaf.cert_pem.as_bytes(),
+        kp.key_pem.as_bytes(),
+    )
+    .unwrap();
+    assert!(matches!(
+        pki_check::verify_committed_pki_dir(
+            committed.path(),
+            &other_pin,
+            PeerRole::GatewayS3,
+            "gamja-gw-s3-1",
+        ).unwrap(),
+        PkiVerification::Mismatched(ref reason) if reason.contains("chain")
+    ));
+
+    // The pinned first root can still authenticate its own leaf in a multi-root bundle.
+    let pinned_bundle = format!("{}{}", ca_mat.cert_pem, other_ca.cert_pem);
     assert_eq!(
         verify_pki_identity(
-            ca_mat.cert_pem.as_bytes(),
+            pinned_bundle.as_bytes(),
             valid_leaf.cert_pem.as_bytes(),
             kp.key_pem.as_bytes(),
             &ca_pin,
@@ -2198,7 +2372,7 @@ fn pem_encode_cert(der: &[u8]) -> String {
 #[test]
 fn round2_finding7_probe_invocation_and_error_redaction_never_expose_private_keys() {
     // 1. Probe container args use `--log-driver none` and invoke `/usr/local/bin/gamja` directly.
-    let args = DockerComposeRunner::build_internal_probe_args(
+    let args = volume_probe::build_internal_probe_args(
         "gamja-cli:local",
         "proj_gw-s3-pki",
         &["workload-pki", "/mnt", "00", "gateway-s3", "gamja-gw-s3-1"],
@@ -2236,25 +2410,12 @@ fn round2_finding8_direct_tls_crash_safe_serial_reservation_and_ca_key_mismatch(
     let tmp = TempDir::new().unwrap();
     let state_dir = tmp.path().join("state");
     let compose_dir = repo_docker_dir();
-    let base_workloads = enabled_workloads(StackProfile::Direct, &[]);
-    let env_file = EnvFile::default();
-    let base_ids = resolve_service_node_ids(
-        &compose_dir,
-        StackProfile::Direct,
-        &base_workloads,
-        &env_file,
-    )
-    .unwrap();
-
-    // 1. Initial direct-tls creation.
-    direct_tls::reconcile_direct_tls_material(
-        &state_dir,
-        &compose_dir,
-        &env_file,
-        &base_workloads,
-        &base_ids,
-    )
-    .unwrap();
+    let runner = FakeComposeRunner::new();
+    let mut args = default_up_args(&state_dir, &compose_dir);
+    args.profile = Some(StackProfile::Direct);
+    execute_up(&runner, &args).unwrap();
+    let env_file = EnvFile::load(&state_dir.join(".env")).unwrap().unwrap();
+    let mut state = StackState::load(&state_dir).unwrap().unwrap();
 
     // 2. Incremental addition of TWO services (`table` and `sqs`), interrupted right after leaf 1.
     let extra_with = [OptionalService::Table, OptionalService::Sqs];
@@ -2270,7 +2431,7 @@ fn round2_finding8_direct_tls_crash_safe_serial_reservation_and_ca_key_mismatch(
     let mut interrupted = false;
     let err = direct_tls::reconcile_direct_tls_with_hook(
         &state_dir,
-        &compose_dir,
+        &mut state,
         &env_file,
         &expanded_workloads,
         &expanded_ids,
@@ -2288,27 +2449,25 @@ fn round2_finding8_direct_tls_crash_safe_serial_reservation_and_ca_key_mismatch(
         "hook must have fired after first incremental leaf: {err:?}"
     );
 
-    // Retry reconciliation: leaf 1 is kept, leaf 2 is issued, and serials MUST be distinct!
-    direct_tls::reconcile_direct_tls_material(
-        &state_dir,
-        &compose_dir,
-        &env_file,
-        &expanded_workloads,
-        &expanded_ids,
-    )
-    .unwrap();
-
+    // Retry through the public entry point, loading the ownership reservation from disk.
     let tls_root = state_dir.join("secrets/direct-tls");
-    let cert1_pem = model::fs::read_bounded(
-        &tls_root.join("gamja-gw-table/tls.crt"),
-        contracts::validation::MAX_PEM_BYTES,
-    )
-    .unwrap();
+    let leaf_one = tls_root.join("gamja-gw-table/tls.crt");
+    let interrupted_cert =
+        model::fs::read_bounded(&leaf_one, contracts::validation::MAX_PEM_BYTES).unwrap();
+    args.with = extra_with.to_vec();
+    execute_up(&runner, &args).unwrap();
+
+    let cert1_pem =
+        model::fs::read_bounded(&leaf_one, contracts::validation::MAX_PEM_BYTES).unwrap();
     let cert2_pem = model::fs::read_bounded(
         &tls_root.join("gamja-gw-sqs/tls.crt"),
         contracts::validation::MAX_PEM_BYTES,
     )
     .unwrap();
+    assert_eq!(
+        cert1_pem, interrupted_cert,
+        "retry must preserve the published leaf"
+    );
     let serial1 = extract_x509_serial_bytes(&cert1_pem);
     let serial2 = extract_x509_serial_bytes(&cert2_pem);
     assert_ne!(
@@ -2348,9 +2507,10 @@ fn round2_finding8_direct_tls_crash_safe_serial_reservation_and_ca_key_mismatch(
         &env_file,
     )
     .unwrap();
+    let mut state = StackState::load(&state_dir).unwrap().unwrap();
     let mismatch_err = direct_tls::reconcile_direct_tls_material(
         &state_dir,
-        &compose_dir,
+        &mut state,
         &env_file,
         &rdb_workloads,
         &rdb_ids,
@@ -2363,6 +2523,18 @@ fn round2_finding8_direct_tls_crash_safe_serial_reservation_and_ca_key_mismatch(
     assert!(
         !tls_root.join("gamja-gw-rdb").exists(),
         "no leaf directory should be created when CA signer verification fails"
+    );
+
+    execute_down(&runner, &purge_args(&args)).unwrap();
+    assert!(
+        !tls_root.exists(),
+        "purge must remove every generated triplet and directory"
+    );
+    assert!(!seed_path.exists());
+    execute_up(&runner, &args).unwrap();
+    assert!(
+        leaf_one.is_file(),
+        "fresh up must recreate the direct TLS tree"
     );
 }
 
@@ -2396,6 +2568,134 @@ fn extract_x509_serial_bytes(cert_pem: &[u8]) -> Vec<u8> {
         assert_eq!(first_tag, 0x02);
         first_val.to_vec()
     }
+}
+
+#[test]
+fn stale_empty_teardown_holds_project_ownership_until_the_daemon_operation_finishes() {
+    let tmp = TempDir::new().unwrap();
+    let runner = FakeComposeRunner::new();
+    let compose_dir = repo_docker_dir();
+    let old = default_up_args(&tmp.path().join("old"), &compose_dir);
+    let replacement = default_up_args(&tmp.path().join("replacement"), &compose_dir);
+    execute_up(&runner, &old).unwrap();
+
+    let project = old.project.as_deref().unwrap();
+    runner.state.lock().projects.remove(project);
+    *runner.up_during_down.lock() = Some(replacement.clone());
+    assert!(
+        execute_down(&runner, &purge_args(&old))
+            .unwrap()
+            .state_purged
+    );
+    assert!(runner.up_during_down.lock().is_none());
+    assert!(!replacement.state_dir.as_ref().unwrap().exists());
+
+    execute_up(&runner, &replacement).unwrap();
+    let new_owner = StackState::load(replacement.state_dir.as_deref().unwrap())
+        .unwrap()
+        .unwrap()
+        .owner_id;
+    let volumes = runner.list_project_volumes(project).unwrap();
+    assert!(!volumes.is_empty());
+    assert!(
+        volumes
+            .iter()
+            .all(|volume| volume.owner_id.as_deref() == Some(&new_owner))
+    );
+    assert!(execute_down(&runner, &purge_args(&old)).is_err());
+    assert_eq!(runner.list_project_volumes(project).unwrap(), volumes);
+}
+
+#[test]
+fn initial_up_preserves_a_preexisting_owner_override() {
+    let tmp = TempDir::new().unwrap();
+    let runner = FakeComposeRunner::new();
+    let state_dir = tmp.path().join("chosen-state");
+    fs::create_dir(&state_dir).unwrap();
+    let override_path = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
+    let contents = b"# user-owned override\nservices: {}\n";
+    model::fs::atomic_write(&override_path, contents, None).unwrap();
+
+    let args = default_up_args(&state_dir, &repo_docker_dir());
+    let err = execute_up(&runner, &args).unwrap_err();
+    assert!(matches!(err, Error::Conflict(ref why) if why.contains("unowned")));
+    assert!(StackState::load(&state_dir).unwrap().is_none());
+    assert!(execute_down(&runner, &purge_args(&args)).is_err());
+    assert_eq!(
+        model::fs::read_bounded(&override_path, 1024).unwrap(),
+        contents
+    );
+    assert!(runner.state.lock().projects.is_empty());
+}
+
+#[test]
+fn compose_adapter_resolves_inherited_interpolation_and_colon_assignments() {
+    const CHILD_CASE: &str = "GAMJA_TEST_COMPOSE_CHILD";
+    if std::env::var_os(CHILD_CASE).is_none() {
+        use std::process::Command;
+
+        if !Command::new("docker")
+            .args(["compose", "version", "--short"])
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            eprintln!("skipping Compose adapter regression because Docker Compose is unavailable");
+            return;
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "up::tests::compose_adapter_resolves_inherited_interpolation_and_colon_assignments",
+            ])
+            .env(CHILD_CASE, "1")
+            .env("NODE_PREFIX", "inherited")
+            .env("GAMJA_AGENT_NODE_ID", "must-be-stripped")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let env_file = tmp.path().join(".env");
+    model::fs::atomic_write(
+        &env_file,
+        b"NODE_PREFIX=file\nGAMJA_AGENT_NODE_ID: \"${NODE_PREFIX}-agent\"\n",
+        None,
+    )
+    .unwrap();
+    let mut ctx = ComposeContext {
+        compose_dir: repo_docker_dir(),
+        env_file,
+        project: "gamja-compose-identity-test".to_owned(),
+        profile: StackProfile::Default,
+        with: vec![],
+        cli_image: DEFAULT_CLI_IMAGE.to_owned(),
+        owner_override_file: None,
+        project_lock: None,
+    };
+    let workloads = enabled_workloads(ctx.profile, &ctx.with);
+    let ids = DockerComposeRunner
+        .resolve_node_ids(&ctx, &workloads)
+        .unwrap();
+    assert_eq!(ids["gamja-agent"], "inherited-agent");
+
+    let yaml =
+        render_owner_override_yaml(&ctx.compose_dir, ctx.profile, "fixture-owner", &ids).unwrap();
+    let override_path = tmp.path().join(OWNER_OVERRIDE_FILE_NAME);
+    write_owner_override(&override_path, &yaml).unwrap();
+    ctx.owner_override_file = Some(override_path);
+    ctx.env_file = tmp.path().join("startup.env");
+    model::fs::atomic_write(&ctx.env_file, b"GAMJA_AGENT_NODE_ID=would-change\n", None).unwrap();
+    let startup_ids = DockerComposeRunner
+        .resolve_node_ids(&ctx, &workloads)
+        .unwrap();
+    assert_eq!(startup_ids, ids);
 }
 
 #[test]

@@ -4,9 +4,10 @@
 use super::{
     paths_match,
     runner::BOOTSTRAP_OWNER_LABEL,
-    spec::{DEFAULT_PROJECT_NAME, OptionalService, ServiceSpec, StackProfile},
-    state::EnvFile,
+    spec::{DEFAULT_PROJECT_NAME, OptionalService, StackProfile},
 };
+#[cfg(test)]
+use super::{spec::ServiceSpec, state::EnvFile};
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
 use std::{
@@ -36,6 +37,7 @@ pub fn resolve_service_token_env_keys(
 /// Resolve each workload's effective `GAMJA_NODE_ID` directly from the active Compose YAML files
 /// evaluated against the Compose-compatible resolved `<state-dir>/.env` values (SSOT), validating
 /// every node ID before any state or Docker mutation.
+#[cfg(test)]
 pub fn resolve_service_node_ids(
     compose_dir: &Path,
     profile: StackProfile,
@@ -76,6 +78,7 @@ pub fn render_owner_override_yaml(
     compose_dir: &Path,
     profile: StackProfile,
     owner_id: &str,
+    node_ids: &BTreeMap<String, String>,
 ) -> Result<String> {
     let mut services = BTreeSet::new();
     let mut volumes = BTreeSet::new();
@@ -91,6 +94,11 @@ pub fn render_owner_override_yaml(
             let _ = writeln!(out, "  {svc}:");
             out.push_str("    labels:\n");
             let _ = writeln!(out, "      {BOOTSTRAP_OWNER_LABEL}: \"{owner_id}\"");
+            // Keep identity fixed when bootstrap later adds generated environment values.
+            if let Some(node_id) = node_ids.get(svc) {
+                out.push_str("    environment:\n");
+                let _ = writeln!(out, "      GAMJA_NODE_ID: \"{node_id}\"");
+            }
         }
     }
     if !volumes.is_empty() {
@@ -114,11 +122,6 @@ pub fn validate_with_services(compose_dir: &Path, with: &[OptionalService]) -> R
     for &extra in with {
         let svc = extra.service_spec().service;
         if !compose_yaml_defines_service(&raw, svc) {
-            if extra == OptionalService::Kvstore {
-                return Err(Error::InvalidArgument(
-                    "optional service `kvstore` (gamja-gw-kvstore) is not yet defined in deploy/docker/compose.yaml (tracked by #701); remove `kvstore` from --with until #701 lands".into(),
-                ));
-            }
             return Err(Error::InvalidArgument(
                 format!(
                     "optional service `{}` ({svc}) is not defined in {}",
@@ -316,7 +319,8 @@ fn extract_compose_service_env(yaml: &str, env_prefix: &str, on_match: &mut dyn 
     }
 }
 
-pub(crate) fn eval_compose_env_expr(expr: &str, resolved_env: &BTreeMap<String, String>) -> String {
+#[cfg(test)]
+fn eval_compose_env_expr(expr: &str, resolved_env: &BTreeMap<String, String>) -> String {
     let unquoted = strip_matching_quotes(expr.trim());
     super::state::interpolate_env_str(unquoted, resolved_env)
 }

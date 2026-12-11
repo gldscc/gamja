@@ -406,9 +406,12 @@ impl ServiceSpec {
 
 pub use super::compose_yaml::{
     compose_project_name, compose_yaml_defines_service, discover_compose_dir,
-    render_owner_override_yaml, resolve_existing_compose_dir, resolve_service_node_ids,
-    resolve_service_token_env_keys, validate_with_services,
+    render_owner_override_yaml, resolve_existing_compose_dir, resolve_service_token_env_keys,
+    validate_with_services,
 };
+
+#[cfg(test)]
+pub use super::compose_yaml::resolve_service_node_ids;
 
 /// Compute all non-controller workloads enabled for `(profile, with)`.
 pub fn enabled_workloads(profile: StackProfile, with: &[OptionalService]) -> Vec<ServiceSpec> {

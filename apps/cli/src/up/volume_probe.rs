@@ -18,12 +18,67 @@ use std::{
     path::Path,
 };
 use volume::{
-    PAGE_BYTES,
+    Address, PAGE_BYTES,
     block_container::{
         BlockSuperblock, RingLane, RingWalHeader, SlabSlotIndex, layout::SLAB_INDEX_SLOT_BYTES,
     },
-    format::{DeviceHeader, ROOT_OFFSETS, Root},
+    device::Group,
+    format::{DeviceHeader, check_segment, physical},
+    page::PageRead,
 };
+
+pub(crate) fn build_internal_probe_args(
+    cli_image: &str,
+    docker_volume: &str,
+    probe_args: &[&str],
+) -> Vec<String> {
+    let mut args = sandboxed_mount_args(cli_image, docker_volume, "ro", "/usr/local/bin/gamja");
+    args.extend(
+        ["up", "--internal-probe"]
+            .into_iter()
+            .chain(probe_args.iter().copied())
+            .map(str::to_owned),
+    );
+    args
+}
+
+pub(crate) fn build_stub_cleanup_args(cli_image: &str, docker_volume: &str) -> Vec<String> {
+    const SCRIPT: &str = "set -eu; if [ -f /mnt/pool.img ] && [ ! -L /mnt/pool.img ] && [ ! -s /mnt/pool.img ]; then rm /mnt/pool.img; fi";
+    let mut args = sandboxed_mount_args(cli_image, docker_volume, "rw", "/bin/sh");
+    args.extend(["-c".to_owned(), SCRIPT.to_owned()]);
+    args
+}
+
+fn sandboxed_mount_args(
+    cli_image: &str,
+    docker_volume: &str,
+    mount_mode: &str,
+    entrypoint: &str,
+) -> Vec<String> {
+    [
+        "run",
+        "--rm",
+        "--log-driver",
+        "none",
+        "--user",
+        "10001:10001",
+        "--network",
+        "none",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges:true",
+        "-v",
+        &format!("{docker_volume}:/mnt:{mount_mode}"),
+        "--entrypoint",
+        entrypoint,
+        cli_image,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
 
 /// Bounded non-secret JSON payload printed by `--internal-probe storage|controller`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,16 +135,12 @@ impl VolumeProbeReport {
 /// 3. Region 2 WAL lanes are formatted (`OverlayWal`/`MetaWal` `RingWalHeader`, plus
 ///    `ApprovalLane0`/`ApprovalLane1` delegated to `Magic::VolumeJournalLog` by `bind_to_shared`,
 ///    which runs only after `Pool::initialize_store_with_slab` commits `FORMAT_KEY`).
-/// 4. Region 3 B-tree `DeviceHeader` and dual-slot `Root` decode with `app_root.is_some()`.
+/// 4. The committed B-tree root contains the Pool format and shared approval binding.
 pub fn inspect_storage_dir(dir: &Path) -> Result<VolumeInitState> {
-    let mut names = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        names.push(entry.file_name().to_string_lossy().into_owned());
-    }
-    if names.is_empty() {
+    let mut entries = fs::read_dir(dir)?;
+    let Some(first) = entries.next().transpose()? else {
         return Ok(VolumeInitState::Empty);
-    }
+    };
 
     let pool_path = dir.join("pool.img");
     let meta = match fs::symlink_metadata(&pool_path) {
@@ -107,7 +158,8 @@ pub fn inspect_storage_dir(dir: &Path) -> Result<VolumeInitState> {
         ));
     }
     let observed_len = meta.len();
-    if observed_len == 0 && names.len() == 1 && names[0] == "pool.img" {
+    if observed_len == 0 && first.file_name() == "pool.img" && entries.next().transpose()?.is_none()
+    {
         return Ok(VolumeInitState::EmptyStorageStub);
     }
     if observed_len < (2 * PAGE_BYTES) as u64 {
@@ -189,36 +241,84 @@ pub fn inspect_storage_dir(dir: &Path) -> Result<VolumeInitState> {
         }
     }
 
-    // Verify Region 3 B-tree DeviceHeader and committed application Root (`app_root.is_some()`).
+    // Verify Region 3's device header and select its witnessed application root.
     let btree_base = layout.btree_region.offset;
     read_exact_at(&mut file, btree_base, &mut page0)?;
-    if let Err(err) = DeviceHeader::decode(&page0) {
-        return Ok(VolumeInitState::PartialOrCorrupt(format!(
-            "pool.img B-tree device header is not initialized: {err}"
-        )));
-    }
-    read_exact_at(&mut file, btree_base + ROOT_OFFSETS[0], &mut page0)?;
-    read_exact_at(&mut file, btree_base + ROOT_OFFSETS[1], &mut page1)?;
-    let Some(root) = [Root::decode(&page0), Root::decode(&page1)]
-        .into_iter()
-        .flatten()
-        .max_by_key(|r| r.generation)
-    else {
-        return Ok(VolumeInitState::PartialOrCorrupt(
-            "pool.img B-tree root is not initialized".to_owned(),
-        ));
+    let header = match DeviceHeader::decode(&page0) {
+        Ok(header) => header,
+        Err(err) => {
+            return Ok(VolumeInitState::PartialOrCorrupt(format!(
+                "pool.img B-tree device header is not initialized: {err}"
+            )));
+        }
     };
-    if root.app_root.is_none() {
+    let root = match Group::inspect_committed_root_buffered(&mut file, btree_base, &header) {
+        Ok(root) => root,
+        Err(err) => {
+            return Ok(VolumeInitState::PartialOrCorrupt(format!(
+                "pool.img B-tree committed root is invalid: {err}"
+            )));
+        }
+    };
+    let Some(app_root) = root.app_root else {
         return Ok(VolumeInitState::PartialOrCorrupt(
             "pool.img has no committed pool format/metadata root (interrupted initialization)"
                 .to_owned(),
         ));
+    };
+    let Some(member) = root.members.iter().find(|member| {
+        member.id == header.id && member.uuid == header.uuid && root.group == header.group
+    }) else {
+        return Ok(VolumeInitState::PartialOrCorrupt(
+            "pool.img committed root does not identify its B-tree device".to_owned(),
+        ));
+    };
+    let reader = ImagePages {
+        file,
+        header,
+        base: btree_base,
+        end: member.tail.min(layout.btree_region.len),
+    };
+    if let Err(err) = pool::Pool::check_committed_shared_binding(app_root, &reader) {
+        return Ok(VolumeInitState::PartialOrCorrupt(format!(
+            "pool.img committed Pool metadata is invalid: {err}"
+        )));
     }
 
     Ok(VolumeInitState::Initialized { ca_pin: None })
 }
 
-fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<()> {
+struct ImagePages {
+    file: File,
+    header: DeviceHeader,
+    base: u64,
+    end: u64,
+}
+
+impl PageRead for ImagePages {
+    fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
+        let offset = physical(address)?;
+        if !(address.offset as usize).is_multiple_of(PAGE_BYTES)
+            || address.device != self.header.id
+            || offset
+                .checked_add(PAGE_BYTES as u64)
+                .is_none_or(|end| end > self.end)
+        {
+            return Err(Error::Corruption(
+                "pool.img B-tree page is outside its committed device window".into(),
+            ));
+        }
+        let mut file = &self.file;
+        let mut page = [0; PAGE_BYTES];
+        let segment_start = offset - u64::from(address.offset);
+        read_exact_at(&mut file, self.base + segment_start, &mut page)?;
+        check_segment(&page, &self.header, address.segment, address.generation)?;
+        read_exact_at(&mut file, self.base + offset, &mut page)?;
+        Ok(page)
+    }
+}
+
+fn read_exact_at(file: &mut (impl Read + Seek), offset: u64, buf: &mut [u8]) -> Result<()> {
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)?;
     Ok(())

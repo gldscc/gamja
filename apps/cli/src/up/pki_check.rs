@@ -3,7 +3,7 @@
 
 use super::runner::VolumeInitState;
 use contracts::controller::PeerRole;
-use model::{Error, Result, crypto::ct_eq_32};
+use model::{Error, Result};
 use pki::{cert_not_after_unix_secs, cert_pem_sha256_pin, parse_cert_chain, peer_principal};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
@@ -28,7 +28,7 @@ pub enum PkiVerification {
 ///
 /// Matches `transport::bootstrap::load_committed_pki` exactly when classifying `Unusable` vs
 /// `Mismatched`, and enforces full WebPKI chain + validity verification via
-/// `pki::tls::verify_client_cert_chain` for `Valid`.
+/// `pki::tls::verify_pinned_client_cert_chain` for `Valid`.
 pub fn verify_pki_identity(
     ca_pem: &[u8],
     cert_pem: &[u8],
@@ -57,16 +57,12 @@ pub fn verify_pki_identity(
     // 2. Past this point, `load_committed_pki` WILL return `Ok(Some(_))` and the service runtime
     //    will retain these credentials without consuming a new join token. Any failure below MUST
     //    be reported as `Mismatched` (fail closed) rather than `Unusable`.
-    let Ok(ca_pin) = cert_pem_sha256_pin(ca_pem) else {
-        return PkiVerification::Mismatched("committed CA certificate PEM is invalid".to_owned());
-    };
-    if !ct_eq_32(&ca_pin, expected_ca_pin) {
-        return PkiVerification::Mismatched(
-            "committed CA certificate does not match the active cluster CA".to_owned(),
-        );
-    }
-    if let Err(err) = pki::tls::verify_client_cert_chain(ca_pem, cert_pem, model::time::now_secs())
-    {
+    if let Err(err) = pki::tls::verify_pinned_client_cert_chain(
+        ca_pem,
+        expected_ca_pin,
+        cert_pem,
+        model::time::now_secs(),
+    ) {
         return PkiVerification::Mismatched(format!(
             "leaf certificate failed cryptographic chain or validity verification: {err}"
         ));

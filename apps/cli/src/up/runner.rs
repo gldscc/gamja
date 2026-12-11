@@ -13,16 +13,19 @@ pub(crate) use super::runner_parse::{
 pub(crate) use super::runner_parse::{is_stripped_docker_env_key, sanitize_docker_env_keys};
 use super::{
     pki_check::PkiVerification,
-    spec::{InitTargetKind, OptionalService, StackProfile},
+    spec::{InitTargetKind, OptionalService, ServiceSpec, StackProfile},
+    volume_probe::{build_internal_probe_args, build_stub_cleanup_args},
 };
 use contracts::controller::PeerRole;
 use model::{Error, Result};
 use pki::cert_pem_sha256_pin;
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
-    path::PathBuf,
+    collections::{BTreeMap, BTreeSet},
+    fs::{File, OpenOptions, TryLockError},
+    path::{Path, PathBuf},
     process::{Command, Output},
+    sync::Arc,
 };
 use zeroize::Zeroizing;
 
@@ -40,6 +43,7 @@ pub struct ComposeContext {
     pub with: Vec<OptionalService>,
     pub cli_image: String,
     pub owner_override_file: Option<PathBuf>,
+    pub(crate) project_lock: Option<Arc<File>>,
 }
 
 /// Docker named volume belonging to a Compose project along with its bootstrap ownership label.
@@ -101,6 +105,13 @@ pub struct JoinTokenIssueParams<'a> {
 /// Dependency-inverted Compose execution port (mocked in deterministic unit tests).
 pub trait ComposeRunner {
     fn check_docker(&self) -> Result<()>;
+    /// Hold exclusive project access from ownership inspection through the last lifecycle action.
+    fn lock_project(&self, project: &str) -> Result<File>;
+    fn resolve_node_ids(
+        &self,
+        ctx: &ComposeContext,
+        workloads: &[ServiceSpec],
+    ) -> Result<BTreeMap<String, String>>;
     /// List all Docker named volumes labeled for `project` along with their bootstrap owner label.
     fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>>;
     /// List all Docker containers labeled for `project` along with their bootstrap owner label.
@@ -157,11 +168,15 @@ pub trait ComposeRunner {
 pub struct DockerComposeRunner;
 
 impl DockerComposeRunner {
-    fn run_docker(&self, args: &[String], cwd: Option<&PathBuf>) -> Result<Output> {
+    fn run_docker(&self, args: &[String], ctx: Option<&ComposeContext>) -> Result<Output> {
         let mut cmd = Command::new("docker");
         sanitize_docker_env(&mut cmd);
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
+        if let Some(ctx) = ctx {
+            cmd.current_dir(&ctx.compose_dir);
+            // Keep the lock alive in Compose if the parent exits while Docker is mutating the project.
+            if let Some(lock) = ctx.project_lock.as_ref() {
+                cmd.stdin(lock.try_clone()?);
+            }
         }
         cmd.args(args);
         cmd.output().map_err(|err| {
@@ -173,80 +188,6 @@ impl DockerComposeRunner {
                 Error::backend_message(format!("failed to execute docker: {err}"))
             }
         })
-    }
-
-    pub(crate) fn build_internal_probe_args(
-        cli_image: &str,
-        docker_volume: &str,
-        probe_args: &[&str],
-    ) -> Vec<String> {
-        let mut args = vec![
-            "run".to_owned(),
-            "--rm".to_owned(),
-            "--log-driver".to_owned(),
-            "none".to_owned(),
-            "--user".to_owned(),
-            "10001:10001".to_owned(),
-            "--network".to_owned(),
-            "none".to_owned(),
-            "--read-only".to_owned(),
-            "--cap-drop".to_owned(),
-            "ALL".to_owned(),
-            "--security-opt".to_owned(),
-            "no-new-privileges:true".to_owned(),
-            "-v".to_owned(),
-            format!("{docker_volume}:/mnt:ro"),
-            "--entrypoint".to_owned(),
-            "/usr/local/bin/gamja".to_owned(),
-            cli_image.to_owned(),
-            "up".to_owned(),
-            "--internal-probe".to_owned(),
-        ];
-        args.extend(probe_args.iter().map(|s| (*s).to_owned()));
-        args
-    }
-
-    fn run_internal_probe(
-        &self,
-        cli_image: &str,
-        docker_volume: &str,
-        probe_args: &[&str],
-    ) -> Result<Output> {
-        let args = Self::build_internal_probe_args(cli_image, docker_volume, probe_args);
-        self.run_docker(&args, None)
-    }
-
-    fn run_volume_sh(
-        &self,
-        cli_image: &str,
-        docker_volume: &str,
-        read_only: bool,
-        script: &str,
-    ) -> Result<Output> {
-        let mount_mode = if read_only { "ro" } else { "rw" };
-        let args = vec![
-            "run".to_owned(),
-            "--rm".to_owned(),
-            "--log-driver".to_owned(),
-            "none".to_owned(),
-            "--user".to_owned(),
-            "10001:10001".to_owned(),
-            "--network".to_owned(),
-            "none".to_owned(),
-            "--read-only".to_owned(),
-            "--cap-drop".to_owned(),
-            "ALL".to_owned(),
-            "--security-opt".to_owned(),
-            "no-new-privileges:true".to_owned(),
-            "-v".to_owned(),
-            format!("{docker_volume}:/mnt:{mount_mode}"),
-            "--entrypoint".to_owned(),
-            "/bin/sh".to_owned(),
-            cli_image.to_owned(),
-            "-c".to_owned(),
-            script.to_owned(),
-        ];
-        self.run_docker(&args, None)
     }
 
     pub(crate) fn base_compose_args(ctx: &ComposeContext, extra_profiles: &[&str]) -> Vec<String> {
@@ -285,7 +226,63 @@ impl DockerComposeRunner {
     }
 }
 
+pub(crate) fn lock_project_file(directory: &Path, daemon: &str, project: &str) -> Result<File> {
+    let key = model::hex::encode(&model::crypto::sha256(
+        format!("{daemon}\n{project}").as_bytes(),
+    ));
+    let path = directory.join(format!("gamja-compose-{key}.lock"));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::Conflict(
+            format!("another Gamja lifecycle operation is in progress for project `{project}`")
+                .into(),
+        )),
+        Err(TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
 impl ComposeRunner for DockerComposeRunner {
+    fn lock_project(&self, project: &str) -> Result<File> {
+        let out = self.run_docker(&["info".into(), "--format".into(), "{{.ID}}".into()], None)?;
+        let id = String::from_utf8_lossy(&out.stdout);
+        let id = id.trim();
+        if !out.status.success() || id.is_empty() {
+            return Err(Error::backend_message(
+                "could not identify the Docker daemon",
+            ));
+        }
+        // The lock pathname must be stable across state directories and TMPDIR overrides.
+        // Retain the lock file so all processes continue to lock the same inode.
+        #[cfg(unix)]
+        let directory = PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let directory = std::env::temp_dir();
+        lock_project_file(&directory, id, project)
+    }
+
+    fn resolve_node_ids(
+        &self,
+        ctx: &ComposeContext,
+        workloads: &[ServiceSpec],
+    ) -> Result<BTreeMap<String, String>> {
+        let mut args = Self::base_compose_args(ctx, &[]);
+        args.extend(["config".into(), "--format".into(), "json".into()]);
+        let out = self.run_docker(&args, Some(ctx))?;
+        if !out.status.success() {
+            // Compose errors may echo arbitrary interpolated environment values.
+            return Err(Error::InvalidArgument(
+                "Docker Compose could not resolve the project configuration for enrollment".into(),
+            ));
+        }
+        super::runner_parse::parse_compose_node_ids(Zeroizing::new(out.stdout), workloads)
+    }
+
     fn check_docker(&self) -> Result<()> {
         let info = self.run_docker(
             &[
@@ -386,7 +383,8 @@ impl ComposeRunner for DockerComposeRunner {
             InitTargetKind::Storage => "storage",
             InitTargetKind::Controller => "controller",
         };
-        let out = self.run_internal_probe(&ctx.cli_image, docker_volume, &[probe_kind, "/mnt"])?;
+        let args = build_internal_probe_args(&ctx.cli_image, docker_volume, &[probe_kind, "/mnt"]);
+        let out = self.run_docker(&args, Some(ctx))?;
         if !out.status.success() {
             return Err(Error::backend_message(format!(
                 "failed to inspect {probe_kind} volume `{docker_volume}`: {}",
@@ -398,8 +396,8 @@ impl ComposeRunner for DockerComposeRunner {
     }
 
     fn remove_empty_storage_stub(&self, ctx: &ComposeContext, docker_volume: &str) -> Result<()> {
-        const SCRIPT: &str = "set -eu; if [ -f /mnt/pool.img ] && [ ! -L /mnt/pool.img ] && [ ! -s /mnt/pool.img ]; then rm /mnt/pool.img; fi";
-        let out = self.run_volume_sh(&ctx.cli_image, docker_volume, false, SCRIPT)?;
+        let args = build_stub_cleanup_args(&ctx.cli_image, docker_volume);
+        let out = self.run_docker(&args, Some(ctx))?;
         if !out.status.success() {
             return Err(Error::backend_message(format!(
                 "failed to clean zero-byte pool.img stub in `{docker_volume}`: {}",
@@ -424,7 +422,7 @@ impl ComposeRunner for DockerComposeRunner {
             "/bin/cat".to_owned(),
             ca_path,
         ]);
-        let out = self.run_docker(&args, Some(&ctx.compose_dir))?;
+        let out = self.run_docker(&args, Some(ctx))?;
         if !out.status.success() {
             return Err(Error::backend_message(format!(
                 "failed to read active cluster CA from `{controller_service}`: {}",
@@ -448,7 +446,7 @@ impl ComposeRunner for DockerComposeRunner {
         expected_node_id: &str,
     ) -> Result<PkiVerification> {
         let pin_hex = model::hex::encode(expected_ca_pin);
-        let out = self.run_internal_probe(
+        let args = build_internal_probe_args(
             &ctx.cli_image,
             docker_volume,
             &[
@@ -458,7 +456,8 @@ impl ComposeRunner for DockerComposeRunner {
                 expected_role.as_str(),
                 expected_node_id,
             ],
-        )?;
+        );
+        let out = self.run_docker(&args, Some(ctx))?;
         if !out.status.success() {
             return Err(Error::backend_message(format!(
                 "failed to inspect PKI volume `{docker_volume}`: {}",
@@ -477,7 +476,7 @@ impl ComposeRunner for DockerComposeRunner {
             "--format".to_owned(),
             "json".to_owned(),
         ]);
-        let out = self.run_docker(&args, Some(&ctx.compose_dir))?;
+        let out = self.run_docker(&args, Some(ctx))?;
         if !out.status.success() {
             return Err(Error::backend_message(format!(
                 "docker compose ps failed: {}",
@@ -491,7 +490,7 @@ impl ComposeRunner for DockerComposeRunner {
     fn compose_run_init(&self, ctx: &ComposeContext, init_service: &str) -> Result<()> {
         let mut args = Self::base_compose_args(ctx, &["init"]);
         args.extend(["run".to_owned(), "--rm".to_owned(), init_service.to_owned()]);
-        let out = self.run_docker(&args, Some(&ctx.compose_dir))?;
+        let out = self.run_docker(&args, Some(ctx))?;
         if !out.status.success() {
             return Err(Error::backend_message(format!(
                 "initializer `{init_service}` failed: {}",
@@ -520,7 +519,7 @@ impl ComposeRunner for DockerComposeRunner {
             timeout_secs.to_string(),
         ]);
         args.extend(services.iter().map(|s| (*s).to_owned()));
-        let out = self.run_docker(&args, Some(&ctx.compose_dir))?;
+        let out = self.run_docker(&args, Some(ctx))?;
         if !out.status.success() {
             return Err(Error::backend_message(format!(
                 "docker compose up failed for [{}]: {}",
@@ -551,7 +550,7 @@ impl ComposeRunner for DockerComposeRunner {
             params.ttl_secs.to_string(),
             params.max_uses.to_string(),
         ]);
-        let out = self.run_docker(&args, Some(&ctx.compose_dir))?;
+        let out = self.run_docker(&args, Some(ctx))?;
         if !out.status.success() {
             return Err(Error::backend_message(format!(
                 "failed to issue join token for `{}` ({}): {}",
@@ -576,7 +575,7 @@ impl ComposeRunner for DockerComposeRunner {
             args.push("--volumes".to_owned());
         }
         args.push("--remove-orphans".to_owned());
-        let out = self.run_docker(&args, Some(&ctx.compose_dir))?;
+        let out = self.run_docker(&args, Some(ctx))?;
         if !out.status.success() {
             return Err(Error::backend_message(format!(
                 "docker compose down failed: {}",

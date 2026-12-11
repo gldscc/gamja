@@ -9,8 +9,8 @@ use super::{
         resolve_existing_compose_dir,
     },
     state::{
-        ENV_FILE_NAME, EnvFile, OWNER_OVERRIDE_FILE_NAME, StackState, default_state_dir,
-        derive_endpoints, purge_state_dir, resolve_admin_password_path,
+        ENV_FILE_NAME, EnvFile, StackState, compose_env_path, default_state_dir, derive_endpoints,
+        owned_override_path, purge_state_dir, resolve_admin_password_path,
     },
     verify_project_ownership,
 };
@@ -66,6 +66,9 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
         &abs_state_dir,
     )?;
 
+    let project_guard = runner.lock_project(&saved.project)?;
+    verify_saved_state(&abs_state_dir, &saved)?;
+
     // Verify live Docker resource ownership BEFORE any mutation or purge.
     let inventory = verify_project_ownership(
         runner,
@@ -100,13 +103,8 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
 
     let env_path = abs_state_dir.join(ENV_FILE_NAME);
     let env_file = EnvFile::load(&env_path)?.unwrap_or_default();
-    let env_for_compose = if env_path.is_file() {
-        env_path.clone()
-    } else {
-        compose_dir.join(".env.example")
-    };
-    let owner_override = abs_state_dir.join(OWNER_OVERRIDE_FILE_NAME);
-    let owner_override_file = owner_override.is_file().then_some(owner_override);
+    let env_for_compose = compose_env_path(&abs_state_dir, &compose_dir)?;
+    let owner_override_file = owned_override_path(&abs_state_dir, &saved)?;
 
     let ctx = ComposeContext {
         compose_dir: compose_dir.clone(),
@@ -116,6 +114,7 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
         with: saved.with.clone(),
         cli_image: resolve_cli_image(&env_file),
         owner_override_file,
+        project_lock: Some(project_guard.into()),
     };
 
     let down_profiles = all_defined_down_profiles(&compose_dir);
@@ -138,6 +137,15 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
         state_purged,
         env_preserved,
     })
+}
+
+fn verify_saved_state(state_dir: &Path, saved: &StackState) -> Result<()> {
+    if StackState::load(state_dir)?.as_ref() != Some(saved) {
+        return Err(Error::Conflict(
+            "local stack state changed during project acquisition".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<LocalStatusSummary> {
@@ -175,6 +183,9 @@ pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<L
         &abs_state_dir,
     )?;
 
+    let project_guard = runner.lock_project(&saved.project)?;
+    verify_saved_state(&abs_state_dir, &saved)?;
+
     // Verify live Docker resource ownership BEFORE reporting status.
     verify_project_ownership(
         runner,
@@ -183,19 +194,14 @@ pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<L
         &abs_state_dir,
     )?;
 
+    let owner_override_file = owned_override_path(&abs_state_dir, &saved)?;
     let profile = saved.profile;
     let with = saved.with;
     let project = saved.project;
 
     let env_path = abs_state_dir.join(ENV_FILE_NAME);
     let env_file = EnvFile::load(&env_path)?.unwrap_or_default();
-    let env_for_compose = if env_path.is_file() {
-        env_path
-    } else {
-        compose_dir.join(".env.example")
-    };
-    let owner_override = abs_state_dir.join(OWNER_OVERRIDE_FILE_NAME);
-    let owner_override_file = owner_override.is_file().then_some(owner_override);
+    let env_for_compose = compose_env_path(&abs_state_dir, &compose_dir)?;
 
     let ctx = ComposeContext {
         compose_dir: compose_dir.clone(),
@@ -205,6 +211,7 @@ pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<L
         with: with.clone(),
         cli_image: resolve_cli_image(&env_file),
         owner_override_file,
+        project_lock: Some(project_guard.into()),
     };
 
     let ps_by_service = index_ps(runner.compose_ps(&ctx)?);

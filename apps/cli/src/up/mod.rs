@@ -207,6 +207,7 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
 
     let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
     let saved = StackState::load(&state_dir)?;
+    let project_guard;
 
     // Reject incompatible profile/project/compose-dir transitions AND verify live Docker resource
     // ownership BEFORE mutating any state file or Docker resource.
@@ -243,6 +244,7 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
                 &existing.compose_dir,
                 &state_dir,
             )?;
+            project_guard = runner.lock_project(&existing.project)?;
             let inventory = verify_project_ownership(
                 runner,
                 &existing.project,
@@ -264,6 +266,7 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
                 .project
                 .clone()
                 .unwrap_or_else(|| compose_project_name(&compose_dir));
+            project_guard = runner.lock_project(&project)?;
             let inventory = verify_project_ownership(runner, &project, None, &state_dir)?;
             let owner_id = generate_owner_id()?;
             (
@@ -276,46 +279,61 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
             )
         };
 
+    if StackState::load(&state_dir)? != saved {
+        return Err(Error::Conflict(
+            "local stack state changed during project acquisition".into(),
+        ));
+    }
     let with = merge_with_services(saved.as_ref().map(|s| s.with.as_slice()), &args.with);
     validate_with_services(&compose_dir, &with)?;
 
     let workloads = enabled_workloads(profile, &with);
 
-    // 2. Validate `.env` syntax + node IDs + direct TLS tree, then write or reuse
-    //    <state-dir>/.env (0600) + admin credentials + .gitignore in git trees.
-    let mut prepared = prepare_state_env(&state_dir, &compose_dir, profile, &with, &workloads)?;
-    let abs_state_dir = prepared
-        .env_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or(state_dir);
+    let abs_state_dir = state::absolutize_path(&state_dir);
+    let owner_override_path = abs_state_dir.join(OWNER_OVERRIDE_FILE_NAME);
+    state::validate_owner_override_path(&owner_override_path, &prior_owned_files)?;
 
-    let owner_override_yaml = render_owner_override_yaml(&compose_dir, profile, &owner_id)?;
-    let owner_override_path = write_owner_override(&abs_state_dir, &owner_override_yaml)?;
-
-    let mut owned_files = prior_owned_files;
-    owned_files.extend(prepared.owned_files.iter().cloned());
-    owned_files.insert(OWNER_OVERRIDE_FILE_NAME.to_owned());
-
-    let stack_state = StackState {
-        owner_id,
+    let mut ctx = ComposeContext {
+        compose_dir: compose_dir.clone(),
+        env_file: state::compose_env_path(&abs_state_dir, &compose_dir)?,
+        project: project.clone(),
         profile,
         with: with.clone(),
-        compose_dir: compose_dir.clone(),
-        project: project.clone(),
-        owned_files,
+        cli_image: DEFAULT_CLI_IMAGE.to_owned(),
+        owner_override_file: None,
+        project_lock: Some(project_guard.into()),
     };
-    stack_state.save(&abs_state_dir)?;
+    let effective_node_ids = runner.resolve_node_ids(&ctx, &workloads)?;
+    let owner_override_yaml =
+        render_owner_override_yaml(&compose_dir, profile, &owner_id, &effective_node_ids)?;
 
-    let ctx = ComposeContext {
-        compose_dir,
-        env_file: prepared.env_path.clone(),
-        project: project.clone(),
+    let mut stack_state = StackState {
+        owner_id,
         profile,
         with,
-        cli_image: resolve_cli_image(&prepared.env_file),
-        owner_override_file: Some(owner_override_path),
+        compose_dir,
+        project: project.clone(),
+        owned_files: prior_owned_files,
+        pending_direct_tls_files: saved
+            .map(|state| state.pending_direct_tls_files)
+            .unwrap_or_default(),
     };
+    let mut prepared = prepare_state_env(
+        &abs_state_dir,
+        &mut stack_state,
+        &workloads,
+        &effective_node_ids,
+    )?;
+    state::validate_owner_override_path(&owner_override_path, &stack_state.owned_files)?;
+    stack_state
+        .owned_files
+        .insert(OWNER_OVERRIDE_FILE_NAME.to_owned());
+    stack_state.save(&abs_state_dir)?;
+    write_owner_override(&owner_override_path, &owner_override_yaml)?;
+
+    ctx.env_file = prepared.env_path.clone();
+    ctx.cli_image = resolve_cli_image(&prepared.env_file);
+    ctx.owner_override_file = Some(owner_override_path);
 
     let mut started_services = Vec::new();
     let mut tokens_issued_count = 0usize;
@@ -378,11 +396,12 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
             let token_keys = resolve_service_token_env_keys(&ctx.compose_dir, profile)?;
             let mut env_dirty = false;
             for svc in &workloads_to_start {
-                let effective_node_id = prepared
-                    .effective_node_ids
-                    .get(svc.service)
-                    .map(String::as_str)
-                    .unwrap_or(svc.node_id);
+                let effective_node_id = effective_node_ids.get(svc.service).ok_or_else(|| {
+                    Error::backend_message(format!(
+                        "Compose identity missing for `{}`",
+                        svc.service
+                    ))
+                })?;
                 if matches!(
                     check_workload_enrollment(
                         runner,

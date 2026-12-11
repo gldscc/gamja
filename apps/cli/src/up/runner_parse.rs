@@ -3,12 +3,14 @@
 use super::{
     pki_check::PkiVerification,
     runner::{ContainerStatus, ProjectContainer, ProjectVolume, VolumeInitState},
+    spec::ServiceSpec,
     state::redact_sensitive_output,
     volume_probe::VolumeProbeReport,
 };
 use contracts::controller::IssuedJoinToken;
 use model::{Error, Result};
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsStr,
     process::{Command, Output},
@@ -40,6 +42,52 @@ where
             cmd.env_remove(key_ref);
         }
     }
+}
+
+/// Extract only the identities needed by bootstrap from Compose's rendered project.
+pub(crate) fn parse_compose_node_ids(
+    raw: Zeroizing<Vec<u8>>,
+    workloads: &[ServiceSpec],
+) -> Result<BTreeMap<String, String>> {
+    #[derive(serde::Deserialize)]
+    struct Project {
+        services: BTreeMap<String, Service>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Service {
+        environment: Option<Identity>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Identity {
+        #[serde(rename = "GAMJA_NODE_ID")]
+        node_id: Option<String>,
+    }
+
+    let project: Project = serde_json::from_slice(&raw)
+        .map_err(|_| Error::backend_message("invalid JSON from docker compose config"))?;
+    workloads
+        .iter()
+        .map(|workload| {
+            let node_id = project
+                .services
+                .get(workload.service)
+                .and_then(|service| service.environment.as_ref())
+                .and_then(|env| env.node_id.as_ref())
+                .filter(|id| pki::validate_node_id(id).is_ok())
+                .ok_or_else(|| {
+                    Error::InvalidArgument(
+                        format!(
+                            "missing or invalid effective GAMJA_NODE_ID for service `{}`",
+                            workload.service
+                        )
+                        .into(),
+                    )
+                })?;
+            Ok((workload.service.to_owned(), node_id.to_string()))
+        })
+        .collect()
 }
 
 /// Parse `IssuedJoinToken` JSON output from `gamja-controller join-token issue` without ever

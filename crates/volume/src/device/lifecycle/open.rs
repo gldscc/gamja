@@ -226,7 +226,26 @@ impl Group {
         io::read(&file, 0, page.as_mut_slice())?;
         let sb = crate::block_container::BlockSuperblock::decode(&*page)?;
         let target_file = file.with_window(sb.btree_region.offset, sb.btree_region.len)?;
-        RootSelection::read(&target_file, header).map(|selection| selection.committed)
+        RootSelection::read(header, |offset, page| io::read(&target_file, offset, page))
+            .map(|selection| selection.committed)
+    }
+
+    /// Inspect the witnessed root from a buffered reader positioned by B-tree region offsets.
+    /// This opens no device handles, takes no ownership lock, and performs no repair.
+    pub fn inspect_committed_root_buffered(
+        reader: &mut (impl std::io::Read + std::io::Seek),
+        btree_base: u64,
+        header: &DeviceHeader,
+    ) -> Result<Root> {
+        RootSelection::read(header, |offset, page| {
+            let offset = btree_base
+                .checked_add(offset)
+                .ok_or_else(|| Error::Corruption("B-tree root page offset overflow".into()))?;
+            reader.seek(std::io::SeekFrom::Start(offset))?;
+            reader.read_exact(page)?;
+            Ok(())
+        })
+        .map(|selection| selection.committed)
     }
 
     fn open_with_repair(paths: &[PathBuf], repair: Repair) -> Result<Self> {
@@ -238,7 +257,9 @@ impl Group {
             witness,
             offsets,
             valid_witnesses,
-        } = RootSelection::read(&devices[0].physical.file, &devices[0].header)?;
+        } = RootSelection::read(&devices[0].header, |offset, page| {
+            io::read(&devices[0].physical.file, offset, page)
+        })?;
         bind_committed_members(&mut devices, &committed)?;
 
         let mut result = Self::from_recovered(devices, committed, root_slot, block_container);

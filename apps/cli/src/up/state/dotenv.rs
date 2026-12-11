@@ -27,7 +27,7 @@ impl EnvFile {
     }
 
     /// Resolve all key/value assignments in order using Docker Compose dotenv semantics:
-    /// - optional `export ` prefix
+    /// - optional `export ` prefix and equals or colon assignment delimiters
     /// - single-quoted literals (`'...'`, no escapes, no interpolation)
     /// - double-quoted strings (`"..."`, standard escapes + `${VAR}` / `$VAR` interpolation)
     /// - unquoted values (strips whitespace-preceded `# comment`, interpolates `${VAR}` / `$VAR`)
@@ -44,7 +44,7 @@ impl EnvFile {
                 .strip_prefix("export ")
                 .unwrap_or(trimmed)
                 .trim_start();
-            let Some((raw_key, raw_val)) = body.split_once('=') else {
+            let Some((raw_key, raw_val)) = body.split_once(['=', ':']) else {
                 continue;
             };
             let key = raw_key.trim();
@@ -67,7 +67,7 @@ impl EnvFile {
     /// Update `key=value` in place if present, or append it if absent. Returns true if changed.
     pub fn set(&mut self, key: &str, value: &str) -> bool {
         let rendered = format!("{key}={value}");
-        for line in &mut self.lines {
+        for line in self.lines.iter_mut().rev() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -76,7 +76,7 @@ impl EnvFile {
                 .strip_prefix("export ")
                 .unwrap_or(trimmed)
                 .trim_start();
-            if let Some((k, _)) = body.split_once('=')
+            if let Some((k, _)) = body.split_once(['=', ':'])
                 && k.trim() == key
             {
                 if line == &rendered {
