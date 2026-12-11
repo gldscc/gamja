@@ -487,7 +487,7 @@ describe('RegistryView image list and manifest detail error, stale, and empty st
         expect(api.getRegistry).toHaveBeenCalledTimes(callsBeforeDelete + 1);
         expect(api.getRegistry).toHaveBeenLastCalledWith(
           { repository: 'ml/app', manifests: transition === 'mode change' },
-          { csrf: 'csrf-user' },
+          { csrf: 'csrf-user', signal: expect.any(AbortSignal) },
         );
       }
     },
@@ -567,7 +567,7 @@ describe('RegistryView image list and manifest detail error, stale, and empty st
     if (nextRepo === 'ml/app') {
       expect(api.getRegistry).toHaveBeenLastCalledWith(
         { repository: 'ml/app', manifests: false },
-        { csrf: 'csrf-user' },
+        { csrf: 'csrf-user', signal: expect.any(AbortSignal) },
       );
     }
   });

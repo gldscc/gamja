@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { useBranchRequestScope } from '@/hooks/useBranchRequestScope';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
-import { useResource } from '@/hooks/useResource';
+import { useCursorPage } from '@/hooks/useCursorPage';
 import {
   ApiError,
   containerCommand,
@@ -16,37 +16,11 @@ import type {
   BucketObject,
   BucketQuotaIlmSummary,
   ContainerRecord,
-  UploadSession,
+  UploadListResponse,
   UserCatalogResponse,
   UserUsageResponse,
 } from '@/lib/types';
 import { useBucketUploads } from './useBucketUploads';
-
-interface ObjectsResourceData {
-  catalogPage: UserCatalogResponse | null;
-  pendingUploads: UploadSession[];
-  pendingUploadsError: Error | null;
-  pendingUploadsUpdatedAt: number | null;
-}
-
-const EMPTY_OBJECTS_DATA: ObjectsResourceData = {
-  catalogPage: null,
-  pendingUploads: [],
-  pendingUploadsError: null,
-  pendingUploadsUpdatedAt: null,
-};
-
-function reconcileObjectsData(
-  prev: ObjectsResourceData | undefined,
-  loaded: ObjectsResourceData,
-): ObjectsResourceData {
-  if (!loaded.pendingUploadsError || !prev) return loaded;
-  return {
-    ...loaded,
-    pendingUploads: prev.pendingUploads,
-    pendingUploadsUpdatedAt: prev.pendingUploadsUpdatedAt,
-  };
-}
 
 export interface UseBucketsViewParams {
   csrfToken: string;
@@ -71,7 +45,6 @@ export function useBucketsView({
 
   const [prefix, setPrefix] = React.useState('');
   const [prefixInput, setPrefixInput] = React.useState('');
-  const [objectPage, setObjectPage] = React.useState(1);
   const [selectedBranch, setBranch] = React.useState('main');
   const [asOfInput, setAsOf] = React.useState('');
   const [selectionTarget, setSelectionTarget] = React.useState(selectedBucket);
@@ -136,73 +109,65 @@ export function useBucketsView({
   const scope = useBranchRequestScope(selectedBucket, selectedBranch, asOfInput, prefix);
 
   React.useLayoutEffect(() => {
-    setObjectPage(1);
     setMkdirOpen(false);
     setDeleteObjTarget(null);
     setCopyTarget(null);
     setPresignTarget(null);
   }, [scope]);
 
-  const objectsResource = useResource<ObjectsResourceData>(
-    async ({ signal }) => {
+  const objectsResource = useCursorPage<UserCatalogResponse>(
+    scope.key,
+    async (cursor, signal) => {
       const options = scope.optionsForDispatch();
-      if (!selectedBucket || options === null) return EMPTY_OBJECTS_DATA;
-      const res = await getCatalog(
-        {
-          bucket: selectedBucket,
-          prefix,
-          after: null,
-          limit: 200,
-          folders: true,
-        },
-        {
-          csrf: csrfToken,
-          ...options,
-          signal,
-        },
+      if (!selectedBucket || options === null) return null;
+      return getCatalog(
+        { bucket: selectedBucket, prefix, after: cursor, limit: 20, folders: true },
+        { csrf: csrfToken, ...options, signal },
       );
-      // A retired catalog response must not dispatch a dependent request.
-      signal.throwIfAborted();
-      if (!res.resumable) {
-        return {
-          catalogPage: res,
-          pendingUploads: [],
-          pendingUploadsError: null,
-          pendingUploadsUpdatedAt: null,
-        };
-      }
-      const upRes = await settle(
-        uploadCommand<{ sessions?: UploadSession[] }>(
-          { csrf: csrfToken, kind: 'objects', share: selectedBucket, path: prefix },
-          'list',
-          {},
-          { signal },
-        ),
-      );
-      return upRes.ok
-        ? {
-            catalogPage: res,
-            pendingUploads: upRes.value.sessions ?? [],
-            pendingUploadsError: null,
-            pendingUploadsUpdatedAt: Date.now(),
-          }
-        : {
-            catalogPage: res,
-            pendingUploads: [],
-            pendingUploadsError: upRes.error,
-            pendingUploadsUpdatedAt: null,
-          };
     },
-    [csrfToken, scope, selectedBucket, prefix],
-    { key: scope.key, reconcile: reconcileObjectsData },
+    [csrfToken, scope],
   );
 
-  const loadObjects = objectsResource.reload;
-  const objectsData = objectsResource.data ?? EMPTY_OBJECTS_DATA;
-  const catalogPage = objectsData.catalogPage;
-  const pendingUploads = objectsData.pendingUploads;
-  const pendingUploadsError = objectsData.pendingUploadsError;
-  const pendingUploadsUpdatedAt = objectsData.pendingUploadsUpdatedAt;
+  const catalogPage = objectsResource.data ?? null;
+  // Upload availability is a catalog capability, not part of the object page's
+  // cursor. Keep that capability for this scope while changing object pages.
+  const [uploadSupport, setUploadSupport] = React.useState({ scope, resumable: false });
+  const resumable = catalogPage
+    ? Boolean(catalogPage.resumable)
+    : uploadSupport.scope === scope && uploadSupport.resumable;
+  if (uploadSupport.scope !== scope || uploadSupport.resumable !== resumable) {
+    setUploadSupport({ scope, resumable });
+  }
+
+  const pendingUploadsResource = useCursorPage<UploadListResponse>(
+    JSON.stringify([scope.key, resumable]),
+    async (cursor, signal) => {
+      if (!selectedBucket || !resumable || scope.optionsForDispatch() === null) return null;
+      return uploadCommand<UploadListResponse>(
+        { csrf: csrfToken, kind: 'objects', share: selectedBucket, path: prefix },
+        'list',
+        { after: cursor },
+        { signal },
+      );
+    },
+    [csrfToken, scope],
+  );
+
+  async function loadObjects() {
+    await Promise.all([
+      objectsResource.reload(),
+      ...(resumable ? [pendingUploadsResource.reload()] : []),
+    ]);
+  }
+
+  async function restartObjects() {
+    if (scope.optionsForDispatch() === null) return;
+    await Promise.all([
+      objectsResource.restart(),
+      ...(resumable ? [pendingUploadsResource.restart()] : []),
+    ]);
+  }
+
   const loadingObjects =
     objectsResource.refreshing && Boolean(selectedBucket) && scope.options !== null;
   const objectsError = objectsResource.error;
@@ -230,7 +195,7 @@ export function useBucketsView({
     selectedBucket,
     prefix,
     catalogPage,
-    onReloadObjects: loadObjects,
+    onReloadObjects: restartObjects,
     canDispatch: () => scope.optionsForDispatch() !== null,
   });
 
@@ -275,8 +240,7 @@ export function useBucketsView({
     setPrefixInput,
     catalogPage,
     scopeKey: scope.key,
-    objectPage,
-    setObjectPage,
+    objectNavigation: objectsResource.navigation,
     selectedBranch,
     setSelectedBranch,
     asOfInput,
@@ -284,9 +248,7 @@ export function useBucketsView({
     loadingObjects,
     objectsError,
     objectsUpdatedAt,
-    pendingUploads,
-    pendingUploadsError,
-    pendingUploadsUpdatedAt,
+    pendingUploadsResource,
     mkdirOpen,
     setMkdirOpen: (value: boolean) => setCurrentAction(setMkdirOpen, value),
     deleteObjTarget,
@@ -300,6 +262,7 @@ export function useBucketsView({
     setMountOpen,
     loadBuckets,
     loadObjects,
+    restartObjects,
     navigatePrefix,
     ...uploads,
   };

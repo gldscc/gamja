@@ -1,7 +1,6 @@
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
-import * as React from 'react';
 import { ArrowLeft, ChevronRight, Copy, Layers, RefreshCw, Trash2 } from 'lucide-react';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
 import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
 import { useToast } from '@/components/shared/notifications';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
@@ -18,7 +17,7 @@ import {
 } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
-import type { Resource } from '@/hooks/useResource';
+import type { CursorResource } from '@/hooks/useCursorPage';
 import { byteText } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, RegistryImage, RegistryQueryResponse } from '@/lib/types';
@@ -30,7 +29,7 @@ interface RepositoryImagesViewProps {
   selectedRepo: string;
   mode: 'tags' | 'manifests';
   repoData: RegistryQueryResponse | null;
-  imagesResource: Resource<RegistryQueryResponse | null>;
+  imagesResource: CursorResource<RegistryQueryResponse>;
   deleteTarget: RegistryImage | null;
   mountOpen: boolean;
   mountTargetRepo: string | null;
@@ -65,20 +64,13 @@ export function RepositoryImagesView({
 }: RepositoryImagesViewProps) {
   const { toast } = useToast();
   const { copy } = useCopyToClipboard();
-  const [imagePage, setImagePage] = React.useState(1);
-  const [imagePageSize, setImagePageSize] = React.useState(10);
 
   const repoImagesData = imagesResource.data ?? null;
   const hasImages = repoImagesData !== null;
 
-  React.useEffect(() => {
-    setImagePage(1);
-  }, [selectedRepo, mode, repoImagesData]);
-
   const images = (repoImagesData?.items ?? []).filter(
     (x): x is RegistryImage => typeof x === 'object' && x !== null && 'reference' in x,
   );
-  const pagedImages = paginateSlice(images, imagePage, imagePageSize);
   const registryHost = (repoImagesData?.endpoint || repoData?.endpoint || 'registry.local').replace(
     /^https?:\/\//,
     '',
@@ -156,18 +148,25 @@ export function RepositoryImagesView({
           </TableHeader>
           <TableBody>
             {repoImagesData && repoImagesData.configured === false ? (
-              <TableEmptyRow colSpan={5} message={t('empty.registry_unconfigured', undefined, locale)} />
-            ) : pagedImages.rows.length === 0 ? (
+              <TableEmptyRow
+                colSpan={5}
+                message={t('empty.registry_unconfigured', undefined, locale)}
+              />
+            ) : images.length === 0 ? (
               <TableStateRow
                 colSpan={5}
                 subject={imagesSubject}
                 loading={hasImages ? false : imagesResource.refreshing}
                 error={hasImages ? null : imagesResource.error}
-                emptyMessage={t('empty.images', undefined, locale)}
+                emptyMessage={cursorEmptyMessage(
+                  imagesResource.navigation,
+                  t('empty.images', undefined, locale),
+                  locale,
+                )}
                 onRetry={() => void imagesResource.reload()}
               />
             ) : (
-              pagedImages.rows.map((img) => (
+              images.map((img) => (
                 <TableRow key={`${img.reference}-${img.digest}`}>
                   <TableCell>
                     <button
@@ -205,12 +204,9 @@ export function RepositoryImagesView({
           </TableBody>
         </Table>
 
-        <PaginationBar
-          total={images.length}
-          page={pagedImages.window.page}
-          pageSize={imagePageSize}
-          onPageChange={setImagePage}
-          onPageSizeChange={setImagePageSize}
+        <CursorPaginationBar
+          navigation={imagesResource.navigation}
+          locale={locale}
           ariaLabel={t('registry.images_pagination', undefined, locale)}
         />
       </Card>

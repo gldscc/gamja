@@ -1,7 +1,8 @@
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { ChevronRight, Layers, Package, Plus, RefreshCw, Search } from 'lucide-react';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
+import type { CursorNavigation } from '@/hooks/useCursorPage';
 import { ProjectionMountSection } from '@/components/shared/ProjectionMountSection';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -36,6 +37,8 @@ interface RepositoryListViewProps {
   loadingRepos: boolean;
   reposError: Error | null;
   reposUpdatedAt: number | null;
+  reposNavigation: CursorNavigation;
+  onRefreshRepos: () => Promise<void>;
   usageError: Error | null;
   createRepoOpen: boolean;
   newRepoName: string;
@@ -62,6 +65,8 @@ export function RepositoryListView({
   loadingRepos,
   reposError,
   reposUpdatedAt,
+  reposNavigation,
+  onRefreshRepos,
   usageError,
   createRepoOpen,
   newRepoName,
@@ -78,16 +83,7 @@ export function RepositoryListView({
   onMountOpenChange,
   onOpenMount,
 }: RepositoryListViewProps) {
-  const [repoPage, setRepoPage] = React.useState(1);
-  const [repoPageSize, setRepoPageSize] = React.useState(10);
-
   const repos = (repoData?.items ?? []).filter((x): x is string => typeof x === 'string');
-  const pagedRepos = paginateSlice(repos, repoPage, repoPageSize);
-
-  async function refreshWithReset(prefix: string) {
-    setRepoPage(1);
-    await onLoadRepos(prefix);
-  }
 
   return (
     <div className="space-y-4">
@@ -96,7 +92,7 @@ export function RepositoryListView({
           error={reposError}
           subject={t('registry.repos_subject', undefined, locale)}
           updatedAt={reposUpdatedAt}
-          onRetry={() => void onLoadRepos(prefixInput)}
+          onRetry={() => void onRefreshRepos()}
           retrying={loadingRepos}
         />
       )}
@@ -105,7 +101,7 @@ export function RepositoryListView({
           error={usageError}
           subject={t('registry.usage_subject', undefined, locale)}
           updatedAt={null}
-          onRetry={() => void onLoadRepos(prefixInput)}
+          onRetry={() => void onRefreshRepos()}
           retrying={loadingRepos}
         />
       )}
@@ -119,7 +115,7 @@ export function RepositoryListView({
                 if (repoData?.can_catalog === false && prefixInput.trim()) {
                   onSelectRepo(prefixInput.trim());
                 } else {
-                  void refreshWithReset(prefixInput);
+                  void onLoadRepos(prefixInput);
                 }
               }}
               className="flex items-center gap-2"
@@ -152,7 +148,7 @@ export function RepositoryListView({
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => void refreshWithReset(prefixInput)}
+              onClick={() => void onRefreshRepos()}
               disabled={loadingRepos}
               icon={RefreshCw}
             >
@@ -172,18 +168,25 @@ export function RepositoryListView({
           </TableHeader>
           <TableBody>
             {repoData && !repoData.configured ? (
-              <TableEmptyRow colSpan={4} message={t('empty.registry_unconfigured', undefined, locale)} />
-            ) : pagedRepos.rows.length === 0 ? (
+              <TableEmptyRow
+                colSpan={4}
+                message={t('empty.registry_unconfigured', undefined, locale)}
+              />
+            ) : repos.length === 0 ? (
               <TableStateRow
                 colSpan={4}
                 subject={t('registry.repos_subject', undefined, locale)}
                 loading={loadingRepos}
                 error={repoData ? null : reposError}
-                emptyMessage={t('registry.empty', undefined, locale)}
-                onRetry={() => void onLoadRepos(prefixInput)}
+                emptyMessage={cursorEmptyMessage(
+                  reposNavigation,
+                  t('registry.empty', undefined, locale),
+                  locale,
+                )}
+                onRetry={() => void onRefreshRepos()}
               />
             ) : (
-              pagedRepos.rows.map((repo) => {
+              repos.map((repo) => {
                 const sp = usage?.spaces.find((u) => u.kind === 'registry' && u.name === repo);
                 return (
                   <TableRow key={repo}>
@@ -222,12 +225,9 @@ export function RepositoryListView({
           </TableBody>
         </Table>
 
-        <PaginationBar
-          total={repos.length}
-          page={pagedRepos.window.page}
-          pageSize={repoPageSize}
-          onPageChange={setRepoPage}
-          onPageSizeChange={setRepoPageSize}
+        <CursorPaginationBar
+          navigation={reposNavigation}
+          locale={locale}
           ariaLabel={t('registry.repos_pagination', undefined, locale)}
         />
       </Card>

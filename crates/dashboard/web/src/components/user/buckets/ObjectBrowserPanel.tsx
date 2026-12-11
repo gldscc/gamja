@@ -1,6 +1,6 @@
-import * as React from 'react';
 import { Copy, Search } from 'lucide-react';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
+import type { CursorNavigation, CursorResource } from '@/hooks/useCursorPage';
 import { StaleNotice } from '@/components/shared/state';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
@@ -9,7 +9,13 @@ import { Input } from '@/components/ui/input';
 import { Table, TableBody, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { t } from '@/lib/i18n';
-import type { BucketObject, Locale, UploadSession, UserCatalogResponse } from '@/lib/types';
+import type {
+  BucketObject,
+  Locale,
+  UploadListResponse,
+  UploadSession,
+  UserCatalogResponse,
+} from '@/lib/types';
 import { ObjectBrowserRows, type ObjectRow } from './ObjectBrowserRows';
 import { ObjectBrowserToolbar } from './ObjectBrowserToolbar';
 import { PendingUploadsCard } from './PendingUploadsCard';
@@ -25,16 +31,13 @@ export interface ObjectBrowserPanelProps {
   loadingObjects: boolean;
   objectsError: Error | null;
   objectsUpdatedAt: number | null;
-  objectPage: number;
-  onObjectPageChange: (page: number) => void;
+  objectNavigation: CursorNavigation;
   uploadBusy: boolean;
   uploadProgress: number | null;
   uploadStatusText: string;
   onUploadFile: (file: File, resumeSession?: UploadSession) => Promise<void>;
   onCancelUpload: () => void;
-  pendingUploads: UploadSession[];
-  pendingUploadsError: Error | null;
-  pendingUploadsUpdatedAt: number | null;
+  pendingUploadsResource: CursorResource<UploadListResponse>;
   onDiscardUpload: (session: UploadSession) => Promise<void>;
   s3Endpoint: string | null;
   locale: Locale;
@@ -56,16 +59,13 @@ export function ObjectBrowserPanel({
   loadingObjects,
   objectsError,
   objectsUpdatedAt,
-  objectPage,
-  onObjectPageChange,
+  objectNavigation,
   uploadBusy,
   uploadProgress,
   uploadStatusText,
   onUploadFile,
   onCancelUpload,
-  pendingUploads,
-  pendingUploadsError,
-  pendingUploadsUpdatedAt,
+  pendingUploadsResource,
   onDiscardUpload,
   s3Endpoint,
   locale,
@@ -77,7 +77,6 @@ export function ObjectBrowserPanel({
 }: ObjectBrowserPanelProps) {
   const { toast } = useToast();
   const { copy } = useCopyToClipboard();
-  const [objectPageSize, setObjectPageSize] = React.useState(10);
 
   const folderRows: ObjectRow[] = (catalogPage?.prefixes ?? []).map((p) => ({
     kind: 'prefix',
@@ -92,7 +91,6 @@ export function ObjectBrowserPanel({
       obj,
     }));
   const allRows = [...folderRows, ...objectRows];
-  const pagedRows = paginateSlice(allRows, objectPage, objectPageSize);
 
   return (
     <>
@@ -158,7 +156,12 @@ export function ObjectBrowserPanel({
           </TableHeader>
           <TableBody>
             <ObjectBrowserRows
-              rows={pagedRows.rows}
+              rows={allRows}
+              emptyMessage={cursorEmptyMessage(
+                objectNavigation,
+                t('empty.objects', undefined, locale),
+                locale,
+              )}
               selectedBucket={selectedBucket}
               loadingObjects={loadingObjects}
               objectsError={allRows.length === 0 ? objectsError : null}
@@ -172,27 +175,20 @@ export function ObjectBrowserPanel({
           </TableBody>
         </Table>
 
-        <PaginationBar
-          total={allRows.length}
-          page={pagedRows.window.page}
-          pageSize={objectPageSize}
-          onPageChange={onObjectPageChange}
-          onPageSizeChange={setObjectPageSize}
+        <CursorPaginationBar
+          navigation={objectNavigation}
+          locale={locale}
           ariaLabel={t('buckets.objects_pagination', undefined, locale)}
         />
       </Card>
 
       <PendingUploadsCard
         key={'pending:' + scopeKey}
-        pendingUploads={pendingUploads}
-        error={pendingUploadsError}
-        updatedAt={pendingUploadsUpdatedAt}
-        loading={loadingObjects}
+        resource={pendingUploadsResource}
         locale={locale}
-        uploadBusy={uploadBusy}
+        uploadBusy={uploadBusy || !catalogPage}
         onUploadFile={onUploadFile}
         onDiscardUpload={onDiscardUpload}
-        onRetry={() => void onRefresh()}
       />
 
       {s3Endpoint && (

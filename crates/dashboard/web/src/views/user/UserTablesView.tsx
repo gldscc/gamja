@@ -9,7 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useBranchRequestScope } from '@/hooks/useBranchRequestScope';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
-import { useResource } from '@/hooks/useResource';
+import { useCursorPage } from '@/hooks/useCursorPage';
 import { loadUserTablesCatalog } from '@/hooks/useUserInventory';
 import {
   getUserEndpoints,
@@ -20,7 +20,7 @@ import {
 import { t } from '@/lib/i18n';
 import type {
   Locale,
-  TableItemRecord,
+  TableItemsResponse,
   TableItemsQueryRequest,
   TableOverviewView,
 } from '@/lib/types';
@@ -62,7 +62,6 @@ export function UserTablesView({
   const [itemMode, setItemMode] = React.useState<'scan' | 'query' | 'get'>('scan');
   const [queryPk, setQueryPk] = React.useState('');
   const [querySk, setQuerySk] = React.useState('');
-  const [itemPage, setItemPage] = React.useState(1);
 
   const tablesReq = useLatestRequest();
 
@@ -109,7 +108,6 @@ export function UserTablesView({
   const [submission, setSubmission] = React.useState({ scope, query: INITIAL_ITEM_QUERY });
   if (submission.scope !== scope) {
     setSubmission({ scope, query: INITIAL_ITEM_QUERY });
-    setItemPage(1);
   }
   const submittedQuery = submission.scope === scope ? submission.query : INITIAL_ITEM_QUERY;
   const submittedKey = JSON.stringify(submittedQuery);
@@ -118,18 +116,22 @@ export function UserTablesView({
   const itemsScopePrefix = `${scope.key}\0`;
   const itemsKey = `${itemsScopePrefix}${submittedKey}`;
 
-  const itemsResource = useResource<TableItemRecord[] | null>(
-    async () => {
+  const itemsResource = useCursorPage<TableItemsResponse>(
+    itemsKey,
+    async (cursor) => {
       const options = scope.optionsForDispatch();
       if (!activeTableName || options === null) return null;
-      const res = await queryUserTableItems(activeTableName, submittedQuery, csrfToken, options);
-      return res.items ?? [];
+      return queryUserTableItems(
+        activeTableName,
+        { ...submittedQuery, ...(cursor === null ? {} : { cursor }) },
+        csrfToken,
+        options,
+      );
     },
     [activeTableName, csrfToken, scope],
-    { key: itemsKey },
   );
 
-  const items = itemsResource.data ?? [];
+  const items = itemsResource.data?.items ?? [];
   const itemsLoading =
     itemsResource.refreshing && Boolean(activeTableName) && branchRequestOptions !== null;
   const itemsError = itemsResource.error;
@@ -145,9 +147,8 @@ export function UserTablesView({
       ...(pk ? { pk } : {}),
       ...(sk ? { sk } : {}),
     };
-    setItemPage(1);
     if (JSON.stringify(query) === submittedKey) {
-      void itemsResource.reload();
+      void itemsResource.restart();
     } else {
       setSubmission({ scope, query });
     }
@@ -238,8 +239,7 @@ export function UserTablesView({
             onQueryPkChange={setQueryPk}
             querySk={querySk}
             onQuerySkChange={setQuerySk}
-            itemPage={itemPage}
-            onItemPageChange={setItemPage}
+            itemNavigation={itemsResource.navigation}
             onRunQuery={runQuery}
             onRefresh={itemsResource.reload}
             onItemsMutated={() =>

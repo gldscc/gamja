@@ -11,7 +11,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { BrowserToolbar } from '@/components/shared/BrowserToolbar';
-import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { CursorPaginationBar, cursorEmptyMessage } from '@/components/shared/PaginationBar';
+import type { CursorNavigation } from '@/hooks/useCursorPage';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -39,8 +40,7 @@ export interface ShareDirectoryPanelProps {
   loadingEntries: boolean;
   entriesError: Error | null;
   entriesUpdatedAt: number | null;
-  entryPage: number;
-  onEntryPageChange: (page: number) => void;
+  entryNavigation: CursorNavigation;
   uploadProgress: number | null;
   uploadStatusText: string;
   onUploadFile: (file: File) => Promise<void>;
@@ -64,8 +64,7 @@ export function ShareDirectoryPanel({
   loadingEntries,
   entriesError,
   entriesUpdatedAt,
-  entryPage,
-  onEntryPageChange,
+  entryNavigation,
   uploadProgress,
   uploadStatusText,
   onUploadFile,
@@ -77,10 +76,7 @@ export function ShareDirectoryPanel({
   onRenameEntry,
   onDeleteEntry,
 }: ShareDirectoryPanelProps) {
-  const [entryPageSize, setEntryPageSize] = React.useState(10);
-
   const entries = fileList?.entries ?? [];
-  const pagedEntries = paginateSlice(entries, entryPage, entryPageSize);
   const pathParts = dirPath.split('/').filter(Boolean);
 
   return (
@@ -170,17 +166,21 @@ export function ShareDirectoryPanel({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {pagedEntries.rows.length === 0 ? (
+            {entries.length === 0 ? (
               <TableStateRow
                 colSpan={5}
                 subject={t('user.files', undefined, locale)}
-                emptyMessage={t('empty.directory', undefined, locale)}
+                emptyMessage={cursorEmptyMessage(
+                  entryNavigation,
+                  t('empty.directory', undefined, locale),
+                  locale,
+                )}
                 loading={loadingEntries}
                 error={entries.length === 0 ? entriesError : null}
                 onRetry={() => void onRefresh()}
               />
             ) : (
-              pagedEntries.rows.map((entry) => {
+              entries.map((entry) => {
                 const fullPath = dirPath ? `${dirPath}/${entry.name}` : entry.name;
                 return (
                   <TableRow key={entry.name}>
@@ -253,12 +253,9 @@ export function ShareDirectoryPanel({
           </TableBody>
         </Table>
 
-        <PaginationBar
-          total={entries.length}
-          page={pagedEntries.window.page}
-          pageSize={entryPageSize}
-          onPageChange={onEntryPageChange}
-          onPageSizeChange={setEntryPageSize}
+        <CursorPaginationBar
+          navigation={entryNavigation}
+          locale={locale}
           ariaLabel={t('files.pagination', undefined, locale)}
         />
       </Card>

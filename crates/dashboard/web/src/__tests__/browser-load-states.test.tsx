@@ -298,7 +298,8 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
           });
         }
 
-        await waitFor(() => expect(result.current.catalogPage).toEqual(currentCatalog));
+        await waitFor(() => expect(result.current.pendingUploadsResource.data?.sessions).toEqual([SAMPLE_SESSION]));
+        expect(result.current.catalogPage).toEqual(currentCatalog);
         expect(retiredSignal?.aborted).toBe(true);
         expect(currentSignal).toBeInstanceOf(AbortSignal);
         expect(currentSignal).not.toBe(retiredSignal);
@@ -306,8 +307,8 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
         expect(api.uploadCommand).toHaveBeenCalledExactlyOnceWith(
           { csrf: 'csrf-user', kind: 'objects', share: nextBucket, path: '' },
           'list',
-          {},
-          { signal: currentSignal },
+          { after: null },
+          { signal: expect.any(AbortSignal) },
         );
 
         // The mock deliberately ignores cancellation and returns a successful
@@ -317,7 +318,7 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
         });
         expect(api.uploadCommand).toHaveBeenCalledTimes(1);
         expect(result.current.catalogPage).toEqual(currentCatalog);
-        expect(result.current.pendingUploads).toEqual([SAMPLE_SESSION]);
+        expect(result.current.pendingUploadsResource.data?.sessions).toEqual([SAMPLE_SESSION]);
       },
     );
 
