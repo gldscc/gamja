@@ -1042,6 +1042,13 @@ impl SqsPort for InMemorySqsPort {
         })
     }
 
+    fn send_redriven_message<'a>(
+        &'a self,
+        req: &'a contracts::sqs::SendRedrivenMessageReq,
+    ) -> SqsFuture<'a, ()> {
+        Box::pin(async move { self.send_message(&req.message).await.map(|_| ()) })
+    }
+
     fn receive_message<'a>(
         &'a self,
         req: &'a ReceiveMessageReq,

@@ -78,6 +78,11 @@ const SQS_ROUTE_TABLE: &[(&str, QosTier, Class)] = &[
     (paths::PATH_SQS_PURGE_QUEUE, QosTier::P1, Class::Other),
     (paths::PATH_SQS_SEND_MESSAGE, QosTier::P0, Class::Other),
     (
+        paths::PATH_SQS_SEND_REDRIVEN_MESSAGE,
+        QosTier::P0,
+        Class::Other,
+    ),
+    (
         paths::PATH_SQS_SEND_MESSAGE_BATCH,
         QosTier::P0,
         Class::Other,
@@ -180,6 +185,11 @@ async fn dispatch_request(
         }
         SqsRpcRequest::SendMessage(r) => {
             map_res(engine.send_message(&r).await, SqsRpcResponse::SendMessage)
+        }
+        SqsRpcRequest::SendRedrivenMessage(r) => {
+            map_res(engine.send_redriven_message(&r).await, |()| {
+                SqsRpcResponse::Ack
+            })
         }
         SqsRpcRequest::SendMessageBatch(r) => map_res(
             engine.send_message_batch(&r).await,

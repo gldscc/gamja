@@ -2,7 +2,7 @@
 
 use contracts::{
     slab::ExtentPtr,
-    sqs::{SendMessageBatchEntry, SendMessageReq, SqsMessageAttributeValue},
+    sqs::{SendMessageBatchEntry, SendMessageReq, SendMessageResp, SqsMessageAttributeValue},
 };
 use model::{
     Error, Result,
@@ -48,7 +48,10 @@ pub struct StoredMessageRecord {
     pub receive_count: u32,
     pub first_receive_ts_ms: Option<u64>,
     pub last_receive_ts_ms: Option<u64>,
+    // Existing v1 frames predate persisted receipt fencing and move claims.
+    #[serde(default = "initial_receipt_gen")]
     pub receipt_gen: u64,
+    #[serde(default)]
     pub move_claim: MoveClaim,
     pub group_id: Option<String>,
     pub dedup_id: Option<String>,
@@ -59,6 +62,10 @@ pub struct StoredMessageRecord {
     pub message_attributes: BTreeMap<String, SqsMessageAttributeValue>,
     pub message_system_attributes: BTreeMap<String, SqsMessageAttributeValue>,
     pub payload: PayloadStorage,
+}
+
+pub(super) const fn initial_receipt_gen() -> u64 {
+    1
 }
 
 impl StoredMessageRecord {
@@ -94,6 +101,18 @@ pub struct StoredDedupRecord {
     pub md5_of_body: String,
     pub md5_of_attributes: Option<String>,
     pub md5_of_system_attributes: Option<String>,
+}
+
+impl From<StoredDedupRecord> for SendMessageResp {
+    fn from(record: StoredDedupRecord) -> Self {
+        Self {
+            message_id: record.message_id,
+            md5_of_message_body: record.md5_of_body,
+            md5_of_message_attributes: record.md5_of_attributes,
+            md5_of_message_system_attributes: record.md5_of_system_attributes,
+            sequence_number: record.sequence_number,
+        }
+    }
 }
 
 /// Durable per-`MessageGroupId` FIFO ordering head: the highest committed message `seq` of the

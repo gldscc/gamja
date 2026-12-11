@@ -19,7 +19,8 @@ use crate::{
 };
 pub use codec::SendMessageInput;
 use codec::{
-    MoveClaim, StoredDedupRecord, StoredDedupRecordRef, StoredMessageRecord, StoredMessageRecordRef,
+    MoveClaim, StoredDedupRecordRef, StoredMessageRecord, StoredMessageRecordRef,
+    initial_receipt_gen,
 };
 use contracts::sqs::{SendMessageResp, SqsError, SqsResult};
 use model::time::Clock;
@@ -32,7 +33,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
-use store::{CellDurableStore, dedup_key};
+use store::{CellDurableStore, dedup_key, transfer_key};
 use tokio::sync::Notify;
 use wheel::{TimerKind, TimingWheel};
 
@@ -40,9 +41,8 @@ pub const NUM_CELLS: usize = 16;
 /// Default maximum non-inflight resident message index entries kept in RAM per cell shard.
 pub const DEFAULT_MAX_RESIDENT_PER_CELL: usize = 256;
 const FIFO_DEDUP_WINDOW_MS: u64 = 300_000;
-/// Conditional FIFO commit attempts (dedup + group head CAS) before failing the send; sized so
-/// several writers contending on one hot group do not exhaust it.
-const MAX_FIFO_COMMIT_ATTEMPTS: usize = 64;
+/// Conditional send commit attempts for transfer dedup and FIFO group head contention.
+const MAX_CONDITIONAL_SEND_ATTEMPTS: usize = 64;
 pub(crate) const EXPIRED_DELETE_BATCH_SIZE: usize = 256;
 
 #[derive(Clone, Debug)]
@@ -254,13 +254,24 @@ impl QueueRuntime {
         queue: &QueueRecord,
         req: impl Into<SendMessageInput<'a>>,
     ) -> SqsResult<SendMessageResp> {
-        self.send_message_inner(queue, req.into())
+        self.send_message_inner(queue, req.into(), None)
+    }
+
+    pub(crate) fn send_redriven_message<'a>(
+        &self,
+        queue: &QueueRecord,
+        req: impl Into<SendMessageInput<'a>>,
+        transfer_id: &str,
+    ) -> SqsResult<()> {
+        self.send_message_inner(queue, req.into(), Some(transfer_id))
+            .map(|_| ())
     }
 
     fn send_message_inner(
         &self,
         queue: &QueueRecord,
         req: SendMessageInput<'_>,
+        transfer_id: Option<&str>,
     ) -> SqsResult<SendMessageResp> {
         let _write_guard = self.acquire_write_guard()?;
         let body_len = req.message_body.len();
@@ -280,7 +291,7 @@ impl QueueRuntime {
         let md5_attrs = md5_of_attributes(req.message_attributes);
         let md5_sys = md5_of_attributes(req.message_system_attributes);
 
-        let (group_id, dedup_info) = if queue.fifo {
+        let (group_id, fifo_dedup_id) = if queue.fifo {
             let group = req
                 .message_group_id
                 .filter(|s| !s.is_empty())
@@ -294,7 +305,11 @@ impl QueueRuntime {
                     "Value for parameter DelaySeconds is invalid for FIFO queues",
                 ));
             }
-            let dedup_id = match req.message_deduplication_id.filter(|s| !s.is_empty()) {
+            let dedup_id = match req
+                .message_deduplication_id
+                .filter(|s| !s.is_empty())
+                .or(transfer_id)
+            {
                 Some(d) => d.to_owned(),
                 None if queue.content_based_dedup => {
                     let hash = Sha256::digest(req.message_body.as_bytes());
@@ -306,27 +321,29 @@ impl QueueRuntime {
                     ));
                 }
             };
-            let scope_key = if queue.dedup_scope == "messageGroup" {
-                group
-            } else {
-                ""
-            };
-            let dkey = dedup_key(&self.qhash, scope_key, &dedup_id);
-            (Some(group.to_owned()), Some((dedup_id, dkey)))
+            (Some(group.to_owned()), Some(dedup_id))
         } else {
-            let dedup = req
-                .message_deduplication_id
-                .filter(|s| !s.is_empty())
-                .map(|d| {
-                    let id = d.to_owned();
-                    let dkey = dedup_key(&self.qhash, "", &id);
-                    (id, dkey)
-                });
-            (req.message_group_id.map(str::to_owned), dedup)
+            (req.message_group_id.map(str::to_owned), None)
+        };
+        let dedup_info = if let Some(id) = transfer_id {
+            // The source can still be retried after destination expiry, even if its
+            // retention setting is increased after this transfer.
+            let source_max_ms = u64::from(contracts::sqs::validation::MAX_RETENTION_SECS) * 1000;
+            Some((transfer_key(&self.qhash, id), source_max_ms))
+        } else {
+            let scope = group_id
+                .as_deref()
+                .filter(|_| queue.dedup_scope == "messageGroup");
+            fifo_dedup_id.as_deref().map(|id| {
+                (
+                    dedup_key(&self.qhash, scope.unwrap_or_default(), id),
+                    FIFO_DEDUP_WINDOW_MS,
+                )
+            })
         };
 
         let max_attempts = if dedup_info.is_some() {
-            MAX_FIFO_COMMIT_ATTEMPTS
+            MAX_CONDITIONAL_SEND_ATTEMPTS
         } else {
             1
         };
@@ -339,10 +356,10 @@ impl QueueRuntime {
             .map(|g| self.fifo_publish.lock(g));
         for _ in 0..max_attempts {
             let now = self.clock.now_ms();
-            let expected_dedup_raw = if let Some((_, ref dkey)) = dedup_info {
+            let expected_dedup_raw = if let Some((ref dkey, _)) = dedup_info {
                 match self.durable.get_dedup_raw(dkey)? {
                     Some((existing, _)) if existing.expires_at_ms > now => {
-                        return Ok(send_resp_from_dedup(existing));
+                        return Ok(existing.into());
                     }
                     Some((_, raw)) => Some(raw),
                     None => None,
@@ -390,13 +407,10 @@ impl QueueRuntime {
                 receive_count: 0,
                 first_receive_ts_ms: None,
                 last_receive_ts_ms: None,
-                receipt_gen: 1,
+                receipt_gen: initial_receipt_gen(),
                 move_claim: MoveClaim::None,
                 group_id: group_id.as_deref(),
-                dedup_id: queue
-                    .fifo
-                    .then(|| dedup_info.as_ref().map(|(id, _)| id.as_str()))
-                    .flatten(),
+                dedup_id: fifo_dedup_id.as_deref(),
                 sequence_number: sequence_number.as_deref(),
                 md5_of_body: &md5_body,
                 md5_of_attributes: md5_attrs.as_deref(),
@@ -406,14 +420,9 @@ impl QueueRuntime {
                 payload: &payload,
             };
 
-            if let Some((_, dkey)) = &dedup_info {
-                let dedup_window_ms = if queue.fifo {
-                    FIFO_DEDUP_WINDOW_MS
-                } else {
-                    FIFO_DEDUP_WINDOW_MS.max(u64::from(queue.message_retention_period) * 1000)
-                };
+            if let Some((dkey, dedup_window_ms)) = &dedup_info {
                 let dedup_rec = StoredDedupRecordRef {
-                    expires_at_ms: now.saturating_add(dedup_window_ms),
+                    expires_at_ms: now.saturating_add(*dedup_window_ms),
                     message_id: &message_id,
                     sequence_number: sequence_number.as_deref(),
                     md5_of_body: &md5_body,
@@ -442,7 +451,7 @@ impl QueueRuntime {
                     if let Some(winner) = self.durable.get_dedup(dkey)?
                         && winner.expires_at_ms > recheck_now
                     {
-                        return Ok(send_resp_from_dedup(winner));
+                        return Ok(winner.into());
                     }
                     self.resync_sequences_from_store()?;
                     std::thread::yield_now();
@@ -486,7 +495,7 @@ impl QueueRuntime {
                         MsgIndex {
                             group_id,
                             state,
-                            receipt_gen: 1,
+                            receipt_gen: initial_receipt_gen(),
                             visibility_timer_id: None,
                             visible_at_ms,
                             move_claim: MoveClaim::None,
@@ -548,7 +557,9 @@ impl QueueRuntime {
             });
         }
 
-        Err(SqsError::internal("FIFO commit retry limit exceeded"))
+        Err(SqsError::internal(
+            "Conditional send commit retry limit exceeded",
+        ))
     }
 
     fn resync_sequences_from_store(&self) -> SqsResult<()> {
@@ -604,15 +615,5 @@ impl QueueRuntime {
         self.reset_move_claims();
         self.durable.purge_queue_records(&self.qhash)?;
         Ok(())
-    }
-}
-
-fn send_resp_from_dedup(existing: StoredDedupRecord) -> SendMessageResp {
-    SendMessageResp {
-        message_id: existing.message_id,
-        md5_of_message_body: existing.md5_of_body,
-        md5_of_message_attributes: existing.md5_of_attributes,
-        md5_of_message_system_attributes: existing.md5_of_system_attributes,
-        sequence_number: existing.sequence_number,
     }
 }

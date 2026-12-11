@@ -356,7 +356,9 @@ async fn execute_sqs(backend: &dyn SqsPort, req: SqsRpcRequest) -> SqsResult<Sqs
         SqsRpcRequest::ListMessageMoveTasks(r) => {
             SqsRpcResponse::ListMessageMoveTasks(backend.list_message_move_tasks(&r).await?)
         }
-        SqsRpcRequest::PeekMessages(_) | SqsRpcRequest::ClaimMessageByCursor(_) => {
+        SqsRpcRequest::PeekMessages(_)
+        | SqsRpcRequest::ClaimMessageByCursor(_)
+        | SqsRpcRequest::SendRedrivenMessage(_) => {
             return Err(SqsError::new(
                 SqsErrorCode::UnsupportedOperation,
                 "Internal SQS operations are not exposed by the AWS HTTP gateway",

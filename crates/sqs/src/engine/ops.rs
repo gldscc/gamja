@@ -13,9 +13,9 @@ use contracts::sqs::{
     MAX_BATCH_ENTRIES, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
     ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
     SendMessageBatchResp, SendMessageBatchResultEntry, SendMessageReq, SendMessageResp,
-    SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture, SqsPort, SqsResult,
-    StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
-    parse_queue_url_parts, validation::validate_batch_entry_id,
+    SendRedrivenMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture, SqsPort,
+    SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
+    parse_queue_url_parts, redrive_transfer_dedup_id, validation::validate_batch_entry_id,
 };
 use std::collections::HashSet;
 
@@ -171,6 +171,14 @@ impl SqsPort for SqsEngine {
         Box::pin(async move {
             let (queue, rt) = self.resolve_queue(&req.queue_url)?;
             rt.send_message(&queue, crate::cell::SendMessageInput::from_req(req))
+        })
+    }
+
+    fn send_redriven_message<'a>(&'a self, req: &'a SendRedrivenMessageReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let (queue, rt) = self.resolve_queue(&req.message.queue_url)?;
+            let id = redrive_transfer_dedup_id(&req.source_queue_url, &req.source_message_id);
+            rt.send_redriven_message(&queue, &req.message, &id)
         })
     }
 

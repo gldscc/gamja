@@ -77,6 +77,15 @@ pub fn dedup_key(qhash: &[u8; 8], scope_key: &str, dedup_id: &str) -> Vec<u8> {
     k
 }
 
+pub(super) fn transfer_key(qhash: &[u8; 8], transfer_id: &str) -> Vec<u8> {
+    let mut key = dedup_prefix(qhash);
+    // FIFO keys have a 32-byte suffix. A longer suffix reserves a separate keyspace
+    // while keeping transfer markers in the existing expiry and queue purge scans.
+    key.push(b't');
+    key.extend_from_slice(blake3::hash(transfer_id.as_bytes()).as_bytes());
+    key
+}
+
 /// Pluggable multi-disk store router for SQS queue cell durability (mirroring `RdbStoreRouter`).
 pub trait SqsStoreRouter: Send + Sync {
     /// Atomically resolve and pin both the durable [`volume::Store`] and its shard-scoped

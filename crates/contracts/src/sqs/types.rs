@@ -108,6 +108,14 @@ pub struct SendMessageReq {
     pub message_group_id: Option<String>,
 }
 
+/// Internal transfer of a claimed source message to its destination queue owner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendRedrivenMessageReq {
+    pub message: SendMessageReq,
+    pub source_queue_url: String,
+    pub source_message_id: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessageResp {
     pub message_id: String,

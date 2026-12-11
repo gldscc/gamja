@@ -4,8 +4,8 @@ use std::{collections::BTreeMap, time::Duration};
 
 use contracts::sqs::{
     ChangeMessageVisibilityReq, ClaimMessageByCursorReq, DeleteMessageReq, PeekMessagesReq,
-    SendMessageReq, SqsErrorCode, SqsMessage, SqsMessageAttributeValue, SqsPort, SqsResult,
-    redrive_transfer_dedup_id,
+    SendMessageReq, SendRedrivenMessageReq, SqsErrorCode, SqsMessage, SqsMessageAttributeValue,
+    SqsPort, SqsResult,
 };
 
 use super::service_error;
@@ -23,7 +23,7 @@ const MAX_DLQ_REDRIVE_SCAN_MESSAGES: usize = 10_000;
 const PEEK_BATCH_SIZE: u32 = 100;
 
 /// Filtered or capped DLQ redrive: peek for selection, claim exclusively on the source owner,
-/// write durably to the destination owner via pooled `SendMessage`, then ack or release on source.
+/// write durably to the destination owner, then ack or release on source.
 pub(super) async fn redrive_filtered_dead_letters(
     sqs: &dyn SqsPort,
     source_url: &str,
@@ -143,7 +143,11 @@ async fn release_source_claim(sqs: &dyn SqsPort, source_url: &str, receipt_handl
         .await;
 }
 
-fn build_redrive_send_req(source_url: &str, dest_url: &str, msg: &SqsMessage) -> SendMessageReq {
+fn build_redrive_send_req(
+    source_url: &str,
+    dest_url: &str,
+    msg: &SqsMessage,
+) -> SendRedrivenMessageReq {
     let mut message_system_attributes = BTreeMap::new();
     if let Some(trace) = msg.attributes.get("AWSTraceHeader") {
         message_system_attributes.insert(
@@ -155,19 +159,18 @@ fn build_redrive_send_req(source_url: &str, dest_url: &str, msg: &SqsMessage) ->
             },
         );
     }
-    let transfer_dedup_id = msg
-        .attributes
-        .get("MessageDeduplicationId")
-        .cloned()
-        .unwrap_or_else(|| redrive_transfer_dedup_id(source_url, &msg.message_id));
-    SendMessageReq {
-        queue_url: dest_url.to_owned(),
-        message_body: msg.body.clone(),
-        delay_seconds: Some(0),
-        message_attributes: msg.message_attributes.clone(),
-        message_system_attributes,
-        message_deduplication_id: Some(transfer_dedup_id),
-        message_group_id: msg.attributes.get("MessageGroupId").cloned(),
+    SendRedrivenMessageReq {
+        source_queue_url: source_url.to_owned(),
+        source_message_id: msg.message_id.clone(),
+        message: SendMessageReq {
+            queue_url: dest_url.to_owned(),
+            message_body: msg.body.clone(),
+            delay_seconds: Some(0),
+            message_attributes: msg.message_attributes.clone(),
+            message_system_attributes,
+            message_deduplication_id: None,
+            message_group_id: msg.attributes.get("MessageGroupId").cloned(),
+        },
     }
 }
 
@@ -175,9 +178,9 @@ async fn send_with_claim_renewal(
     sqs: &dyn SqsPort,
     source_url: &str,
     receipt_handle: &str,
-    send_req: &SendMessageReq,
+    send_req: &SendRedrivenMessageReq,
 ) -> SqsResult<()> {
-    let send_fut = sqs.send_message(send_req);
+    let send_fut = sqs.send_redriven_message(send_req);
     tokio::pin!(send_fut);
     let mut renew = tokio::time::interval_at(
         tokio::time::Instant::now() + CLAIM_RENEW_INTERVAL,
@@ -186,7 +189,7 @@ async fn send_with_claim_renewal(
     renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            res = &mut send_fut => return res.map(|_| ()),
+            res = &mut send_fut => return res,
             _ = renew.tick() => {
                 let _ = sqs
                     .change_message_visibility(&ChangeMessageVisibilityReq {

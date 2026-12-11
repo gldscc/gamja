@@ -1,6 +1,7 @@
 //! Sealed binary wire codec (`GJSQ01`) for internal `:7000` `/v1/sqs/*` RPC frames.
 
 use super::{
+    SendRedrivenMessageReq,
     budget_de::from_json_slice_budgeted,
     error::SqsError,
     types::{
@@ -261,6 +262,7 @@ pub enum SqsRpcRequest {
     ListMessageMoveTasks(ListMessageMoveTasksReq),
     PeekMessages(PeekMessagesReq),
     ClaimMessageByCursor(ClaimMessageByCursorReq),
+    SendRedrivenMessage(SendRedrivenMessageReq),
     GetQueueAuthzInfo { queue_url: String },
 }
 

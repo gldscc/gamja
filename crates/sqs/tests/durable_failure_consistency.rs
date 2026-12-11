@@ -10,11 +10,21 @@ use contracts::{
     sqs::{ReceiveMessageReq, SendMessageReq, SqsErrorCode, SqsMessage, SqsResult},
     storage::KvDurabilityPort,
 };
-use model::{Error, Result as ModelResult, cdc::Sketch, time::Clock};
+use model::{
+    Error, Result as ModelResult,
+    binary::{Endian, seal_versioned_frame},
+    cdc::Sketch,
+    time::Clock,
+};
 use parking_lot::Mutex;
 use sqs::{
     catalog::QueueRecord,
-    cell::{QueueRuntime, store::CellDurableStore, wheel::TimingWheel},
+    cell::{
+        QueueRuntime,
+        codec::{MoveClaim, SQS_CELL_RECORD_MAGIC},
+        store::{CellDurableStore, msg_key, queue_hash},
+        wheel::TimingWheel,
+    },
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -23,9 +33,10 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 use tokio::sync::Notify;
-use volume::{Limits, Store, device::Group};
+use volume::{KvOp, Limits, Store, device::Group};
 
 const VIS_SECS: u32 = 30;
 /// Large enough to spill to `SlabPort`, so payload release and read failures are observable.
@@ -469,39 +480,86 @@ fn committed_change_visibility_swaps_timer_and_zero_timeout_requeues() {
 }
 
 #[test]
-fn standard_dedup_id_is_durable_across_restart_and_prevents_duplicate_send() {
-    let h = Harness::new("std-transfer-dedup", false);
+fn standard_sends_ignore_the_public_deduplication_id() {
+    let h = Harness::new("std-public-dedup", false);
     let (rt, _) = h.open();
-    let payload = body('t');
-    let req = SendMessageReq {
+    let mut req = SendMessageReq {
         queue_url: h.queue.queue_url.clone(),
-        message_body: payload,
+        message_body: body('a'),
         message_deduplication_id: Some("redrive:_gamja/_gamja.function.dlq.acct:msg-1".into()),
         ..Default::default()
     };
 
     let first = rt.send_message(&h.queue, &req).unwrap();
-    let retry_same_rt = rt.send_message(&h.queue, &req).unwrap();
-    assert_eq!(retry_same_rt.message_id, first.message_id);
-    assert_eq!(rt.approximate_counts(), (1, 0, 0));
-    assert_eq!(h.slab.live(), 1);
+    req.message_body = body('b');
+    let second = rt.send_message(&h.queue, &req).unwrap();
+    assert_ne!(first.message_id, second.message_id);
     drop(rt);
 
-    // After restart / leader promotion, retrying with the same transfer dedup ID is still idempotent.
-    let (restarted, _) = h.open();
-    let retry_after_restart = restarted.send_message(&h.queue, &req).unwrap();
-    assert_eq!(retry_after_restart.message_id, first.message_id);
-    assert_eq!(restarted.approximate_counts(), (1, 0, 0));
-    assert_eq!(h.slab.live(), 1);
-
-    let received = h.receive(&restarted, 1).unwrap();
-    assert_eq!(received.len(), 1);
-    assert_eq!(received[0].message_id, first.message_id);
-    restarted
-        .delete_message(&h.queue, &received[0].receipt_handle)
-        .unwrap();
-    assert_eq!(restarted.approximate_counts(), (0, 0, 0));
+    let (reopened, _) = h.open();
+    let mut received = h.receive(&reopened, 2).unwrap();
+    received.sort_by(|a, b| a.body.cmp(&b.body));
+    assert_eq!(received.len(), 2);
+    assert_eq!(
+        (&received[0].message_id, &received[0].body),
+        (&first.message_id, &body('a'))
+    );
+    assert_eq!(
+        (&received[1].message_id, &received[1].body),
+        (&second.message_id, &body('b'))
+    );
+    for message in received {
+        reopened
+            .delete_message(&h.queue, &message.receipt_handle)
+            .unwrap();
+    }
+    assert_eq!(reopened.approximate_counts(), (0, 0, 0));
     assert_eq!(h.slab.live(), 0);
+}
+
+#[test]
+fn opens_prior_v1_message_and_accepts_its_active_receipt() {
+    let h = Harness::new("legacy-v1-receipt", false);
+    // The prior v1 JSON layout omitted receipt_gen and move_claim, including for inflight rows.
+    let payload = br#"{"Message":{
+        "seq":42,"cell":3,"message_id":"legacy-message","sent_ts_ms":1000000,
+        "visible_at_ms":1030000,"receive_count":1,
+        "first_receive_ts_ms":1000000,"last_receive_ts_ms":1000000,
+        "group_id":null,"dedup_id":null,"sequence_number":null,
+        "md5_of_body":"5d41402abc4b2a76b9719d911017c592","md5_of_attributes":null,
+        "md5_of_system_attributes":null,"message_attributes":{},"message_system_attributes":{},
+        "payload":{"Inline":[104,101,108,108,111]}
+    }}"#;
+    let frame = seal_versioned_frame(
+        SQS_CELL_RECORD_MAGIC,
+        1,
+        Endian::Big,
+        payload.len() + 4,
+        |w| w.write_bytes_u32(payload, 512 * 1024, "sqs_cell", Endian::Big),
+    )
+    .unwrap();
+    let qhash = queue_hash(&h.queue.pk);
+    let key = msg_key(&qhash, 3, 42);
+    h.store
+        .commit_kv_ops(&[KvOp::Put(&key, &frame)], Duration::from_secs(5))
+        .unwrap();
+
+    let (reopened, wheel) = h.open();
+    assert_eq!(reopened.approximate_counts(), (0, 1, 0));
+    assert_eq!(wheel.lock().active_count(), 1);
+
+    let legacy_receipt = format!("{}:3:42:1", model::hex::encode(h.queue.pk.as_bytes()));
+    reopened
+        .change_visibility(&h.queue, &legacy_receipt, 60)
+        .unwrap();
+    let durable = CellDurableStore::new(h.store.clone(), h.slab.clone());
+    let updated = durable.get_message(&qhash, 3, 42).unwrap().unwrap();
+    assert_eq!(updated.receipt_gen, 1);
+    assert_eq!(updated.move_claim, MoveClaim::None);
+    assert_eq!(updated.visible_at_ms, 1_060_000);
+    reopened.delete_message(&h.queue, &legacy_receipt).unwrap();
+    assert_eq!(reopened.approximate_counts(), (0, 0, 0));
+    assert!(durable.get_message(&qhash, 3, 42).unwrap().is_none());
 }
 
 #[test]

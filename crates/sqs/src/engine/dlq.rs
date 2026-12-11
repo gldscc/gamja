@@ -429,21 +429,21 @@ fn transfer_claimed(
             },
         );
     }
-    let transfer_dedup_id = msg
-        .attributes
-        .get("MessageDeduplicationId")
-        .cloned()
-        .unwrap_or_else(|| contracts::sqs::redrive_transfer_dedup_id(&source.pk, &msg.message_id));
-    dest_rt.send_message(
+    let transfer_id = contracts::sqs::redrive_transfer_dedup_id(&source.pk, &msg.message_id);
+    dest_rt.send_redriven_message(
         dest,
         crate::cell::SendMessageInput {
             message_body: &msg.body,
             delay_seconds: Some(0),
             message_attributes: &msg.message_attributes,
             message_system_attributes: &sys_attrs,
-            message_deduplication_id: Some(transfer_dedup_id.as_str()),
+            message_deduplication_id: msg
+                .attributes
+                .get("MessageDeduplicationId")
+                .map(String::as_str),
             message_group_id: msg.attributes.get("MessageGroupId").map(String::as_str),
         },
+        &transfer_id,
     )?;
     source_rt.complete_move_receipt(source, &msg.receipt_handle)
 }

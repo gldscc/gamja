@@ -19,8 +19,8 @@ use contracts::sqs::{
     CreateQueueResp, DeleteMessageReq, FUNCTION_ASYNC_QUEUE_NAME, FUNCTION_DLQ_QUEUE_NAME,
     GetQueueUrlReq, GetQueueUrlResp, PeekMessagesReq, PeekMessagesResp, PeekedSqsMessage,
     ReceiveMessageReq, ReceiveMessageResp, SYSTEM_QUEUE_NAMESPACE, SendMessageReq, SendMessageResp,
-    SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture, SqsMessage, SqsPort,
-    StartMessageMoveTaskReq, StartMessageMoveTaskResp, function_account_dlq_queue_name,
+    SendRedrivenMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture, SqsMessage,
+    SqsPort, StartMessageMoveTaskReq, StartMessageMoveTaskResp, function_account_dlq_queue_name,
     queue_gamja_arn,
 };
 use function::{
@@ -188,6 +188,10 @@ impl SqsPort for MockSqs {
                 ..Default::default()
             })
         })
+    }
+
+    fn send_redriven_message<'a>(&'a self, req: &'a SendRedrivenMessageReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move { self.send_message(&req.message).await.map(|_| ()) })
     }
 
     fn receive_message<'a>(
@@ -2042,7 +2046,6 @@ mod real_storage {
      {
         struct FaultInjectingSqs {
             inner: Arc<SqsEngine>,
-            dest_url: Mutex<Option<String>>,
             source_url: Mutex<Option<String>>,
             drop_next_dest_ack: AtomicBool,
             fail_next_source_delete: AtomicBool,
@@ -2071,19 +2074,20 @@ mod real_storage {
                 &'a self,
                 req: &'a SendMessageReq,
             ) -> SqsFuture<'a, SendMessageResp> {
+                self.inner.send_message(req)
+            }
+            fn send_redriven_message<'a>(
+                &'a self,
+                req: &'a SendRedrivenMessageReq,
+            ) -> SqsFuture<'a, ()> {
                 Box::pin(async move {
-                    let resp = self.inner.send_message(req).await?;
-                    let is_dest = self
-                        .dest_url
-                        .lock()
-                        .as_deref()
-                        .is_some_and(|u| u == req.queue_url);
-                    if is_dest && self.drop_next_dest_ack.swap(false, Ordering::SeqCst) {
+                    self.inner.send_redriven_message(req).await?;
+                    if self.drop_next_dest_ack.swap(false, Ordering::SeqCst) {
                         return Err(SqsError::internal(
                             "injected lost destination acknowledgment after commit",
                         ));
                     }
-                    Ok(resp)
+                    Ok(())
                 })
             }
             fn receive_message<'a>(
@@ -2136,12 +2140,11 @@ mod real_storage {
 
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock(AtomicU64::new(7_000_000)));
-        let (engine, router) = open(dir.path(), clock);
+        let (engine, router) = open(dir.path(), clock.clone());
         let ns = "retry-safety";
         let dlq_name = function_account_dlq_queue_name(ns);
         let proxy = Arc::new(FaultInjectingSqs {
             inner: engine.clone(),
-            dest_url: Mutex::new(None),
             source_url: Mutex::new(None),
             drop_next_dest_ack: AtomicBool::new(false),
             fail_next_source_delete: AtomicBool::new(false),
@@ -2150,7 +2153,6 @@ mod real_storage {
             .await
             .unwrap();
         let (dlq_url, dlq_arn) = queue.ensure_account_dlq(ns).await.unwrap();
-        *proxy.dest_url.lock() = Some(queue.queue_url().to_owned());
         *proxy.source_url.lock() = Some(dlq_url.clone());
 
         let durable_count = |name: &str| {
@@ -2218,21 +2220,18 @@ mod real_storage {
         assert_eq!(durable_count(&dlq_name), 1);
         assert_eq!(durable_count(FUNCTION_ASYNC_QUEUE_NAME), 1);
 
+        // Move past the destination's 24h retention while the 14d DLQ row is still retryable.
+        clock.advance(86_401_000);
+        assert!(queue.poll(10, 0, 30).await.unwrap().is_empty());
+        assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
+        assert_eq!(durable_count(&dlq_name), 1);
+
         let retried = queue
             .redrive_dead_letters(ns, Some("target"), Some(1), None)
             .await
             .unwrap();
         assert_eq!(retried.redriven_count, Some(1));
         assert_empty(&router, &dlq_name);
-        assert_eq!(
-            durable_count(FUNCTION_ASYNC_QUEUE_NAME),
-            1,
-            "retrying after failed source delete must not duplicate the destination message"
-        );
-        let deliveries = queue.poll(10, 0, 30).await.unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].envelope.request_id, "failed-source-delete");
-        queue.ack(&deliveries[0].receipt_handle).await.unwrap();
         assert_empty(&router, FUNCTION_ASYNC_QUEUE_NAME);
 
         // 3. Failed source delete followed by unfiltered StartMessageMoveTask: shares the same
@@ -2391,6 +2390,12 @@ mod real_storage {
                 req: &'a SendMessageReq,
             ) -> SqsFuture<'a, SendMessageResp> {
                 Box::pin(async move { self.current().send_message(req).await })
+            }
+            fn send_redriven_message<'a>(
+                &'a self,
+                req: &'a SendRedrivenMessageReq,
+            ) -> SqsFuture<'a, ()> {
+                Box::pin(async move { self.current().send_redriven_message(req).await })
             }
             fn receive_message<'a>(
                 &'a self,
