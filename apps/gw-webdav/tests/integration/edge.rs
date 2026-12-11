@@ -152,6 +152,18 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
         seed_cfg,
     )
     .await?;
+    // The credential authority (`gamja-id` in production) owns login; gw-webdav only verifies.
+    let login = seed_auth
+        .local_login(
+            Ipv4Addr::LOCALHOST.into(),
+            "admin",
+            ADMIN_PW.to_owned().into(),
+        )
+        .await?;
+    let session = Session {
+        cookie: format!("gamja_session={}", login.cookie),
+        csrf: login.csrf_token,
+    };
     seed_auth.quiesce(Duration::from_secs(2)).await?;
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(32), files))
@@ -184,45 +196,6 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
         ..WebdavGatewayConfig::default()
     })
     .await?;
-
-    // Session login is not an edge `/dav` route: mint it on the gateway's Edge-role hop.
-    let login = mtls
-        .edge_client()
-        .send(
-            transport::http_client::HttpRequest::post(format!(
-                "https://{}/auth/local/login",
-                gw.webdav_addr()
-            ))
-            .header("host", AUTHORITY)
-            .unwrap()
-            .header("x-forwarded-proto", "https")
-            .unwrap()
-            .header("content-type", "application/json")
-            .unwrap()
-            .header("origin", ORIGIN)
-            .unwrap()
-            .body(
-                serde_json::json!({"username": "admin", "password": ADMIN_PW})
-                    .to_string()
-                    .into_bytes(),
-            ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(login.status, 200, "{:?}", login.text());
-    let session = Session {
-        cookie: login.headers["set-cookie"]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned(),
-        csrf: serde_json::from_slice::<serde_json::Value>(&login.body).unwrap()["csrf_token"]
-            .as_str()
-            .unwrap()
-            .to_owned(),
-    };
 
     let gw_addr = gw.webdav_addr().to_string();
     let edge = EdgeUnderTest::start(EdgeRole::Data, mtls.edge_slot(), |up| {

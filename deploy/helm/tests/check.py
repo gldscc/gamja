@@ -963,6 +963,8 @@ def main():
     assert len(ing["tls"]) == 1 and ing["tls"][0]["secretName"] == "gamja-tls" and "admin.gamja.example.com" in ing["tls"][0]["hosts"]
     check_pgwire_route(production, port=5432, tls_secret="gamja-pgwire-tls", client_cidrs=["10.242.2.25/32"], http_ingress=True)
     check_console_split(production)
+    # #962: gamja-id serves the user auth front door, so it checks CSRF/Origin against the public origin.
+    assert tomllib.loads(config_map(production)["id-vault.toml"])["public_origin"] == "https://gamja.example.com"
     check_console_origins(production, "https://gamja.example.com", "https://admin.gamja.example.com")
     id_vault_rule = next(r for r in ing["rules"] if r["host"] == "id.gamja.example.com")
     id_vault_paths = {(p["path"], p["pathType"]) for p in id_vault_rule["http"]["paths"]}
@@ -1133,6 +1135,10 @@ def main():
     for proto in ("s3", "registry"):
         for field, val in [("streamBufferBytes", 4095), ("streamBufferBytes", 262145), ("streamBufferCount", 0), ("streamBufferCount", 9)]:
             invalid.append({proto: {field: val}})
+    # #962: a dedicated WebDAV host routes its /auth/* front door to gamja-id.
+    dav_host = {**ingress_base, "webdav": {"enabled": True}, "ingress": {**ingress_base["ingress"], "webdavHost": "dav.gamja.example.invalid"}}
+    assert "ingress.webdavHost requires idVault.enabled" in render(dav_host, ok=False)
+    render({**dav_host, "idVault": {"enabled": True}})
     for bad in invalid:
         render(bad, ok=False)
     check_pgwire_tls_credentials()

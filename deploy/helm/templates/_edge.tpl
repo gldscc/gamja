@@ -102,6 +102,19 @@ from the real binary's output.
 {{- end -}}
 {{- end -}}
 
+{{/*
+Fail closed (#962): gw-webdav serves only `/dav`. On a dedicated `ingress.webdavHost` gamja-edge
+routes the user auth front door (`/auth/local/login`, `/auth/dav/credentials`,
+`/auth/v1/static-keys`, ...) to gamja-id, so that host requires `idVault.enabled`.
+*/}}
+{{- define "gamja.validateWebdavAuthFrontDoor" -}}
+{{- $v := .Values -}}
+{{- $i := $v.ingress -}}
+{{- if and $v.daemon.enabled $i.enabled $v.webdav.enabled $i.webdavHost (ne (lower $i.webdavHost) (lower $i.consoleHost)) (not $v.idVault.enabled) -}}
+{{- fail "ingress.webdavHost requires idVault.enabled: gamja-id serves the WebDAV host's /auth/* front door" -}}
+{{- end -}}
+{{- end -}}
+
 {{/* The Admin Console's public origin (its own host); console-user keeps `auth.publicOrigin`. */}}
 {{- define "gamja.adminConsoleOrigin" -}}
 {{- printf "https://%s" .Values.ingress.adminConsoleHost -}}

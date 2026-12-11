@@ -51,7 +51,7 @@ impl WebdavRoleGateway {
         })
     }
 
-    pub(crate) fn is_role_first_dav_request(req: &Request<Incoming>) -> bool {
+    pub(crate) fn is_role_first_dav_request<B>(req: &Request<B>) -> bool {
         if !is_dav_path(req.uri().path()) {
             return false;
         }

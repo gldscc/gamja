@@ -27,7 +27,8 @@ pub type BootstrapSettings = transport::BootstrapSettings;
 
 pub type OidcSettings = auth::OidcVerifierSettings;
 
-pub type AuthSettings = auth::WebdavAuthFileSettings;
+/// Verifier-only `[auth]` block: gw-webdav never seeds auth state (no bootstrap admin).
+pub type AuthSettings = auth::VerifierAuthFileSettings;
 
 /// Top-level configuration for `gamja-gw-webdav`.
 #[derive(Clone, Debug, Deserialize, Serialize)]

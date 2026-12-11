@@ -182,10 +182,20 @@ impl IdVaultNode {
         });
 
         let boot_cfg = config.build_bootstrap_config()?;
+        let app_cfg = Arc::new(config.clone());
         let c_slot = Arc::clone(&slot);
         let mut c_stop = stop_rx;
         let converge_task = Some(tokio::spawn(async move {
-            converge_cluster_loop(c_slot, boot_cfg, tls_tx, unseal, svc_cfg, &mut c_stop).await;
+            converge_cluster_loop(
+                c_slot,
+                boot_cfg,
+                tls_tx,
+                unseal,
+                svc_cfg,
+                app_cfg,
+                &mut c_stop,
+            )
+            .await;
         }));
 
         Ok(Self {
@@ -257,6 +267,7 @@ async fn activate_cluster_vault(
     pool: &transport::AgentPool,
     unseal: Arc<dyn UnsealProvider>,
     svc_cfg: IdVaultConfig,
+    app_cfg: &IdVaultAppConfig,
 ) -> Result<(
     Arc<auth::Authority>,
     Arc<gateway_kit::security::SecuritySyncTracker>,
@@ -271,13 +282,8 @@ async fn activate_cluster_vault(
     .await
     .map_err(|_| model::Error::ResourceExhausted("id-vault table ensure task failed".into()))??;
 
-    let origin = if svc_cfg.issuer.starts_with("https://") {
-        svc_cfg.issuer.as_str()
-    } else {
-        "https://gamja-id.internal"
-    };
-    let mut auth_cfg = auth::Config::new(origin)?;
-    auth_cfg.network.allow_insecure_loopback = svc_cfg.allow_loopback_webhooks;
+    // gamja-id owns the public `/auth/*` front door: its origin is the public origin.
+    let auth_cfg = app_cfg.build_auth_config()?;
     let max_staleness = auth_cfg.authz.security_max_staleness_secs;
     let (authority, tracker) = open_gateway_authority(pool, max_staleness, |tables| async move {
         auth::Authority::new(tables, auth_cfg).await
@@ -307,6 +313,7 @@ async fn converge_cluster_loop(
     tls_tx: oneshot::Sender<Option<ClusterTlsSlot>>,
     unseal: Arc<dyn UnsealProvider>,
     svc_cfg: IdVaultConfig,
+    app_cfg: Arc<IdVaultAppConfig>,
     stop: &mut watch::Receiver<bool>,
 ) {
     let mut backoff = Duration::from_millis(50);
@@ -355,8 +362,14 @@ async fn converge_cluster_loop(
                 .and_then(|r| r);
         match waited {
             Ok(_) => {
-                match activate_cluster_vault(&slot, &pool, Arc::clone(&unseal), svc_cfg.clone())
-                    .await
+                match activate_cluster_vault(
+                    &slot,
+                    &pool,
+                    Arc::clone(&unseal),
+                    svc_cfg.clone(),
+                    &app_cfg,
+                )
+                .await
                 {
                     Ok(activated) => break activated,
                     Err(err) => log_converge_retry("vault activation", &err, backoff),

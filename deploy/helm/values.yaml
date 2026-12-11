@@ -706,7 +706,7 @@ ingress:
   adminConsoleHost: "" # Required with console.enabled: Admin Console host (edge-control).
   s3Host: s3.gamja.example.invalid
   registryHost: registry.example.invalid
-  webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty.
+  webdavHost: "" # Optional separate host for WebDAV; defaults to consoleHost `/dav` when empty. A dedicated host needs idVault.enabled (its /auth/* goes to gamja-id).
   tableHost: "" # Optional separate host for Table & Vector API.
   sqsHost: "" # Optional separate host for SQS HTTP gateway.
   functionHost: "" # Optional separate host for the Lambda API (`gamja-gw-function:8087`).

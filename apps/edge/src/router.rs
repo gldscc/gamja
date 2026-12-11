@@ -491,3 +491,7 @@ fn route_native_id_vault_data(
 #[cfg(test)]
 #[path = "router_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "router_webdav_tests.rs"]
+mod webdav_tests;

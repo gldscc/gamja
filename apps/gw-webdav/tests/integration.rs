@@ -5,8 +5,9 @@ use contracts::{
     containers::{Container, Create, Directory, Kind as ContainerKind},
     files::{FileProperty, FilesPort},
     table::{
-        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, TablePort,
-        platform_specs::shield_quarantine_spec,
+        Item, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, ScanReq,
+        TablePort, TableScanPort,
+        platform_specs::{auth_sessions_spec, shield_quarantine_spec},
     },
     test_support::{MemFiles, MemTable},
 };
@@ -27,6 +28,34 @@ use transport::{
 
 #[path = "integration/edge.rs"]
 mod edge;
+
+/// Every `_gamja.auth.sessions` row (sessions, DAV credentials, static keys, counters).
+fn auth_session_rows(platform: &PlatformTableClient, mem: &MemTable) -> Vec<Item> {
+    let table_id = platform.ensure_table(&auth_sessions_spec()).unwrap();
+    let mut rows = Vec::new();
+    let mut start = None;
+    loop {
+        let page = mem
+            .scan(&ScanReq {
+                table_id,
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+                consistent_read: true,
+                segment: 0,
+                total_segments: 1,
+                limit: 256,
+                exclusive_start_key: start,
+            })
+            .unwrap();
+        rows.extend(page.items);
+        match page.last_evaluated_key {
+            Some(key) => start = Some(key),
+            None => return rows,
+        }
+    }
+}
 
 struct TestMtls {
     _dir: tempfile::TempDir,
@@ -122,6 +151,16 @@ impl Directory for MemCatalog {
     }
 }
 
+/// The credential authority (`gamja-id` in production) initializes `_gamja.auth.*`; gw-webdav
+/// only opens it read-only.
+async fn seed_credential_authority(mem: &Arc<MemTable>) -> Result<()> {
+    let platform = PlatformTableClient::from_unified(Arc::clone(mem));
+    let mut cfg = auth::Config::new("http://127.0.0.1:8081")?;
+    cfg.network.allow_insecure_loopback = true;
+    let seed = auth::Authority::new(platform, cfg).await?;
+    seed.quiesce(Duration::from_secs(2)).await
+}
+
 #[tokio::test]
 async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<()> {
     let share = Container {
@@ -140,6 +179,7 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
             .with_write_batch_limit(None),
     );
     let mem_tables = Arc::new(MemTable::new());
+    seed_credential_authority(&mem_tables).await?;
     let svcs = MultiplexServices::default()
         .with_files(FilesServices::new().with_dataset(DatasetId(30), files))
         .with_table(mount_tables(&mem_tables))
@@ -321,6 +361,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         creation_token: None,
     };
     let mem_tables = Arc::new(MemTable::new());
+    seed_credential_authority(&mem_tables).await?;
     let svcs = MultiplexServices::default()
         .with_files(
             FilesServices::new()
@@ -506,6 +547,16 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     seed_cfg.network.allow_insecure_loopback = true;
     seed_cfg.providers.bootstrap_admin_password = Some("Webdav-Admin-Pass-1234!".to_owned().into());
     let seed_auth = auth::Authority::new(platform.clone(), seed_cfg).await?;
+    // The credential authority (`gamja-id` in production) owns login; gw-webdav only verifies.
+    let login = seed_auth
+        .local_login(
+            Ipv4Addr::LOCALHOST.into(),
+            "admin",
+            "Webdav-Admin-Pass-1234!".to_owned().into(),
+        )
+        .await?;
+    let cookie = format!("gamja_session={}", login.cookie);
+    let csrf = login.csrf_token;
     seed_auth.quiesce(Duration::from_secs(2)).await?;
 
     let svcs = MultiplexServices::default()
@@ -545,37 +596,52 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     let client = mtls.edge_client();
     let base = format!("https://{}", gw.webdav_addr());
 
-    // Log in as local admin to obtain a WebDAV session cookie + CSRF token.
-    let login = client
-        .send(
-            transport::http_client::HttpRequest::post(format!("{base}/auth/local/login"))
+    // gw-webdav is not an auth HTTP front door: every former `/auth/*` route fails closed with
+    // `404` on the Edge hop (gamja-edge routes those public paths to gamja-id) and never reaches
+    // the credential authority, so no gateway front-door path writes `_gamja.auth.sessions`.
+    let sessions_before = auth_session_rows(&platform, &mem_tables);
+    for (method, path) in [
+        (b"POST".as_slice(), "/auth/local/login"),
+        (b"POST", "/auth/dav/credentials"),
+        (b"GET", "/auth/v1/static-keys"),
+        (b"POST", "/auth/v1/static-keys"),
+        (b"DELETE", "/auth/v1/static-keys/AKIAEXAMPLE"),
+        (b"GET", "/auth/session"),
+        (b"POST", "/auth/logout"),
+        (b"POST", "/auth/revoke"),
+        (b"GET", "/auth/oidc/start"),
+        (b"GET", "/auth/saml/metadata"),
+        (b"GET", "/auth/v1/authz/capabilities"),
+        (b"GET", "/"),
+    ] {
+        let resp = client
+            .send(
+                transport::http_client::HttpRequest::new(
+                    transport::http_client::Method::from_bytes(method).unwrap(),
+                    format!("{base}{path}"),
+                )
                 .header("x-forwarded-proto", "https")
                 .unwrap()
-                .header("content-type", "application/json")
+                .header("cookie", &cookie)
                 .unwrap()
                 .header("origin", origin)
                 .unwrap()
+                .header("x-csrf-token", &csrf)
+                .unwrap()
+                .header("content-type", "application/json")
+                .unwrap()
                 .body(
-                    serde_json::json!({
-                        "username": "admin",
-                        "password": "Webdav-Admin-Pass-1234!"
-                    })
-                    .to_string()
-                    .into_bytes(),
+                    serde_json::json!({"username": "admin", "password": "Webdav-Admin-Pass-1234!"})
+                        .to_string()
+                        .into_bytes(),
                 ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(login.status, 200);
-    let cookie = login.headers["set-cookie"]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let login_json: serde_json::Value = serde_json::from_slice(&login.body).unwrap();
-    let csrf = login_json["csrf_token"].as_str().unwrap().to_owned();
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 404, "{path} must not be served by gw-webdav");
+        assert!(resp.headers.get("set-cookie").is_none(), "{path}");
+    }
+    assert_eq!(auth_session_rows(&platform, &mem_tables), sessions_before);
 
     let mkcol = |path: &str| {
         transport::http_client::HttpRequest::new(
