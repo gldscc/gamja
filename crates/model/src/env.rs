@@ -62,6 +62,11 @@ pub const RDB_REGION: &str = "GAMJA_RDB_REGION";
 pub const RDB_CLUSTER: &str = "GAMJA_RDB_CLUSTER";
 pub const RDB_BOOTSTRAP_PASSWORD: &str = "GAMJA_RDB_BOOTSTRAP_PASSWORD";
 pub const RDB_IDLE_TX_TIMEOUT_MS: &str = "GAMJA_RDB_IDLE_TX_TIMEOUT_MS";
+pub const KVSTORE_BIND: &str = "GAMJA_KVSTORE_BIND";
+pub const KVSTORE_ADDR: &str = "GAMJA_KVSTORE_ADDR";
+pub const KVSTORE_API_BIND: &str = "GAMJA_KVSTORE_API_BIND";
+pub const KVSTORE_REGION: &str = "GAMJA_KVSTORE_REGION";
+pub const KVSTORE_CLUSTER: &str = "GAMJA_KVSTORE_CLUSTER";
 pub const ID_VAULT_BIND: &str = "GAMJA_ID_VAULT_BIND";
 pub const ID_VAULT_URL: &str = "GAMJA_ID_VAULT_URL";
 // Edge deployment and runtime

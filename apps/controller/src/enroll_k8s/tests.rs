@@ -211,6 +211,7 @@ fn k8s_enrollment_maps_edge_and_signs_gateway_server_auth_certs_with_sans() {
         ("gw-sqs", PeerRole::GatewaySqs),
         ("gw-rdb", PeerRole::GatewayRdb),
         ("gw-function", PeerRole::GatewayFunction),
+        ("gw-kvstore", PeerRole::GatewayKvstore),
         ("id-vault", PeerRole::IdVault),
     ];
     for (idx, (component, expected_role)) in gateway_cases.into_iter().enumerate() {

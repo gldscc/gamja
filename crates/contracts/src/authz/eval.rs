@@ -12,7 +12,7 @@ use std::borrow::Cow;
 
 /// Phase-1 pre-flight check reporting lazy-loaded resource context keys needed for `action`.
 pub fn needs(effective: &EffectiveSet, action: &str) -> ContextNeeds {
-    let action_lower = action.to_ascii_lowercase();
+    let action_lower = crate::iam_actions::normalize_action_service(action).to_ascii_lowercase();
     let mut out = ContextNeeds::default();
     let mut visit_doc = |indexed: &IndexedDoc| {
         for stmt_idx in indexed.index.candidates(&action_lower) {
@@ -50,7 +50,8 @@ pub fn evaluate<T: Tracer>(
     req: &RequestContext<'_>,
     tracer: &mut T,
 ) -> Decision {
-    let action_lower = req.action.to_ascii_lowercase();
+    let action_lower =
+        crate::iam_actions::normalize_action_service(req.action).to_ascii_lowercase();
 
     // 1. Explicit Deny across every document in the effective set.
     let all_docs = effective
@@ -225,7 +226,8 @@ pub fn evaluate_trust_policy<T: Tracer>(
     req: &RequestContext<'_>,
     tracer: &mut T,
 ) -> Decision {
-    let action_lower = req.action.to_ascii_lowercase();
+    let action_lower =
+        crate::iam_actions::normalize_action_service(req.action).to_ascii_lowercase();
     for stmt in &trust_policy.statements {
         if stmt.effect == Effect::Deny && statement_matches(stmt, &action_lower, req) {
             tracer.record_statement(StatementTraceEvent {

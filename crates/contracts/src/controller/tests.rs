@@ -397,6 +397,7 @@ fn peer_role_covers_stage2_roles() {
         (PeerRole::GatewaySqs, "gateway-sqs", true),
         (PeerRole::GatewayRdb, "gateway-rdb", true),
         (PeerRole::GatewayFunction, "gateway-function", true),
+        (PeerRole::GatewayKvstore, "gateway-kvstore", true),
         (PeerRole::Agent, "agent", true),
         (PeerRole::Controller, "controller", true),
         (PeerRole::Console, "console", true),

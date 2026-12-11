@@ -160,6 +160,19 @@ impl BaseSpec {
         ],
     );
 
+    pub const KVSTORE: Self = Self::standard(
+        "gamja-gw-kvstore",
+        env::KVSTORE_BIND,
+        [
+            "invalid GAMJA_KVSTORE_BIND",
+            "gamja-gw-kvstore config exceeds 128 KiB",
+            "gamja-gw-kvstore config must be UTF-8",
+            "invalid gamja-gw-kvstore TOML config",
+            "invalid gamja-gw-kvstore resource limits",
+            "KVStore bind and metrics_bind cannot share a port",
+        ],
+    );
+
     pub const ID_VAULT: Self = Self::standard(
         "gamja-id",
         env::ID_VAULT_BIND,

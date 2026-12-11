@@ -13,6 +13,7 @@ fn key_attr(name: &str, kind: AttributeType) -> KeyAttribute {
 }
 
 mod function;
+mod kvstore;
 mod sqs;
 
 /// Canonical `_gamja.idp.*` / `_gamja.vault.*` platform table names (single spelling SSOT).
@@ -30,6 +31,10 @@ pub use function::{
     function_event_source_mapping_claims_spec, function_event_source_mappings_spec,
     function_functions_spec, function_platform_table_specs, function_policies_spec,
     function_versions_spec,
+};
+pub use kvstore::{
+    KVSTORE_CLUSTERS_TABLE, KVSTORE_DATA_TABLE, KVSTORE_PUBSUB_TABLE, kvstore_clusters_spec,
+    kvstore_data_spec, kvstore_platform_table_specs, kvstore_pubsub_spec,
 };
 pub use sqs::{
     SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE, sqs_move_tasks_spec, sqs_platform_table_specs,

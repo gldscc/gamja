@@ -7,9 +7,10 @@ mod catalog;
 mod defs;
 pub use catalog::ACTION_CATALOG;
 pub use defs::{
-    dynamodb, ecr, gamja, gamjavector, iam, kms, lambda, peer, pki, rds_data, rds_db, s3,
+    dynamodb, ecr, gamja, gamjavector, iam, kms, kvstore, lambda, peer, pki, rds_data, rds_db, s3,
     secretsmanager, sqs, ssh, sts, vector,
 };
+use std::borrow::Cow;
 
 /// Typed metadata describing one canonical IAM action in [`ACTION_CATALOG`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,13 +84,31 @@ pub const KNOWN_SERVICES: &[&str] = &[
     "rds-db",
     "rds-data",
     "lambda",
+    "kvstore",
 ];
+
+/// Normalize an IAM action or action pattern by mapping aliased AWS service prefixes whose
+/// canonical catalog actions live under the Gamja service name (e.g. `"elasticache:Connect"` ->
+/// `"kvstore:Connect"`, `"elasticache:*"` -> `"kvstore:*"`) via [`crate::authz::arn::canonical_service`].
+pub fn normalize_action_service(action: &str) -> Cow<'_, str> {
+    if let Some((svc, rest)) = action.split_once(':')
+        && !svc.contains(['*', '?'])
+        && !is_known_service(svc)
+    {
+        let canonical = crate::authz::arn::canonical_service(svc);
+        if !canonical.eq_ignore_ascii_case(svc) && is_known_service(canonical) {
+            return Cow::Owned(format!("{canonical}:{rest}"));
+        }
+    }
+    Cow::Borrowed(action)
+}
 
 /// Look up a canonical [`ActionSpec`] case-insensitively by full `"service:Action"` name.
 pub fn lookup_action(action: &str) -> Option<&'static ActionSpec> {
+    let normalized = normalize_action_service(action);
     ACTION_CATALOG
         .iter()
-        .find(|spec| spec.name.eq_ignore_ascii_case(action))
+        .find(|spec| spec.name.eq_ignore_ascii_case(normalized.as_ref()))
 }
 
 /// Returns `true` if `service` is one of [`KNOWN_SERVICES`] (ASCII case-insensitive).
@@ -106,16 +125,18 @@ pub fn is_valid_action_pattern(action_pattern: &str) -> bool {
     if action_pattern == "*" {
         return true;
     }
-    if !action_pattern.contains(['*', '?']) {
-        return lookup_action(action_pattern).is_some();
+    let normalized = normalize_action_service(action_pattern);
+    let pat = normalized.as_ref();
+    if !pat.contains(['*', '?']) {
+        return lookup_action(pat).is_some();
     }
-    let Some((svc, _)) = action_pattern.split_once(':') else {
+    let Some((svc, _)) = pat.split_once(':') else {
         return false;
     };
     if !svc.contains(['*', '?']) && !is_known_service(svc) {
         return false;
     }
-    let lower_pat = action_pattern.to_ascii_lowercase();
+    let lower_pat = pat.to_ascii_lowercase();
     ACTION_CATALOG
         .iter()
         .any(|spec| model::pattern::glob_match(&lower_pat, &spec.name.to_ascii_lowercase()))
@@ -189,6 +210,7 @@ mod tests {
             "gamja",
             "rds-db",
             "rds-data",
+            "kvstore",
         ] {
             let prefix = format!("{svc}:");
             assert!(
@@ -202,6 +224,33 @@ mod tests {
         assert!(is_valid_action_pattern("*"));
         assert!(is_valid_action_pattern("s3:Get*"));
         assert!(is_valid_action_pattern("S3:?etObject"));
+        for action in [
+            kvstore::CONNECT,
+            kvstore::CREATE_CLUSTER,
+            kvstore::DESCRIBE_CLUSTERS,
+            kvstore::DELETE_CLUSTER,
+            kvstore::MODIFY_CLUSTER,
+            kvstore::LIST_CLUSTERS,
+            kvstore::TAG_RESOURCE,
+            kvstore::UNTAG_RESOURCE,
+            kvstore::LIST_TAGS,
+        ] {
+            let suffix = action.strip_prefix("kvstore:").unwrap();
+            let alias = format!("elasticache:{suffix}");
+            assert_eq!(lookup_action(&alias), lookup_action(action));
+            assert!(is_valid_action_pattern(action), "invalid {action}");
+            assert!(is_valid_action_pattern(&alias), "invalid alias {alias}");
+        }
+        assert!(is_valid_action_pattern("elasticache:*"));
+        assert!(is_valid_action_pattern("ELASTICACHE:Describe*"));
+        assert!(!is_valid_action_pattern("elasticache:BogusAction"));
+        assert!(!is_valid_action_pattern("elasticache:Bogus*"));
+        assert!(
+            !ACTION_CATALOG
+                .iter()
+                .any(|spec| spec.name.starts_with("elasticache:")),
+            "elasticache:* must normalize to kvstore:* with zero duplicate catalog entries"
+        );
         for action in [
             lambda::CREATE_EVENT_SOURCE_MAPPING,
             lambda::GET_EVENT_SOURCE_MAPPING,

@@ -42,6 +42,7 @@ const TABLE_READ_ROLES: &[PeerRole] = &[
     PeerRole::GatewaySqs,
     PeerRole::GatewayRdb,
     PeerRole::GatewayFunction,
+    PeerRole::GatewayKvstore,
     PeerRole::CsiController,
     PeerRole::CsiNode,
 ];
