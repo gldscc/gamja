@@ -98,4 +98,49 @@ impl PostingList {
     pub fn is_empty(&self) -> bool {
         self.record_ids.is_empty()
     }
+
+    /// Conservative heap byte estimate for this [`PostingList`], accounting for its
+    /// inline struct footprint, every owned column buffer's capacity, and nested
+    /// [`FastScanBlock32`] backing allocations.
+    pub fn estimated_heap_bytes(&self) -> usize {
+        let fastscan_inner_bytes = self
+            .packed_fastscan
+            .iter()
+            .fold(0usize, |acc, block| acc.saturating_add(block.heap_bytes()));
+
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.centroid
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<f32>()),
+            )
+            .saturating_add(
+                self.record_ids
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<VectorRecordId>()),
+            )
+            .saturating_add(
+                self.slot_meta
+                    .record_versions
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+            .saturating_add(
+                self.slot_meta
+                    .pk_hashes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+            .saturating_add(
+                self.packed_fastscan
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<FastScanBlock32>()),
+            )
+            .saturating_add(fastscan_inner_bytes)
+            .saturating_add(self.rabitq4_metas.capacity())
+            .saturating_add(self.rabitq1_codes.capacity())
+            .saturating_add(self.std_codes.capacity())
+            .saturating_add(self.std_metas.capacity())
+            .saturating_add(self.raw_vecs.capacity())
+    }
 }

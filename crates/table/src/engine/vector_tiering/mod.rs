@@ -7,10 +7,7 @@ pub(crate) mod codec;
 mod raw_fetch_tests;
 
 pub use cache::ColdPostingCache;
-pub(crate) use cache::{
-    ColdSparseCache, DEFAULT_COLD_CACHE_BYTES, approx_posting_list_mem_bytes,
-    approx_sparse_bucket_mem_bytes,
-};
+pub(crate) use cache::{ColdSparseCache, DEFAULT_COLD_CACHE_BYTES, approx_sparse_bucket_mem_bytes};
 pub use codec::{ColdListExtent, ColdVectorManifest};
 
 use crate::{
@@ -429,7 +426,7 @@ impl TableEngine {
         let mut list = PostingList::decode(&bytes)?;
         list.raw_vecs.clear();
         list.raw_vecs.shrink_to_fit();
-        let approx = approx_posting_list_mem_bytes(&list);
+        let approx = list.estimated_heap_bytes();
         let arc = Arc::new(list);
         self.cold_runtime
             .cold_cache()

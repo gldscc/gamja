@@ -100,20 +100,6 @@ impl ColdSparseCache {
     }
 }
 
-pub(crate) fn approx_posting_list_mem_bytes(list: &PostingList) -> usize {
-    std::mem::size_of::<PostingList>()
-        + list.centroid.len() * 4
-        + list.record_ids.len() * 24
-        + list
-            .packed_fastscan
-            .iter()
-            .map(|b| vector::FastScanBlock32::block_bytes(b.padded_dim()))
-            .sum::<usize>()
-        + list.rabitq4_metas.len()
-        + list.std_codes.len()
-        + list.std_metas.len()
-}
-
 pub(crate) fn approx_sparse_bucket_mem_bytes(bucket: &BTreeMap<u32, SparsePostingList>) -> usize {
     bucket
         .values()
@@ -239,5 +225,113 @@ mod tests {
             ),
             (0, 0, 0)
         );
+    }
+
+    #[test]
+    fn cold_posting_cache_and_vector_loader_report_identical_weights() {
+        use super::super::{ColdListExtent, ColdVectorManifest};
+        use crate::{engine::TableEngine, test_support::temp_store};
+        use bytes::Bytes;
+        use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort};
+        use model::{Error, Result, cdc::Sketch};
+        use std::io::Read;
+        use vector::{
+            DistanceMetric, QuantizerKind,
+            spfresh::{PostingListAppendScratch, PostingListLoader, SpfreshConfig},
+        };
+
+        struct SingleExtentSlab {
+            ptr: ExtentPtr,
+            payload: Bytes,
+        }
+
+        impl SlabPort for SingleExtentSlab {
+            fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
+                Err(Error::InvalidArgument("unused".into()))
+            }
+            fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
+                Err(Error::InvalidArgument("unused".into()))
+            }
+            fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
+                Err(Error::InvalidArgument("unused".into()))
+            }
+            fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
+                Err(Error::InvalidArgument("unused".into()))
+            }
+            fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
+                Err(Error::InvalidArgument("unused".into()))
+            }
+            fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+                if ptr == &self.ptr {
+                    Ok(self.payload.clone())
+                } else {
+                    Err(Error::NotFound)
+                }
+            }
+            fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+                Err(Error::InvalidArgument("unused".into()))
+            }
+            fn release(&self, _: &ExtentPtr) -> Result<()> {
+                Err(Error::InvalidArgument("unused".into()))
+            }
+            fn compact(&self) -> Result<CompactReport> {
+                Err(Error::InvalidArgument("unused".into()))
+            }
+        }
+
+        let dim = 256;
+        let cfg = SpfreshConfig::new(dim, DistanceMetric::L2, QuantizerKind::RaBitQ4);
+        let mut list = PostingList::new(&cfg, 7, 1, vec![0.25; dim]);
+        let mut scratch = PostingListAppendScratch::default();
+        for i in 0..64u64 {
+            let v: Vec<f32> = (0..dim).map(|d| ((i as usize + d) % 17) as f32).collect();
+            list.append_vector_with_scratch(i + 1, 1, i, &v, &mut scratch)
+                .expect("append");
+        }
+        let encoded = list.encode().expect("encode");
+        let ptr = ExtentPtr {
+            content_id: ContentId::from_bytes(&encoded),
+            slab_id: SlabId(1),
+            raw_len: encoded.len() as u32,
+            stored_len: encoded.len() as u32,
+            codec: Codec::Raw,
+            ..ExtentPtr::ZERO_EXTENT
+        };
+        let slab = Arc::new(SingleExtentSlab {
+            ptr,
+            payload: Bytes::from(encoded),
+        });
+        let (_dir, store) = temp_store("cold-cache-weight-parity.img", 16 << 20).expect("store");
+        let engine = TableEngine::new(store, slab);
+        let manifest = ColdVectorManifest {
+            manifest_epoch: 1,
+            lists: BTreeMap::from([(
+                7,
+                ColdListExtent {
+                    posting_ptr: ptr,
+                    raw_chunk_vecs: 0,
+                    raw_ptrs: Vec::new(),
+                },
+            )]),
+        };
+
+        let loaded = engine
+            .load_cold_posting_list(TableId(1), 1, &manifest, 7)
+            .expect("cold load");
+        assert!(!loaded.packed_fastscan.is_empty());
+        assert!(!loaded.rabitq1_codes.is_empty());
+
+        let expected_weight = loaded.estimated_heap_bytes();
+        let cold_cached_bytes = engine.cold_runtime.cold_cache().cached_bytes();
+
+        let loader = PostingListLoader::with_budget(dim, 8, expected_weight * 2, |_| {
+            Ok(Arc::clone(&loaded))
+        });
+        let _ = loader.load(7).expect("loader load");
+        let loader_cached_bytes = loader.cached_bytes();
+
+        assert_eq!(cold_cached_bytes, expected_weight);
+        assert_eq!(loader_cached_bytes, expected_weight);
+        assert_eq!(cold_cached_bytes, loader_cached_bytes);
     }
 }
