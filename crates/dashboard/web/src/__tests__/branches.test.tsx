@@ -247,6 +247,132 @@ describe('Admin branch list resource states', () => {
   });
 });
 
+describe('Admin branch diff outcomes', () => {
+  const TARGET_BRANCH = { ...SAMPLE_BRANCH, branch_id: 'exp/target' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.diffAdminBranches).mockReset();
+    vi.mocked(api.listAdminBranches).mockResolvedValue([SAMPLE_BRANCH, TARGET_BRANCH]);
+  });
+
+  it('keeps a failed diff visible and distinguishes a successful empty comparison', async () => {
+    const user = userEvent.setup();
+    let rejectDiff!: (error: Error) => void;
+    let resolveEmpty!: (response: Awaited<ReturnType<typeof api.diffAdminBranches>>) => void;
+    vi.mocked(api.diffAdminBranches)
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectDiff = reject; }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveEmpty = resolve; }));
+
+    wrap(<BranchPanel csrfToken="csrf-admin" />);
+    await user.click((await screen.findAllByRole('button', { name: 'Diff' }))[0]);
+    const dialog = within(screen.getByRole('dialog'));
+
+    expect(dialog.getByText('Computing diff...')).toBeInTheDocument();
+    expect(dialog.queryByText('No key differences detected.')).not.toBeInTheDocument();
+    expect(api.diffAdminBranches).toHaveBeenCalledWith(
+      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', limit: 4096 },
+      'csrf-admin',
+    );
+
+    await act(async () => rejectDiff(new api.ApiError(503, 'Unavailable')));
+    expect(dialog.getByRole('alert')).toHaveTextContent('Could not load Diff');
+    expect(dialog.getByRole('alert')).toHaveTextContent('HTTP 503');
+    expect(dialog.queryByText('No key differences detected.')).not.toBeInTheDocument();
+    expect(dialog.queryByRole('table')).not.toBeInTheDocument();
+
+    await user.click(dialog.getByRole('combobox', { name: 'Diff target branch' }));
+    await user.click(await screen.findByRole('option', { name: TARGET_BRANCH.branch_id }));
+    expect(dialog.getByText('Computing diff...')).toBeInTheDocument();
+    expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+    expect(dialog.queryByText('No key differences detected.')).not.toBeInTheDocument();
+    expect(api.diffAdminBranches).toHaveBeenLastCalledWith(
+      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: TARGET_BRANCH.branch_id, limit: 4096 },
+      'csrf-admin',
+    );
+
+    await act(async () => resolveEmpty({
+      source_branch: SAMPLE_BRANCH.branch_id,
+      target_branch: TARGET_BRANCH.branch_id,
+      entries: [],
+    }));
+    expect(dialog.getByText('No key differences detected.')).toBeInTheDocument();
+    expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+    expect(dialog.queryByRole('table')).not.toBeInTheDocument();
+    expect(dialog.queryByText(/may be incomplete/)).not.toBeInTheDocument();
+  });
+
+  it('ignores a superseded comparison failure after a newer successful result', async () => {
+    const user = userEvent.setup();
+    let rejectOld!: (error: Error) => void;
+    vi.mocked(api.diffAdminBranches)
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject; }))
+      .mockResolvedValueOnce({
+        source_branch: SAMPLE_BRANCH.branch_id,
+        target_branch: TARGET_BRANCH.branch_id,
+        entries: [],
+      });
+
+    wrap(<BranchPanel csrfToken="csrf-admin" />);
+    await user.click((await screen.findAllByRole('button', { name: 'Diff' }))[0]);
+    const dialog = within(screen.getByRole('dialog'));
+    await user.click(dialog.getByRole('combobox', { name: 'Diff target branch' }));
+    await user.click(await screen.findByRole('option', { name: TARGET_BRANCH.branch_id }));
+    expect(await dialog.findByText('No key differences detected.')).toBeInTheDocument();
+
+    await act(async () => rejectOld(new Error('Offline')));
+    expect(dialog.getByText('No key differences detected.')).toBeInTheDocument();
+    expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it.each([4095, 4096])('bounds rendered rows and reports possible incompleteness at the cap (%i entries)', async (count) => {
+    const user = userEvent.setup();
+    const entries = Array.from({ length: count }, (_, i) => ({
+      key_hex: i.toString(16).padStart(8, '0'),
+      kind: 'modified' as const,
+      source_size: 128,
+      target_size: 64,
+    }));
+    vi.mocked(api.diffAdminBranches).mockResolvedValue({
+      source_branch: SAMPLE_BRANCH.branch_id,
+      target_branch: 'main',
+      entries,
+    });
+
+    wrap(<BranchPanel csrfToken="csrf-admin" />);
+    await user.click((await screen.findAllByRole('button', { name: 'Diff' }))[0]);
+    const dialog = within(screen.getByRole('dialog'));
+    const table = within(await dialog.findByRole('table'));
+    expect(api.diffAdminBranches).toHaveBeenCalledWith(
+      { source_branch: SAMPLE_BRANCH.branch_id, target_branch: 'main', limit: 4096 },
+      'csrf-admin',
+    );
+    expect(table.getAllByRole('row')).toHaveLength(26); // 25 entries + header
+    expect(table.getByText(entries[0].key_hex)).toBeInTheDocument();
+    expect(table.queryByText(entries[25].key_hex)).not.toBeInTheDocument();
+    const warning = 'Result limit reached (4096 entries). This comparison may be incomplete.';
+    if (count === 4096) {
+      expect(dialog.getByRole('status')).toHaveTextContent(warning);
+    } else {
+      expect(dialog.queryByText(warning)).not.toBeInTheDocument();
+    }
+
+    await user.click(dialog.getByRole('button', { name: 'Next page' }));
+    expect(table.getAllByRole('row')).toHaveLength(26);
+    expect(table.queryByText(entries[0].key_hex)).not.toBeInTheDocument();
+    expect(table.getByText(entries[25].key_hex)).toBeInTheDocument();
+
+    await user.click(dialog.getByRole('button', { name: 'Last page' }));
+    expect(table.getAllByRole('row')).toHaveLength(count - 4075 + 1);
+    expect(table.getByText(entries[count - 1].key_hex)).toBeInTheDocument();
+    expect(dialog.getByRole('button', { name: 'Next page' })).toBeDisabled();
+    if (count === 4096) {
+      expect(dialog.getByRole('status')).toHaveTextContent(warning);
+    }
+    expect(api.diffAdminBranches).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('Admin branch merge outcomes', () => {
   beforeEach(() => {
     vi.clearAllMocks();
