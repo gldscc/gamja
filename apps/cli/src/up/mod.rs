@@ -41,7 +41,6 @@ use spec::{
 use state::{
     EnvFile, OWNER_OVERRIDE_FILE_NAME, StackEndpoints, StackState, default_state_dir,
     derive_endpoints, generate_owner_id, has_local_state_dir, prepare_state_env,
-    write_owner_override,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -120,7 +119,8 @@ pub fn run_up(args: &[OsString], format: OutputFormat) -> Result<()> {
         println!("{UP_USAGE}");
         return Ok(());
     };
-    let summary = execute_up(&DockerComposeRunner, &parsed)?;
+    let runner = DockerComposeRunner::default();
+    let summary = execute_up(&runner, &parsed)?;
     format.present(&summary)
 }
 
@@ -129,7 +129,8 @@ pub fn run_down(args: &[OsString], format: OutputFormat) -> Result<()> {
         println!("{DOWN_USAGE}");
         return Ok(());
     };
-    let summary = execute_down(&DockerComposeRunner, &parsed)?;
+    let runner = DockerComposeRunner::default();
+    let summary = execute_down(&runner, &parsed)?;
     format.present(&summary)
 }
 
@@ -138,7 +139,8 @@ pub fn run_status(args: &[OsString], format: OutputFormat) -> Result<()> {
         println!("{STATUS_USAGE}");
         return Ok(());
     };
-    let summary = execute_status(&DockerComposeRunner, &parsed)?;
+    let runner = DockerComposeRunner::default();
+    let summary = execute_status(&runner, &parsed)?;
     format.present(&summary)
 }
 
@@ -206,7 +208,12 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
     runner.check_docker()?;
 
     let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
-    let saved = StackState::load(&state_dir)?;
+    let abs_state_dir = state::canonicalize_best_effort(&state_dir);
+    // Canonical lock order: acquire the state-directory lock before reading `state.json` or
+    // acquiring the Docker project lock so concurrent first-time `up` calls with different
+    // `--project` names cannot race to claim the same empty directory.
+    let _state_guard = state::lock_state_dir(&abs_state_dir)?;
+    let saved = StackState::load(&abs_state_dir)?;
     let project_guard;
 
     // Reject incompatible profile/project/compose-dir transitions AND verify live Docker resource
@@ -279,7 +286,7 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
             )
         };
 
-    if StackState::load(&state_dir)? != saved {
+    if StackState::load(&abs_state_dir)? != saved {
         return Err(Error::Conflict(
             "local stack state changed during project acquisition".into(),
         ));
@@ -289,9 +296,15 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
 
     let workloads = enabled_workloads(profile, &with);
 
-    let abs_state_dir = state::absolutize_path(&state_dir);
     let owner_override_path = abs_state_dir.join(OWNER_OVERRIDE_FILE_NAME);
-    state::validate_owner_override_path(&owner_override_path, &prior_owned_files)?;
+    let pending_override_sha = saved
+        .as_ref()
+        .and_then(|s| s.pending_owner_override_sha256.as_deref());
+    state::validate_owner_override_path(
+        &owner_override_path,
+        &prior_owned_files,
+        pending_override_sha,
+    )?;
 
     let mut ctx = ComposeContext {
         compose_dir: compose_dir.clone(),
@@ -303,10 +316,31 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         owner_override_file: None,
         project_lock: Some(project_guard.into()),
     };
-    let effective_node_ids = runner.resolve_node_ids(&ctx, &workloads)?;
+    // Carry forward recorded identities for existing workloads so later invocations preserve
+    // enrolled node IDs even if original interpolation inputs change; resolve only new workloads.
+    let mut effective_node_ids = saved
+        .as_ref()
+        .map(|s| s.node_ids.clone())
+        .unwrap_or_default();
+    let unresolved_workloads: Vec<ServiceSpec> = workloads
+        .iter()
+        .copied()
+        .filter(|w| !effective_node_ids.contains_key(w.service))
+        .collect();
+    if !unresolved_workloads.is_empty() {
+        effective_node_ids.extend(runner.resolve_node_ids(&ctx, &unresolved_workloads)?);
+    }
     let owner_override_yaml =
         render_owner_override_yaml(&compose_dir, profile, &owner_id, &effective_node_ids)?;
 
+    let (pending_direct_tls_files, pending_owner_override_sha256, staging_dir) = match saved {
+        Some(state) => (
+            state.pending_direct_tls_files,
+            state.pending_owner_override_sha256,
+            state.staging_dir,
+        ),
+        None => (BTreeSet::new(), None, None),
+    };
     let mut stack_state = StackState {
         owner_id,
         profile,
@@ -314,9 +348,10 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         compose_dir,
         project: project.clone(),
         owned_files: prior_owned_files,
-        pending_direct_tls_files: saved
-            .map(|state| state.pending_direct_tls_files)
-            .unwrap_or_default(),
+        pending_direct_tls_files,
+        node_ids: effective_node_ids.clone(),
+        pending_owner_override_sha256,
+        staging_dir,
     };
     let mut prepared = prepare_state_env(
         &abs_state_dir,
@@ -324,12 +359,8 @@ pub fn execute_up(runner: &dyn ComposeRunner, args: &UpArgs) -> Result<UpSummary
         &workloads,
         &effective_node_ids,
     )?;
-    state::validate_owner_override_path(&owner_override_path, &stack_state.owned_files)?;
-    stack_state
-        .owned_files
-        .insert(OWNER_OVERRIDE_FILE_NAME.to_owned());
-    stack_state.save(&abs_state_dir)?;
-    write_owner_override(&owner_override_path, &owner_override_yaml)?;
+    let owner_override_path =
+        state::publish_owner_override(&abs_state_dir, &mut stack_state, &owner_override_yaml)?;
 
     ctx.env_file = prepared.env_path.clone();
     ctx.cli_image = resolve_cli_image(&prepared.env_file);

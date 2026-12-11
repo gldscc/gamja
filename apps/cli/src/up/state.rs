@@ -18,14 +18,18 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs,
+    env,
+    fs::{self, File, OpenOptions, TryLockError},
+    io::Write,
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use zeroize::Zeroizing;
 
 pub(crate) const ENV_FILE_NAME: &str = ".env";
 pub(crate) const STATE_FILE_NAME: &str = "state.json";
 pub(crate) const OWNER_OVERRIDE_FILE_NAME: &str = "compose.owner.yaml";
+pub(crate) const STAGING_DIR_NAME: &str = ".gamja-staging";
 pub(crate) const SECRETS_DIR_NAME: &str = "secrets";
 const ADMIN_PASSWORD_FILE_NAME: &str = "admin-password";
 const GITIGNORE_FILE_NAME: &str = ".gitignore";
@@ -51,6 +55,16 @@ pub struct StackState {
     /// Reserved leaf files whose initial publication may have been interrupted.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_direct_tls_files: BTreeSet<String>,
+    /// Recorded effective `GAMJA_NODE_ID` per Compose workload service so later invocations
+    /// carry forward enrolled identities even when original interpolation inputs change.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_ids: BTreeMap<String, String>,
+    /// SHA-256 hex digest of the first `compose.owner.yaml` reserved for create-only publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_owner_override_sha256: Option<String>,
+    /// Bootstrap-owned staging directory beneath `<state-dir>` for atomic leaf/override staging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging_dir: Option<String>,
 }
 
 impl StackState {
@@ -67,6 +81,14 @@ impl StackState {
             return Err(Error::InvalidArgument(
                 "invalid local stack state.json: missing owner_id".into(),
             ));
+        }
+        for (svc, node_id) in &parsed.node_ids {
+            if svc.trim().is_empty() || pki::validate_node_id(node_id).is_err() {
+                return Err(Error::InvalidArgument(
+                    format!("invalid local stack state.json: invalid recorded node_id for `{svc}`")
+                        .into(),
+                ));
+            }
         }
         Ok(Some(parsed))
     }
@@ -226,14 +248,307 @@ pub fn prepare_state_env(
     })
 }
 
+/// Acquire an exclusive non-blocking lock for `state_dir` so concurrent `up`/`down`/`status`
+/// invocations targeting the same state directory (including different `--project` names racing
+/// to claim an empty directory) serialize cleanly.
+///
+/// Canonical lock order: `lock_state_dir` MUST be acquired before `ComposeRunner::lock_project`.
+pub(crate) fn lock_state_dir(state_dir: &Path) -> Result<File> {
+    let canonical = canonicalize_best_effort(state_dir);
+    let key = model::hex::encode(&model::crypto::sha256(
+        canonical.to_string_lossy().as_bytes(),
+    ));
+    #[cfg(unix)]
+    let lock_root = PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let lock_root = env::temp_dir();
+    let path = lock_root.join(format!("gamja-state-{key}.lock"));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(Error::Conflict(
+            format!(
+                "another Gamja lifecycle operation is in progress for state directory `{}`",
+                canonical.display()
+            )
+            .into(),
+        )),
+        Err(TryLockError::Error(err)) => Err(err.into()),
+    }
+}
+
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Ensure the bootstrap-owned staging directory exists beneath `state_dir` and is durably recorded
+/// in `stack.staging_dir` so interrupted staged files are always recoverable and purgeable.
+pub(crate) fn ensure_staging_dir(state_dir: &Path, stack: &mut StackState) -> Result<PathBuf> {
+    let staging = state_dir.join(STAGING_DIR_NAME);
+    if let Ok(meta) = fs::symlink_metadata(&staging)
+        && !meta.file_type().is_dir()
+    {
+        return Err(Error::Conflict(
+            format!(
+                "refusing to use non-directory or symlinked staging path `{}`",
+                staging.display()
+            )
+            .into(),
+        ));
+    }
+    if stack.staging_dir.as_deref() != Some(STAGING_DIR_NAME) {
+        stack.staging_dir = Some(STAGING_DIR_NAME.to_owned());
+        stack.save(state_dir)?;
+    }
+    ensure_private_dir(&staging)?;
+    Ok(staging)
+}
+
+/// Write `bytes` into a unique file inside the bootstrap-owned `staging_dir` with `mode` and
+/// `fsync`, returning its staged path ready for atomic `rename` or create-only `hard_link`.
+pub(crate) fn stage_file_in_dir(
+    staging_dir: &Path,
+    label: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<PathBuf> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let staged = staging_dir.join(format!(".{label}.{pid}.{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
+        match opts.open(&staged) {
+            Ok(mut file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(fs::Permissions::from_mode(mode))?;
+                }
+                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&staged);
+                    return Err(err.into());
+                }
+                return Ok(staged);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(Error::backend_message(
+        "could not allocate unique file in bootstrap staging directory",
+    ))
+}
+
+/// Remove any leftover staged regular files inside `state_dir/<rel>` and remove the directory if
+/// empty, without following symlinks.
+pub(crate) fn cleanup_staging_dir(state_dir: &Path, rel: &str) -> Result<bool> {
+    let mut comps = Path::new(rel).components();
+    let Some(Component::Normal(seg)) = comps.next() else {
+        return Ok(false);
+    };
+    if comps.next().is_some() {
+        return Ok(false);
+    }
+    let dir = state_dir.join(seg);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    let mut removed_any = false;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            fs::remove_file(&path)?;
+            removed_any = true;
+        }
+    }
+    remove_real_dir_if_empty(&dir)?;
+    Ok(removed_any)
+}
+
+fn file_matches_sha256_no_follow(path: &Path, expected_hex: &str) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let bytes = model::fs::read_bounded(path, MAX_CONFIG_BYTES)?;
+            let actual = model::hex::encode(&model::crypto::sha256(&bytes));
+            Ok(model::crypto::ct_eq(
+                actual.as_bytes(),
+                expected_hex.as_bytes(),
+            ))
+        }
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Publish `<state-dir>/compose.owner.yaml`.
+///
+/// The first publication records the SHA-256 digest of the rendered override in
+/// `pending_owner_override_sha256` and uses an atomic create-only `hard_link` from the bootstrap
+/// staging directory so an interruption before publication can never let bootstrap overwrite or
+/// purge a user file placed at the reserved path.
+pub(crate) fn publish_owner_override(
+    state_dir: &Path,
+    stack: &mut StackState,
+    yaml: &str,
+) -> Result<PathBuf> {
+    publish_owner_override_with_hook(state_dir, stack, yaml, &mut || Ok(()))
+}
+
+pub(crate) fn publish_owner_override_with_hook(
+    state_dir: &Path,
+    stack: &mut StackState,
+    yaml: &str,
+    before_first_publish: &mut dyn FnMut() -> Result<()>,
+) -> Result<PathBuf> {
+    let path = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
+    if stack.owned_files.contains(OWNER_OVERRIDE_FILE_NAME) {
+        validate_owner_override_path(&path, &stack.owned_files, None)?;
+        stack.save(state_dir)?;
+        let staging_dir = ensure_staging_dir(state_dir, stack)?;
+        let staged = stage_file_in_dir(
+            &staging_dir,
+            "owner-override",
+            yaml.as_bytes(),
+            ENV_FILE_MODE,
+        )?;
+        model::fs::atomic_rename(&staged, &path)?;
+        let _ = cleanup_staging_dir(state_dir, STAGING_DIR_NAME);
+        return Ok(path);
+    }
+
+    // If a file already exists at the reserved path before `owned_files` recorded it, accept it
+    // ONLY when it matches the previously persisted pending publication digest.
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            let matches_pending = stack
+                .pending_owner_override_sha256
+                .as_deref()
+                .map(|expected| file_matches_sha256_no_follow(&path, expected))
+                .transpose()?
+                .unwrap_or(false);
+            if !matches_pending {
+                return Err(Error::Conflict(
+                    format!(
+                        "refusing to replace unowned or non-regular Compose override `{}`",
+                        path.display()
+                    )
+                    .into(),
+                ));
+            }
+            stack
+                .owned_files
+                .insert(OWNER_OVERRIDE_FILE_NAME.to_owned());
+            stack.pending_owner_override_sha256 = None;
+            stack.save(state_dir)?;
+            let staging_dir = ensure_staging_dir(state_dir, stack)?;
+            let staged = stage_file_in_dir(
+                &staging_dir,
+                "owner-override",
+                yaml.as_bytes(),
+                ENV_FILE_MODE,
+            )?;
+            model::fs::atomic_rename(&staged, &path)?;
+            let _ = cleanup_staging_dir(state_dir, STAGING_DIR_NAME);
+            return Ok(path);
+        }
+        Ok(_) => {
+            return Err(Error::Conflict(
+                format!(
+                    "refusing to replace unowned or non-regular Compose override `{}`",
+                    path.display()
+                )
+                .into(),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let digest = model::hex::encode(&model::crypto::sha256(yaml.as_bytes()));
+    stack.pending_owner_override_sha256 = Some(digest);
+    stack.staging_dir = Some(STAGING_DIR_NAME.to_owned());
+    stack.save(state_dir)?;
+    before_first_publish()?;
+
+    let staging_dir = ensure_staging_dir(state_dir, stack)?;
+    let staged = stage_file_in_dir(
+        &staging_dir,
+        "owner-override",
+        yaml.as_bytes(),
+        ENV_FILE_MODE,
+    )?;
+    match fs::hard_link(&staged, &path) {
+        Ok(()) => {
+            model::fs::sync_dir(state_dir)?;
+            let _ = fs::remove_file(&staged);
+            stack
+                .owned_files
+                .insert(OWNER_OVERRIDE_FILE_NAME.to_owned());
+            stack.pending_owner_override_sha256 = None;
+            stack.save(state_dir)?;
+            let _ = cleanup_staging_dir(state_dir, STAGING_DIR_NAME);
+            Ok(path)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&staged);
+            Err(Error::Conflict(
+                format!(
+                    "refusing to replace unowned or non-regular Compose override `{}`",
+                    path.display()
+                )
+                .into(),
+            ))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&staged);
+            Err(err.into())
+        }
+    }
+}
+
 /// Write the generated Compose owner-label override YAML atomically into `<state-dir>`.
+#[cfg(test)]
 pub(crate) fn write_owner_override(path: &Path, yaml: &str) -> Result<()> {
     model::fs::atomic_write(path, yaml.as_bytes(), Some(ENV_FILE_MODE))
 }
 
-pub(crate) fn validate_owner_override_path(path: &Path, owned: &BTreeSet<String>) -> Result<()> {
+pub(crate) fn validate_owner_override_path(
+    path: &Path,
+    owned: &BTreeSet<String>,
+    pending_sha256: Option<&str>,
+) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && owned.contains(OWNER_OVERRIDE_FILE_NAME) => Ok(()),
+        Ok(meta) if meta.is_file() => {
+            if owned.contains(OWNER_OVERRIDE_FILE_NAME) {
+                return Ok(());
+            }
+            if let Some(expected) = pending_sha256
+                && file_matches_sha256_no_follow(path, expected)?
+            {
+                return Ok(());
+            }
+            Err(Error::Conflict(
+                format!(
+                    "refusing to replace unowned or non-regular Compose override `{}`",
+                    path.display()
+                )
+                .into(),
+            ))
+        }
         Ok(_) => Err(Error::Conflict(
             format!(
                 "refusing to replace unowned or non-regular Compose override `{}`",
@@ -259,12 +574,17 @@ pub(crate) fn compose_env_path(state_dir: &Path, compose_dir: &Path) -> Result<P
 }
 
 pub(crate) fn owned_override_path(state_dir: &Path, saved: &StackState) -> Result<Option<PathBuf>> {
-    if !saved.owned_files.contains(OWNER_OVERRIDE_FILE_NAME) {
-        return Ok(None);
-    }
     let path = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
-    validate_owner_override_path(&path, &saved.owned_files)?;
-    Ok(path.try_exists()?.then_some(path))
+    if saved.owned_files.contains(OWNER_OVERRIDE_FILE_NAME) {
+        validate_owner_override_path(&path, &saved.owned_files, None)?;
+        return Ok(path.try_exists()?.then_some(path));
+    }
+    if let Some(expected) = saved.pending_owner_override_sha256.as_deref()
+        && file_matches_sha256_no_follow(&path, expected)?
+    {
+        return Ok(Some(path));
+    }
+    Ok(None)
 }
 
 fn empty_env_file_path() -> PathBuf {
@@ -317,6 +637,19 @@ pub fn purge_state_dir(state_dir: &Path, saved: &StackState) -> Result<bool> {
                 cur = next;
             }
         }
+    }
+
+    if !saved.owned_files.contains(OWNER_OVERRIDE_FILE_NAME)
+        && let Some(expected) = saved.pending_owner_override_sha256.as_deref()
+        && file_matches_sha256_no_follow(&state_dir.join(OWNER_OVERRIDE_FILE_NAME), expected)?
+        && remove_owned_file_no_follow(state_dir, Path::new(OWNER_OVERRIDE_FILE_NAME))?
+            .is_some_and(|(_, removed)| removed)
+    {
+        removed_any = true;
+    }
+
+    if let Some(staging_rel) = saved.staging_dir.as_deref() {
+        removed_any |= cleanup_staging_dir(state_dir, staging_rel)?;
     }
 
     if remove_owned_file_no_follow(state_dir, Path::new(STATE_FILE_NAME))?
@@ -548,4 +881,33 @@ pub(crate) fn absolutize_path(path: &Path) -> PathBuf {
     env::current_dir()
         .map(|cwd| cwd.join(path))
         .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Canonicalize `path` by resolving the longest existing ancestor and appending normalized
+/// remaining components so two equivalent paths to a not-yet-created state directory produce the
+/// same lock key.
+pub(crate) fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = absolutize_path(path);
+    if let Ok(canon) = abs.canonicalize() {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    let mut resolved = cur.canonicalize().unwrap_or_else(|_| cur.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    resolved
 }

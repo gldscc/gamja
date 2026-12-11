@@ -2251,6 +2251,9 @@ fn round2_finding5_purge_preserves_user_managed_credentials_and_never_follows_sy
             project: "sym-proj".to_owned(),
             owned_files: owned,
             pending_direct_tls_files: BTreeSet::new(),
+            node_ids: BTreeMap::new(),
+            pending_owner_override_sha256: None,
+            staging_dir: None,
         };
         saved.save(&sym_state_dir).unwrap();
 
@@ -2680,22 +2683,847 @@ fn compose_adapter_resolves_inherited_interpolation_and_colon_assignments() {
         project_lock: None,
     };
     let workloads = enabled_workloads(ctx.profile, &ctx.with);
-    let ids = DockerComposeRunner
-        .resolve_node_ids(&ctx, &workloads)
-        .unwrap();
+    let docker_runner = DockerComposeRunner::default();
+    let ids = docker_runner.resolve_node_ids(&ctx, &workloads).unwrap();
     assert_eq!(ids["gamja-agent"], "inherited-agent");
 
     let yaml =
         render_owner_override_yaml(&ctx.compose_dir, ctx.profile, "fixture-owner", &ids).unwrap();
     let override_path = tmp.path().join(OWNER_OVERRIDE_FILE_NAME);
-    write_owner_override(&override_path, &yaml).unwrap();
+    state::write_owner_override(&override_path, &yaml).unwrap();
     ctx.owner_override_file = Some(override_path);
     ctx.env_file = tmp.path().join("startup.env");
     model::fs::atomic_write(&ctx.env_file, b"GAMJA_AGENT_NODE_ID=would-change\n", None).unwrap();
-    let startup_ids = DockerComposeRunner
-        .resolve_node_ids(&ctx, &workloads)
-        .unwrap();
+    let startup_ids = docker_runner.resolve_node_ids(&ctx, &workloads).unwrap();
     assert_eq!(startup_ids, ids);
+
+    // Extend through full `execute_up` enrollment and a later restart after the original
+    // interpolation inputs change.
+    struct RealResolveHybridRunner {
+        real: DockerComposeRunner,
+        fake: FakeComposeRunner,
+    }
+    impl ComposeRunner for RealResolveHybridRunner {
+        fn check_docker(&self) -> Result<()> {
+            self.fake.check_docker()
+        }
+        fn lock_project(&self, project: &str) -> Result<fs::File> {
+            self.fake.lock_project(project)
+        }
+        fn resolve_node_ids(
+            &self,
+            ctx: &ComposeContext,
+            workloads: &[ServiceSpec],
+        ) -> Result<BTreeMap<String, String>> {
+            self.real.resolve_node_ids(ctx, workloads)
+        }
+        fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>> {
+            self.fake.list_project_volumes(project)
+        }
+        fn list_project_containers(&self, project: &str) -> Result<Vec<ProjectContainer>> {
+            self.fake.list_project_containers(project)
+        }
+        fn inspect_volume_init(
+            &self,
+            ctx: &ComposeContext,
+            docker_volume: &str,
+            kind: InitTargetKind,
+        ) -> Result<VolumeInitState> {
+            self.fake.inspect_volume_init(ctx, docker_volume, kind)
+        }
+        fn remove_empty_storage_stub(
+            &self,
+            ctx: &ComposeContext,
+            docker_volume: &str,
+        ) -> Result<()> {
+            self.fake.remove_empty_storage_stub(ctx, docker_volume)
+        }
+        fn read_controller_ca_pem(
+            &self,
+            ctx: &ComposeContext,
+            controller_service: &str,
+            pki_dir: &str,
+        ) -> Result<Vec<u8>> {
+            self.fake
+                .read_controller_ca_pem(ctx, controller_service, pki_dir)
+        }
+        fn verify_workload_pki(
+            &self,
+            ctx: &ComposeContext,
+            docker_volume: &str,
+            expected_ca_pin: &[u8; 32],
+            expected_role: PeerRole,
+            expected_node_id: &str,
+        ) -> Result<PkiVerification> {
+            self.fake.verify_workload_pki(
+                ctx,
+                docker_volume,
+                expected_ca_pin,
+                expected_role,
+                expected_node_id,
+            )
+        }
+        fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>> {
+            self.fake.compose_ps(ctx)
+        }
+        fn compose_run_init(&self, ctx: &ComposeContext, init_service: &str) -> Result<()> {
+            self.fake.compose_run_init(ctx, init_service)
+        }
+        fn compose_up_wait(
+            &self,
+            ctx: &ComposeContext,
+            services: &[&str],
+            timeout_secs: u64,
+        ) -> Result<()> {
+            self.fake.compose_up_wait(ctx, services, timeout_secs)
+        }
+        fn exec_join_token_issue(
+            &self,
+            ctx: &ComposeContext,
+            params: &JoinTokenIssueParams<'_>,
+        ) -> Result<Zeroizing<String>> {
+            self.fake.exec_join_token_issue(ctx, params)
+        }
+        fn compose_down(
+            &self,
+            ctx: &ComposeContext,
+            all_profiles: &[&str],
+            volumes: bool,
+        ) -> Result<()> {
+            self.fake.compose_down(ctx, all_profiles, volumes)
+        }
+    }
+
+    let state_dir = tmp.path().join("enrolled-state");
+    fs::create_dir_all(&state_dir).unwrap();
+    model::fs::atomic_write(
+        &state_dir.join(".env"),
+        b"NODE_PREFIX=file\nGAMJA_AGENT_NODE_ID: \"${NODE_PREFIX}-agent\"\n",
+        None,
+    )
+    .unwrap();
+    let hybrid = RealResolveHybridRunner {
+        real: DockerComposeRunner::default(),
+        fake: FakeComposeRunner::new(),
+    };
+    let args = default_up_args(&state_dir, &repo_docker_dir());
+    let first = execute_up(&hybrid, &args).unwrap();
+    assert!(first.tokens_issued_count > 0);
+    let saved = StackState::load(&state_dir).unwrap().unwrap();
+    assert_eq!(
+        saved.node_ids.get("gamja-agent").map(String::as_str),
+        Some("inherited-agent")
+    );
+
+    // Stop gamja-agent and change the .env interpolation input; later `up` must preserve the
+    // recorded identity so existing PKI validates cleanly without re-enrollment.
+    model::fs::atomic_write(
+        &state_dir.join(".env"),
+        b"GAMJA_AGENT_NODE_ID=completely-different-agent\n",
+        None,
+    )
+    .unwrap();
+    {
+        let mut st = hybrid.fake.state.lock();
+        if let Some(proj) = st.projects.get_mut(&first.project)
+            && let Some(agent) = proj.containers.get_mut("gamja-agent")
+        {
+            agent.status.state = "exited".to_owned();
+            agent.status.health = "none".to_owned();
+        }
+    }
+    hybrid.fake.clear_call_logs();
+    let second = execute_up(&hybrid, &args).unwrap();
+    assert_eq!(
+        second.tokens_issued_count, 0,
+        "stopped workload must reuse its enrolled PKI under the preserved identity"
+    );
+    let override_raw = model::fs::read_text(
+        &state_dir.join(OWNER_OVERRIDE_FILE_NAME),
+        contracts::validation::MAX_CONFIG_BYTES,
+    )
+    .unwrap();
+    assert!(
+        override_raw.contains("GAMJA_NODE_ID: \"inherited-agent\""),
+        "compose.owner.yaml must keep pinning the original enrolled identity: {override_raw}"
+    );
+}
+
+#[test]
+fn round4_finding1_storage_probe_retries_across_concurrent_commits() {
+    use std::io::{Read, Seek, SeekFrom};
+    use volume::{
+        PAGE_BYTES,
+        block_container::BlockSuperblock,
+        format::{DATA_START, DeviceHeader, ROOT_OFFSETS, WITNESS_BANKS},
+    };
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("pool.img");
+    let live_pool = pool::Pool::create_image(&path, 16 << 20, volume::Limits::default()).unwrap();
+
+    let mut setup_file = fs::File::open(&path).unwrap();
+    let mut page = [0u8; PAGE_BYTES];
+    setup_file.read_exact(&mut page).unwrap();
+    let layout = BlockSuperblock::decode(&page).unwrap().layout().unwrap();
+    let base = layout.btree_region.offset;
+    let btree_len = layout.btree_region.len;
+    setup_file.seek(SeekFrom::Start(base)).unwrap();
+    setup_file.read_exact(&mut page).unwrap();
+    let header = DeviceHeader::decode(&page).unwrap();
+    drop(setup_file);
+
+    // Subtest A: A live serving commit (`pool.checkpoint()`) lands AFTER the probe reads the root
+    // slots and BEFORE it reads the witnesses. The probe must retry and report `Initialized`
+    // instead of falsely reporting a healthy pool as corrupt.
+    struct RaceBetweenRootAndWitness<'a> {
+        file: fs::File,
+        pos: u64,
+        base: u64,
+        root_reads: usize,
+        fired: bool,
+        on_fire: Option<Box<dyn FnOnce() + 'a>>,
+    }
+    impl Seek for RaceBetweenRootAndWitness<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.pos = self.file.seek(pos)?;
+            Ok(self.pos)
+        }
+    }
+    impl Read for RaceBetweenRootAndWitness<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let rel = self.pos.saturating_sub(self.base);
+            if !self.fired && self.root_reads == ROOT_OFFSETS.len() {
+                let is_witness = WITNESS_BANKS.iter().flatten().any(|&off| off == rel);
+                if is_witness {
+                    self.fired = true;
+                    if let Some(f) = self.on_fire.take() {
+                        f();
+                    }
+                }
+            }
+            if ROOT_OFFSETS.contains(&rel) {
+                self.root_reads += 1;
+            }
+            let n = self.file.read(buf)?;
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    let mut reader_a = RaceBetweenRootAndWitness {
+        file: fs::File::open(&path).unwrap(),
+        pos: 0,
+        base,
+        root_reads: 0,
+        fired: false,
+        on_fire: Some(Box::new(|| {
+            live_pool.checkpoint().unwrap();
+        })),
+    };
+    let state_a =
+        volume_probe::inspect_storage_btree_snapshot(&mut reader_a, base, btree_len, &header)
+            .unwrap();
+    assert!(
+        reader_a.fired,
+        "expected concurrent commit injection between root and witness reads to fire"
+    );
+    assert_eq!(state_a, VolumeInitState::Initialized { ca_pin: None });
+
+    // Subtest B: A live serving commit + page reclamation happens during B-tree page reads.
+    // The probe must detect that the committed root advanced, retry the full read, and succeed.
+    struct RaceDuringBtreeRead<'a> {
+        file: fs::File,
+        pos: u64,
+        base: u64,
+        fired: bool,
+        on_fire: Option<Box<dyn FnOnce() + 'a>>,
+    }
+    impl Seek for RaceDuringBtreeRead<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.pos = self.file.seek(pos)?;
+            Ok(self.pos)
+        }
+    }
+    impl Read for RaceDuringBtreeRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let rel = self.pos.saturating_sub(self.base);
+            if !self.fired && rel >= DATA_START {
+                self.fired = true;
+                if let Some(f) = self.on_fire.take() {
+                    f();
+                }
+                // Simulate reading a reclaimed/overwritten page on the stale generation.
+                buf.fill(0xAA);
+                self.pos += buf.len() as u64;
+                return Ok(buf.len());
+            }
+            let n = self.file.read(buf)?;
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    let mut reader_b = RaceDuringBtreeRead {
+        file: fs::File::open(&path).unwrap(),
+        pos: 0,
+        base,
+        fired: false,
+        on_fire: Some(Box::new(|| {
+            live_pool.checkpoint().unwrap();
+        })),
+    };
+    let state_b =
+        volume_probe::inspect_storage_btree_snapshot(&mut reader_b, base, btree_len, &header)
+            .unwrap();
+    assert!(
+        reader_b.fired,
+        "expected B-tree page reclamation race to fire"
+    );
+    assert_eq!(state_b, VolumeInitState::Initialized { ca_pin: None });
+}
+
+#[cfg(unix)]
+#[test]
+fn round4_finding2_docker_runner_pins_single_target_for_lock_inventory_and_teardown() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD_CASE: &str = "GAMJA_TEST_DOCKER_TARGET_CHILD";
+    if std::env::var_os(CHILD_CASE).is_none() {
+        let tmp = TempDir::new().unwrap();
+        let caller_cwd = tmp.path().join("caller");
+        let caller_cfg = caller_cwd.join("rel-docker-cfg");
+        fs::create_dir_all(&caller_cfg).unwrap();
+        model::fs::atomic_write(&caller_cfg.join("active-context"), b"ctx-a\n", None).unwrap();
+
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "up::tests::round4_finding2_docker_runner_pins_single_target_for_lock_inventory_and_teardown",
+            ])
+            .current_dir(&caller_cwd)
+            .env(CHILD_CASE, tmp.path())
+            .env("DOCKER_CONFIG", "rel-docker-cfg")
+            .env_remove("DOCKER_HOST")
+            .env_remove("DOCKER_CONTEXT")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let root = PathBuf::from(std::env::var_os(CHILD_CASE).unwrap());
+    let caller_cfg = root.join("caller/rel-docker-cfg").canonicalize().unwrap();
+    let compose_dir = root.join("compose-project");
+    let wrong_cfg = compose_dir.join("rel-docker-cfg");
+    fs::create_dir_all(&wrong_cfg).unwrap();
+    model::fs::atomic_write(&wrong_cfg.join("active-context"), b"ctx-wrong\n", None).unwrap();
+    model::fs::atomic_write(&compose_dir.join("compose.yaml"), b"services: {}\n", None).unwrap();
+
+    let log_file = root.join("docker.log");
+    let fake_docker = root.join("fake-docker.sh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+printf '%s|%s|%s\n' "${{DOCKER_CONFIG:-}}" "${{DOCKER_CONTEXT:-}}" "$*" >> "{log}"
+case "$1" in
+  context)
+    if [ "${{2:-}}" = "show" ]; then
+      cat "${{DOCKER_CONFIG}}/active-context"
+      exit 0
+    fi
+    ;;
+  info)
+    if [ "${{3:-}}" = "{{{{.ID}}}}" ]; then
+      echo "daemon-id-a"
+    else
+      echo "27.0.0"
+    fi
+    exit 0
+    ;;
+  volume)
+    exit 0
+    ;;
+  ps)
+    # Mutate default context after inventory check and before compose down.
+    printf 'ctx-b\n' > "${{DOCKER_CONFIG}}/active-context"
+    exit 0
+    ;;
+  compose)
+    if [ "${{2:-}}" = "version" ]; then
+      echo "2.27.0"
+      exit 0
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+        log = log_file.display()
+    );
+    model::fs::atomic_write(&fake_docker, script.as_bytes(), Some(0o755)).unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state_dir = root.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let saved = StackState {
+        owner_id: "0123456789abcdef0123456789abcdef".to_owned(),
+        profile: StackProfile::Default,
+        with: Vec::new(),
+        compose_dir: compose_dir.clone(),
+        project: "pin-target-proj".to_owned(),
+        owned_files: BTreeSet::new(),
+        pending_direct_tls_files: BTreeSet::new(),
+        node_ids: BTreeMap::new(),
+        pending_owner_override_sha256: None,
+        staging_dir: None,
+    };
+    saved.save(&state_dir).unwrap();
+
+    let runner = DockerComposeRunner::with_docker_bin(fake_docker);
+    let down_args = DownArgs {
+        profile: None,
+        compose_dir: None,
+        state_dir: Some(state_dir),
+        project: None,
+        volumes: false,
+        purge: false,
+    };
+    execute_down(&runner, &down_args).unwrap();
+
+    let log = model::fs::read_text(&log_file, contracts::validation::MAX_CONFIG_BYTES).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(lines.len() >= 5, "expected docker calls, got:\n{log}");
+    let expected_cfg = caller_cfg.to_string_lossy();
+    let mut saw_info_id = false;
+    let mut saw_volume_ls = false;
+    let mut saw_ps = false;
+    let mut saw_compose_down = false;
+    for line in lines {
+        let mut parts = line.splitn(3, '|');
+        let cfg = parts.next().unwrap();
+        let ctx = parts.next().unwrap();
+        let cmd = parts.next().unwrap();
+        assert_eq!(
+            cfg, expected_cfg,
+            "every docker call must use caller's absolutized DOCKER_CONFIG: {line}"
+        );
+        if cmd == "context show" {
+            continue;
+        }
+        assert_eq!(
+            ctx, "ctx-a",
+            "every docker call after target resolution must pin DOCKER_CONTEXT=ctx-a: {line}"
+        );
+        if cmd.starts_with("info --format {{.ID}}") {
+            saw_info_id = true;
+        } else if cmd.starts_with("volume ls") {
+            saw_volume_ls = true;
+        } else if cmd.starts_with("ps -a") {
+            saw_ps = true;
+        } else if cmd.starts_with("compose ") && cmd.contains(" down ") {
+            saw_compose_down = true;
+        }
+    }
+    assert!(
+        saw_info_id && saw_volume_ls && saw_ps && saw_compose_down,
+        "log:\n{log}"
+    );
+}
+
+#[test]
+fn round4_finding3_first_ownership_serializes_across_project_names() {
+    use std::sync::{Arc, mpsc};
+
+    struct BlockingFirstRunner {
+        inner: FakeComposeRunner,
+        entered_tx: parking_lot::Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: parking_lot::Mutex<Option<mpsc::Receiver<()>>>,
+    }
+    impl ComposeRunner for BlockingFirstRunner {
+        fn check_docker(&self) -> Result<()> {
+            self.inner.check_docker()
+        }
+        fn lock_project(&self, project: &str) -> Result<fs::File> {
+            let guard = self.inner.lock_project(project)?;
+            if let Some(tx) = self.entered_tx.lock().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().take() {
+                let _ = rx.recv();
+            }
+            Ok(guard)
+        }
+        fn resolve_node_ids(
+            &self,
+            ctx: &ComposeContext,
+            workloads: &[ServiceSpec],
+        ) -> Result<BTreeMap<String, String>> {
+            self.inner.resolve_node_ids(ctx, workloads)
+        }
+        fn list_project_volumes(&self, project: &str) -> Result<Vec<ProjectVolume>> {
+            self.inner.list_project_volumes(project)
+        }
+        fn list_project_containers(&self, project: &str) -> Result<Vec<ProjectContainer>> {
+            self.inner.list_project_containers(project)
+        }
+        fn inspect_volume_init(
+            &self,
+            ctx: &ComposeContext,
+            docker_volume: &str,
+            kind: InitTargetKind,
+        ) -> Result<VolumeInitState> {
+            self.inner.inspect_volume_init(ctx, docker_volume, kind)
+        }
+        fn remove_empty_storage_stub(
+            &self,
+            ctx: &ComposeContext,
+            docker_volume: &str,
+        ) -> Result<()> {
+            self.inner.remove_empty_storage_stub(ctx, docker_volume)
+        }
+        fn read_controller_ca_pem(
+            &self,
+            ctx: &ComposeContext,
+            controller_service: &str,
+            pki_dir: &str,
+        ) -> Result<Vec<u8>> {
+            self.inner
+                .read_controller_ca_pem(ctx, controller_service, pki_dir)
+        }
+        fn verify_workload_pki(
+            &self,
+            ctx: &ComposeContext,
+            docker_volume: &str,
+            expected_ca_pin: &[u8; 32],
+            expected_role: PeerRole,
+            expected_node_id: &str,
+        ) -> Result<PkiVerification> {
+            self.inner.verify_workload_pki(
+                ctx,
+                docker_volume,
+                expected_ca_pin,
+                expected_role,
+                expected_node_id,
+            )
+        }
+        fn compose_ps(&self, ctx: &ComposeContext) -> Result<Vec<ContainerStatus>> {
+            self.inner.compose_ps(ctx)
+        }
+        fn compose_run_init(&self, ctx: &ComposeContext, init_service: &str) -> Result<()> {
+            self.inner.compose_run_init(ctx, init_service)
+        }
+        fn compose_up_wait(
+            &self,
+            ctx: &ComposeContext,
+            services: &[&str],
+            timeout_secs: u64,
+        ) -> Result<()> {
+            self.inner.compose_up_wait(ctx, services, timeout_secs)
+        }
+        fn exec_join_token_issue(
+            &self,
+            ctx: &ComposeContext,
+            params: &JoinTokenIssueParams<'_>,
+        ) -> Result<Zeroizing<String>> {
+            self.inner.exec_join_token_issue(ctx, params)
+        }
+        fn compose_down(
+            &self,
+            ctx: &ComposeContext,
+            all_profiles: &[&str],
+            volumes: bool,
+        ) -> Result<()> {
+            self.inner.compose_down(ctx, all_profiles, volumes)
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("shared-empty-state");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let runner_a = Arc::new(BlockingFirstRunner {
+        inner: FakeComposeRunner::new(),
+        entered_tx: parking_lot::Mutex::new(Some(entered_tx)),
+        release_rx: parking_lot::Mutex::new(Some(release_rx)),
+    });
+    let mut args_a = default_up_args(&state_dir, &repo_docker_dir());
+    args_a.project = Some("proj-alpha".to_owned());
+
+    let runner_a_bg = Arc::clone(&runner_a);
+    let handle_a = std::thread::spawn(move || execute_up(runner_a_bg.as_ref(), &args_a));
+
+    entered_rx.recv().unwrap();
+
+    // While proj-alpha is mid-flight claiming the empty state directory, a second `up` with a
+    // different `--project` targeting the same empty directory must be rejected immediately.
+    let runner_b = FakeComposeRunner::new();
+    let mut args_b = default_up_args(&state_dir, &repo_docker_dir());
+    args_b.project = Some("proj-beta".to_owned());
+    let err_during = execute_up(&runner_b, &args_b).unwrap_err();
+    assert!(
+        matches!(err_during, Error::Conflict(_)),
+        "expected Conflict while another project claims the state dir, got {err_during:?}"
+    );
+
+    release_tx.send(()).unwrap();
+    let summary_a = handle_a.join().unwrap().unwrap();
+    assert_eq!(summary_a.project, "proj-alpha");
+
+    let saved = StackState::load(&state_dir).unwrap().unwrap();
+    assert_eq!(saved.project, "proj-alpha");
+
+    // Even after proj-alpha finishes, proj-beta targeting the same state directory is rejected.
+    let err_after = execute_up(&runner_b, &args_b).unwrap_err();
+    assert!(matches!(err_after, Error::Conflict(_)));
+    assert_eq!(
+        StackState::load(&state_dir).unwrap().unwrap().project,
+        "proj-alpha"
+    );
+}
+
+#[test]
+fn round4_finding4_first_override_publish_is_create_only_with_proof() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let mut stack = StackState {
+        owner_id: "0123456789abcdef0123456789abcdef".to_owned(),
+        profile: StackProfile::Default,
+        with: Vec::new(),
+        compose_dir: repo_docker_dir(),
+        project: "override-create-only".to_owned(),
+        owned_files: BTreeSet::new(),
+        pending_direct_tls_files: BTreeSet::new(),
+        node_ids: BTreeMap::new(),
+        pending_owner_override_sha256: None,
+        staging_dir: None,
+    };
+    let yaml = "services:\n  gamja-agent:\n    labels:\n      io.gamja.bootstrap.owner: \"0123456789abcdef0123456789abcdef\"\n";
+
+    // Simulate interruption AFTER `state.json` records the pending override proof and BEFORE the
+    // create-only publish creates `compose.owner.yaml`.
+    let interrupted =
+        state::publish_owner_override_with_hook(&state_dir, &mut stack, yaml, &mut || {
+            Err(Error::backend_message(
+                "simulated crash before override publish",
+            ))
+        });
+    assert!(interrupted.is_err());
+
+    let persisted = StackState::load(&state_dir).unwrap().unwrap();
+    assert!(!persisted.owned_files.contains(OWNER_OVERRIDE_FILE_NAME));
+    assert!(persisted.pending_owner_override_sha256.is_some());
+
+    // A user places their own file at the reserved override path before retry or purge.
+    let override_path = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
+    let user_content = b"# user-owned compose override\nservices: {}\n";
+    model::fs::atomic_write(&override_path, user_content, None).unwrap();
+
+    // Retry must refuse to overwrite the user file.
+    let mut retry_stack = persisted.clone();
+    let retry_err = state::publish_owner_override(&state_dir, &mut retry_stack, yaml).unwrap_err();
+    assert!(
+        matches!(retry_err, Error::Conflict(_)),
+        "expected Conflict against user file at reserved override path, got {retry_err:?}"
+    );
+    assert_eq!(
+        model::fs::read_bounded(&override_path, contracts::validation::MAX_CONFIG_BYTES).unwrap(),
+        user_content
+    );
+
+    // Purge must ALSO preserve the user file because its digest does not match bootstrap's proof.
+    state::purge_state_dir(&state_dir, &persisted).unwrap();
+    assert_eq!(
+        model::fs::read_bounded(&override_path, contracts::validation::MAX_CONFIG_BYTES).unwrap(),
+        user_content,
+        "purge_state_dir must not delete a user file placed at an unpublished override path"
+    );
+
+    // Conversely, if bootstrap DID publish the exact file and crashed before updating owned_files,
+    // both retry and purge recognize the digest proof.
+    let state_dir2 = tmp.path().join("state2");
+    fs::create_dir_all(&state_dir2).unwrap();
+    let mut stack2 = stack.clone();
+    stack2.owned_files.clear();
+    stack2.pending_owner_override_sha256 = None;
+    let _ = state::publish_owner_override_with_hook(&state_dir2, &mut stack2, yaml, &mut || {
+        Err(Error::backend_message("crash"))
+    });
+    let override_path2 = state_dir2.join(OWNER_OVERRIDE_FILE_NAME);
+    model::fs::atomic_write(&override_path2, yaml.as_bytes(), Some(0o600)).unwrap();
+    let persisted2 = StackState::load(&state_dir2).unwrap().unwrap();
+    let mut retry2 = persisted2.clone();
+    state::publish_owner_override(&state_dir2, &mut retry2, yaml).unwrap();
+    assert!(retry2.owned_files.contains(OWNER_OVERRIDE_FILE_NAME));
+    assert!(retry2.pending_owner_override_sha256.is_none());
+    state::purge_state_dir(&state_dir2, &retry2).unwrap();
+    assert!(!override_path2.exists());
+}
+
+#[test]
+fn round4_finding5_staged_direct_tls_recovers_through_retry_purge_and_fresh_up() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("direct-state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let workloads = enabled_workloads(StackProfile::Direct, &[]);
+    let effective_ids: BTreeMap<String, String> = workloads
+        .iter()
+        .map(|w| (w.service.to_owned(), w.node_id.to_owned()))
+        .collect();
+    let env_file = EnvFile::default();
+    let mut stack = StackState {
+        owner_id: "fedcba9876543210fedcba9876543210".to_owned(),
+        profile: StackProfile::Direct,
+        with: Vec::new(),
+        compose_dir: repo_docker_dir(),
+        project: "direct-staged-recovery".to_owned(),
+        owned_files: BTreeSet::new(),
+        pending_direct_tls_files: BTreeSet::new(),
+        node_ids: effective_ids.clone(),
+        pending_owner_override_sha256: None,
+        staging_dir: None,
+    };
+
+    // Interrupt right after staging `tls.key` and BEFORE renaming it into `secrets/direct-tls/`.
+    let mut staged_seen = None;
+    let interrupted = direct_tls::reconcile_direct_tls_with_hooks(
+        &state_dir,
+        &mut stack,
+        &env_file,
+        &workloads,
+        &effective_ids,
+        &mut |_| Ok(()),
+        &mut |staged, target| {
+            if target.file_name().and_then(|n| n.to_str()) == Some("tls.key") {
+                staged_seen = Some(staged.to_path_buf());
+                return Err(Error::backend_message("simulated kill before leaf rename"));
+            }
+            Ok(())
+        },
+    );
+    assert!(interrupted.is_err());
+    let staged_path = staged_seen.expect("expected staged file before rename");
+    assert!(
+        staged_path.is_file(),
+        "interrupted staged file should remain in bootstrap staging dir"
+    );
+    assert!(
+        staged_path.starts_with(state_dir.join(state::STAGING_DIR_NAME)),
+        "staged file must live under recorded bootstrap staging dir, not inside secrets/direct-tls"
+    );
+
+    // Retry completes all leaves and cleans up the orphaned staged file.
+    let mut retry_stack = StackState::load(&state_dir).unwrap().unwrap();
+    direct_tls::reconcile_direct_tls_material(
+        &state_dir,
+        &mut retry_stack,
+        &env_file,
+        &workloads,
+        &effective_ids,
+    )
+    .unwrap();
+    assert!(!staged_path.exists());
+    assert!(!state_dir.join(state::STAGING_DIR_NAME).exists());
+
+    // Purge removes all bootstrap-owned TLS files, leaving `secrets/direct-tls` completely absent.
+    state::purge_state_dir(&state_dir, &retry_stack).unwrap();
+    assert!(!state_dir.join("secrets/direct-tls").exists());
+    assert!(!state_dir.join("secrets").exists());
+
+    // Fresh `gamja up --profile direct` on the same state directory succeeds cleanly.
+    let runner = FakeComposeRunner::new();
+    let mut fresh_args = default_up_args(&state_dir, &repo_docker_dir());
+    fresh_args.profile = Some(StackProfile::Direct);
+    let summary = execute_up(&runner, &fresh_args).unwrap();
+    assert_eq!(summary.profile, "direct");
+    assert!(state_dir.join("secrets/direct-tls/ca.crt").is_file());
+}
+
+#[test]
+fn round4_finding6_preserves_recorded_node_ids_across_restarts_and_new_with() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    model::fs::atomic_write(
+        &state_dir.join(".env"),
+        b"GAMJA_AGENT_NODE_ID=pinned-agent-01\n",
+        None,
+    )
+    .unwrap();
+
+    let runner = FakeComposeRunner::new();
+    let args = default_up_args(&state_dir, &repo_docker_dir());
+    let first = execute_up(&runner, &args).unwrap();
+    let saved = StackState::load(&state_dir).unwrap().unwrap();
+    assert_eq!(
+        saved.node_ids.get("gamja-agent").map(String::as_str),
+        Some("pinned-agent-01")
+    );
+
+    // Mutate `.env` so `GAMJA_AGENT_NODE_ID` would evaluate differently, stop `gamja-agent`, and
+    // add a new optional service `--with gw-table`.
+    model::fs::atomic_write(
+        &state_dir.join(".env"),
+        b"GAMJA_AGENT_NODE_ID=drifted-agent-99\nGAMJA_GW_TABLE_NODE_ID=fresh-table-02\n",
+        None,
+    )
+    .unwrap();
+    {
+        let mut st = runner.state.lock();
+        if let Some(proj) = st.projects.get_mut(&first.project)
+            && let Some(agent) = proj.containers.get_mut("gamja-agent")
+        {
+            agent.status.state = "exited".to_owned();
+            agent.status.health = "none".to_owned();
+        }
+    }
+    runner.clear_call_logs();
+
+    let mut second_args = default_up_args(&state_dir, &repo_docker_dir());
+    second_args.with = vec![OptionalService::Table];
+    let second = execute_up(&runner, &second_args).unwrap();
+    assert_eq!(
+        second.tokens_issued_count, 1,
+        "only the newly added gw-table workload should require a join token"
+    );
+    let st = runner.state.lock();
+    assert!(
+        !st.issue_calls
+            .iter()
+            .any(|(role, _, _, _)| *role == PeerRole::Agent),
+        "gamja-agent must not re-enroll when its recorded identity is preserved: {:?}",
+        st.issue_calls
+    );
+    assert!(
+        st.issue_calls
+            .iter()
+            .any(|(role, id, _, _)| *role == PeerRole::GatewayTable && id == "fresh-table-02"),
+        "new workload gw-table must be resolved via Compose: {:?}",
+        st.issue_calls
+    );
+    drop(st);
+
+    let saved2 = StackState::load(&state_dir).unwrap().unwrap();
+    assert_eq!(
+        saved2.node_ids.get("gamja-agent").map(String::as_str),
+        Some("pinned-agent-01")
+    );
+    assert_eq!(
+        saved2
+            .node_ids
+            .get(OptionalService::Table.service_spec().service)
+            .map(String::as_str),
+        Some("fresh-table-02")
+    );
 }
 
 #[test]

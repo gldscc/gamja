@@ -9,8 +9,9 @@ use super::{
         resolve_existing_compose_dir,
     },
     state::{
-        ENV_FILE_NAME, EnvFile, StackState, compose_env_path, default_state_dir, derive_endpoints,
-        owned_override_path, purge_state_dir, resolve_admin_password_path,
+        ENV_FILE_NAME, EnvFile, StackState, canonicalize_best_effort, compose_env_path,
+        default_state_dir, derive_endpoints, lock_state_dir, owned_override_path, purge_state_dir,
+        resolve_admin_password_path,
     },
     verify_project_ownership,
 };
@@ -21,9 +22,8 @@ pub fn execute_down(runner: &dyn ComposeRunner, args: &DownArgs) -> Result<DownS
     runner.check_docker()?;
 
     let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
-    let abs_state_dir = state_dir
-        .canonicalize()
-        .unwrap_or_else(|_| state_dir.clone());
+    let abs_state_dir = canonicalize_best_effort(&state_dir);
+    let _state_guard = lock_state_dir(&abs_state_dir)?;
     let saved = StackState::load(&abs_state_dir)?.ok_or_else(|| {
         Error::InvalidArgument(
             format!(
@@ -152,9 +152,8 @@ pub fn execute_status(runner: &dyn ComposeRunner, args: &StatusArgs) -> Result<L
     runner.check_docker()?;
 
     let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
-    let abs_state_dir = state_dir
-        .canonicalize()
-        .unwrap_or_else(|_| state_dir.clone());
+    let abs_state_dir = canonicalize_best_effort(&state_dir);
+    let _state_guard = lock_state_dir(&abs_state_dir)?;
     let saved = StackState::load(&abs_state_dir)?.ok_or_else(|| {
         Error::InvalidArgument(
             format!(

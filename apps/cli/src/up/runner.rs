@@ -14,6 +14,7 @@ pub(crate) use super::runner_parse::{is_stripped_docker_env_key, sanitize_docker
 use super::{
     pki_check::PkiVerification,
     spec::{InitTargetKind, OptionalService, ServiceSpec, StackProfile},
+    state::absolutize_path,
     volume_probe::{build_internal_probe_args, build_stub_cleanup_args},
 };
 use contracts::controller::PeerRole;
@@ -22,10 +23,12 @@ use pki::cert_pem_sha256_pin;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::OsString,
     fs::{File, OpenOptions, TryLockError},
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 use zeroize::Zeroizing;
 
@@ -163,22 +166,41 @@ pub trait ComposeRunner {
     ) -> Result<()>;
 }
 
+/// Resolved Docker daemon target pinned once per lifecycle operation so lock acquisition,
+/// inventory checks, probes, and Compose mutations/teardown always address the same daemon
+/// regardless of `current_dir` changes or concurrent `docker context use` mutations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PinnedDockerTarget {
+    docker_config: Option<PathBuf>,
+    docker_cert_path: Option<PathBuf>,
+    docker_host: Option<OsString>,
+    docker_context: Option<String>,
+}
+
 /// Production runner backed by the local `docker` CLI and Compose v2 plugin.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DockerComposeRunner;
+#[derive(Debug, Default)]
+pub struct DockerComposeRunner {
+    docker_bin: Option<PathBuf>,
+    pinned_target: OnceLock<PinnedDockerTarget>,
+}
 
 impl DockerComposeRunner {
-    fn run_docker(&self, args: &[String], ctx: Option<&ComposeContext>) -> Result<Output> {
-        let mut cmd = Command::new("docker");
-        sanitize_docker_env(&mut cmd);
-        if let Some(ctx) = ctx {
-            cmd.current_dir(&ctx.compose_dir);
-            // Keep the lock alive in Compose if the parent exits while Docker is mutating the project.
-            if let Some(lock) = ctx.project_lock.as_ref() {
-                cmd.stdin(lock.try_clone()?);
-            }
+    #[cfg(test)]
+    pub(crate) fn with_docker_bin(docker_bin: PathBuf) -> Self {
+        Self {
+            docker_bin: Some(docker_bin),
+            pinned_target: OnceLock::new(),
         }
-        cmd.args(args);
+    }
+
+    fn docker_command(&self) -> Command {
+        match self.docker_bin.as_deref() {
+            Some(bin) => Command::new(bin),
+            None => Command::new("docker"),
+        }
+    }
+
+    fn spawn_docker(&self, mut cmd: Command) -> Result<Output> {
         cmd.output().map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 Error::backend_message(
@@ -188,6 +210,80 @@ impl DockerComposeRunner {
                 Error::backend_message(format!("failed to execute docker: {err}"))
             }
         })
+    }
+
+    fn resolve_target(&self) -> Result<PinnedDockerTarget> {
+        if let Some(existing) = self.pinned_target.get() {
+            return Ok(existing.clone());
+        }
+
+        let docker_config = env::var_os("DOCKER_CONFIG")
+            .filter(|v| !v.is_empty())
+            .map(|v| absolutize_path(Path::new(&v)));
+        let docker_cert_path = env::var_os("DOCKER_CERT_PATH")
+            .filter(|v| !v.is_empty())
+            .map(|v| absolutize_path(Path::new(&v)));
+        let docker_host = env::var_os("DOCKER_HOST").filter(|v| !v.is_empty());
+
+        let docker_context = if docker_host.is_some() {
+            None
+        } else {
+            let mut cmd = self.docker_command();
+            sanitize_docker_env(&mut cmd);
+            if let Some(cfg) = docker_config.as_ref() {
+                cmd.env("DOCKER_CONFIG", cfg);
+            }
+            if let Some(cert) = docker_cert_path.as_ref() {
+                cmd.env("DOCKER_CERT_PATH", cert);
+            }
+            cmd.args(["context", "show"]);
+            let out = self.spawn_docker(cmd)?;
+            let context = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !out.status.success() || context.is_empty() {
+                return Err(Error::backend_message(format!(
+                    "failed to resolve active Docker context: {}",
+                    summarize_failure(&out)
+                )));
+            }
+            Some(context)
+        };
+
+        let target = PinnedDockerTarget {
+            docker_config,
+            docker_cert_path,
+            docker_host,
+            docker_context,
+        };
+        let _ = self.pinned_target.set(target.clone());
+        Ok(self.pinned_target.get().cloned().unwrap_or(target))
+    }
+
+    fn run_docker(&self, args: &[String], ctx: Option<&ComposeContext>) -> Result<Output> {
+        let target = self.resolve_target()?;
+        let mut cmd = self.docker_command();
+        sanitize_docker_env(&mut cmd);
+        if let Some(cfg) = target.docker_config.as_ref() {
+            cmd.env("DOCKER_CONFIG", cfg);
+        }
+        if let Some(cert) = target.docker_cert_path.as_ref() {
+            cmd.env("DOCKER_CERT_PATH", cert);
+        }
+        if let Some(host) = target.docker_host.as_ref() {
+            cmd.env("DOCKER_HOST", host);
+            cmd.env_remove("DOCKER_CONTEXT");
+        } else if let Some(context) = target.docker_context.as_ref() {
+            cmd.env_remove("DOCKER_HOST");
+            cmd.env("DOCKER_CONTEXT", context);
+        }
+        if let Some(ctx) = ctx {
+            cmd.current_dir(&ctx.compose_dir);
+            // Keep the lock alive in Compose if the parent exits while Docker is mutating the project.
+            if let Some(lock) = ctx.project_lock.as_ref() {
+                cmd.stdin(lock.try_clone()?);
+            }
+        }
+        cmd.args(args);
+        self.spawn_docker(cmd)
     }
 
     pub(crate) fn base_compose_args(ctx: &ComposeContext, extra_profiles: &[&str]) -> Vec<String> {

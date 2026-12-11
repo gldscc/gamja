@@ -12,6 +12,7 @@ use contracts::controller::PeerRole;
 use model::{Error, Result, binary::Magic};
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::RefCell,
     ffi::OsString,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
@@ -252,50 +253,80 @@ pub fn inspect_storage_dir(dir: &Path) -> Result<VolumeInitState> {
             )));
         }
     };
-    let root = match Group::inspect_committed_root_buffered(&mut file, btree_base, &header) {
-        Ok(root) => root,
-        Err(err) => {
-            return Ok(VolumeInitState::PartialOrCorrupt(format!(
-                "pool.img B-tree committed root is invalid: {err}"
-            )));
-        }
-    };
-    let Some(app_root) = root.app_root else {
-        return Ok(VolumeInitState::PartialOrCorrupt(
-            "pool.img has no committed pool format/metadata root (interrupted initialization)"
-                .to_owned(),
-        ));
-    };
-    let Some(member) = root.members.iter().find(|member| {
-        member.id == header.id && member.uuid == header.uuid && root.group == header.group
-    }) else {
-        return Ok(VolumeInitState::PartialOrCorrupt(
-            "pool.img committed root does not identify its B-tree device".to_owned(),
-        ));
-    };
-    let reader = ImagePages {
-        file,
-        header,
-        base: btree_base,
-        end: member.tail.min(layout.btree_region.len),
-    };
-    if let Err(err) = pool::Pool::check_committed_shared_binding(app_root, &reader) {
-        return Ok(VolumeInitState::PartialOrCorrupt(format!(
-            "pool.img committed Pool metadata is invalid: {err}"
-        )));
-    }
-
-    Ok(VolumeInitState::Initialized { ca_pin: None })
+    inspect_storage_btree_snapshot(&mut file, btree_base, layout.btree_region.len, &header)
 }
 
-struct ImagePages {
-    file: File,
-    header: DeviceHeader,
+const MAX_LIVE_SNAPSHOT_ATTEMPTS: usize = 16;
+
+pub(crate) fn inspect_storage_btree_snapshot<R: Read + Seek>(
+    reader: &mut R,
+    btree_base: u64,
+    btree_len: u64,
+    header: &DeviceHeader,
+) -> Result<VolumeInitState> {
+    for _ in 0..MAX_LIVE_SNAPSHOT_ATTEMPTS {
+        let root = match Group::inspect_committed_root_buffered(reader, btree_base, header) {
+            Ok(root) => root,
+            Err(Error::Conflict(msg)) => return Err(Error::Conflict(msg)),
+            Err(err) => {
+                return Ok(VolumeInitState::PartialOrCorrupt(format!(
+                    "pool.img B-tree committed root is invalid: {err}"
+                )));
+            }
+        };
+        let Some(app_root) = root.app_root else {
+            return Ok(VolumeInitState::PartialOrCorrupt(
+                "pool.img has no committed pool format/metadata root (interrupted initialization)"
+                    .to_owned(),
+            ));
+        };
+        let Some(member) = root.members.iter().find(|member| {
+            member.id == header.id && member.uuid == header.uuid && root.group == header.group
+        }) else {
+            return Ok(VolumeInitState::PartialOrCorrupt(
+                "pool.img committed root does not identify its B-tree device".to_owned(),
+            ));
+        };
+        let end = member.tail.min(btree_len);
+        let check_result = {
+            let pages = ImagePages {
+                reader: RefCell::new(&mut *reader),
+                header,
+                base: btree_base,
+                end,
+            };
+            pool::Pool::check_committed_shared_binding(app_root, &pages)
+        };
+        match Group::inspect_committed_root_buffered(reader, btree_base, header) {
+            Ok(after) if after == root => {
+                return match check_result {
+                    Ok(()) => Ok(VolumeInitState::Initialized { ca_pin: None }),
+                    Err(err) => Ok(VolumeInitState::PartialOrCorrupt(format!(
+                        "pool.img committed Pool metadata is invalid: {err}"
+                    ))),
+                };
+            }
+            Ok(_) | Err(Error::Conflict(_)) => continue,
+            Err(err) => {
+                return Ok(VolumeInitState::PartialOrCorrupt(format!(
+                    "pool.img B-tree committed root is invalid: {err}"
+                )));
+            }
+        }
+    }
+    Err(Error::Conflict(
+        "pool.img committed continuously while probing a consistent storage snapshot".into(),
+    ))
+}
+
+struct ImagePages<'a, R: Read + Seek> {
+    reader: RefCell<&'a mut R>,
+    header: &'a DeviceHeader,
     base: u64,
     end: u64,
 }
 
-impl PageRead for ImagePages {
+impl<R: Read + Seek> PageRead for ImagePages<'_, R> {
     fn read_page(&self, address: Address) -> Result<[u8; PAGE_BYTES]> {
         let offset = physical(address)?;
         if !(address.offset as usize).is_multiple_of(PAGE_BYTES)
@@ -308,12 +339,12 @@ impl PageRead for ImagePages {
                 "pool.img B-tree page is outside its committed device window".into(),
             ));
         }
-        let mut file = &self.file;
+        let mut reader = self.reader.borrow_mut();
         let mut page = [0; PAGE_BYTES];
         let segment_start = offset - u64::from(address.offset);
-        read_exact_at(&mut file, self.base + segment_start, &mut page)?;
-        check_segment(&page, &self.header, address.segment, address.generation)?;
-        read_exact_at(&mut file, self.base + offset, &mut page)?;
+        read_exact_at(&mut **reader, self.base + segment_start, &mut page)?;
+        check_segment(&page, self.header, address.segment, address.generation)?;
+        read_exact_at(&mut **reader, self.base + offset, &mut page)?;
         Ok(page)
     }
 }

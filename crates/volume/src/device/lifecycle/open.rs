@@ -232,20 +232,46 @@ impl Group {
 
     /// Inspect the witnessed root from a buffered reader positioned by B-tree region offsets.
     /// This opens no device handles, takes no ownership lock, and performs no repair.
+    ///
+    /// Retries boundedly when a concurrent writer publishes a newer commit between reading
+    /// the root slots and reading the witness pages.
     pub fn inspect_committed_root_buffered(
         reader: &mut (impl std::io::Read + std::io::Seek),
         btree_base: u64,
         header: &DeviceHeader,
     ) -> Result<Root> {
-        RootSelection::read(header, |offset, page| {
-            let offset = btree_base
-                .checked_add(offset)
-                .ok_or_else(|| Error::Corruption("B-tree root page offset overflow".into()))?;
-            reader.seek(std::io::SeekFrom::Start(offset))?;
-            reader.read_exact(page)?;
-            Ok(())
-        })
-        .map(|selection| selection.committed)
+        const MAX_CONCURRENT_ROOT_ATTEMPTS: usize = 16;
+
+        let mut prev_control_pages: Option<[[u8; PAGE_BYTES]; 6]> = None;
+        for _ in 0..MAX_CONCURRENT_ROOT_ATTEMPTS {
+            let mut control_pages = [[0u8; PAGE_BYTES]; 6];
+            let mut idx = 0usize;
+            let selection = RootSelection::read(header, |offset, page| {
+                let offset = btree_base
+                    .checked_add(offset)
+                    .ok_or_else(|| Error::Corruption("B-tree root page offset overflow".into()))?;
+                reader.seek(std::io::SeekFrom::Start(offset))?;
+                reader.read_exact(page)?;
+                if let Some(slot) = control_pages.get_mut(idx) {
+                    *slot = *page;
+                }
+                idx += 1;
+                Ok(())
+            });
+            match selection {
+                Ok(sel) => return Ok(sel.committed),
+                Err(Error::Corruption(msg)) => {
+                    if idx == 0 || prev_control_pages.as_ref() == Some(&control_pages) {
+                        return Err(Error::Corruption(msg));
+                    }
+                    prev_control_pages = Some(control_pages);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::Conflict(
+            "B-tree root changed continuously while inspecting committed snapshot".into(),
+        ))
     }
 
     fn open_with_repair(paths: &[PathBuf], repair: Repair) -> Result<Self> {
