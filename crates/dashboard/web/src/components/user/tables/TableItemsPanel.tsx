@@ -44,7 +44,8 @@ export interface TableItemsPanelProps {
   onQuerySkChange: (sk: string) => void;
   itemPage: number;
   onItemPageChange: (page: number) => void;
-  onRunQuery: () => Promise<void>;
+  onRunQuery: () => void;
+  onRefresh: () => Promise<void>;
 }
 
 export function TableItemsPanel({
@@ -65,6 +66,7 @@ export function TableItemsPanel({
   itemPage,
   onItemPageChange,
   onRunQuery,
+  onRefresh,
 }: TableItemsPanelProps) {
   const [itemPageSize, setItemPageSize] = React.useState(10);
   const [itemEditorOpen, setItemEditorOpen] = React.useState(false);
@@ -82,7 +84,7 @@ export function TableItemsPanel({
           error={itemsError}
           subject={t('tables.tab_items', undefined, locale)}
           updatedAt={itemsUpdatedAt}
-          onRetry={() => void onRunQuery()}
+          onRetry={() => void onRefresh()}
           retrying={itemsLoading}
         />
       )}
@@ -137,7 +139,7 @@ export function TableItemsPanel({
             <Button
               variant="secondary"
               size="sm"
-              onClick={() => void onRunQuery()}
+              onClick={onRunQuery}
               disabled={itemsLoading || branchRequestOptions === null}
               icon={Play}
             >
@@ -179,7 +181,7 @@ export function TableItemsPanel({
                 emptyMessage={t('empty.items', undefined, locale)}
                 loading={itemsLoading}
                 error={items.length === 0 ? itemsError : null}
-                onRetry={() => void onRunQuery()}
+                onRetry={() => void onRefresh()}
               />
             ) : (
               pagedItems.rows.map((item, idx) => {
@@ -247,7 +249,7 @@ export function TableItemsPanel({
         onItemJsonChange={setItemJson}
         deleteTarget={deleteItemTarget}
         onDeleteTargetChange={setDeleteItemTarget}
-        onRunQuery={onRunQuery}
+        onRunQuery={onRefresh}
       />
     </>
   );

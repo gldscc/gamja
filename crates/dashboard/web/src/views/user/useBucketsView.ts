@@ -144,7 +144,7 @@ export function useBucketsView({
   }, [scope]);
 
   const objectsResource = useResource<ObjectsResourceData>(
-    async () => {
+    async ({ signal }) => {
       const options = scope.optionsForDispatch();
       if (!selectedBucket || options === null) return EMPTY_OBJECTS_DATA;
       const res = await getCatalog(
@@ -158,8 +158,11 @@ export function useBucketsView({
         {
           csrf: csrfToken,
           ...options,
+          signal,
         },
       );
+      // A retired catalog response must not dispatch a dependent request.
+      signal.throwIfAborted();
       if (!res.resumable) {
         return {
           catalogPage: res,
@@ -169,10 +172,12 @@ export function useBucketsView({
         };
       }
       const upRes = await settle(
-        uploadCommand(
+        uploadCommand<{ sessions?: UploadSession[] }>(
           { csrf: csrfToken, kind: 'objects', share: selectedBucket, path: prefix },
           'list',
-        ) as unknown as Promise<{ sessions?: UploadSession[] }>,
+          {},
+          { signal },
+        ),
       );
       return upRes.ok
         ? {

@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import type { PropsWithChildren } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
@@ -13,6 +14,7 @@ import type {
 import { BucketsView } from '@/views/user/BucketsView';
 import { FilesView } from '@/views/user/FilesView';
 import { UserTablesView } from '@/views/user/UserTablesView';
+import { useBucketsView } from '@/views/user/useBucketsView';
 import { SAMPLE_TABLE } from './fixtures';
 
 const toast = vi.hoisted(() => vi.fn());
@@ -254,6 +256,70 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
       });
     });
 
+    it.each(['bucket change', 'superseding refresh'])(
+      'does not start pending uploads when a retired resumable catalog resolves (%s)',
+      async (retirement) => {
+        const retiredCatalog = deferred<UserCatalogResponse>();
+        const currentCatalog: UserCatalogResponse = {
+          objects: [{ key: 'current.txt', size: 64, modified_unix_seconds: 1_700_000_000 }],
+          prefixes: [],
+          resumable: true,
+        };
+        let objectLoads = 0;
+        let retiredSignal: AbortSignal | undefined;
+        let currentSignal: AbortSignal | undefined;
+        vi.mocked(api.getCatalog).mockImplementation(async (params, options) => {
+          if (!params?.bucket) return { buckets: ['alpha', 'beta'], endpoint: null };
+          objectLoads += 1;
+          if (objectLoads === 1) {
+            retiredSignal = options?.signal;
+            return retiredCatalog.promise;
+          }
+          currentSignal = options?.signal;
+          return currentCatalog;
+        });
+        vi.mocked(api.uploadCommand).mockResolvedValue({ sessions: [SAMPLE_SESSION] } as never);
+
+        const { result, rerender } = renderHook(
+          ({ bucket }) => useBucketsView({ csrfToken: 'csrf-user', selectedBucket: bucket }),
+          { initialProps: { bucket: 'alpha' }, wrapper: Providers },
+        );
+        await waitFor(() => expect(objectLoads).toBe(1));
+        expect(retiredSignal).toBeInstanceOf(AbortSignal);
+        expect(retiredSignal?.aborted).toBe(false);
+
+        const nextBucket = retirement === 'bucket change' ? 'beta' : 'alpha';
+        if (retirement === 'bucket change') {
+          rerender({ bucket: nextBucket });
+        } else {
+          await act(async () => {
+            await result.current.loadObjects();
+          });
+        }
+
+        await waitFor(() => expect(result.current.catalogPage).toEqual(currentCatalog));
+        expect(retiredSignal?.aborted).toBe(true);
+        expect(currentSignal).toBeInstanceOf(AbortSignal);
+        expect(currentSignal).not.toBe(retiredSignal);
+        expect(currentSignal?.aborted).toBe(false);
+        expect(api.uploadCommand).toHaveBeenCalledExactlyOnceWith(
+          { csrf: 'csrf-user', kind: 'objects', share: nextBucket, path: '' },
+          'list',
+          {},
+          { signal: currentSignal },
+        );
+
+        // The mock deliberately ignores cancellation and returns a successful
+        // resumable catalog anyway; it must not trigger a second list request.
+        await act(async () => {
+          retiredCatalog.resolve({ objects: [], prefixes: [], resumable: true });
+        });
+        expect(api.uploadCommand).toHaveBeenCalledTimes(1);
+        expect(result.current.catalogPage).toEqual(currentCatalog);
+        expect(result.current.pendingUploads).toEqual([SAMPLE_SESSION]);
+      },
+    );
+
     it('drops stale object failure responses after switching buckets', async () => {
       const slowBucketA = deferred<UserCatalogResponse>();
       vi.mocked(api.getCatalog).mockImplementation(async (params) => {
@@ -433,6 +499,157 @@ describe('Browser load, error, stale, and empty states (#1351)', () => {
       expect(staleItemsText.closest('[role="status"]')).not.toBeNull();
       expect(screen.getByText('order#1 / v1')).toBeInTheDocument();
       expect(toast).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { label: 'partition key', mode: 'query', pk: 'order#2', sk: 'v1' },
+      { label: 'sort key', mode: 'query', pk: 'order#1', sk: 'v2' },
+      { label: 'mode', mode: 'get', pk: 'order#1', sk: 'v1' },
+    ] as const)(
+      'clears previous rows and actions when a different submitted $label fails, and retries that request',
+      async ({ mode, pk, sk }) => {
+        const user = userEvent.setup();
+        const failure = deferred<{ items: Record<string, unknown>[] }>();
+        vi.mocked(api.queryUserTableItems)
+          .mockResolvedValueOnce({ items: [] })
+          .mockResolvedValueOnce({ items: [{ pk: 'order#1', sk: 'v1' }] })
+          .mockReturnValueOnce(failure.promise)
+          .mockResolvedValueOnce({ items: [{ pk, sk, result: 'retry recovered' }] });
+
+        render(
+          <UserTablesView
+            csrfToken="csrf-user"
+            locale="en"
+            selectedTableName={SAMPLE_TABLE.name}
+            onSelectTableName={vi.fn()}
+          />,
+          { wrapper: Providers },
+        );
+        expect(await screen.findByText('No items returned.')).toBeInTheDocument();
+        await user.click(screen.getByRole('combobox', { name: 'Item query mode' }));
+        await user.click(await screen.findByRole('option', { name: 'Query' }));
+        fireEvent.change(screen.getByPlaceholderText('pk value'), { target: { value: ' order#1 ' } });
+        fireEvent.change(screen.getByPlaceholderText('sk (optional)'), { target: { value: ' v1 ' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Run' }));
+        expect(await screen.findByText('order#1 / v1')).toBeInTheDocument();
+        expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+          SAMPLE_TABLE.name,
+          { mode: 'query', pk: 'order#1', sk: 'v1', limit: 100 },
+          'csrf-user',
+          undefined,
+        );
+        expect(screen.getByRole('button', { name: 'Edit item' })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Delete item' })).toBeInTheDocument();
+
+        if (mode === 'get') {
+          await user.click(screen.getByRole('combobox', { name: 'Item query mode' }));
+          await user.click(await screen.findByRole('option', { name: 'GetItem' }));
+        }
+        fireEvent.change(screen.getByPlaceholderText('pk value'), { target: { value: pk } });
+        fireEvent.change(screen.getByPlaceholderText('sk (optional)'), { target: { value: sk } });
+        fireEvent.click(screen.getByRole('button', { name: 'Run' }));
+        await waitFor(() => expect(api.queryUserTableItems).toHaveBeenCalledTimes(3));
+        expect(screen.queryByText('order#1 / v1')).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Edit item' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Delete item' })).not.toBeInTheDocument();
+
+        await act(async () => failure.reject(new api.ApiError(500, 'different query failed')));
+        expect(await screen.findByRole('alert')).toHaveTextContent('Could not load Items');
+        expect(screen.queryByText(/Items could not be refreshed\./)).not.toBeInTheDocument();
+        expect(screen.queryByText('No items returned.')).not.toBeInTheDocument();
+        expect(screen.queryByText('order#1 / v1')).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Edit item' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Delete item' })).not.toBeInTheDocument();
+        expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+          SAMPLE_TABLE.name,
+          { mode, pk, sk, limit: 100 },
+          'csrf-user',
+          undefined,
+        );
+
+        // Changing the draft must not change the identity of the failed request.
+        await user.click(screen.getByRole('combobox', { name: 'Item query mode' }));
+        await user.click(await screen.findByRole('option', { name: 'Scan' }));
+        expect(api.queryUserTableItems).toHaveBeenCalledTimes(3);
+        fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+        expect(await screen.findByText(`${pk} / ${sk}`)).toBeInTheDocument();
+        expect(api.queryUserTableItems).toHaveBeenCalledTimes(4);
+        expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+          SAMPLE_TABLE.name,
+          { mode, pk, sk, limit: 100 },
+          'csrf-user',
+          undefined,
+        );
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      },
+    );
+
+    it('keeps rows on a normalized same-query refresh failure and refreshes the submitted query despite draft edits', async () => {
+      const user = userEvent.setup();
+      const query = { mode: 'query', pk: 'order#1', sk: 'v1', limit: 100 };
+      vi.mocked(api.queryUserTableItems)
+        .mockResolvedValueOnce({ items: [] })
+        .mockResolvedValueOnce({ items: [{ pk: 'order#1', sk: 'v1' }] })
+        .mockRejectedValueOnce(new api.ApiError(503, 'refresh failed'))
+        .mockResolvedValueOnce({ items: [{ pk: 'order#1', sk: 'v1', result: 'refreshed' }] })
+        .mockRejectedValueOnce(new api.ApiError(500, 'header refresh failed'));
+
+      render(
+        <UserTablesView
+          csrfToken="csrf-user"
+          locale="en"
+          selectedTableName={SAMPLE_TABLE.name}
+          onSelectTableName={vi.fn()}
+        />,
+        { wrapper: Providers },
+      );
+      expect(await screen.findByText('No items returned.')).toBeInTheDocument();
+      await user.click(screen.getByRole('combobox', { name: 'Item query mode' }));
+      await user.click(await screen.findByRole('option', { name: 'Query' }));
+      const pkInput = screen.getByPlaceholderText('pk value');
+      const skInput = screen.getByPlaceholderText('sk (optional)');
+      fireEvent.change(pkInput, { target: { value: 'order#1' } });
+      fireEvent.change(skInput, { target: { value: 'v1' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }));
+      expect(await screen.findByText('order#1 / v1')).toBeInTheDocument();
+
+      // Whitespace-only edits normalize to the same query and retain its data.
+      fireEvent.change(pkInput, { target: { value: ' order#1 ' } });
+      fireEvent.change(skInput, { target: { value: ' v1 ' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Run' }));
+      expect(await screen.findByText(/Items could not be refreshed\./)).toBeInTheDocument();
+      expect(screen.getByText('order#1 / v1')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Edit item' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Delete item' })).toBeInTheDocument();
+      expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+        SAMPLE_TABLE.name,
+        query,
+        'csrf-user',
+        undefined,
+      );
+
+      fireEvent.change(pkInput, { target: { value: 'other' } });
+      fireEvent.change(skInput, { target: { value: 'draft' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      expect(await screen.findByText(/"result":"refreshed"/)).toBeInTheDocument();
+      expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+        SAMPLE_TABLE.name,
+        query,
+        'csrf-user',
+        undefined,
+      );
+      expect(screen.queryByText(/Items could not be refreshed\./)).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+      expect(await screen.findByText(/Items could not be refreshed\./)).toBeInTheDocument();
+      expect(screen.getByText(/"result":"refreshed"/)).toBeInTheDocument();
+      expect(api.queryUserTableItems).toHaveBeenCalledTimes(5);
+      expect(api.queryUserTableItems).toHaveBeenLastCalledWith(
+        SAMPLE_TABLE.name,
+        query,
+        'csrf-user',
+        undefined,
+      );
     });
 
     it('drops stale table-item failures after switching tables', async () => {

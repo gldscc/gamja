@@ -18,7 +18,14 @@ import {
   toError,
 } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type { Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
+import type {
+  Locale,
+  TableItemRecord,
+  TableItemsQueryRequest,
+  TableOverviewView,
+} from '@/lib/types';
+
+const INITIAL_ITEM_QUERY: TableItemsQueryRequest = { mode: 'scan', limit: 100 };
 
 export interface UserTablesViewProps {
   csrfToken: string;
@@ -58,11 +65,6 @@ export function UserTablesView({
   const [itemPage, setItemPage] = React.useState(1);
 
   const tablesReq = useLatestRequest();
-  const activeQueryRef = React.useRef<{ mode: 'scan' | 'query' | 'get'; pk: string; sk: string }>({
-    mode: 'scan',
-    pk: '',
-    sk: '',
-  });
 
   const loadTables = React.useCallback(async () => {
     setLoading(true);
@@ -102,31 +104,26 @@ export function UserTablesView({
   const scope = useBranchRequestScope(activeTableName, selectedBranch, asOfInput);
   const branchRequestOptions = scope.options;
 
-  React.useLayoutEffect(() => {
-    activeQueryRef.current = { mode: 'scan', pk: '', sk: '' };
+  // Keep the submitted request separate from the editable query form. A new
+  // browser scope starts with a scan, just like the initial table selection.
+  const [submission, setSubmission] = React.useState({ scope, query: INITIAL_ITEM_QUERY });
+  if (submission.scope !== scope) {
+    setSubmission({ scope, query: INITIAL_ITEM_QUERY });
     setItemPage(1);
-  }, [scope]);
+  }
+  const submittedQuery = submission.scope === scope ? submission.query : INITIAL_ITEM_QUERY;
+  const submittedKey = JSON.stringify(submittedQuery);
+  const itemsKey = JSON.stringify([scope.key, submittedKey]);
 
   const itemsResource = useResource<TableItemRecord[] | null>(
     async () => {
       const options = scope.optionsForDispatch();
       if (!activeTableName || options === null) return null;
-      const { mode, pk, sk } = activeQueryRef.current;
-      const res = await queryUserTableItems(
-        activeTableName,
-        {
-          mode,
-          ...(pk.trim() ? { pk: pk.trim() } : {}),
-          ...(sk.trim() ? { sk: sk.trim() } : {}),
-          limit: 100,
-        },
-        csrfToken,
-        options,
-      );
+      const res = await queryUserTableItems(activeTableName, submittedQuery, csrfToken, options);
       return res.items ?? [];
     },
     [activeTableName, csrfToken, scope],
-    { key: scope.key },
+    { key: itemsKey },
   );
 
   const items = itemsResource.data ?? [];
@@ -135,16 +132,23 @@ export function UserTablesView({
   const itemsError = itemsResource.error;
   const itemsUpdatedAt = itemsResource.updatedAt;
 
-  const loadItems = React.useCallback(
-    async (mode: 'scan' | 'query' | 'get', pk: string, sk: string) => {
-      const options = scope.optionsForDispatch();
-      if (!activeTableName || options === null) return;
-      activeQueryRef.current = { mode, pk, sk };
-      setItemPage(1);
-      await itemsResource.reload();
-    },
-    [activeTableName, itemsResource, scope],
-  );
+  const runQuery = () => {
+    if (!activeTableName || scope.optionsForDispatch() === null) return;
+    const pk = itemMode === 'scan' ? '' : queryPk.trim();
+    const sk = itemMode === 'scan' || !activeTable?.sort_key ? '' : querySk.trim();
+    const query: TableItemsQueryRequest = {
+      ...INITIAL_ITEM_QUERY,
+      mode: itemMode,
+      ...(pk ? { pk } : {}),
+      ...(sk ? { sk } : {}),
+    };
+    setItemPage(1);
+    if (JSON.stringify(query) === submittedKey) {
+      void itemsResource.reload();
+    } else {
+      setSubmission({ scope, query });
+    }
+  };
 
   if (!activeTable) {
     return (
@@ -190,7 +194,7 @@ export function UserTablesView({
         <Button
           variant="secondary"
           size="sm"
-          onClick={() => void loadItems(itemMode, queryPk, querySk)}
+          onClick={() => void itemsResource.reload()}
           disabled={itemsLoading || branchRequestOptions === null}
           icon={RefreshCw}
         >
@@ -233,7 +237,8 @@ export function UserTablesView({
             onQuerySkChange={setQuerySk}
             itemPage={itemPage}
             onItemPageChange={setItemPage}
-            onRunQuery={() => loadItems(itemMode, queryPk, querySk)}
+            onRunQuery={runQuery}
+            onRefresh={itemsResource.reload}
           />
         </TabsContent>
 
