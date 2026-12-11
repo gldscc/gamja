@@ -149,13 +149,18 @@ describe('lib/polling helpers', () => {
     expect(isAbortError('AbortError')).toBe(false);
   });
 
-  it('tracks monotonic sequence, reports non-abort errors, and swallows AbortError', async () => {
+  it('tracks monotonic sequence and reports failures from current un-aborted requests', async () => {
     const onSuccess = vi.fn();
     const onError = vi.fn();
+    const abortError = new DOMException('Response body aborted', 'AbortError');
+    const backendError = new Error('backend down');
     const fetcher = vi
       .fn<(signal: AbortSignal) => Promise<string>>()
-      .mockRejectedValueOnce(new DOMException('cancelled', 'AbortError'))
-      .mockRejectedValueOnce(new Error('backend down'))
+      .mockImplementationOnce((signal) => {
+        expect(signal.aborted).toBe(false);
+        return Promise.reject(abortError);
+      })
+      .mockRejectedValueOnce(backendError)
       .mockResolvedValueOnce('recovered');
 
     const ctrl = createPollingController({ fetcher, onSuccess, onError });
@@ -163,12 +168,13 @@ describe('lib/polling helpers', () => {
 
     expect(await ctrl.run('single-flight')).toBe(false);
     expect(ctrl.getSequence()).toBe(1);
-    expect(onError).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenNthCalledWith(1, abortError);
 
     expect(await ctrl.run('single-flight')).toBe(false);
     expect(ctrl.getSequence()).toBe(2);
-    expect(onError).toHaveBeenCalledTimes(1);
-    expect((onError.mock.calls[0][0] as Error).message).toBe('backend down');
+    expect(onError).toHaveBeenCalledTimes(2);
+    expect(onError).toHaveBeenNthCalledWith(2, backendError);
 
     expect(await ctrl.run('single-flight')).toBe(true);
     expect(ctrl.getSequence()).toBe(3);

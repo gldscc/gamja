@@ -73,11 +73,13 @@ export function createPollingController<T>(
       options.onSuccess(data);
       return true;
     } catch (err) {
+      // Only an already-aborted signal or retired request denotes cancellation.
+      // A current fetcher may reject with AbortError without being cancelled.
       const wasAborted = controller.signal.aborted;
       if (!wasAborted) {
         controller.abort();
       }
-      if (disposed || wasAborted || mySeq !== seq || isAbortError(err)) {
+      if (disposed || wasAborted || mySeq !== seq) {
         return false;
       }
       options.onError?.(err);

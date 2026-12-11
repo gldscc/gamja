@@ -39,6 +39,28 @@ describe('useResource', () => {
     expect(result.current.updatedAt).toBeNull();
   });
 
+  it('surfaces an unsolicited AbortError on first load without leaving the resource refreshing', async () => {
+    const pending = deferred<string>();
+    const error = Object.assign(new Error('Response body aborted'), { name: 'AbortError' });
+    const load = vi.fn((_options: { signal: AbortSignal }) => pending.promise);
+    const { result } = renderHook(() => useResource(load, []));
+
+    expect(result.current).toMatchObject({ status: 'loading', refreshing: true });
+    expect(load.mock.calls[0][0].signal.aborted).toBe(false);
+    await act(async () => {
+      pending.reject(error);
+      await expect(pending.promise).rejects.toBe(error);
+    });
+
+    expect(result.current).toMatchObject({
+      status: 'error',
+      data: undefined,
+      updatedAt: null,
+      refreshing: false,
+    });
+    expect(result.current.error).toBe(error);
+  });
+
   it('keeps the previous data and timestamp when a refresh fails, then recovers on retry', async () => {
     const load = vi
       .fn<() => Promise<number>>()
@@ -364,6 +386,48 @@ describe('useResource periodic refresh', () => {
       data: 2,
       error: null,
       updatedAt: 22000,
+      refreshing: false,
+    });
+  });
+
+  it('preserves stale data on an unsolicited poll AbortError and recovers on the next tick', async () => {
+    const pending = deferred<number>();
+    const error = Object.assign(new Error('Response body aborted'), { name: 'AbortError' });
+    const load = vi
+      .fn<(options: { signal: AbortSignal }) => Promise<number>>()
+      .mockResolvedValueOnce(1)
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(2);
+    const { result } = renderHook(() => useResource(load, [], { pollKey: useCaptureTick() }));
+    await advance(0);
+    const firstUpdatedAt = result.current.updatedAt;
+    expect(result.current).toMatchObject({ status: 'ready', data: 1, refreshing: false });
+    expect(firstUpdatedAt).toBe(1000);
+
+    await advance(5000);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(result.current.refreshing).toBe(true);
+    expect(load.mock.calls[1][0].signal.aborted).toBe(false);
+    await act(async () => {
+      pending.reject(error);
+      await expect(pending.promise).rejects.toBe(error);
+    });
+
+    expect(result.current).toMatchObject({
+      status: 'error',
+      data: 1,
+      updatedAt: firstUpdatedAt,
+      refreshing: false,
+    });
+    expect(result.current.error).toBe(error);
+
+    await advance(5000);
+    expect(load).toHaveBeenCalledTimes(3);
+    expect(result.current).toMatchObject({
+      status: 'ready',
+      data: 2,
+      error: null,
+      updatedAt: 11000,
       refreshing: false,
     });
   });
