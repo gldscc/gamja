@@ -19,16 +19,16 @@ use transport::{ControllerClient, DescribeTableRequest, SharedClusterMap, TableS
 
 /// Initial per-domain sync completion flags seeded from agent startup bootstrap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct ControlSyncInit {
-    pub(super) topology: bool,
-    pub(super) limits: bool,
-    pub(super) policy: bool,
-    pub(super) quota: bool,
-    pub(super) shield: bool,
+pub(in crate::runtime) struct ControlSyncInit {
+    pub(in crate::runtime) topology: bool,
+    pub(in crate::runtime) limits: bool,
+    pub(in crate::runtime) policy: bool,
+    pub(in crate::runtime) quota: bool,
+    pub(in crate::runtime) shield: bool,
 }
 
 /// Lock-free mailbox connecting pure-liveness `heartbeat-loop` to isolated `control-sync-loop`.
-pub(super) struct ControlSyncMailbox {
+pub(in crate::runtime) struct ControlSyncMailbox {
     desired_topology: AtomicU64,
     desired_limits: AtomicU64,
     desired_policy: AtomicU64,
@@ -42,6 +42,30 @@ pub(super) struct ControlSyncMailbox {
 }
 
 impl ControlSyncMailbox {
+    pub(in crate::runtime) fn after_bootstrap(
+        desired: ControlDomainRevisions,
+        init: ControlSyncInit,
+    ) -> (Self, ControlDomainRevisions) {
+        // Bootstrap reconciles routes before the heartbeat. Repeat that pass
+        // for the advertised revision, even if the revision is zero.
+        let mailbox = Self::new(
+            desired,
+            ControlSyncInit {
+                topology: false,
+                ..init
+            },
+        );
+        let applied = ControlDomainRevisions {
+            topology: 0,
+            limits: if init.limits { desired.limits } else { 0 },
+            policy: if init.policy { desired.policy } else { 0 },
+            quota: if init.quota { desired.quota } else { 0 },
+            shield: if init.shield { desired.shield } else { 0 },
+            hooks: 0,
+        };
+        (mailbox, applied)
+    }
+
     pub(super) fn new(initial: ControlDomainRevisions, init: ControlSyncInit) -> Self {
         Self {
             desired_topology: AtomicU64::new(initial.topology),
@@ -115,7 +139,7 @@ impl ControlSyncMailbox {
     }
 }
 
-pub(super) trait ControlSyncBackend: Send + 'static {
+pub(in crate::runtime) trait ControlSyncBackend: Send + 'static {
     fn sync_topology(&mut self) -> bool;
     fn sync_limits(&mut self) -> bool;
     fn sync_policy(&mut self) -> bool;
@@ -307,7 +331,7 @@ fn has_unapplied_advance(mailbox: &ControlSyncMailbox, applied: &ControlDomainRe
         || (desired.shield > applied.shield || !synced.shield)
 }
 
-fn sync_dirty_domains<B: ControlSyncBackend>(
+pub(in crate::runtime) fn sync_dirty_domains<B: ControlSyncBackend>(
     backend: &mut B,
     mailbox: &ControlSyncMailbox,
     applied: &mut ControlDomainRevisions,

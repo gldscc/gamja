@@ -3,7 +3,7 @@
 use crate::control::ControllerClient;
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableId, TableName, TableSchema, TableSchemaInstallAuthority,
+    PartitionId, PartitionRange, TableId, TableName, TableSchema, TableSchemaAuthority,
     TableSchemaUpdate, TableSpec, validate_table_selector,
 };
 use model::{Error, Result};
@@ -318,7 +318,12 @@ impl ControllerClient {
     }
 }
 
-impl TableSchemaInstallAuthority for ControllerClient {
+impl TableSchemaAuthority for ControllerClient {
+    fn resolve_user_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.describe_table(&DescribeTableRequest::by_name(name.as_str()))
+            .map(|reply| reply.schema)
+    }
+
     fn authorize_schema_install(&self, target: &TableSchema) -> Result<()> {
         // DescribeTable is linearizable: reject installs authorized after deletion.
         // Agents reconcile durable local routes if deletion commits after this read.

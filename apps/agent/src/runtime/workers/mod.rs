@@ -1,9 +1,11 @@
 mod control_sync;
 #[cfg(test)]
-pub(super) use control_sync::reconcile_table_schemas;
+pub(super) use control_sync::{
+    ControlSyncBackend, ControlSyncInit, reconcile_table_schemas, sync_dirty_domains,
+};
 mod controller_bootstrap;
 
-use self::control_sync::ControlSyncMailbox;
+pub(super) use self::control_sync::ControlSyncMailbox;
 use self::controller_bootstrap::{
     perform_initial_controller_sync, spawn_control_sync_and_heartbeat_workers,
     spawn_epoch_and_lifecycle_workers,

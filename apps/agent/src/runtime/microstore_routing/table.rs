@@ -38,7 +38,7 @@ pub struct MicroStoreTableRouter {
     pub(super) schema_fences: Arc<[(TableId, u64)]>,
     /// The only source of table ids this router installs (#889).
     pub(super) table_ids: Arc<dyn TableIdAuthorityPort>,
-    schema_installs: Arc<dyn TableSchemaInstallAuthority>,
+    schema_authority: Arc<dyn TableSchemaAuthority>,
 }
 
 impl MicroStoreTableRouter {
@@ -62,7 +62,7 @@ impl MicroStoreTableRouter {
             auto_rag_wake: ShutdownSignal::new(),
             schema_fences: Arc::from([]),
             table_ids: Arc::new(EmbeddedTableIdCatalog),
-            schema_installs: Arc::new(EmbeddedTableIdCatalog),
+            schema_authority: Arc::new(EmbeddedTableIdCatalog),
         }
     }
 
@@ -158,21 +158,17 @@ impl MicroStoreTableRouter {
     /// Replaces the embedded (direct-mode) id catalog with the cluster's controller catalog.
     #[must_use]
     pub fn with_table_id_authority(mut self, table_ids: Arc<dyn TableIdAuthorityPort>) -> Self {
-        // Enrolled agents must also receive their lifecycle authority from
-        // the controller; never carry over the embedded installation policy.
+        // Enrolled agents require a controller for user schema lifecycle decisions.
         if !table_ids.owns_local_ddl() {
-            self.schema_installs = Arc::new(UnreachableTableIdAuthority);
+            self.schema_authority = Arc::new(UnreachableTableIdAuthority);
         }
         self.table_ids = table_ids;
         self
     }
 
     #[must_use]
-    pub fn with_schema_install_authority(
-        mut self,
-        authority: Arc<dyn TableSchemaInstallAuthority>,
-    ) -> Self {
-        self.schema_installs = authority;
+    pub fn with_schema_authority(mut self, authority: Arc<dyn TableSchemaAuthority>) -> Self {
+        self.schema_authority = authority;
         self
     }
 
@@ -201,7 +197,7 @@ impl MicroStoreTableRouter {
     fn install_table(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
         let name = TableName::parse(&schema.name)?;
-        match self.lookup_schema_by_name_inner(&name) {
+        match self.lookup_local_schema_by_name(&name) {
             Ok(existing) => {
                 if existing.id == schema.id {
                     return Err(Error::Conflict(
@@ -221,7 +217,7 @@ impl MicroStoreTableRouter {
     fn install_table_on_shard(&self, schema: &TableSchema) -> Result<()> {
         let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
         self.resolve_shard_engine(&shard)?.create_table(schema)?;
-        self.name_index.insert(schema.name.clone(), schema.id);
+        self.cache_local_name(schema);
         Ok(())
     }
 
@@ -287,10 +283,28 @@ impl MicroStoreTableRouter {
     }
 
     pub fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.lookup_schema_by_name_inner(name)
+        if self.uses_local_name_catalog(name.as_str()) {
+            return self.lookup_local_schema_by_name(name);
+        }
+        let live = self.schema_authority.resolve_user_schema_by_name(name)?;
+        let local = self.get_table_schema(live.id)?;
+        if local.name != name.as_str() || local.incarnation != live.incarnation {
+            return Err(Error::NotFound);
+        }
+        Ok(local)
     }
 
-    pub(super) fn lookup_schema_by_name_inner(&self, name: &TableName) -> Result<TableSchema> {
+    fn uses_local_name_catalog(&self, name: &str) -> bool {
+        self.table_ids.owns_local_ddl() || is_platform_table_name(name)
+    }
+
+    fn cache_local_name(&self, schema: &TableSchema) {
+        if self.uses_local_name_catalog(&schema.name) {
+            self.name_index.insert(schema.name.clone(), schema.id);
+        }
+    }
+
+    fn lookup_local_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         if let Some(cached_id) = self.name_index.get(name.as_str()) {
             match self
                 .engine_for_table(cached_id)
@@ -428,7 +442,7 @@ impl PartitionDirectoryPort for MicroStoreTableRouter {
     }
 
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.lookup_schema_by_name_inner(name)
+        MicroStoreTableRouter::get_table_schema_by_name(self, name)
     }
 
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
@@ -495,7 +509,7 @@ impl TableSplitPort for MicroStoreTableRouter {
         let res = eng.import_range_snapshot(bytes, op_id);
         match eng.get_table_schema(schema.id) {
             Ok(installed) => {
-                self.name_index.insert(installed.name, installed.id);
+                self.cache_local_name(&installed);
             }
             Err(Error::NotFound) => {
                 self.router.unpin_key(&schema.id.0.to_be_bytes())?;
@@ -524,7 +538,7 @@ impl TableSplitPort for MicroStoreTableRouter {
         match eng.get_table_schema(schema.id) {
             Ok(_) => {
                 eng.sync_table_schema(schema)?;
-                self.name_index.insert(schema.name.clone(), schema.id);
+                self.cache_local_name(schema);
                 Ok(())
             }
             Err(Error::NotFound) => {
@@ -532,7 +546,7 @@ impl TableSplitPort for MicroStoreTableRouter {
                 // current revision. Only a still-live catalog incarnation may
                 // install a missing schema. Check before allocating a pin,
                 // under the same DDL lock as drop_table_schema.
-                self.schema_installs.authorize_schema_install(schema)?;
+                self.schema_authority.authorize_schema_install(schema)?;
                 if self.table_ids.owns_local_ddl() {
                     return self.install_table(schema);
                 }

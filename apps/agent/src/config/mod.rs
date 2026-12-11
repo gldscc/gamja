@@ -294,24 +294,6 @@ mod tests {
     }
 
     #[test]
-    fn agent_config_cdc_retention_defaults_and_positive_override() {
-        let default: AgentConfig = toml::from_str("devices = [\"/tmp/dev0.img\"]\n").unwrap();
-        assert_eq!(default.cdc_retention_ms, default_cdc_retention_ms());
-        let cfg: AgentConfig =
-            toml::from_str("devices = [\"/tmp/dev0.img\"]\ncdc_retention_ms = 1000\n").unwrap();
-        assert_eq!(cfg.cdc_retention_ms, 1000);
-        let invalid: AgentConfig =
-            toml::from_str("devices = [\"/tmp/dev0.img\"]\ncdc_retention_ms = 0\n").unwrap();
-        assert!(
-            invalid
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("cdc_retention_ms must be positive")
-        );
-    }
-
-    #[test]
     fn agent_config_debug_redacts_cluster_join_token() {
         let mut cfg: AgentConfig = toml::from_str("devices = [\"/tmp/dev0.img\"]\n").unwrap();
         cfg.cluster = Some(ClusterConfig {
@@ -344,5 +326,23 @@ mod tests {
             "{msg}"
         );
         assert!(msg.contains("unknown_field"), "{msg}");
+    }
+
+    #[test]
+    fn agent_config_cdc_retention_defaults_and_positive_override() {
+        let default: AgentConfig = toml::from_str("devices = [\"/tmp/dev0.img\"]\n").unwrap();
+        assert_eq!(default.cdc_retention_ms, default_cdc_retention_ms());
+        let cfg: AgentConfig =
+            toml::from_str("devices = [\"/tmp/dev0.img\"]\ncdc_retention_ms = 1000\n").unwrap();
+        assert_eq!(cfg.cdc_retention_ms, 1000);
+        let invalid: AgentConfig =
+            toml::from_str("devices = [\"/tmp/dev0.img\"]\ncdc_retention_ms = 0\n").unwrap();
+        assert!(
+            invalid
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("cdc_retention_ms must be positive")
+        );
     }
 }

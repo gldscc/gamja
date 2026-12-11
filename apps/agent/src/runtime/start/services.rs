@@ -256,12 +256,12 @@ fn open_table_services(
     // #889: an enrolled agent takes every table id from the controller catalog and fails closed
     // without one; only a controller-less (direct mode) agent embeds the catalog.
     use contracts::table::{
-        EmbeddedTableIdCatalog, TableIdAuthorityPort, TableSchemaInstallAuthority,
+        EmbeddedTableIdCatalog, TableIdAuthorityPort, TableSchemaAuthority,
         UnreachableTableIdAuthority,
     };
-    let (table_ids, schema_installs): (
+    let (table_ids, schema_authority): (
         Arc<dyn TableIdAuthorityPort>,
-        Arc<dyn TableSchemaInstallAuthority>,
+        Arc<dyn TableSchemaAuthority>,
     ) = match storage.bootstrap_handle.as_ref() {
         None => (
             Arc::new(EmbeddedTableIdCatalog),
@@ -286,7 +286,7 @@ fn open_table_services(
             Some(storage.maintenance.clone()),
         )
         .with_table_id_authority(table_ids)
-        .with_schema_install_authority(schema_installs),
+        .with_schema_authority(schema_authority),
     );
     // Eagerly initialize shard engines so startup validates table config & inventory.
     let _ = routed.all_shard_engines()?;

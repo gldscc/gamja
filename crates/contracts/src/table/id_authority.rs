@@ -10,8 +10,8 @@
 //! any new allocation path.
 
 use super::{
-    EnsurePlatformTableSpec, PlatformTableIdRecord, TableId, TableIdCatalog, TableSchema,
-    TableSchemaInstallAuthority,
+    EnsurePlatformTableSpec, PlatformTableIdRecord, TableId, TableIdCatalog, TableName,
+    TableSchema, TableSchemaAuthority,
 };
 use model::{Error, Result};
 
@@ -85,7 +85,12 @@ impl TableIdAuthorityPort for EmbeddedTableIdCatalog {
     }
 }
 
-impl TableSchemaInstallAuthority for EmbeddedTableIdCatalog {
+impl TableSchemaAuthority for EmbeddedTableIdCatalog {
+    fn resolve_user_schema_by_name(&self, _: &TableName) -> Result<TableSchema> {
+        // Direct-mode names resolve in the local catalog.
+        Err(Error::NotFound)
+    }
+
     fn authorize_schema_install(&self, target: &TableSchema) -> Result<()> {
         // Controller-less agents have no remote lifecycle to recover. A positive
         // revision can only update an existing locally installed descriptor.
@@ -121,7 +126,11 @@ impl TableIdAuthorityPort for UnreachableTableIdAuthority {
     }
 }
 
-impl TableSchemaInstallAuthority for UnreachableTableIdAuthority {
+impl TableSchemaAuthority for UnreachableTableIdAuthority {
+    fn resolve_user_schema_by_name(&self, _: &TableName) -> Result<TableSchema> {
+        Err(Error::backend_message(UNREACHABLE))
+    }
+
     fn authorize_schema_install(&self, _: &TableSchema) -> Result<()> {
         Err(Error::backend_message(UNREACHABLE))
     }

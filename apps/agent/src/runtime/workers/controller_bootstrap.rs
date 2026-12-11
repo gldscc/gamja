@@ -16,9 +16,8 @@ use model::Result;
 use std::{sync::Arc, time::Duration};
 
 pub(super) struct InitialControllerSync {
-    pub(super) revs: ControlDomainRevisions,
-    pub(super) init: ControlSyncInit,
-    pub(super) applied: ControlDomainRevisions,
+    mailbox: ControlSyncMailbox,
+    applied: ControlDomainRevisions,
 }
 
 pub(super) fn perform_initial_controller_sync(
@@ -59,19 +58,8 @@ pub(super) fn perform_initial_controller_sync(
         quota,
         shield,
     };
-    let applied = ControlDomainRevisions {
-        topology: if topology { revs.topology } else { 0 },
-        limits: if limits { revs.limits } else { 0 },
-        policy: if policy { revs.policy } else { 0 },
-        quota: if quota { revs.quota } else { 0 },
-        shield: if shield { revs.shield } else { 0 },
-        hooks: 0,
-    };
-    InitialControllerSync {
-        revs,
-        init,
-        applied,
-    }
+    let (mailbox, applied) = ControlSyncMailbox::after_bootstrap(revs, init);
+    InitialControllerSync { mailbox, applied }
 }
 
 pub(super) fn spawn_epoch_and_lifecycle_workers(ctx: &ControllerLoopContext<'_>) -> Result<()> {
@@ -142,7 +130,7 @@ pub(super) fn spawn_control_sync_and_heartbeat_workers(
     initial: InitialControllerSync,
     interval: Duration,
 ) -> Result<()> {
-    let mailbox = Arc::new(ControlSyncMailbox::new(initial.revs, initial.init));
+    let mailbox = Arc::new(initial.mailbox);
     let sync_signal = ShutdownSignal::new();
 
     let sync_ctx = ControlSyncLoopContext {

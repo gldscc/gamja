@@ -84,8 +84,11 @@ pub trait VectorSearchPort: Send + Sync {
     }
 }
 
-/// Authoritative lifecycle check before installing a missing local descriptor.
-pub trait TableSchemaInstallAuthority: Send + Sync {
+/// Authority for the lifecycle of user table descriptors.
+pub trait TableSchemaAuthority: Send + Sync {
+    /// Resolve the live user-table incarnation by name from the committed catalog.
+    fn resolve_user_schema_by_name(&self, name: &TableName) -> Result<TableSchema>;
+
     /// Confirm the target incarnation is still committed (the target revision may be pending).
     /// The caller must hold its local DDL lock through the check and installation so a
     /// concurrent schema drop cannot run between them.
