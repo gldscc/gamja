@@ -4,6 +4,7 @@ use super::{Field, LogFormat, LogLevel, format::format_record_into};
 use crate::time::now_ms;
 use parking_lot::Mutex;
 use std::{
+    cell::RefCell,
     io::{self, Write as IoWrite},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
@@ -61,6 +62,35 @@ impl Drop for LogCapture {
     }
 }
 
+thread_local! {
+    static CURRENT_REQUEST_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+struct RequestIdGuard {
+    prev: Option<String>,
+}
+
+impl Drop for RequestIdGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        CURRENT_REQUEST_ID.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Return the request ID bound to the current thread's active log span, if any.
+pub fn current_request_id() -> Option<String> {
+    CURRENT_REQUEST_ID.with(|slot| slot.borrow().clone())
+}
+
+/// Bind `request_id` to the current thread's structured log span for the duration of `f`.
+pub fn with_request_id<R>(request_id: &str, f: impl FnOnce() -> R) -> R {
+    let prev = CURRENT_REQUEST_ID.with(|slot| slot.borrow_mut().replace(request_id.to_owned()));
+    let _guard = RequestIdGuard { prev };
+    f()
+}
+
 /// Structured log record payload passed to [`log_to`].
 #[derive(Clone, Copy, Debug)]
 pub struct LogEntry<'a> {
@@ -84,16 +114,26 @@ pub fn log_to<W: IoWrite>(
     if !entry.level.is_enabled(min_level) {
         return false;
     }
-    let mut line = String::with_capacity(
-        98 + entry.component.len() + entry.message.len() + entry.fields.len() * 24,
-    );
+    let span_req_id =
+        current_request_id().filter(|_| !entry.fields.iter().any(|f| f.key == "request_id"));
+    let mut combined: Vec<Field<'_>>;
+    let fields: &[Field<'_>] = if let Some(ref req_id) = span_req_id {
+        combined = Vec::with_capacity(entry.fields.len() + 1);
+        combined.push(Field::str("request_id", req_id));
+        combined.extend_from_slice(entry.fields);
+        &combined
+    } else {
+        entry.fields
+    };
+    let mut line =
+        String::with_capacity(98 + entry.component.len() + entry.message.len() + fields.len() * 24);
     format_record_into(
         format,
         entry.timestamp_ms,
         entry.level,
         entry.component,
         entry.message,
-        entry.fields,
+        fields,
         &mut line,
     );
     line.push('\n');
@@ -112,14 +152,26 @@ pub fn log(level: LogLevel, component: &str, message: &str, fields: &[Field<'_>]
     }
     let format = LogFormat::current();
     let timestamp_ms = now_ms();
-    let mut line = String::with_capacity(98 + component.len() + message.len() + fields.len() * 24);
+    let span_req_id =
+        current_request_id().filter(|_| !fields.iter().any(|f| f.key == "request_id"));
+    let mut combined: Vec<Field<'_>>;
+    let effective_fields: &[Field<'_>] = if let Some(ref req_id) = span_req_id {
+        combined = Vec::with_capacity(fields.len() + 1);
+        combined.push(Field::str("request_id", req_id));
+        combined.extend_from_slice(fields);
+        &combined
+    } else {
+        fields
+    };
+    let mut line =
+        String::with_capacity(98 + component.len() + message.len() + effective_fields.len() * 24);
     format_record_into(
         format,
         timestamp_ms,
         level,
         component,
         message,
-        fields,
+        effective_fields,
         &mut line,
     );
     line.push('\n');

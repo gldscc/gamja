@@ -104,11 +104,16 @@ pub struct MiddlewareError {
 }
 
 impl MiddlewareError {
-    pub(crate) fn into_http_response(self) -> http::Response<s3s::Body> {
+    pub(crate) fn into_http_response(
+        self,
+        req_id: contracts::RequestId,
+    ) -> http::Response<s3s::Body> {
+        let id_str = req_id.to_string();
         let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{}</Code><Message>{}</Message></Error>",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{}</Code><Message>{}</Message><RequestId>{}</RequestId></Error>",
             model::encoding::xml_escape(self.code),
             model::encoding::xml_escape(&self.message),
+            id_str,
         );
         let status =
             http::StatusCode::from_u16(self.status).unwrap_or(http::StatusCode::BAD_REQUEST);
@@ -122,6 +127,11 @@ impl MiddlewareError {
             http::header::CONNECTION,
             http::HeaderValue::from_static("close"),
         );
+        if let Ok(val) = http::HeaderValue::from_str(&id_str) {
+            response
+                .headers_mut()
+                .insert(contracts::headers::amz::REQUEST_ID, val);
+        }
         response
     }
 }

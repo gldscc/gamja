@@ -255,3 +255,44 @@ fn log_capture_records_filtered_events_and_cleans_up_on_drop() {
     drop(warn_capture);
     drop(debug_capture);
 }
+
+#[test]
+fn with_request_id_injects_span_field_without_duplicating() {
+    let mut buf = Vec::new();
+    let req_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    assert_eq!(current_request_id(), None);
+    with_request_id(req_id, || {
+        assert_eq!(current_request_id().as_deref(), Some(req_id));
+        assert!(log_to(
+            &mut buf,
+            LogFormat::Json,
+            LogLevel::Info,
+            &LogEntry {
+                timestamp_ms: SAMPLE_TS_MS,
+                level: LogLevel::Info,
+                component: "gw",
+                message: "handled",
+                fields: &[Field::u64("status", 200)],
+            },
+        ));
+        assert!(log_to(
+            &mut buf,
+            LogFormat::Text,
+            LogLevel::Info,
+            &LogEntry {
+                timestamp_ms: SAMPLE_TS_MS,
+                level: LogLevel::Info,
+                component: "gw",
+                message: "explicit",
+                fields: &[Field::str("request_id", "EXPLICIT")],
+            },
+        ));
+    });
+    assert_eq!(current_request_id(), None);
+    let output = String::from_utf8(buf).unwrap();
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].contains(&format!("\"request_id\":\"{req_id}\"")));
+    assert!(lines[1].contains("request_id=EXPLICIT"));
+    assert!(!lines[1].contains(req_id));
+}

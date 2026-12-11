@@ -76,12 +76,13 @@ impl EdgeUnderTest {
             )
         });
         let (addr, probe) = bound_rx.await.expect("edge listeners must bind");
-        wait_for_readyz(probe.expect("edge probe listener must bind")).await;
-        Self {
+        let edge = Self {
             addr,
             shutdown,
             daemon,
-        }
+        };
+        wait_for_readyz(probe.expect("edge probe listener must bind")).await;
+        edge
     }
 
     /// One h2c (prior-knowledge HTTP/2) connection to the edge; clones multiplex streams.
@@ -101,9 +102,16 @@ impl EdgeUnderTest {
     }
 
     /// Stop the edge and wait for its daemon to drain and exit cleanly.
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         self.shutdown.notify_one();
-        self.daemon.await.unwrap().unwrap();
+        (&mut self.daemon).await.unwrap().unwrap();
+    }
+}
+
+impl Drop for EdgeUnderTest {
+    fn drop(&mut self) {
+        // A test panic must stop Pingora before Tokio waits for its blocking thread.
+        self.shutdown.notify_one();
     }
 }
 

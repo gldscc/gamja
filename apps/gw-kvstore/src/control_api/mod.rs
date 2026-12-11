@@ -24,7 +24,7 @@ use contracts::{authz::Principal, controller::PeerRole};
 use gateway_kit::{
     http::{
         BodyByteBudget, BodyCollectError, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
-        parse_content_length, serve_api_http, verified_peer,
+        parse_content_length, request_id, serve_api_http, verified_peer, with_request_id_span,
     },
     security::SecuritySyncTracker,
     sigv4::{
@@ -37,14 +37,7 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use kvstore::KvstoreControlStore;
 use model::{Result, time::now_ms};
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, watch},
@@ -110,7 +103,6 @@ pub struct ControlApiApp {
     pub(crate) default_tls_enabled: bool,
     active_limit: Arc<Semaphore>,
     body_budget: Arc<BodyByteBudget>,
-    req_seq: AtomicU64,
 }
 
 impl ControlApiApp {
@@ -138,7 +130,6 @@ impl ControlApiApp {
             default_tls_enabled: cfg.default_tls_enabled,
             active_limit: Arc::new(Semaphore::new(cfg.max_active_requests.max(1))),
             body_budget: Arc::new(BodyByteBudget::new(MAX_INFLIGHT_BODY_BYTES)),
-            req_seq: AtomicU64::new(1),
         })
     }
 
@@ -147,61 +138,67 @@ impl ControlApiApp {
         req: Request<Incoming>,
         peer: Option<SocketAddr>,
     ) -> Response<Full<Bytes>> {
-        let req_id = format!("gjkv-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (parts, body) = req.into_parts();
-        let peer_ip = peer.map(|addr| addr.ip());
-        let principal = verified_peer(&parts.extensions).cloned();
-        let transport =
-            self.sigv4
-                .resolve_edge_transport(peer_ip, principal.as_ref(), &parts.headers);
+        let Ok(req_id_val) = request_id(&parts) else {
+            return gateway_kit::http::request_id_unavailable_response();
+        };
+        let req_id = req_id_val.to_string();
+        with_request_id_span(req_id_val, async move {
+            let peer_ip = peer.map(|addr| addr.ip());
+            let principal = verified_peer(&parts.extensions).cloned();
+            let transport =
+                self.sigv4
+                    .resolve_edge_transport(peer_ip, principal.as_ref(), &parts.headers);
 
-        let Ok(_permit) = self.active_limit.try_acquire() else {
-            return native::json_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "ServiceUnavailable",
-                "gateway active request limit reached",
+            let Ok(_permit) = self.active_limit.try_acquire() else {
+                return native::json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "ServiceUnavailable",
+                    "gateway active request limit reached",
+                    &req_id,
+                );
+            };
+
+            let declared_len = parse_content_length(&parts.headers);
+            let budgeted = match collect_budgeted_body(
+                body,
+                declared_len,
+                MAX_CONTROL_BODY_BYTES,
+                &self.body_budget,
+                BODY_READ_TIMEOUT,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(err) => return map_body_collect_err(err, &req_id),
+            };
+
+            let path = parts.uri.path();
+            let req_ctx = ControlHttpRequest {
+                method: &parts.method,
+                path,
+                query: parts.uri.query().unwrap_or(""),
+                headers: &parts.headers,
+                body: budgeted.as_ref(),
+                transport,
+                req_id: &req_id,
+            };
+            if path == "/v1/kvstore/clusters" || path.starts_with("/v1/kvstore/clusters/") {
+                return native::handle_native(Arc::clone(&self), &req_ctx).await;
+            }
+
+            if path == "/" && parts.method == Method::POST {
+                return elasticache::handle_elasticache(Arc::clone(&self), &req_ctx).await;
+            }
+
+            native::json_error(
+                StatusCode::NOT_FOUND,
+                "NotFound",
+                "unknown control plane route",
                 &req_id,
-            );
-        };
-
-        let declared_len = parse_content_length(&parts.headers);
-        let budgeted = match collect_budgeted_body(
-            body,
-            declared_len,
-            MAX_CONTROL_BODY_BYTES,
-            &self.body_budget,
-            BODY_READ_TIMEOUT,
-        )
+            )
+        })
         .await
-        {
-            Ok(b) => b,
-            Err(err) => return map_body_collect_err(err, &req_id),
-        };
-
-        let path = parts.uri.path();
-        let req_ctx = ControlHttpRequest {
-            method: &parts.method,
-            path,
-            query: parts.uri.query().unwrap_or(""),
-            headers: &parts.headers,
-            body: budgeted.as_ref(),
-            transport,
-            req_id: &req_id,
-        };
-        if path == "/v1/kvstore/clusters" || path.starts_with("/v1/kvstore/clusters/") {
-            return native::handle_native(Arc::clone(&self), &req_ctx).await;
-        }
-
-        if path == "/" && parts.method == Method::POST {
-            return elasticache::handle_elasticache(Arc::clone(&self), &req_ctx).await;
-        }
-
-        native::json_error(
-            StatusCode::NOT_FOUND,
-            "NotFound",
-            "unknown control plane route",
-            &req_id,
-        )
     }
 
     /// Authenticate via SigV4 (`kvstore` / `elasticache`), or Bearer JWT when `allow_bearer` is true.
@@ -291,6 +288,8 @@ impl ControlApiApp {
         resource_arn: String,
         transport: FrontDoorTransport,
     ) -> std::result::Result<(), ControlAuthError> {
+        let request_id = model::log::current_request_id()
+            .and_then(|raw| contracts::RequestId::parse_strict(&raw).ok());
         match caller {
             ControlCaller::SigV4(session) => self
                 .sigv4
@@ -301,6 +300,7 @@ impl ControlApiApp {
                         resource_arn,
                         transport,
                         deny_message: "IAM policy denies requested KVStore operation",
+                        request_id,
                         ..Default::default()
                     },
                 )
@@ -311,10 +311,14 @@ impl ControlApiApp {
                 let principal = (**principal).clone();
                 let action = action.to_owned();
                 let decision = tokio::task::spawn_blocking(move || {
-                    let mut req = AuthzRequest::new(&action, &resource_arn);
-                    req.source_ip = transport.source_ip;
-                    req.secure_transport = transport.secure_transport;
-                    authorizer.authorize(&principal, &req)
+                    let eval = || {
+                        let mut req = AuthzRequest::new(&action, &resource_arn);
+                        req.source_ip = transport.source_ip;
+                        req.secure_transport = transport.secure_transport;
+                        req.request_id = request_id;
+                        authorizer.authorize(&principal, &req)
+                    };
+                    gateway_kit::with_blocking_request_id(request_id, eval)
                 })
                 .await
                 .map_err(|_| ControlAuthError::Backend("authorization worker failed".into()))?

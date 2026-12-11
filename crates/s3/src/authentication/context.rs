@@ -133,6 +133,11 @@ pub(super) fn check_anonymous_authorizer(
     })
 }
 
+pub(super) struct S3BatchAuthMeta {
+    pub transport: crate::server::ClientTransportMeta,
+    pub request_id: Option<contracts::RequestId>,
+}
+
 pub(super) fn evaluate_authorizer_batch(
     state: &State,
     authorizer: &Authorizer,
@@ -140,7 +145,7 @@ pub(super) fn evaluate_authorizer_batch(
     action: &str,
     bucket: &str,
     keys: &[&str],
-    transport: crate::server::ClientTransportMeta,
+    meta: S3BatchAuthMeta,
 ) -> model::Result<Vec<bool>> {
     if keys.is_empty() {
         return Ok(Vec::new());
@@ -171,8 +176,9 @@ pub(super) fn evaluate_authorizer_batch(
             .zip(loader_chunk.iter())
             .map(|(res, loader)| {
                 let mut req = auth::authz::AuthzRequest::new(action, res);
-                req.source_ip = transport.source_ip;
-                req.secure_transport = transport.secure_transport;
+                req.source_ip = meta.transport.source_ip;
+                req.secure_transport = meta.transport.secure_transport;
+                req.request_id = meta.request_id;
                 req.tag_loader = Some(loader as auth::authz::LazyTagLoader<'_>);
                 req
             })

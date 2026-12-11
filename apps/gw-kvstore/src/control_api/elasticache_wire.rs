@@ -601,8 +601,9 @@ pub(crate) fn error_response(
 ) -> Response<Full<Bytes>> {
     match fmt {
         WireFormat::AwsJson => {
-            let body = serde_json::to_vec(&json!({ "__type": err.code, "message": err.message }))
-                .unwrap_or_else(|_| b"{}".to_vec());
+            let body = json!({ "__type": err.code, "message": err.message, "RequestId": req_id })
+                .to_string()
+                .into_bytes();
             build_response(err.status, "application/x-amz-json-1.1", body, req_id)
         }
         WireFormat::QueryXml => {
@@ -621,6 +622,31 @@ pub(crate) fn error_response(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn access_denied_echoes_id_in_both_elasticache_wire_formats() {
+        use http_body_util::BodyExt;
+
+        let id = contracts::RequestId::try_new().unwrap().to_string();
+        for fmt in [WireFormat::AwsJson, WireFormat::QueryXml] {
+            let response = error_response(fmt, &ElastiCacheErr::access_denied("denied"), &id);
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.headers()["x-amzn-requestid"], id.as_str());
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            match fmt {
+                WireFormat::AwsJson => {
+                    let body: Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["RequestId"], id);
+                    assert_eq!(body["__type"], "AccessDeniedException");
+                }
+                WireFormat::QueryXml => {
+                    let body = std::str::from_utf8(&bytes).unwrap();
+                    assert!(body.contains(&format!("<RequestId>{id}</RequestId>")));
+                    assert!(body.contains("<Code>AccessDeniedException</Code>"));
+                }
+            }
+        }
+    }
 
     fn json_op(action: &str, value: Value) -> std::result::Result<ElastiCacheOp, ElastiCacheErr> {
         let mut headers = HeaderMap::new();

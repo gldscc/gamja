@@ -458,6 +458,15 @@ impl Harness {
         delay: Duration,
         adjust: impl FnOnce(&mut S3GatewayConfig),
     ) -> Result<Self> {
+        Self::start_seeded(buckets, delay, adjust, |_| Ok(())).await
+    }
+
+    async fn start_seeded(
+        buckets: &[&str],
+        delay: Duration,
+        adjust: impl FnOnce(&mut S3GatewayConfig),
+        seed: impl FnOnce(&auth::Authority) -> Result<()>,
+    ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let tables = Arc::new(MemTable::new());
         let platform = PlatformTableClient::from_unified(Arc::clone(&tables));
@@ -468,6 +477,7 @@ impl Harness {
         seed_cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("GwS3-Test-Admin-1234!".into()));
         let seed_auth = auth::Authority::new(platform, seed_cfg).await?;
+        seed(&seed_auth)?;
         let (ak, sk) = create_test_sa(
             &seed_auth,
             "default-writer",

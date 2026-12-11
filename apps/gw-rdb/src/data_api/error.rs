@@ -107,6 +107,8 @@ impl DataApiError {
 #[derive(Serialize)]
 struct AwsErrorBody<'a> {
     message: &'a str,
+    #[serde(rename = "RequestId")]
+    request_id: &'a str,
 }
 
 /// Render a [`DataApiError`] into an AWS REST JSON HTTP response.
@@ -148,8 +150,11 @@ fn to_http_error_with_status(
     message: &str,
     req_id: &str,
 ) -> Response<Full<Bytes>> {
-    let body = serde_json::to_vec(&AwsErrorBody { message })
-        .unwrap_or_else(|_| b"{\"message\":\"internal error\"}".to_vec());
+    let body = serde_json::to_vec(&AwsErrorBody {
+        message,
+        request_id: req_id,
+    })
+    .unwrap_or_else(|_| b"{\"message\":\"internal error\"}".to_vec());
 
     let mut resp = Response::new(Full::new(Bytes::from(body)));
     *resp.status_mut() = status;
@@ -163,4 +168,26 @@ fn to_http_error_with_status(
         resp.headers_mut().insert("x-amzn-requestid", v);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn access_denied_error_body_includes_request_id() {
+        let req_id = contracts::RequestId::try_new().unwrap().to_string();
+        let resp = to_http_error(&DataApiError::access_denied("denied"), &req_id);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers()
+                .get("x-amzn-requestid")
+                .and_then(|v| v.to_str().ok()),
+            Some(req_id.as_str())
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["RequestId"], req_id);
+    }
 }

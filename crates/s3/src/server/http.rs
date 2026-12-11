@@ -3,7 +3,10 @@
 
 use std::{future::Future, net::IpAddr, sync::Arc, time::Duration};
 
-use gateway_kit::http::{ClusterTlsSlot, HttpServerConfig, PeerRole, serve_api_http};
+use contracts::{RequestId, headers};
+use gateway_kit::http::{
+    ClusterTlsSlot, HttpServerConfig, PeerRole, request_id, serve_api_http, with_request_id_span,
+};
 use model::{
     Error, Result,
     io::{
@@ -168,9 +171,29 @@ fn build_http_runtime(
 }
 
 async fn handle_http_request(
+    request: http::Request<hyper::body::Incoming>,
+    peer_ip: Option<IpAddr>,
+    runtime: Arc<HttpRuntime>,
+) -> http::Response<deadline::ResponseBody> {
+    let (parts, body) = request.into_parts();
+    let Ok(req_id) = request_id(&parts) else {
+        return deadline::Token::begin(runtime.timeout, None)
+            .respond_generated(gateway_kit::http::request_id_unavailable_response());
+    };
+    let mut request = http::Request::from_parts(parts, body);
+    request.extensions_mut().insert(req_id);
+    with_request_id_span(
+        req_id,
+        handle_http_request_inner(request, peer_ip, runtime, req_id),
+    )
+    .await
+}
+
+async fn handle_http_request_inner(
     mut request: http::Request<hyper::body::Incoming>,
     peer_ip: Option<IpAddr>,
     runtime: Arc<HttpRuntime>,
+    req_id: RequestId,
 ) -> http::Response<deadline::ResponseBody> {
     let operation = match *request.method() {
         http::Method::PUT => Operation::Put,
@@ -183,7 +206,7 @@ async fn handle_http_request(
         match mw.on_request(&RequestMeta::new(&request)) {
             Ok(decision) => decision,
             Err(err) => {
-                return token.respond_generated(err.into_http_response());
+                return token.respond_generated(err.into_http_response(req_id));
             }
         }
     } else {
@@ -193,8 +216,8 @@ async fn handle_http_request(
     let permit =
         match tokio::time::timeout_at(token.at, runtime.requests.clone().acquire_owned()).await {
             Ok(Ok(permit)) if tokio::time::Instant::now() < token.at => permit,
-            Ok(Err(_)) => return token.respond_generated(overload()),
-            _ => return token.respond_generated(timeout_response()),
+            Ok(Err(_)) => return token.respond_generated(overload(req_id)),
+            _ => return token.respond_generated(timeout_response(req_id)),
         };
     if let Some(trace) = &trace {
         trace.mark(Stage::HttpAdmitted);
@@ -218,7 +241,7 @@ async fn handle_http_request(
     .await
     {
         Ok(io) => io,
-        Err(_) => return token.respond_generated(overload()),
+        Err(_) => return token.respond_generated(overload(req_id)),
     };
     if let Some(io) = &request_io {
         token.hold_io(io.clone());
@@ -255,15 +278,53 @@ async fn handle_http_request(
     {
         Ok(response) => response,
         // The request deadline has passed: the generated timeout gets its own write budget.
-        Err(_) => return token.respond_generated(timeout_response()),
+        Err(_) => return token.respond_generated(timeout_response(req_id)),
     };
     // An s3s transport-level failure fails only this request/stream, never the shared
     // multiplexed connection.
     let Ok(mut response) = response else {
-        return token.respond_generated(internal_error());
+        return token.respond_generated(internal_error(req_id));
     };
+    attach_s3_request_id(&mut response, req_id);
     apply_response_headers(&mut response, response_headers);
     token.respond(response, permit)
+}
+
+fn attach_s3_request_id(response: &mut http::Response<Body>, req_id: RequestId) {
+    let id_str = req_id.to_string();
+    if let Ok(val) = http::HeaderValue::from_str(&id_str) {
+        response.headers_mut().insert(headers::amz::REQUEST_ID, val);
+    }
+    if !(response.status().is_client_error() || response.status().is_server_error()) {
+        return;
+    }
+    let is_xml = response
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.contains("xml"));
+    if !is_xml {
+        return;
+    }
+    if let Some(bytes) = response.body().bytes()
+        && let Ok(xml) = std::str::from_utf8(&bytes)
+        && !xml.contains("<RequestId>")
+        && let Some(pos) = xml.rfind("</Error>")
+    {
+        let mut updated = String::with_capacity(xml.len() + 24 + id_str.len());
+        updated.push_str(&xml[..pos]);
+        updated.push_str("<RequestId>");
+        updated.push_str(&id_str);
+        updated.push_str("</RequestId>");
+        updated.push_str(&xml[pos..]);
+        let new_len = updated.len();
+        *response.body_mut() = Body::from(bytes::Bytes::from(updated));
+        if let Ok(len_val) = http::HeaderValue::from_str(&new_len.to_string()) {
+            response
+                .headers_mut()
+                .insert(http::header::CONTENT_LENGTH, len_val);
+        }
+    }
 }
 
 fn apply_response_headers(
@@ -335,33 +396,84 @@ fn report_cleanup(result: std::result::Result<S3Result<usize>, tokio::task::Join
     }
 }
 
-fn static_xml_error(status: http::StatusCode, body: &'static str) -> http::Response<Body> {
-    let mut response = http::Response::new(Body::from(bytes::Bytes::from_static(body.as_bytes())));
+fn static_xml_error(
+    status: http::StatusCode,
+    code: &'static str,
+    message: Option<&'static str>,
+    req_id: RequestId,
+) -> http::Response<Body> {
+    let id_str = req_id.to_string();
+    let body = match message {
+        Some(msg) => format!(
+            "<Error><Code>{code}</Code><Message>{msg}</Message><RequestId>{id_str}</RequestId></Error>"
+        ),
+        None => format!("<Error><Code>{code}</Code><RequestId>{id_str}</RequestId></Error>"),
+    };
+    let mut response = http::Response::new(Body::from(bytes::Bytes::from(body)));
     *response.status_mut() = status;
     response.headers_mut().insert(
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static("application/xml"),
     );
+    if let Ok(val) = http::HeaderValue::from_str(&id_str) {
+        response.headers_mut().insert(headers::amz::REQUEST_ID, val);
+    }
     response
 }
 
-fn overload() -> http::Response<Body> {
+fn overload(req_id: RequestId) -> http::Response<Body> {
     static_xml_error(
         http::StatusCode::SERVICE_UNAVAILABLE,
-        "<Error><Code>SlowDown</Code><Message>Request capacity exceeded</Message></Error>",
+        "SlowDown",
+        Some("Request capacity exceeded"),
+        req_id,
     )
 }
 
-fn internal_error() -> http::Response<Body> {
+fn internal_error(req_id: RequestId) -> http::Response<Body> {
     static_xml_error(
         http::StatusCode::INTERNAL_SERVER_ERROR,
-        "<Error><Code>InternalError</Code></Error>",
+        "InternalError",
+        None,
+        req_id,
     )
 }
 
-fn timeout_response() -> http::Response<Body> {
+fn timeout_response(req_id: RequestId) -> http::Response<Body> {
     static_xml_error(
         http::StatusCode::REQUEST_TIMEOUT,
-        "<Error><Code>RequestTimeout</Code></Error>",
+        "RequestTimeout",
+        None,
+        req_id,
     )
+}
+
+#[cfg(test)]
+mod request_id_tests {
+    use super::*;
+
+    #[test]
+    fn attach_s3_request_id_echoes_header_and_injects_xml_error_request_id() {
+        let req_id = RequestId::try_new().unwrap();
+        let expected = req_id.to_string();
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
+        let mut resp = http::Response::new(Body::from(bytes::Bytes::from_static(xml.as_bytes())));
+        *resp.status_mut() = http::StatusCode::FORBIDDEN;
+        resp.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/xml"),
+        );
+
+        attach_s3_request_id(&mut resp, req_id);
+
+        assert_eq!(
+            resp.headers()
+                .get(headers::amz::REQUEST_ID)
+                .and_then(|v| v.to_str().ok()),
+            Some(expected.as_str())
+        );
+        let bytes = resp.body().bytes().expect("in-memory XML body");
+        let rendered = std::str::from_utf8(&bytes).unwrap();
+        assert!(rendered.contains(&format!("<RequestId>{expected}</RequestId></Error>")));
+    }
 }

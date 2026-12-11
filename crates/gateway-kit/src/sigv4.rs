@@ -92,6 +92,7 @@ pub struct SigV4AuthzInput {
     pub resource_policy_namespace: Option<String>,
     pub transport: FrontDoorTransport,
     pub deny_message: &'static str,
+    pub request_id: Option<contracts::RequestId>,
 }
 
 /// Quarantine evaluation mode for [`GatewaySigV4Authorizer::verify_session_at`].

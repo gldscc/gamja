@@ -14,6 +14,7 @@ pub(crate) async fn authorize(
     route: RouteAuthorization,
     resource_policy_json: Option<String>,
     transport: FrontDoorTransport,
+    request_id: Option<contracts::RequestId>,
 ) -> FunctionResult<()> {
     let resource_policy_namespace = resource_policy_json
         .as_ref()
@@ -28,6 +29,7 @@ pub(crate) async fn authorize(
                 resource_policy_namespace,
                 transport,
                 deny_message: "caller policy denies requested Lambda operation",
+                request_id,
                 ..Default::default()
             },
         )
@@ -44,6 +46,7 @@ pub(crate) async fn authorize(
                     passed_to_service: Some(LAMBDA_SERVICE_PRINCIPAL.into()),
                     transport,
                     deny_message: "caller policy denies passing this role to Lambda",
+                    request_id,
                     ..Default::default()
                 },
             )
@@ -70,6 +73,7 @@ pub(crate) async fn authorize(
                     resource_arn: s3_arn,
                     transport,
                     deny_message: "caller policy denies reading function code from S3",
+                    request_id,
                     ..Default::default()
                 },
             )
@@ -86,6 +90,7 @@ pub(crate) async fn authorize(
                     resource_arn: target_fn_arn,
                     transport,
                     deny_message: "caller policy denies retargeting event source mapping to this function",
+                    request_id,
                     ..Default::default()
                 },
             )
@@ -111,6 +116,7 @@ pub(crate) async fn authorize_service(
     route: RouteAuthorization,
     resource_policy_json: Option<String>,
     transport: FrontDoorTransport,
+    request_id: Option<contracts::RequestId>,
 ) -> FunctionResult<()> {
     if resource_policy_json.is_none() {
         return Err(FunctionError::AccessDenied(
@@ -129,6 +135,7 @@ pub(crate) async fn authorize_service(
                 resource_policy_namespace: Some(verified.claims.source_account.clone()),
                 transport,
                 deny_message: "function resource policy denies service invocation",
+                request_id,
                 ..Default::default()
             },
         )

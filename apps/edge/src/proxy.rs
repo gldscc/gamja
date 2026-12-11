@@ -12,12 +12,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use contracts::{RequestId, headers};
 use pingora_core::Error as PingoraError;
+use pingora_core::ErrorSource;
 use pingora_core::ErrorType;
 use pingora_core::Result as PingoraResult;
 use pingora_core::upstreams::peer::{ALPN, HttpPeer};
 use pingora_http::{RequestHeader, ResponseHeader};
-use pingora_proxy::{ProxyHttp, Session};
+use pingora_proxy::{FailToProxy, ProxyHttp, Session};
 
 use crate::config::{
     DownstreamTlsMode, EdgeConfig, RouteLimits, UpstreamEndpoints, parse_host_port,
@@ -32,9 +34,29 @@ use crate::security::{
 use crate::upstream_tls::UpstreamTls;
 use gateway_kit::http::ClusterTlsSlot;
 
+/// Maximum byte length preserved when moving an inbound client `x-gamja-request-id`
+/// to `x-gamja-client-request-id`.
+pub const MAX_CLIENT_REQUEST_ID_BYTES: usize = 128;
+
+/// Sanitize an inbound client `x-gamja-request-id` value for forwarding as
+/// `x-gamja-client-request-id`: non-empty, at most 128 printable ASCII bytes (`0x20..=0x7E`),
+/// otherwise dropped.
+pub fn sanitize_client_request_id(raw: Option<&[u8]>) -> Option<String> {
+    let bytes = raw?;
+    if bytes.is_empty() || bytes.len() > MAX_CLIENT_REQUEST_ID_BYTES {
+        return None;
+    }
+    if !bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
 /// Per-request context carried across Pingora proxy filter phases.
 #[derive(Debug, Default)]
 pub struct EdgeCtx {
+    pub request_id: Option<RequestId>,
+    pub client_request_id: Option<String>,
     pub service: Option<UpstreamService>,
     pub peer_ip: Option<IpAddr>,
     pub original_host: Option<String>,
@@ -199,6 +221,18 @@ impl ProxyHttp for EdgeProxy {
         ctx: &mut Self::CTX,
     ) -> PingoraResult<bool> {
         self.metrics.inc_requests();
+        let request_id = RequestId::try_new().map_err(|err| {
+            model::log::error("edge", "request ID entropy unavailable", &[]);
+            PingoraError::explain(ErrorType::HTTPStatus(503), err.to_string())
+        })?;
+        ctx.request_id = Some(request_id);
+        ctx.client_request_id = sanitize_client_request_id(
+            session
+                .req_header()
+                .headers
+                .get(headers::REQUEST_ID)
+                .map(http::HeaderValue::as_bytes),
+        );
         ctx.peer_ip = session
             .client_addr()
             .and_then(|a| a.as_inet())
@@ -218,14 +252,15 @@ impl ProxyHttp for EdgeProxy {
                 .allows_control_client(effective_ip)
             {
                 self.metrics.inc_denied();
-                write_simple_response(session, 403, "forbidden\n", None).await?;
+                write_simple_response(session, 403, "forbidden\n", None, ctx.request_id).await?;
                 return Ok(true);
             }
             if let Some(ip) = effective_ip.or(ctx.peer_ip)
                 && !self.control_rate_limiter.check(ip)
             {
                 self.metrics.inc_rate_limited();
-                write_simple_response(session, 429, "too many requests\n", None).await?;
+                write_simple_response(session, 429, "too many requests\n", None, ctx.request_id)
+                    .await?;
                 return Ok(true);
             }
         }
@@ -252,11 +287,11 @@ impl ProxyHttp for EdgeProxy {
         match route(self.role, &self.router, &meta) {
             RouteTarget::Deny { status, reason } => {
                 self.metrics.inc_denied();
-                write_simple_response(session, status, reason, None).await?;
+                write_simple_response(session, status, reason, None, ctx.request_id).await?;
                 Ok(true)
             }
             RouteTarget::Redirect { status, location } => {
-                write_simple_response(session, status, "", Some(location)).await?;
+                write_simple_response(session, status, "", Some(location), ctx.request_id).await?;
                 Ok(true)
             }
             RouteTarget::Proxy(service)
@@ -268,7 +303,7 @@ impl ProxyHttp for EdgeProxy {
                 ) =>
             {
                 self.metrics.inc_denied();
-                write_simple_response(session, 403, "forbidden\n", None).await?;
+                write_simple_response(session, 403, "forbidden\n", None, ctx.request_id).await?;
                 Ok(true)
             }
             RouteTarget::Proxy(service) => {
@@ -277,7 +312,14 @@ impl ProxyHttp for EdgeProxy {
                     header_str(req, "content-length").and_then(|v| v.parse::<u64>().ok())
                     && cl > max_body
                 {
-                    write_simple_response(session, 413, "payload too large\n", None).await?;
+                    write_simple_response(
+                        session,
+                        413,
+                        "payload too large\n",
+                        None,
+                        ctx.request_id,
+                    )
+                    .await?;
                     return Ok(true);
                 }
                 ctx.service = Some(service);
@@ -357,6 +399,18 @@ impl ProxyHttp for EdgeProxy {
         if let Some(ref host) = ctx.original_host {
             upstream_request.insert_header("host", host.as_str())?;
         }
+
+        // Request-ID SSOT (#1489): overwrite x-gamja-request-id with edge's minted ULID and
+        // forward any sanitized inbound client value under x-gamja-client-request-id.
+        upstream_request.remove_header(headers::CLIENT_REQUEST_ID);
+        if let Some(ref client_id) = ctx.client_request_id {
+            upstream_request.insert_header(headers::CLIENT_REQUEST_ID, client_id.as_str())?;
+        }
+        upstream_request.remove_header(headers::REQUEST_ID);
+        let request_id = ctx.request_id.ok_or_else(|| {
+            PingoraError::explain(ErrorType::InternalError, "missing admitted request ID")
+        })?;
+        upstream_request.insert_header(headers::REQUEST_ID, request_id.to_string())?;
         Ok(())
     }
 
@@ -366,6 +420,10 @@ impl ProxyHttp for EdgeProxy {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> PingoraResult<()> {
+        let request_id = ctx.request_id.ok_or_else(|| {
+            PingoraError::explain(ErrorType::InternalError, "missing admitted request ID")
+        })?;
+        upstream_response.insert_header(headers::REQUEST_ID, request_id.to_string())?;
         let is_event_stream = upstream_response
             .headers
             .get("content-type")
@@ -397,6 +455,32 @@ impl ProxyHttp for EdgeProxy {
             self.metrics.inc_upstream_mtls_handshakes();
         }
         Ok(())
+    }
+
+    async fn fail_to_proxy(
+        &self,
+        session: &mut Session,
+        e: &PingoraError,
+        ctx: &mut Self::CTX,
+    ) -> FailToProxy {
+        let code = match e.etype() {
+            ErrorType::HTTPStatus(code) => *code,
+            _ => match e.esource() {
+                ErrorSource::Upstream => 502,
+                ErrorSource::Downstream => match e.etype() {
+                    ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed => 0,
+                    _ => 400,
+                },
+                ErrorSource::Internal | ErrorSource::Unset => 500,
+            },
+        };
+        if code > 0 {
+            let _ = write_simple_response(session, code, "", None, ctx.request_id).await;
+        }
+        FailToProxy {
+            error_code: code,
+            can_reuse_downstream: false,
+        }
     }
 
     async fn logging(
@@ -439,10 +523,14 @@ async fn write_simple_response(
     status: u16,
     body: &str,
     location: Option<&str>,
+    request_id: Option<RequestId>,
 ) -> PingoraResult<()> {
-    let mut resp = ResponseHeader::build(status, Some(4))?;
+    let mut resp = ResponseHeader::build(status, Some(5))?;
     resp.insert_header("content-type", "text/plain; charset=utf-8")?;
     resp.insert_header("content-length", body.len().to_string())?;
+    if let Some(id) = request_id {
+        resp.insert_header(headers::REQUEST_ID, id.to_string())?;
+    }
     if let Some(loc) = location {
         resp.insert_header("location", loc)?;
     }
@@ -456,4 +544,30 @@ async fn write_simple_response(
             .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_client_request_id_enforces_printable_ascii_and_128_byte_cap() {
+        assert_eq!(sanitize_client_request_id(None), None);
+        assert_eq!(sanitize_client_request_id(Some(b"")), None);
+        assert_eq!(
+            sanitize_client_request_id(Some(b"client-req-123")),
+            Some("client-req-123".to_owned())
+        );
+        let max_len = "a".repeat(MAX_CLIENT_REQUEST_ID_BYTES);
+        assert_eq!(
+            sanitize_client_request_id(Some(max_len.as_bytes())),
+            Some(max_len)
+        );
+        let too_long = "a".repeat(MAX_CLIENT_REQUEST_ID_BYTES + 1);
+        assert_eq!(sanitize_client_request_id(Some(too_long.as_bytes())), None);
+        // Control chars and non-ASCII bytes are dropped.
+        assert_eq!(sanitize_client_request_id(Some(b"bad\r\nid")), None);
+        assert_eq!(sanitize_client_request_id(Some(b"bad\x7fid")), None);
+        assert_eq!(sanitize_client_request_id(Some("bad-é".as_bytes())), None);
+    }
 }

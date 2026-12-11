@@ -111,42 +111,46 @@ where
 {
     let deny_message = input.deny_message;
     let decision = tokio::task::spawn_blocking(move || {
-        let mut decision = Decision::Deny(DenyReason::ImplicitDeny);
-        let candidates =
-            std::iter::once(input.action.as_str()).chain(equivalent_actions.iter().copied());
-        for action in candidates {
-            let mut req = AuthzRequest::new(action, &input.resource_arn);
-            req.source_ip = input.transport.source_ip;
-            req.source_arn = input.source_arn.as_deref();
-            req.source_account = input.source_account.as_deref();
-            req.secure_transport = input.transport.secure_transport;
-            req.passed_to_service = input.passed_to_service.as_deref();
-            req.inline_policy_json = policies.0.as_deref();
-            req.session_policy_json = policies.1.as_deref();
-            req.resource_policy_json = input.resource_policy_json.as_deref();
-            req.resource_policy_namespace = input.resource_policy_namespace.as_deref();
-            if let Some(loader) = tag_loader.as_ref() {
-                req.tag_loader = Some(loader as LazyTagLoader<'_>);
+        let eval = || {
+            let mut decision = Decision::Deny(DenyReason::ImplicitDeny);
+            let candidates =
+                std::iter::once(input.action.as_str()).chain(equivalent_actions.iter().copied());
+            for action in candidates {
+                let mut req = AuthzRequest::new(action, &input.resource_arn);
+                req.source_ip = input.transport.source_ip;
+                req.source_arn = input.source_arn.as_deref();
+                req.source_account = input.source_account.as_deref();
+                req.secure_transport = input.transport.secure_transport;
+                req.passed_to_service = input.passed_to_service.as_deref();
+                req.inline_policy_json = policies.0.as_deref();
+                req.session_policy_json = policies.1.as_deref();
+                req.resource_policy_json = input.resource_policy_json.as_deref();
+                req.resource_policy_namespace = input.resource_policy_namespace.as_deref();
+                req.request_id = input.request_id;
+                if let Some(loader) = tag_loader.as_ref() {
+                    req.tag_loader = Some(loader as LazyTagLoader<'_>);
+                }
+                match authorizer.authorize_with_freshness(&principal, &req, freshness)? {
+                    Decision::Allow => decision = Decision::Allow,
+                    // Candidate-specific "not granted" outcomes leave sibling candidates in play.
+                    Decision::Deny(
+                        DenyReason::ImplicitDeny
+                        | DenyReason::AuthoringBoundary
+                        | DenyReason::PermissionBoundary
+                        | DenyReason::SessionPolicy,
+                    ) => {}
+                    // Explicit deny and principal-wide denials are terminal for every candidate.
+                    denied @ Decision::Deny(
+                        DenyReason::ExplicitDeny
+                        | DenyReason::Credential
+                        | DenyReason::Quarantine
+                        | DenyReason::Staleness,
+                    ) => return Ok(denied),
+                }
             }
-            match authorizer.authorize_with_freshness(&principal, &req, freshness)? {
-                Decision::Allow => decision = Decision::Allow,
-                // Candidate-specific "not granted" outcomes leave sibling candidates in play.
-                Decision::Deny(
-                    DenyReason::ImplicitDeny
-                    | DenyReason::AuthoringBoundary
-                    | DenyReason::PermissionBoundary
-                    | DenyReason::SessionPolicy,
-                ) => {}
-                // Explicit deny and principal-wide denials are terminal for every candidate.
-                denied @ Decision::Deny(
-                    DenyReason::ExplicitDeny
-                    | DenyReason::Credential
-                    | DenyReason::Quarantine
-                    | DenyReason::Staleness,
-                ) => return Ok(denied),
-            }
-        }
-        Ok::<_, model::Error>(decision)
+            Ok::<_, model::Error>(decision)
+        };
+        crate::with_blocking_request_id(input.request_id, eval)
     })
     .await
     .map_err(|_| GatewaySigV4Error::AccessDenied("authorization worker failed".to_owned()))?

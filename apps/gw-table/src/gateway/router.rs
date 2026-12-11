@@ -13,9 +13,9 @@ use crate::{
     vector::VectorGatewayBackend,
 };
 use bytes::{Buf, Bytes};
-use contracts::controller::PeerRole;
+use contracts::{RequestId, controller::PeerRole};
 use gateway_kit::{
-    http::{ClusterTlsSlot, HttpServerConfig, serve_api_http},
+    http::{ClusterTlsSlot, HttpServerConfig, request_id, serve_api_http, with_request_id_span},
     security::FrontDoorTransport,
 };
 use http::{Request, Response, StatusCode, header};
@@ -23,13 +23,7 @@ use http_body_util::Full;
 use hyper::body::{Body, Incoming};
 use model::{Error, Result};
 use serde_json::Value;
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch};
 
 /// Per-request body size and timeout limits for [`GatewayApp`].
@@ -63,7 +57,6 @@ pub struct GatewayApp {
     max_body_bytes: usize,
     body_read_timeout: Duration,
     request_timeout: Duration,
-    req_seq: AtomicU64,
 }
 
 impl GatewayApp {
@@ -86,7 +79,6 @@ impl GatewayApp {
             max_body_bytes: limits.max_body_bytes,
             body_read_timeout: limits.body_read_timeout,
             request_timeout: limits.request_timeout,
-            req_seq: AtomicU64::new(1),
         })
     }
 
@@ -102,65 +94,74 @@ impl GatewayApp {
         B: Body + Unpin,
         B::Data: Buf,
     {
-        let req_id = format!("gjtbl-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (parts, body) = req.into_parts();
-
-        let _slot = match self.admission.try_acquire_request_slot() {
-            Ok(slot) => slot,
-            Err(err) => return DynamoErrorMapper::to_http_response(&err, &req_id),
+        let Ok(req_id) = request_id(&parts) else {
+            return gateway_kit::http::request_id_unavailable_response();
         };
+        let req_id_str = req_id.to_string();
+        with_request_id_span(req_id, async move {
+            let _slot = match self.admission.try_acquire_request_slot() {
+                Ok(slot) => slot,
+                Err(err) => return DynamoErrorMapper::to_http_response(&err, &req_id_str),
+            };
 
-        let body_bytes = match collect_budgeted_body(
-            body,
-            &parts.headers,
-            self.max_body_bytes,
-            self.admission.body_budget(),
-            self.body_read_timeout,
-        )
+            let body_bytes = match collect_budgeted_body(
+                body,
+                &parts.headers,
+                self.max_body_bytes,
+                self.admission.body_budget(),
+                self.body_read_timeout,
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    return DynamoErrorMapper::body_collect_error_response(err, &req_id_str);
+                }
+            };
+
+            let path = parts.uri.path();
+            let query = parts.uri.query().unwrap_or("");
+            let method = parts.method.as_str();
+            let peer_ip = parts
+                .extensions
+                .get::<std::net::SocketAddr>()
+                .map(std::net::SocketAddr::ip);
+            let transport = self.verifier.resolve_edge_transport(
+                peer_ip,
+                gateway_kit::http::verified_peer(&parts.extensions),
+                &parts.headers,
+            );
+
+            let route = match parse_route(&parts.method, path) {
+                Ok(r) => r,
+                Err(err) => return DynamoErrorMapper::to_http_response(&err, &req_id_str),
+            };
+
+            let response = match route {
+                RouteKind::DynamoPost => {
+                    let request = SigV4Request {
+                        method,
+                        path,
+                        query,
+                        headers: &parts.headers,
+                        body: body_bytes.as_bytes(),
+                    };
+                    self.handle_dynamo_post(request, transport, req_id, &req_id_str)
+                        .await
+                }
+            };
+            drop(body_bytes);
+            response
+        })
         .await
-        {
-            Ok(bytes) => bytes,
-            Err(err) => return DynamoErrorMapper::body_collect_error_response(err, &req_id),
-        };
-
-        let path = parts.uri.path();
-        let query = parts.uri.query().unwrap_or("");
-        let method = parts.method.as_str();
-        let peer_ip = parts
-            .extensions
-            .get::<std::net::SocketAddr>()
-            .map(std::net::SocketAddr::ip);
-        let transport = self.verifier.resolve_edge_transport(
-            peer_ip,
-            gateway_kit::http::verified_peer(&parts.extensions),
-            &parts.headers,
-        );
-
-        let route = match parse_route(&parts.method, path) {
-            Ok(r) => r,
-            Err(err) => return DynamoErrorMapper::to_http_response(&err, &req_id),
-        };
-
-        let response = match route {
-            RouteKind::DynamoPost => {
-                let request = SigV4Request {
-                    method,
-                    path,
-                    query,
-                    headers: &parts.headers,
-                    body: body_bytes.as_bytes(),
-                };
-                self.handle_dynamo_post(request, transport, &req_id).await
-            }
-        };
-        drop(body_bytes);
-        response
     }
 
     async fn handle_dynamo_post(
         self: &Arc<Self>,
         request: SigV4Request<'_>,
         transport: FrontDoorTransport,
+        request_id: RequestId,
         req_id: &str,
     ) -> Response<Full<Bytes>> {
         let target = match extract_amz_target(request.headers) {
@@ -190,6 +191,7 @@ impl GatewayApp {
             executor: Some(&request_executor),
             source_ip: transport.source_ip,
             secure_transport: transport.secure_transport,
+            request_id: Some(request_id),
         };
         if let Err(err) = self
             .authorize_tables(

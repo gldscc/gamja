@@ -51,10 +51,16 @@ impl EventRequestContext {
             .unwrap_or_default();
         let seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
         let ts = now_ms();
+        let request_id = req
+            .extensions
+            .get::<contracts::RequestId>()
+            .copied()
+            .map(|id| id.to_string())
+            .unwrap_or_default();
         Self {
             principal_id,
             source_ip,
-            request_id: format!("{ts:016X}{seq:08X}"),
+            request_id,
             host_id: format!("gamja-s3-{ts:016x}-{seq:08x}"),
         }
     }

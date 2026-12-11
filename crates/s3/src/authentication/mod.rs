@@ -48,6 +48,10 @@ impl S3Access for Access {
             .get::<ClientTransportMeta>()
             .copied()
             .unwrap_or_default();
+        let req_id = context
+            .extensions_mut()
+            .get::<contracts::RequestId>()
+            .copied();
         let bucket = context.s3_path().get_bucket_name();
         let key = context.s3_path().as_object().map(|(_, key)| key);
         let op = context.s3_op().name();
@@ -76,6 +80,7 @@ impl S3Access for Access {
             s3_delimiter: s3_delimiter.as_deref(),
             s3_max_keys,
             tag_loader: Some(&loader as S3LazyTagLoader<'_>),
+            request_id: req_id,
         };
 
         let mut identity = match context.credentials() {
@@ -364,6 +369,7 @@ pub(crate) async fn allowed<T>(
             needs,
         )
     };
+    let req_id = request.extensions.get::<contracts::RequestId>().copied();
     let auth_ctx = S3AuthContext {
         action,
         resource: &res,
@@ -373,6 +379,7 @@ pub(crate) async fn allowed<T>(
         s3_delimiter: None,
         s3_max_keys: None,
         tag_loader: Some(&loader as S3LazyTagLoader<'_>),
+        request_id: req_id,
     };
 
     if request
@@ -449,17 +456,24 @@ pub(crate) async fn evaluate_batch_permissions<T>(
             let action = action.to_owned();
             let bucket = bucket.to_owned();
             let owned_keys: Vec<String> = keys.iter().map(|&k| k.to_owned()).collect();
+            let req_id = request.extensions.get::<contracts::RequestId>().copied();
             return tokio::task::spawn_blocking(move || {
                 let key_refs: Vec<&str> = owned_keys.iter().map(String::as_str).collect();
-                evaluate_authorizer_batch(
-                    &eval_state,
-                    &authorizer,
-                    &principal,
-                    &action,
-                    &bucket,
-                    &key_refs,
-                    transport,
-                )
+                let eval = || {
+                    evaluate_authorizer_batch(
+                        &eval_state,
+                        &authorizer,
+                        &principal,
+                        &action,
+                        &bucket,
+                        &key_refs,
+                        context::S3BatchAuthMeta {
+                            transport,
+                            request_id: req_id,
+                        },
+                    )
+                };
+                gateway_kit::with_blocking_request_id(req_id, eval)
             })
             .await
             .map_err(|_| s3s::s3_error!(InternalError))?
@@ -481,6 +495,7 @@ pub(crate) async fn evaluate_batch_permissions<T>(
     let mut results = Vec::with_capacity(keys.len());
     use futures_util::StreamExt;
     let owned_keys: Vec<String> = keys.iter().map(|&k| k.to_owned()).collect();
+    let req_id = request.extensions.get::<contracts::RequestId>().copied();
     let mut stream = futures_util::stream::iter(owned_keys.into_iter().map(|key| async move {
         let res = resource(Some(bucket), Some(&key));
         let loader_bucket = bucket.to_owned();
@@ -498,6 +513,7 @@ pub(crate) async fn evaluate_batch_permissions<T>(
             s3_delimiter: None,
             s3_max_keys: None,
             tag_loader: Some(&loader as S3LazyTagLoader<'_>),
+            request_id: req_id,
         };
         provider
             .authorize_context(

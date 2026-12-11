@@ -118,18 +118,22 @@ pub(super) async fn read_head(stream: &mut BufReader<TcpStream>) -> (String, htt
     .unwrap()
 }
 
-async fn assert_early_error(mut stream: BufReader<TcpStream>, status: u16, error: &str) -> String {
+async fn assert_early_error(
+    mut stream: BufReader<TcpStream>,
+    status: u16,
+    error: &str,
+) -> contracts::RequestId {
     let (line, headers) = read_head(&mut stream).await;
     assert_eq!(
         line.split_ascii_whitespace().nth(1).unwrap(),
         status.to_string()
     );
     assert_eq!(headers[X_AMZN_ERROR_TYPE], error);
-    let id = headers[X_AMZN_REQUEST_ID].to_str().unwrap();
-    assert_eq!(id.len(), 36);
-    assert_eq!(&id[14..15], "4");
-    assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"));
-    id.to_owned()
+    headers[X_AMZN_REQUEST_ID]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 #[tokio::test]

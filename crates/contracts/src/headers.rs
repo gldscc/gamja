@@ -13,9 +13,13 @@ pub const SOURCE_ACCOUNT: &str = "x-gamja-source-account";
 pub const SERVICE_TIMESTAMP: &str = "x-gamja-service-timestamp";
 pub const SERVICE_SIGNATURE: &str = "x-gamja-service-signature";
 pub const TABLE_WIRE_VERSION: &str = "x-gamja-table-wire-version";
+pub const REQUEST_ID: &str = "x-gamja-request-id";
+pub const CLIENT_REQUEST_ID: &str = "x-gamja-client-request-id";
+pub const AMZN_REQUEST_ID: &str = "x-amzn-requestid";
 
 /// Shared AWS SigV4 / S3 `x-amz-*` HTTP header names (canonical lowercase).
 pub mod amz {
+    pub const REQUEST_ID: &str = "x-amz-request-id";
     pub const DATE: &str = "x-amz-date";
     pub const SECURITY_TOKEN: &str = "x-amz-security-token";
     pub const CONTENT_SHA256: &str = "x-amz-content-sha256";

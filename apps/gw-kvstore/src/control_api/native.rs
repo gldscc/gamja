@@ -398,7 +398,8 @@ pub(crate) fn json_error(
     req_id: &str,
 ) -> Response<Full<Bytes>> {
     let body = serde_json::to_vec(&json!({
-        "error": { "code": code, "message": message }
+        "error": { "code": code, "message": message },
+        "RequestId": req_id,
     }))
     .unwrap_or_else(|_| b"{}".to_vec());
     build_response(status, "application/json", body, req_id)
@@ -459,5 +460,27 @@ fn store_error_response(err: model::Error, req_id: &str) -> Response<Full<Bytes>
             &err.to_string(),
             req_id,
         ),
+    }
+}
+
+#[cfg(test)]
+mod request_id_tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn access_denied_error_body_includes_request_id() {
+        let req_id = contracts::RequestId::try_new().unwrap().to_string();
+        let resp = auth_error_response(ControlAuthError::AccessDenied("denied".into()), &req_id);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers()
+                .get("x-amzn-requestid")
+                .and_then(|v| v.to_str().ok()),
+            Some(req_id.as_str())
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed["RequestId"], req_id);
     }
 }

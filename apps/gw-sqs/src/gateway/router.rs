@@ -19,21 +19,14 @@ use contracts::{
 };
 use gateway_kit::http::{
     BodyByteBudget, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body, parse_content_length,
-    serve_api_http,
+    request_id, serve_api_http, with_request_id_span,
 };
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use model::Result;
 use parking_lot::Mutex;
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, watch},
@@ -60,7 +53,6 @@ pub struct SqsGatewayApp {
     max_body_bytes: usize,
     body_read_timeout: Duration,
     request_timeout: Duration,
-    req_seq: AtomicU64,
 }
 
 impl SqsGatewayApp {
@@ -79,7 +71,6 @@ impl SqsGatewayApp {
             max_body_bytes: limits.max_body_bytes,
             body_read_timeout: limits.body_read_timeout,
             request_timeout: limits.request_timeout,
-            req_seq: AtomicU64::new(1),
         })
     }
 
@@ -102,110 +93,119 @@ impl SqsGatewayApp {
     }
 
     pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
-        let req_id = format!("gjsqs-{}", self.req_seq.fetch_add(1, Ordering::Relaxed));
         let (parts, body) = req.into_parts();
-        let peer_ip = parts.extensions.get::<SocketAddr>().map(SocketAddr::ip);
-        let fmt = negotiate_wire_format(&parts.headers);
-
-        let Ok(_permit) = self.active_limit.try_acquire() else {
-            return to_http_error(
-                &SqsError::over_limit("Gateway active request limit reached"),
-                fmt,
-                &req_id,
-            );
+        let Ok(req_id_val) = request_id(&parts) else {
+            return gateway_kit::http::request_id_unavailable_response();
         };
+        let req_id = req_id_val.to_string();
+        with_request_id_span(req_id_val, async move {
+            let peer_ip = parts.extensions.get::<SocketAddr>().map(SocketAddr::ip);
+            let fmt = negotiate_wire_format(&parts.headers);
 
-        let declared_len = parse_content_length(&parts.headers);
-        let body_bytes = match collect_budgeted_body(
-            body,
-            declared_len,
-            self.max_body_bytes,
-            &self.body_budget,
-            self.body_read_timeout,
-        )
-        .await
-        {
-            Ok(b) => b,
-            Err(err) => return body_collect_error_response(err, fmt, &req_id),
-        };
+            let Ok(_permit) = self.active_limit.try_acquire() else {
+                return to_http_error(
+                    &SqsError::over_limit("Gateway active request limit reached"),
+                    fmt,
+                    &req_id,
+                );
+            };
 
-        let path = parts.uri.path();
-        let query = parts.uri.query().unwrap_or("");
-        let method = parts.method.as_str();
-
-        // Decode an unbound request, authenticate, bind the caller namespace, then authorize the
-        // canonical queue ARN before returning any existence errors (`NonExistentQueue`).
-        let (op_name, parsed) = match fmt {
-            SqsWireFormat::Json10 => {
-                let target = parts
-                    .headers
-                    .get("x-amz-target")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.strip_prefix("AmazonSQS."))
-                    .unwrap_or("");
-                if target.is_empty() {
-                    return to_http_error(
-                        &SqsError::missing_param("Missing X-Amz-Target AmazonSQS.<Operation>"),
-                        fmt,
-                        &req_id,
-                    );
-                }
-                match decode_json_request(target, &body_bytes) {
-                    Ok(r) => (target.to_owned(), r),
-                    Err(e) => return to_http_error(&e, fmt, &req_id),
-                }
-            }
-            SqsWireFormat::QueryXml => match decode_query_request(path, query, &body_bytes) {
-                Ok(pair) => pair,
-                Err(e) => return to_http_error(&e, fmt, &req_id),
-            },
-        };
-
-        let (action, is_write) = classify_op(&op_name);
-        let sig_req = SigV4Request {
-            method,
-            path,
-            query,
-            headers: &parts.headers,
-            body: &body_bytes,
-        };
-        let caller = match self.verifier.authenticate(sig_req, is_write).await {
-            Ok(caller) => caller,
-            Err(e) => return to_http_error(&e, fmt, &req_id),
-        };
-        // Bind the caller namespace first; the authorized ARN is derived from the bound request
-        // that execution receives, never from a decoder placeholder.
-        let final_req = match bind_caller_namespace(parsed, caller.namespace()) {
-            Ok(r) => r,
-            Err(e) => return to_http_error(&e, fmt, &req_id),
-        };
-        let transport = self.verifier.resolve_edge_transport(
-            peer_ip,
-            gateway_kit::http::verified_peer(&parts.extensions),
-            &parts.headers,
-        );
-        let authorized = match authz_context(
-            self.backend.as_ref(),
-            self.verifier.region(),
-            &final_req,
-            caller.namespace(),
-            transport,
-        )
-        .await
-        {
-            Ok(ctx) => self.verifier.authorize(&caller, action, ctx).await,
-            Err(e) => Err(e),
-        };
-        if let Err(e) = authorized {
-            return to_http_error(&e, fmt, &req_id);
-        }
-
-        // Release raw request body buffer and its aggregate byte-budget lease before executing
-        // potentially long-polling SQS operations (e.g. ReceiveMessage WaitTimeSeconds).
-        drop(body_bytes);
-
-        self.execute_request(final_req, &op_name, fmt, &req_id)
+            let declared_len = parse_content_length(&parts.headers);
+            let body_bytes = match collect_budgeted_body(
+                body,
+                declared_len,
+                self.max_body_bytes,
+                &self.body_budget,
+                self.body_read_timeout,
+            )
             .await
+            {
+                Ok(b) => b,
+                Err(err) => return body_collect_error_response(err, fmt, &req_id),
+            };
+
+            let path = parts.uri.path();
+            let query = parts.uri.query().unwrap_or("");
+            let method = parts.method.as_str();
+
+            // Decode an unbound request, authenticate, bind the caller namespace, then authorize the
+            // canonical queue ARN before returning any existence errors (`NonExistentQueue`).
+            let (op_name, parsed) = match fmt {
+                SqsWireFormat::Json10 => {
+                    let target = parts
+                        .headers
+                        .get("x-amz-target")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.strip_prefix("AmazonSQS."))
+                        .unwrap_or("");
+                    if target.is_empty() {
+                        return to_http_error(
+                            &SqsError::missing_param("Missing X-Amz-Target AmazonSQS.<Operation>"),
+                            fmt,
+                            &req_id,
+                        );
+                    }
+                    match decode_json_request(target, &body_bytes) {
+                        Ok(r) => (target.to_owned(), r),
+                        Err(e) => return to_http_error(&e, fmt, &req_id),
+                    }
+                }
+                SqsWireFormat::QueryXml => match decode_query_request(path, query, &body_bytes) {
+                    Ok(pair) => pair,
+                    Err(e) => return to_http_error(&e, fmt, &req_id),
+                },
+            };
+
+            let (action, is_write) = classify_op(&op_name);
+            let sig_req = SigV4Request {
+                method,
+                path,
+                query,
+                headers: &parts.headers,
+                body: &body_bytes,
+            };
+            let caller = match self.verifier.authenticate(sig_req, is_write).await {
+                Ok(caller) => caller,
+                Err(e) => return to_http_error(&e, fmt, &req_id),
+            };
+            // Bind the caller namespace first; the authorized ARN is derived from the bound request
+            // that execution receives, never from a decoder placeholder.
+            let final_req = match bind_caller_namespace(parsed, caller.namespace()) {
+                Ok(r) => r,
+                Err(e) => return to_http_error(&e, fmt, &req_id),
+            };
+            let transport = self.verifier.resolve_edge_transport(
+                peer_ip,
+                gateway_kit::http::verified_peer(&parts.extensions),
+                &parts.headers,
+            );
+            let authorized = match authz_context(
+                self.backend.as_ref(),
+                self.verifier.region(),
+                &final_req,
+                caller.namespace(),
+                transport,
+            )
+            .await
+            {
+                Ok(mut ctx) => {
+                    ctx.request_id = Some(req_id_val);
+                    self.verifier.authorize(&caller, action, ctx).await
+                }
+                Err(e) => Err(e),
+            };
+            if let Err(e) = authorized {
+                return to_http_error(&e, fmt, &req_id);
+            }
+
+            // Release raw request body buffer and its aggregate byte-budget lease before executing
+            // potentially long-polling SQS operations (e.g. ReceiveMessage WaitTimeSeconds).
+            drop(body_bytes);
+
+            self.execute_request(final_req, &op_name, fmt, &req_id)
+                .await
+        })
+        .await
     }
 
     pub(crate) async fn execute_request(

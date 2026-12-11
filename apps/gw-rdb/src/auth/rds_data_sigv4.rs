@@ -80,6 +80,8 @@ impl RdsDataVerifier {
             .await
             .map_err(map_gateway_error)?;
 
+        let request_id = model::log::current_request_id()
+            .and_then(|raw| contracts::RequestId::parse_strict(&raw).ok());
         self.inner
             .authorize_session(
                 &verified,
@@ -93,6 +95,7 @@ impl RdsDataVerifier {
                     resource_policy_namespace: None,
                     transport,
                     deny_message: "caller policy denies requested RDS Data API operation",
+                    request_id,
                 },
             )
             .await
@@ -112,6 +115,7 @@ impl RdsDataVerifier {
                         resource_policy_namespace: None,
                         transport,
                         deny_message: "caller policy denies secretsmanager:GetSecretValue for secretArn",
+                        request_id,
                     },
                 )
                 .await

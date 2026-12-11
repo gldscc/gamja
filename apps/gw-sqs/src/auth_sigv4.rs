@@ -56,6 +56,7 @@ pub struct SqsAuthContext {
     pub resource_policy_namespace: Option<String>,
     pub source_ip: Option<IpAddr>,
     pub secure_transport: Option<bool>,
+    pub request_id: Option<contracts::RequestId>,
 }
 
 /// Thin SQS SigV4 verifier & IAM Authorizer wrapper over [`GatewaySigV4Authorizer`].
@@ -138,6 +139,7 @@ impl SigV4Verifier {
             resource_policy_namespace: ctx.resource_policy_namespace,
             transport: FrontDoorTransport::resolved(ctx.source_ip, ctx.secure_transport),
             deny_message: "caller policy denies requested SQS operation",
+            request_id: ctx.request_id,
         };
         match caller {
             SqsCaller::Anonymous => self.inner.authorize_anonymous(authz_input).await,
