@@ -74,7 +74,7 @@ export function AutoRagPanel({
       return;
     }
     const ok = await savePolicy(buildAutoRagPolicyPayload(form));
-    if (ok) setSheetOpen(false);
+    if (ok && policies.scope.isCurrent()) setSheetOpen(false);
   }
 
   return (
@@ -93,13 +93,19 @@ export function AutoRagPanel({
                 setPage(1);
               }}
             >
-              <SelectTrigger size="sm" className="w-[170px]" aria-label={t('autorag.mode_filter', undefined, locale)}>
+              <SelectTrigger
+                size="sm"
+                className="w-[170px]"
+                aria-label={t('autorag.mode_filter', undefined, locale)}
+              >
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">{t('autorag.all_modes', undefined, locale)}</SelectItem>
                 <SelectItem value="bm25">{t('autorag.mode_bm25', undefined, locale)}</SelectItem>
-                <SelectItem value="hybrid">{t('autorag.mode_hybrid', undefined, locale)}</SelectItem>
+                <SelectItem value="hybrid">
+                  {t('autorag.mode_hybrid', undefined, locale)}
+                </SelectItem>
               </SelectContent>
             </Select>
             <Button size="sm" variant="primary" onClick={openNewSheet} icon={Plus}>

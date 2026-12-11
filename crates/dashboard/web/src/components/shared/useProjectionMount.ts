@@ -10,16 +10,24 @@ import {
   listUserProjections,
 } from '@/lib/api';
 import { t } from '@/lib/i18n';
-import type {
-  ProjectionMode,
-  ProjectionRef,
-  ProjectionSource,
-} from '@/lib/types';
+import type { ProjectionMode, ProjectionRef, ProjectionSource } from '@/lib/types';
 
 export interface ProjectionMountTarget {
   kind: 's3_bucket' | 'oci_repository_tag';
   bucketOrRepo: string;
   prefixOrRef: string;
+}
+
+function projectionKey(kind: ProjectionMountTarget['kind'], target: string): string {
+  return JSON.stringify([kind, target]);
+}
+
+function projectionTarget(source: ProjectionSource): string {
+  return source.kind === 's3_bucket' ? source.bucket : source.repository;
+}
+
+function affectedProjectionKeys(source: ProjectionSource): string[] {
+  return [projectionKey(source.kind, ''), projectionKey(source.kind, projectionTarget(source))];
 }
 
 function sanitizeId(raw: string): string {
@@ -56,6 +64,7 @@ export function useProjectionMount({
   const { copy } = useCopyToClipboard();
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
+  // Serialize server mutations across the mounted section's scope transitions.
   const [busy, setBusy] = React.useState(false);
 
   const [projectionId, setProjectionId] = React.useState('');
@@ -71,22 +80,13 @@ export function useProjectionMount({
     async () => {
       const list = await listUserProjections(sourceKind);
       if (!defaultBucketOrRepo) return list;
-      return list.filter((p) =>
-        p.source.kind === 's3_bucket'
-          ? p.source.bucket === defaultBucketOrRepo
-          : p.source.repository === defaultBucketOrRepo,
-      );
+      return list.filter((p) => projectionTarget(p.source) === defaultBucketOrRepo);
     },
     [],
-    { key: JSON.stringify([sourceKind, defaultBucketOrRepo]) },
+    { key: projectionKey(sourceKind, defaultBucketOrRepo) },
   );
   // Endpoint hints are advisory: settle independently of the projection list.
   const endpointHints = useResource(getUserEndpoints, [sourceKind]);
-
-  const loadProjections = async () => {
-    void endpointHints.reload();
-    await projections.reload();
-  };
 
   React.useEffect(() => {
     if (!mountOpen) return;
@@ -97,9 +97,7 @@ export function useProjectionMount({
     setTargetName(baseName);
     setPrefixOrRef(sub);
     setProjectionId(`proj-${idPrefix}-${cleanTarget}`);
-    setExportPath(
-      baseName ? `/${idPrefix}/${baseName.replace(/^\/+/, '')}` : `/${idPrefix}/view`,
-    );
+    setExportPath(baseName ? `/${idPrefix}/${baseName.replace(/^\/+/, '')}` : `/${idPrefix}/view`);
     setModeKind('read_only');
     setBranchId(`exp/${cleanTarget}`);
   }, [mountOpen, defaultBucketOrRepo, defaultPrefixOrRef, sourceKind]);
@@ -141,8 +139,8 @@ export function useProjectionMount({
         t('projections.toast_mounted', { id: projectionId.trim(), path: exportPath.trim() }),
         'success',
       );
-      onMountOpenChange(false);
-      await loadProjections();
+      if (projections.scope.isCurrent()) onMountOpenChange(false);
+      await projections.scope.invalidate(affectedProjectionKeys(source));
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) {
         toast(t('projections.toast_source_denied'), 'error');
@@ -157,12 +155,13 @@ export function useProjectionMount({
   }
 
   async function handleUnmount(id: string) {
-    if (busy) return;
+    const projection = projections.data?.find((p) => p.projection_id === id);
+    if (busy || !projection) return;
     setBusy(true);
     try {
       await deleteUserProjection(id, csrfToken);
       toast(t('projections.toast_unmounted', { id }), 'success');
-      await loadProjections();
+      await projections.scope.invalidate(affectedProjectionKeys(projection.source));
     } catch (err) {
       toast(
         err instanceof ApiError && err.status === 403

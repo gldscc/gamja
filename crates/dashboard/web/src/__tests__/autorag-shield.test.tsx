@@ -403,6 +403,70 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Could not load Auto-RAG Pipelines');
     expect(screen.queryByText('old-policy')).not.toBeInTheDocument();
   });
+  it('refreshes the returned bucket after a deferred policy delete', async () => {
+    const user = userEvent.setup();
+    const item = makeAutoRagItem('old-policy', 'b1', false);
+    const other = makeAutoRagItem('other-policy', 'b2', false);
+    const list = vi
+      .mocked(api.listUserAutoRag)
+      .mockReset()
+      .mockResolvedValueOnce([item])
+      .mockResolvedValueOnce([other])
+      .mockResolvedValueOnce([item])
+      .mockResolvedValueOnce([]);
+    let resolveDelete!: (result: Awaited<ReturnType<typeof api.deleteUserAutoRag>>) => void;
+    vi.mocked(api.deleteUserAutoRag)
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveDelete = resolve;
+          }),
+      );
+    const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b1" />);
+    await user.click(await screen.findByRole('button', { name: 'Delete old-policy' }));
+    rerender(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b2" />);
+    await screen.findByText('other-policy');
+    rerender(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b1" />);
+    await screen.findByText('old-policy');
+    expect(screen.getByRole('button', { name: 'Delete old-policy' })).toBeDisabled();
+    await act(async () => resolveDelete({ deleted: true, policy_id: 'old-policy' }));
+    expect(list.mock.calls).toEqual([['b1'], ['b2'], ['b1'], ['b1']]);
+    expect(screen.getByText(t('autorag.empty', undefined, 'en'))).toBeInTheDocument();
+    expect(screen.queryByText('old-policy')).not.toBeInTheDocument();
+  });
+
+  it('does not close a new bucket policy sheet after a retired save completes', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.listUserAutoRag).mockReset().mockResolvedValue([]);
+    let resolveSave!: (result: AutoRagStatusReply) => void;
+    vi.mocked(api.upsertUserAutoRag)
+      .mockReset()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveSave = resolve;
+          }),
+      );
+    const { rerender } = wrap(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b1" />);
+    await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
+    await user.click(
+      within(await screen.findByRole('dialog')).getByRole('button', { name: 'Save Policy' }),
+    );
+    expect(api.upsertUserAutoRag).toHaveBeenCalledTimes(1);
+
+    rerender(<AutoRagPanel scope="user" csrfToken="csrf" defaultBucket="b2" />);
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: 'New Auto-RAG Policy' }));
+    const newSheet = await screen.findByRole('dialog');
+    expect(within(newSheet).getByPlaceholderText('knowledge-base')).toHaveValue('b2');
+    await act(async () => resolveSave(makeAutoRagItem('rag-b1', 'b1', false)));
+    expect(newSheet).toBeInTheDocument();
+    expect(within(newSheet).getByPlaceholderText('knowledge-base')).toHaveValue('b2');
+    expect(vi.mocked(api.listUserAutoRag).mock.calls).toEqual([['b1'], ['b2']]);
+  });
+
+
 });
 
 describe('ShieldSection & shieldTypes helpers', () => {

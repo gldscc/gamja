@@ -7,6 +7,10 @@ import { ApiError, classifyLoadError, settle } from '@/lib/api';
 
 function resource<T>(overrides: Partial<Resource<T>>): Resource<T> {
   return {
+    scope: {
+      isCurrent: vi.fn().mockReturnValue(true),
+      invalidate: vi.fn().mockResolvedValue(undefined),
+    },
     status: 'ready',
     data: undefined,
     error: null,
@@ -36,17 +40,34 @@ describe('useResource scope identity', () => {
     let resolveOldA!: (rows: string[]) => void;
     let resolveB!: (rows: string[]) => void;
     let resolveNewA!: (rows: string[]) => void;
-    const load = vi.fn<() => Promise<string[]>>()
+    const load = vi
+      .fn<() => Promise<string[]>>()
       .mockResolvedValueOnce(['old A'])
-      .mockImplementationOnce(() => new Promise((resolve) => { resolveOldA = resolve; }))
-      .mockImplementationOnce(() => new Promise((resolve) => { resolveB = resolve; }))
-      .mockImplementationOnce(() => new Promise((resolve) => { resolveNewA = resolve; }));
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveOldA = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveB = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveNewA = resolve;
+          }),
+      );
     const { result, rerender } = renderHook(
       ({ key, signal }) => useResource(load, [signal], { key }),
       { initialProps: { key: 'A', signal: 0 } },
     );
     await waitFor(() => expect(result.current.data).toEqual(['old A']));
-    const { reload: oldReload, mutate: oldMutate } = result.current;
+    const { scope: oldScope, reload: oldReload, mutate: oldMutate } = result.current;
+    expect(oldScope.isCurrent()).toBe(true);
 
     rerender({ key: 'A', signal: 1 });
     expect(result.current.data).toEqual(['old A']);
@@ -54,10 +75,16 @@ describe('useResource scope identity', () => {
 
     rerender({ key: 'B', signal: 1 });
     expect(result.current).toMatchObject({
-      status: 'loading', data: undefined, error: null, updatedAt: null, refreshing: true,
+      status: 'loading',
+      data: undefined,
+      error: null,
+      updatedAt: null,
+      refreshing: true,
     });
     rerender({ key: 'A', signal: 1 });
     expect(result.current.data).toBeUndefined();
+    expect(oldScope.isCurrent()).toBe(false);
+    expect(result.current.scope.isCurrent()).toBe(true);
     await act(async () => {
       oldMutate(() => ['old local update']);
       await oldReload();
@@ -68,7 +95,12 @@ describe('useResource scope identity', () => {
     expect(result.current).toMatchObject({ status: 'loading', data: undefined, refreshing: true });
 
     await act(async () => resolveNewA(['new A']));
-    expect(result.current).toMatchObject({ status: 'ready', data: ['new A'], error: null, refreshing: false });
+    expect(result.current).toMatchObject({
+      status: 'ready',
+      data: ['new A'],
+      error: null,
+      refreshing: false,
+    });
   });
 });
 

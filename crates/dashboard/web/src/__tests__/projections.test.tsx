@@ -290,6 +290,85 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/
     expect(screen.queryByText(S3_PROJECTION.projection_id)).not.toBeInTheDocument();
   });
 
+  it.each([true, false])(
+    'invalidates only the affected active repository after a deferred delete (return to A: %s)',
+    async (returnToA) => {
+      const user = userEvent.setup();
+      const other: ProjectionRef = {
+        ...OCI_PROJECTION,
+        projection_id: 'proj-oci-team-b-app',
+        source: { kind: 'oci_repository_tag', repository: 'team-b/app', reference: 'latest' },
+      };
+      let resolveDelete!: (result: Awaited<ReturnType<typeof api.deleteUserProjection>>) => void;
+      let resolveRefresh!: (rows: ProjectionRef[]) => void;
+      const list = vi
+        .mocked(api.listUserProjections)
+        .mockReset()
+        .mockResolvedValue([OCI_PROJECTION, other]);
+      vi.mocked(api.deleteUserProjection)
+        .mockReset()
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveDelete = resolve;
+            }),
+        );
+      const props = {
+        csrfToken: 'csrf',
+        locale: 'en' as const,
+        sourceKind: 'oci_repository_tag' as const,
+        mountOpen: false,
+        onMountOpenChange: vi.fn(),
+      };
+      function section(repository: string) {
+        return (
+          <ProjectionMountSection
+            {...props}
+            defaultTarget={{
+              kind: 'oci_repository_tag',
+              bucketOrRepo: repository,
+              prefixOrRef: 'latest',
+            }}
+          />
+        );
+      }
+
+      const { rerender } = wrap(section('team-a/app'));
+      await user.click(await screen.findByRole('button', { name: 'Unmount proj-oci-team-a-app' }));
+      expect(api.deleteUserProjection).toHaveBeenCalledTimes(1);
+      rerender(section('team-b/app'));
+      await screen.findByText(other.projection_id);
+      expect(screen.queryByText(OCI_PROJECTION.projection_id)).not.toBeInTheDocument();
+      if (returnToA) {
+        rerender(section('team-a/app'));
+        await screen.findByText(OCI_PROJECTION.projection_id);
+        expect(list).toHaveBeenCalledTimes(3);
+        expect(screen.getByRole('button', { name: 'Unmount proj-oci-team-a-app' })).toBeDisabled();
+        list.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveRefresh = resolve;
+            }),
+        );
+      }
+
+      await act(async () =>
+        resolveDelete({ deleted: true, projection_id: OCI_PROJECTION.projection_id }),
+      );
+      if (returnToA) {
+        expect(list).toHaveBeenCalledTimes(4);
+        expect(screen.getByRole('button', { name: 'Unmount proj-oci-team-a-app' })).toBeDisabled();
+        await act(async () => resolveRefresh([other]));
+        expect(screen.getByText('No active unified projections.')).toBeInTheDocument();
+        expect(screen.queryByText(OCI_PROJECTION.projection_id)).not.toBeInTheDocument();
+      } else {
+        expect(list).toHaveBeenCalledTimes(2);
+        expect(screen.getByText(other.projection_id)).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Unmount proj-oci-team-b-app' })).toBeEnabled();
+      }
+    },
+  );
+
   it('BucketsView: mounts S3 bucket with CowBranchOverlay, lists projections, copies export, unmounts, zero Pilot DOM', async () => {
     const user = userEvent.setup();
     vi.mocked(api.getCatalog).mockResolvedValue({

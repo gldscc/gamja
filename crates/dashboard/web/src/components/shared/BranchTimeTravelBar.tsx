@@ -68,11 +68,18 @@ export function BranchTimeTravelBar({
   const [parentBranch, setParentBranch] = React.useState('main');
   const [createAsOf, setCreateAsOf] = React.useState('');
   const [busy, setBusy] = React.useState(false);
-  const branches = useResource(
-    () => listUserBranches(scope),
-    [],
-    { key: JSON.stringify([scope.kind, scope.target]) },
-  );
+  const branches = useResource(() => listUserBranches(scope), [], {
+    key: JSON.stringify([scope.kind, scope.target]),
+  });
+  const [formScope, setFormScope] = React.useState(branches.scope);
+  if (formScope !== branches.scope) {
+    setFormScope(branches.scope);
+    setCreateOpen(false);
+    setNewBranchId('');
+    setParentBranch('main');
+    setCreateAsOf('');
+    setBusy(false);
+  }
   const subject = t('branches.title', undefined, locale);
 
   const parsedBarAsOf = parseAsOfMs(asOfInput);
@@ -103,11 +110,13 @@ export function BranchTimeTravelBar({
         csrfToken,
       );
       toast(t('branches.toast_created', { id: created.branch_id }, locale), 'success');
-      setCreateOpen(false);
-      setNewBranchId('');
-      setCreateAsOf('');
-      await branches.reload();
-      onSelectBranch(created.branch_id);
+      if (branches.scope.isCurrent()) {
+        setCreateOpen(false);
+        setNewBranchId('');
+        setCreateAsOf('');
+      }
+      await branches.scope.invalidate();
+      if (branches.scope.isCurrent()) onSelectBranch(created.branch_id);
     } catch (err) {
       toast(
         err instanceof ApiError
@@ -116,7 +125,7 @@ export function BranchTimeTravelBar({
         'error',
       );
     } finally {
-      setBusy(false);
+      if (branches.scope.isCurrent()) setBusy(false);
     }
   }
 

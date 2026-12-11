@@ -30,9 +30,7 @@ describe('useResource', () => {
   });
 
   it('surfaces a first-load failure as an error without data', async () => {
-    const { result } = renderHook(() =>
-      useResource(() => Promise.reject(new ApiError(503)), []),
-    );
+    const { result } = renderHook(() => useResource(() => Promise.reject(new ApiError(503)), []));
 
     await waitFor(() => expect(result.current.status).toBe('error'));
     expect(result.current.error).toBeInstanceOf(ApiError);
@@ -156,6 +154,43 @@ describe('useResource', () => {
     expect(result.current.status).toBe('ready');
     expect(result.current.refreshing).toBe(false);
     expect(result.current.data).toEqual([4, 3, 2, 1]);
+  });
+
+  it('invalidates only an active affected identity using its latest committed loader', async () => {
+    const load = vi.fn(async (key: string, revision: number) => `${key}-${revision}`);
+    const { result, rerender, unmount } = renderHook(
+      ({ key, revision }) => useResource(() => load(key, revision), [revision], { key }),
+      { initialProps: { key: 'A', revision: 0 } },
+    );
+    await waitFor(() => expect(result.current.data).toBe('A-0'));
+    const oldScope = result.current.scope;
+
+    rerender({ key: 'B', revision: 1 });
+    await waitFor(() => expect(result.current.data).toBe('B-1'));
+    await act(() => oldScope.invalidate());
+    expect(load.mock.calls).toEqual([
+      ['A', 0],
+      ['B', 1],
+    ]);
+
+    rerender({ key: 'A', revision: 2 });
+    await waitFor(() => expect(result.current.data).toBe('A-2'));
+    expect(oldScope.isCurrent()).toBe(false);
+    expect(result.current.scope.isCurrent()).toBe(true);
+    await act(() => oldScope.invalidate());
+    expect(load.mock.calls).toEqual([
+      ['A', 0],
+      ['B', 1],
+      ['A', 2],
+      ['A', 2],
+    ]);
+    expect(result.current.data).toBe('A-2');
+
+    const activeScope = result.current.scope;
+    unmount();
+    expect(activeScope.isCurrent()).toBe(false);
+    await oldScope.invalidate();
+    expect(load).toHaveBeenCalledTimes(4);
   });
 
   it('does not update state after unmount', async () => {
