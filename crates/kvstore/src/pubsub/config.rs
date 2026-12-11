@@ -32,11 +32,7 @@ pub const MAX_SUBSCRIPTIONS_PER_CONN: usize = 1_024;
 pub const MAX_CHANNEL_BYTES: usize = 512;
 
 /// Default broker-wide cap on outstanding (queued or executing) blocking poll queries.
-///
-/// Kept at `4` so a `PSUBSCRIBE` activating all 16 stripes pipelines 4-at-a-time instead
-/// of saturating a small agent's RPC worker semaphore (`max_workers = 8` on 4-core nodes)
-/// and failing activation with `ResourceExhausted("RPC workers are busy")`.
-pub const DEFAULT_MAX_INFLIGHT_POLLS: usize = 4;
+pub const DEFAULT_MAX_INFLIGHT_POLLS: usize = 16;
 
 /// Default bound on how long a `(P)SUBSCRIBE` waits for its stripes' baseline scans.
 pub const DEFAULT_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
