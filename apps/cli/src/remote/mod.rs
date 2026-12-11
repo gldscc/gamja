@@ -173,6 +173,15 @@ impl ConnectionFlags {
         self.agent_addr.is_some()
     }
 
+    fn has_explicit_remote_flags(&self) -> bool {
+        self.has_controller()
+            || self.has_agent()
+            || self.pki_dir.is_some()
+            || self.tls_dir.is_some()
+            || self.token.is_some()
+            || self.autopilot_url.is_some()
+    }
+
     pub fn operator_actor(&self) -> String {
         self.operator
             .clone()
@@ -305,9 +314,12 @@ pub fn run_command(
     context_name: Option<&str>,
     format: OutputFormat,
 ) -> Result<()> {
+    if command == RemoteCommand::Status {
+        return cmd_status(args, context_name, format);
+    }
     let (conn, rest) = ConnectionFlags::parse_with_context(args, context_name)?;
     match command {
-        RemoteCommand::Status => cmd_status(&conn, format),
+        RemoteCommand::Status => unreachable!("handled above"),
         RemoteCommand::Nodes => cmd_nodes(&conn, format),
         RemoteCommand::JoinToken => cmd_join_token(&conn, &rest, format),
         RemoteCommand::Audit => cmd_audit(&conn, &rest, format),
@@ -336,10 +348,62 @@ pub fn run_command(
     }
 }
 
-fn cmd_status(conn: &ConnectionFlags, format: OutputFormat) -> Result<()> {
-    match conn.connect_target()? {
-        RemoteTarget::Controller(ctrl) => format.present(&ctrl.cluster_snapshot()?),
-        RemoteTarget::Agent(agent) => format.present(&agent.status()?),
+#[derive(Debug)]
+enum StatusMode {
+    Local(Vec<OsString>),
+    Remote(Box<ConnectionFlags>),
+}
+
+fn resolve_status_mode_with<F, L>(
+    args: &[OsString],
+    context_name: Option<&str>,
+    apply_ambient_defaults: F,
+    has_default_local_state: L,
+) -> Result<StatusMode>
+where
+    F: FnOnce(&mut ConnectionFlags, Option<&str>) -> Result<()>,
+    L: FnOnce() -> bool,
+{
+    let (mut cli_conn, rest) = ConnectionFlags::parse_cli_flags(args)?;
+    if !rest.is_empty() {
+        if cli_conn.has_explicit_remote_flags() || context_name.is_some() {
+            return Err(Error::InvalidArgument(
+                "cannot combine remote --controller/--agent/--context with local status flags"
+                    .into(),
+            ));
+        }
+        return Ok(StatusMode::Local(rest));
+    }
+
+    apply_ambient_defaults(&mut cli_conn, context_name)?;
+    if cli_conn.has_controller() || cli_conn.has_agent() {
+        return Ok(StatusMode::Remote(Box::new(cli_conn)));
+    }
+    if has_default_local_state() {
+        return Ok(StatusMode::Local(Vec::new()));
+    }
+    Err(Error::InvalidArgument(
+        "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent), or run `gamja up` to start a local stack"
+            .into(),
+    ))
+}
+
+fn cmd_status(args: &[OsString], context_name: Option<&str>, format: OutputFormat) -> Result<()> {
+    match resolve_status_mode_with(
+        args,
+        context_name,
+        |conn, ctx| {
+            conn.apply_env_defaults()?;
+            conn.apply_context_defaults(ctx)?;
+            Ok(())
+        },
+        crate::up::has_default_local_state,
+    )? {
+        StatusMode::Local(local_args) => crate::up::run_status(&local_args, format),
+        StatusMode::Remote(conn) => match conn.connect_target()? {
+            RemoteTarget::Controller(ctrl) => format.present(&ctrl.cluster_snapshot()?),
+            RemoteTarget::Agent(agent) => format.present(&agent.status()?),
+        },
     }
 }
 
@@ -573,6 +637,106 @@ mod tests {
         assert!(
             parse_join_token_issue_spec(&OsString::from("s3"), &os(&["--bogus", "1"])).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn status_explicit_local_flags_override_ambient_remote_env_and_context() -> Result<()> {
+        // Even when ambient env/context defaults would populate a remote controller, explicit
+        // local flags (`--dir`, `--compose-dir`, `--project`) resolve to local mode without
+        // invoking or conflicting with ambient remote defaults.
+        for local_args in [
+            &["--dir", "/tmp/local-stack"][..],
+            &["--compose-dir", "/tmp/compose"][..],
+            &["--project", "my-local"][..],
+        ] {
+            let mode = resolve_status_mode_with(
+                &os(local_args),
+                None,
+                |conn, _| {
+                    conn.controller_seeds
+                        .push("https://ambient-controller:7443".to_owned());
+                    Ok(())
+                },
+                || false,
+            )?;
+            match mode {
+                StatusMode::Local(rest) => assert_eq!(rest, os(local_args)),
+                StatusMode::Remote(_) => {
+                    panic!("expected local mode for {local_args:?}, got remote")
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn status_rejects_explicit_remote_and_local_flag_conflicts() {
+        let cases: &[(&[&str], Option<&str>)] = &[
+            (
+                &["--controller", "https://ctrl:7443", "--dir", "/tmp/stack"],
+                None,
+            ),
+            (
+                &["--agent", "127.0.0.1:7000", "--project", "local-proj"],
+                None,
+            ),
+            (&["--dir", "/tmp/stack"], Some("prod")),
+            (
+                &["--pki-dir", "/etc/gamja/pki", "--compose-dir", "/tmp/c"],
+                None,
+            ),
+        ];
+        for &(argv, ctx) in cases {
+            let err = resolve_status_mode_with(&os(argv), ctx, |_, _| Ok(()), || false)
+                .expect_err("explicit remote + local flags must fail");
+            assert!(
+                matches!(err, Error::InvalidArgument(_)),
+                "unexpected error for {argv:?} (ctx={ctx:?}): {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_preserves_remote_only_and_default_local_resolution() -> Result<()> {
+        // Remote via ambient env/context defaults when no local flags are passed.
+        let mode = resolve_status_mode_with(
+            &[],
+            None,
+            |conn, _| {
+                conn.controller_seeds
+                    .push("https://ambient-ctrl:7443".to_owned());
+                Ok(())
+            },
+            || true,
+        )?;
+        match mode {
+            StatusMode::Remote(conn) => {
+                assert_eq!(conn.controller_seeds, vec!["https://ambient-ctrl:7443"]);
+            }
+            StatusMode::Local(_) => panic!("expected remote mode when ambient controller is set"),
+        }
+
+        // Explicit remote `--controller`.
+        let mode = resolve_status_mode_with(
+            &os(&["--controller", "https://explicit-ctrl:7443"]),
+            None,
+            |_, _| Ok(()),
+            || true,
+        )?;
+        match mode {
+            StatusMode::Remote(conn) => {
+                assert_eq!(conn.controller_seeds, vec!["https://explicit-ctrl:7443"]);
+            }
+            StatusMode::Local(_) => panic!("expected remote mode for explicit --controller"),
+        }
+
+        // Fallback to default local state when no remote target is configured.
+        let mode = resolve_status_mode_with(&[], None, |_, _| Ok(()), || true)?;
+        assert!(matches!(mode, StatusMode::Local(ref args) if args.is_empty()));
+
+        // Helpful error when neither remote nor local state exists.
+        assert!(resolve_status_mode_with(&[], None, |_, _| Ok(()), || false).is_err());
         Ok(())
     }
 }
