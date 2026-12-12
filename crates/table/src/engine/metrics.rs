@@ -65,8 +65,9 @@ impl TableEngine {
     }
 
     pub(super) fn table_metrics_impl(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        let _schema = self.get_table_schema(table_id)?;
+        table_id.validate()?;
         let snap = self.store.snapshot()?;
+        self.point_read_schema(&snap, table_id)?;
         let counters = snap
             .get_with(
                 &keys::meta_key(table_id, b"counters")?,

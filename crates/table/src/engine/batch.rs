@@ -207,36 +207,28 @@ fn resolve_batch_op<'a>(
 impl TableEngine {
     pub(crate) fn batch_get_impl(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         req.validate()?;
-        let mut any_platform = false;
         for entry in &req.tables {
-            if self.get_table_schema(entry.table_id)?.is_platform_managed() {
-                any_platform = true;
-            }
             if entry.consistent_read {
                 self.bridge.read_fence(entry.table_id, None)?;
             }
         }
-        let run = || {
-            let snap = self.store.snapshot()?;
-            let mut tables_out = Vec::with_capacity(req.tables.len());
-            for entry in &req.tables {
-                tables_out.push(self.load_batch_get_table(&snap, entry)?);
-            }
-            Ok(BatchGetResp { tables: tables_out })
-        };
-        if any_platform {
-            model::io::with_class(model::io::Class::Control, run)
-        } else {
-            run()
+        let snap = self.store.snapshot()?;
+        let mut tables = Vec::with_capacity(req.tables.len());
+        for entry in &req.tables {
+            let schema = self.point_read_schema(&snap, entry.table_id)?;
+            tables.push(self.with_table_io_class(&schema, || {
+                self.load_batch_get_table(&snap, entry, &schema)
+            })?);
         }
+        Ok(BatchGetResp { tables })
     }
 
     fn load_batch_get_table(
         &self,
         snap: &Snapshot,
         entry: &BatchGetTableKeys,
+        schema: &TableSchema,
     ) -> Result<BatchGetTableItems> {
-        let schema = self.get_table_schema(entry.table_id)?;
         let proj = entry
             .projection_expr
             .as_deref()

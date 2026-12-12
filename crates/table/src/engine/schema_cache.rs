@@ -263,6 +263,10 @@ impl SchemaCatalog {
         self.ddl_epoch.load(Ordering::Acquire)
     }
 
+    fn read_schema(snap: &volume::Snapshot, table_id: TableId) -> Result<Option<TableSchema>> {
+        snap.get_with(&keys::meta_key(table_id, b"schema")?, decode_table_schema)
+    }
+
     pub(super) fn get_from_snap(
         &self,
         snap: &volume::Snapshot,
@@ -275,10 +279,9 @@ impl SchemaCatalog {
             return Ok(schema);
         }
 
-        let schema_key = keys::meta_key(table_id, b"schema")?;
         #[cfg(test)]
         self.snap_lookups.fetch_add(1, Ordering::AcqRel);
-        let Some(decoded) = snap.get_with(&schema_key, decode_table_schema)? else {
+        let Some(decoded) = Self::read_schema(snap, table_id)? else {
             self.evict_on_not_found(table_id, snap_gen, cached);
             return Err(Error::NotFound);
         };
@@ -418,6 +421,18 @@ impl TableEngine {
             ));
         }
         Ok(())
+    }
+
+    // Replicated DDL can change the overlay without advancing the tree generation
+    // or the follower's local DDL epoch. A cache hit cannot authorize a point read.
+    pub(super) fn point_read_schema(
+        &self,
+        snap: &volume::Snapshot,
+        table_id: TableId,
+    ) -> Result<TableSchema> {
+        let schema = SchemaCatalog::read_schema(snap, table_id)?.ok_or(Error::NotFound)?;
+        self.verify_schema_fence(&schema)?;
+        Ok(schema)
     }
 
     pub(crate) fn get_table_schema_from_snap(

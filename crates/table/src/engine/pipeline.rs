@@ -89,20 +89,23 @@ impl TableEngine {
     pub(crate) fn prepare_get_item(
         &self,
         req: &GetItemReq,
-    ) -> Result<(Arc<TableSchema>, Option<CompiledProjection>)> {
+    ) -> Result<(Snapshot, TableSchema, Option<CompiledProjection>)> {
         req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
-        validate_key_against_schema(&req.key, &schema.key_schema)?;
         if req.consistent_read {
             let pk_ord = req.key.pk.encode_order_key()?;
             self.bridge.read_fence(req.table_id, Some(&pk_ord))?;
         }
+        // A consistency barrier can admit a same-ID replacement. Pin the schema
+        // and the row to the same post-barrier generation.
+        let snap = self.store.snapshot()?;
+        let schema = self.point_read_schema(&snap, req.table_id)?;
+        validate_key_against_schema(&req.key, &schema.key_schema)?;
         let proj = req
             .projection_expr
             .as_deref()
             .map(|p| CompiledProjection::compile(p, &req.expr_attr_names))
             .transpose()?;
-        Ok((schema, proj))
+        Ok((snap, schema, proj))
     }
 
     pub(crate) fn prepare_put_item<'a>(&self, req: &'a PutItemReq) -> Result<PreparedPut<'a>> {
@@ -222,9 +225,8 @@ impl TableEngine {
     }
 
     pub(crate) fn get_item_impl(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        let (schema, proj) = self.prepare_get_item(req)?;
+        let (snap, schema, proj) = self.prepare_get_item(req)?;
         self.with_table_io_class(&schema, || {
-            let snap = self.store.snapshot()?;
             enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
             let item = load_projected_row(
                 &snap,
@@ -700,3 +702,6 @@ mod incarnation_fence_tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod point_read_tests;
