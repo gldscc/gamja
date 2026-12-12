@@ -130,6 +130,9 @@ pub struct TraceEventData {
     /// Optional invocation or request identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation_id: Option<String>,
+    /// Start time of this invocation attempt, paired with invocation_id for history lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<u64>,
     /// Optional event source mapping UUID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub esm_uuid: Option<String>,
@@ -182,6 +185,7 @@ impl TraceEventData {
             region: None,
             function_arn: None,
             invocation_id: None,
+            started_ms: None,
             esm_uuid: None,
             schedule_id: None,
             bucket: None,

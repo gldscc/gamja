@@ -262,11 +262,12 @@ async fn process_delivery<M, C>(
 
     let started_ms = now_ms();
     let started_at = Instant::now();
-    service.publish_async_started(&envelope);
-    match service.execute_async_envelope(&envelope).await {
+    service.publish_async_started(&envelope, started_ms);
+    let result = service.execute_async_envelope(&envelope).await;
+    let duration_ms = started_at.elapsed().as_millis() as u64;
+    match result {
         Ok(exec) if exec.outcome.function_error.is_none() => {
-            let duration_ms = started_at.elapsed().as_millis() as u64;
-            service.publish_async_succeeded(&envelope, duration_ms);
+            service.publish_async_succeeded(&envelope, started_ms, duration_ms);
             service.record_invocation(RecordInvocationInput {
                 namespace: &envelope.namespace,
                 function_name: &envelope.function_name,
@@ -303,7 +304,6 @@ async fn process_delivery<M, C>(
             ack_or_log(queue.as_ref(), &receipt_handle, &envelope.request_id).await;
         }
         Ok(exec) => {
-            let duration_ms = started_at.elapsed().as_millis() as u64;
             let error_kind = exec
                 .outcome
                 .function_error
@@ -333,7 +333,6 @@ async fn process_delivery<M, C>(
             .await;
         }
         Err(err @ FunctionError::ResourceNotFound(_)) => {
-            let duration_ms = started_at.elapsed().as_millis() as u64;
             let failure = DeadLetterFailure {
                 attempts: envelope.attempt + 1,
                 last_error_type: err.code().to_owned(),
@@ -359,7 +358,6 @@ async fn process_delivery<M, C>(
             .await;
         }
         Err(err) => {
-            let duration_ms = started_at.elapsed().as_millis() as u64;
             let response_payload = json!({
                 "errorType": err.code(),
                 "errorMessage": err.public_message(),
@@ -402,12 +400,11 @@ struct TerminalFailure {
 }
 
 fn first_attempt_timestamp(envelope: &AsyncInvocationEnvelope, started_ms: u64) -> u64 {
-    let fallback = if envelope.attempt == 0 {
-        started_ms
-    } else {
-        envelope.enqueued_at_ms
-    };
-    envelope.first_attempt_ms.unwrap_or(fallback)
+    match (envelope.first_attempt_ms, envelope.attempt) {
+        (Some(first), _) => first,
+        (None, 0) => started_ms,
+        (None, _) => envelope.enqueued_at_ms,
+    }
 }
 
 async fn resolve_instance_id<M, C>(
@@ -473,6 +470,7 @@ async fn route_terminal_failure<M, C, F, Fut>(
     };
     service.publish_async_terminal(
         envelope,
+        terminal.started_ms,
         routed,
         terminal.duration_ms,
         attempts,
@@ -517,7 +515,12 @@ async fn handle_failure<M, C>(
         error_type_and_message(&failure.response_payload, failure.function_error);
     let instance_id = resolve_instance_id(service, envelope, failure.target.as_ref()).await;
     if envelope.attempt < effective.maximum_retry_attempts {
-        service.publish_async_retrying(envelope, failure.duration_ms, failure.trace_failure);
+        service.publish_async_retrying(
+            envelope,
+            failure.started_ms,
+            failure.duration_ms,
+            failure.trace_failure,
+        );
         if let Some(instance_id) = instance_id.as_deref() {
             service.record_invocation(RecordInvocationInput {
                 namespace: &envelope.namespace,

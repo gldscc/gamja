@@ -622,9 +622,10 @@ async fn invocation_writer_releases_four_shard_locks_on_shutdown_and_drop() {
     // Graceful shutdown flushes bounded invocation records and releases the store handle.
     api.shutdown_invocation_writer(Duration::from_secs(5)).await;
     assert_eq!(
-        api.list_invocation_records(NS, "restart-fn", 10)
+        api.list_invocations(NS, "restart-fn".into())
             .await
             .unwrap()
+            .invocations
             .len(),
         3
     );
@@ -634,9 +635,10 @@ async fn invocation_writer_releases_four_shard_locks_on_shutdown_and_drop() {
     let tables = ShardedTables::open(dir.path());
     let (api, store) = service(tables.clone(), objects.clone());
     assert_eq!(
-        api.list_invocation_records(NS, "restart-fn", 10)
+        api.list_invocations(NS, "restart-fn".into())
             .await
             .unwrap()
+            .invocations
             .len(),
         3
     );
