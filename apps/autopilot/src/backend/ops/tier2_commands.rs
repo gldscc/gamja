@@ -16,12 +16,7 @@ pub(super) fn dispatch_tier2_action(
     action: &Tier2Action,
     ctx: &CommandContext<'_>,
 ) -> Result<serde_json::Value, String> {
-    if !action.automated_execution_supported() {
-        return Err(format!(
-            "Tier2Action::{} is not supported for automated controller execution",
-            action.name()
-        ));
-    }
+    action.ensure_automated_execution_supported()?;
     match action {
         Tier2Action::DecommissionNode { node_id, reason } => {
             dispatch_command(&DecommissionNodeCommand { node_id, reason }, ctx)
