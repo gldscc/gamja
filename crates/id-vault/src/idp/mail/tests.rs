@@ -1,4 +1,138 @@
-use super::{BufReader, read_smtp_reply};
+use super::{
+    BufReader, EmailTransportMode, PutEmailSettingsReq, load_email_settings, read_smtp_reply,
+    save_email_settings,
+};
+use crate::{crypto::StaticAutoUnseal, tests::open_test_vault};
+use model::{Error, Result};
+use std::sync::Arc;
+
+#[tokio::test]
+async fn smtp_credentials_follow_only_the_same_account_and_transport() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([31; 32]))).await?;
+    let svc = h.svc;
+    svc.bootstrap_auto_unseal()?;
+    let save = |req: &PutEmailSettingsReq| save_email_settings(&svc.store, &svc.keys, "acme", req);
+    let load = || load_email_settings(&svc.store, "acme").map(Option::unwrap);
+    let mut req = PutEmailSettingsReq {
+        mode: EmailTransportMode::SmtpStartTls,
+        from_address: "sender@acme.com".into(),
+        smtp_host: Some("smtp.acme.com".into()),
+        smtp_port: Some(587),
+        smtp_username: Some("alice".into()),
+        smtp_password: Some("synthetic-password".into()),
+        webhook_url: None,
+        webhook_token: None,
+        allow_loopback: false,
+    };
+    assert!(save(&req)?.has_smtp_password);
+    let original = load()?;
+    req.smtp_password = None;
+    req.smtp_host = Some(" SMTP.ACME.COM ".into());
+    req.from_address = "new@acme.com".into();
+    assert!(save(&req)?.has_smtp_password);
+    let before = load()?;
+    assert!(before.smtp_password_sealed_b64 == original.smtp_password_sealed_b64);
+    assert!(!save_email_settings(&svc.store, &svc.keys, "other", &req)?.has_smtp_password);
+
+    for change in [
+        PutEmailSettingsReq {
+            smtp_host: Some("other.acme.com".into()),
+            ..req.clone()
+        },
+        PutEmailSettingsReq {
+            smtp_port: Some(465),
+            ..req.clone()
+        },
+        PutEmailSettingsReq {
+            smtp_username: Some("Alice".into()),
+            ..req.clone()
+        },
+        PutEmailSettingsReq {
+            smtp_username: None,
+            ..req.clone()
+        },
+        PutEmailSettingsReq {
+            mode: EmailTransportMode::SmtpImplicitTls,
+            ..req.clone()
+        },
+        PutEmailSettingsReq {
+            mode: EmailTransportMode::Disabled,
+            ..req.clone()
+        },
+    ] {
+        let err = save(&change).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
+        assert!(!err.to_string().contains("synthetic-password"));
+        assert!(load()? == before);
+    }
+    req.smtp_host = Some("other.acme.com".into());
+    req.smtp_password = Some("replacement".into());
+    assert!(save(&req)?.has_smtp_password);
+    assert!(load()?.smtp_password_sealed_b64 != before.smtp_password_sealed_b64);
+    req.smtp_username = None;
+    req.smtp_password = Some(String::new());
+    assert!(!save(&req)?.has_smtp_password);
+    assert!(load()?.smtp_password_sealed_b64.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn webhook_inheritance_checks_the_full_wire_destination_before_writing() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([32; 32]))).await?;
+    let svc = h.svc;
+    svc.bootstrap_auto_unseal()?;
+    let save = |req: &PutEmailSettingsReq| save_email_settings(&svc.store, &svc.keys, "acme", req);
+    let load = || load_email_settings(&svc.store, "acme").map(Option::unwrap);
+    let mut req = PutEmailSettingsReq {
+        mode: EmailTransportMode::HttpWebhook,
+        from_address: "sender@acme.com".into(),
+        smtp_host: None,
+        smtp_port: None,
+        smtp_username: None,
+        smtp_password: None,
+        webhook_url: Some("https://hooks.acme.com/mail?id=A".into()),
+        webhook_token: Some("synthetic-token".into()),
+        allow_loopback: false,
+    };
+    assert!(save(&req)?.has_webhook_token);
+    let original = load()?;
+    req.webhook_token = None;
+    req.webhook_url = Some("https://HOOKS.acme.com:443/mail?id=A".into());
+    assert!(save(&req)?.has_webhook_token);
+    let before = load()?;
+    assert!(before.webhook_token_sealed_b64 == original.webhook_token_sealed_b64);
+    req.smtp_password = Some("uncommitted-password".into());
+    for url in [
+        "https://other.acme.com/mail?id=A",
+        "https://hooks.acme.com:8443/mail?id=A",
+        "https://hooks.acme.com/Mail?id=A",
+        "https://hooks.acme.com/mail?id=a",
+    ] {
+        req.webhook_url = Some(url.into());
+        let err = save(&req).unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
+        let diagnostic = err.to_string();
+        for private in [
+            "synthetic-token",
+            "uncommitted-password",
+            url,
+            before.webhook_token_sealed_b64.as_deref().unwrap(),
+        ] {
+            assert!(!diagnostic.contains(private));
+        }
+        assert!(load()? == before);
+    }
+    req.smtp_password = None;
+    req.webhook_token = Some("replacement".into());
+    assert!(save(&req)?.has_webhook_token);
+    assert!(load()?.webhook_token_sealed_b64 != before.webhook_token_sealed_b64);
+    req.webhook_url = None;
+    req.mode = EmailTransportMode::Disabled;
+    req.webhook_token = Some(String::new());
+    assert!(!save(&req)?.has_webhook_token);
+    assert!(load()?.webhook_token_sealed_b64.is_none());
+    Ok(())
+}
 
 #[tokio::test]
 async fn code_only_terminates_without_consuming_the_next_reply() {
