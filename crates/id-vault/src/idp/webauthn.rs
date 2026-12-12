@@ -1,10 +1,7 @@
 //! Server-issued single-use WebAuthn challenges and RP ID / origin derivation.
 
 use crate::{idp::oauth::OidcIdp, tables::set_ttl};
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::ConditionExpr;
 use model::{Error, Result, time::now_secs};
 use serde::{Deserialize, Serialize};
@@ -61,21 +58,6 @@ pub fn derive_rp_id_and_origin(issuer: &str) -> Result<(String, String)> {
     let rp_id = host.to_ascii_lowercase();
     let origin = format!("{scheme}://{authority}");
     Ok((rp_id, origin))
-}
-
-/// Extract the `challenge` field from a base64url/base64-encoded `clientDataJSON` payload.
-pub fn extract_client_data_challenge(client_data_json_b64: &str) -> Result<String> {
-    let raw = URL_SAFE_NO_PAD
-        .decode(client_data_json_b64.trim())
-        .or_else(|_| STANDARD.decode(client_data_json_b64.trim()))
-        .map_err(|_| Error::InvalidArgument("invalid clientDataJSON base64".into()))?;
-    let v: serde_json::Value = serde_json::from_slice(&raw)
-        .map_err(|_| Error::InvalidArgument("invalid clientDataJSON".into()))?;
-    v.get("challenge")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or(Error::Unauthorized)
 }
 
 impl OidcIdp {
