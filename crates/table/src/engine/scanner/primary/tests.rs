@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    engine::{TableEngine, WriteContext, WriteOpKind, codec::mark_row_expired},
+    engine::{
+        TableEngine, WriteContext, WriteOpKind,
+        codec::{mark_row_expired, stored_row_logical_bytes},
+    },
     test_support::{put, scan_req, simple_schema, temp_engine},
 };
 use bytes::Bytes;
@@ -44,7 +47,7 @@ pub(super) fn record_decode(raw: &[u8]) {
 }
 
 struct Reads<'a> {
-    inner: &'a dyn SlabPort,
+    inner: Option<&'a dyn SlabPort>,
     fetches: AtomicUsize,
     bytes: AtomicUsize,
 }
@@ -52,13 +55,13 @@ struct Reads<'a> {
 impl SlabPort for Reads<'_> {
     fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
         self.fetches.fetch_add(1, Ordering::Relaxed);
-        let data = self.inner.get(ptr)?;
+        let data = self.inner.ok_or(Error::NotFound)?.get(ptr)?;
         self.bytes.fetch_add(data.len(), Ordering::Relaxed);
         Ok(data)
     }
     fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
         self.fetches.fetch_add(ptrs.len(), Ordering::Relaxed);
-        let data = self.inner.get_batch(ptrs)?;
+        let data = self.inner.ok_or(Error::NotFound)?.get_batch(ptrs)?;
         self.bytes
             .fetch_add(data.iter().map(Bytes::len).sum(), Ordering::Relaxed);
         Ok(data)
@@ -126,7 +129,7 @@ fn insert(engine: &TableEngine, sort: Value, size: usize) -> Result<()> {
 }
 
 #[test]
-fn reverse_seek_cost_is_independent_of_payload_count() -> Result<()> {
+fn reverse_seek_checks_only_the_requested_page() -> Result<()> {
     let (_dir, store, engine) = temp_engine("reverse-seek")?;
     create(&engine, AttributeType::Binary)?;
     let mut inserted = 0;
@@ -149,23 +152,25 @@ fn reverse_seek_cost_is_independent_of_payload_count() -> Result<()> {
         let kv_bytes: usize = page.entries.iter().map(|(k, v)| k.len() + v.len()).sum();
         assert!(kv_bytes > 0);
         let slab = Reads {
-            inner: engine.slab_port().as_ref(),
+            inner: Some(engine.slab_port().as_ref()),
             fetches: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
         };
         DECODED.take();
         let got = execute_primary_query(&snap, &slab, &req, &prepared)?;
-        assert_eq!(DECODED.take(), Decodes::default());
-        assert_eq!(slab.fetches.load(Ordering::Relaxed), 0);
-        assert_eq!(slab.bytes.load(Ordering::Relaxed), 0);
+        let projected = DECODED.take();
+        assert_eq!(slab.fetches.swap(0, Ordering::Relaxed), 1);
+        let projected_bytes = slab.bytes.swap(0, Ordering::Relaxed);
+        assert!(projected_bytes > 8192);
         req.projection_expr = None;
         let mut full = execute_primary_query(&snap, &slab, &req, &engine.prepare_query(&req)?)?;
         let decoded = DECODED.take();
         assert_eq!((decoded.total, decoded.inline), (2, 1));
         assert_eq!(slab.fetches.load(Ordering::Relaxed), 1);
-        assert!(decoded.bytes > 8192);
+        assert_eq!(decoded, projected);
+        assert_eq!(slab.bytes.load(Ordering::Relaxed), projected_bytes);
         println!(
-            "rows={count} snapshot_kv_bytes={kv_bytes} projected_decodes=0 projected_slab_bytes=0 full={decoded:?} slab_fetches=1 slab_bytes={}",
+            "rows={count} snapshot_kv_bytes={kv_bytes} projected={projected:?} projected_slab_bytes={projected_bytes} full={decoded:?} slab_fetches=1 slab_bytes={}",
             slab.bytes.load(Ordering::Relaxed)
         );
         for item in &mut full.items {
@@ -221,12 +226,7 @@ fn pages_match_full_rows_across_expiration_and_filters() -> Result<()> {
                 DECODED.take();
                 let projected = engine.query(&req)?;
                 assert_eq!(projected, full);
-                let expected = if matches!(projection, "#s, cargo" | "#s.child") {
-                    full.scanned_count
-                } else {
-                    0
-                };
-                assert_eq!(DECODED.take().total, expected);
+                assert_eq!(DECODED.take().total, full.scanned_count);
                 total += projected.scanned_count;
                 assert!(total <= 5);
                 req.exclusive_start_key = projected.last_evaluated_key;
@@ -250,7 +250,10 @@ fn pages_match_full_rows_across_expiration_and_filters() -> Result<()> {
     assert_eq!(DECODED.take().inline, 2);
 
     let mut scan = scan_req(ID, 2);
+    DECODED.take();
     let mut full = engine.scan(&scan)?;
+    let checked = DECODED.take();
+    assert_eq!(checked.inline, 2);
     for item in &mut full.items {
         item.retain(|name, _| name == SORT);
     }
@@ -258,7 +261,7 @@ fn pages_match_full_rows_across_expiration_and_filters() -> Result<()> {
     scan.projection_expr = req.projection_expr;
     DECODED.take();
     assert_eq!(engine.scan(&scan)?, full);
-    assert_eq!(DECODED.take(), Decodes::default());
+    assert_eq!(DECODED.take(), checked);
     Ok(())
 }
 
@@ -277,39 +280,101 @@ fn only_requested_keys_must_have_lossless_encodings() -> Result<()> {
         engine.query(&req)?.items[0][PART],
         Value::S("estuary".into())
     );
-    assert_eq!(DECODED.take().total, 0);
+    assert_eq!(DECODED.take().total, 1);
     req.projection_expr = Some("#p, #p".into());
     assert!(engine.query(&req).is_err());
     Ok(())
 }
 
-#[test]
-fn invalid_envelopes_are_rejected_before_projection() -> Result<()> {
-    let schema = simple_schema(ID, "fog", "zone", false);
-    let compiled = CompiledProjection::compile("zone", &Default::default())?;
-    let plan = KeyProjection::plan(&schema.key_schema, &compiled).unwrap();
-    let key = TableKey {
-        pk: KeyScalar::String("north".into()),
-        sk: None,
-    };
-    let mut invalid_magic = crate::engine::codec::encode_item_bytes(&Item::new())?;
-    invalid_magic[0] ^= 1;
-    invalid_magic.insert(0, 0);
-    let mut oversized = vec![crate::engine::codec::ROW_TAG_SLAB];
-    ExtentPtr::zero((frame_cap_for_item_limit(schema.max_item_bytes()) + 1) as u32)
-        .encode_into(&mut oversized)?;
-    for raw in [
-        &[][..],
-        &[255],
-        &[crate::engine::codec::ROW_TAG_SLAB],
-        &invalid_magic,
-        &oversized,
-    ] {
-        assert!(matches!(
-            plan.materialize(&schema.key_schema, &key, raw, schema.max_item_bytes()),
-            Err(Error::Corruption(_))
-        ));
+fn assert_checked_error(
+    snap: &Snapshot,
+    engine: &TableEngine,
+    slab: &dyn SlabPort,
+    raw: &[u8],
+) -> Result<()> {
+    let req = request();
+    let prepared = engine.prepare_query(&req)?;
+    let checked =
+        decode_row_from_snapshot_with_limit(snap, slab, raw, prepared.schema.max_item_bytes())
+            .unwrap_err();
+    for projection_expr in [req.projection_expr.clone(), None] {
+        let query = QueryReq {
+            projection_expr,
+            ..req.clone()
+        };
+        let error =
+            execute_primary_query(snap, slab, &query, &engine.prepare_query(&query)?).unwrap_err();
+        assert_eq!(format!("{error:?}"), format!("{checked:?}"));
     }
+    Ok(())
+}
+
+fn row_key() -> Result<Vec<u8>> {
+    keys::row_key(
+        ID,
+        &TableKey {
+            pk: KeyScalar::String("estuary".into()),
+            sk: Some(KeyScalar::String("wave".into())),
+        },
+    )
+}
+
+#[test]
+fn truncated_inline_item_and_invalid_envelopes_preserve_checked_errors() -> Result<()> {
+    use contracts::table::codec::TABLE_WIRE_MAGIC;
+    let (_dir, store, engine) = temp_engine("truncated-inline")?;
+    create(&engine, AttributeType::String)?;
+    insert(&engine, Value::S("wave".into()), 20)?;
+    let row = row_key()?;
+    let mut truncated = store.snapshot()?.get(&row)?.unwrap().to_vec();
+    assert!(truncated[1..].starts_with(TABLE_WIRE_MAGIC));
+    truncated.truncate(1 + TABLE_WIRE_MAGIC.len() + 1);
+    let mut invalid_magic = truncated.clone();
+    invalid_magic[1] ^= 1;
+    let cap = contracts::table::codec::frame_cap_for_item_limit(
+        engine.prepare_query(&request())?.schema.max_item_bytes(),
+    );
+    let mut oversized = vec![crate::engine::codec::ROW_TAG_SLAB];
+    ExtentPtr::zero((cap + 1) as u32).encode_into(&mut oversized)?;
+    let mut scan = scan_req(ID, 2);
+    scan.expr_attr_names = request().expr_attr_names;
+    scan.projection_expr = request().projection_expr;
+    for raw in [
+        truncated,
+        invalid_magic,
+        oversized,
+        vec![crate::engine::codec::ROW_TAG_SLAB],
+        vec![255],
+        vec![],
+    ] {
+        let ctx = WriteContext {
+            table_id: ID,
+            kind: WriteOpKind::TtlReap,
+        };
+        engine.bridge.before_write(&ctx)?;
+        engine.execute_write_tx(ID, &ctx, |tx| tx.put(&row, &raw))?;
+        engine.bridge.after_commit(&ctx, store.generation()?)?;
+        let snap = store.snapshot()?;
+        assert_checked_error(&snap, &engine, engine.slab_port().as_ref(), &raw)?;
+        assert!(matches!(engine.scan(&scan), Err(Error::Corruption(_))));
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_extent_preserves_checked_error() -> Result<()> {
+    let (_dir, store, engine) = temp_engine("missing-extent")?;
+    create(&engine, AttributeType::String)?;
+    insert(&engine, Value::S("wave".into()), 8192)?;
+    let snap = store.snapshot()?;
+    let raw = snap.get(&row_key()?)?.unwrap();
+    let slab = Reads {
+        inner: None,
+        fetches: AtomicUsize::new(0),
+        bytes: AtomicUsize::new(0),
+    };
+    assert_checked_error(&snap, &engine, &slab, &raw)?;
+    assert_eq!(slab.fetches.load(Ordering::Relaxed), 3);
     Ok(())
 }
 
@@ -340,6 +405,6 @@ fn numeric_partition_does_not_prevent_sort_projection() -> Result<()> {
         engine.query(&req)?.items,
         vec![Item::from([(SORT.into(), sort)])]
     );
-    assert_eq!(DECODED.take(), Decodes::default());
+    assert_eq!(DECODED.take().inline, 1);
     Ok(())
 }
