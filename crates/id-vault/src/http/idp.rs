@@ -169,7 +169,7 @@ pub async fn handle_idp_route(
         }),
         (Method::POST, "/v1/idp/clients") => Some(match parse_json(body) {
             Ok(v) => {
-                let client_val = v.get("client").cloned().unwrap_or_else(|| v.clone());
+                let (client_val, secret) = split_client(v);
                 let tenant = client_val.get("tenant").and_then(Value::as_str);
                 if let Err(e) = require_operator_or_tenant_iam(
                     svc,
@@ -188,7 +188,7 @@ pub async fn handle_idp_route(
                 {
                     return Some(json_error_response(&e));
                 }
-                match handle_upsert_client(svc, &v, remote).await {
+                match handle_upsert_client(svc, client_val, secret, remote).await {
                     Ok(c) => json_resp(StatusCode::OK, &c),
                     Err(e) => json_error_response(&e),
                 }
@@ -357,7 +357,7 @@ pub async fn handle_idp_route(
             Some(idp_oauth::handle_webauthn_challenge(svc, body))
         }
         (Method::POST, "/oauth2/authorize") => Some(match parse_json(body) {
-            Ok(v) => match idp_oauth::handle_oauth_authorize(svc, &v, remote).await {
+            Ok(v) => match idp_oauth::handle_oauth_authorize(svc, v, remote).await {
                 Ok(code) => json_resp(StatusCode::OK, &json!({ "code": code })),
                 Err(e) => json_error_response(&e),
             },
@@ -482,17 +482,34 @@ fn default_true() -> bool {
     true
 }
 
+fn split_client(mut body: Value) -> (Value, Option<String>) {
+    let Some(fields) = body.as_object_mut() else {
+        return (body, None);
+    };
+    // Only the outer secret is used, even when the client is wrapped.
+    let secret = match fields.remove("client_secret") {
+        Some(Value::String(raw)) => Some(raw),
+        _ => None,
+    };
+    let mut client = fields.remove("client").unwrap_or(body);
+    if let Some(fields) = client.as_object_mut() {
+        fields.remove("client_secret");
+    }
+    (client, secret)
+}
+
+fn decode_client(client: Value) -> Result<CreateOAuthClientInput> {
+    serde_json::from_value(client)
+        .map_err(|_| Error::InvalidArgument("invalid OAuthClientRecord".into()))
+}
+
 async fn handle_upsert_client(
     svc: &IdVaultService,
-    v: &Value,
+    client_val: Value,
+    secret: Option<String>,
     remote: FrontDoorTransport,
 ) -> Result<Value> {
-    let mut client_val = v.get("client").cloned().unwrap_or_else(|| v.clone());
-    if let Some(obj) = client_val.as_object_mut() {
-        obj.remove("client_secret");
-    }
-    let input: CreateOAuthClientInput = serde_json::from_value(client_val)
-        .map_err(|_| Error::InvalidArgument("invalid OAuthClientRecord".into()))?;
+    let input = decode_client(client_val)?;
     let client = OAuthClientRecord {
         tenant: input.tenant,
         client_id: input.client_id,
@@ -506,12 +523,12 @@ async fn handle_upsert_client(
         enabled: input.enabled,
         created_at_ms: input.created_at_ms,
     };
-    let secret_hash = match v.get("client_secret").and_then(Value::as_str) {
+    let secret_hash = match secret {
         Some(raw) => {
             let key = format!("client-secret:{}:{}", client.tenant, client.client_id);
             Some(
                 svc.password_guard
-                    .hash_password(&key, remote.source_ip, raw.to_owned())
+                    .hash_password(&key, remote.source_ip, raw)
                     .await?,
             )
         }
@@ -568,3 +585,6 @@ fn parse_string_map(v: Option<&Value>) -> BTreeMap<String, String> {
     }
     out
 }
+
+#[cfg(test)]
+mod decode_tests;
