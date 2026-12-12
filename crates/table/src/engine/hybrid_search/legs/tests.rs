@@ -8,7 +8,7 @@ use crate::{
         HybridSearchScratch,
         fusion::{FilterConstraint, FilterStage},
     },
-    test_support::{put, simple_schema, temp_engine},
+    test_support::{del, put, simple_schema, temp_engine, tkey},
 };
 use contracts::table::{
     AttributeValue, SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId,
@@ -25,7 +25,7 @@ use vector::{
 };
 
 #[test]
-fn grouped_candidate_matching_and_sparse_branch_bm25_parity() -> Result<()> {
+fn grouped_candidate_matching() {
     let lists: HashMap<PostingListId, Vec<VectorRecordId>> = HashMap::from([
         (1, vec![109, 102, 105, 100, 107, 102, 101, 108, 103, 104]),
         (2, vec![204, 201, 203, 202, 200]),
@@ -68,69 +68,128 @@ fn grouped_candidate_matching_and_sparse_branch_bm25_parity() -> Result<()> {
         start = end;
     }
     assert_eq!((&act_t, &act_d), (&exp_t, &exp_d));
+}
+
+#[test]
+fn sparse_scores_and_length_scans_follow_snapshot_versions() -> Result<()> {
+    for metric in [
+        SparseMetric::DotProduct,
+        SparseMetric::Bm25 {
+            k1_millis: 1200,
+            b_millis: 750,
+        },
+    ] {
+        check_sparse_versions(metric)?;
+    }
+    Ok(())
+}
+
+fn check_sparse_versions(metric: SparseMetric) -> Result<()> {
+    use crate::engine::hybrid::cache::SPARSE_LENGTH_SCANS;
 
     let (_dir, store, engine) = temp_engine("sparse-doclen.img")?;
     let tid = TableId(31);
     let spec = SparseIndexSpec {
-        name: "bm25_body".into(),
+        name: "body_terms".into(),
         attribute: "body".into(),
-        metric: SparseMetric::Bm25 {
-            k1_millis: 1200,
-            b_millis: 750,
-        },
+        metric,
         tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
     };
-    let mut schema = simple_schema(tid, "bm25_parity", "pk", false);
+    let mut schema = simple_schema(tid, "sparse_parity", "pk", false);
     schema.sparse_indexes.push(spec.clone());
     engine.create_table(&schema)?;
-    let docs = [
-        ("d0", "rust storage engine"),
-        ("d1", "rust engine fast storage durable raft"),
-        ("d2", "storage engine consensus"),
-    ];
-    let mut wand = BlockMaxWandIndex::new(Bm25Params::from_millis(1200, 750)?)?;
-    for (i, (pk, body)) in docs.iter().enumerate() {
-        put(
-            &engine,
-            tid,
-            BTreeMap::from([
-                ("pk".into(), AttributeValue::S((*pk).into())),
-                ("body".into(), AttributeValue::S((*body).into())),
-            ]),
-        )?;
-        let (tf, total) = tokenize_for_bm25(body);
-        wand.upsert_bm25_doc((i + 1) as u64, &tf, total.max(1))?;
-    }
-    let snap = store.snapshot()?;
-    let got = run_sparse_leg(
-        &LegExecCtx {
+    let mut docs = BTreeMap::new();
+    for (id, body) in [
+        (1, Some("rust storage engine")),
+        (2, Some("rust engine fast storage durable raft")),
+        (3, Some("storage engine consensus")),
+        (1, Some("rust rust rust")),
+        (2, None),
+        (1, None),
+        (3, None),
+    ] {
+        let pk = format!("d{id}");
+        if let Some(body) = body {
+            put(
+                &engine,
+                tid,
+                BTreeMap::from([
+                    ("pk".into(), AttributeValue::S(pk)),
+                    ("body".into(), AttributeValue::S(body.into())),
+                ]),
+            )?;
+            docs.insert(id, body);
+        } else {
+            del(&engine, tid, tkey(&pk, None))?;
+            docs.remove(&id);
+        }
+        let mut wand = BlockMaxWandIndex::new(Bm25Params::from_millis(1200, 750)?)?;
+        for (&doc, text) in &docs {
+            let (tf, total) = tokenize_for_bm25(text);
+            wand.upsert_bm25_doc(doc, &tf, total.max(1))?;
+        }
+        let snap = store.snapshot()?;
+        let ctx = LegExecCtx {
             engine: &engine,
             snap: &snap,
             table_id: tid,
-        },
-        SparseLegInput {
-            spec: &spec,
-            text_query: Some("rust storage"),
-            sparse_vector: None,
-            top_k: 10,
-        },
-        &FilterStage::Unfiltered,
-        &mut HybridSearchScratch::new(),
-    )?;
-    let exp = wand.search_bm25_with_table_and_scratch(
-        &tokenize_unicode_cjk("rust storage"),
-        &wand.doc_len_table(),
-        10,
-        |_| true,
-        &mut WandSearchScratch::new(),
-    )?;
-    assert!(
-        got.len() == exp.len()
-            && got
-                .iter()
-                .zip(&exp)
-                .all(|((bi, bs), (ei, es))| bi == ei && (bs - es).abs() < 1e-5)
-    );
+        };
+        let before = SPARSE_LENGTH_SCANS.get();
+        // Invalid weights must fail before a cold or invalidated index is opened.
+        let invalid = run_sparse_leg(
+            &ctx,
+            SparseLegInput {
+                spec: &spec,
+                text_query: None,
+                sparse_vector: Some(&[(1, f32::NAN)]),
+                top_k: 10,
+            },
+            &FilterStage::Unfiltered,
+            &mut HybridSearchScratch::new(),
+        );
+        assert!(matches!(invalid, Err(model::Error::InvalidArgument(_))));
+        assert_eq!(SPARSE_LENGTH_SCANS.get(), before);
+        for query in ["rust", "rust storage", "missing"] {
+            let got = run_sparse_leg(
+                &ctx,
+                SparseLegInput {
+                    spec: &spec,
+                    text_query: Some(query),
+                    sparse_vector: None,
+                    top_k: 10,
+                },
+                &FilterStage::Unfiltered,
+                &mut HybridSearchScratch::new(),
+            )?;
+            let terms = tokenize_unicode_cjk(query);
+            let exp = match metric {
+                SparseMetric::Bm25 { .. } => wand.search_bm25_with_table_and_scratch(
+                    &terms,
+                    &wand.doc_len_table(),
+                    10,
+                    |_| true,
+                    &mut WandSearchScratch::new(),
+                )?,
+                SparseMetric::DotProduct => {
+                    let weights: Vec<_> =
+                        terms.iter().map(|&(term, tf)| (term, tf as f32)).collect();
+                    wand.search_sparse_dot(&weights, 10, |_| true)?
+                }
+            };
+            assert_eq!(got.len(), exp.len(), "{metric:?} {query}");
+            for ((actual_id, score), (expected_id, expected)) in got.iter().zip(exp) {
+                assert_eq!(*actual_id, expected_id);
+                assert!(
+                    (score - expected).abs() < 1e-5,
+                    "{metric:?} {query} {score} != {expected}"
+                );
+            }
+        }
+        assert_eq!(
+            SPARSE_LENGTH_SCANS.get() - before,
+            usize::from(matches!(metric, SparseMetric::Bm25 { .. }))
+        );
+    }
     Ok(())
 }
 
