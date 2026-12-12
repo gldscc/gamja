@@ -31,7 +31,12 @@ fn page(
         if pk == "c" {
             item.insert("blob".into(), AttributeValue::B(vec![3; 24 * 1024]));
         }
-        append_split_snapshot_row(&mut bytes, &tkey(pk, Some(sk)), &item)?;
+        append_split_snapshot_row(
+            &mut bytes,
+            &tkey(pk, Some(sk)),
+            &item,
+            schema.max_item_bytes(),
+        )?;
     }
     bytes[flag] = u8::from(last);
     bytes[count..count + 4].copy_from_slice(&(rows.len() as u32).to_be_bytes());
@@ -51,7 +56,12 @@ fn rejects_invalid_windows_before_approval_and_replays_after_promotion() -> Resu
     mismatch[count..count + 4].copy_from_slice(&65_u32.to_be_bytes());
     for sk in 0..65 {
         let item = make_item("b", sk.min(63), 1, "test", "split", None, None);
-        append_split_snapshot_row(&mut mismatch, &tkey("b", Some(sk)), &item)?;
+        append_split_snapshot_row(
+            &mut mismatch,
+            &tkey("b", Some(sk)),
+            &item,
+            schema.max_item_bytes(),
+        )?;
     }
     let invalid = [
         mismatch,
