@@ -33,6 +33,9 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+gamja-console = { path = "../console", default-features = false, features = ["user"] }
+ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 async-trait.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "rdb", "sqs", "table", "control"] }
 dashboard = { path = "../../crates/dashboard" }

@@ -15,7 +15,7 @@ use dashboard::{
     },
     rdb::{
         HttpRdsDataApiClient, HttpRdsDataApiConfig, RdbBrowser, RdbSigningCredential,
-        RdbSqlRunnerResult, RdbTarget, UNSUPPORTED_AUTH_MESSAGE,
+        RdbSqlRunnerResult, RdbTarget,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -96,12 +96,9 @@ fn default_page_limit() -> u32 {
     50
 }
 
-/// Resolve the caller's SigV4 signing credential for `gw-rdb` Data API calls.
-///
-/// Cookie sessions currently hold no SigV4 signing credential (`signing_credential = None`).
-/// Return a typed, user-visible error before issuing any Data API call so replacing this branch
-/// with `UserStsScope::RdsData` minting stays a single-point change.
-pub(crate) fn resolve_rdb_signing_credential(
+/// Mint once per browser so all calls, including rollback, share a principal.
+pub(crate) async fn resolve_rdb_signing_credential(
+    authority: &auth::Authority,
     auth: &UserHttpAuth,
 ) -> Result<RdbSigningCredential, DataSourceError> {
     match (
@@ -113,9 +110,33 @@ pub(crate) fn resolve_rdb_signing_credential(
             cred.secret_key.expose_secret(),
             cred.session_token.clone(),
         )),
-        _ => Err(DataSourceError::UnsupportedAuthMethod {
-            message: UNSUPPORTED_AUTH_MESSAGE.to_owned(),
-        }),
+        _ => {
+            let issued = authority
+                .issue_user_sts(auth::sts::IssueUserStsRequest {
+                    cookie: &auth.cookie,
+                    csrf: &auth.csrf_token,
+                    duration_seconds: 900,
+                    scope: auth::sts::UserStsScope::RdsData,
+                    role_session_name: None,
+                })
+                .await
+                .map_err(|err| match err {
+                    model::Error::Unauthorized => DataSourceError::AccessDenied {
+                        message: "Unable to issue RDB credentials for this session".into(),
+                        request_id: None,
+                    },
+                    _ => DataSourceError::Backend {
+                        message: "RDB credential issuance failed".into(),
+                        request_id: None,
+                    },
+                })?
+                .credentials;
+            Ok(RdbSigningCredential::new(
+                issued.access_key_id,
+                issued.secret_access_key.expose_secret(),
+                Some(issued.session_token),
+            ))
+        }
     }
 }
 
@@ -156,7 +177,7 @@ impl UserOpsService {
         }
     }
 
-    fn build_rdb_browser(
+    async fn build_rdb_browser(
         &self,
         auth: &UserHttpAuth,
         resource_arn: String,
@@ -164,7 +185,6 @@ impl UserOpsService {
         database: Option<String>,
         schema: Option<String>,
     ) -> Result<RdbBrowser, DataSourceError> {
-        let creds = resolve_rdb_signing_credential(auth)?;
         let endpoint = self
             .endpoints
             .rdb
@@ -178,6 +198,7 @@ impl UserOpsService {
                 "resource_arn and secret_arn are required".into(),
             ));
         }
+        let creds = resolve_rdb_signing_credential(&self.authority, auth).await?;
         let mut cfg = HttpRdsDataApiConfig::new(endpoint, &self.rdb_region);
         cfg.allow_insecure_http = self.rdb_allow_insecure_http;
         let client = HttpRdsDataApiClient::new(cfg, creds)?;
@@ -207,6 +228,7 @@ impl UserOpsService {
                 req.database,
                 req.schema,
             )
+            .await
             .map_err(map_data_source_error)?;
         browser
             .list_containers()
@@ -228,6 +250,7 @@ impl UserOpsService {
                 Some(db.clone()),
                 None,
             )
+            .await
             .map_err(map_data_source_error)?;
         browser
             .list_collections(&db)
@@ -252,6 +275,7 @@ impl UserOpsService {
                 Some(req.database.clone()),
                 Some(schema_name.clone()),
             )
+            .await
             .map_err(map_data_source_error)?;
         let collection = Collection {
             id: format!("{schema_name}.{}", req.table),
@@ -283,6 +307,7 @@ impl UserOpsService {
                 Some(req.database.clone()),
                 Some(schema_name.clone()),
             )
+            .await
             .map_err(map_data_source_error)?;
         let page_req = PageRequest {
             collection: Collection {
@@ -315,6 +340,7 @@ impl UserOpsService {
                 Some(req.database.clone()),
                 Some(schema_name.clone()),
             )
+            .await
             .map_err(map_data_source_error)?;
         let collection = Collection {
             id: format!("{schema_name}.{}", req.table),
@@ -342,6 +368,7 @@ impl UserOpsService {
                 req.database.clone(),
                 req.schema.clone(),
             )
+            .await
             .map_err(map_data_source_error)?;
         browser
             .run_sql_readonly(req.database.as_deref(), req.schema.as_deref(), &req.sql)

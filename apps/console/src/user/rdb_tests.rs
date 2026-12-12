@@ -20,10 +20,7 @@ use contracts::{
     SecretString,
     headers::{AMZN_REQUEST_ID, RDB_RESULT_MAX_BYTES, RDB_RESULT_MAX_ROWS, RDB_RESULT_TRUNCATED},
 };
-use dashboard::{
-    data_source::MAX_PAGE_LIMIT,
-    rdb::{NO_PRIMARY_KEY_NOTICE, UNSUPPORTED_AUTH_MESSAGE},
-};
+use dashboard::{data_source::MAX_PAGE_LIMIT, rdb::NO_PRIMARY_KEY_NOTICE};
 use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, service::service_fn};
@@ -550,17 +547,25 @@ async fn rdb_browser_e2e_bearer_path_and_cookie_error() {
     let data_api_addr = spawn_mock_data_api(Arc::clone(&state)).await;
     let endpoint = format!("http://{data_api_addr}");
 
-    // Verify cookie session fails with typed error BEFORE any Data API call.
+    let authority = auth::Authority::new(
+        crate::shared::tests::test_tables(),
+        auth::Config::new("https://console.example.test").unwrap(),
+    )
+    .await
+    .unwrap();
+    // Verify an invalid cookie session fails with typed error BEFORE any Data API call.
     let before_cookie = state.request_count.load(Ordering::SeqCst);
-    let cookie_err = resolve_rdb_signing_credential(&cookie_auth()).unwrap_err();
-    assert_eq!(cookie_err.code(), "UnsupportedAuthMethod");
-    assert_eq!(cookie_err.to_string(), UNSUPPORTED_AUTH_MESSAGE);
+    let cookie_err = resolve_rdb_signing_credential(&authority, &cookie_auth())
+        .await
+        .unwrap_err();
+    assert_eq!(cookie_err.code(), "AccessDenied");
+
     let mapped = map_data_source_error(cookie_err);
     match mapped {
         crate::user_ops::UserApiError::Json { status, body, .. } => {
             assert_eq!(status, 403);
-            assert_eq!(body["error"], UNSUPPORTED_AUTH_MESSAGE);
-            assert_eq!(body["code"], "UnsupportedAuthMethod");
+
+            assert_eq!(body["code"], "AccessDenied");
         }
         other => panic!("expected Json error, got {other:?}"),
     }
@@ -579,7 +584,9 @@ async fn rdb_browser_e2e_bearer_path_and_cookie_error() {
         "secret-allowed",
         Some("tok-allowed"),
     );
-    let allowed_creds = resolve_rdb_signing_credential(&allowed_auth).unwrap();
+    let allowed_creds = resolve_rdb_signing_credential(&authority, &allowed_auth)
+        .await
+        .unwrap();
     let mut cfg = dashboard::rdb::HttpRdsDataApiConfig::new(&endpoint, "us-east-1");
     cfg.allow_insecure_http = true;
     let client =
@@ -714,11 +721,11 @@ async fn rdb_browser_e2e_bearer_path_and_cookie_error() {
     assert_eq!(page_err.code(), "PagingUnavailable");
 
     // AC3a: User without rds-data:ExecuteStatement sees access denied with Request ID.
-    let no_exec_creds = resolve_rdb_signing_credential(&bearer_auth(
-        "ASIANOEXEC0000000002",
-        "secret-noexec",
-        Some("tok-noexec"),
-    ))
+    let no_exec_creds = resolve_rdb_signing_credential(
+        &authority,
+        &bearer_auth("ASIANOEXEC0000000002", "secret-noexec", Some("tok-noexec")),
+    )
+    .await
     .unwrap();
     let no_exec_browser = dashboard::rdb::RdbBrowser::new(
         Arc::new(dashboard::rdb::HttpRdsDataApiClient::new(cfg.clone(), no_exec_creds).unwrap()),
@@ -739,11 +746,15 @@ async fn rdb_browser_e2e_bearer_path_and_cookie_error() {
     );
 
     // AC3b: User without secretsmanager:GetSecretValue sees access denied with Request ID.
-    let no_secret_creds = resolve_rdb_signing_credential(&bearer_auth(
-        "ASIANOSECRET00000003",
-        "secret-nosecret",
-        Some("tok-nosecret"),
-    ))
+    let no_secret_creds = resolve_rdb_signing_credential(
+        &authority,
+        &bearer_auth(
+            "ASIANOSECRET00000003",
+            "secret-nosecret",
+            Some("tok-nosecret"),
+        ),
+    )
+    .await
     .unwrap();
     let no_secret_browser = dashboard::rdb::RdbBrowser::new(
         Arc::new(dashboard::rdb::HttpRdsDataApiClient::new(cfg, no_secret_creds).unwrap()),
