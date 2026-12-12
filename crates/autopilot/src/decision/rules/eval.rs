@@ -101,8 +101,13 @@ impl RuleCondition {
     pub fn matches(&self, features: &ClusterFeatureVector) -> bool {
         match self {
             Self::KindContains { value } => {
-                let needle = value.trim().to_ascii_lowercase();
-                !needle.is_empty() && features.kind.contains(&needle)
+                let needle = value.trim().as_bytes();
+                !needle.is_empty()
+                    && features
+                        .kind
+                        .as_bytes()
+                        .windows(needle.len())
+                        .any(|window| window.eq_ignore_ascii_case(needle))
             }
             Self::MinSeverity { severity } => features.severity >= *severity,
             Self::MetricThreshold { metric, cmp, value } => {
@@ -317,5 +322,46 @@ fn fallback_non_empty<'a>(val: &'a str, fallback: &'a str) -> &'a str {
         fallback
     } else {
         trimmed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_contains_reuses_trimmed_ascii_case_insensitive_term() {
+        let condition = RuleCondition::KindContains {
+            value: "\u{2003}DiSk FuLL\t".into(),
+        };
+        for (kind, expected) in [
+            ("disk full", true),
+            ("node.disk full.alert", true),
+            ("disk  full", false),
+            ("disk", false),
+            ("", false),
+            ("alert.disk full", true),
+        ] {
+            let features = ClusterFeatureVector {
+                kind: kind.into(),
+                ..Default::default()
+            };
+            assert_eq!(condition.matches(&features), expected, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn kind_contains_rejects_blank_terms_and_only_folds_ascii() {
+        let features = ClusterFeatureVector {
+            kind: "café.disk".into(),
+            ..Default::default()
+        };
+        for (value, expected) in [("", false), (" \t\n", false), ("é.D", true), ("É.D", false)] {
+            let condition = RuleCondition::KindContains {
+                value: value.into(),
+            };
+            assert_eq!(condition.validate().is_ok(), !value.trim().is_empty());
+            assert_eq!(condition.matches(&features), expected, "{value:?}");
+        }
     }
 }
