@@ -10,13 +10,12 @@ use crate::{
         },
         store::{
             bucket_creation_key, disabled_reservation_key, dlq_identity, dlq_key, dlq_prefix,
-            encode_job_inline, encode_policy_inline, encode_stats_inline, encode_tagged_dlq,
-            job_key, list_dlq_page, list_policy_dlq_page, load_idx_snap, load_policy_snap,
-            load_stats_snap, next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key,
-            validate_dlq_entry_key,
+            encode_job_inline, encode_policy_inline, encode_stats_inline, job_key, list_dlq_page,
+            list_policy_dlq_page, load_idx_snap, load_policy_snap, load_stats_snap,
+            next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key, validate_dlq_entry_key,
         },
     },
-    engine::{TableEngine, codec::TaggedPayload, store_io::scan_snapshot_prefix},
+    engine::{TableEngine, store_io::scan_snapshot_prefix},
 };
 use contracts::auto_rag::{
     AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent,
@@ -35,15 +34,10 @@ use model::{
     time::now_ms,
 };
 use parking_lot::Mutex;
-use std::{
-    hash::Hasher,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{hash::Hasher, sync::Arc};
 
-static DLQ_SEQ: AtomicU64 = AtomicU64::new(1);
+mod dlq;
+
 const WORKER_RMW_LOCK_SHARDS: usize = 64;
 pub(super) static WORKER_RMW_LOCKS: [CachePadded<Mutex<()>>; WORKER_RMW_LOCK_SHARDS] =
     [const { CachePadded::new(Mutex::new(())) }; WORKER_RMW_LOCK_SHARDS];
@@ -421,7 +415,7 @@ impl AutoRagWorker {
         validate_dlq_entry_key(key, &rec.entry)?;
         match self.execute_policy_event(&policy, &rec.event) {
             Ok(success) => {
-                self.commit_success_and_clear_dlq(&policy, &rec.event, &success, Some(key))?;
+                self.commit_success_and_clear_dlq(&policy, &rec.event, &success, Some((key, raw)))?;
                 report.recovered += 1;
             }
             Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
@@ -429,8 +423,7 @@ impl AutoRagWorker {
                 rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
                 rec.entry.error = bound_dlq_error(&err.to_string());
                 rec.entry.failed_at_ms = now_ms();
-                let payload = encode_tagged_dlq(&rec)?;
-                self.commit_dlq_failure(policy_id, key, payload, &rec.entry.error, false)?;
+                self.commit_dlq_failure(&rec, Some(raw))?;
                 report.still_failing += 1;
             }
         }
@@ -466,7 +459,7 @@ impl AutoRagWorker {
         event: &AutoRagObjectEvent,
         err: &Error,
     ) -> Result<AutoRagProcessOutcome> {
-        let entry_id = next_dlq_entry_id(event.timestamp_ms);
+        let entry_id = dlq::entry_id(policy, &event.event_id)?;
         let dlq_rec = AutoRagDlqRecord::bounded(
             AutoRagDlqEntry {
                 entry_id: entry_id.clone(),
@@ -480,15 +473,7 @@ impl AutoRagWorker {
             },
             event.clone(),
         )?;
-        let encoded = encode_tagged_dlq(&dlq_rec)?;
-        let d_key = dlq_key(&policy.policy_id, &entry_id);
-        self.commit_dlq_failure(
-            &policy.policy_id,
-            &d_key,
-            encoded,
-            &dlq_rec.entry.error,
-            true,
-        )?;
+        self.commit_dlq_failure(&dlq_rec, None)?;
         Ok(AutoRagProcessOutcome {
             policy_id: policy.policy_id.clone(),
             succeeded: false,
@@ -554,40 +539,12 @@ impl AutoRagWorker {
         }
     }
 
-    fn commit_dlq_failure(
-        &self,
-        policy_id: &str,
-        key: &[u8],
-        payload: TaggedPayload,
-        err_msg: &str,
-        increment_counts: bool,
-    ) -> Result<()> {
-        let skey = stats_key(policy_id);
-        let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
-        self.engine.commit_auto_rag_tx(|tx| {
-            let snap = tx
-                .snapshot_ref()
-                .ok_or_else(|| Error::backend_message("auto-rag snapshot unavailable"))?;
-            let mut stats = load_stats_snap(snap, policy_id)?;
-            if increment_counts {
-                stats.failed_events = stats.failed_events.saturating_add(1);
-                stats.dlq_count = stats.dlq_count.saturating_add(1);
-            }
-            stats.last_error = Some(bound_dlq_error(err_msg));
-            let encoded_stats = encode_stats_inline(&stats)?;
-            let old_raw = tx.get(key)?;
-            let stored = payload.store_tx(tx, old_raw.as_deref())?;
-            tx.put_auto_rag_kv(key, stored)?;
-            tx.put_auto_rag_kv(&skey, encoded_stats)
-        })
-    }
-
     fn commit_success_and_clear_dlq(
         &self,
         policy: &AutoRagPolicy,
         event: &AutoRagObjectEvent,
         outcome: &ExecutedOutcome,
-        clear_dlq: Option<&[u8]>,
+        clear_dlq: Option<(&[u8], &[u8])>,
     ) -> Result<()> {
         self.commit_success_for_generation(policy, event, outcome, clear_dlq, 0, None)
     }
@@ -598,9 +555,4 @@ pub(super) struct ExecutedOutcome {
     pub(super) indexed_chunks: u64,
     pub(super) skipped_unchanged_chunks: u64,
     pub(super) deleted_chunks: u64,
-}
-
-fn next_dlq_entry_id(timestamp_ms: u64) -> String {
-    let seq = DLQ_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("dlq-{timestamp_ms:013}-{seq:06}")
 }
