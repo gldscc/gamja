@@ -1,5 +1,7 @@
 //! Plane 1: Event-Driven Pure-Rust Native Decision Engine (`0` background LLM calls).
 
+use std::collections::VecDeque;
+
 use super::{
     features::ClusterFeatureVector,
     history::{DefaultAdvisoryArgs, MaintenanceSuppressionArgs, PrescriptionHistory},
@@ -20,10 +22,23 @@ pub use super::types::{
     EvaluateAlertContext, PrescriptionStatus, VerificationCheck, VerificationOutcome,
 };
 
+/// Immutable once installed. Editable rule sets cannot perform first-match selection.
+pub(super) struct ValidatedRules(RuleSet);
+
+impl ValidatedRules {
+    fn new(input: RuleSet) -> Result<Self, String> {
+        input.validate_and_clamp().map(Self)
+    }
+
+    pub(super) fn as_set(&self) -> &RuleSet {
+        &self.0
+    }
+}
+
 /// Pure-Rust deterministic rule engine with PolicyGate enforcement, Tier-1 verify/rollback,
 /// Tier-2 HumanApprovalCard issuance, and BLAKE3 audit logging.
 pub struct DecisionEngine {
-    rules: RuleSet,
+    rules: ValidatedRules,
     history: PrescriptionHistory,
 }
 
@@ -34,30 +49,33 @@ impl Default for DecisionEngine {
 }
 
 impl DecisionEngine {
-    pub fn new(rules: RuleSet) -> Self {
+    /// Reject invalid input before exposing an engine capable of matching rules.
+    pub fn new(rules: RuleSet) -> Result<Self, String> {
+        ValidatedRules::new(rules).map(Self::from_validated)
+    }
+
+    pub fn with_builtin_rules() -> Self {
+        Self::from_validated(ValidatedRules(RuleSet::default_builtin()))
+    }
+
+    fn from_validated(rules: ValidatedRules) -> Self {
         Self {
             rules,
             history: PrescriptionHistory::new(),
         }
     }
 
-    pub fn with_builtin_rules() -> Self {
-        Self::new(RuleSet::default_builtin())
-    }
-
     pub fn rules(&self) -> &RuleSet {
-        &self.rules
+        self.rules.as_set()
     }
 
-    pub fn reload_rules(&mut self, mut rules: RuleSet) -> Result<usize, String> {
-        rules.validate_and_clamp()?;
-        let count = rules.rules.len();
-        self.rules = rules;
-        Ok(count)
+    pub fn reload_rules(&mut self, rules: RuleSet) -> Result<usize, String> {
+        self.rules = ValidatedRules::new(rules)?;
+        Ok(self.rules().rules.len())
     }
 
-    pub fn prescriptions(&self) -> &[DecisionPrescription] {
-        self.history.as_slice()
+    pub fn prescriptions(&self) -> &VecDeque<DecisionPrescription> {
+        self.history.entries()
     }
 
     pub fn list_prescriptions(&self) -> Vec<DecisionPrescription> {
@@ -94,7 +112,9 @@ impl DecisionEngine {
     pub async fn process_with_coalescer(
         &mut self,
         ctx: CoalescedDecisionContext<'_>,
-    ) -> CoalescedDecisionOutcome {
+    ) -> Result<CoalescedDecisionOutcome, String> {
+        // Fail before ingest so a rejected root cannot suppress a retry.
+        self.history.next_sequence()?;
         let now_ms = ctx.alert.timestamp_ms;
         let incident = match ctx.coalescer.ingest(ctx.alert) {
             CoalesceDecision::SuppressedDuplicate {
@@ -109,10 +129,10 @@ impl DecisionEngine {
                     format!("coalesce:{incident_id}"),
                     "coalesced_duplicate",
                 );
-                return CoalescedDecisionOutcome::CoalescedDuplicate {
+                return Ok(CoalescedDecisionOutcome::CoalescedDuplicate {
                     incident_id,
                     suppressed_duplicates,
-                };
+                });
             }
             CoalesceDecision::NewRoot(inc) => inc,
         };
@@ -130,13 +150,13 @@ impl DecisionEngine {
                         now_ms,
                         features,
                         audit: ctx.audit,
-                    });
-            return CoalescedDecisionOutcome::SuppressedByMaintenance {
+                    })?;
+            return Ok(CoalescedDecisionOutcome::SuppressedByMaintenance {
                 incident_id: incident.incident_id,
                 marker_id,
                 kind,
                 prescription,
-            };
+            });
         }
 
         let eval = self
@@ -153,16 +173,19 @@ impl DecisionEngine {
                 },
                 None,
             )
-            .await;
-        CoalescedDecisionOutcome::Evaluated {
+            .await?;
+        Ok(CoalescedDecisionOutcome::Evaluated {
             incident_id: incident.incident_id,
             eval,
-        }
+        })
     }
 
     /// Deterministically extract features, match rules, enforce PolicyGate, execute Tier-1
     /// (with post-action verification & auto-rollback) or issue Tier-2 HumanApprovalCards.
-    pub async fn evaluate_alert(&mut self, ctx: EvaluateAlertContext<'_>) -> DecisionEvalResult {
+    pub async fn evaluate_alert(
+        &mut self,
+        ctx: EvaluateAlertContext<'_>,
+    ) -> Result<DecisionEvalResult, String> {
         let marker = ctx.maintenance.active_for_alert(ctx.alert);
         self.evaluate_resolved(ctx, marker).await
     }
@@ -171,7 +194,8 @@ impl DecisionEngine {
         &mut self,
         ctx: EvaluateAlertContext<'_>,
         marker: Option<&crate::MaintenanceMarker>,
-    ) -> DecisionEvalResult {
+    ) -> Result<DecisionEvalResult, String> {
+        let prescription_id = self.history.allocate_id()?;
         let EvaluateAlertContext {
             alert,
             incident_id,
@@ -190,11 +214,11 @@ impl DecisionEngine {
             Some(pb) => Some(collect_preflight_evidence(pb, &alert.subject, backend).await),
             None => None,
         };
-        let features = ClusterFeatureVector::extract(alert, evidence.as_ref(), snapshot);
-        let prescription_id = self.history.allocate_id();
+        let (features, placement) =
+            ClusterFeatureVector::extract_with_placement(alert, evidence.as_ref(), snapshot);
 
         let Some(rule) = self.rules.match_rule(&features) else {
-            return self.history.record_default_advisory(DefaultAdvisoryArgs {
+            return Ok(self.history.record_default_advisory(DefaultAdvisoryArgs {
                 prescription_id,
                 incident_id,
                 alert,
@@ -204,7 +228,7 @@ impl DecisionEngine {
                 features,
                 evidence,
                 maintenance_marker_id,
-            });
+            }));
         };
 
         let initial_seq = audit
@@ -217,21 +241,24 @@ impl DecisionEngine {
             )
             .seq;
 
-        let outcome = evaluate_matched_rule(RuleEvalContext {
-            rule,
-            alert,
-            incident_id,
-            features: &features,
-            evidence: evidence.as_ref(),
-            maintenance,
-            maintenance_marker: marker,
-            backend,
-            audit,
-            actor: &actor,
-            now_ms,
-            cards,
-            next_card_seq,
-        })
+        let outcome = evaluate_matched_rule(
+            RuleEvalContext {
+                rule,
+                alert,
+                incident_id,
+                features: &features,
+                evidence: evidence.as_ref(),
+                maintenance,
+                maintenance_marker: marker,
+                backend,
+                audit,
+                actor: &actor,
+                now_ms,
+                cards,
+                next_card_seq,
+            },
+            placement,
+        )
         .await;
 
         let prescription = DecisionPrescription {
@@ -241,7 +268,11 @@ impl DecisionEngine {
             title: rule.title.clone(),
             root_cause: rule.root_cause.clone(),
             confidence_pct: rule.confidence_pct,
-            tier: rule.action.action_tier(),
+            tier: if outcome.status == PrescriptionStatus::Advisory {
+                ActionTier::Tier0ReadOnly
+            } else {
+                rule.action.action_tier()
+            },
             recommended_action: outcome.recommended_action,
             rollback_hint: outcome.rollback_hint,
             status: outcome.status,
@@ -255,14 +286,14 @@ impl DecisionEngine {
         };
         self.history.push(prescription.clone());
 
-        DecisionEvalResult {
+        Ok(DecisionEvalResult {
             prescription,
             executed_tier1: outcome.executed_tier1,
             blocked_cards: outcome.blocked_cards,
             evidence,
             suppressed_by_maintenance: outcome.suppressed_by_maintenance,
             maintenance_marker_id,
-        }
+        })
     }
 }
 

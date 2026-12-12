@@ -471,7 +471,8 @@ mod tests {
                         cards: &mut cards,
                         next_card_seq: &mut seq,
                     })
-                    .await;
+                    .await
+                    .unwrap();
                 assert_eq!(maintenance.lookups.load(Relaxed), before + 1);
                 match outcome {
                     CoalescedDecisionOutcome::CoalescedDuplicate { .. } => {
@@ -502,7 +503,8 @@ mod tests {
                     cards: &mut cards,
                     next_card_seq: &mut seq,
                 })
-                .await;
+                .await
+                .unwrap();
             assert_eq!(maintenance.lookups.load(Relaxed), before + 2);
             assert_eq!(direct.maintenance_marker_id.as_deref(), expected);
         }
@@ -524,7 +526,8 @@ mod tests {
                 cards: &mut Vec::new(),
                 next_card_seq: &mut 1,
             })
-            .await;
+            .await
+            .unwrap();
         let crate::CoalescedDecisionOutcome::Evaluated { eval, .. } = outcome else {
             panic!("expected a new incident");
         };

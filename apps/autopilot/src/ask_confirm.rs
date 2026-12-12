@@ -7,6 +7,7 @@ use autopilot::{
 };
 use model::{Error, Result};
 use serde::Serialize;
+use std::collections::VecDeque;
 
 pub(crate) const CONVERSATIONAL_CONFIRM_WINDOW_MS: u64 = 60_000;
 
@@ -108,7 +109,7 @@ pub(crate) fn verify_tier2_policy_gate(
 
 pub(crate) fn build_suggested_prompts(
     pending_cards: &[&HumanApprovalCard],
-    prescriptions: &[DecisionPrescription],
+    prescriptions: &VecDeque<DecisionPrescription>,
     llm_enabled: bool,
 ) -> Vec<String> {
     let mut prompts = Vec::new();
@@ -132,7 +133,7 @@ pub(crate) fn build_suggested_prompts(
 }
 
 pub(crate) fn collect_referenced_prescriptions(
-    prescriptions: &[DecisionPrescription],
+    prescriptions: &VecDeque<DecisionPrescription>,
     question: &str,
     answer: &str,
 ) -> Vec<String> {
@@ -152,7 +153,10 @@ pub(crate) fn collect_referenced_prescriptions(
     ids
 }
 
-fn card_prescriptions(prescriptions: &[DecisionPrescription], card_id: &str) -> Vec<String> {
+fn card_prescriptions(
+    prescriptions: &VecDeque<DecisionPrescription>,
+    card_id: &str,
+) -> Vec<String> {
     prescriptions
         .iter()
         .rev()
@@ -365,6 +369,164 @@ const fn directive_mode(llm_enabled: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::MockDisconnectedBackend;
+    use autopilot::{
+        AlertEvent, AutopilotConfig, AutopilotDurabilityPort, PersistedEngineState,
+        PrescriptionStatus,
+    };
+    use contracts::events::EventSeverity;
+    use std::sync::Arc;
+
+    fn alert() -> AlertEvent {
+        AlertEvent {
+            event_id: "evt".into(),
+            cluster: "c".into(),
+            zone: "z".into(),
+            subject: "node-01".into(),
+            event_type: "io.gamja.cluster.node_degraded".into(),
+            severity: EventSeverity::Critical,
+            timestamp_ms: 1000,
+            summary: "node degraded".into(),
+            details: serde_json::json!({"offline_nodes": 1}),
+        }
+    }
+
+    #[tokio::test]
+    async fn full_history_reuses_slots_and_reads_across_wrap() {
+        let mut engine = AutopilotEngine::new(
+            AutopilotConfig::default(),
+            Arc::new(MockDisconnectedBackend),
+        )
+        .unwrap();
+        let mut event = alert();
+        event.event_type = "test.advisory".into();
+        event.details = serde_json::Value::Null;
+        event.severity = EventSeverity::Info;
+        for _ in 1..=512 {
+            engine.decide_now(event.clone()).await.unwrap();
+        }
+        let history = engine.prescriptions();
+        let slots: Vec<_> = history.iter().map(std::ptr::from_ref).collect();
+        for seq in [513, 514] {
+            engine.decide_now(event.clone()).await.unwrap();
+            let history = engine.prescriptions();
+            assert_eq!(history.capacity(), 512);
+            assert_eq!(history.len(), 512);
+            for (i, rx) in history.iter().enumerate() {
+                let id = seq - 511 + i;
+                assert_eq!(rx.prescription_id, format!("rx-{id:06}"));
+                assert_eq!(std::ptr::from_ref(rx), slots[(id - 1) % 512]);
+            }
+            if seq == 513 {
+                assert_eq!(
+                    build_suggested_prompts(&[], history, false),
+                    ["Explain rx-000513", "Explain rx-000512"]
+                );
+            }
+        }
+        let history = engine.prescriptions();
+        assert_eq!(history.as_slices().1.len(), 2);
+        let ids = collect_referenced_prescriptions(history, "rx-000003 rx-000002", "rx-000513");
+        assert_eq!(
+            ids,
+            [
+                "rx-000513",
+                "rx-000003",
+                "rx-000514",
+                "rx-000512",
+                "rx-000511",
+                "rx-000510",
+                "rx-000509",
+                "rx-000508",
+                "rx-000507"
+            ]
+        );
+        let json = serde_json::to_vec(&engine.list_prescriptions()).unwrap();
+        let saved: Vec<DecisionPrescription> = serde_json::from_slice(&json).unwrap();
+        assert!(saved.iter().eq(history));
+        let answer = engine
+            .ask_operator("status", "", 2000)
+            .await
+            .unwrap()
+            .answer;
+        let positions = (510..=514)
+            .rev()
+            .map(|id| answer.find(&format!("rx-{id:06}")).unwrap());
+        assert!(positions.is_sorted());
+        assert!(!answer.contains("rx-000509"));
+    }
+
+    struct Snapshot(PersistedEngineState);
+
+    impl AutopilotDurabilityPort for Snapshot {
+        fn load_engine_state(&self) -> std::result::Result<Option<PersistedEngineState>, String> {
+            Ok(Some(self.0.clone()))
+        }
+
+        fn save_engine_state(
+            &self,
+            state: &PersistedEngineState,
+        ) -> std::result::Result<(), String> {
+            assert_eq!(state.prescriptions.len(), 512);
+            assert_eq!(
+                state.prescriptions.first().unwrap().prescription_id,
+                "rx-000004"
+            );
+            assert_eq!(
+                state.prescriptions.last().unwrap().prescription_id,
+                "rx-000901"
+            );
+            Ok(())
+        }
+
+        fn verify_replica_fence(&self) -> std::result::Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_restore_preserves_high_water_and_card_updates_across_wrap() {
+        let backend = Arc::new(MockDisconnectedBackend);
+        let mut seed = AutopilotEngine::new(AutopilotConfig::default(), backend.clone()).unwrap();
+        let template = seed.decide_now(alert()).await.unwrap().prescription;
+        let card = template.approval_card_id.clone().unwrap();
+        let prescriptions = (1..=514)
+            .map(|i| {
+                let mut rx = template.clone();
+                rx.prescription_id = match i {
+                    1 => "rx-000900".into(),
+                    5 => "invalid".into(),
+                    _ => format!("rx-{i:06}"),
+                };
+                // Link one retained record to the first card issued after reload.
+                rx.approval_card_id = (i == 4).then(|| card.clone());
+                rx
+            })
+            .collect();
+        let snapshot = Snapshot(PersistedEngineState {
+            prescriptions,
+            ..Default::default()
+        });
+        let mut engine = AutopilotEngine::with_durability(
+            AutopilotConfig::default(),
+            backend,
+            Arc::new(snapshot),
+        )
+        .unwrap();
+        assert_eq!(engine.prescriptions().len(), 512);
+        assert_eq!(engine.prescriptions()[0].prescription_id, "rx-000003");
+        engine.decide_now(alert()).await.unwrap();
+        assert_eq!(
+            card_prescriptions(engine.prescriptions(), &card),
+            ["rx-000901", "rx-000004"]
+        );
+        assert!(card_prescriptions(engine.prescriptions(), "missing").is_empty());
+        engine.reject_card(&card, "alice", "test", 2000).unwrap();
+        let history = engine.prescriptions();
+        assert_eq!(history[0].status, PrescriptionStatus::Rejected);
+        assert_eq!(history[511].status, PrescriptionStatus::Rejected);
+        assert_eq!(history[1].status, template.status);
+    }
 
     #[test]
     fn parses_en_and_ko_directives() {

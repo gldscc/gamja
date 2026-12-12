@@ -5,15 +5,15 @@ use crate::{
     decision::{DecisionPrescription, PrescriptionStatus},
     policy::{ApprovalCardStatus, HumanApprovalCard},
 };
-use std::fmt::Write as _;
+use std::{collections::VecDeque, fmt::Write as _};
 
 pub(in crate::engine) fn build_grounded_native_context(
-    prescriptions: &[DecisionPrescription],
+    prescriptions: &VecDeque<DecisionPrescription>,
     cards: &[HumanApprovalCard],
     audit: &AuditLog,
 ) -> String {
     let mut out = String::new();
-    let recent: Vec<&DecisionPrescription> = prescriptions.iter().rev().take(8).collect();
+    let recent = prescriptions.iter().rev().take(8);
     let _ = writeln!(out, "Active DecisionPrescriptions ({}):", recent.len());
     for rx in recent {
         let _ = writeln!(
@@ -56,7 +56,7 @@ pub(in crate::engine) fn build_grounded_native_context(
 
 pub(in crate::engine) fn build_native_fallback_answer(
     question: &str,
-    prescriptions: &[DecisionPrescription],
+    prescriptions: &VecDeque<DecisionPrescription>,
     pending_cards: &[&HumanApprovalCard],
     audit: &AuditLog,
 ) -> String {
@@ -68,7 +68,7 @@ pub(in crate::engine) fn build_native_fallback_answer(
     if prescriptions.is_empty() {
         out.push_str("Active prescriptions: none recorded yet.\n");
     } else {
-        let recent: Vec<&DecisionPrescription> = prescriptions.iter().rev().take(5).collect();
+        let recent = prescriptions.iter().rev().take(5);
         let _ = writeln!(
             out,
             "Recent DecisionPrescriptions ({} total, showing {}):",

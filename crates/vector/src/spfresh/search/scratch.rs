@@ -4,7 +4,7 @@
 
 use std::{collections::BinaryHeap, sync::Arc};
 
-use model::{IntHashMap, IntHashSet};
+use model::IntHashMap;
 
 use super::super::{
     PostingListId, VectorRecordId,
@@ -109,11 +109,9 @@ pub struct SearchHit {
     pub distance: f32,
 }
 
-/// Reusable query preparation and coarse centroid buffers.
+/// Reusable query preparation buffers.
 #[derive(Debug, Default)]
 pub(crate) struct QueryScratch {
-    pub(crate) centroid_dists: Vec<(f32, PostingListId)>,
-    pub(crate) seen_list_ids: IntHashSet<PostingListId>,
     pub(crate) prepared: PreparedQuery,
     pub(crate) temp_prepared: PreparedQuery,
     pub(crate) query_residual: Vec<f32>,
@@ -158,8 +156,7 @@ impl SearchScratch {
 
     /// Total byte capacity currently accounted for across reusable scratch buffers.
     pub fn reserved_bytes(&self) -> usize {
-        self.query.centroid_dists.capacity() * std::mem::size_of::<(f32, PostingListId)>()
-            + self.query.prepared.capacity_bytes()
+        self.query.prepared.capacity_bytes()
             + self.query.query_residual.capacity() * 4
             + self.rerank.dedup_map.capacity()
                 * std::mem::size_of::<(VectorRecordId, (u64, f32, PostingListId, usize))>()

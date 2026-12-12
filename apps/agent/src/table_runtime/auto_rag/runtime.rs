@@ -35,6 +35,14 @@ use table::{
     engine::TableEngine,
 };
 
+/// Synthetic observations have no CloudEvent ID. Mint once before dispatch so
+/// retries and DLQ replay carry the same immutable source identity.
+pub(super) fn synthetic_event_id() -> Result<String> {
+    contracts::Ulid::try_new()
+        .map(|id| id.to_string())
+        .map_err(|err| Error::backend_message(err.to_string()))
+}
+
 /// Maximum retries when a concurrent policy mutation supersedes an in-flight dispatch revision.
 pub(super) const MAX_POLICY_REVISION_RETRIES: usize = 3;
 
