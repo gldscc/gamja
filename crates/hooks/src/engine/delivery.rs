@@ -42,7 +42,7 @@ struct DeliverySendParams<'a> {
     preset: HookTargetPreset,
     url: &'a str,
     event: &'a CloudEvent,
-    payload_bytes: &'a [u8],
+    payload_bytes: Bytes,
     secret: Option<&'a SecretString>,
     signature: Option<&'a str>,
 }
@@ -83,7 +83,7 @@ impl HookEngine {
                 preset: config.preset,
                 url: &config.url,
                 event,
-                payload_bytes: &payload_bytes,
+                payload_bytes,
                 secret: secret.as_ref(),
                 signature: signature.as_deref(),
             })
@@ -236,14 +236,14 @@ fn build_delivery_request(
         | HookTargetPreset::Discord
         | HookTargetPreset::Teams => {}
     }
-    Ok(req.body(Bytes::copy_from_slice(params.payload_bytes)))
+    Ok(req.body(params.payload_bytes.clone()))
 }
 
 fn serialize_payload(
     config: &HookConfig,
     event: &CloudEvent,
     secret: Option<&SecretString>,
-) -> Result<Vec<u8>> {
+) -> Result<Bytes> {
     let payload_value = format_hook_payload_with_secret(
         config.preset,
         event,
@@ -252,6 +252,7 @@ fn serialize_payload(
             .filter(|s| !s.is_empty()),
     )?;
     serde_json::to_vec(&payload_value)
+        .map(Bytes::from)
         .map_err(|e| HookError::InvalidArgument(format!("failed to serialize hook payload: {e}")))
 }
 
@@ -260,4 +261,75 @@ fn sign_payload(secret: Option<&SecretString>, payload_bytes: &[u8]) -> Option<S
         .map(SecretString::expose_secret)
         .filter(|s| !s.is_empty())
         .map(|s| sign_hmac_sha256(s.as_bytes(), payload_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::verify_hmac_sha256;
+    use contracts::events::EventSeverity;
+
+    fn event() -> CloudEvent {
+        CloudEvent::new(
+            "evt-1",
+            "gamja/hooks",
+            "io.gamja.test",
+            1_700_000_000_000,
+            "test",
+            EventSeverity::Info,
+            serde_json::json!({"message": "감자"}),
+        )
+    }
+
+    #[test]
+    fn retry_requests_share_the_signed_payload() {
+        let event = event();
+        let config = HookConfig {
+            id: "hook".into(),
+            name: "test".into(),
+            preset: HookTargetPreset::Webhook,
+            url: "https://example.com/hook".into(),
+            secret_masked: None,
+            enabled: true,
+            dedup_window_secs: 0,
+            filter: Default::default(),
+        };
+        let secret = SecretString::new("test-key");
+        let payload_bytes = serialize_payload(&config, &event, Some(&secret)).unwrap();
+        let signature = sign_payload(Some(&secret), &payload_bytes).unwrap();
+        let params = DeliverySendParams {
+            preset: config.preset,
+            url: &config.url,
+            event: &event,
+            payload_bytes,
+            secret: Some(&secret),
+            signature: Some(&signature),
+        };
+        let attempts = [(); 3].map(|_| build_delivery_request(&params).unwrap());
+        for request in &attempts {
+            assert_eq!(request.body.as_ptr(), params.payload_bytes.as_ptr());
+            assert_eq!(request.body, params.payload_bytes);
+            let header = request.headers[GAMJA_SIGNATURE_HEADER].to_str().unwrap();
+            assert_eq!(header, signature);
+            assert!(verify_hmac_sha256(b"test-key", &request.body, header));
+        }
+    }
+
+    #[test]
+    fn invalid_signature_header_is_rejected_and_unsigned_body_is_shared() {
+        let event = event();
+        let mut params = DeliverySendParams {
+            preset: HookTargetPreset::Webhook,
+            url: "https://example.com/hook",
+            event: &event,
+            payload_bytes: Bytes::from_static(b"{}"),
+            secret: None,
+            signature: Some("invalid\nheader"),
+        };
+        assert!(build_delivery_request(&params).is_err());
+        params.signature = None;
+        let request = build_delivery_request(&params).unwrap();
+        assert!(!request.headers.contains_key(GAMJA_SIGNATURE_HEADER));
+        assert_eq!(request.body.as_ptr(), params.payload_bytes.as_ptr());
+    }
 }

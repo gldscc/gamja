@@ -369,7 +369,7 @@ fn hidden_cleanup_serializes_with_activation_across_failover() -> Result<()> {
             let other = engine.clone();
             let binding = name.clone();
             *gate.competitor.lock() = Some(Box::new(move || {
-                other.swap_table_name_binding(&binding, old, active, 1500)?;
+                other.swap_table_name_binding(&binding, old, active, &|| 1_500)?;
                 Ok(())
             }));
             assert!(matches!(
@@ -384,7 +384,7 @@ fn hidden_cleanup_serializes_with_activation_across_failover() -> Result<()> {
                 other.delete_hidden_generation_table(discarded)
             }));
             assert!(matches!(
-                engine.swap_table_name_binding(&name, active, discarded, 2000),
+                engine.swap_table_name_binding(&name, active, discarded, &|| 2_000),
                 Err(Error::NotFound)
             ));
             assert!(matches!(

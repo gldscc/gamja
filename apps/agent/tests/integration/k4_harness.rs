@@ -173,6 +173,7 @@ fn analyze_capacity_rpc_reports_exact_totals_with_multiple_manifest_runs() -> Re
 /// Reusable `K = 4` Primary + Follower `AgentNode` cluster pair for failover parity proofs.
 pub(crate) struct K4ReplicatedAgentPair {
     _dir: tempfile::TempDir,
+    primary_cfg: AgentConfig,
     follower_cfg: AgentConfig,
     pub(crate) primary: Option<AgentNode>,
     pub(crate) follower: Option<AgentNode>,
@@ -203,7 +204,7 @@ impl K4ReplicatedAgentPair {
                 root: &p_root,
             },
         );
-        let primary = AgentNode::start_with_listener(p_cfg, p_listener)?;
+        let primary = AgentNode::start_with_listener(p_cfg.clone(), p_listener)?;
 
         let f_root = dir.path().join("follower");
         let mut f_cfg = k4_agent_cfg(&f_name, "rack-b", &f_root.join("data"), f_addr, false, 32);
@@ -241,6 +242,7 @@ impl K4ReplicatedAgentPair {
 
         Ok(Self {
             _dir: dir,
+            primary_cfg: p_cfg,
             follower_cfg: f_cfg,
             primary: Some(primary),
             follower: Some(follower),
@@ -253,6 +255,48 @@ impl K4ReplicatedAgentPair {
 
     pub(crate) fn follower(&self) -> &AgentNode {
         self.follower.as_ref().expect("follower node running")
+    }
+
+    /// Restart both nodes from their persisted data, optionally promoting the follower.
+    pub(crate) fn restart(&mut self, swap_roles: bool) -> Result<()> {
+        use gamja_agent::config::ReplicationRole;
+        self.primary.take().unwrap().shutdown()?;
+        self.follower.take().unwrap().shutdown()?;
+        if swap_roles {
+            std::mem::swap(&mut self.primary_cfg, &mut self.follower_cfg);
+        }
+        let mut listeners = bind_ephemeral_listeners(2).into_iter();
+        let primary = listeners.next().unwrap();
+        let follower = listeners.next().unwrap();
+        for (cfg, role, addr, peer) in [
+            (
+                &mut self.primary_cfg,
+                ReplicationRole::Primary,
+                primary.addr(),
+                follower.addr(),
+            ),
+            (
+                &mut self.follower_cfg,
+                ReplicationRole::Follower,
+                follower.addr(),
+                primary.addr(),
+            ),
+        ] {
+            cfg.network.rpc_bind = addr;
+            let repl = cfg.replication.as_mut().unwrap();
+            repl.role = role;
+            repl.term += 1;
+            repl.peers[0].address = peer;
+        }
+        self.primary = Some(AgentNode::start_with_listener(
+            self.primary_cfg.clone(),
+            primary,
+        )?);
+        self.follower = Some(AgentNode::start_with_listener(
+            self.follower_cfg.clone(),
+            follower,
+        )?);
+        Ok(())
     }
 
     /// Shut down Primary, shut down Follower, and restart Follower alone on its persisted `K = 4` data.
@@ -338,10 +382,7 @@ pub(crate) fn slab_live_extent_count(slab: &replication::SlabFabric) -> u64 {
         .sum()
 }
 
-/// Exact Zero-Residual storage assertion (`Law 4`):
-/// verifies `0` orphaned KV keys under every given prefix across all `K = 4` `MicroStoreShard`s
-/// AND `0` leaked live bytes & extents in `AgentNode::slab_fabric().cas_index()`.
-pub(crate) fn assert_zero_residual_storage(node: &AgentNode, kv_prefixes: &[&[u8]]) -> Result<()> {
+pub(crate) fn assert_zero_residual_kv(node: &AgentNode, kv_prefixes: &[&[u8]]) -> Result<()> {
     let router = node.microstore_router();
     assert!(
         router.shards().len() >= DEFAULT_TEST_SHARD_COUNT,
@@ -363,6 +404,14 @@ pub(crate) fn assert_zero_residual_storage(node: &AgentNode, kv_prefixes: &[&[u8
             );
         }
     }
+    Ok(())
+}
+
+/// Exact Zero-Residual storage assertion (`Law 4`):
+/// verifies `0` orphaned KV keys under every given prefix across all `K = 4` `MicroStoreShard`s
+/// AND `0` leaked live bytes & extents in `AgentNode::slab_fabric().cas_index()`.
+pub(crate) fn assert_zero_residual_storage(node: &AgentNode, kv_prefixes: &[&[u8]]) -> Result<()> {
+    assert_zero_residual_kv(node, kv_prefixes)?;
     let slab = node.slab_fabric();
     let live_bytes = slab.cas_index().live_bytes();
     let live_extents = slab_live_extent_count(slab);
