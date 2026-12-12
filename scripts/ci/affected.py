@@ -78,13 +78,19 @@ class InputOwner:
 NON_RUST_PACKAGE_INPUTS = {
     "docs/openapi/gamja-console.yaml": InputOwner(packages=(CONSOLE_PACKAGE,)),
     "crates/dashboard/web/": InputOwner(units=("web",), runtime_tests=("dashboard",)),
+    # crates/contracts/tests/architecture/ssot_guards.rs::wave7f_track2_k8s_enroll_and_deploy_guards
+    # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
+    # crates/id-vault/src/tests_verify_email.rs::emailed_confirmation_flow_passes_public_ingress_routing_boundary
     "deploy/": InputOwner(units=("deploy", "smoke"), runtime_tests=("contracts", "id-vault")),
+    # Both deploy scripts feed crates/contracts/tests/architecture/ssot_guards.rs::
+    # edge_deployment_env_keys_are_registered_in_model.
     # deploy.py also owns the manifest and CLI selection parser used by metrics.
     "scripts/ci/deploy.py": InputOwner(units=("deploy", "metrics", "smoke"), runtime_tests=("contracts",)),
-    "scripts/ci/deploy_edge.py": InputOwner(units=("deploy",)),
+    "scripts/ci/deploy_edge.py": InputOwner(units=("deploy",), runtime_tests=("contracts",)),
     "scripts/ci/metrics.py": InputOwner(units=("metrics",)),
     "scripts/ci/test_metrics.py": InputOwner(units=("metrics",)),
     "scripts/ci/seccomp_profile.py": InputOwner(units=("deploy", "smoke")),
+    # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
     "scripts/ci/smoke_edge.sh": InputOwner(units=("smoke",), runtime_tests=("contracts",)),
     CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console",)),
     "apps/website/": InputOwner(),
@@ -422,15 +428,18 @@ def ci_scope(
     runtime_test_packages = {pkg for owner in owners for pkg in owner.runtime_tests if pkg in testable_all}
     packages = rust_packages | runtime_test_packages
     test_packages = packages | (spawn_test_packages(rust_packages) & all_set)
-    binaries = [
+    rust_binaries = [
         binary for binary in REQUIRED_BINARIES
         if full or BINARY_PACKAGES[binary] in rust_packages
     ]
+    # Direct deploy inputs can change any rendered config. Keep their validation
+    # binaries out of the Rust closure and the independent metrics selection.
+    deploy_binaries = REQUIRED_BINARIES if "deploy" in units else rust_binaries
     hotpath = full or "bench" in rust_packages
-    fixed = set(FIXED_CONSUMERS) if (full or binaries) else (units & FIXED_CONSUMERS)
+    fixed = set(FIXED_CONSUMERS) if (full or rust_binaries) else (units & FIXED_CONSUMERS)
     if hotpath:
         fixed.add("metrics")
-    build = test_packages | spawn_build_packages(test_packages) | {BINARY_PACKAGES[b] for b in binaries}
+    build = test_packages | spawn_build_packages(test_packages) | {BINARY_PACKAGES[b] for b in deploy_binaries}
     if build and WORKSPACE_HACK_PACKAGE in all_set:
         build.add(WORKSPACE_HACK_PACKAGE)
     clippy_packages = set(rust_packages)
@@ -457,8 +466,8 @@ def ci_scope(
         "clippy_packages": sorted(clippy_packages),
         "build_packages": sorted(build & all_set),
         "fixed_units": sorted(fixed),
-        "deploy_binaries": sorted(binaries),
-        "metrics_binaries": sorted(binaries),
+        "deploy_binaries": sorted(deploy_binaries),
+        "metrics_binaries": sorted(rust_binaries),
         "metrics_hotpath": hotpath,
         "lint": lint,
         "console": console,

@@ -113,7 +113,7 @@ class CiScopeTest(unittest.TestCase):
     def test_fixed_unit_own_inputs_select_only_their_consumers(self) -> None:
         for path, expected, expected_pkgs in (
             ("scripts/ci/deploy.py", ["deploy", "metrics"], ["contracts"]),
-            ("scripts/ci/deploy_edge.py", ["deploy"], []),
+            ("scripts/ci/deploy_edge.py", ["deploy"], ["contracts"]),
             ("scripts/ci/metrics.py", ["metrics"], []),
             ("scripts/ci/test_metrics.py", ["metrics"], []),
         ):
@@ -121,9 +121,11 @@ class CiScopeTest(unittest.TestCase):
             self.assertFalse(scope["full"], path)
             self.assertEqual(scope["packages"], expected_pkgs, path)
             self.assertEqual(scope["test_packages"], expected_pkgs, path)
-            self.assertEqual(scope["build_packages"], expected_pkgs, path)
             self.assertEqual(scope["fixed_units"], expected, path)
-            self.assertEqual(scope["deploy_binaries"], [], path)
+            binaries = affected.REQUIRED_BINARIES if "deploy" in expected else ()
+            owners = {affected.BINARY_PACKAGES[b] for b in binaries}
+            self.assertEqual(scope["build_packages"], sorted(set(expected_pkgs) | (owners & GRAPH.keys())), path)
+            self.assertEqual(scope["deploy_binaries"], sorted(binaries), path)
             self.assertEqual(scope["metrics_binaries"], [], path)
             self.assertFalse(scope["metrics_hotpath"], path)
             outputs = affected.format_ci_scope(scope)
@@ -149,8 +151,10 @@ class CiScopeTest(unittest.TestCase):
             self.assertEqual(scope["packages"], expected_pkgs, path)
             self.assertEqual(scope["clippy_packages"], [], path)
             self.assertEqual(scope["fixed_units"], expected_units, path)
-            self.assertEqual(scope["build_packages"], expected_pkgs, path)
-            self.assertEqual(scope["deploy_binaries"], [], path)
+            self.assertEqual(scope["test_packages"], expected_pkgs, path)
+            owners = set(affected.BINARY_PACKAGES.values()) & GRAPH.keys()
+            self.assertEqual(scope["build_packages"], sorted(set(expected_pkgs) | owners), path)
+            self.assertEqual(scope["deploy_binaries"], sorted(affected.REQUIRED_BINARIES), path)
             self.assertEqual(scope["metrics_binaries"], [], path)
             self.assertTrue(scope["smoke"], path)
             self.assertTrue(scope["lint"], path)
@@ -160,6 +164,13 @@ class CiScopeTest(unittest.TestCase):
             metrics_flag = f"metrics={'true' if 'metrics' in expected_units else 'false'}"
             for output in ("active=true", "lint=true", "clippy_scope=", "build=true", metrics_flag, "smoke=true"):
                 self.assertIn(output, outputs, path)
+
+    def test_helm_and_rust_change_keep_metrics_scoped_to_rust(self) -> None:
+        scope = self.scope("deploy/helm/templates/ingress.yaml", "apps/gw-sqs/src/main.rs")
+        self.assertEqual(scope["deploy_binaries"], sorted(affected.REQUIRED_BINARIES))
+        self.assertEqual(scope["metrics_binaries"], ["gamja-gw-sqs"])
+        self.assertEqual(scope["clippy_packages"], ["gamja-gw-sqs"])
+        self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
 
     def test_smoke_script_preserves_contracts_without_deploy_binaries(self) -> None:
         scope = self.scope("scripts/ci/smoke_edge.sh")
@@ -222,6 +233,10 @@ class CiScopeTest(unittest.TestCase):
             self.assertEqual(scope["packages"], expected_pkgs, path)
             self.assertEqual(scope["fixed_units"], expected_fixed, path)
             self.assertEqual(scope["clippy_packages"], [], path)
+            if "deploy" in expected_fixed:
+                expected_build = set(expected_pkgs) | set(affected.BINARY_PACKAGES.values())
+                expected_build.add(affected.WORKSPACE_HACK_PACKAGE)
+                self.assertEqual(scope["build_packages"], sorted(expected_build), path)
             scoped = pipeline.scoped_timings(timings, scope)
             plan = pipeline.plan_test_jobs(scoped)
             errs = pipeline.verify_partitions(
