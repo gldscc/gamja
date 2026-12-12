@@ -97,7 +97,8 @@ struct MintUserReq<'a> {
 
 #[derive(Clone)]
 pub struct OidcIdp {
-    pub issuer: String,
+    pub(super) issuer: String,
+    pub(super) webauthn_rp: Option<(String, String)>,
     pub store: VaultStore,
     pub keys: Arc<KeyHierarchy>,
     pub dir: DirectoryService,
@@ -114,6 +115,8 @@ impl OidcIdp {
         audit: Arc<AuditLog>,
     ) -> Self {
         Self {
+            // Construction is infallible. An invalid issuer disables challenge issuance.
+            webauthn_rp: super::webauthn::derive_rp_id_and_origin(&issuer).ok(),
             issuer: issuer.trim_end_matches('/').to_owned(),
             store,
             keys,
