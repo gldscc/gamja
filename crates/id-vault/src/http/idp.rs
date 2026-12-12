@@ -390,6 +390,9 @@ pub async fn handle_idp_route(
         (Method::POST, "/oauth2/device_authorization") => {
             Some(idp_oauth::handle_device_authorization(svc, headers, body))
         }
+        (Method::GET, crate::idp::device::VERIFY_PATH) => {
+            Some(idp_oauth::handle_device_preview(svc, headers, query))
+        }
         (Method::POST, "/oauth2/device/approve") => {
             Some(idp_oauth::handle_device_approve(svc, headers, body))
         }
