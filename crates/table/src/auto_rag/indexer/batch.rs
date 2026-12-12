@@ -5,7 +5,7 @@ use super::{
     AutoRagIndexer, AutoRagTableTarget, IndexObjectRequest, PlannedChunk, chunk_sort_key,
     object_partition_key,
 };
-use crate::auto_rag::schema::ResolvedRagTableAttrs;
+use crate::auto_rag::schema::{ResolvedRagTableAttrs, chunk_fields};
 use contracts::{
     auto_rag::{AutoRagPolicy, DocChunkIndexRecord},
     table::{
@@ -165,24 +165,27 @@ fn build_chunk_fields(
     item.insert(attrs.pk_attr.clone(), AttributeValue::S(pk.to_owned()));
     item.insert(attrs.sk_attr.clone(), AttributeValue::S(sk.to_owned()));
     item.insert(
-        "bucket".to_owned(),
+        chunk_fields::BUCKET.to_owned(),
         AttributeValue::S(req.bucket.to_owned()),
     );
     item.insert(
-        "object_key".to_owned(),
+        chunk_fields::OBJECT_KEY.to_owned(),
         AttributeValue::S(req.object_key.to_owned()),
     );
     item.insert(
-        "policy_id".to_owned(),
+        chunk_fields::POLICY_ID.to_owned(),
         AttributeValue::S(req.policy.policy_id.clone()),
     );
-    item.insert("chunk_index".to_owned(), AttributeValue::N(idx.to_string()));
     item.insert(
-        "chunk_hash".to_owned(),
+        chunk_fields::CHUNK_INDEX.to_owned(),
+        AttributeValue::N(idx.to_string()),
+    );
+    item.insert(
+        chunk_fields::CHUNK_HASH.to_owned(),
         AttributeValue::S((*chunk.chunk_hash).clone()),
     );
     item.insert(
-        "source_chunk_hash".to_owned(),
+        chunk_fields::SOURCE_CHUNK_HASH.to_owned(),
         AttributeValue::S(chunk.source_chunk_hash.to_owned()),
     );
     // Preserve the insertion precedence of payload attributes on custom schemas.

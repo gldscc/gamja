@@ -20,6 +20,23 @@ const SPARSE_METRIC: SparseMetric = SparseMetric::Bm25 {
 };
 const SPARSE_TOKENIZER: SparseTokenizerMode = SparseTokenizerMode::UnicodeWordCjk2Gram;
 
+pub(super) mod chunk_fields {
+    pub(crate) const BUCKET: &str = "bucket";
+    pub(crate) const OBJECT_KEY: &str = "object_key";
+    pub(crate) const POLICY_ID: &str = "policy_id";
+    pub(crate) const CHUNK_INDEX: &str = "chunk_index";
+    pub(crate) const CHUNK_HASH: &str = "chunk_hash";
+    pub(crate) const SOURCE_CHUNK_HASH: &str = "source_chunk_hash";
+}
+
+fn required_metadata(attr: &str) -> bool {
+    use chunk_fields::*;
+    matches!(
+        attr,
+        BUCKET | OBJECT_KEY | POLICY_ID | CHUNK_INDEX | SOURCE_CHUNK_HASH
+    )
+}
+
 /// Build a canonical Auto-RAG target [`TableSchema`] matching `policy`.
 pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Result<TableSchema> {
     policy.validate()?;
@@ -51,22 +68,22 @@ pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Re
     let payload_indexes = vec![
         PayloadIndexSpec {
             name: "p_bucket".to_owned(),
-            attribute: "bucket".to_owned(),
+            attribute: chunk_fields::BUCKET.to_owned(),
             field_type: PayloadFieldType::Keyword,
         },
         PayloadIndexSpec {
             name: "p_object_key".to_owned(),
-            attribute: "object_key".to_owned(),
+            attribute: chunk_fields::OBJECT_KEY.to_owned(),
             field_type: PayloadFieldType::Keyword,
         },
         PayloadIndexSpec {
             name: "p_policy_id".to_owned(),
-            attribute: "policy_id".to_owned(),
+            attribute: chunk_fields::POLICY_ID.to_owned(),
             field_type: PayloadFieldType::Keyword,
         },
         PayloadIndexSpec {
             name: "p_chunk_index".to_owned(),
-            attribute: "chunk_index".to_owned(),
+            attribute: chunk_fields::CHUNK_INDEX.to_owned(),
             field_type: PayloadFieldType::Numeric,
         },
     ];
@@ -172,9 +189,10 @@ pub(crate) fn resolve_table_attrs(
             .ok_or(Error::InvalidArgument(
                 "Auto-RAG target table missing configured sparse BM25 index".into(),
             ))?;
-        if spec.tokenizer != SPARSE_TOKENIZER || spec.metric != SPARSE_METRIC {
+        if spec.metric != SPARSE_METRIC {
             return Err(Error::InvalidArgument(
-                format!("Auto-RAG sparse index {sparse_name} requires {SPARSE_TOKENIZER:?} tokenizer and {SPARSE_METRIC:?} metric").into(),
+                format!("Auto-RAG sparse index {sparse_name} requires {SPARSE_METRIC:?} metric")
+                    .into(),
             ));
         }
         spec.attribute.clone()
@@ -226,26 +244,70 @@ pub(crate) fn resolve_table_attrs(
         Some(&body_attr),
         vec_attr_dim.as_ref().map(|(attr, _)| attr),
     ];
-    if roles.into_iter().flatten().any(|attr| {
-        matches!(
-            attr.as_str(),
-            "bucket" | "object_key" | "policy_id" | "chunk_index" | "source_chunk_hash"
-        )
-    }) {
+    if roles
+        .into_iter()
+        .flatten()
+        .any(|attr| required_metadata(attr))
+    {
         return Err(Error::InvalidArgument(
             "Auto-RAG keys, text and vector cannot overwrite required chunk metadata".into(),
         ));
     }
-    let chunk_hash_proof = if roles.into_iter().flatten().any(|attr| attr == "chunk_hash") {
+    let chunk_hash_proof = if roles
+        .into_iter()
+        .flatten()
+        .any(|attr| attr == chunk_fields::CHUNK_HASH)
+    {
         ChunkHashProof::Unavailable
     } else {
         ChunkHashProof::Available
     };
-    Ok(ResolvedRagTableAttrs {
+    let attrs = ResolvedRagTableAttrs {
         pk_attr,
         sk_attr,
         body_attr,
         vec_attr_dim,
         chunk_hash_proof,
-    })
+    };
+    attrs.validate_sparse_projections(&schema.sparse_indexes)?;
+    Ok(attrs)
+}
+
+impl ResolvedRagTableAttrs {
+    fn validate_sparse_projections(&self, indexes: &[SparseIndexSpec]) -> Result<()> {
+        // Projection visits every sparse index, even for dense-only policies. The vector
+        // wins over body or chunk_hash when a custom schema shares their slot.
+        for spec in indexes {
+            let attr = spec.attribute.as_str();
+            let vector = self
+                .vec_attr_dim
+                .as_ref()
+                .is_some_and(|(name, _)| name == attr);
+            if vector || attr == chunk_fields::CHUNK_INDEX {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "Auto-RAG sparse index {} cannot project non-text attribute {attr}",
+                        spec.name
+                    )
+                    .into(),
+                ));
+            }
+            if (attr == self.pk_attr
+                || attr == self.sk_attr
+                || attr == self.body_attr
+                || required_metadata(attr)
+                || attr == chunk_fields::CHUNK_HASH)
+                && spec.tokenizer != SPARSE_TOKENIZER
+            {
+                return Err(Error::InvalidArgument(
+                format!(
+                    "Auto-RAG sparse index {} requires {SPARSE_TOKENIZER:?} tokenizer for {attr}",
+                    spec.name
+                )
+                .into(),
+            ));
+            }
+        }
+        Ok(())
+    }
 }

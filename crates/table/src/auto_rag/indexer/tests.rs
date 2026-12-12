@@ -1550,3 +1550,59 @@ fn ensure_target_validates_existing_tables_and_creates_missing_ones() -> Result<
         Err(Error::InvalidArgument(message)) if message.contains("tokenizer")));
     Ok(())
 }
+
+#[test]
+fn dense_only_targets_check_all_sparse_projections_before_embedding() -> Result<()> {
+    use contracts::table::SparseTokenizerMode::{PreTokenizedSparse, UnicodeWordCjk2Gram};
+
+    let dir = tempfile::tempdir()?;
+    let group = Group::create_image(dir.path().join("projection.img"), 16 << 20)?;
+    let engine = TableEngine::new_for_test(Arc::new(Store::new(group, Limits::default())?));
+    let mut policy = recovery_policy(Some(4))?;
+    let mut schema = default_rag_table_schema(TableId(910), &policy)?;
+    policy.sparse_bm25 = false;
+    policy.sparse_index_name = None;
+    let embedder = CountingDenseEmbedder::new(4);
+    let indexer = AutoRagIndexer::new(&engine, &embedder, FastCdcParams::default());
+    let chunks = [b"example".to_vec()];
+    schema.sparse_indexes[0].tokenizer = PreTokenizedSparse;
+    engine.create_table(&schema)?;
+    assert!(matches!(ensure_rag_table(&engine, schema.id, &policy),
+        Err(Error::InvalidArgument(message)) if message.contains("tokenizer")));
+    assert!(
+        matches!(indexer.index_object(exact_chunk_request(&policy, &chunks)),
+        Err(Error::InvalidArgument(message)) if message.contains("tokenizer"))
+    );
+    assert!(embedder.take_embedded_texts().is_empty());
+
+    // An unrelated pretokenized index sees no value. A text index on body can coexist.
+    policy.target_table = "compatible_dense".into();
+    schema.name = policy.target_table.clone();
+    schema.id = TableId(911);
+    schema.sparse_indexes[0].attribute = "unrelated".into();
+    let mut extra = schema.sparse_indexes[0].clone();
+    extra.name = "extra".into();
+    extra.tokenizer = UnicodeWordCjk2Gram;
+    extra.attribute = "body".into();
+    schema.sparse_indexes.push(extra);
+    engine.create_table(&schema)?;
+    ensure_rag_table(&engine, schema.id, &policy)?;
+    let result = indexer.index_object(exact_chunk_request(&policy, &chunks))?;
+    assert_eq!(result.indexed_chunks, 1);
+
+    for (attr, tokenizer) in [
+        ("emb", UnicodeWordCjk2Gram),
+        ("chunk_index", UnicodeWordCjk2Gram),
+        ("bucket", PreTokenizedSparse),
+        ("chunk_hash", PreTokenizedSparse),
+        ("pk", PreTokenizedSparse),
+    ] {
+        schema.sparse_indexes[1].attribute = attr.into();
+        schema.sparse_indexes[1].tokenizer = tokenizer;
+        assert!(
+            matches!(crate::auto_rag::validate_rag_target(&schema, &policy),
+            Err(Error::InvalidArgument(message)) if message.contains("extra"))
+        );
+    }
+    Ok(())
+}
