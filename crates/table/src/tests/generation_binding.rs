@@ -74,7 +74,14 @@ fn hidden_generation_swap_branch_isolation_and_zero_residual_drop() -> Result<()
         activated_at_ms: None,
     };
 
-    engine.create_table_with_generation(&s0, Some(&g0))?;
+    engine.create_table_with_generation(
+        &s0,
+        &TableGeneration {
+            activated_at_ms: None,
+            ..g0.clone()
+        },
+        &|| 1_000,
+    )?;
     put(
         &engine,
         gen0_id,
@@ -111,13 +118,13 @@ fn hidden_generation_swap_branch_isolation_and_zero_residual_drop() -> Result<()
 
     let tname = TableName::parse("docs_rag")?;
     // CAS mismatch fails closed without mutating the binding or generation activation timestamp.
-    let bad = engine.swap_table_name_binding(&tname, TableId(999), gen1_id, 1_500);
+    let bad = engine.swap_table_name_binding(&tname, TableId(999), gen1_id, &|| 1_500);
     assert!(matches!(bad, Err(Error::Conflict(_))));
     assert_eq!(engine.get_table_schema_by_name(&tname)?.id, gen0_id);
     assert_eq!(engine.get_table_generation(gen1_id)?, Some(g1.clone()));
 
     // Atomic CAS swap on `main` succeeds and persists `activated_at_ms` in the same commit.
-    let swapped = engine.swap_table_name_binding(&tname, gen0_id, gen1_id, 1_500)?;
+    let swapped = engine.swap_table_name_binding(&tname, gen0_id, gen1_id, &|| 1_500)?;
     assert_eq!(swapped.id, gen1_id);
     assert_eq!(engine.get_table_schema_by_name(&tname)?.id, gen1_id);
     assert_eq!(
@@ -214,11 +221,12 @@ fn generation_manifest_keys_and_zero_residual_cleanup() -> Result<()> {
     let schema1 = default_rag_table_schema(g1_id, &policy1)?;
     engine.create_table_with_generation(
         &schema0,
-        Some(&TableGeneration {
+        &TableGeneration {
             n: 0,
             provider_fingerprint: policy0.provider_fingerprint(),
-            activated_at_ms: Some(1_000),
-        }),
+            activated_at_ms: None,
+        },
+        &|| 1_000,
     )?;
     engine.create_hidden_generation_table(
         &schema1,
@@ -357,7 +365,7 @@ fn hidden_cleanup_serializes_with_activation_across_failover() -> Result<()> {
             let other = engine.clone();
             let binding = name.clone();
             *gate.competitor.lock() = Some(Box::new(move || {
-                other.swap_table_name_binding(&binding, old, active, 1500)?;
+                other.swap_table_name_binding(&binding, old, active, &|| 1_500)?;
                 Ok(())
             }));
             assert!(matches!(
@@ -372,7 +380,7 @@ fn hidden_cleanup_serializes_with_activation_across_failover() -> Result<()> {
                 other.delete_hidden_generation_table(discarded)
             }));
             assert!(matches!(
-                engine.swap_table_name_binding(&name, active, discarded, 2000),
+                engine.swap_table_name_binding(&name, active, discarded, &|| 2_000),
                 Err(Error::NotFound)
             ));
             assert!(matches!(

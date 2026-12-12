@@ -8,14 +8,13 @@ use crate::{
     table_runtime::{AgentAutoRagRpc, AutoRagBranchReader, BranchGeneration, TableRuntime},
 };
 use contracts::{
-    auto_rag::GenerationRetirement,
     block::{BlockBranchCloneResp, VolumeId},
-    branch::{AsOfPoint, BranchId, BranchRef, BranchStatus},
+    branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus, CreateBranchReq},
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     slab::SlabPort,
     table::{
-        BranchRpcError, BranchTableRpcReq, BranchTableRpcResp, TableBranchContext, TableGeneration,
-        TableId, TableSchema,
+        BranchRpcError, BranchTableRpcReq, BranchTableRpcResp, TableBranchContext, TableId,
+        TableSchema,
     },
 };
 use model::{Error, Result};
@@ -95,19 +94,23 @@ impl AgentBranchRpc {
         Ok(ctx.as_of_ms.map(|timestamp| (timestamp, None)))
     }
 
-    fn auto_index_generation_binding(
-        &self,
-        ctx: &TableBranchContext,
-        name: Option<&str>,
-        id: Option<TableId>,
-    ) -> Result<Option<BranchGeneration>> {
-        let Some((fork_as_of, _)) = self.resolve_branch_fork(ctx)? else {
-            return Ok(None);
-        };
-        self.auto_rag_rpc
-            .authority_engine()?
-            .auto_rag()
-            .branch_generation_binding(name, id, fork_as_of)
+    fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
+        req.validate()?;
+        if let BranchScope::Table(table) = &req.scope {
+            let as_of = match req.as_of {
+                Some(AsOfPoint::TimestampMs(timestamp)) => Some(timestamp),
+                _ => None,
+            };
+            return self
+                .auto_rag_rpc
+                .authority_engine()?
+                .auto_rag()
+                .with_generation_fork(table, as_of, |owner| match owner {
+                    Some(id) => self.branch_router.create_generation_branch(req, id),
+                    None => self.branch_router.create_branch(req),
+                });
+        }
+        self.branch_router.create_branch(req)
     }
 
     fn auto_index_generation(
@@ -122,62 +125,27 @@ impl AgentBranchRpc {
         self.auto_rag_rpc
             .authority_engine()?
             .auto_rag()
-            .branch_generation(name, id, fork_as_of, |table, pending| {
-                self.fork_generation_evidence(branch.as_ref()?, table, pending)
-            })
-    }
-
-    fn fork_generation_evidence(
-        &self,
-        branch: &BranchRef,
-        table: &str,
-        pending: TableId,
-    ) -> Option<(Box<TableSchema>, TableGeneration)> {
-        let binding = self.table_router.inspect_generation_binding(pending)?;
-        let ctx = TableBranchContext {
-            branch_name: Some(branch.branch_id.as_str().to_owned()),
-            as_of_ms: None,
-        };
-        match self.branch_router.describe_table(&ctx, table) {
-            BranchTableRpcResp::TableSchema(schema) => Some((schema, binding)),
-            _ => None,
-        }
+            .branch_generation(
+                name,
+                id,
+                fork_as_of,
+                branch
+                    .as_ref()
+                    .map(|branch| (branch, self as &dyn AutoRagBranchReader)),
+            )
     }
 
     // Schema pinning at the gateway means execution can also arrive with a cached TableId.
-    fn branch_vector_target<T>(
+    fn branch_read_target<T>(
         &self,
         ctx: &TableBranchContext,
         id: TableId,
         execute: impl FnOnce(&TableRuntime, TableId, &TableBranchContext) -> Result<T>,
     ) -> Result<T> {
-        let fork = self.resolve_branch_fork(ctx)?;
-        let binding = match &fork {
-            Some((fork_as_of, branch)) => self
-                .auto_rag_rpc
-                .authority_engine()?
-                .auto_rag()
-                .branch_generation(None, Some(id), *fork_as_of, |table, pending| {
-                    self.fork_generation_evidence(branch.as_ref()?, table, pending)
-                })?,
-            None => None,
-        };
+        let binding = self.auto_index_generation(ctx, None, Some(id))?;
         let table_id = binding.as_ref().map_or(id, |binding| binding.id);
         let runtime = self.table_runtime_for(table_id)?;
-        let effective_ctx = match (&binding, &fork) {
-            (Some(_), Some((fork_as_of, Some(branch)))) => {
-                match runtime.get_branch(&branch.branch_id) {
-                    Ok(_) => ctx.clone(),
-                    Err(Error::NotFound) => TableBranchContext {
-                        branch_name: None,
-                        as_of_ms: Some(ctx.as_of_ms.unwrap_or(*fork_as_of)),
-                    },
-                    Err(err) => return Err(err),
-                }
-            }
-            _ => ctx.clone(),
-        };
-        execute(&runtime, table_id, &effective_ctx).map_err(|error| {
+        execute(&runtime, table_id, ctx).map_err(|error| {
             if let Some(binding) = &binding
                 && matches!(error, Error::NotFound)
                 && matches!(runtime.get_table_schema(table_id), Err(Error::NotFound))
@@ -196,8 +164,30 @@ impl AgentBranchRpc {
         let Some(binding) = self.auto_index_generation(ctx, Some(table), None)? else {
             return Ok(None);
         };
-        if let Some(schema) = binding.fork_schema {
-            return Ok(Some(*schema));
+        if ctx
+            .branch_name
+            .as_deref()
+            .is_some_and(|name| name != "main")
+        {
+            let name = contracts::table::TableName::parse(table)?;
+            let owner = self
+                .branch_router
+                .router()
+                .shard_for_key_healthy(&binding.id.0.to_be_bytes())?;
+            let selector = contracts::branch::BranchSelector {
+                branch_name: ctx.branch_name.clone(),
+                as_of_ms: None,
+            };
+            let schema = self
+                .table_router
+                .get_table_schema_on_shard(&owner, &name, &selector)
+                .map_err(|err| binding.map_schema_error(err))?;
+            if schema.id != binding.id {
+                return Err(Error::conflict(
+                    "fork snapshot has a different generation binding",
+                ));
+            }
+            return Ok(Some(schema));
         }
         self.table_router
             .get_table_schema(binding.id)
@@ -214,6 +204,16 @@ impl AgentBranchRpc {
 }
 
 impl AutoRagBranchReader for AgentBranchRpc {
+    fn pinned_table(&self, branch: &BranchId, table: &str) -> Result<TableId> {
+        let ctx = TableBranchContext {
+            branch_name: Some(branch.as_str().to_owned()),
+            as_of_ms: None,
+        };
+        self.branch_router
+            .resolve_table_schema(&ctx, table)
+            .map(|schema| schema.id)
+    }
+
     fn list_branches(&self) -> Result<Vec<BranchRef>> {
         if self.all_shards_healthy() {
             let branches = self.branch_router.list_branches(None)?;
@@ -224,31 +224,6 @@ impl AutoRagBranchReader for AgentBranchRpc {
         Err(Error::backend_message(
             "cannot read branches from every shard",
         ))
-    }
-
-    fn describe_binding(&self, branch: &BranchId, table: &str) -> Result<Option<TableId>> {
-        let ctx = TableBranchContext {
-            branch_name: Some(branch.as_str().to_owned()),
-            as_of_ms: None,
-        };
-        match self.auto_index_generation_binding(&ctx, Some(table), None) {
-            Ok(Some(binding)) => {
-                return Ok((binding.state != GenerationRetirement::Dropped).then_some(binding.id));
-            }
-            Ok(None) => {}
-            Err(Error::NotFound) if self.all_shards_healthy() => return Ok(None),
-            Err(err) => return Err(err),
-        }
-        match self.branch_router.describe_table(&ctx, table) {
-            BranchTableRpcResp::TableSchema(schema) => Ok(Some(schema.id)),
-            BranchTableRpcResp::Err(error) => match error.into_model() {
-                Error::NotFound if self.all_shards_healthy() => Ok(None),
-                error => Err(error),
-            },
-            _ => Err(Error::corruption(
-                "unexpected branch DescribeTable response",
-            )),
-        }
     }
 }
 
@@ -264,9 +239,9 @@ impl BranchRpcHandler for AgentBranchRpc {
             BranchRpcReq::ResolveAsOf(as_of) => Ok(BranchRpcResp::ResolvedGen(
                 self.branch_router.resolve_as_of(as_of)?,
             )),
-            BranchRpcReq::CreateBranch(req) => Ok(BranchRpcResp::CreatedBranch(
-                self.branch_router.create_branch(&req)?,
-            )),
+            BranchRpcReq::CreateBranch(req) => {
+                Ok(BranchRpcResp::CreatedBranch(self.create_branch(&req)?))
+            }
             BranchRpcReq::DiffBranches(req) => {
                 Ok(BranchRpcResp::Diff(self.branch_router.diff_branches(&req)?))
             }
@@ -351,11 +326,11 @@ impl BranchRpcHandler for AgentBranchRpc {
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
-            BranchTableRpcReq::GetItem { req, ctx } => {
-                match self
-                    .table_runtime_for(req.table_id)
-                    .and_then(|rt| rt.get_item_branch(&req, Some(&ctx)))
-                {
+            BranchTableRpcReq::GetItem { mut req, ctx } => {
+                match self.branch_read_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
+                    req.table_id = table_id;
+                    rt.get_item_branch(&req, Some(target_ctx))
+                }) {
                     Ok(r) => BranchTableRpcResp::GetItem(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
@@ -378,26 +353,26 @@ impl BranchRpcHandler for AgentBranchRpc {
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
-            BranchTableRpcReq::Query { req, ctx } => {
-                match self
-                    .table_runtime_for(req.table_id)
-                    .and_then(|rt| rt.query_branch(&req, Some(&ctx)))
-                {
+            BranchTableRpcReq::Query { mut req, ctx } => {
+                match self.branch_read_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
+                    req.table_id = table_id;
+                    rt.query_branch(&req, Some(target_ctx))
+                }) {
                     Ok(r) => BranchTableRpcResp::Query(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
-            BranchTableRpcReq::Scan { req, ctx } => {
-                match self
-                    .table_runtime_for(req.table_id)
-                    .and_then(|rt| rt.scan_branch(&req, Some(&ctx)))
-                {
+            BranchTableRpcReq::Scan { mut req, ctx } => {
+                match self.branch_read_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
+                    req.table_id = table_id;
+                    rt.scan_branch(&req, Some(target_ctx))
+                }) {
                     Ok(r) => BranchTableRpcResp::Scan(r),
                     Err(e) => BranchTableRpcResp::Err(BranchRpcError::from_model(&e)),
                 }
             }
             BranchTableRpcReq::VectorQuery { mut req, ctx } => {
-                match self.branch_vector_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
+                match self.branch_read_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
                     req.table_id = table_id;
                     rt.vector_query_branch(&req, Some(target_ctx))
                 }) {
@@ -406,7 +381,7 @@ impl BranchRpcHandler for AgentBranchRpc {
                 }
             }
             BranchTableRpcReq::HybridQuery { mut req, ctx } => {
-                match self.branch_vector_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
+                match self.branch_read_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
                     req.table_id = table_id;
                     rt.hybrid_query_branch(&req, Some(target_ctx))
                 }) {
@@ -415,7 +390,7 @@ impl BranchRpcHandler for AgentBranchRpc {
                 }
             }
             BranchTableRpcReq::MultiVectorQuery { mut req, ctx } => {
-                match self.branch_vector_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
+                match self.branch_read_target(&ctx, req.table_id, |rt, table_id, target_ctx| {
                     req.table_id = table_id;
                     rt.multi_vector_query_branch(&req, Some(target_ctx))
                 }) {
