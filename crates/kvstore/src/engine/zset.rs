@@ -205,7 +205,7 @@ fn zadd_chunk(
 
         actions.push(TransactWriteAction::Put {
             table_id: engine.table_id(),
-            item: schema::meta_item(pk.to_owned(), &meta),
+            item: schema::meta_item(pk.to_owned(), &mut meta),
             condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
         });
         if is_new {
@@ -325,10 +325,10 @@ fn zrem_chunk(
         next.rev = KeyMeta::next_rev(Some(&prev));
 
         if next.len == 0 {
-            let tombstone = prev.tombstone();
+            let mut tombstone = prev.tombstone();
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.to_owned(), &tombstone),
+                item: schema::meta_item(pk.to_owned(), &mut tombstone),
                 condition: Some(schema::meta_cas_condition(Some(&prev))),
             });
             let idx = schema::key_index_key(ks, raw_key)?;
@@ -340,7 +340,7 @@ fn zrem_chunk(
         } else {
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.to_owned(), &next),
+                item: schema::meta_item(pk.to_owned(), &mut next),
                 condition: Some(schema::meta_cas_condition(Some(&prev))),
             });
         }

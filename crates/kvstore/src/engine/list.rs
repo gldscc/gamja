@@ -117,7 +117,7 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
             }
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &meta),
+                item: schema::meta_item(pk.clone(), &mut meta),
                 condition: Some(cond),
             });
             if let Some(idx) = idx_item {
@@ -136,7 +136,7 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
             }
             let mut actions = vec![TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &meta),
+                item: schema::meta_item(pk.clone(), &mut meta),
                 condition: Some(cond),
             }];
             if let Some(idx) = idx_item {
@@ -249,7 +249,7 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
         };
 
         let cond = schema::meta_cas_condition(Some(&prev));
-        let final_meta = if meta.len == 0 {
+        let mut final_meta = if meta.len == 0 {
             prev.tombstone()
         } else {
             meta.clone()
@@ -274,7 +274,7 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
             }
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &final_meta),
+                item: schema::meta_item(pk.clone(), &mut final_meta),
                 condition: Some(cond),
             });
             if let Some(idx) = idx_del {
@@ -290,7 +290,7 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
             // chunk delete failure never leaves head pointing at deleted rows.
             let mut actions = vec![TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &final_meta),
+                item: schema::meta_item(pk.clone(), &mut final_meta),
                 condition: Some(cond),
             }];
             if let Some(idx) = idx_del {
@@ -375,11 +375,7 @@ pub fn cmd_lrange(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
             Ok(r) => r,
             Err(e) => return e,
         };
-        for item in resp.items {
-            if let Some(AttributeValue::B(val)) = item.get(ATTR_VAL) {
-                out.push(RespValue::BulkString(Bytes::from(val.clone())));
-            }
-        }
+        append_list_page(&mut out, resp.items);
         match resp.last_evaluated_key {
             Some(lk) => start_key = Some(lk),
             None => break,
@@ -407,4 +403,12 @@ pub fn cmd_llen(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         return RespValue::error(ERR_WRONGTYPE);
     }
     RespValue::integer(meta.len as i64)
+}
+
+pub(super) fn append_list_page(out: &mut Vec<RespValue>, items: Vec<Item>) {
+    for mut item in items {
+        if let Some(AttributeValue::B(val)) = item.remove(ATTR_VAL) {
+            out.push(RespValue::BulkString(Bytes::from(val)));
+        }
+    }
 }

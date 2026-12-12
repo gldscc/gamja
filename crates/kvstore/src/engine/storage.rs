@@ -95,7 +95,7 @@ impl KvEngine {
         let Some(item) = self.get_item(schema::table_key(pk, META_SK))? else {
             return Ok(None);
         };
-        schema::parse_meta(&item).map(Some)
+        schema::parse_meta(item).map(Some)
     }
 
     pub(crate) fn get_live_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {

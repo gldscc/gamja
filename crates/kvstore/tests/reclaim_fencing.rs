@@ -277,7 +277,7 @@ fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
     let old_meta = schema::parse_meta(
         table
             .rows_for_pk(&pk1)
-            .iter()
+            .into_iter()
             .find(|(sk, _)| sk == schema::META_SK)
             .map(|(_, item)| item)
             .expect("old meta"),
@@ -327,7 +327,7 @@ fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
     let new_meta = schema::parse_meta(
         table
             .rows_for_pk(&pk1)
-            .iter()
+            .into_iter()
             .find(|(sk, _)| sk == schema::META_SK)
             .map(|(_, item)| item)
             .expect("new meta"),
@@ -386,7 +386,7 @@ fn same_type_recreation_after_tombstone_removal_fences_stale_mutation() {
     let new_meta2 = schema::parse_meta(
         table
             .rows_for_pk(&pk2)
-            .iter()
+            .into_iter()
             .find(|(sk, _)| sk == schema::META_SK)
             .map(|(_, item)| item)
             .expect("recreated h_aba_del meta"),

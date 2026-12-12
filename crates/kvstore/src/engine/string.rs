@@ -113,7 +113,7 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let new_meta = KeyMeta {
+        let mut new_meta = KeyMeta {
             kind: KeyType::String,
             version,
             rev: KeyMeta::next_rev(raw_meta.as_ref()),
@@ -131,7 +131,7 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         let actions = vec![
             TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &new_meta),
+                item: schema::meta_item(pk.clone(), &mut new_meta),
                 condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
             },
             TransactWriteAction::Put {
@@ -192,13 +192,13 @@ pub fn cmd_mget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
 
     let now = engine.now_ms();
     let mut values: HashMap<String, Bytes> = HashMap::with_capacity(items.len());
-    for item in items {
-        if let Some(AttributeValue::S(pk)) = item.get(ATTR_PK)
-            && let Ok(meta) = schema::parse_meta(&item)
+    for mut item in items {
+        if let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK)
+            && let Ok(meta) = schema::parse_meta(item)
             && meta.is_live(now)
             && meta.kind == KeyType::String
         {
-            values.insert(pk.clone(), Bytes::from(meta.val.unwrap_or_default()));
+            values.insert(pk, Bytes::from(meta.val.unwrap_or_default()));
         }
     }
 
@@ -253,11 +253,11 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         };
         let mut existing_meta: HashMap<String, KeyMeta> =
             HashMap::with_capacity(existing_items.len());
-        for item in existing_items {
-            if let Some(AttributeValue::S(pk)) = item.get(ATTR_PK) {
-                match schema::parse_meta(&item) {
+        for mut item in existing_items {
+            if let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK) {
+                match schema::parse_meta(item) {
                     Ok(meta) => {
-                        existing_meta.insert(pk.clone(), meta);
+                        existing_meta.insert(pk, meta);
                     }
                     Err(e) => return e,
                 }
@@ -274,7 +274,7 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let meta = KeyMeta {
+            let mut meta = KeyMeta {
                 kind: KeyType::String,
                 version,
                 rev: KeyMeta::next_rev(prev),
@@ -287,7 +287,7 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             };
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &meta),
+                item: schema::meta_item(pk.clone(), &mut meta),
                 condition: Some(schema::meta_cas_condition(prev)),
             });
             match schema::key_index_item(ks, raw_key, version, None) {
@@ -371,7 +371,7 @@ pub fn cmd_incr_by(
         let Some(next_val) = current.checked_add(delta) else {
             return RespValue::error("ERR increment or decrement would overflow");
         };
-        let new_meta = KeyMeta {
+        let mut new_meta = KeyMeta {
             kind: KeyType::String,
             version,
             rev: KeyMeta::next_rev(raw_meta.as_ref()),
@@ -392,7 +392,7 @@ pub fn cmd_incr_by(
             let actions = vec![
                 TransactWriteAction::Put {
                     table_id: engine.table_id(),
-                    item: schema::meta_item(pk.clone(), &new_meta),
+                    item: schema::meta_item(pk.clone(), &mut new_meta),
                     condition: Some(cond),
                 },
                 TransactWriteAction::Put {
@@ -403,7 +403,7 @@ pub fn cmd_incr_by(
             ];
             engine.transact_write_cond(actions)
         } else {
-            engine.put_item_cond(schema::meta_item(pk.clone(), &new_meta), Some(cond))
+            engine.put_item_cond(schema::meta_item(pk.clone(), &mut new_meta), Some(cond))
         };
 
         match write_res {

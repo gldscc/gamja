@@ -65,10 +65,10 @@ fn del_chunk_atomic(
         let items = engine.batch_get_chunked(&meta_keys)?;
         let now = engine.now_ms();
         let mut existing: HashMap<String, KeyMeta> = HashMap::with_capacity(items.len());
-        for item in items {
-            if let Some(AttributeValue::S(pk)) = item.get(ATTR_PK) {
-                let meta = schema::parse_meta(&item)?;
-                existing.insert(pk.clone(), meta);
+        for mut item in items {
+            if let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK) {
+                let meta = schema::parse_meta(item)?;
+                existing.insert(pk, meta);
             }
         }
 
@@ -86,10 +86,10 @@ fn del_chunk_atomic(
             if meta.is_live(now) {
                 deleted += 1;
             }
-            let tombstone = meta.tombstone();
+            let mut tombstone = meta.tombstone();
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &tombstone),
+                item: schema::meta_item(pk.clone(), &mut tombstone),
                 condition: Some(schema::meta_cas_condition(Some(meta))),
             });
             let idx_key = schema::key_index_key(ks, raw_key)?;
@@ -154,11 +154,11 @@ pub fn cmd_exists(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
 
     let now = engine.now_ms();
     let mut live_pks = HashSet::with_capacity(items.len());
-    for item in items {
-        if let Some(AttributeValue::S(pk)) = item.get(ATTR_PK)
-            && schema::parse_meta(&item).is_ok_and(|m| m.is_live(now))
+    for mut item in items {
+        if let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK)
+            && schema::parse_meta(item).is_ok_and(|m| m.is_live(now))
         {
-            live_pks.insert(pk.clone());
+            live_pks.insert(pk);
         }
     }
 
@@ -204,11 +204,11 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
                 Ok(k) => k,
                 Err(e) => return e,
             };
-            let tombstone = prev.tombstone();
+            let mut tombstone = prev.tombstone();
             let actions = vec![
                 TransactWriteAction::Put {
                     table_id: engine.table_id(),
-                    item: schema::meta_item(pk.clone(), &tombstone),
+                    item: schema::meta_item(pk.clone(), &mut tombstone),
                     condition: Some(schema::meta_cas_condition(Some(&prev))),
                 },
                 TransactWriteAction::Delete {
@@ -238,9 +238,10 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
             return RespValue::error("ERR invalid expire time");
         };
 
-        let mut next = prev.clone();
+        let condition = schema::meta_cas_condition(Some(&prev));
+        let mut next = prev;
         next.exp_ms = Some(exp_ms);
-        next.rev = KeyMeta::next_rev(Some(&prev));
+        next.rev = KeyMeta::next_rev(Some(&next));
         let idx_item = match schema::key_index_item(ks, &args[0], next.version, next.exp_ms) {
             Ok(i) => i,
             Err(e) => return e,
@@ -248,8 +249,8 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
         let actions = vec![
             TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &next),
-                condition: Some(schema::meta_cas_condition(Some(&prev))),
+                item: schema::meta_item(pk.clone(), &mut next),
+                condition: Some(condition),
             },
             TransactWriteAction::Put {
                 table_id: engine.table_id(),
