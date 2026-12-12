@@ -63,6 +63,12 @@ pub struct DirectoryService {
     lookup_index_ready: Arc<AtomicBool>,
 }
 
+pub(crate) struct ClientWrite {
+    client: OAuthClientRecord,
+    pk: String,
+    condition: ConditionExpr,
+}
+
 impl DirectoryService {
     pub fn new(
         store: VaultStore,
@@ -463,30 +469,85 @@ impl DirectoryService {
         client: OAuthClientRecord,
         raw_secret: Option<&str>,
     ) -> Result<OAuthClientRecord> {
+        let write = self.prepare_client_write(client)?;
         let hash = raw_secret.map(hash_password).transpose()?;
-        self.upsert_client_with_hash(client, hash)
+        self.commit_client_write(write, hash)
     }
 
-    pub fn upsert_client_with_hash(
+    // Bind the write to the exact row observed before any expensive hashing.
+    // A conflict must not implicitly reauthorize rotation against a newer row.
+    pub(crate) fn prepare_client_write(
         &self,
         mut client: OAuthClientRecord,
-        client_secret_hash: Option<String>,
-    ) -> Result<OAuthClientRecord> {
+    ) -> Result<ClientWrite> {
         validate_principal_tags(&client.principal_tags)?;
-        if let Some(hash) = client_secret_hash {
-            client.client_secret_hash = Some(hash);
+        if client.client_secret_hash.is_some() {
+            return Err(Error::InvalidArgument("unexpected client verifier".into()));
         }
         let pk = format!("{PK_CLIENT_PREFIX}{}#{}", client.tenant, client.client_id);
+        let previous = self.store.get_json_with_raw::<OAuthClientRecord>(
+            self.store.ids.idp_directory,
+            &pk,
+            SK_META,
+        )?;
+        let condition =
+            auth::scim::user_row_condition(previous.as_ref().map(|(_, raw)| raw.as_str()));
+        if let Some((stored, _)) = previous {
+            if stored.tenant != client.tenant
+                || stored.client_id != client.client_id
+                || stored.confidential != client.confidential
+            {
+                return Err(Error::InvalidArgument(
+                    "client identity and confidentiality are immutable".into(),
+                ));
+            }
+            client.client_secret_hash = stored.client_secret_hash;
+        }
+        Ok(ClientWrite {
+            client,
+            pk,
+            condition,
+        })
+    }
+
+    pub(crate) fn commit_client_write(
+        &self,
+        write: ClientWrite,
+        rotation: Option<String>,
+    ) -> Result<OAuthClientRecord> {
+        let ClientWrite {
+            mut client,
+            pk,
+            condition,
+        } = write;
+        if let Some(hash) = rotation {
+            if !client.confidential || hash.is_empty() {
+                return Err(Error::InvalidArgument("invalid client secret".into()));
+            }
+            client.client_secret_hash = Some(hash);
+        }
+        if client.confidential
+            && client
+                .client_secret_hash
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
+            return Err(Error::InvalidArgument(
+                "confidential client requires a secret".into(),
+            ));
+        }
         let gsi_cid = format!("{}#{}", client.tenant, client.client_id);
-        self.store.put_json(
+        self.store.put_json_if(
             self.store.ids.idp_directory,
             &pk,
             SK_META,
             &client,
+            condition,
             |item| {
                 item.insert("gsi_client_id_pk".to_owned(), AttributeValue::S(gsi_cid));
             },
         )?;
+        client.client_secret_hash = None;
         Ok(client)
     }
 
