@@ -6,7 +6,7 @@ use crate::{
         cdc_gate::CdcEmission,
         codec::{ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SplitFenceState, decode_slab_row_ptrs},
         projection::{ItemTransition, apply_item_transition, load_split_state_tx},
-        split_codec::{row_pk_bounds, split_purge_ranges},
+        split_codec::{row_pk_bounds, split_purge_ranges, validate_split_range},
         store_io::{SnapshotRangeScan, scan_snapshot_range, scan_snapshot_range_limited},
     },
     keys,
@@ -15,7 +15,7 @@ use contracts::{
     slab::{ExtentPtr, ScopedSlabWrite, SlabPort},
     table::{SplitPurgeReq, SplitSealReq, TableId, TableKey, split_fence_token_mismatch_error},
 };
-use model::Result;
+use model::{Error, Result};
 
 /// Binds a target partition's `SplitFenceState` to `op_id` before importing snapshot pages,
 /// rejecting retired or superseded operations and retiring any older unsealed import owner.
@@ -87,25 +87,36 @@ pub(super) fn check_split_import_fence(fence: &SplitFenceState, op_id: u64) -> R
     Ok(())
 }
 
-/// Verifies that a purge request for `req.op_id` is authorized against `fence`.
-/// Returns `Ok(true)` to execute the purge, `Ok(false)` when this exact op already retired the
-/// source fence to `[keep_start_pk, keep_end_pk)`, or `Err` if stale/superseded.
-pub(super) fn check_split_purge_fence(
-    fence: &SplitFenceState,
-    req: &SplitPurgeReq,
-) -> Result<bool> {
+pub(super) struct SplitKeepRange<'a> {
+    pub start: &'a [u8],
+    pub end: Option<&'a [u8]>,
+}
+
+/// Authorize both the snapshot scan and the transaction against the same request.
+/// Only an exact retry of a retired operation may skip the purge.
+pub(super) fn check_split_purge_fence<'a>(
+    fence: &'a SplitFenceState,
+    req: &'a SplitPurgeReq,
+) -> Result<Option<SplitKeepRange<'a>>> {
+    validate_split_range(&req.keep_start_pk, req.keep_end_pk.as_deref())?;
     if req.op_id == 0 {
-        return Ok(true);
+        return Ok(Some(SplitKeepRange {
+            start: &req.keep_start_pk,
+            end: req.keep_end_pk.as_deref(),
+        }));
     }
-    if fence.owner_token == req.op_id && req.op_id > fence.retired_op_watermark {
-        return Ok(true);
-    }
-    if fence.owner_token == 0
-        && fence.retired_op_watermark == req.op_id
-        && fence.start_pk == req.keep_start_pk
-        && fence.end_pk == req.keep_end_pk
-    {
-        return Ok(false);
+    let active = fence.owner_token == req.op_id && req.op_id > fence.retired_op_watermark;
+    let retired = fence.owner_token == 0 && fence.retired_op_watermark == req.op_id;
+    if active || retired {
+        if fence.start_pk != req.keep_start_pk || fence.end_pk != req.keep_end_pk {
+            return Err(Error::Conflict(
+                "split purge keep range differs from fence".into(),
+            ));
+        }
+        return Ok(active.then_some(SplitKeepRange {
+            start: &fence.start_pk,
+            end: fence.end_pk.as_deref(),
+        }));
     }
     let actual = if fence.owner_token != 0 {
         fence.owner_token
