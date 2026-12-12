@@ -115,9 +115,31 @@ class DeploySelectionTests(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][-2:], ["--binaries", "gamja-gw-sqs"])
 
 
+def _workspace_with_member(name: str) -> dict:
+    meta = pipeline.workspace_metadata(pipeline.REPO_ROOT)
+    meta["workspace_members"].append(name)
+    meta["packages"].append(
+        {
+            "name": name,
+            "id": name,
+            "dependencies": [],
+            "manifest_path": str(
+                pipeline.REPO_ROOT / "extensions" / name / "Cargo.toml"
+            ),
+        }
+    )
+    return meta
+
+
+def _workspace_timings() -> dict:
+    timings = pipeline.load_timings()
+    pipeline.seed_packages(timings, pipeline.workspace_packages())
+    return timings
+
+
 class PlanTests(unittest.TestCase):
     def test_real_manifest_packs_two_jobs_within_spread_and_partitions_workspace(self) -> None:
-        timings = pipeline.load_timings()
+        timings = _workspace_timings()
         plan = pipeline.plan_test_jobs(timings)
         errors = pipeline.verify_partitions(plan, pipeline.workspace_packages(), timings)
         self.assertEqual(errors, [])
@@ -269,9 +291,10 @@ class PlanTests(unittest.TestCase):
         timings = _timings({"a": (1.0, 0.0), "b": (1.0, 0.0)})
         plan = {
             "assignments": [["a", pipeline.DEPLOY_UNIT], ["a"]],  # no metrics unit
-            "loads_secs": [100.0, 10.0, 1, 1, 1],
+            "loads_secs": [100.0, 10.0],
             "spread": 0.9,
         }
+        self.assertEqual(len(plan["loads_secs"]), len(plan["assignments"]))
         joined = "\n".join(pipeline.verify_partitions(plan, {"a", "b", "gamja"}, timings))
         self.assertIn("packed into both", joined)
         self.assertIn("not packed", joined)
@@ -329,7 +352,7 @@ def _archive_like_nextest(plan: dict, built: dict[str, str], *, hotpath: bool = 
 
 class ShardArchiveTests(unittest.TestCase):
     def test_real_plan_archive_partition_equals_the_test_job_plan(self) -> None:
-        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        plan = pipeline.plan_test_jobs(_workspace_timings())
         for units in plan["assignments"]:
             expr = pipeline.archive_filterset(units)
             planned = {pipeline.unit_package(u) for u in units} - {None}
@@ -342,7 +365,7 @@ class ShardArchiveTests(unittest.TestCase):
                     self.assertIn(job, owners[pipeline.unit_archive_key(unit)])
 
     def test_real_plan_lands_every_test_binary_in_exactly_one_shard(self) -> None:
-        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        plan = pipeline.plan_test_jobs(_workspace_timings())
         self.assertFalse(any(":" in u for a in plan["assignments"] for u in a), "real plan has no split packages")
         built = _built_for(plan)
         archived = _archive_like_nextest(plan, built)
@@ -416,7 +439,7 @@ class ShardArchiveTests(unittest.TestCase):
         self.assertIn("must not set `archive.include`", "\n".join(pipeline.validate_archive_config(bad)))
 
     def test_shard_plan_file_is_bound_to_its_job(self) -> None:
-        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        plan = pipeline.plan_test_jobs(_workspace_timings())
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "plan.json"
             path.write_text(json.dumps({"job": 2, **plan}), encoding="utf-8")
@@ -505,10 +528,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_unseen_workspace_member_is_selected_without_a_manifest_edit(self) -> None:
         name = "orchard-observer"
-        meta = pipeline.workspace_metadata(pipeline.REPO_ROOT)
-        meta["workspace_members"].append(name)
-        meta["packages"].append(dict(name=name, id=name, dependencies=[],
-                                     manifest_path=str(pipeline.REPO_ROOT / "extensions" / name / "Cargo.toml")))
+        meta = _workspace_with_member(name)
         scope = pipeline.affected.ci_scope([f"extensions/{name}/src/lib.rs"], meta)
         self.assertEqual(scope["test_packages"], [name])
         timings = pipeline.scoped_timings(pipeline.load_timings(), scope)
@@ -1049,16 +1069,24 @@ class ExecutionTests(unittest.TestCase):
         renamed = CI_YML.replace(f"- name: {pipeline.DOWNLOAD_STEP}", "- name: Fetch shard")
         self.assertIn("measure reads its span", "\n".join(pipeline.validate_workflow_ssot(renamed)))
 
+    def _write_build_report(self, path: pathlib.Path) -> None:
+        report = {
+            "shard_archive_bytes": [16 * 2**20, 0],
+            "shard_assignments": [["pool"], []],
+            "shard_content_bytes": [{"pool": 16 * 2**20}, {}],
+        }
+        count = len(report["shard_assignments"])
+        self.assertEqual(count, pipeline.TEST_JOBS)
+        self.assertEqual(len(report["shard_archive_bytes"]), count)
+        self.assertEqual(len(report["shard_content_bytes"]), count)
+        path.write_text(json.dumps(report), encoding="utf-8")
+
     def test_measure_takes_slowest_attempt_per_unit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             bdir = root / "build-report-3"
             bdir.mkdir()
-            (bdir / "build-report.json").write_text(json.dumps({
-                "shard_archive_bytes": [16 * 2**20, 0, 0, 0, 0],
-                "shard_assignments": [["pool"], []],
-                "shard_content_bytes": [{"pool": 16 * 2**20}, {}, {}, {}, {}],
-            }), encoding="utf-8")
+            self._write_build_report(bdir / "build-report.json")
             rdir = root / pipeline.report_artifact_name(3, 1)
             rdir.mkdir()
             (rdir / "junit-fast-packages.xml").write_text(
@@ -1106,11 +1134,7 @@ class ExecutionTests(unittest.TestCase):
             bdir = root / "build-report-1"
             bdir.mkdir()
             build = bdir / "build-report.json"
-            build.write_text(json.dumps({
-                "shard_archive_bytes": [16 * 2**20, 0, 0, 0, 0],
-                "shard_assignments": [["pool"], []],
-                "shard_content_bytes": [{"pool": 16 * 2**20}, {}, {}, {}, {}],
-            }), encoding="utf-8")
+            self._write_build_report(build)
             rdir = root / pipeline.report_artifact_name(1, 1)
             rdir.mkdir()
             report = rdir / "job-report.json"
@@ -1279,10 +1303,31 @@ class ExecutionTests(unittest.TestCase):
         staged = sorted(str(p.relative_to(root)) for p in (root / pipeline.SHARD_STAGE_DIR).rglob("*") if p.is_file())
         return rc, calls, report, root, staged
 
+    def test_full_workspace_partitions_and_archives_an_unmeasured_member(self) -> None:
+        name = "orchard-observer"
+        meta = _workspace_with_member(name)
+        self.assertNotIn(name, pipeline.load_timings()["units"])
+        with mock.patch.object(pipeline, "workspace_metadata", return_value=meta):
+            packages = pipeline.workspace_packages()
+            self.assertIn(name, packages)
+            timings = _workspace_timings()
+            rc, calls, report, _, _ = self._build_archive()
+
+        plan = pipeline.plan_test_jobs(timings)
+        self.assertEqual(pipeline.verify_partitions(plan, packages, timings), [])
+
+        self.assertEqual(rc, 0, report["failed"])
+        self.assertEqual(report["shard_assignments"], plan["assignments"])
+        filters = [
+            cmd[cmd.index("-E") + 1] for _, cmd in calls if "--archive-file" in cmd
+        ]
+        self.assertEqual(sum(f"package(={name})" in expr for expr in filters), 1)
+        self.assertNotIn(name, pipeline.load_timings()["units"])
+
     def test_build_archive_cuts_one_archive_per_job_from_the_shared_plan(self) -> None:
         rc, calls, report, root, staged = self._build_archive()
         self.assertEqual(rc, 0, report["failed"])
-        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        plan = pipeline.plan_test_jobs(_workspace_timings())
         names = [c[0] for c in calls]
         self.assertEqual(names[:1], ["build tests"])
         self.assertEqual(sorted(names[1:]), [f"archive test ({j})" for j in range(1, pipeline.TEST_JOBS + 1)])
@@ -1319,7 +1364,7 @@ class ExecutionTests(unittest.TestCase):
             self.assertLessEqual(abs(sum(content.values()) - 1000), len(content))
 
     def test_build_archive_fails_when_a_binary_misses_its_shard(self) -> None:
-        plan = pipeline.plan_test_jobs(pipeline.load_timings())
+        plan = pipeline.plan_test_jobs(_workspace_timings())
         shards = _archive_like_nextest(plan, _built_for(plan))
         shards[1] = shards[1] | shards[0]
         rc, _, report, _, _ = self._build_archive(archived=shards)
