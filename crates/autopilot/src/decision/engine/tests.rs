@@ -61,6 +61,7 @@ async fn evaluate(engine: &mut DecisionEngine, kind: &str) -> DecisionEvalResult
             next_card_seq: &mut 1,
         })
         .await
+        .unwrap()
 }
 
 fn rules() -> RuleSet {
