@@ -321,15 +321,7 @@ impl OidcIdp {
             return Err(Error::Unauthorized);
         }
         if rec.used {
-            self.kill_refresh_family(&rec.family_id)?;
-            let _ = self.audit.record(AuditInput {
-                tenant: &rec.tenant,
-                actor: &rec.user_id,
-                action: "oidc:RefreshReplayKilledFamily",
-                target: &rec.family_id,
-                outcome: "denied",
-            });
-            return Err(Error::Unauthorized);
+            return self.deny_refresh_replay(&rec);
         }
         rec.used = true;
         let exp = Some(rec.expires_at_sec);
@@ -348,15 +340,7 @@ impl OidcIdp {
             },
         ) {
             if matches!(err, Error::Conflict(_)) {
-                self.kill_refresh_family(&rec.family_id)?;
-                let _ = self.audit.record(AuditInput {
-                    tenant: &rec.tenant,
-                    actor: &rec.user_id,
-                    action: "oidc:RefreshReplayKilledFamily",
-                    target: &rec.family_id,
-                    outcome: "denied",
-                });
-                return Err(Error::Unauthorized);
+                return self.deny_refresh_replay(&rec);
             }
             return Err(err);
         }
@@ -371,6 +355,18 @@ impl OidcIdp {
             auth_time: rec.auth_time,
             token_purpose: TOKEN_PURPOSE_INTERACTIVE,
         })
+    }
+
+    fn deny_refresh_replay(&self, rec: &StoredRefreshToken) -> Result<TokenResponse> {
+        self.kill_refresh_family(&rec.family_id)?;
+        let _ = self.audit.record(AuditInput {
+            tenant: &rec.tenant,
+            actor: &rec.user_id,
+            action: "oidc:RefreshReplayKilledFamily",
+            target: &rec.family_id,
+            outcome: "denied",
+        });
+        Err(Error::Unauthorized)
     }
 
     fn kill_refresh_family(&self, family_id: &str) -> Result<()> {
@@ -552,3 +548,6 @@ fn unused_condition(prev_payload: &str) -> ConditionExpr {
         expr_attr_values,
     }
 }
+
+#[cfg(test)]
+mod tests;
