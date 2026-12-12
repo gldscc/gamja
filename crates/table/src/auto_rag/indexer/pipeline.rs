@@ -206,13 +206,10 @@ fn plan_chunks<'src>(
     let format = ContentFormat::detect(req.content_type, req.object_key);
     let mut planned = Vec::new();
     for src in source_chunks {
-        let src_hash = src.blake3_hex.as_str();
-        if chunker::is_likely_binary(src.bytes) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(src.bytes) else {
+        let Some(text) = src.as_text() else {
             continue;
         };
+        let src_hash = src.blake3_hex.as_str();
         let chunks = chunker::chunk_text(
             text,
             format,
@@ -630,5 +627,124 @@ mod tests {
         assert!(PolicyRevisionSuperseded::is_err(&error));
         assert_eq!(*embedder.calls.lock(), [vec!["first"], vec!["second"]]);
         assert!(planned[1..].iter().all(|slot| slot.cached_emb.is_none()));
+    }
+
+    fn plan_test_policy() -> Result<contracts::auto_rag::AutoRagPolicy> {
+        contracts::auto_rag::CreateAutoRagPolicyReq {
+            policy_id: "plan-utf8-policy".into(),
+            source_bucket: "docs".into(),
+            prefix_filter: "guides/".into(),
+            target_table: "rag_plan_utf8_tbl".into(),
+            vector_index_name: None,
+            sparse_index_name: Some("rag_bm25".into()),
+            chunk_tokens: 64,
+            chunk_overlap: 0,
+            sparse_bm25: true,
+            dense_embed: None,
+            max_object_bytes: 1024 * 1024,
+            enabled: true,
+        }
+        .into_policy(1_700_000_000_000)
+    }
+
+    #[test]
+    fn plan_chunks_preserves_full_cjk_coverage_across_mid_codepoint_exact_splits() -> Result<()> {
+        let policy = plan_test_policy()?;
+        let doc = "감자 스토리지 자동 인덱싱 문서입니다.\n\n다국어 텍스트 日本語と한국어와 🚀 이모지를 포함한 본문이 바이트 경계에서 분할되어도 손실이 없어야 합니다.";
+        let raw = doc.as_bytes();
+
+        // Contiguous single-buffer FastCDC baseline.
+        let contiguous_src =
+            diff::split_fastcdc_source_chunks(raw, model::cdc::FastCdcParams::default());
+        let contiguous_req = IndexObjectRequest {
+            policy: &policy,
+            bucket: "docs",
+            object_key: "guides/cjk.txt",
+            etag: Some("etag-cjk"),
+            content_type: Some("text/plain"),
+            payload: raw,
+            exact_source_chunks: None,
+            prev_record: None,
+            now_ms: 1_700_000_000_000,
+        };
+        let contiguous_planned = plan_chunks(&contiguous_req, &contiguous_src);
+        let contiguous_text: String = contiguous_planned.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(contiguous_text, doc);
+
+        // Split directly inside a 3-byte Korean character and a 4-byte emoji.
+        let split_korean_a = doc.find("다국어").expect("needle present") + 1;
+        let split_korean_b = doc.find("본문").expect("needle present") + 2;
+        assert!(!doc.is_char_boundary(split_korean_a));
+        assert!(!doc.is_char_boundary(split_korean_b));
+
+        let exact_chunks = [
+            vec![],
+            raw[..split_korean_a].to_vec(),
+            vec![],
+            raw[split_korean_a..split_korean_b].to_vec(),
+            raw[split_korean_b..].to_vec(),
+            vec![],
+        ];
+        let exact_src = diff::from_exact_source_chunks(&exact_chunks);
+        let exact_req = IndexObjectRequest {
+            payload: &[],
+            exact_source_chunks: Some(&exact_chunks),
+            ..contiguous_req
+        };
+        let exact_planned = plan_chunks(&exact_req, &exact_src);
+        let exact_text: String = exact_planned.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(exact_text, contiguous_text);
+
+        // Also split inside a 4-byte emoji followed by whitespace (chunk_text trims chunk edges,
+        // so verify zero character loss across all non-whitespace text).
+        let split_emoji = doc.find('🚀').expect("emoji present") + 2;
+        assert!(!doc.is_char_boundary(split_emoji));
+        let emoji_chunks = [raw[..split_emoji].to_vec(), raw[split_emoji..].to_vec()];
+        let emoji_src = diff::from_exact_source_chunks(&emoji_chunks);
+        let emoji_planned = plan_chunks(
+            &IndexObjectRequest {
+                payload: &[],
+                exact_source_chunks: Some(&emoji_chunks),
+                ..contiguous_req
+            },
+            &emoji_src,
+        );
+        let strip_ws = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let emoji_joined: String = emoji_planned.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(strip_ws(&emoji_joined), strip_ws(&contiguous_text));
+        assert!(emoji_joined.contains('🚀'));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_chunks_skips_truncated_invalid_utf8_and_empty_inputs_consistently() -> Result<()> {
+        let policy = plan_test_policy()?;
+        let base_req = IndexObjectRequest {
+            policy: &policy,
+            bucket: "docs",
+            object_key: "guides/edge.txt",
+            etag: Some("etag-edge"),
+            content_type: Some("text/plain"),
+            payload: &[],
+            exact_source_chunks: None,
+            prev_record: None,
+            now_ms: 1_700_000_000_000,
+        };
+
+        // Empty caller chunks.
+        let empty_chunks = [vec![], vec![]];
+        let empty_src = diff::from_exact_source_chunks(&empty_chunks);
+        assert!(plan_chunks(&base_req, &empty_src).is_empty());
+
+        // Single chunk ending mid-codepoint (truncated UTF-8 at EOF).
+        let truncated = ["한글".as_bytes()[..5].to_vec()];
+        let truncated_src = diff::from_exact_source_chunks(&truncated);
+        assert!(plan_chunks(&base_req, &truncated_src).is_empty());
+
+        // Invalid UTF-8 in second chunk must not silently drop only one chunk and index the other.
+        let invalid = [b"valid first chunk".to_vec(), vec![0xFF, 0xFE]];
+        let invalid_src = diff::from_exact_source_chunks(&invalid);
+        assert!(plan_chunks(&base_req, &invalid_src).is_empty());
+        Ok(())
     }
 }
