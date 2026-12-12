@@ -225,7 +225,7 @@ fn checked_total(mut lengths: impl Iterator<Item = usize>) -> Result<usize> {
         .ok_or_else(|| Error::corruption("slab payload size overflow"))
 }
 
-fn declared_bytes(ptrs: &[ExtentPtr]) -> Result<usize> {
+pub(super) fn declared_bytes(ptrs: &[ExtentPtr]) -> Result<usize> {
     checked_total(ptrs.iter().map(|ptr| ptr.raw_len as usize))
 }
 

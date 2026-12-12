@@ -9,6 +9,8 @@ pub(crate) use exec::PendingSlabRelease;
 #[cfg(test)]
 mod multivec_tests;
 #[cfg(test)]
+mod preimage_tests;
+#[cfg(test)]
 mod tests;
 
 use self::codec::{
@@ -171,6 +173,8 @@ impl TableWriteTx {
 
     pub(crate) fn commit_slab_actions(&mut self) -> Vec<ExtentPtr> {
         let _ = self.staged_extents.disarm_after_kv_commit();
+        #[cfg(test)]
+        preimage_tests::record_releases(&self.pending_slab_releases);
         std::mem::take(&mut self.pending_slab_releases)
     }
 
@@ -250,14 +254,11 @@ impl TableWriteTx {
     }
 
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        if let Some(entry) = self.staged.get(key) {
-            return Ok(entry.as_slice().map(<[u8]>::to_vec));
-        }
-        let snap = self
-            .snapshot
-            .as_ref()
-            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-        snap.get_with(key, |raw| Ok(raw.to_vec()))
+        self.with_value(key, |raw| {
+            #[cfg(test)]
+            preimage_tests::record_copy(key, raw.len());
+            Ok(raw.to_vec())
+        })
     }
 
     /// Borrows the current value for `key` (staged or snapshot) without heap-copying inline bytes.
@@ -276,6 +277,8 @@ impl TableWriteTx {
             .snapshot
             .as_ref()
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+        #[cfg(test)]
+        preimage_tests::record_read(key);
         snap.get_with(key, f)
     }
 

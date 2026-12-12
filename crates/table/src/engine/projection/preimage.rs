@@ -1,10 +1,14 @@
 use crate::{
     engine::{
-        codec::{decode_row_from_write_tx_with_limit, row_is_expired, stored_row_logical_bytes},
+        codec::{
+            declared_bytes, decode_row_from_write_tx_with_limit, decode_slab_row_ptrs,
+            row_is_expired, stored_row_logical_bytes,
+        },
         write_tx::TableWriteTx,
     },
     keys,
 };
+use contracts::slab::ExtentPtr;
 use contracts::table::{Item, MAX_ITEM_BYTES, TableId, TableKey};
 use model::Result;
 
@@ -14,9 +18,25 @@ pub(crate) struct RowPreimage {
     pub(crate) item: Option<Item>,
     pub(crate) logical_bytes: usize,
     expired: bool,
+    releases: Vec<ExtentPtr>,
 }
 
 impl RowPreimage {
+    // Keep ownership with the transaction's savepoint and commit machinery.
+    pub(super) fn schedule_releases(&self, tx: &mut TableWriteTx) {
+        for &ptr in &self.releases {
+            tx.schedule_slab_release(ptr);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_cdc(item: Option<Item>) -> Self {
+        Self {
+            item,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn logical_item(&self) -> Option<&Item> {
         if self.expired {
             None
@@ -33,13 +53,17 @@ pub(crate) fn load_row_preimage_tx(
 ) -> Result<RowPreimage> {
     Ok(tx
         .with_value(row_key, |raw| {
+            let item = decode_row_from_write_tx_with_limit(tx, raw, max_item_bytes)?;
+            let releases = decode_slab_row_ptrs(raw)?;
+            let logical_bytes = if releases.is_empty() {
+                stored_row_logical_bytes(raw)?
+            } else {
+                declared_bytes(&releases)?
+            };
             Ok(RowPreimage {
-                item: Some(decode_row_from_write_tx_with_limit(
-                    tx,
-                    raw,
-                    max_item_bytes,
-                )?),
-                logical_bytes: stored_row_logical_bytes(raw)?,
+                item: Some(item),
+                logical_bytes,
+                releases,
                 expired: row_is_expired(raw),
             })
         })?

@@ -274,24 +274,18 @@ impl TableEngine {
                 while cur < total {
                     match &parsed.rows[cur] {
                         SplitSnapshotRow::InlineItem { key, item } => {
-                            let existing = crate::engine::projection::load_row_tx_with_limit(
+                            let old = crate::engine::projection::load_row_preimage_tx(
                                 tx,
-                                table_id,
-                                key,
+                                &keys::row_key(table_id, key)?,
                                 schema.max_item_bytes(),
                             )?;
-                            let (old_item, old_bytes) = match existing {
-                                Some((doc, len)) => (Some(doc), len),
-                                None => (None, 0),
-                            };
                             apply_item_transition(
                                 tx,
                                 ItemTransition {
                                     schema: &schema,
                                     partition_id: self.default_partition_id,
                                     key,
-                                    old_item: old_item.as_ref(),
-                                    old_logical_bytes: old_bytes,
+                                    old: &old,
                                     new_item: Some(item),
                                     preencoded_raw: None,
                                     timestamp_ms: now_ms,
@@ -381,24 +375,18 @@ impl TableEngine {
                 raw,
                 schema.max_item_bytes(),
             )?;
-            let existing = crate::engine::projection::load_row_tx_with_limit(
+            let old = crate::engine::projection::load_row_preimage_tx(
                 tx,
-                schema.id,
-                key,
+                &keys::row_key(schema.id, key)?,
                 schema.max_item_bytes(),
             )?;
-            let (old_item, old_bytes) = match existing {
-                Some((doc, len)) => (Some(doc), len),
-                None => (None, 0),
-            };
             apply_item_transition(
                 tx,
                 ItemTransition {
                     schema,
                     partition_id: self.default_partition_id,
                     key,
-                    old_item: old_item.as_ref(),
-                    old_logical_bytes: old_bytes,
+                    old: &old,
                     new_item: Some(&item),
                     preencoded_raw: Some(raw),
                     timestamp_ms: now_ms,
