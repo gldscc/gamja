@@ -79,18 +79,11 @@ impl ControllerExternalAuthUpsertReq {
         }
         match self.change {
             ExternalAuthSection::Oidc(o) => {
-                if let Some(secret) = o.client_secret.filter(|s| !s.is_empty()) {
+                let (config, secret) = o.into_config_and_secret();
+                if let Some(secret) = secret {
                     current.oidc_client_secret = Some(secret);
                 }
-                cfg.oidc = OidcExternalAuthConfig {
-                    enabled: o.enabled,
-                    preset: o.preset,
-                    issuer_url: o.issuer_url.trim().into(),
-                    client_id: o.client_id.trim().into(),
-                    admin_claim: o.admin_claim.trim().into(),
-                    admin_value: o.admin_value.trim().into(),
-                    client_secret_masked: None,
-                };
+                cfg.oidc = config;
             }
             ExternalAuthSection::Saml(s) => {
                 let trim =

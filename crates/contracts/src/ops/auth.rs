@@ -201,6 +201,21 @@ pub struct OidcExternalAuthUpsertReq {
     pub admin_value: String,
 }
 
+impl OidcExternalAuthUpsertReq {
+    fn into_config_and_secret(self) -> (OidcExternalAuthConfig, Option<SecretString>) {
+        let config = OidcExternalAuthConfig {
+            enabled: self.enabled,
+            preset: self.preset,
+            issuer_url: self.issuer_url.trim().into(),
+            client_id: self.client_id.trim().into(),
+            admin_claim: self.admin_claim.trim().into(),
+            admin_value: self.admin_value.trim().into(),
+            client_secret_masked: None,
+        };
+        (config, self.client_secret.filter(|s| !s.is_empty()))
+    }
+}
+
 /// Upsert payload for SAML 2.0 configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
