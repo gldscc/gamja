@@ -49,8 +49,7 @@ impl PendingColdReconcile {
         if self.keys.contains_key(&key) || self.keys.len() < MAX_PENDING_COLD_MANIFEST_RECONCILE {
             self.keys.insert(key, (kind, generation));
         } else {
-            self.full_reload = true;
-            self.keys.clear();
+            self.mark_full_reload();
         }
     }
 
@@ -132,18 +131,7 @@ impl ColdTierRuntime {
         let gen_before = self.reconcile.state.lock().generation;
         match seed_cold_index_bytes(store, self.slab_port.as_ref()) {
             Ok((entries, failed_keys, _)) => {
-                let mut state = self.reconcile.state.lock();
-                if state.generation == gen_before {
-                    self.vector_perf.replace_cold_index_bytes(entries);
-                    state.full_reload = false;
-                    state.keys.clear();
-                    for (key, kind) in failed_keys {
-                        state.record_failed(key, kind, gen_before);
-                    }
-                } else {
-                    state.mark_full_reload();
-                }
-                self.reconcile.sync_flag(&state);
+                self.publish_cold_reload(gen_before, entries, failed_keys);
             }
             Err(err) => {
                 log::warn(
@@ -156,6 +144,27 @@ impl ColdTierRuntime {
                 self.reconcile.sync_flag(&state);
             }
         }
+    }
+
+    fn publish_cold_reload(
+        &self,
+        gen_before: u64,
+        entries: Vec<(Vec<u8>, u64)>,
+        failed_keys: Vec<(Vec<u8>, ColdManifestKind)>,
+    ) {
+        let mut state = self.reconcile.state.lock();
+        if state.generation == gen_before {
+            self.vector_perf.replace_cold_index_bytes(entries);
+            state.full_reload = false;
+            state.keys.clear();
+            for (key, kind) in failed_keys {
+                state.record_failed(key, kind, gen_before);
+            }
+        } else {
+            // A concurrent update superseded the snapshot, including its failed keys.
+            state.mark_full_reload();
+        }
+        self.reconcile.sync_flag(&state);
     }
 
     pub(super) fn reconcile_if_pending(&self, store: &Store) {
@@ -193,18 +202,7 @@ impl ColdTierRuntime {
         if full_reload {
             let (entries, failed_keys, first_err) =
                 seed_cold_index_bytes(store, self.slab_port.as_ref())?;
-            let mut state = self.reconcile.state.lock();
-            if state.generation == gen_before {
-                self.vector_perf.replace_cold_index_bytes(entries);
-                state.full_reload = false;
-                state.keys.clear();
-                for (key, kind) in failed_keys {
-                    state.record_failed(key, kind, gen_before);
-                }
-            } else {
-                state.mark_full_reload();
-            }
-            self.reconcile.sync_flag(&state);
+            self.publish_cold_reload(gen_before, entries, failed_keys);
             return match first_err {
                 Some(err) => Err(err),
                 None => Ok(()),
@@ -457,6 +455,7 @@ mod tests {
     struct FailingGetSlabPort {
         inner: Arc<dyn SlabPort>,
         fail_get: AtomicBool,
+        on_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl FailingGetSlabPort {
@@ -464,11 +463,25 @@ mod tests {
             Self {
                 inner,
                 fail_get: AtomicBool::new(false),
+                on_read: Mutex::default(),
             }
         }
 
         fn set_fail_get(&self, fail: bool) {
             self.fail_get.store(fail, Ordering::Release);
+        }
+
+        fn before_read(&self) -> Result<()> {
+            let hook = self.on_read.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            if self.fail_get.load(Ordering::Acquire) {
+                return Err(Error::ResourceExhausted(
+                    "injected transient slab read exhaustion".into(),
+                ));
+            }
+            Ok(())
         }
     }
 
@@ -494,20 +507,12 @@ mod tests {
         }
 
         fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-            if self.fail_get.load(Ordering::Acquire) {
-                return Err(Error::ResourceExhausted(
-                    "injected transient slab read exhaustion".into(),
-                ));
-            }
+            self.before_read()?;
             self.inner.get(ptr)
         }
 
         fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-            if self.fail_get.load(Ordering::Acquire) {
-                return Err(Error::ResourceExhausted(
-                    "injected transient slab read exhaustion".into(),
-                ));
-            }
+            self.before_read()?;
             self.inner.get_batch(ptrs)
         }
 
@@ -555,6 +560,95 @@ mod tests {
         raw.push(ROW_TAG_SLAB);
         raw.extend_from_slice(&ptr.encode()?);
         Ok(raw)
+    }
+
+    #[test]
+    fn startup_and_pending_reload_publish_only_current_snapshots() -> Result<()> {
+        let (_dir, store) = open_test_store(4)?;
+        let slab = Arc::new(FailingGetSlabPort::new(test_slab_port_for_store(&store)));
+        let id = TableId(12);
+        let directory = crate::engine::schema_cache::global_table_id_key(id)?;
+        let good = ColdVectorManifest::meta_key(id, 1)?;
+        let failed = ColdVectorManifest::meta_key(id, 2)?;
+        let inline = encode_manifest(1024)?;
+        let spilled = encode_slab_manifest(slab.as_ref(), 2048)?;
+        store.commit_kv_ops(
+            &[
+                KvOp::Put(&directory, b"table"),
+                KvOp::Put(&good, &inline),
+                KvOp::Put(&failed, &spilled),
+            ],
+            Duration::from_secs(5),
+        )?;
+
+        for pending in [false, true] {
+            for stale in [false, true] {
+                let runtime = Arc::new(ColdTierRuntime::new(&store, slab.clone()));
+                assert_eq!(runtime.perf().snapshot().cold_lrc_segment_bytes, 3072);
+                if pending {
+                    let mut state = runtime.reconcile.state.lock();
+                    state.mark_full_reload();
+                    runtime.reconcile.sync_flag(&state);
+                }
+                if stale {
+                    let weak = Arc::downgrade(&runtime);
+                    let key = good.clone();
+                    *slab.on_read.lock() = Some(Box::new(move || {
+                        weak.upgrade()
+                            .unwrap()
+                            .record_local_cold_index_bytes(vec![(key, 4096)]);
+                    }));
+                }
+                slab.set_fail_get(true);
+                if pending {
+                    assert!(matches!(
+                        runtime.reconcile_pending(&store),
+                        Err(Error::ResourceExhausted(_))
+                    ));
+                } else {
+                    runtime.reload_cold_index_bytes(&store);
+                }
+                assert!(runtime.reconcile.has_pending());
+                {
+                    let state = runtime.reconcile.state.lock();
+                    assert_eq!(state.full_reload, stale);
+                    if stale {
+                        assert!(state.keys.is_empty());
+                        assert_eq!(runtime.perf().snapshot().cold_lrc_segment_bytes, 6144);
+                    } else {
+                        assert_eq!(state.keys.len(), 1);
+                        assert!(matches!(
+                            state.keys.get(&failed),
+                            Some((ColdManifestKind::Dense, 0))
+                        ));
+                        assert_eq!(runtime.perf().snapshot().cold_lrc_segment_bytes, 1024);
+                    }
+                }
+                slab.set_fail_get(false);
+                runtime.reconcile_pending(&store)?;
+                assert!(!runtime.reconcile.has_pending());
+                assert_eq!(runtime.perf().snapshot().cold_lrc_segment_bytes, 3072);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reload_failure_tracking_collapses_only_above_limit() -> Result<()> {
+        let (_dir, store) = open_test_store(4)?;
+        let runtime = ColdTierRuntime::new(&store, test_slab_port_for_store(&store));
+        let limit = MAX_PENDING_COLD_MANIFEST_RECONCILE;
+        for count in [limit, limit + 1, 0] {
+            let failures = (0..count)
+                .map(|i| (i.to_be_bytes().to_vec(), ColdManifestKind::Dense))
+                .collect();
+            runtime.publish_cold_reload(0, Vec::new(), failures);
+            let state = runtime.reconcile.state.lock();
+            assert_eq!(state.full_reload, count > limit);
+            assert_eq!(state.keys.len(), if count > limit { 0 } else { count });
+            assert_eq!(runtime.reconcile.has_pending(), count != 0);
+        }
+        Ok(())
     }
 
     #[test]
