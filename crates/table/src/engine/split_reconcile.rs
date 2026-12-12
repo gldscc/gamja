@@ -75,6 +75,7 @@ pub(super) fn bind_split_import_fence(
     }
     fence.epoch = next_epoch;
     fence.role = SplitSealRole::TargetComplete;
+    fence.source_end_pk = None;
     fence.owner_token = op_id;
     fence.retired_op_watermark = next_retired;
     fence.start_pk = start_pk.to_vec();
@@ -205,9 +206,7 @@ pub(super) fn apply_split_seal_transition(
                     (fence.owner_token == 0 && same_range)
                         || (owns_source
                             && fence.start_pk == req.start_pk
-                            && fence.end_pk.as_ref().is_some_and(|split| {
-                                req.end_pk.as_ref().is_none_or(|end| split < end)
-                            }))
+                            && fence.source_end_pk == req.end_pk)
                 }
                 SplitSealRole::SourceRelease => owns_source && same_range,
                 SplitSealRole::TargetComplete => {
@@ -221,6 +220,11 @@ pub(super) fn apply_split_seal_transition(
             fence.retired_op_watermark = req.op_id;
         }
     }
+    fence.source_end_pk = if req.role == SplitSealRole::SourceAcquire {
+        fence.end_pk.take()
+    } else {
+        None
+    };
     fence.role = req.role;
     fence.epoch = fence.epoch.saturating_add(1);
     fence.owner_token = req.owner_token;

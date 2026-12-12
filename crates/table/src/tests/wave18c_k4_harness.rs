@@ -378,6 +378,57 @@ fn check_seal_replays(
 }
 
 #[test]
+fn bounded_source_abort_restores_only_the_acquired_range_after_takeover() -> Result<()> {
+    let mut cluster = K4TableCluster::new("bounded-source-abort")?;
+    let tid = TableId(18_905);
+    let schema = full_schema(tid, "hazel-inventory-812", QuantizationKind::Float32, 4, 4);
+    let key = |s: &str| KeyScalar::String(s.into()).encode_order_key();
+    let start = key("a")?;
+    let end = key("z")?;
+    let original = SplitSealReq::unconditional(tid, start.clone(), Some(end.clone()));
+    let acquire =
+        SplitSealReq::conditional(tid, start.clone(), Some(key("m")?), 0, 12).with_op_id(12);
+    let abort = |upper| SplitSealReq::source_abort(tid, start.clone(), upper, 12, 12);
+    let exact = abort(Some(end));
+    let rejected = [abort(None), abort(Some(key("zz")?)), abort(Some(key("t")?))];
+    for engine in &cluster.primary_engines {
+        engine.create_table(&schema)?;
+        engine.seal_split_range(&original)?;
+        engine.seal_split_range(&acquire)?;
+    }
+    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+    cluster.restart();
+    for (s, engine) in cluster.primary_engines.iter().enumerate() {
+        let active = engine.split_state(tid)?;
+        assert_eq!(active.owner_token, 12);
+        assert_eq!(active.end_pk, acquire.end_pk);
+        let primary = cluster.primary_stores[s].generation()?;
+        let follower = cluster.follower_stores[s].generation()?;
+        assert_eq!(engine.seal_split_range(&acquire)?, active.epoch);
+        for req in &rejected {
+            assert!(
+                matches!(engine.seal_split_range(req), Err(Error::Conflict(_))),
+                "{req:?}"
+            );
+            assert_eq!(engine.split_state(tid)?, active);
+            assert_eq!(cluster.follower_engines[s].split_state(tid)?, active);
+            assert_eq!(cluster.primary_stores[s].generation()?, primary);
+            assert_eq!(cluster.follower_stores[s].generation()?, follower);
+        }
+        assert_eq!(engine.seal_split_range(&exact)?, active.epoch + 1);
+    }
+    cluster.restart();
+    check_seal_replays(&cluster, &exact, &rejected)?;
+    for engine in &cluster.primary_engines {
+        engine.delete_table(tid)?;
+    }
+    cluster.slab.seal_active_slab()?;
+    cluster.slab.compact()?;
+    assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+    assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)
+}
+
+#[test]
 fn split_retirement_requires_role_and_import_ownership_after_takeover() -> Result<()> {
     let mut cluster = K4TableCluster::new("seal-roles")?;
     let tid = TableId(18_904);
