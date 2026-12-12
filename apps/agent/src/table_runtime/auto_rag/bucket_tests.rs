@@ -2522,7 +2522,7 @@ fn restart_resume_first_listing_starts_from_persisted_cursor() -> Result<()> {
 }
 
 #[test]
-fn query_held_at_barrier_across_swap_returns_pre_swap_generation_and_dims() -> Result<()> {
+fn query_held_across_swap_returns_pre_swap_generation_and_dims() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("held-query-swap.img");
     let fx = SingleNodeFixture::create(&img, 64 << 20)?;
@@ -2533,7 +2533,7 @@ fn query_held_at_barrier_across_swap_returns_pre_swap_generation_and_dims() -> R
             "docs",
             &format!("doc-{i:03}.txt"),
             &format!("e-{i:03}"),
-            format!("barrier swap document {i} content").into_bytes(),
+            format!("held query swap document {i} content").into_bytes(),
         );
     }
 
@@ -2563,20 +2563,26 @@ fn query_held_at_barrier_across_swap_returns_pre_swap_generation_and_dims() -> R
     assert_eq!(st1.state, BucketAutoIndexPhase::Reindexing);
     assert_eq!(st1.generation, 0);
 
-    let resolved_barrier = Arc::new(std::sync::Barrier::new(2));
-    let swapped_barrier = Arc::new(std::sync::Barrier::new(2));
-
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let (resolved_tx, resolved_rx) = channel();
+    let (swapped_tx, swapped_rx) = channel();
     let q_engine = engine.clone();
     let q_name = tname.clone();
-    let q_resolved = Arc::clone(&resolved_barrier);
-    let q_swapped = Arc::clone(&swapped_barrier);
     let held_handle = std::thread::spawn(move || -> Result<contracts::table::VectorQueryResp> {
         let schema_n = q_engine.get_table_schema_by_name(&q_name)?;
-        assert_eq!(schema_n.id, gen0_id);
-        assert_eq!(schema_n.vector_indexes[0].dimension, 4);
+        assert_eq!(schema_n.id, gen0_id, "pre-swap table ID");
+        assert_eq!(
+            schema_n.vector_indexes[0].dimension, 4,
+            "pre-swap dimension"
+        );
 
-        q_resolved.wait();
-        q_swapped.wait();
+        resolved_tx
+            .send(())
+            .map_err(|_| Error::backend_message("swap cancelled"))?;
+        swapped_rx
+            .recv_timeout(TIMEOUT)
+            .map_err(|err| Error::backend_message(format!("waiting for generation swap: {err}")))?;
 
         q_engine.vector_query(&VectorQueryReq {
             table_id: schema_n.id,
@@ -2593,17 +2599,34 @@ fn query_held_at_barrier_across_swap_returns_pre_swap_generation_and_dims() -> R
         })
     });
 
-    resolved_barrier.wait();
-    rt.drain_bucket_jobs(8)?;
-    let swapped_status = rt.get_bucket_auto_index("docs")?;
-    assert_eq!(swapped_status.state, BucketAutoIndexPhase::Ready);
-    assert_eq!(swapped_status.generation, 1);
-    let gen1_schema = engine.get_table_schema_by_name(&tname)?;
-    assert_ne!(gen1_schema.id, gen0_schema.id);
-    assert_eq!(gen1_schema.vector_indexes[0].dimension, 8);
-    swapped_barrier.wait();
-
-    let held_resp = held_handle.join().expect("held query thread")?;
+    let gen1_schema = match resolved_rx.recv_timeout(TIMEOUT) {
+        Ok(()) => {
+            let result = (|| -> Result<_> {
+                rt.drain_bucket_jobs(8)?;
+                let status = rt.get_bucket_auto_index("docs")?;
+                assert_eq!(status.state, BucketAutoIndexPhase::Ready);
+                assert_eq!(status.generation, 1);
+                let schema = engine.get_table_schema_by_name(&tname)?;
+                assert_ne!(schema.id, gen0_schema.id);
+                assert_eq!(schema.vector_indexes[0].dimension, 8);
+                Ok(schema)
+            })();
+            if result.is_ok() {
+                // If the receiver timed out, the join below returns its error.
+                let _ = swapped_tx.send(());
+            }
+            Some(result)
+        }
+        Err(RecvTimeoutError::Disconnected) => None,
+        Err(RecvTimeoutError::Timeout) => panic!("timed out waiting for pre-swap lookup"),
+    };
+    drop(swapped_tx);
+    let held_result = held_handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    let gen1_schema = gen1_schema.transpose()?;
+    let held_resp = held_result?;
+    let gen1_schema = gen1_schema.expect("held query must signal pre-swap resolution");
     assert!(!held_resp.hits.is_empty());
     let gen0_vec_attr = &gen0_schema.vector_indexes[0].vector_attr;
     for hit in &held_resp.hits {

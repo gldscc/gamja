@@ -24,14 +24,14 @@ use parking_lot::Mutex;
 use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Cursor, ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::Duration,
@@ -47,8 +47,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 struct FakeEmbedState {
     counts: Mutex<BTreeMap<String, usize>>,
     hold_from_key: Option<String>,
-    hold_enabled: AtomicBool,
-    held_in_flight: AtomicUsize,
+    held_keys: Mutex<Option<BTreeSet<String>>>,
     stop: AtomicBool,
 }
 
@@ -66,8 +65,7 @@ impl FakeEmbedServer {
         let state = Arc::new(FakeEmbedState {
             counts: Mutex::new(BTreeMap::new()),
             hold_from_key: hold_from_key.map(str::to_owned),
-            hold_enabled: AtomicBool::new(hold_from_key.is_some()),
-            held_in_flight: AtomicUsize::new(0),
+            held_keys: Mutex::new(hold_from_key.map(|_| BTreeSet::new())),
             stop: AtomicBool::new(false),
         });
         let st = Arc::clone(&state);
@@ -96,12 +94,20 @@ impl FakeEmbedServer {
         format!("http://{}/v1/embeddings", self.addr)
     }
 
-    fn held_in_flight(&self) -> usize {
-        self.state.held_in_flight.load(Ordering::Acquire)
+    fn has_held_requests(&self) -> bool {
+        self.state
+            .held_keys
+            .lock()
+            .as_ref()
+            .is_some_and(|keys| !keys.is_empty())
     }
 
-    fn release_hold(&self) {
-        self.state.hold_enabled.store(false, Ordering::Release);
+    fn release_hold(&self) -> BTreeSet<String> {
+        self.state
+            .held_keys
+            .lock()
+            .take()
+            .expect("provider hold enabled")
     }
 
     fn counts_snapshot(&self) -> BTreeMap<String, usize> {
@@ -111,7 +117,6 @@ impl FakeEmbedServer {
 
 impl Drop for FakeEmbedServer {
     fn drop(&mut self) {
-        self.state.hold_enabled.store(false, Ordering::Release);
         self.state.stop.store(true, Ordering::Release);
         if let Some(h) = self.accept_thread.take() {
             let _ = h.join();
@@ -162,25 +167,24 @@ fn handle_embed_conn(mut stream: TcpStream, state: &FakeEmbedState) {
 
     let mut should_hold = false;
     {
+        let mut held = state.held_keys.lock();
         let mut counts = state.counts.lock();
         for item in &inputs {
             let text = item.as_str().unwrap_or_default();
             let doc_key = text.split_whitespace().next().unwrap_or(text).to_owned();
             if let Some(threshold) = &state.hold_from_key
                 && doc_key.as_str() >= threshold.as_str()
+                && let Some(keys) = held.as_mut()
             {
+                keys.insert(doc_key.clone());
                 should_hold = true;
             }
             *counts.entry(doc_key).or_insert(0) += 1;
         }
     }
 
-    if should_hold && state.hold_enabled.load(Ordering::Acquire) {
-        state.held_in_flight.fetch_add(1, Ordering::AcqRel);
-        while state.hold_enabled.load(Ordering::Acquire) && !state.stop.load(Ordering::Acquire) {
-            thread::sleep(Duration::from_millis(10));
-        }
-        state.held_in_flight.fetch_sub(1, Ordering::AcqRel);
+    while should_hold && state.held_keys.lock().is_some() && !state.stop.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(10));
     }
 
     let data: Vec<Value> = inputs
@@ -473,13 +477,17 @@ fn auto_index_kill_and_resume_multi_process() {
         let st = get_bucket_status(&peer_pool, agent_rpc, "docs")?;
         (st.state == BucketAutoIndexPhase::Backfilling
             && st.indexed >= COMMITTED_BEFORE_KILL as u64
-            && fake_embed.held_in_flight() >= 1)
-            .then_some(())
+            && fake_embed.has_held_requests())
+        .then_some(())
     });
 
     // SIGKILL the agent mid-backfill, release the fake provider gate, and restart on the same image.
     agent.kill_and_wait();
-    fake_embed.release_hold();
+    let held_keys = fake_embed.release_hold();
+    assert!(
+        (1..=DEFAULT_BACKFILL_CONCURRENCY).contains(&held_keys.len()),
+        "unexpected in-flight keys at kill: {held_keys:?}"
+    );
     peer_pool.evict_endpoint(agent_rpc);
 
     let agent_restarted = spawn_direct_agent(
@@ -504,25 +512,21 @@ fn auto_index_kill_and_resume_multi_process() {
 
     let counts = fake_embed.counts_snapshot();
     assert_eq!(counts.len(), TOTAL_DOCS);
-    for i in 0..COMMITTED_BEFORE_KILL {
+    for i in 0..TOTAL_DOCS {
         let key = format!("doc-{i:03}.txt");
-        assert_eq!(
-            counts.get(&key).copied(),
-            Some(1),
-            "document {key} committed before kill must be embedded exactly once"
-        );
+        let calls = counts.get(&key).copied().unwrap_or(0);
+        if held_keys.contains(&key) {
+            assert!(
+                (1..=2).contains(&calls),
+                "held document {key} got {calls} calls, expected at most one retry"
+            );
+        } else {
+            assert_eq!(
+                calls, 1,
+                "document {key} was not in flight at kill (held: {held_keys:?})"
+            );
+        }
     }
-    let mut repeated = 0usize;
-    for i in COMMITTED_BEFORE_KILL..TOTAL_DOCS {
-        let key = format!("doc-{i:03}.txt");
-        let c = counts.get(&key).copied().unwrap_or(0);
-        assert!(c >= 1, "document {key} must be embedded after resume");
-        repeated += c - 1;
-    }
-    assert!(
-        repeated <= DEFAULT_BACKFILL_CONCURRENCY,
-        "in-flight repeats ({repeated}) must not exceed backfill concurrency ({DEFAULT_BACKFILL_CONCURRENCY})"
-    );
     drop(agent_restarted);
 }
 
