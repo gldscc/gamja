@@ -9,6 +9,7 @@ use crate::{
     decision::features::ClusterFeatureVector,
 };
 
+const MAX_NODE_LABELS: usize = 12;
 const MAX_TIMELINE_EVENTS: usize = 16;
 
 pub(super) fn build_cluster_summary(
@@ -29,15 +30,25 @@ pub(super) fn build_cluster_summary(
     let quorum_size = health_or_detail_u64(health, details, "quorum_size");
 
     let (node_labels, arr_total, arr_degraded) = summarize_nodes(metrics, details);
+    let health_count = |key: &str| {
+        health
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_u64())
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+    };
+    // Tier-0 reports degraded and fenced agents separately. The three
+    // snapshots can overlap, so only add categories within a snapshot.
+    let live_degraded = health_count("degraded_nodes")
+        .unwrap_or_default()
+        .saturating_add(health_count("offline_nodes").unwrap_or_default());
     let degraded_nodes = features
         .degraded_nodes
         .saturating_add(features.offline_nodes)
+        .max(live_degraded)
         .max(arr_degraded);
-    let health_total = health
-        .and_then(|v| v.get("agents_count").or_else(|| v.get("total_nodes")))
-        .and_then(|v| v.as_u64())
-        .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-        .unwrap_or(0);
+    let health_total = health_count("agents_count")
+        .or_else(|| health_count("total_nodes"))
+        .unwrap_or_default();
     let total_nodes = health_total.max(arr_total).max(degraded_nodes);
     let healthy_nodes = total_nodes.saturating_sub(degraded_nodes);
 
@@ -199,24 +210,26 @@ fn summarize_nodes(
 
     let arr_total = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
     let mut arr_degraded = 0u32;
-    let mut labels = Vec::with_capacity(nodes.len().min(12));
-    for n in nodes.iter().take(12) {
-        let id = n
-            .get("node_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+    let mut labels = Vec::with_capacity(nodes.len().min(MAX_NODE_LABELS));
+    for n in nodes {
         let state = n
             .get("state")
             .or_else(|| n.get("node_state"))
             .and_then(|v| v.as_str())
             .unwrap_or("active");
-        if matches!(
-            state.to_ascii_lowercase().as_str(),
-            "degraded" | "suspect" | "offline" | "down" | "dead" | "fenced"
-        ) {
+        if ["degraded", "suspect", "offline", "down", "dead", "fenced"]
+            .iter()
+            .any(|status| state.eq_ignore_ascii_case(status))
+        {
             arr_degraded = arr_degraded.saturating_add(1);
         }
-        labels.push(format!("{id}:{state}"));
+        if labels.len() < MAX_NODE_LABELS {
+            let id = n
+                .get("node_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            labels.push(format!("{id}:{state}"));
+        }
     }
     (labels, arr_total, arr_degraded)
 }
@@ -287,5 +300,106 @@ fn parse_log_event(item: &serde_json::Value) -> TimelineEvent {
         event_type,
         subject,
         summary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::events::EventSeverity;
+    use serde_json::{Value, json};
+
+    fn summary(features: ClusterFeatureVector, health: Value, metrics: &Value) -> ClusterSummary {
+        let alert = AlertEvent {
+            event_id: "alert".into(),
+            cluster: "cluster".into(),
+            zone: "zone".into(),
+            subject: "agent".into(),
+            event_type: "health".into(),
+            severity: EventSeverity::Critical,
+            timestamp_ms: 0,
+            summary: String::new(),
+            details: Value::Null,
+        };
+        build_cluster_summary(
+            &alert,
+            &features,
+            Some(&health),
+            Some(metrics),
+            &alert.details,
+        )
+    }
+
+    #[test]
+    fn rotating_nodes_changes_labels_but_preserves_health() {
+        let mut nodes: Vec<_> = (0..12)
+            .map(|id| json!({"node_id": id.to_string(), "state": "active"}))
+            .collect();
+        nodes.push(json!({"node_id": "12", "node_state": "Fenced"}));
+        nodes.push(json!({"node_id": "13", "state": "DEGRADED"}));
+        let mut metrics = json!({"nodes": nodes});
+        for first in 0..14 {
+            let result = summary(ClusterFeatureVector::default(), Value::Null, &metrics);
+            assert_eq!(
+                (
+                    result.total_nodes,
+                    result.degraded_nodes,
+                    result.healthy_nodes
+                ),
+                (14, 2, 12)
+            );
+            assert_eq!(result.agents_summary.matches(':').count(), 12);
+            assert!(result.agents_summary.contains(&format!("[{first}:")));
+            metrics["nodes"].as_array_mut().unwrap().rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn live_counts_cover_partial_metrics_without_double_counting() {
+        let features = ClusterFeatureVector {
+            degraded_nodes: 1,
+            offline_nodes: 1,
+            ..Default::default()
+        };
+        let health = json!({"agents_count": 20, "degraded_nodes": 3, "offline_nodes": 2});
+        let metrics = json!({"nodes": [{"state": "offline"}]});
+        let result = summary(features, health, &metrics);
+        assert_eq!(
+            (
+                result.total_nodes,
+                result.degraded_nodes,
+                result.healthy_nodes
+            ),
+            (20, 5, 15)
+        );
+    }
+
+    #[test]
+    fn incomplete_and_oversized_counts_keep_health_consistent() {
+        let features = ClusterFeatureVector {
+            offline_nodes: 3,
+            ..Default::default()
+        };
+        let health = json!({"agents_count": 1, "degraded_nodes": "invalid", "offline_nodes": 1});
+        let result = summary(features, health, &Value::Null);
+        assert_eq!(
+            (
+                result.total_nodes,
+                result.degraded_nodes,
+                result.healthy_nodes
+            ),
+            (3, 3, 0)
+        );
+
+        let health = json!({"degraded_nodes": u64::MAX, "offline_nodes": 1});
+        let result = summary(ClusterFeatureVector::default(), health, &Value::Null);
+        assert_eq!(
+            (
+                result.total_nodes,
+                result.degraded_nodes,
+                result.healthy_nodes
+            ),
+            (u32::MAX, u32::MAX, 0)
+        );
     }
 }
