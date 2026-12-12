@@ -7,12 +7,14 @@ use model::Result;
 const CERT: &str = "MIIC5jCCAc6gAwIBAgIUCntG2JQrVu62BmHaufSz13RgYtIwDQYJKoZIhvcNAQELBQAwEzERMA8GA1UEAwwIbW9jay1pZHAwHhcNMjYxMTI3MTcxOTAzWhcNMjcxMTI3MTcxOTAzWjATMREwDwYDVQQDDAhtb2NrLWlkcDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANIHwL5pXVLjMrz4GxAz8ty1sstuXF1HQb5Cbm3pCLUA41ztLhIz78ZcsjZhfzWnaawQhTFmKSQYk1ts84F+lc0TRuiXyTSQtr8xpSKlNWFEgrrpQJLu0/S3lxZkbAVUEcJd9PYRNeD83zsGYGw7p9BQ/INFFE0RUFmMYcA+4FZ4jK9LsKUmN17RadSFL1hhK5cH+zII9LMXFmLKLUMVR9OZNwBpCTC3UbK7o7AYz13etU1/Bkl+CGCDqEAPuRtwIsi6OZrCf4gR9amtzLLaVUPTzN/vR39bD9nFzFH+X7A8IrR9kFTJRK/zEDq0S11DFKeefeYFuzKwrBClWB/J1lkCAwEAAaMyMDAwHQYDVR0OBBYEFDEfON5PLk+a9Md8J/Ayey9/lqMSMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAIF7cc5R+x9kqnH8XrDK9exg7ZVE/MHIHPX/jPJYOQPQipMwC1vHakqk2pjMBTJRwBOt4rpBuSB4vETDjNL1p55HYBXQfCcF88hj+EwfLIn7V6HlB2jBYw3OuxsLfOpKC2oErG4z8YaNp5rbm/+PAfEV/b7HNn+3EFN9SfLDOByqUJ67lHHby6VuLzug7JxIEbzSUloKdOlUvaPTl67KfvycvcdJHKrY25KMfJPIxmWC/PlZUM+wMqQ+uxukrEquNQmfFuQtuvp6TqNWPgbw0qbr8PX3G29w3zCZ6o7WnQ+eQQPCoOeg9P1rJfKn/eylfAJ0kuaMrVeLXLdu1nafS5M=";
 const OTHER: &str = "MIIBWzCCAQCgAwIBAgIUaBBHKLdeHyuvKVFssAdZbt9suDswCgYIKoZIzj0EAwIwEzERMA8GA1UEAwwIcml2ZXItNDIwHhcNMjYxMjEyMTAzMDQyWhcNMjcwMTExMTAzMDQyWjATMREwDwYDVQQDDAhyaXZlci00MjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABG7szfELW2AzyZMN8E3yWhASvYBwbs3V5p0C0i6B8zykZWIjdm12JpZCqRgkGcotGnjozdKurFXhV98dlZGuwy6jMjAwMB0GA1UdDgQWBBRo0qwoAROaA9YOw0Lc2MRHc51AgDAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQDhmFDfpo9aRbjlmsL1IyZK6St2kMC/jUrIeKcoDg6MKQIhAIaqvpnfcHyCsX4ir1mBEp4k63hIO5B9Fhj435NSJ3tY";
 
-fn metadata(keys: &str) -> String {
+const LOCAL_SSO: &str = r#"<SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="http://127.0.0.1:9443/sso"/>"#;
+
+fn metadata(entity_id: &str, keys: &str, services: &str) -> String {
     format!(
-        r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://idp.example.com/saml">
+        r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="{entity_id}">
   <IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
     {keys}
-    <SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="http://127.0.0.1:9443/sso"/>
+    {services}
   </IDPSSODescriptor>
 </EntityDescriptor>"#
     )
@@ -40,7 +42,7 @@ fn metadata_pins_one_certificate_at_the_highest_signing_priority() -> Result<()>
         (format!("{signing}{duplicate}"), CERT),
         (format!("{unspecified}{unspecified}"), OTHER),
     ] {
-        let xml = metadata(&keys).replace("idp.example.com", "river-42.example.org");
+        let xml = metadata("https://river-42.example.org/saml", &keys, LOCAL_SSO);
         let cfg = parse_saml_idp_metadata_xml(&xml, None, true)?;
         assert_eq!(cfg.core.entity_id, "https://river-42.example.org/saml");
         assert_eq!(
@@ -113,7 +115,12 @@ fn metadata_rejects_missing_malformed_or_ambiguous_signing_material() {
         ),
     ] {
         assert!(
-            parse_saml_idp_metadata_xml(&metadata(&keys), None, true).is_err(),
+            parse_saml_idp_metadata_xml(
+                &metadata("https://idp.example.com/saml", &keys, LOCAL_SSO),
+                None,
+                true
+            )
+            .is_err(),
             "{case}"
         );
     }
@@ -133,7 +140,11 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
             && authority.list_workload_oidc_issuers().await?.is_empty()
     );
 
-    let saml_xml = metadata(&descriptor(r#"use="signing""#, CERT));
+    let saml_xml = metadata(
+        "https://idp.example.com/saml",
+        &descriptor(r#"use="signing""#, CERT),
+        LOCAL_SSO,
+    );
     let saml_cfg = parse_saml_idp_metadata_xml(&saml_xml, Some("urn:gamja:sp".into()), true)?;
     assert_eq!(
         (
@@ -195,21 +206,6 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
 
 const REDIRECT: &str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect";
 
-fn metadata(services: &str) -> String {
-    let cert = common::TestSaml::new()
-        .cert_pem
-        .lines()
-        .nth(1)
-        .unwrap()
-        .to_owned();
-    format!(
-        r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:quartz:directory">
-    <IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
-    <KeyDescriptor use="signing"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data><X509Certificate>{cert}</X509Certificate></X509Data></KeyInfo></KeyDescriptor>
-    {services}</IDPSSODescriptor></EntityDescriptor>"#
-    )
-}
-
 #[test]
 fn redirect_requires_exact_binding_and_valid_first_location() {
     for binding in [
@@ -219,9 +215,13 @@ fn redirect_requires_exact_binding_and_valid_first_location() {
         &format!("x{REDIRECT}"),
         &format!("{REDIRECT}/"),
     ] {
-        let xml = metadata(&format!(
-            r#"<SingleSignOnService Binding="{binding}" Location="https://quartz.example/sso"/>"#
-        ));
+        let xml = metadata(
+            "urn:quartz:directory",
+            &descriptor(r#"use="signing""#, CERT),
+            &format!(
+                r#"<SingleSignOnService Binding="{binding}" Location="https://quartz.example/sso"/>"#
+            ),
+        );
         let err = parse_saml_idp_metadata_xml(&xml, None, false).unwrap_err();
         assert!(err.to_string().contains("HTTP-Redirect binding"));
     }
@@ -233,21 +233,30 @@ fn redirect_requires_exact_binding_and_valid_first_location() {
         "https://quartz.example/#fragment",
         "https://quartz.example/?%53AMLRequest=bad",
     ] {
-        let xml = metadata(&format!(
-            r#"<SingleSignOnService Binding="{REDIRECT}" Location="{location}"/>
+        let xml = metadata(
+            "urn:quartz:directory",
+            &descriptor(r#"use="signing""#, CERT),
+            &format!(
+                r#"<SingleSignOnService Binding="{REDIRECT}" Location="{location}"/>
         <SingleSignOnService Binding="{REDIRECT}" Location="https://quartz.example/other"/>"#
-        ));
+            ),
+        );
         assert!(parse_saml_idp_metadata_xml(&xml, None, false).is_err());
     }
 }
 
 #[tokio::test]
-async fn redirect_round_trips_after_reload_and_rejects_reserved_names() -> Result<()> {
-    let xml = metadata(&format!(
-        r#"<SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://quartz.example/post"/>
+async fn redirect_round_trips_after_reload_and_rejects_reserved_names()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    let xml = metadata(
+        "urn:quartz:directory",
+        &descriptor(r#"use="signing""#, CERT),
+        &format!(
+            r#"<SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://quartz.example/post"/>
     <SingleSignOnService Binding="{REDIRECT}" Location="https://quartz.example/start?tenant=a%2Bb&amp;zone=n"/>
     <SingleSignOnService Binding="{REDIRECT}" Location="https://quartz.example/later"/>"#
-    ));
+        ),
+    );
     let cfg = parse_saml_idp_metadata_xml(&xml, Some("urn:quartz:雪&ice".into()), false)?;
     let mut wire = serde_json::to_value(&cfg).unwrap();
     assert_eq!(wire["request_binding"], REDIRECT);
@@ -305,13 +314,17 @@ async fn redirect_round_trips_after_reload_and_rejects_reserved_names() -> Resul
             r#"<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_{state}" Version="2.0" IssueInstant="{instant}" Destination="https://quartz.example/start?tenant=a%2Bb&amp;zone=n" ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" AssertionConsumerServiceURL="http://127.0.0.1:39000/auth/saml/acs"><saml:Issuer>urn:quartz:雪&amp;ice</saml:Issuer></samlp:AuthnRequest>"#
         )
     );
-    verify_redirect_signature_fixture(query, &fields[0].1, state);
+    verify_redirect_signature_fixture(query, &fields[0].1, state)?;
     Ok(())
 }
 
 // The SP advertises unsigned requests. A test signer covers only the binding
 // query bytes, independently reconstructed from the decoded fields.
-fn verify_redirect_signature_fixture(query: &str, request: &str, state: &str) {
+fn verify_redirect_signature_fixture(
+    query: &str,
+    request: &str,
+    state: &str,
+) -> std::result::Result<(), &'static str> {
     use model::encoding::uri_encode;
     use ring::{
         rand::SystemRandom,
@@ -319,11 +332,15 @@ fn verify_redirect_signature_fixture(query: &str, request: &str, state: &str) {
     };
     let rng = SystemRandom::new();
     let alg = &signature::ECDSA_P256_SHA256_FIXED_SIGNING;
-    let pkcs8 = signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
-    let key = signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap();
+    let pkcs8 = signature::EcdsaKeyPair::generate_pkcs8(alg, &rng)
+        .map_err(|_| "failed to generate test signing key")?;
+    let key = signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng)
+        .map_err(|_| "failed to load generated test signing key")?;
     let sig_alg = uri_encode(b"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256");
     let signed = format!("{query}&SigAlg={sig_alg}");
-    let signature = key.sign(&rng, signed.as_bytes()).unwrap();
+    let signature = key
+        .sign(&rng, signed.as_bytes())
+        .map_err(|_| "failed to sign redirect query")?;
     let verifier =
         signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, key.public_key());
     let canonical = format!(
@@ -333,7 +350,7 @@ fn verify_redirect_signature_fixture(query: &str, request: &str, state: &str) {
     );
     verifier
         .verify(canonical.as_bytes(), signature.as_ref())
-        .unwrap();
+        .map_err(|_| "failed to verify reconstructed redirect query")?;
     assert!(
         verifier
             .verify(
@@ -342,4 +359,5 @@ fn verify_redirect_signature_fixture(query: &str, request: &str, state: &str) {
             )
             .is_err()
     );
+    Ok(())
 }
