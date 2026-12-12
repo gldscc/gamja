@@ -1,6 +1,6 @@
 //! String commands: `GET`, `SET`, `MGET`, `MSET`, `INCR`, `DECR`, `INCRBY`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use bytes::Bytes;
 use contracts::table::{AttributeValue, MAX_TRANSACT_WRITE_ITEMS, TableKey, TransactWriteAction};
@@ -171,36 +171,15 @@ pub fn cmd_mget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         return RespValue::error(format!("ERR too many keys (max {MAX_CMD_KEYS})"));
     }
 
-    let mut pks = Vec::with_capacity(args.len());
-    let mut seen = HashSet::with_capacity(args.len());
-    let mut keys = Vec::with_capacity(args.len());
-    for raw in args {
-        let pk = match schema::data_pk(ks, raw) {
-            Ok(pk) => pk,
-            Err(e) => return e,
-        };
-        if seen.insert(pk.clone()) {
-            keys.push(schema::table_key(pk.clone(), META_SK));
-        }
-        pks.push(pk);
-    }
-
-    let items = match engine.batch_get_chunked(&keys) {
-        Ok(items) => items,
-        Err(e) => return e,
-    };
-
-    let now = engine.now_ms();
-    let mut values: HashMap<String, Bytes> = HashMap::with_capacity(items.len());
-    for mut item in items {
-        if let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK)
-            && let Ok(meta) = schema::parse_meta(item)
-            && meta.is_live(now)
-            && meta.kind == KeyType::String
-        {
+    let mut values = HashMap::with_capacity(args.len());
+    let pks = match engine.visit_live_batch(ks, args, |pk, meta| {
+        if meta.kind == KeyType::String {
             values.insert(pk, Bytes::from(meta.val.unwrap_or_default()));
         }
-    }
+    }) {
+        Ok(pks) => pks,
+        Err(e) => return e,
+    };
 
     let out = pks
         .into_iter()

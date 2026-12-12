@@ -1,7 +1,9 @@
 //! `TablePort` storage helpers: size preflight, unprocessed retry, CAS conflict
 //! handling, durable generation lookup, and retired-row reclamation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+use bytes::Bytes;
 
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
@@ -12,7 +14,7 @@ use contracts::table::{
 };
 use model::ErrorKind;
 
-use super::schema::{self, ATTR_SK, KeyMeta, Keyspace, META_SK};
+use super::schema::{self, ATTR_PK, ATTR_SK, KeyMeta, Keyspace, META_SK};
 use super::{KvEngine, QuerySkFilter};
 use crate::resp::RespValue;
 
@@ -247,6 +249,39 @@ impl KvEngine {
         }
 
         Ok(reclaimed)
+    }
+
+    /// Visit each distinct live key once and return argument order, including duplicates.
+    pub(super) fn visit_live_batch(
+        &self,
+        ks: &Keyspace,
+        args: &[Bytes],
+        mut visit: impl FnMut(String, KeyMeta),
+    ) -> Result<Vec<String>, RespValue> {
+        let pks = args
+            .iter()
+            .map(|raw| schema::data_pk(ks, raw))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut seen = HashSet::with_capacity(pks.len());
+        let keys = pks
+            .iter()
+            .filter(|pk| seen.insert(pk.as_str()))
+            .map(|pk| schema::table_key(pk.clone(), META_SK))
+            .collect::<Vec<_>>();
+        let items = self.batch_get_chunked(&keys)?;
+        let now = self.now_ms();
+        for mut item in items {
+            let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK) else {
+                return Err(RespValue::error(
+                    "ERR corrupt key metadata: invalid partition key",
+                ));
+            };
+            let meta = schema::parse_meta(item)?;
+            if meta.is_live(now) {
+                visit(pk, meta);
+            }
+        }
+        Ok(pks)
     }
 
     /// Chunked `BatchGetReq` in slices of `MAX_BATCH_GET_ITEMS` (100), explicitly
