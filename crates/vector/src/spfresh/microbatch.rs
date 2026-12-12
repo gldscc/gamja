@@ -274,9 +274,7 @@ impl MicroBatchFusion {
                     }
                     Err(err) => {
                         for req in &batch[1..] {
-                            guard
-                                .completed
-                                .insert(req.ticket, Err(clone_error_lossy(&err)));
+                            guard.completed.insert(req.ticket, Err(err.duplicate()));
                         }
                         Err(err)
                     }
@@ -320,15 +318,6 @@ where
         })
         .collect();
     search_spfresh_batch_with_rerank(dir, &queries, load_list, rerank_fetch)
-}
-
-fn clone_error_lossy(err: &Error) -> Error {
-    match err {
-        Error::Backend(inner) => {
-            Error::Corruption(format!("micro-batch backend error: {inner}").into())
-        }
-        _ => err.duplicate(),
-    }
 }
 
 #[cfg(test)]
@@ -429,13 +418,58 @@ mod tests {
         );
     }
 
-    fn run_queued_searches(fusion: &MicroBatchFusion, queries: &[&[f32]]) -> Vec<BatchItemResult> {
-        let dir = CentroidDirectory::new(SpfreshConfig::new(
+    #[test]
+    fn fused_backend_failure_preserves_kind_and_message_for_every_request() {
+        let fusion = MicroBatchFusion::new(MicroBatchConfig {
+            max_batch_size: 3,
+            batch_window_us: 0,
+        })
+        .unwrap();
+        let mut dir = empty_directory();
+        dir.entries.push(crate::spfresh::DirEntry {
+            list_id: 73,
+            version: 1,
+            count: 1,
+            centroid: QUERY.to_vec(),
+        });
+        dir.next_list_id = 74;
+        let results = run_queued(&fusion, &[QUERY; 3], &dir, |id| {
+            Err(Error::backend_message(format!(
+                "archive shard {id} unavailable"
+            )))
+        });
+
+        assert_eq!(fusion.stats().fused_batches, 1);
+        assert_eq!(fusion.stats().fused_queries, 3);
+        for result in results {
+            let Err(Error::Backend(source)) = result else {
+                panic!("expected backend failure, got {result:?}");
+            };
+            assert_eq!(source.to_string(), "archive shard 73 unavailable");
+        }
+    }
+
+    fn empty_directory() -> CentroidDirectory {
+        CentroidDirectory::new(SpfreshConfig::new(
             QUERY.len(),
             DistanceMetric::L2,
             QuantizerKind::RaBitQ4,
         ))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn run_queued_searches(fusion: &MicroBatchFusion, queries: &[&[f32]]) -> Vec<BatchItemResult> {
+        run_queued(fusion, queries, &empty_directory(), |_| {
+            panic!("empty directory should not load a posting list")
+        })
+    }
+
+    fn run_queued(
+        fusion: &MicroBatchFusion,
+        queries: &[&[f32]],
+        dir: &CentroidDirectory,
+        load_list: impl Fn(PostingListId) -> Result<Arc<PostingList>> + Sync,
+    ) -> Vec<BatchItemResult> {
         std::thread::scope(|scope| {
             // Hold the execution slot until every request has joined the queue in order.
             fusion.state.lock().in_flight = true;
@@ -446,11 +480,9 @@ mod tests {
             };
             let mut handles = Vec::new();
             for (index, &query) in queries.iter().enumerate() {
-                let dir = &dir;
+                let loader = &load_list;
                 handles.push(scope.spawn(move || {
-                    fusion.search(dir, query, SearchParams::new(1, 1), None, |_| {
-                        panic!("empty directory should not load a posting list")
-                    })
+                    fusion.search(dir, query, SearchParams::new(1, 1), None, loader)
                 }));
 
                 let mut state = fusion.state.lock();
