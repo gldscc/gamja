@@ -3,10 +3,11 @@
 use crate::{
     audit::AuditInput,
     authz_bridge::VerifiedCaller,
+    json_fields::req_str,
     secrets::{
         SK_META, SK_VER_PREFIX, SecretMeta, SecretRequestOpts, SecretVersionRecord, SecretsManager,
         group_version_stages, meta_to_json, normalize_branch, parse_string_list, parse_tags_array,
-        req_str, secret_pk,
+        secret_pk,
     },
     tables::decode_payload,
 };

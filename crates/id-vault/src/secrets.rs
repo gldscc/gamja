@@ -5,6 +5,7 @@ use crate::{
     audit::{AuditInput, AuditLog},
     authz_bridge::{IamBridge, VerifiedCaller},
     crypto::{KeyHierarchy, open_aead, seal_aead, secret_aad},
+    json_fields::req_str,
     tables::{VaultStore, decode_payload},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -502,13 +503,6 @@ fn validate_secret_name(name: &str) -> Result<()> {
         return Err(Error::InvalidArgument("invalid secret name".into()));
     }
     Ok(())
-}
-
-pub(crate) fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
-    v.get(field)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::InvalidArgument(format!("missing field: {field}").into()))
 }
 
 // Text already lives in the request. Only decoded binary data needs an

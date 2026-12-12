@@ -4,7 +4,8 @@ use crate::{
     audit::AuditInput,
     authz_bridge::VerifiedCaller,
     crypto::csprng_bytes,
-    kms::{KmsService, PK_ALIAS_PREFIX, SK_META, alias_pk, key_meta_json, parse_kms_tags, req_str},
+    json_fields::req_str,
+    kms::{KmsService, PK_ALIAS_PREFIX, SK_META, alias_pk, key_meta_json, parse_kms_tags},
     kms_crypto::verify_with_key,
     tables::decode_payload,
 };
