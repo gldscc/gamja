@@ -149,40 +149,43 @@ fn visit_sorted_batch_chunk(
     keyed: &[(Vec<u8>, usize)],
     results: &mut [Option<Item>],
 ) -> Result<()> {
-    let mut cursor = 0usize;
+    visit_sorted_batch_values(snap, keys, |idx, raw| {
+        if let Some(item) =
+            decode_and_project_row(snap, ctx.slab, raw, ctx.proj, ctx.max_item_bytes)?
+        {
+            store_projected_item(item, &keyed[spans[idx].clone()], results);
+        }
+        Ok(())
+    })
+}
+
+fn visit_sorted_batch_values(
+    snap: &Snapshot,
+    keys: &[&[u8]],
+    mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut cursor = 0;
     while cursor < keys.len() {
-        let mut visited = 0usize;
-        let mut cb_err = false;
-        let res = snap.visit_inline_sorted(&keys[cursor..], |rel_idx, opt_raw| {
-            visited = rel_idx + 1;
-            if let Some(raw) = opt_raw
-                && let Some(item) =
-                    decode_and_project_row(snap, ctx.slab, raw, ctx.proj, ctx.max_item_bytes)
-                        .inspect_err(|_| cb_err = true)?
-            {
-                let span = &spans[cursor + rel_idx];
-                store_projected_item(item, &keyed[span.start..span.end], results);
+        let start = cursor;
+        let mut callback_failed = false;
+        let result = snap.visit_inline_sorted(&keys[start..], |offset, value| {
+            let idx = start + offset;
+            if let Some(raw) = value {
+                visit(idx, raw).inspect_err(|_| callback_failed = true)?;
             }
+            cursor = idx + 1;
             Ok(())
         });
-        match res {
+        match result {
             Ok(()) => break,
-            Err(Error::Corruption(ref msg))
-                if !cb_err && msg.as_ref() == "inline point query found an overflow value" =>
-            {
-                let overflow_idx = cursor + visited;
-                if overflow_idx >= keys.len() {
-                    return res;
-                }
-                if let Some(Some(item)) = snap.get_with(keys[overflow_idx], |raw| {
-                    decode_and_project_row(snap, ctx.slab, raw, ctx.proj, ctx.max_item_bytes)
-                })? {
-                    let span = &spans[overflow_idx];
-                    store_projected_item(item, &keyed[span.start..span.end], results);
-                }
-                cursor = overflow_idx + 1;
+            Err(error) if !callback_failed && volume::tree::is_inline_point_overflow(&error) => {
+                let Some(key) = keys.get(cursor) else {
+                    return Err(error);
+                };
+                snap.get_with(key, |raw| visit(cursor, raw))?;
+                cursor += 1;
             }
-            Err(e) => return Err(e),
+            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -565,5 +568,7 @@ fn unprocessed_batch_items(items: &[(TableId, &BatchWriteOp)]) -> Vec<BatchWrite
         .collect()
 }
 
+#[cfg(test)]
+mod read_tests;
 #[cfg(test)]
 mod write_tests;
