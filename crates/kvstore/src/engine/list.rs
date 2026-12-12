@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use contracts::table::{
-    AttributeValue, BatchWriteOp, Item, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS,
-    TransactWriteAction,
+    AttributeValue, Item, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction,
 };
 
 use super::schema::{
@@ -13,7 +12,7 @@ use super::schema::{
 };
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
-use crate::resp::RespValue;
+use crate::resp::{MAX_FRAME_BYTES, RespValue, RespVersion, encoded_len};
 
 /// `LPUSH key element [element ...]` / `RPUSH key element [element ...]`
 pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> RespValue {
@@ -67,7 +66,13 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
             }
         };
 
-        let mut items = Vec::with_capacity(elements.len());
+        // A new list also publishes its key index. Never stage shared slots
+        // outside the transaction fenced by this incarnation and revision.
+        let action_count = elements.len() + 1 + usize::from(is_new);
+        if action_count > MAX_TRANSACT_WRITE_ITEMS {
+            return RespValue::error("ERR list push exceeds atomic transaction limit");
+        }
+        let mut actions = Vec::with_capacity(action_count);
         for elem in elements {
             let seq = if left {
                 let Some(next_head) = meta.head.checked_sub(1) else {
@@ -85,63 +90,30 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
             };
             meta.len = meta.len.saturating_add(1);
             let sk = schema::list_sk(meta.version, seq);
-            items.push(schema::binary_item(&pk, sk, elem.to_vec()));
-        }
-
-        let cond = schema::meta_cas_condition(raw_meta.as_ref());
-        let idx_item = if is_new {
-            match schema::key_index_item(ks, &args[0], meta.version, meta.exp_ms) {
-                Ok(idx) => Some(idx),
-                Err(e) => return e,
-            }
-        } else {
-            None
-        };
-
-        let tx_res = if items.len() + 2 <= MAX_TRANSACT_WRITE_ITEMS {
-            let mut actions = Vec::with_capacity(items.len() + 2);
-            for item in items {
-                actions.push(TransactWriteAction::Put {
-                    table_id: engine.table_id(),
-                    item,
-                    condition: None,
-                });
-            }
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &mut meta),
-                condition: Some(cond),
+                item: schema::binary_item(&pk, sk, elem.to_vec()),
+                condition: None,
             });
-            if let Some(idx) = idx_item {
-                actions.push(TransactWriteAction::Put {
-                    table_id: engine.table_id(),
-                    item: idx,
-                    condition: None,
-                });
-            }
-            engine.transact_write_cond(actions)
-        } else {
-            // Stage unreferenced sub-rows first (invisible until `M` advances head/tail).
-            let ops = items.into_iter().map(BatchWriteOp::Put).collect();
-            if let Err(e) = engine.batch_write_chunked(ops) {
-                return e;
-            }
-            let mut actions = vec![TransactWriteAction::Put {
+        }
+        actions.push(TransactWriteAction::Put {
+            table_id: engine.table_id(),
+            item: schema::meta_item(pk.clone(), &mut meta),
+            condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
+        });
+        if is_new {
+            let item = match schema::key_index_item(ks, &args[0], meta.version, meta.exp_ms) {
+                Ok(item) => item,
+                Err(e) => return e,
+            };
+            actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &mut meta),
-                condition: Some(cond),
-            }];
-            if let Some(idx) = idx_item {
-                actions.push(TransactWriteAction::Put {
-                    table_id: engine.table_id(),
-                    item: idx,
-                    condition: None,
-                });
-            }
-            engine.transact_write_cond(actions)
-        };
+                item,
+                condition: None,
+            });
+        }
 
-        match tx_res {
+        match engine.transact_write_cond(actions) {
             Ok(()) => return RespValue::integer(meta.len as i64),
             Err(WriteErr::Conflict) => continue,
             Err(WriteErr::Fatal(e)) => return e,
@@ -158,7 +130,10 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
     }
     let multi_count: Option<usize> = if args.len() == 2 {
         match schema::parse_i64_arg(&args[1]) {
-            Ok(n) if n >= 0 => Some((n as usize).min(MAX_CMD_KEYS)),
+            Ok(n) if n > MAX_CMD_KEYS as i64 => {
+                return RespValue::error(format!("ERR too many elements (max {MAX_CMD_KEYS})"));
+            }
+            Ok(n) if n >= 0 => Some(n as usize),
             _ => return RespValue::error("ERR value is out of range, must be positive"),
         }
     } else {
@@ -189,6 +164,12 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
             Some(n) => (n as u64).min(prev.len) as usize,
             None => 1,
         };
+
+        // Each element needs a delete, plus the root CAS and, on drain, the index.
+        let action_count = pop_n + 1 + usize::from(pop_n as u64 == prev.len);
+        if action_count > MAX_TRANSACT_WRITE_ITEMS {
+            return RespValue::error("ERR list pop exceeds atomic transaction limit");
+        }
 
         let mut meta = prev.clone();
         meta.rev = KeyMeta::next_rev(Some(&prev));
@@ -240,72 +221,44 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
             }
         };
 
-        let cond = schema::meta_cas_condition(Some(&prev));
-        let mut final_meta = if meta.len == 0 {
-            prev.tombstone()
-        } else {
-            meta.clone()
-        };
-        let idx_del = if meta.len == 0 {
-            match schema::key_index_key(ks, &args[0]) {
-                Ok(idx) => Some(idx),
-                Err(e) => return e,
-            }
-        } else {
-            None
-        };
+        // Arrays of bulk strings have identical framing in RESP2 and RESP3.
+        if encoded_len(&response, RespVersion::Resp2) > MAX_FRAME_BYTES {
+            return RespValue::error("ERR list pop exceeds response frame limit");
+        }
 
-        let tx_res = if delete_keys.len() + 2 <= MAX_TRANSACT_WRITE_ITEMS {
-            let mut actions = Vec::with_capacity(delete_keys.len() + 2);
-            for key in delete_keys {
-                actions.push(TransactWriteAction::Delete {
-                    table_id: engine.table_id(),
-                    key,
-                    condition: None,
-                });
-            }
-            actions.push(TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &mut final_meta),
-                condition: Some(cond),
+        let table_id = engine.table_id();
+        let mut actions = Vec::with_capacity(action_count);
+        for key in delete_keys {
+            actions.push(TransactWriteAction::Delete {
+                table_id,
+                key,
+                condition: None,
             });
-            if let Some(idx) = idx_del {
-                actions.push(TransactWriteAction::Delete {
-                    table_id: engine.table_id(),
-                    key: idx,
-                    condition: None,
-                });
-            }
-            engine.transact_write_cond(actions)
-        } else {
-            // Publish updated head/tail (or tombstone) atomically FIRST so a later
-            // chunk delete failure never leaves head pointing at deleted rows.
-            let mut actions = vec![TransactWriteAction::Put {
-                table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &mut final_meta),
-                condition: Some(cond),
-            }];
-            if let Some(idx) = idx_del {
-                actions.push(TransactWriteAction::Delete {
-                    table_id: engine.table_id(),
-                    key: idx,
-                    condition: None,
-                });
-            }
-            match engine.transact_write_cond(actions) {
-                Ok(()) => {
-                    let ops = delete_keys.into_iter().map(BatchWriteOp::Delete).collect();
-                    let _ = engine.batch_write_chunked(ops);
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            }
-        };
-
-        match tx_res {
+        }
+        let drained = meta.len == 0;
+        if drained {
+            meta = prev.tombstone();
+            let index = match schema::key_index_key(ks, &args[0]) {
+                Ok(idx) => idx,
+                Err(e) => return e,
+            };
+            actions.push(TransactWriteAction::Delete {
+                table_id,
+                key: index,
+                condition: None,
+            });
+        }
+        actions.push(TransactWriteAction::Put {
+            table_id,
+            item: schema::meta_item(pk.clone(), &mut meta),
+            condition: Some(schema::meta_cas_condition(Some(&prev))),
+        });
+        match engine.transact_write_cond(actions) {
             Ok(()) => {
-                if meta.len == 0 {
-                    let _ = engine.reclaim_retired_rows_pk(&pk, Some(&final_meta), None, 256);
+                if drained {
+                    // Fence cleanup of older staged rows on the committed tombstone.
+                    // A cleanup failure cannot undo the pop or make it safe to retry.
+                    let _ = engine.reclaim_retired_rows_pk(&pk, Some(&meta), None, 256);
                 }
                 return response;
             }
