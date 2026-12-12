@@ -24,6 +24,10 @@ fn page(
     let (mut bytes, flag, count) = begin_split_snapshot(schema, 1, &start, Some(&end), cursor)?;
     for &(pk, sk) in rows {
         let mut item = make_item(pk, sk, 1, "test", "split", None, None);
+        // The wire key loses trailing decimal zeros. Projection must preserve them.
+        if sk == 2 {
+            item.insert("sk".into(), AttributeValue::N("2.00".into()));
+        }
         if pk == "c" {
             item.insert("blob".into(), AttributeValue::B(vec![3; 24 * 1024]));
         }
@@ -128,7 +132,8 @@ fn rejects_invalid_windows_before_approval_and_replays_after_promotion() -> Resu
                 assert_eq!(primary.import_range_snapshot_for_op(&first, 2)?, 1);
                 for engine in [primary, follower] {
                     assert!(get(engine, tid, tkey("b", Some(1)), true)?.is_none());
-                    assert!(get(engine, tid, tkey("b", Some(2)), true)?.is_some());
+                    let row = get(engine, tid, tkey("b", Some(2)), true)?.expect("live row");
+                    assert_eq!(row.get("sk"), Some(&AttributeValue::N("2.00".into())));
                     assert!(get(engine, tid, tkey("c", Some(1)), true)?.is_some());
                 }
             }

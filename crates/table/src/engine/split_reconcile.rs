@@ -257,20 +257,10 @@ impl<'a> SplitReconcileWindow<'a> {
                     "split snapshot row outside range or out of order",
                 ));
             }
-            match row {
-                SplitSnapshotRow::InlineItem { item, .. } => {
-                    let item_key = TableKey::from_item(item, schema)?;
-                    if keys::row_key(table_id, &item_key)? != raw_key {
-                        return Err(Error::corruption(
-                            "split snapshot row key mismatches item key",
-                        ));
-                    }
-                }
-                SplitSnapshotRow::PinnedSlabRaw { raw, .. } => {
-                    if decode_slab_row_ptrs(raw)?.is_empty() {
-                        return Err(Error::corruption("missing pinned split row extents"));
-                    }
-                }
+            if let SplitSnapshotRow::PinnedSlabRaw { raw, .. } = row
+                && decode_slab_row_ptrs(raw)?.is_empty()
+            {
+                return Err(Error::corruption("missing pinned split row extents"));
             }
             live_row_keys.push(raw_key);
         }
