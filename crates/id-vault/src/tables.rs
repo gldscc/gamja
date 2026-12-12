@@ -213,16 +213,9 @@ impl VaultStore {
         pk: &str,
         sk: &str,
     ) -> Result<Option<(T, String)>> {
-        let Some(item) = self.get_item(table_id, pk, sk)? else {
-            return Ok(None);
-        };
-        let raw = match item.get("payload") {
-            Some(AttributeValue::S(s)) => s.clone(),
-            _ => return Err(Error::corruption("missing JSON payload attribute")),
-        };
-        let decoded = serde_json::from_str(&raw)
-            .map_err(|e| Error::corruption(format!("corrupt JSON payload: {e}")))?;
-        Ok(Some((decoded, raw)))
+        self.get_item(table_id, pk, sk)?
+            .map(decode_payload_with_raw)
+            .transpose()
     }
 
     pub fn delete_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<()> {
@@ -440,9 +433,56 @@ pub fn decode_payload<T: DeserializeOwned>(item: &Item) -> Result<T> {
     serde_json::from_str(raw).map_err(|_| Error::corruption("corrupt JSON payload in vault item"))
 }
 
+/// CAS conditions need the exact stored JSON, including whitespace and escapes.
+fn decode_payload_with_raw<T: DeserializeOwned>(mut item: Item) -> Result<(T, String)> {
+    let Some(AttributeValue::S(raw)) = item.remove("payload") else {
+        return Err(Error::corruption("missing JSON payload attribute"));
+    };
+    let decoded = serde_json::from_str(&raw)
+        .map_err(|e| Error::corruption(format!("corrupt JSON payload: {e}")))?;
+    Ok((decoded, raw))
+}
+
 /// Set `expires_at_sec` TTL attribute on an [`Item`] when `expires_at_sec` is `Some`.
 pub fn set_ttl(item: &mut Item, expires_at_sec: Option<u64>) {
     if let Some(exp) = expires_at_sec {
         item.insert(TTL_ATTR.to_owned(), AttributeValue::N(exp.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_payload_preserves_exact_bytes_and_allocation() -> Result<()> {
+        let expected = r#"  { "z" : "\u0061", "a": "한글" }  "#;
+        let payload = expected.to_owned();
+        let original = payload.as_ptr();
+        let item = Item::from([
+            ("payload".into(), AttributeValue::S(payload)),
+            ("used".into(), AttributeValue::Bool(false)),
+        ]);
+
+        let (decoded, raw) = decode_payload_with_raw::<BTreeMap<String, String>>(item)?;
+        assert_eq!(decoded["z"], "a");
+        assert_eq!(decoded["a"], "한글");
+        assert_eq!(raw.as_bytes(), expected.as_bytes());
+        assert_eq!(raw.as_ptr(), original);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_payload_rejects_missing_wrong_type_and_invalid_json() {
+        for item in [
+            Item::new(),
+            Item::from([("payload".into(), AttributeValue::Bool(false))]),
+            Item::from([("payload".into(), AttributeValue::S("{".into()))]),
+        ] {
+            assert!(matches!(
+                decode_payload_with_raw::<serde_json::Value>(item),
+                Err(Error::Corruption(_))
+            ));
+        }
     }
 }
