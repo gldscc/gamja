@@ -170,6 +170,15 @@ impl AutoRagRuntime {
                         .record_policy_failure(&policy, full_evt, &err)
                         .map(Some);
                 }
+                // A partial page may already have committed objects beyond the
+                // saved cursor. Track every change, including those keys.
+                if let Some(pending) = &job.pending_generation {
+                    self.zero_egress_worker().mark_generation_dirty(
+                        policy_id,
+                        pending.generation,
+                        &full_evt.object_key,
+                    )?;
+                }
             }
             let serving = bucket_job
                 .as_ref()

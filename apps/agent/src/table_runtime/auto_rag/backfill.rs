@@ -143,6 +143,12 @@ impl AutoRagRuntime {
                 return Ok(work.max(1));
             }
 
+            // Dispatch cannot interleave between the final empty check and
+            // binding. Errors leave the marker durable and the old table live.
+            if !catch_up_page(&policy, &worker, reader.as_ref(), &pending, page_sz)? {
+                return Ok(work.max(1));
+            }
+
             let table_name = TableName::parse(&job.target_table)?;
             self.catalog_port().swap_table_generation(
                 &table_name,
@@ -514,4 +520,51 @@ fn stage_backfill_sub_batch(
         Err(err) if PolicyRevisionSuperseded::is_err(&err) => Err(err),
         Err(err) => Err(err),
     }
+}
+
+/// Re-read current source state, coalescing multiple changes to the same key.
+/// A full page needs another step to prove the work list is empty.
+fn catch_up_page(
+    policy: &AutoRagPolicy,
+    worker: &AutoRagWorker,
+    reader: &dyn AutoRagObjectReader,
+    pending: &PendingGeneration,
+    limit: usize,
+) -> Result<bool> {
+    let keys = worker.dirty_generation_keys(&policy.policy_id, pending.generation, limit)?;
+    let done = keys.len() < limit;
+    let bucket = &policy.source_bucket;
+    for key in keys {
+        // The exact key precedes every longer key sharing its prefix.
+        let (page, _) = reader.list_objects(bucket, &key, None, 1)?;
+        let object = page.into_iter().next().filter(|obj| obj.key == key);
+        let payload = match &object {
+            Some(obj) if obj.size <= policy.max_object_bytes => {
+                match reader.read_object(bucket, &key, None, policy.max_object_bytes) {
+                    Ok(bytes) => bytes,
+                    Err(Error::NotFound) => None,
+                    Err(err) => return Err(err),
+                }
+            }
+            _ => None,
+        };
+        let timestamp_ms = now_ms();
+        let event = AutoRagObjectEvent {
+            event_id: format!("catch-up-{}-{timestamp_ms}", pending.generation),
+            kind: if payload.is_some() {
+                AutoRagEventKind::Put
+            } else {
+                AutoRagEventKind::Delete
+            },
+            bucket: bucket.clone(),
+            object_key: key,
+            etag: object.as_ref().map(|obj| obj.etag.clone()),
+            content_type: object.and_then(|obj| obj.content_type),
+            timestamp_ms,
+            payload,
+            source_chunks: None,
+        };
+        worker.repair_pending_object(policy, pending, &event)?;
+    }
+    Ok(done)
 }

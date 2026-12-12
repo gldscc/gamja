@@ -250,6 +250,15 @@ fn query_doc_chunks(
     bucket: &str,
     key: &str,
 ) -> Result<usize> {
+    Ok(query_doc_items(port, table_id, bucket, key)?.len())
+}
+
+fn query_doc_items(
+    port: &dyn TablePort,
+    table_id: TableId,
+    bucket: &str,
+    key: &str,
+) -> Result<Vec<contracts::table::Item>> {
     let pk = object_partition_key(bucket, key);
     let resp = port.query(&QueryReq {
         table_id,
@@ -267,7 +276,7 @@ fn query_doc_chunks(
         limit: 100,
         exclusive_start_key: None,
     })?;
-    Ok(resp.items.len())
+    Ok(resp.items)
 }
 
 fn dense_cfg(model: &str, dimensions: usize) -> EmbedEndpointConfig {
@@ -2932,5 +2941,113 @@ fn query_held_across_swap_returns_pre_swap_generation_and_dims() -> Result<()> {
             "post-swap query must return generation n+1 dimensions"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn reindex_repairs_acknowledged_changes_across_restart_before_binding() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let reader = Arc::new(InMemBucketReader::new());
+    let bucket = "docs";
+    for key in ["a.txt", "b.txt", "z.txt"] {
+        reader.put(bucket, key, "before", b"obsolete document".to_vec());
+    }
+    let attach = |rag: &AutoRagRuntime| {
+        rag.attach_object_reader(reader.clone());
+        rag.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+        rag.set_reconcile_interval_ms(0);
+        rag.set_generation_drain_ms(u64::MAX);
+    };
+    let (name, serving, pending, policy, after_events) = {
+        let mut fixture = K4BucketFixture::open(dir.path())?;
+        let (tables, rpc, _branches) = fixture.generation_services()?;
+        let authority = rpc.authority_engine()?;
+        let rag = authority.auto_rag();
+        attach(rag);
+        let mut req = put_req(bucket, true);
+        req.provider_id = Some("p0".into());
+        let name = TableName::parse(&rag.put_bucket_auto_index(&req)?.target_table)?;
+        rag.drain_bucket_jobs(2)?;
+        req.provider_id = Some("p1".into());
+        rag.put_bucket_auto_index(&req)?;
+        rag.step_bucket_jobs(2)?;
+        let job = rag.zero_egress_worker().get_bucket_job(bucket)?.unwrap();
+        let pending = job.pending_generation.unwrap();
+        assert_eq!(pending.cursor_after_key.as_deref(), Some("b.txt"));
+        for key in ["a.txt", "b.txt"] {
+            assert_eq!(
+                query_doc_chunks(tables.as_ref(), pending.table_id, bucket, key)?,
+                1
+            );
+        }
+        // Pause listing so the event step cannot also complete the swap.
+        rag.reader.store(None);
+        reader.remove(bucket, "a.txt");
+        let body = b"replacement document".to_vec();
+        reader.put(bucket, "b.txt", "legacy", body.clone());
+        let mut delete = put_event(bucket, "a.txt");
+        delete.event_type = "io.gamja.storage.object.delete".into();
+        let before = rag.stats(&job.policy_id)?;
+        assert!(rag.enqueue_cloud_event(delete, None)?);
+        assert!(rag.enqueue_cloud_event(put_event(bucket, "b.txt"), Some(body))?);
+        rag.step_once(2)?;
+        assert_eq!(rag.queue_stats().processed_events_total, 2);
+        let after = rag.stats(&job.policy_id)?;
+        assert_eq!(after.indexed_objects, before.indexed_objects + 1);
+        assert_eq!(after.deleted_objects, before.deleted_objects + 1);
+        assert_eq!(
+            tables.get_table_schema_by_name(&name)?.id,
+            job.active_table_id
+        );
+        assert_eq!(
+            query_doc_chunks(tables.as_ref(), job.active_table_id, bucket, "a.txt")?,
+            0
+        );
+        assert_eq!(
+            query_doc_chunks(tables.as_ref(), pending.table_id, bucket, "a.txt")?,
+            1
+        );
+        fixture.workers.shutdown()?;
+        (name, job.active_table_id, pending, job.policy_id, after)
+    };
+    let mut fixture = K4BucketFixture::open(dir.path())?;
+    let (tables, rpc, _branches) = fixture.generation_services()?;
+    let authority = rpc.authority_engine()?;
+    let rag = authority.auto_rag();
+    attach(rag);
+    let worker = rag.zero_egress_worker();
+    assert_eq!(
+        worker.dirty_generation_keys(&policy, pending.generation, 3)?,
+        ["a.txt", "b.txt"]
+    );
+    rag.step_bucket_jobs(1)?; // copy z.txt
+    rag.step_bucket_jobs(1)?; // repair only a.txt
+    assert_eq!(tables.get_table_schema_by_name(&name)?.id, serving);
+    assert_eq!(
+        worker.dirty_generation_keys(&policy, pending.generation, 3)?,
+        ["b.txt"]
+    );
+    rag.step_bucket_jobs(2)?; // repair b.txt and bind
+    let bound = tables.get_table_schema_by_name(&name)?.id;
+    assert_eq!(bound, pending.table_id);
+    assert_eq!(
+        query_doc_chunks(tables.as_ref(), bound, bucket, "a.txt")?,
+        0
+    );
+    let items = query_doc_items(tables.as_ref(), bound, bucket, "b.txt")?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0]["body"],
+        AttributeValue::S("replacement document".into())
+    );
+    assert!(
+        worker
+            .dirty_generation_keys(&policy, pending.generation, 1)?
+            .is_empty()
+    );
+    let after = rag.stats(&policy)?;
+    assert_eq!(after.indexed_objects, after_events.indexed_objects + 1); // z.txt only
+    assert_eq!(after.deleted_objects, after_events.deleted_objects);
+    fixture.workers.shutdown()?;
     Ok(())
 }
