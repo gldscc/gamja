@@ -35,6 +35,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{collections::BinaryHeap, fmt};
+use vector::payload::index::matches_payload_eq;
 use volume::Snapshot;
 
 /// Default maximum number of changed rows (`overlay + drift`) scored exactly in branch vector search.
@@ -299,11 +300,11 @@ pub(super) fn matches_payload_pred(
         PayloadPredicate::Eq { attribute, value } => attrs
             .iter()
             .find(|(f, _)| f == attribute)
-            .is_some_and(|(_, v)| payload_eq(v, value)),
+            .is_some_and(|(_, v)| matches_payload_eq(v, value)),
         PayloadPredicate::In { attribute, values } => attrs
             .iter()
             .find(|(f, _)| f == attribute)
-            .is_some_and(|(_, v)| values.iter().any(|q| payload_eq(v, q))),
+            .is_some_and(|(_, v)| values.iter().any(|q| matches_payload_eq(v, q))),
         PayloadPredicate::Range {
             attribute,
             min,
@@ -360,20 +361,4 @@ fn matches_range(
             let hi_ok = max.is_none_or(|hi| if max_inclusive { n <= hi } else { n < hi });
             lo_ok && hi_ok
         })
-}
-
-fn payload_eq(val: &PayloadValue, q: &PayloadValue) -> bool {
-    match (val, q) {
-        (PayloadValue::Keyword(a), PayloadValue::Keyword(b)) => a == b,
-        (
-            a @ (PayloadValue::Int(_) | PayloadValue::Float(_)),
-            b @ (PayloadValue::Int(_) | PayloadValue::Float(_)),
-        ) => match (a.as_f64(), b.as_f64()) {
-            (Some(x), Some(y)) => (x - y).abs() <= f64::EPSILON,
-            _ => false,
-        },
-        (PayloadValue::Bool(a), PayloadValue::Bool(b)) => a == b,
-        (PayloadValue::TagSet(tags), PayloadValue::Keyword(b)) => tags.contains(b),
-        _ => false,
-    }
 }
