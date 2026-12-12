@@ -197,17 +197,15 @@ impl ClusterFeatureVector {
         if let (Some(used), Some(cap)) = (
             read_u64(obj, &["committed_bytes", "disk_used_bytes"]),
             read_u64(obj, &["capacity_bytes", "disk_capacity_bytes"]),
-        ) && cap > 0
-        {
-            let pct = ((used.saturating_mul(100)) / cap).min(100) as u32;
+        ) {
+            let pct = bounded_percent(used, u128::from(cap));
             self.max_disk_pressure_pct = self.max_disk_pressure_pct.max(pct);
         }
         if let (Some(used), Some(budget)) = (
             read_u64(obj, &["mem_used_bytes"]),
             read_u64(obj, &["mem_budget_bytes"]),
-        ) && budget > 0
-        {
-            let pct = ((used.saturating_mul(100)) / budget).min(100) as u32;
+        ) {
+            let pct = bounded_percent(used, u128::from(budget));
             self.max_mem_pressure_pct = self.max_mem_pressure_pct.max(pct);
         }
     }
@@ -285,13 +283,20 @@ impl ClusterFeatureVector {
             }
             let healthy = read_u64(item, &["stripes_healthy"]).unwrap_or(0);
             let degraded = read_u64(item, &["stripes_degraded"]).unwrap_or(0);
-            let total = healthy.saturating_add(degraded);
-            if total > 0 && degraded > 0 {
-                let pct = ((degraded.saturating_mul(100)) / total).clamp(1, 100) as u32;
+            if degraded > 0 {
+                let total = u128::from(healthy) + u128::from(degraded);
+                let pct = bounded_percent(degraded, total).max(1);
                 self.scrub_lag_pct = self.scrub_lag_pct.max(pct);
             }
         }
     }
+}
+
+// A zero denominator contributes no pressure to the running maximum.
+fn bounded_percent(used: u64, total: u128) -> u32 {
+    (u128::from(used) * 100)
+        .checked_div(total)
+        .map_or(0, |pct| pct.min(100) as u32)
 }
 
 fn normalize_kind(raw: &str) -> String {
@@ -374,6 +379,69 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             summary: "s".into(),
             details,
+        }
+    }
+
+    #[test]
+    fn pressure_percentages_preserve_large_counters_and_bounds() {
+        for (used, capacity, expected) in [
+            (u64::MAX, u64::MAX, 100),
+            (u64::MAX - 1, u64::MAX, 99),
+            (u64::MAX, 1, 100),
+            (u64::MAX, 0, 0),
+            (1, 3, 33),
+        ] {
+            let mut features = ClusterFeatureVector::default();
+            features.merge_json(&json!({
+                "committed_bytes": used, "capacity_bytes": capacity,
+                "nodes": [{"mem_used_bytes": used, "mem_budget_bytes": capacity}]
+            }));
+            assert_eq!(features.max_disk_pressure_pct, expected);
+            assert_eq!(features.max_mem_pressure_pct, expected);
+        }
+    }
+
+    #[test]
+    fn scrub_lag_widens_the_stripe_total_and_keeps_nonzero_lag_visible() {
+        for (healthy, degraded, expected) in [
+            (u64::MAX, u64::MAX, 50),
+            (0, u64::MAX, 100),
+            (u64::MAX, 1, 1),
+            (0, 0, 0),
+        ] {
+            let mut features = ClusterFeatureVector::default();
+            features.merge_json(&json!({"scrub": [{
+                "stripes_healthy": healthy, "stripes_degraded": degraded
+            }]}));
+            assert_eq!(features.scrub_lag_pct, expected);
+        }
+    }
+
+    #[test]
+    fn latency_regression_is_strictly_above_one_and_a_half_times_baseline() {
+        let baseline = u64::MAX / 3 * 2 - 2;
+        for (before, after, passes) in [
+            (u64::MAX, u64::MAX, true),
+            (baseline, u64::MAX - 3, true),
+            (baseline, u64::MAX - 2, false),
+            (3, 4, true),
+            (3, 5, false),
+            (0, u64::MAX, true),
+        ] {
+            let pre = ClusterFeatureVector {
+                p99_latency_ms: before,
+                ..Default::default()
+            };
+            let check = crate::decision::verify_post_action_snapshot(
+                &pre,
+                &json!({}),
+                &json!({"p99_latency_ms": after}),
+            );
+            assert_eq!(
+                check.passed, passes,
+                "{before} -> {after}: {}",
+                check.reason
+            );
         }
     }
 

@@ -146,7 +146,9 @@ pub fn verify_post_action_snapshot(
             ),
         };
     }
-    if pre.p99_latency_ms > 0 && post.p99_latency_ms > (pre.p99_latency_ms.saturating_mul(3) / 2) {
+    if pre.p99_latency_ms > 0
+        && u128::from(post.p99_latency_ms) * 2 > u128::from(pre.p99_latency_ms) * 3
+    {
         return VerificationCheck {
             passed: false,
             reason: format!(
