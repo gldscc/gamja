@@ -18,8 +18,7 @@ use crate::{
 };
 use contracts::table::{
     BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
-    BatchWriteResp, BatchWriteTableOps, Item, KeySchema, MAX_PLATFORM_ITEM_BYTES, TableId,
-    TableKey, TableSchema, validate_item_with_limit,
+    BatchWriteResp, BatchWriteTableOps, Item, KeySchema, TableId, TableKey, TableSchema,
 };
 use model::{Error, Result};
 use std::{
@@ -276,22 +275,11 @@ impl TableEngine {
     }
 
     pub(crate) fn batch_write_impl(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
-        let exceeds_user_cap = req.validate().is_err();
+        req.validate_structure()?;
         let mut any_platform = false;
         let mut items = Vec::new();
         for table_ops in &req.tables {
-            if exceeds_user_cap {
-                let schema = self.get_table_schema(table_ops.table_id)?;
-                any_platform |= schema.is_platform_managed();
-                for op in &table_ops.ops {
-                    if let BatchWriteOp::Put(item) = op {
-                        validate_item_with_limit(item, schema.max_item_bytes())?;
-                    }
-                }
-            } else {
-                any_platform |= self.schema_catalog.peek_is_platform(table_ops.table_id);
-            }
+            any_platform |= self.schema_catalog.peek_is_platform(table_ops.table_id);
             items.extend(table_ops.ops.iter().map(|op| (table_ops.table_id, op)));
         }
 
@@ -316,7 +304,7 @@ impl TableEngine {
         let mut chunk_ends = vec![items.len()];
         let mut rejected = Vec::new();
         let mut stop_error = None;
-        let mut validate_request = true;
+        let mut validated_limits = BTreeMap::new();
         while let Some(&end) = chunk_ends.last() {
             let chunk = &items[offset..end];
             let Some(&(primary_tid, _)) = chunk.first() else {
@@ -330,6 +318,7 @@ impl TableEngine {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
+            let validate_request = validated_limits.is_empty();
             let mut staged = 0;
             let mut singleton_key = None;
             let mut commit = || {
@@ -340,9 +329,10 @@ impl TableEngine {
                     // Share schema resolutions across passes on this snapshot only.
                     let mut schemas = BTreeMap::new();
                     if validate_request {
-                        self.validate_batch_write_keys(tx, items, &mut schemas)?;
+                        self.validate_batch_write(tx, items, &mut schemas, &mut validated_limits)?;
                     }
-                    staged = self.stage_batch_write_chunk(tx, chunk, &mut schemas)?;
+                    staged =
+                        self.stage_batch_write_chunk(tx, chunk, &mut schemas, &validated_limits)?;
                     if validate_request {
                         // Clear the logical limits for later items before committing any prefix.
                         // Only the actual CoW commit can enforce the appended-page budget.
@@ -361,7 +351,6 @@ impl TableEngine {
                 })
             };
             let result = commit();
-            validate_request = false;
             match result {
                 Ok(()) => {}
                 Err(error)
@@ -440,15 +429,19 @@ impl TableEngine {
         Ok(schema)
     }
 
-    fn validate_batch_write_keys(
+    fn validate_batch_write(
         &self,
         tx: &TableWriteTx,
         items: &[(TableId, &BatchWriteOp)],
         schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
+        validated_limits: &mut BTreeMap<TableId, usize>,
     ) -> Result<()> {
         let mut seen_keys = BTreeSet::new();
         for &(table_id, op) in items {
             let schema = self.batch_write_schema(tx, schemas, table_id)?;
+            let limit = schema.max_item_bytes();
+            validate_batch_op(op, limit, None)?;
+            validated_limits.insert(table_id, limit);
             let (key, new_item) = resolve_batch_op(op, &schema.key_schema)?;
             if new_item.is_some() {
                 validate_platform_key_not_reserved(schema, &key)?;
@@ -485,12 +478,18 @@ impl TableEngine {
         tx: &mut TableWriteTx,
         items: &[(TableId, &BatchWriteOp)],
         schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
+        validated_limits: &BTreeMap<TableId, usize>,
     ) -> Result<usize> {
         self.limit_table_write_ops(tx)?;
         let now_ms = (self.now_ms)();
         let mut preimage_sizes = BTreeMap::new();
         for (idx, &(table_id, op)) in items.iter().enumerate() {
             let schema = self.batch_write_schema(tx, schemas, table_id)?;
+            validate_batch_op(
+                op,
+                schema.max_item_bytes(),
+                validated_limits.get(&table_id).copied(),
+            )?;
             match tx.with_savepoint(|tx| {
                 self.apply_batch_write_op(tx, schema, op, now_ms)?;
                 self.validate_batch_write_bytes(tx, &mut preimage_sizes, idx > 0)
@@ -517,9 +516,6 @@ impl TableEngine {
         now_ms: u64,
     ) -> Result<()> {
         let table_id = schema.id;
-        if let BatchWriteOp::Put(item) = op {
-            validate_item_with_limit(item, schema.max_item_bytes())?;
-        }
         let (key, new_item) = resolve_batch_op(op, &schema.key_schema)?;
         if new_item.is_some() {
             validate_platform_key_not_reserved(schema, &key)?;
@@ -547,6 +543,26 @@ impl TableEngine {
         })
     }
 }
+
+fn validate_batch_op(
+    op: &BatchWriteOp,
+    limit: usize,
+    validated_limit: Option<usize>,
+) -> Result<()> {
+    // Only the byte ceiling affects tree validation. Keys are resolved
+    // against the current schema on every attempt, including retries.
+    if validated_limit == Some(limit) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if matches!(op, BatchWriteOp::Put(_)) {
+        validation_tests::VISITS.with(|n| n.set(n.get() + 1));
+    }
+    op.validate_with_limit(limit)
+}
+
+#[cfg(test)]
+mod validation_tests;
 
 fn batch_write_context(table_id: TableId) -> WriteContext {
     WriteContext {
