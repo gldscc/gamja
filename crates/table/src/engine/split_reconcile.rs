@@ -325,8 +325,12 @@ impl TableEngine {
         for (_, key) in &batch.keys {
             // A vanished preimage still advances the scan, but changes no counters.
             processed += 1;
-            let Some((old_item, old_bytes)) =
-                crate::engine::projection::load_row_tx(tx, table_id, key)?
+            let Some((old_item, old_bytes)) = crate::engine::projection::load_row_tx_with_limit(
+                tx,
+                table_id,
+                key,
+                schema.max_item_bytes(),
+            )?
             else {
                 continue;
             };

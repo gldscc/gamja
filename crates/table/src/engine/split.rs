@@ -106,8 +106,8 @@ impl TableEngine {
         after_row_key: Option<&[u8]>,
         max_page_bytes: usize,
     ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-        let schema = self.get_table_schema(table_id)?;
         let snap = self.store.snapshot()?;
+        let schema = self.get_table_schema_from_snap(&snap, table_id)?;
         let split_key = keys::meta_key(table_id, b"split_state")?;
         let fence = snap
             .get_with(&split_key, SplitFenceState::decode)?
@@ -119,10 +119,7 @@ impl TableEngine {
         let mut row_count = 0u32;
         let mut last_key: Option<Vec<u8>> = None;
         let mut next_cursor: Option<Vec<u8>> = None;
-        let max_item_bytes = self
-            .get_table_schema(table_id)
-            .map(|s| s.max_item_bytes())
-            .unwrap_or(contracts::table::MAX_ITEM_BYTES);
+        let max_item_bytes = schema.max_item_bytes();
         let slab = self.slab_port().as_ref();
         scan_snapshot_range(
             &snap,
@@ -140,7 +137,7 @@ impl TableEngine {
                     append_split_snapshot_raw_row(&mut out, &key, v)?;
                 } else {
                     let item = decode_row_from_snapshot_with_limit(&snap, slab, v, max_item_bytes)?;
-                    append_split_snapshot_row(&mut out, &key, &item)?;
+                    append_split_snapshot_row(&mut out, &key, &item, max_item_bytes)?;
                 }
                 if out.len() > MAX_SPLIT_SNAPSHOT_BYTES || (row_count > 0 && out.len() > budget) {
                     if row_count == 0 {
@@ -269,8 +266,12 @@ impl TableEngine {
                 while cur < total {
                     match &parsed.rows[cur] {
                         SplitSnapshotRow::InlineItem { key, item } => {
-                            let existing =
-                                crate::engine::projection::load_row_tx(tx, table_id, key)?;
+                            let existing = crate::engine::projection::load_row_tx_with_limit(
+                                tx,
+                                table_id,
+                                key,
+                                schema.max_item_bytes(),
+                            )?;
                             let (old_item, old_bytes) = match existing {
                                 Some((doc, len)) => (Some(doc), len),
                                 None => (None, 0),
