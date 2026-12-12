@@ -512,36 +512,39 @@ fn project_multivec_index(
         .map(stored_raw_or_slab_bytes)
         .transpose()?
         .unwrap_or(0) as u64;
-    let op = match new_item.and_then(|item| item.get(&spec.attribute)) {
+    let new_tokens = match new_item.and_then(|item| item.get(&spec.attribute)) {
         Some(AttributeValue::MultiVector(tokens)) => {
             let encoded = encode_mv_doc_tokens(tokens, spec.dimensions as usize)?;
             let new_len = encoded.len() as u64;
             let stored = encode_raw_or_slab_owned_tx(tx, encoded, old_raw.as_deref())?;
             tx.put_owned(mv_key, stored)?;
             tx.record_hybrid_extent_delta(new_len, old_len);
-            Some(MultiVecDeltaOp::Upsert {
-                tokens: tokens.clone(),
-            })
+            Some(tokens)
         }
         Some(_) => {
             return Err(Error::InvalidArgument(
                 "multi-vector attribute must have type AttributeValue::MultiVector".into(),
             ));
         }
+        None if old_raw.is_none() => return Ok(()),
         None => {
-            if old_raw.is_some() {
-                release_slab_blob_tx(tx, old_raw.as_deref())?;
-                tx.delete_owned(mv_key)?;
-                tx.record_hybrid_extent_delta(0, old_len);
-                Some(MultiVecDeltaOp::Remove)
-            } else {
-                None
-            }
+            release_slab_blob_tx(tx, old_raw.as_deref())?;
+            tx.delete_owned(mv_key)?;
+            tx.record_hybrid_extent_delta(0, old_len);
+            None
         }
     };
 
-    if let Some(op) = op {
-        let (prev_ver, new_ver) = bump_version_key_tx(tx, &keys::mv_ver_key(table_id, mv_id)?)?;
+    // Readers opening a cold index during this write must see a version mismatch
+    // after commit, even when there is no incremental update to publish.
+    let (prev_ver, new_ver) = bump_version_key_tx(tx, &keys::mv_ver_key(table_id, mv_id)?)?;
+    if tx.can_stage_multivec(table_id, mv_id, prev_ver) {
+        let op = match new_tokens {
+            Some(tokens) => MultiVecDeltaOp::Upsert {
+                tokens: tokens.clone(),
+            },
+            None => MultiVecDeltaOp::Remove,
+        };
         tx.stage_multivec_delta(MultiVecDelta {
             table_id,
             mv_id,
