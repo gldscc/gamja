@@ -260,7 +260,7 @@ fn reconcile_put_object(
         Ok(None) | Err(Error::NotFound) => return Ok(()),
         Err(err) => {
             let evt = AutoRagObjectEvent {
-                event_id: format!("reconcile-err-{ts}"),
+                event_id: super::runtime::synthetic_event_id()?,
                 kind: AutoRagEventKind::Put,
                 bucket: policy.source_bucket.clone(),
                 object_key: obj.key.clone(),
@@ -275,7 +275,7 @@ fn reconcile_put_object(
         }
     };
     let evt = AutoRagObjectEvent {
-        event_id: format!("reconcile-put-{generation}-{ts}"),
+        event_id: super::runtime::synthetic_event_id()?,
         kind: AutoRagEventKind::Put,
         bucket: policy.source_bucket.clone(),
         object_key: obj.key.clone(),
@@ -298,7 +298,7 @@ fn reconcile_delete_orphan(
 ) -> Result<()> {
     let ts = now_ms();
     let evt = AutoRagObjectEvent {
-        event_id: format!("reconcile-del-{generation}-{ts}"),
+        event_id: super::runtime::synthetic_event_id()?,
         kind: AutoRagEventKind::Delete,
         bucket: policy.source_bucket.clone(),
         object_key: object_key.to_owned(),
