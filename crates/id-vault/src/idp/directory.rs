@@ -15,8 +15,8 @@ use crate::{
 use auth::Authority;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::table::{
-    AttributeValue, MAX_PLATFORM_ITEM_BYTES, PutItemReq, ReturnValues, TransactWriteAction,
-    TransactWriteReq,
+    AttributeValue, ConditionExpr, Item, MAX_PLATFORM_ITEM_BYTES, PutItemReq, ReturnValues,
+    TableId, TransactWriteAction, TransactWriteReq,
 };
 use model::{
     Error, Result,
@@ -172,7 +172,7 @@ impl DirectoryService {
         user: &UserRecord,
         prev: Option<(&UserRecord, &str)>,
     ) -> Result<()> {
-        let condition = Some(auth::scim::user_row_condition(prev.map(|(_, raw)| raw)));
+        let condition = auth::scim::user_row_condition(prev.map(|(_, raw)| raw));
         validate_principal_tags(&user.principal_tags)?;
         self.ensure_lookup_index_ready()?;
         let tid = self.store.ids.idp_directory;
@@ -186,13 +186,7 @@ impl DirectoryService {
                 item.insert("gsi_email_pk".to_owned(), AttributeValue::S(email_pk));
             }
         })?;
-        let check_req = PutItemReq {
-            table_id: tid,
-            item: item.clone(),
-            condition: condition.clone(),
-            return_values: ReturnValues::None,
-        };
-        check_req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+        let user_put = validated_user_put(tid, item, condition)?;
 
         let old_pks = prev
             .map(|(p, _)| {
@@ -213,11 +207,7 @@ impl DirectoryService {
             &user.email,
         );
         let mut actions = Vec::with_capacity(1 + new_pks.len() + old_pks.len());
-        actions.push(TransactWriteAction::Put {
-            table_id: tid,
-            item,
-            condition,
-        });
+        actions.push(user_put);
         auth::scim::append_scim_lookup_actions(
             tid,
             &user.user_id,
@@ -506,3 +496,25 @@ impl DirectoryService {
             .get_json(self.store.ids.idp_directory, &pk, SK_META)
     }
 }
+
+fn validated_user_put(
+    table_id: TableId,
+    item: Item,
+    condition: ConditionExpr,
+) -> Result<TransactWriteAction> {
+    let req = PutItemReq {
+        table_id,
+        item,
+        condition: Some(condition),
+        return_values: ReturnValues::None,
+    };
+    req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+    Ok(TransactWriteAction::Put {
+        table_id: req.table_id,
+        item: req.item,
+        condition: req.condition,
+    })
+}
+
+#[cfg(test)]
+mod tests;
