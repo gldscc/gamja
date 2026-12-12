@@ -589,7 +589,7 @@ impl AutoRagWorker {
         outcome: &ExecutedOutcome,
         clear_dlq: Option<&[u8]>,
     ) -> Result<()> {
-        self.commit_success_for_generation(policy, event, outcome, clear_dlq, 0)
+        self.commit_success_for_generation(policy, event, outcome, clear_dlq, 0, None)
     }
 }
 

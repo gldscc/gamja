@@ -2,6 +2,7 @@
 //! Storage-Native Auto-RAG core: format-aware UTF-8 chunker, FastCDC/BLAKE3 incremental
 //! chunk diffing, 2-mode Table+Vector indexer, and async P2 outbox worker with `\x82rag_dlq/`.
 
+mod catchup;
 pub mod chunker;
 pub mod diff;
 pub mod indexer;
