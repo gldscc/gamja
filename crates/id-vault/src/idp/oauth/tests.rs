@@ -169,7 +169,11 @@ async fn code_device_and_machine_scopes_follow_registration() -> Result<()> {
         client.confidential = true;
         let client = idp.dir.upsert_client(client, Some("MachineSecret!123"))?;
         let device = |scope| idp.start_device_authorization("acme", "client", scope);
-        let machine = |scope| idp.mint_client_credentials_token("acme", "client", &client, scope);
+        let hash = client
+            .client_secret_hash
+            .as_deref()
+            .expect("machine credential");
+        let machine = |scope| idp.mint_client_credentials_token("acme", "client", hash, scope);
         for bad in ["email orbit:map", "openid"] {
             invalid(authorize(idp, Some(bad)));
             invalid(device(Some(bad)));
@@ -204,6 +208,35 @@ async fn code_device_and_machine_scopes_follow_registration() -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn machine_mint_rechecks_registration_after_verification() -> Result<()> {
+    let h = scope_fixture().await?;
+    let idp = &h.svc.idp;
+    let mut client = registration("client", &["openid", "email"]);
+    client.confidential = true;
+    let secret = "MachineSecret!123";
+    let mut current = idp.dir.upsert_client(client, Some(secret))?;
+    let hash = current
+        .client_secret_hash
+        .clone()
+        .expect("machine credential");
+    assert!(crate::idp::crypto_auth::verify_password(&hash, secret));
+    let mint = |scope| idp.mint_client_credentials_token("acme", "client", &hash, scope);
+
+    // Change the directory after verification, before the shared mint step.
+    current.allowed_scopes = vec!["openid".into()];
+    idp.dir.upsert_client(current.clone(), None)?;
+    invalid(mint("openid email"));
+    assert_scope(idp, &mint("openid")?, "openid")?;
+    current.enabled = false;
+    idp.dir.upsert_client(current.clone(), None)?;
+    assert!(matches!(mint("openid"), Err(Error::Unauthorized)));
+    current.enabled = true;
+    idp.dir.upsert_client(current, Some("RotatedSecret!456"))?;
+    assert!(matches!(mint("openid"), Err(Error::Unauthorized)));
     Ok(())
 }
 
