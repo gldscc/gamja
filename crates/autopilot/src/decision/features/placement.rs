@@ -3,7 +3,7 @@ use super::{ClusterFeatureVector, read_u32};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::decision) struct Placement {
     groups: BTreeMap<String, Group>,
     requested: Option<String>,
@@ -12,7 +12,7 @@ pub(in crate::decision) struct Placement {
     invalid: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Group {
     affected: bool,
     healthy: bool,
@@ -41,6 +41,35 @@ fn merge_id(slot: &mut Option<String>, value: &Value) -> bool {
 }
 
 impl Placement {
+    // Oversized evidence may still inform numeric rules, but a partial map
+    // must never authorize a failover. Charge each nonempty identifier.
+    pub(super) fn bound_preflight(&mut self, mut budget: usize) -> bool {
+        let mut ids = self
+            .requested
+            .iter()
+            .chain(&self.target)
+            .chain(self.groups.iter().flat_map(|(id, group)| {
+                std::iter::once(id)
+                    .chain(&group.standby)
+                    .chain(&group.leader)
+                    .chain(group.members.iter().flatten())
+            }));
+        if ids.any(|id| {
+            let Some(left) = budget.checked_sub(id.len().max(1)) else {
+                return true;
+            };
+            budget = left;
+            id.contains("[REDACTED:")
+        }) {
+            *self = Self {
+                invalid: true,
+                ..Self::default()
+            };
+            return false;
+        }
+        true
+    }
+
     pub(super) fn observe(&mut self, obj: &Object, features: &mut ClusterFeatureVector) {
         let mut count = None;
         for key in [

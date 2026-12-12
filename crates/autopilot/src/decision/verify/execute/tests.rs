@@ -317,6 +317,7 @@ async fn failover(
 ) -> crate::decision::DecisionEvalResult {
     use crate::decision::{DecisionEngine, EvaluateAlertContext};
     DecisionEngine::new(rules)
+        .expect("valid failover rules")
         .evaluate_alert(EvaluateAlertContext {
             alert: &AlertEvent {
                 event_id: "alert".into(),
