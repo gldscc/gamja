@@ -326,6 +326,36 @@ fn incomplete_batches_and_later_chunk_failures_preserve_consistency() {
     );
 }
 
+#[test]
+fn draining_recreated_list_reclaims_staged_rows_from_failed_push() {
+    for command in ["LPOP", "RPOP"] {
+        let (engine, table, _clock) = make_engine(1_000);
+        let mut sess = SessionState::new(1, "ns", "cl", false);
+        let key = "staged-list";
+        let pk = schema::data_pk(&sess.keyspace(), key.as_bytes()).unwrap();
+        let mut push = vec!["RPUSH", key];
+        push.extend(["staged"; 105]);
+        table.fail_batch_write_on_call.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            exec(&engine, &mut sess, &push),
+            RespValue::SimpleError(_)
+        ));
+        table.fail_batch_write_on_call.store(0, Ordering::SeqCst);
+        assert!(!table.rows_for_pk(&pk).is_empty());
+        assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
+
+        assert_eq!(
+            exec(&engine, &mut sess, &["RPUSH", key, "live"]),
+            RespValue::integer(1)
+        );
+        assert_eq!(
+            exec(&engine, &mut sess, &[command, key]),
+            RespValue::bulk("live")
+        );
+        assert_eq!(table.row_count(), 0, "{command} left rows after drain");
+    }
+}
+
 /// Finding #5 & #6: Total RESP frame byte/node budgets, incremental decoding, and single-line framing.
 #[test]
 fn resp_frame_budgets_incremental_decoding_and_single_line_invariants() {

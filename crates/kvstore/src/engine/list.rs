@@ -263,31 +263,33 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
                 condition: None,
             });
         }
-        let condition = Some(schema::meta_cas_condition(Some(&prev)));
-        if meta.len == 0 {
+        let drained = meta.len == 0;
+        if drained {
+            meta = prev.tombstone();
             let index = match schema::key_index_key(ks, &args[0]) {
                 Ok(idx) => idx,
                 Err(e) => return e,
             };
             actions.push(TransactWriteAction::Delete {
                 table_id,
-                key: schema::table_key(pk.clone(), schema::META_SK),
-                condition,
-            });
-            actions.push(TransactWriteAction::Delete {
-                table_id,
                 key: index,
                 condition: None,
             });
-        } else {
-            actions.push(TransactWriteAction::Put {
-                table_id,
-                item: schema::meta_item(pk.clone(), &mut meta),
-                condition,
-            });
         }
+        actions.push(TransactWriteAction::Put {
+            table_id,
+            item: schema::meta_item(pk.clone(), &mut meta),
+            condition: Some(schema::meta_cas_condition(Some(&prev))),
+        });
         match engine.transact_write_cond(actions) {
-            Ok(()) => return response,
+            Ok(()) => {
+                if drained {
+                    // Fence cleanup of older staged rows on the committed tombstone.
+                    // A cleanup failure cannot undo the pop or make it safe to retry.
+                    let _ = engine.reclaim_retired_rows_pk(&pk, Some(&meta), None, 256);
+                }
+                return response;
+            }
             Err(WriteErr::Conflict) => continue,
             Err(WriteErr::Fatal(e)) => return e,
         }
