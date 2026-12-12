@@ -6,6 +6,7 @@ use crate::engine::{
         ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_raw_or_slab, decode_slab_row_ptrs, row_is_expired,
     },
     hybrid::codec::ColdSparseManifest,
+    store_io::scan_snapshot_prefix,
     vector_tiering::ColdVectorManifest,
 };
 use crate::keys::is_row_key;
@@ -19,7 +20,7 @@ use contracts::{
 };
 use model::{Result, binary::Magic};
 use std::sync::Arc;
-use volume::{Snapshot, Store, tree::MAX_SCAN};
+use volume::{Snapshot, Store};
 
 /// Unified [`ExtentRootVisitor`] tracing 100% of live `SlabPort` [`ExtentPtr`]s owned by
 /// `TableEngine` (base rows, Auto-RAG records, cold vector/sparse manifests, and branch overlays).
@@ -59,48 +60,52 @@ pub fn visit_table_snapshot_extents(
     sink: &mut dyn ExtentRootSink,
 ) -> Result<()> {
     // 1. Live `\x82tbl/` entries (spilled rows, vector/sparse blobs, and cold manifests).
-    scan_prefix(snap, TABLE_KEY_PREFIX, |key, val| {
-        emit_table_value_extents(key, val, slab, sink)
+    scan_snapshot_prefix(snap, TABLE_KEY_PREFIX, None, true, |key, val| {
+        emit_table_value_extents(key, val, slab, sink)?;
+        Ok(true)
     })?;
 
     // 2. Live Auto-RAG slab-spilled index and DLQ entries.
     for prefix in [AUTO_RAG_IDX_PREFIX, AUTO_RAG_DLQ_PREFIX] {
-        scan_prefix(snap, prefix, |_, val| emit_tagged_slab_ptrs(val, sink))?;
+        scan_snapshot_prefix(snap, prefix, None, true, |_, val| {
+            emit_tagged_slab_ptrs(val, sink)?;
+            Ok(true)
+        })?;
     }
 
     // 3. Branch overlays (`\x82br/`), base history (`\x82branch_hist/`), and overlay history (`\x82branch_ohist/`).
-    scan_prefix(snap, bkeys::OVERLAY, |key, val| {
+    scan_snapshot_prefix(snap, bkeys::OVERLAY, None, true, |key, val| {
         if let Ok((_, uk)) = bkeys::decode_branch_overlay_key(key)
             && is_table_or_rag_key(uk)
             && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
         {
             emit_table_value_extents(uk, raw, slab, sink)?;
         }
-        Ok(())
+        Ok(true)
     })?;
 
     for sub in [TABLE_KEY_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_DLQ_PREFIX] {
         let mut pfx = Vec::with_capacity(bkeys::HIST.len() + sub.len());
         pfx.extend_from_slice(bkeys::HIST);
         pfx.extend_from_slice(sub);
-        scan_prefix(snap, &pfx, |key, val| {
+        scan_snapshot_prefix(snap, &pfx, None, true, |key, val| {
             if let Ok((uk, _)) = bkeys::decode_branch_hist_key(key)
                 && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
             {
                 emit_table_value_extents(uk, raw, slab, sink)?;
             }
-            Ok(())
+            Ok(true)
         })?;
     }
 
-    scan_prefix(snap, bkeys::OHIST, |key, val| {
+    scan_snapshot_prefix(snap, bkeys::OHIST, None, true, |key, val| {
         if let Ok((_, uk, _)) = bkeys::decode_branch_ohist_key(key)
             && is_table_or_rag_key(uk)
             && let bkeys::OverlayHistoryEntry::Live(raw) = bkeys::decode_overlay_history_value(val)?
         {
             emit_table_value_extents(uk, raw, slab, sink)?;
         }
-        Ok(())
+        Ok(true)
     })?;
 
     Ok(())
@@ -182,32 +187,6 @@ fn emit_table_ptr(sink: &mut dyn ExtentRootSink, ptr: ExtentPtr) -> Result<()> {
         domain: ExtentRootDomain::Table,
         ptr,
     })
-}
-
-fn scan_prefix(
-    snap: &Snapshot,
-    prefix: &[u8],
-    mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
-) -> Result<()> {
-    if !snap.may_contain_prefix(prefix) {
-        return Ok(());
-    }
-    let mut cursor: Option<Vec<u8>> = None;
-    loop {
-        let page = snap.scan_prefix(prefix, cursor.as_deref(), MAX_SCAN)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        let len = page.entries.len();
-        cursor = page.entries.last().map(|(k, _)| k.clone());
-        for (k, v) in &page.entries {
-            visit(k, v)?;
-        }
-        if len < MAX_SCAN {
-            break;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -382,5 +361,89 @@ mod tests {
             assert_eq!(slab.live_refs(), before + 1);
         }
         assert_eq!(slab.live_refs(), before);
+    }
+
+    fn insert_index_roots(store: &Store, slab: &CountingSlab, range: std::ops::Range<usize>) {
+        let rows: Vec<_> = range
+            .map(|i| {
+                let key = [AUTO_RAG_IDX_PREFIX, &i.to_be_bytes()].concat();
+                let ptr = slab.put(&i.to_be_bytes()).unwrap();
+                let mut value = vec![ROW_TAG_SLAB];
+                ptr.encode_into(&mut value).unwrap();
+                (key, value)
+            })
+            .collect();
+        let ops: Vec<_> = rows.iter().map(|(k, v)| volume::KvOp::Put(k, v)).collect();
+        store
+            .commit_kv_ops(&ops, std::time::Duration::from_secs(5))
+            .unwrap();
+    }
+
+    #[test]
+    fn snapshot_roots_visit_exact_and_partial_pages_once_and_stop_on_sink_error() {
+        use volume::tree::MAX_SCAN;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(
+            Group::create_image(dir.path().join("pages.img"), 32 << 20).unwrap(),
+            Limits::default(),
+        )
+        .unwrap();
+        let slab = CountingSlab::default();
+        let mut start = 0;
+        for end in [0, MAX_SCAN, 2 * MAX_SCAN, 2 * MAX_SCAN + 1] {
+            if start < end {
+                insert_index_roots(&store, &slab, start..end);
+            }
+            let mut offsets = Vec::new();
+            visit_table_snapshot_extents(
+                &store.snapshot().unwrap(),
+                &slab,
+                &mut |root: TracedExtentRoot| {
+                    offsets.push(root.ptr.byte_offset);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(offsets, slab.live_offsets().into_iter().collect::<Vec<_>>());
+            start = end;
+        }
+
+        let mut visits = 0;
+        let result = visit_table_snapshot_extents(
+            &store.snapshot().unwrap(),
+            &slab,
+            &mut |_: TracedExtentRoot| {
+                visits += 1;
+                if visits == MAX_SCAN + 1 {
+                    return Err(model::Error::corruption("sink stopped"));
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(model::Error::Corruption(msg)) if msg == "sink stopped"));
+        assert_eq!(visits, MAX_SCAN + 1);
+    }
+
+    #[test]
+    fn snapshot_roots_propagate_scan_budget_failure_before_emission() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            max_result_bytes: 1024,
+            ..Limits::default()
+        };
+        let store = Store::new(
+            Group::create_image(dir.path().join("budget.img"), 32 << 20).unwrap(),
+            limits,
+        )
+        .unwrap();
+        let slab = CountingSlab::default();
+        insert_index_roots(&store, &slab, 0..volume::tree::MAX_SCAN);
+        let result = visit_table_snapshot_extents(
+            &store.snapshot().unwrap(),
+            &slab,
+            &mut |_: TracedExtentRoot| panic!("failed scan emitted a root"),
+        );
+        assert!(matches!(result, Err(model::Error::ResourceExhausted(_))));
     }
 }
