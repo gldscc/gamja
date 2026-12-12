@@ -109,7 +109,7 @@ impl KvDurabilityPort for RecordingMigration {
         self.inner.before_write(scope)
     }
 
-    fn commit_kv_ops(&self, scope: u64, ops: &[u8]) -> Result<bool> {
+    fn commit_kv_ops_with_generation(&self, scope: u64, ops: &[u8]) -> Result<Option<u64>> {
         let call = self.commits.fetch_add(1, Ordering::Relaxed);
         match (call, self.fault) {
             (0, Some(Fault::UnappliedUnknown)) => {
@@ -122,13 +122,24 @@ impl KvDurabilityPort for RecordingMigration {
             }
             _ => {}
         }
-        let applied = self.inner.commit_kv_ops(scope, ops)?;
+        let applied = self.inner.commit_kv_ops_with_generation(scope, ops)?;
+        let store = self.probe.store();
+        let projected = store.generation()?;
+        assert_eq!(applied, Some(projected));
         if call == 0 && matches!(self.fault, Some(Fault::AppliedUnknown)) {
             return Err(Error::OutcomeUnknown("rewrite applied".into()));
         }
-        self.events
-            .lock()
-            .push(Event::Commit(self.probe.store().generation()?));
+        self.events.lock().push(Event::Commit(projected));
+        // Force an unrelated table write and checkpoint before returning the receipt.
+        // Any post-bridge Store sample would now report the other table's generation.
+        let other = keys::spfresh_dir_format_key(TableId(scope + 1), 1)?;
+        store.commit_kv_ops(
+            &[KvOp::Put(&other, &DIRECTORY_FORMAT_STAMP)],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )?;
+        store.flush_delta_overlay()?;
+        assert!(store.generation()? > projected);
+        store.commit_kv_ops(&[KvOp::Delete(&other)], DEFAULT_KV_COMMIT_TIMEOUT)?;
         Ok(applied)
     }
 }

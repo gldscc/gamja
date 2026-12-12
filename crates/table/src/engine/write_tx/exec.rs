@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub(crate) struct PendingSlabRelease {
     slab: Arc<dyn SlabPort>,
     ptrs: Vec<ExtentPtr>,
+    pub(in crate::engine) generation: Option<u64>,
 }
 
 impl PendingSlabRelease {
@@ -93,6 +94,7 @@ impl TableEngine {
             return Ok(PendingSlabRelease {
                 slab: Arc::clone(wtx.slab_port_arc()),
                 ptrs: Vec::new(),
+                generation: None,
             });
         }
         let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
@@ -125,44 +127,51 @@ impl TableEngine {
         }
         let encoded = wtx.encode_tkv1()?;
         wtx.drop_snapshot();
-        self.bridge
-            .commit_kv_ops(table_id, &encoded)
-            .and_then(|replicated| {
-                if replicated {
-                    return Ok(());
-                }
-                if matches!(
-                    ctx.kind,
-                    WriteOpKind::CreateTable
-                        | WriteOpKind::UpdateTableSchema
-                        | WriteOpKind::DeleteTable
-                        | WriteOpKind::MigrateTable
-                ) {
-                    wtx.apply_to_store_cow(&self.store, self.write_timeout)
-                } else {
-                    wtx.apply_to_store(&self.store, self.write_timeout)
-                        .map_err(|error| {
-                            if matches!(
-                                ctx.kind,
-                                WriteOpKind::BatchWrite | WriteOpKind::TransactWrite
-                            ) {
-                                error
-                            } else {
-                                volume::AppendedPageBudgetExceeded::into_resource_exhausted(error)
-                            }
-                        })
-                }
-            })
-            .inspect_err(|err| {
-                if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration)
-                    && matches!(err, Error::OutcomeUnknown(_))
+        let generation = (|| {
+            if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration) {
+                if let Some(generation) = self
+                    .bridge
+                    .commit_kv_ops_with_generation(table_id, &encoded)?
                 {
-                    // Replay may publish the staged directory and its old-extent release intent.
-                    // An unapplied commit leaves a staged reference on retry until
-                    // https://github.com/sigee-hub/gamja/issues/1612.
-                    let _ = wtx.staged_extents.disarm_after_kv_commit();
+                    return Ok(Some(generation));
                 }
-            })?;
+            } else if self.bridge.commit_kv_ops(table_id, &encoded)? {
+                return Ok(None);
+            }
+            if matches!(
+                ctx.kind,
+                WriteOpKind::CreateTable
+                    | WriteOpKind::UpdateTableSchema
+                    | WriteOpKind::DeleteTable
+                    | WriteOpKind::MigrateTable
+            ) {
+                wtx.apply_to_store_cow(&self.store, self.write_timeout)
+                    .map(|()| None)
+            } else {
+                wtx.apply_to_store(&self.store, self.write_timeout)
+                    .map(Some)
+                    .map_err(|error| {
+                        if matches!(
+                            ctx.kind,
+                            WriteOpKind::BatchWrite | WriteOpKind::TransactWrite
+                        ) {
+                            error
+                        } else {
+                            volume::AppendedPageBudgetExceeded::into_resource_exhausted(error)
+                        }
+                    })
+            }
+        })()
+        .inspect_err(|err| {
+            if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration)
+                && matches!(err, Error::OutcomeUnknown(_))
+            {
+                // Replay may publish the staged directory and its old-extent release intent.
+                // An unapplied commit leaves a staged reference on retry until
+                // https://github.com/sigee-hub/gamja/issues/1612.
+                let _ = wtx.staged_extents.disarm_after_kv_commit();
+            }
+        })?;
         // Write shards keep commits and accounting updates ordered for each manifest.
         self.cold_runtime
             .record_local_cold_index_bytes(cold_changes);
@@ -176,7 +185,11 @@ impl TableEngine {
                 .perf()
                 .adjust_hot_extent_bytes(hybrid_added, hybrid_removed);
         }
-        Ok(PendingSlabRelease { slab, ptrs })
+        Ok(PendingSlabRelease {
+            slab,
+            ptrs,
+            generation,
+        })
     }
 
     pub(crate) fn commit_auto_rag_tx(

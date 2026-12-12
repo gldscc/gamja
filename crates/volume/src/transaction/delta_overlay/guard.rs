@@ -77,12 +77,13 @@ impl<'a> OverlayWriteGuard<'a> {
             validate_and_measure_ops(ops, self.store.overlay_wal_body_limit())
                 .map_err(KvCommitFailure::RejectedBeforeDurability)?;
         if let Some(wal_bytes) = wal_bytes {
-            return self.store.inner.delta_overlay.group_committer.submit(
-                self.store,
-                ops,
-                added_bytes,
-                wal_bytes,
-            );
+            return self
+                .store
+                .inner
+                .delta_overlay
+                .group_committer
+                .submit(self.store, ops, added_bytes, wal_bytes)
+                .map(drop);
         }
         self.upgrade_and_commit_oversized(&[], ops, timeout)
             .map(|_| ())
@@ -152,7 +153,7 @@ impl<'a> OverlayWriteGuard<'a> {
                     ops.len(),
                     added_bytes,
                 )
-                .map(|()| true),
+                .map(|_| true),
             Ok(false) => {
                 let _ = state.resize_staging_lease(0);
                 Ok(false)

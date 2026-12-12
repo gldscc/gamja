@@ -86,7 +86,7 @@ impl TableEngine {
         };
         drop(snap);
         let release_prefix = keys::spfresh_dir_release_prefix(table_id, index_id)?;
-        let (converted, pending) = self.run_write_tx_locked_deferred(table_id, ctx, |tx| {
+        let (_, pending) = self.run_write_tx_locked_deferred(table_id, ctx, |tx| {
             let schema_raw = tx
                 .get(&keys::meta_key(table_id, b"schema")?)?
                 .ok_or_else(|| Error::corruption("SPFresh directory has no stored table schema"))?;
@@ -126,23 +126,18 @@ impl TableEngine {
                         .saturating_add(new_bytes);
                     tx.put(&manifest_key, &manifest.encode())?;
                 }
-                return Ok(true);
             }
-            Ok(false)
+            Ok(())
         })?;
+        generations.extend(pending.generation);
         pending.flush();
-        if converted {
-            generations.push(self.store.generation()?);
-        }
-        if self.drain_vector_directory_release_locked(ctx, &release_prefix)? {
-            generations.push(self.store.generation()?);
-        }
+        generations.extend(self.drain_vector_directory_release_locked(ctx, &release_prefix)?);
 
         let (_, pending) = self.run_write_tx_locked_deferred(table_id, ctx, |tx| {
             tx.put(stamp_key, &DIRECTORY_FORMAT_STAMP)
         })?;
+        generations.extend(pending.generation);
         pending.flush();
-        generations.push(self.store.generation()?);
         Ok(())
     }
 
@@ -150,7 +145,7 @@ impl TableEngine {
         &self,
         ctx: &WriteContext,
         prefix: &[u8],
-    ) -> Result<bool> {
+    ) -> Result<Option<u64>> {
         // Keep the canonical intent key as a suffix in the replicated table keyspace.
         let page = self.store.snapshot()?.scan_prefix(prefix, None, 1)?;
         if page.next_cursor.is_some() {
@@ -164,10 +159,11 @@ impl TableEngine {
                 tx.slab_port().release_idempotent_batch(&items)?;
                 tx.delete(intent_key)
             })?;
+            let generation = pending.generation;
             pending.flush();
-            return Ok(true);
+            return Ok(generation);
         }
-        Ok(false)
+        Ok(None)
     }
 }
 

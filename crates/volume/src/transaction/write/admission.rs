@@ -25,10 +25,12 @@ impl KvPageBudget {
         store: &Store,
         timeout: Duration,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<(T, u64)> {
         match self {
-            Self::Local => store.transaction_wait(timeout, operation),
-            Self::Approved => store.approved_cow_transaction_wait(timeout, operation),
+            Self::Local => store.transaction_wait_with_generation(timeout, operation),
+            Self::Approved => {
+                store.approved_cow_transaction_wait_with_generation(timeout, operation)
+            }
         }
     }
 }
@@ -406,7 +408,17 @@ impl Store {
         timeout: Duration,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        Self::finish_transaction(
+        self.transaction_wait_with_generation(timeout, operation)
+            .map(|(value, _)| value)
+    }
+
+    /// Return the generation published by this transaction before releasing the writer.
+    pub fn transaction_wait_with_generation<T>(
+        &self,
+        timeout: Duration,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<(T, u64)> {
+        Self::finish_transaction_with_generation(
             self.begin_write_wait(timeout)?,
             operation,
             Transaction::commit,
@@ -421,7 +433,17 @@ impl Store {
         timeout: Duration,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        Self::finish_transaction(
+        self.approved_cow_transaction_wait_with_generation(timeout, operation)
+            .map(|(value, _)| value)
+    }
+
+    /// Return the generation published by this transaction before releasing the writer.
+    pub fn approved_cow_transaction_wait_with_generation<T>(
+        &self,
+        timeout: Duration,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<(T, u64)> {
+        Self::finish_transaction_with_generation(
             self.begin_write_wait(timeout)?,
             operation,
             Transaction::commit_with_replicated_page_budget,
@@ -435,7 +457,17 @@ impl Store {
         timeout: Duration,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
-        Self::finish_transaction(
+        self.local_cow_transaction_wait_with_generation(timeout, operation)
+            .map(|(value, _)| value)
+    }
+
+    /// Return the generation published by this transaction before releasing the writer.
+    pub fn local_cow_transaction_wait_with_generation<T>(
+        &self,
+        timeout: Duration,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+    ) -> Result<(T, u64)> {
+        Self::finish_transaction_with_generation(
             self.begin_write_wait(timeout)?,
             operation,
             Transaction::commit_with_page_budget_error,
@@ -458,14 +490,23 @@ impl Store {
     }
 
     pub(in crate::transaction) fn finish_transaction<'a, T>(
-        mut transaction: Transaction<'a>,
+        transaction: Transaction<'a>,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
         commit: impl FnOnce(Transaction<'a>) -> Result<u64>,
     ) -> Result<T> {
+        Self::finish_transaction_with_generation(transaction, operation, commit)
+            .map(|(value, _)| value)
+    }
+
+    pub(in crate::transaction) fn finish_transaction_with_generation<'a, T>(
+        mut transaction: Transaction<'a>,
+        operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
+        commit: impl FnOnce(Transaction<'a>) -> Result<u64>,
+    ) -> Result<(T, u64)> {
         match catch_unwind(AssertUnwindSafe(|| operation(&mut transaction))) {
             Ok(Ok(result)) => {
-                commit(transaction)?;
-                Ok(result)
+                let generation = commit(transaction)?;
+                Ok((result, generation))
             }
             Ok(Err(error)) => {
                 transaction.abort()?;
