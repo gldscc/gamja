@@ -361,10 +361,8 @@ fn apply_prepared_updates(delta: &mut BranchDelta, plan: IncrementalRefreshPlan)
                     }
                 }
                 for mv_arc in multivec_views.values_mut() {
-                    if let Some(mv) = Arc::get_mut(mv_arc)
-                        && let Some(AttributeValue::MultiVector(toks)) = item.get(&mv.attribute)
-                    {
-                        mv.rows.push((idx, toks.clone()));
+                    if let Some(mv) = Arc::get_mut(mv_arc) {
+                        mv.index_row(idx, &item);
                     }
                 }
                 live_rows.push(LiveBranchRow { key: upd.key, item });

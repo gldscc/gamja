@@ -2460,3 +2460,107 @@ fn branch_delta_incremental_refresh_matches_fresh_collect_across_modalities() {
     assert!(hybrid_inc.items.iter().all(|h| h.key != doc_key(99)));
     assert!(mv_inc.items.iter().all(|h| h.key != doc_key(99)));
 }
+
+#[test]
+fn branch_multivec_borrows_tokens_and_clones_only_final_delta_hits() {
+    use super::multivec::DELTA_ITEM_CLONES;
+
+    let (_dir, store, engine) = setup_engine("branch-maxsim-borrow", 64 << 20);
+    let tid = TableId(912);
+    let schema = make_schema(tid, 4, 4, 4);
+    engine.create_table(&schema).unwrap();
+    let doc = |id, score| {
+        make_item(
+            id,
+            vec![1.0, 0.0, 0.0, 0.0],
+            format!("doc {id}"),
+            "keep",
+            vec![vec![score, 0.0, 0.0, 0.0]; 64],
+        )
+    };
+    put_main_batch(&engine, tid, &[doc(10, 10.0), doc(9, 9.0)]);
+    create_branch_meta(&store, "dev", None, &schema.name, None, 1_000);
+    let sel = branch_selector("dev");
+    for id in 1..=8 {
+        put_branch(&engine, tid, "dev", doc(id, id as f32));
+    }
+    let mut missing = doc(0, 100.0);
+    missing.remove("mv");
+    put_branch(&engine, tid, "dev", missing);
+
+    let req = MultiVectorQueryReq {
+        table_id: tid,
+        index_name: "mv_idx".into(),
+        query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
+        payload_filter: None,
+        top_k: 3,
+        consistent_read: false,
+        include_item: true,
+        explain: false,
+    };
+    let run = |query: &MultiVectorQueryReq, expected_clones| {
+        DELTA_ITEM_CLONES.set(0);
+        let hits = engine
+            .multi_vector_query_selector(query, Some(&sel))
+            .unwrap()
+            .items;
+        assert_eq!(DELTA_ITEM_CLONES.get(), expected_clones);
+        hits
+    };
+    let check_view = |count| {
+        let snap = store.snapshot().unwrap();
+        let start = crate::keys::row_prefix(tid).unwrap();
+        let delta = engine
+            .vector_registry
+            .branch_deltas()
+            .get_or_collect(DeltaCollectReq {
+                snap: &snap,
+                slab: engine.slab_port().as_ref(),
+                view: &View::open(&snap, &sel).unwrap(),
+                table_id: tid,
+                prefix: DeltaScanPrefix {
+                    start: &start,
+                    end: crate::keys::prefix_end(&start).as_deref(),
+                },
+                budget: BranchSearchBudget::default(),
+                store: &store,
+            })
+            .unwrap();
+        let view = delta.multivec_view(&schema.multi_vector_indexes[0]);
+        assert_eq!(view.live_indices.len(), count);
+        for &idx in &view.live_indices {
+            let item = &delta.live_rows[idx].item;
+            let AttributeValue::MultiVector(tokens) = &item["mv"] else {
+                panic!("missing tokens")
+            };
+            assert!(std::ptr::eq(view.tokens(item).unwrap(), tokens.as_slice()));
+        }
+    };
+
+    let cold = run(&req, 1);
+    for (hit, id) in cold.iter().zip([10, 9, 8]) {
+        assert_eq!(hit.key, doc_key(id));
+        assert_eq!(hit.score, id as f32);
+        assert_eq!(hit.item, Some(doc(id, id as f32)));
+    }
+    assert_eq!(cold.len(), 3);
+    assert_eq!(run(&req, 1), cold);
+    check_view(8);
+
+    // After drift the winning row comes from its preimage, not the current main row.
+    put_main_batch(&engine, tid, &[doc(10, -1.0)]);
+    assert_eq!(run(&req, 2), cold);
+    check_view(9);
+    let mut one = MultiVectorQueryReq { top_k: 1, ..req };
+    assert_eq!(run(&one, 1), cold[..1]);
+    one.include_item = false;
+    let hits = run(&one, 0);
+    assert_eq!(hits[0].key, doc_key(10));
+    assert!(hits[0].item.is_none());
+    one.query_vectors[0].pop();
+    assert!(matches!(
+        engine.multi_vector_query_selector(&one, Some(&sel)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(DELTA_ITEM_CLONES.get(), 0);
+}
