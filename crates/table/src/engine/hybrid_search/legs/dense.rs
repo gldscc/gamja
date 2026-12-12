@@ -16,13 +16,13 @@ use vector::{
     spfresh::{PostingListId, VectorRecordId},
 };
 
-pub(super) struct DenseLegInput<'a> {
-    pub(super) spec: &'a VectorIndexSpec,
-    pub(super) query: &'a [f32],
-    pub(super) leg_k: usize,
-    pub(super) nprobe: Option<usize>,
-    pub(super) oversample: usize,
-    pub(super) needs_doc_ids: bool,
+pub(in crate::engine::hybrid_search) struct DenseLegInput<'a> {
+    pub(in crate::engine::hybrid_search) spec: &'a VectorIndexSpec,
+    pub(in crate::engine::hybrid_search) query: &'a [f32],
+    pub(in crate::engine::hybrid_search) leg_k: usize,
+    pub(in crate::engine::hybrid_search) nprobe: Option<usize>,
+    pub(in crate::engine::hybrid_search) oversample: usize,
+    pub(in crate::engine::hybrid_search) needs_doc_ids: bool,
 }
 
 struct DensePrefilterInput<'a> {
@@ -33,7 +33,7 @@ struct DensePrefilterInput<'a> {
     cap: usize,
 }
 
-pub(super) fn run_dense_leg(
+pub(in crate::engine::hybrid_search) fn run_dense_leg(
     ctx: &LegExecCtx<'_>,
     input: DenseLegInput<'_>,
     filter: &FilterStage,
