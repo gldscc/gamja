@@ -511,15 +511,34 @@ pub(crate) fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
         .ok_or_else(|| Error::InvalidArgument(format!("missing field: {field}").into()))
 }
 
-fn extract_secret_bytes(body: &Value) -> Result<(Zeroizing<Vec<u8>>, bool)> {
+// Text already lives in the request. Only decoded binary data needs an
+// owned buffer that is wiped when the request operation finishes.
+enum SecretBytes<'a> {
+    Borrowed(&'a [u8]),
+    Decoded(Zeroizing<Vec<u8>>),
+}
+
+impl std::ops::Deref for SecretBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Decoded(bytes) => bytes,
+        }
+    }
+}
+
+fn extract_secret_bytes(body: &Value) -> Result<(SecretBytes<'_>, bool)> {
     if let Some(s) = body.get("SecretString").and_then(Value::as_str) {
-        return Ok((Zeroizing::new(s.as_bytes().to_vec()), false));
+        return Ok((SecretBytes::Borrowed(s.as_bytes()), false));
     }
     if let Some(b64) = body.get("SecretBinary").and_then(Value::as_str) {
-        let bytes = STANDARD
-            .decode(b64)
+        let mut bytes = Zeroizing::new(Vec::new());
+        STANDARD
+            .decode_vec(b64, &mut bytes)
             .map_err(|_| Error::InvalidArgument("invalid SecretBinary base64".into()))?;
-        return Ok((Zeroizing::new(bytes), true));
+        return Ok((SecretBytes::Decoded(bytes), true));
     }
     Err(Error::InvalidArgument(
         "must specify SecretString or SecretBinary".into(),
@@ -589,4 +608,72 @@ pub(crate) fn meta_to_json(meta: &SecretMeta) -> Value {
         out["DeletedDate"] = json!((del as f64) / 1000.0);
     }
     out
+}
+
+#[cfg(test)]
+mod sealing_tests {
+    use super::*;
+    use crate::{
+        crypto::decode_sealed_envelope,
+        kms_crypto::{kms_decode_header, kms_decrypt, kms_encrypt},
+    };
+    use ring::aead::AES_256_GCM;
+
+    #[test]
+    fn string_extraction_borrows_the_request_even_when_binary_is_present() -> Result<()> {
+        let body = json!({"SecretString": "文".repeat(32_768), "SecretBinary": "!"});
+        let original = body["SecretString"].as_str().unwrap();
+        let (plain, binary) = extract_secret_bytes(&body)?;
+        assert!(!binary);
+        assert_eq!(plain.len(), original.len());
+        assert_eq!(plain.as_ptr(), original.as_ptr());
+        Ok(())
+    }
+
+    #[test]
+    fn binary_extraction_and_invalid_input() -> Result<()> {
+        let body = json!({"SecretBinary": STANDARD.encode([0, 255, 128])});
+        let (plain, binary) = extract_secret_bytes(&body)?;
+        assert!(binary);
+        assert_eq!(&plain[..], &[0, 255, 128]);
+        for invalid in [json!({}), json!({"SecretBinary":"!!!"})] {
+            assert!(matches!(
+                extract_secret_bytes(&invalid),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vault_and_kms_preserve_tag_framing_and_authentication() -> Result<()> {
+        let key = [0x42; 32];
+        let aad = secret_aad("tenant", "key", 7);
+        let ctx = BTreeMap::from([("scope".to_owned(), "tenant".to_owned())]);
+        for size in [0, 1, 15, 16, 17, 65_537] {
+            let body = json!({"SecretString": "a".repeat(size)});
+            let (plain, _) = extract_secret_bytes(&body)?;
+            let sealed = seal_aead(&key, &aad, &plain, 7)?;
+            let envelope = decode_sealed_envelope(&sealed)?;
+            assert_eq!(envelope.key_version, 7);
+            assert_eq!(envelope.ciphertext.len(), size + AES_256_GCM.tag_len());
+            assert_eq!(&open_aead(&key, &aad, &sealed)?[..], &plain[..]);
+            assert!(matches!(
+                open_aead(&key, b"wrong", &sealed),
+                Err(Error::Unauthorized)
+            ));
+
+            let blob = kms_encrypt("key", 7, &key, &plain, &ctx)?;
+            let parsed = kms_decode_header(&blob)?;
+            assert_eq!(parsed.key_id, "key");
+            assert_eq!(parsed.key_version, 7);
+            assert_eq!(parsed.ciphertext.len(), size + AES_256_GCM.tag_len());
+            assert_eq!(&kms_decrypt(parsed, &key, &ctx)?[..], &plain[..]);
+            assert!(matches!(
+                kms_decrypt(kms_decode_header(&blob)?, &key, &BTreeMap::new()),
+                Err(Error::Unauthorized)
+            ));
+        }
+        Ok(())
+    }
 }
