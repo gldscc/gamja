@@ -30,14 +30,12 @@ impl AutopilotEngine {
         let Some(state) = store.load_engine_state().map_err(AutopilotError::Backend)? else {
             return Ok(());
         };
-        let restored = AuditLog::from_persisted(
+        let (restored, status) = AuditLog::from_persisted_with_status(
             state.audit_entries,
             state.audit_checkpoint,
             self.audit.max_entries(),
         );
-        restored
-            .verify_chain()
-            .map_err(|e| AutopilotError::Backend(format!("corrupt persisted audit log: {e}")))?;
+        status.map_err(|e| AutopilotError::Backend(format!("corrupt persisted audit log: {e}")))?;
         let min_next_seq = state
             .cards
             .iter()
@@ -399,7 +397,7 @@ impl AutopilotEngine {
 mod tests {
     use super::*;
     use crate::{
-        audit::{AuditCheckpoint, DEFAULT_MAX_AUDIT_ENTRIES},
+        audit::{AuditCheckpoint, DEFAULT_MAX_AUDIT_ENTRIES, audit_work_counters},
         config::AutopilotConfig,
         persistence::AutopilotDurabilityPort,
         playbooks::{BoxFuture, ClusterBackend},
@@ -472,6 +470,55 @@ mod tests {
             decision_reason: None,
             dossier: None,
             ai_review: None,
+        }
+    }
+
+    #[test]
+    fn reload_verifies_each_entry_once_before_eviction() {
+        let mut log = AuditLog::with_max_entries(3);
+        for seq in 1..=4 {
+            log.append(
+                seq,
+                "autopilot:native",
+                ActionTier::Tier0ReadOnly,
+                "heartbeat",
+                "ok",
+            );
+        }
+        for (limit, corrupt) in [(3, false), (2, false), (2, true)] {
+            let mut engine =
+                AutopilotEngine::new(AutopilotConfig::default(), Arc::new(NoopBackend)).unwrap();
+            engine.set_audit_max_entries(limit);
+            let mut state = PersistedEngineState {
+                audit_entries: log.entries().iter().cloned().collect(),
+                audit_checkpoint: log.checkpoint(),
+                ..Default::default()
+            };
+            if corrupt {
+                state.audit_entries[0].status = "tampered".into();
+            }
+            engine.durability = Some(Arc::new(StubDurability {
+                state: Some(state),
+                fail_save: false,
+            }));
+            let before = audit_work_counters().0;
+            let result = engine.reload_from_durability();
+            let hashes = audit_work_counters().0 - before;
+            if corrupt {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("audit entry_hash mismatch at seq 2")
+                );
+                assert_eq!(hashes, 1);
+                assert_eq!(engine.audit_log().len(), 0);
+            } else {
+                result.unwrap();
+                assert_eq!(hashes, 3);
+                assert_eq!(engine.audit_log().len(), limit);
+                assert!(engine.audit_log().is_chain_valid());
+            }
         }
     }
 
