@@ -2409,3 +2409,240 @@ fn assert_retired(error: Error) {
         matches!(error, Error::InvalidArgument(message) if message.starts_with("AutoIndexGenerationRetired:"))
     );
 }
+
+struct CursorRecordingReader {
+    inner: Arc<InMemBucketReader>,
+    list_cursors: parking_lot::Mutex<Vec<Option<String>>>,
+}
+
+impl CursorRecordingReader {
+    fn new(inner: Arc<InMemBucketReader>) -> Self {
+        Self {
+            inner,
+            list_cursors: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_cursors(&self) -> Vec<Option<String>> {
+        std::mem::take(&mut *self.list_cursors.lock())
+    }
+}
+
+impl AutoRagObjectReader for CursorRecordingReader {
+    fn read_object(
+        &self,
+        bucket: &str,
+        key: &str,
+        dataset_hint: Option<DatasetId>,
+        max_bytes: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        self.inner.read_object(bucket, key, dataset_hint, max_bytes)
+    }
+
+    fn list_objects(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        start_after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<AutoRagListedObject>, Option<String>)> {
+        self.list_cursors
+            .lock()
+            .push(start_after.map(str::to_owned));
+        self.inner.list_objects(bucket, prefix, start_after, limit)
+    }
+}
+
+#[test]
+fn restart_resume_first_listing_starts_from_persisted_cursor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("cursor-resume.img");
+    let inner = Arc::new(InMemBucketReader::new());
+    for i in 0..20 {
+        inner.put(
+            "docs",
+            &format!("doc-{i:03}.txt"),
+            &format!("etag-{i:03}"),
+            format!("cursor resume document {i} body").into_bytes(),
+        );
+    }
+    let reader = Arc::new(CursorRecordingReader::new(inner));
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut req = put_req("docs", true);
+    req.provider_id = Some("prov-a".into());
+    req.sparse_bm25 = Some(false);
+
+    {
+        let fx = SingleNodeFixture::create(&img, 64 << 20)?;
+        let rt = AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+            .with_bucket_providers(bucket_providers());
+        rt.attach_object_reader(reader.clone());
+        rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
+        rt.set_backfill_concurrency(4);
+        rt.set_reconcile_interval_ms(0);
+
+        let st = rt.put_bucket_auto_index(&req)?;
+        assert_eq!(st.state, BucketAutoIndexPhase::Backfilling);
+
+        rt.step_bucket_jobs(5)?;
+        rt.step_bucket_jobs(5)?;
+        let mid = rt.get_bucket_auto_index("docs")?;
+        assert_eq!(mid.state, BucketAutoIndexPhase::Backfilling);
+        assert_eq!(mid.indexed, 10);
+        assert_eq!(mid.failed, 0);
+        assert_eq!(embed_calls.load(Ordering::Relaxed), 10);
+        assert_eq!(
+            reader.take_cursors(),
+            vec![None, Some("doc-004.txt".to_owned())]
+        );
+    }
+
+    let fx = SingleNodeFixture::open(&img)?;
+    let rt = AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
+    rt.attach_object_reader(reader.clone());
+    rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
+    rt.set_backfill_concurrency(4);
+    rt.set_reconcile_interval_ms(0);
+
+    rt.drain_bucket_jobs(5)?;
+    let post_restart_cursors = reader.take_cursors();
+    assert_eq!(
+        post_restart_cursors.first().cloned().flatten().as_deref(),
+        Some("doc-009.txt"),
+        "first listing after restart must resume from persisted cursor, got {post_restart_cursors:?}"
+    );
+    let done = rt.get_bucket_auto_index("docs")?;
+    assert_eq!(done.state, BucketAutoIndexPhase::Ready);
+    assert_eq!(done.indexed, 20);
+    assert_eq!(done.failed, 0);
+    assert_eq!(embed_calls.load(Ordering::Relaxed), 20);
+    Ok(())
+}
+
+#[test]
+fn query_held_at_barrier_across_swap_returns_pre_swap_generation_and_dims() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("held-query-swap.img");
+    let fx = SingleNodeFixture::create(&img, 64 << 20)?;
+    let engine = fx.tr.engine().clone();
+    let reader = Arc::new(InMemBucketReader::new());
+    for i in 0..20 {
+        reader.put(
+            "docs",
+            &format!("doc-{i:03}.txt"),
+            &format!("e-{i:03}"),
+            format!("barrier swap document {i} content").into_bytes(),
+        );
+    }
+
+    let embed_calls = Arc::new(AtomicUsize::new(0));
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
+        .with_bucket_providers(bucket_providers());
+    rt.attach_object_reader(reader);
+    rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
+    rt.set_backfill_concurrency(4);
+    rt.set_generation_drain_ms(u64::MAX);
+    let no_branches: Arc<dyn AutoRagBranchReader> = Arc::new(EmptyBranchReader);
+    rt.attach_branch_reader(Arc::downgrade(&no_branches));
+    rt.set_reconcile_interval_ms(0);
+
+    let mut r0 = put_req("docs", true);
+    r0.provider_id = Some("prov-a".into());
+    let st0 = rt.put_bucket_auto_index(&r0)?;
+    let tname = TableName::parse(&st0.target_table)?;
+    rt.drain_bucket_jobs(8)?;
+    let gen0_schema = engine.get_table_schema_by_name(&tname)?;
+    let gen0_id = gen0_schema.id;
+    assert_eq!(gen0_schema.vector_indexes[0].dimension, 4);
+
+    let mut r1 = put_req("docs", true);
+    r1.provider_id = Some("prov-b".into());
+    let st1 = rt.put_bucket_auto_index(&r1)?;
+    assert_eq!(st1.state, BucketAutoIndexPhase::Reindexing);
+    assert_eq!(st1.generation, 0);
+
+    let resolved_barrier = Arc::new(std::sync::Barrier::new(2));
+    let swapped_barrier = Arc::new(std::sync::Barrier::new(2));
+
+    let q_engine = engine.clone();
+    let q_name = tname.clone();
+    let q_resolved = Arc::clone(&resolved_barrier);
+    let q_swapped = Arc::clone(&swapped_barrier);
+    let held_handle = std::thread::spawn(move || -> Result<contracts::table::VectorQueryResp> {
+        let schema_n = q_engine.get_table_schema_by_name(&q_name)?;
+        assert_eq!(schema_n.id, gen0_id);
+        assert_eq!(schema_n.vector_indexes[0].dimension, 4);
+
+        q_resolved.wait();
+        q_swapped.wait();
+
+        q_engine.vector_query(&VectorQueryReq {
+            table_id: schema_n.id,
+            index_name: schema_n.vector_indexes[0].name.clone(),
+            partition_key: None,
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            top_k: 5,
+            nprobe: None,
+            oversample: None,
+            filter: None,
+            consistent_read: true,
+            include_vector: true,
+            include_item: true,
+        })
+    });
+
+    resolved_barrier.wait();
+    rt.drain_bucket_jobs(8)?;
+    let swapped_status = rt.get_bucket_auto_index("docs")?;
+    assert_eq!(swapped_status.state, BucketAutoIndexPhase::Ready);
+    assert_eq!(swapped_status.generation, 1);
+    let gen1_schema = engine.get_table_schema_by_name(&tname)?;
+    assert_ne!(gen1_schema.id, gen0_schema.id);
+    assert_eq!(gen1_schema.vector_indexes[0].dimension, 8);
+    swapped_barrier.wait();
+
+    let held_resp = held_handle.join().expect("held query thread")?;
+    assert!(!held_resp.hits.is_empty());
+    let gen0_vec_attr = &gen0_schema.vector_indexes[0].vector_attr;
+    for hit in &held_resp.hits {
+        let item = hit.item.as_ref().expect("held hit item");
+        let Some(AttributeValue::V(vec)) = item.get(gen0_vec_attr) else {
+            panic!("missing vector attribute {gen0_vec_attr} in held hit");
+        };
+        assert_eq!(
+            vec.len(),
+            4,
+            "held pre-swap query must return generation n dimensions"
+        );
+    }
+
+    let post_resp = engine.vector_query(&VectorQueryReq {
+        table_id: gen1_schema.id,
+        index_name: gen1_schema.vector_indexes[0].name.clone(),
+        partition_key: None,
+        vector: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        top_k: 5,
+        nprobe: None,
+        oversample: None,
+        filter: None,
+        consistent_read: true,
+        include_vector: true,
+        include_item: true,
+    })?;
+    assert!(!post_resp.hits.is_empty());
+    let gen1_vec_attr = &gen1_schema.vector_indexes[0].vector_attr;
+    for hit in &post_resp.hits {
+        let item = hit.item.as_ref().expect("post-swap hit item");
+        let Some(AttributeValue::V(vec)) = item.get(gen1_vec_attr) else {
+            panic!("missing vector attribute {gen1_vec_attr} in post-swap hit");
+        };
+        assert_eq!(
+            vec.len(),
+            8,
+            "post-swap query must return generation n+1 dimensions"
+        );
+    }
+    Ok(())
+}
