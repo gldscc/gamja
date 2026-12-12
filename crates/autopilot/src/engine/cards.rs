@@ -30,14 +30,12 @@ impl AutopilotEngine {
         let Some(state) = store.load_engine_state().map_err(AutopilotError::Backend)? else {
             return Ok(());
         };
-        let restored = AuditLog::from_persisted(
+        let (restored, status) = AuditLog::from_persisted_with_status(
             state.audit_entries,
             state.audit_checkpoint,
             self.audit.max_entries(),
         );
-        restored
-            .verify_chain()
-            .map_err(|e| AutopilotError::Backend(format!("corrupt persisted audit log: {e}")))?;
+        status.map_err(|e| AutopilotError::Backend(format!("corrupt persisted audit log: {e}")))?;
         let min_next_seq = state
             .cards
             .iter()
@@ -117,6 +115,10 @@ impl AutopilotEngine {
         params: CardDecisionParams<'_>,
     ) -> Result<ApprovedCardExecution, AutopilotError> {
         let idx = self.find_pending_card(params.card_id)?;
+        self.cards[idx]
+            .action
+            .ensure_automated_execution_supported()
+            .map_err(AutopilotError::Backend)?;
         let action = self.cards[idx].action.clone();
         let action_name = self.cards[idx].action_name.clone();
         let maint_conflict = self.maintenance.has_conflict_for_action(
@@ -399,7 +401,7 @@ impl AutopilotEngine {
 mod tests {
     use super::*;
     use crate::{
-        audit::{AuditCheckpoint, DEFAULT_MAX_AUDIT_ENTRIES},
+        audit::{AuditCheckpoint, DEFAULT_MAX_AUDIT_ENTRIES, audit_work_counters},
         config::AutopilotConfig,
         persistence::AutopilotDurabilityPort,
         playbooks::{BoxFuture, ClusterBackend},
@@ -408,8 +410,13 @@ mod tests {
     use contracts::audit::GENESIS_HASH;
     use std::sync::Arc;
 
-    struct NoopBackend;
-    impl ClusterBackend for NoopBackend {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct RecordingBackend {
+        dispatches: AtomicUsize,
+    }
+    impl ClusterBackend for RecordingBackend {
         fn execute_tier0<'a>(
             &'a self,
             _: &'a Tier0Tool,
@@ -428,7 +435,8 @@ mod tests {
             _: &'a Tier2Action,
             _: &'a ExecutionContext,
         ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
-            Box::pin(async { Ok(serde_json::json!({ "ok": true })) })
+            self.dispatches.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err("connection lost".into()) })
         }
     }
 
@@ -475,6 +483,147 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reload_verifies_each_entry_once_before_eviction() {
+        let mut log = AuditLog::with_max_entries(3);
+        for seq in 1..=4 {
+            log.append(
+                seq,
+                "autopilot:native",
+                ActionTier::Tier0ReadOnly,
+                "heartbeat",
+                "ok",
+            );
+        }
+        for (limit, corrupt) in [(3, false), (2, false), (2, true)] {
+            let mut engine =
+                AutopilotEngine::new(AutopilotConfig::default(), Arc::new(NoopBackend)).unwrap();
+            engine.set_audit_max_entries(limit);
+            let mut state = PersistedEngineState {
+                audit_entries: log.entries().iter().cloned().collect(),
+                audit_checkpoint: log.checkpoint(),
+                ..Default::default()
+            };
+            if corrupt {
+                state.audit_entries[0].status = "tampered".into();
+            }
+            engine.durability = Some(Arc::new(StubDurability {
+                state: Some(state),
+                fail_save: false,
+            }));
+            let before = audit_work_counters().0;
+            let result = engine.reload_from_durability();
+            let hashes = audit_work_counters().0 - before;
+            if corrupt {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("audit entry_hash mismatch at seq 2")
+                );
+                assert_eq!(hashes, 1);
+                assert_eq!(engine.audit_log().len(), 0);
+            } else {
+                result.unwrap();
+                assert_eq!(hashes, 3);
+                assert_eq!(engine.audit_log().len(), limit);
+                assert!(engine.audit_log().is_chain_valid());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_actions_stay_pending_and_rejectable_without_dispatch() {
+        let actions = [
+            Tier2Action::DeleteBucketOrVolume {
+                target: "bucket".into(),
+                reason: "cleanup".into(),
+            },
+            Tier2Action::UpgradeCommit {
+                target_version: "v2".into(),
+                reason: "upgrade".into(),
+            },
+            Tier2Action::UnrecognizedAction {
+                raw_name: "FutureAction".into(),
+                raw_args: serde_json::json!({}),
+            },
+        ];
+        assert!(
+            actions
+                .iter()
+                .map(Tier2Action::action_id)
+                .eq(crate::ACTION_DESCRIPTORS
+                    .iter()
+                    .filter(|d| !d.automated_execution_supported)
+                    .map(|d| d.id))
+        );
+        let backend = Arc::new(RecordingBackend::default());
+        for action in actions {
+            let mut engine =
+                AutopilotEngine::new(AutopilotConfig::default(), backend.clone()).unwrap();
+            let card = HumanApprovalCard {
+                action_name: action.name().into(),
+                action,
+                ..sample_pending_card("card-1")
+            };
+            engine.cards.push(card.clone());
+            let now = card.created_at_ms + 1;
+            let expected = format!(
+                "Tier2Action::{} is not supported for automated controller execution",
+                card.action_name
+            );
+            let err = engine
+                .approve_card("card-1", "alice", now)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AutopilotError::Backend(msg) if msg == expected));
+            assert_eq!(engine.cards[0], card);
+            assert!(engine.audit_log().entries().is_empty());
+            let ctx = ExecutionContext::new("alice", "alice", "approved");
+            assert_eq!(
+                card.action
+                    .dispatch_backend(backend.as_ref(), &ctx)
+                    .await
+                    .unwrap_err(),
+                expected
+            );
+            assert_eq!(backend.dispatches.load(Ordering::Relaxed), 0);
+            let rejected = engine
+                .reject_card("card-1", "alice", "manual only", now + 1)
+                .unwrap();
+            assert_eq!(rejected.status, ApprovalCardStatus::Rejected);
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_failure_after_dispatch_keeps_card_in_flight() {
+        let backend = Arc::new(RecordingBackend::default());
+        let mut engine = AutopilotEngine::new(AutopilotConfig::default(), backend.clone()).unwrap();
+        engine.cards.push(sample_pending_card("card-1"));
+        let now = 1_700_000_010_000;
+        let err = engine
+            .approve_card("card-1", "alice", now)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AutopilotError::Backend(msg) if msg == "connection lost"));
+        assert_eq!(engine.cards[0].status, ApprovalCardStatus::InFlight);
+        assert!(
+            engine
+                .audit_log()
+                .entries()
+                .iter()
+                .map(|e| e.status.as_str())
+                .eq(["approval_in_flight", "execution_outcome_unknown"])
+        );
+        assert!(
+            engine
+                .approve_card("card-1", "alice", now + 1)
+                .await
+                .is_err()
+        );
+        assert_eq!(backend.dispatches.load(Ordering::Relaxed), 1);
+    }
+
     #[tokio::test]
     async fn oversized_restore_and_failed_approval_save_rolls_back_cleanly() {
         // Simulate a valid pre-upgrade state with 5,000 genesis-linked entries (> 4,096 default cap).
@@ -503,7 +652,7 @@ mod tests {
 
         let mut engine = AutopilotEngine::with_durability(
             AutopilotConfig::default(),
-            Arc::new(NoopBackend),
+            Arc::new(RecordingBackend::default()),
             store,
         )
         .expect("valid oversized pre-upgrade audit log must reload and trim");
@@ -566,7 +715,7 @@ mod tests {
             });
             let Err(err) = AutopilotEngine::with_durability(
                 AutopilotConfig::default(),
-                Arc::new(NoopBackend),
+                Arc::new(RecordingBackend::default()),
                 store,
             ) else {
                 panic!("malformed empty-window checkpoint must fail reload: {bad_checkpoint:?}");

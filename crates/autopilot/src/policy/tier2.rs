@@ -80,6 +80,17 @@ impl Tier2Action {
         self.descriptor().automated_execution_supported
     }
 
+    /// Reject manual-only actions before committing an approval or contacting the controller.
+    pub fn ensure_automated_execution_supported(&self) -> Result<(), String> {
+        if self.automated_execution_supported() {
+            return Ok(());
+        }
+        Err(format!(
+            "Tier2Action::{} is not supported for automated controller execution",
+            self.name()
+        ))
+    }
+
     /// Primary target identifier carried by this action (node, group, bucket/volume, rack, or scope).
     pub fn target_id(&self) -> Option<&str> {
         match self {
@@ -162,11 +173,12 @@ impl Tier2Action {
         backend: &'a dyn ClusterBackend,
         exec_ctx: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+        if let Err(err) = self.ensure_automated_execution_supported() {
+            return Box::pin(async move { Err(err) });
+        }
         match self.descriptor().backend_dispatch {
             BackendDispatchKind::Tier2RestoreWorm => backend.restore_worm_snapshot(self, exec_ctx),
-            BackendDispatchKind::Tier2Generic | BackendDispatchKind::Tier2Unsupported => {
-                backend.execute_tier2_approved(self, exec_ctx)
-            }
+            BackendDispatchKind::Tier2Generic => backend.execute_tier2_approved(self, exec_ctx),
             other => {
                 let name = self.name().to_owned();
                 Box::pin(async move {
