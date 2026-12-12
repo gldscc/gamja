@@ -22,12 +22,10 @@ use gateway_kit::{PlaneBudgetLimits, PlaneIsolation, PlaneIsolationLimits};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, SizeHint};
-use hyper_util::rt::TokioIo;
 use model::Result as ModelResult;
 use parking_lot::{Condvar, Mutex};
 use std::{
     collections::BTreeMap,
-    net::SocketAddr,
     pin::Pin,
     sync::{
         Arc,
@@ -36,10 +34,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    net::TcpStream,
-    sync::{Notify, mpsc},
-};
+use tokio::sync::{Notify, mpsc};
 use transport::{
     CreateTableReply, CreateTableRequest, DeleteTableReply, DescribeTableReply, ListTablesReply,
     ListTablesRequest,
@@ -298,26 +293,6 @@ fn signed_dynamo_req(target: &str, body: &[u8], ak: &str, sk: &str) -> Request<F
 #[path = "plane_rate_tests.rs"]
 mod rate_tests;
 
-async fn fetch_metrics(addr: SocketAddr) -> String {
-    let stream = TcpStream::connect(addr).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri("/metrics")
-        .header(header::HOST, addr.to_string())
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let resp = sender.send_request(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    String::from_utf8(body.to_vec()).unwrap()
-}
-
 #[tokio::test]
 async fn cp_dp_preauth_isolation_metrics_and_drain() {
     let dp_gate = Arc::new(BlockingGate::new());
@@ -509,156 +484,4 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     assert_eq!(final_snap.preauth.inflight, 0);
     assert_eq!(final_snap.control.inflight, 0);
     assert_eq!(final_snap.data.inflight, 0);
-}
-
-#[tokio::test]
-async fn startup_metrics_listener_exports_plane_counters() {
-    use contracts::table::{PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort};
-    use contracts::test_support::MemTable;
-    use gateway_kit::http::PeerRole;
-    use gateway_kit::http::test_support::{ClusterTestPki, SignedCall, h2_send, signed_h2_request};
-
-    let mem = Arc::new(MemTable::new());
-    let mut auth_cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
-    auth_cfg.network.allow_insecure_loopback = true;
-    auth_cfg.providers.bootstrap_admin_password =
-        Some("GwTable-Metrics-Admin-1234!".to_owned().into());
-    let admin = auth::Authority::new(
-        PlatformTableClient::from_unified(Arc::clone(&mem)),
-        auth_cfg,
-    )
-    .await
-    .unwrap();
-    let sess = admin
-        .local_login(
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            "admin",
-            "GwTable-Metrics-Admin-1234!".to_owned().into(),
-        )
-        .await
-        .unwrap();
-    let created = admin
-        .create_static_key(
-            &sess.cookie,
-            &sess.csrf_token,
-            auth::static_key::CreateStaticKeyRequest {
-                name: "gw-table-metrics-key".into(),
-                description: "startup metrics test".into(),
-                namespace: None,
-                role_arn: None,
-                policy_json: Some(
-                    r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*"],"Resource":"*"}]}"#
-                        .into(),
-                ),
-                expires_at: None,
-            },
-        )
-        .await
-        .unwrap();
-    let ak = created.access_key;
-    let sk = created.secret_access_key.expose_secret().to_owned();
-
-    let pki = ClusterTestPki::new();
-    let (agent_cert, agent_key) = pki.leaf(PeerRole::Agent, "agent-metrics");
-    let (gw_cert, gw_key) = pki.leaf(PeerRole::GatewayTable, "gw-table-metrics");
-    let edge = pki.slot(PeerRole::Edge, "edge-metrics");
-    let tls_dir = tempfile::tempdir().unwrap();
-    let client_tls_dir = tls_dir.path().join("client-tls");
-    transport::bootstrap::write_pki_files_atomic(
-        &client_tls_dir,
-        pki.ca_pem().as_bytes(),
-        gw_cert.as_bytes(),
-        gw_key.as_bytes(),
-    )
-    .unwrap();
-
-    let mut table_svc = transport::TableServices::new(Arc::clone(&mem) as Arc<dyn TablePort>);
-    table_svc.directory = Some(Arc::clone(&mem) as Arc<dyn PartitionDirectoryPort>);
-    table_svc.platform_ensure = Some(Arc::clone(&mem) as Arc<dyn PlatformTableEnsurePort>);
-    let svcs = transport::MultiplexServices::default().with_table(table_svc);
-    let agent = transport::start_multiplex_tls(
-        transport::ServerConfig::mtls("127.0.0.1:0".parse().unwrap()),
-        svcs,
-        agent_cert.as_bytes(),
-        agent_key.as_bytes(),
-        pki.ca_pem().as_bytes(),
-    )
-    .unwrap();
-
-    let mut cfg = crate::config::TableGatewayConfig::default();
-    cfg.base.bind = "127.0.0.1:0".parse().unwrap();
-    cfg.base.metrics_bind = Some("127.0.0.1:0".parse().unwrap());
-    cfg.base.bootstrap = Some(transport::BootstrapSettings {
-        controller_seeds: vec![],
-        join_token: None,
-        pki_dir: None,
-        node_id: None,
-        agent_addr: Some(agent.address().to_string()),
-        tls_dir: Some(client_tls_dir),
-        cert_dns: Vec::new(),
-        cert_ips: Vec::new(),
-    });
-    cfg.auth.public_origin = "http://127.0.0.1:8080".into();
-    cfg.auth.allow_insecure_loopback = true;
-
-    let gw = super::TableGatewayNode::start(cfg).await.unwrap();
-    let metrics_addr = gw
-        .metrics_addr()
-        .expect("TableGatewayNode::start must bind configured metrics listener");
-
-    let cp_req = signed_h2_request(
-        gw.http_addr().port(),
-        &ak,
-        &sk,
-        &SignedCall {
-            method: Method::POST,
-            path: "/",
-            service: "dynamodb",
-            region: "us-east-1",
-            headers: &[
-                ("x-amz-target", "DynamoDB_20120810.ListTables"),
-                ("content-type", "application/x-amz-json-1.0"),
-            ],
-            body: b"{}",
-        },
-    );
-    let cp_resp = h2_send(&edge, gw.http_addr(), cp_req).await;
-    assert_ne!(cp_resp.status(), StatusCode::FORBIDDEN);
-    assert_ne!(cp_resp.status(), StatusCode::TOO_MANY_REQUESTS);
-
-    let dp_req = signed_h2_request(
-        gw.http_addr().port(),
-        &ak,
-        &sk,
-        &SignedCall {
-            method: Method::POST,
-            path: "/",
-            service: "dynamodb",
-            region: "us-east-1",
-            headers: &[
-                ("x-amz-target", "DynamoDB_20120810.GetItem"),
-                ("content-type", "application/x-amz-json-1.0"),
-            ],
-            body: br#"{"TableName":"orders","Key":{"pk":{"S":"k1"}}}"#,
-        },
-    );
-    let dp_resp = h2_send(&edge, gw.http_addr(), dp_req).await;
-    assert_ne!(dp_resp.status(), StatusCode::FORBIDDEN);
-    assert_ne!(dp_resp.status(), StatusCode::TOO_MANY_REQUESTS);
-
-    let body = fetch_metrics(metrics_addr).await;
-    assert!(
-        body.contains("gamja_gateway_plane_admitted_total{plane=\"preauth\"} 2"),
-        "missing/wrong preauth admitted counter:\n{body}"
-    );
-    assert!(
-        body.contains("gamja_gateway_plane_admitted_total{plane=\"control\"} 1"),
-        "missing/wrong CP admitted counter:\n{body}"
-    );
-    assert!(
-        body.contains("gamja_gateway_plane_admitted_total{plane=\"data\"} 1"),
-        "missing/wrong DP admitted counter:\n{body}"
-    );
-
-    gw.shutdown().await.unwrap();
 }

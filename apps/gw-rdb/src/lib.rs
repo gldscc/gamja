@@ -78,3 +78,6 @@ impl AsyncGateway for RdbGatewayNode {
         self.shutdown()
     }
 }
+
+#[cfg(test)]
+mod readiness_tests;

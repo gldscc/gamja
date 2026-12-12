@@ -77,3 +77,6 @@ impl AsyncGateway for FunctionGatewayNode {
         self.shutdown()
     }
 }
+
+#[cfg(test)]
+mod readiness_tests;

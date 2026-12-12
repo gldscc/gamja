@@ -390,18 +390,6 @@ mod tests {
         Ok(())
     }
 
-    async fn startup_probe(addr: SocketAddr, path: &str) -> Result<String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut client = tokio::net::TcpStream::connect(addr).await?;
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n"
-        );
-        client.write_all(request.as_bytes()).await?;
-        let mut response = String::new();
-        client.read_to_string(&mut response).await?;
-        Ok(response)
-    }
-
     #[tokio::test]
     async fn stateless_gateway_boot_authorization_and_realtime_revocation_across_all_roles()
     -> Result<()> {
@@ -452,73 +440,22 @@ mod tests {
             .platform_tables()
             .ensure_table(&auth_sessions_spec())?;
 
-        let probe_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-        let (probes, cold_start) =
-            open_readonly_gateway_authority(&fn_pool_cold, probe_bind, 120, make_cfg()?)?;
-        let (ready, metrics, metrics_addr) = probes.into_handles(Some(Arc::new(|| {
-            "gamja_test_startup_metric 1\n".to_owned()
-        })));
-        let addr = metrics_addr.ok_or_else(|| Error::backend_message("expected bound probes"))?;
-        assert!(
-            startup_probe(addr, "/livez")
-                .await?
-                .starts_with("HTTP/1.1 200")
-        );
-
-        // Drive startup until the agent observes a missing record and checks can run
-        // concurrently with the pending open. Completion before seeding is a failure.
-        tokio::pin!(cold_start);
-        let check_cold = async {
-            shield_table.missing_item_read.notified().await;
-            assert!(
-                startup_probe(addr, "/readyz")
-                    .await?
-                    .starts_with("HTTP/1.1 503")
-            );
-            assert!(
-                startup_probe(addr, "/livez")
-                    .await?
-                    .starts_with("HTTP/1.1 200")
-            );
-            assert!(
-                startup_probe(addr, "/2015-03-31/functions")
-                    .await?
-                    .starts_with("HTTP/1.1 404")
-            );
-            Ok::<_, Error>(())
-        };
-        tokio::select! {
-            _ = &mut cold_start => panic!("cold authority startup finished before seeding"),
-            result = tokio::time::timeout(Duration::from_secs(5), check_cold) => {
-                result.map_err(Error::backend)??;
-            }
-        }
-
-        // 2. Credential authority (`Console`) seeds `_gamja.auth.sessions`, `_gamja.idp.directory`,
-        //    `_gamja.idp.oidc`, a static key, and bumps the cluster revocation epoch.
-        let mut seed_cfg = make_cfg()?;
-        seed_cfg.providers.bootstrap_admin_password = Some("boot-secret-123".to_owned().into());
-        let seeder = Authority::new(console_pool.platform_tables(), seed_cfg).await?;
-        let _ = tokio::time::timeout(Duration::from_secs(5), &mut cold_start)
-            .await
-            .map_err(Error::backend)??;
-        assert!(
-            startup_probe(addr, "/readyz")
-                .await?
-                .starts_with("HTTP/1.1 503")
-        );
-        ready.store(true, Ordering::Release);
-        assert!(
-            startup_probe(addr, "/readyz")
-                .await?
-                .starts_with("HTTP/1.1 200")
-        );
-        assert!(
-            startup_probe(addr, "/metrics")
-                .await?
-                .contains("gamja_test_startup_metric 1")
-        );
-        drop(metrics);
+        let cold = tokio::time::timeout(
+            Duration::from_secs(5),
+            Authority::open_readonly_classified(
+                fn_pool_cold.platform_tables(),
+                Box::new(make_cfg()?),
+            ),
+        )
+        .await
+        .map_err(Error::backend)??;
+        assert!(matches!(cold, ReadonlyAuthorityOpen::NotInitialized(_)));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            shield_table.missing_item_read.notified(),
+        )
+        .await
+        .map_err(Error::backend)?;
 
         // Denied reads and unrelated ResourceExhausted errors must finish without retry.
         for mode in [4, 3] {
@@ -537,6 +474,10 @@ mod tests {
         }
         shield_table.get_item_error_mode.store(0, Ordering::Release);
 
+        // 2. Credential authority (`Console`) seeds the authority and bumps the revocation epoch.
+        let mut seed_cfg = make_cfg()?;
+        seed_cfg.providers.bootstrap_admin_password = Some("boot-secret-123".to_owned().into());
+        let seeder = Authority::new(console_pool.platform_tables(), seed_cfg).await?;
         let dir_spec = idp_directory_spec();
         let oidc_spec = idp_oidc_spec();
         console_pool.platform_tables().ensure_table(&dir_spec)?;
