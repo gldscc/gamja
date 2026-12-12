@@ -33,6 +33,12 @@ pub(crate) enum StagingOwnershipLossReason {
     #[cfg(unix)]
     InvalidJournal,
     #[cfg(unix)]
+    MissingEntryProof,
+    #[cfg(unix)]
+    PublishedEntryReplaced,
+    #[cfg(unix)]
+    RollbackTargetReplaced,
+    #[cfg(unix)]
     Missing,
     #[cfg(unix)]
     NotDirectoryOrSymlink,
@@ -56,6 +62,14 @@ impl fmt::Display for StagingOwnershipLossReason {
             #[cfg(unix)]
             Self::InvalidJournal => "invalid staging journal record",
             #[cfg(unix)]
+            Self::MissingEntryProof => {
+                "no ownership proof for `staged`, `.gamja-staging-marker`, or the staging directory"
+            }
+            #[cfg(unix)]
+            Self::PublishedEntryReplaced => "published file is missing or foreign",
+            #[cfg(unix)]
+            Self::RollbackTargetReplaced => "rename destination was replaced before publication",
+            #[cfg(unix)]
             Self::Missing => "staging directory is missing",
             #[cfg(unix)]
             Self::NotDirectoryOrSymlink => "staging path is a symlink or not a directory",
@@ -64,7 +78,7 @@ impl fmt::Display for StagingOwnershipLossReason {
             #[cfg(unix)]
             Self::MarkerMismatch => "staging marker identity or nonce does not match",
             #[cfg(unix)]
-            Self::StagedEntryMissingOrReplaced => "staged file is missing or was replaced",
+            Self::StagedEntryMissingOrReplaced => "`staged` is missing or foreign",
             #[cfg(unix)]
             Self::DirectoryReplaced => "staging directory was replaced",
             #[cfg(unix)]
@@ -80,6 +94,21 @@ impl fmt::Display for StagingOwnershipLossReason {
 pub(crate) struct StagingOwnershipLost {
     pub(crate) dir: String,
     pub(crate) reason: StagingOwnershipLossReason,
+}
+
+impl StagingOwnershipLost {
+    fn blocks_publication_recovery(&self) -> bool {
+        match self.reason {
+            #[cfg(unix)]
+            StagingOwnershipLossReason::InvalidJournal
+            | StagingOwnershipLossReason::RollbackTargetReplaced
+            | StagingOwnershipLossReason::UnexpectedEntry => true,
+            #[cfg(not(unix))]
+            StagingOwnershipLossReason::UnsupportedPlatform => true,
+            #[cfg(unix)]
+            _ => false,
+        }
+    }
 }
 
 impl fmt::Display for StagingOwnershipLost {
@@ -122,7 +151,7 @@ fn discard_staged_file_reporting_with_hook(
     if state_dir.join(STATE_FILE_NAME).is_file() {
         next.save(state_dir)?;
     }
-    stack.staging = None;
+    *stack = next;
     checkpoint("staging journal cleared")?;
     Ok(match outcome {
         StagingCleanup::None => None,
@@ -141,6 +170,7 @@ fn require_safe_publication_cleanup(
         .as_ref()
         .is_some_and(StagingJournal::has_rename)
         && let StagingCleanup::OwnershipLost(warning) = &outcome
+        && warning.blocks_publication_recovery()
     {
         return Err(Error::Conflict(warning.to_string().into()));
     }
@@ -234,7 +264,7 @@ pub(crate) fn publish_owner_override_with_hook(
     yaml: &str,
     before_first_publish: &mut dyn FnMut() -> Result<()>,
 ) -> Result<PathBuf> {
-    require_no_purge(stack)?;
+    discard_staged_file(state_dir, stack)?;
     let path = state_dir.join(OWNER_OVERRIDE_FILE_NAME);
     if stack.owned_files.contains(OWNER_OVERRIDE_FILE_NAME) {
         validate_override_file(&path, &stack.owned_files, None)?;

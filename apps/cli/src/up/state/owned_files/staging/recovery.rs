@@ -4,8 +4,8 @@
 use super::StagingOwnershipLost;
 #[cfg(unix)]
 use super::{
-    CleanupStep, FileIdentity, OwnedFilesPhase, Publication, STAGED_ENTRY_FILE_NAME,
-    STAGING_DIR_PREFIX, STAGING_MARKER_FILE_NAME, STAGING_NONCE_HEX_LEN, StagingEntries,
+    CleanupStep, EntryMatch, EntryProof, FileIdentity, OwnedFilesPhase, Publication,
+    STAGED_ENTRY_FILE_NAME, STAGING_DIR_PREFIX, STAGING_MARKER_FILE_NAME, STAGING_NONCE_HEX_LEN,
     StagingJournal, StagingLocation, checkpoint, identity_at, normal_segments, open_dir_chain,
     open_dir_child, set_staging_phase, sync_fd,
 };
@@ -16,11 +16,9 @@ use model::Result;
 #[cfg(unix)]
 use rustix::{
     fd::OwnedFd,
-    fs::{AtFlags, Dir, Mode, OFlags, fstat, openat, unlinkat},
+    fs::{AtFlags, Dir, FileType, statat, unlinkat},
     io::Errno,
 };
-#[cfg(unix)]
-use std::fs::File;
 use std::path::Path;
 
 #[cfg(unix)]
@@ -52,49 +50,84 @@ pub(in super::super) fn remove_staged_dir_with_hook(
     let Some((parent_segments, dir_name)) = parse_journal_dir(&journal) else {
         return lost(StagingOwnershipLossReason::InvalidJournal);
     };
-    let Some(entries) = &journal.entries else {
-        return lost(StagingOwnershipLossReason::InvalidJournal);
+    let Some(proof) = &journal.proof else {
+        let target = match &journal.phase {
+            OwnedFilesPhase::Renaming(intent)
+            | OwnedFilesPhase::Cleaning {
+                publication: Publication::RolledBackRename(intent),
+                ..
+            } => Some(intent.target.as_str()),
+            OwnedFilesPhase::Cleaning {
+                publication: Publication::Published(target),
+                ..
+            } => Some(target.as_str()),
+            _ => None,
+        };
+        if let Some(target) = target {
+            relinquish_target(stack, &journal, target)?;
+        }
+        return lost(StagingOwnershipLossReason::MissingEntryProof);
     };
     let (parent_fd, parent_dir) = match open_dir_chain(state_dir, &parent_segments)? {
         Ok(res) => res,
         Err(reason) => return lost(reason),
     };
 
+    let opened = open_dir_child(&parent_fd, dir_name)?;
     let (publication, step) = match &journal.phase {
-        OwnedFilesPhase::Staged => (Publication::Unpublished, CleanupStep::StagedFile),
+        OwnedFilesPhase::Creating | OwnedFilesPhase::Staged => {
+            (Publication::Unpublished, CleanupStep::StagedFile)
+        }
         OwnedFilesPhase::Renaming(intent) => {
-            if target_identity(&parent_fd, &intent.target)? == Some(entries.staged) {
+            validate_target(&intent.target)?;
+            if proof.staged.matches_file_at(&parent_fd, &intent.target)? == EntryMatch::Owned {
                 (
                     Publication::Published(intent.target.clone()),
                     CleanupStep::Marker,
                 )
-            } else {
+            } else if let Ok(fd) = &opened
+                && proof.directory.matches(fd)?
+                && proof.staged.matches_file_at(fd, STAGED_ENTRY_FILE_NAME)? == EntryMatch::Owned
+            {
                 (
                     Publication::RolledBackRename(intent.clone()),
                     CleanupStep::StagedFile,
                 )
+            } else {
+                // The source is gone or foreign and the destination lacks the publication proof.
+                relinquish_target(stack, &journal, &intent.target)?;
+                return lost(StagingOwnershipLossReason::PublishedEntryReplaced);
             }
         }
         OwnedFilesPhase::Cleaning { publication, step } => (publication.clone(), *step),
         _ => return lost(StagingOwnershipLossReason::InvalidJournal),
     };
-    let expected_target = match &publication {
-        Publication::Published(target) => Some((target, Some(entries.staged))),
-        Publication::RolledBackRename(intent) => Some((&intent.target, intent.previous)),
-        Publication::Unpublished => None,
-    };
-    if let Some((target, identity)) = expected_target
-        && target_identity(&parent_fd, target)? != identity
-    {
-        return lost(StagingOwnershipLossReason::StagedEntryMissingOrReplaced);
+    match &publication {
+        Publication::Published(target) => {
+            validate_target(target)?;
+            if proof.staged.matches_file_at(&parent_fd, target)? != EntryMatch::Owned {
+                relinquish_target(stack, &journal, target)?;
+                return lost(StagingOwnershipLossReason::PublishedEntryReplaced);
+            }
+        }
+        Publication::RolledBackRename(intent)
+            if target_identity(&parent_fd, &intent.target)? != intent.previous =>
+        {
+            return lost(StagingOwnershipLossReason::RollbackTargetReplaced);
+        }
+        _ => {}
     }
 
-    let dirfd = match open_dir_child(&parent_fd, dir_name)? {
+    let dirfd = match opened {
         Ok(fd) => fd,
         Err(StagingOwnershipLossReason::Missing) if step == CleanupStep::Directory => {
             sync_fd(&parent_fd)?;
             checkpoint("staging directory removal synced")?;
             return Ok(StagingCleanup::Cleaned { parent_dir });
+        }
+        Err(StagingOwnershipLossReason::Missing) if journal.phase == OwnedFilesPhase::Creating => {
+            sync_fd(&parent_fd)?;
+            return Ok(StagingCleanup::None);
         }
         Err(reason) => return lost(reason),
     };
@@ -108,20 +141,21 @@ pub(in super::super) fn remove_staged_dir_with_hook(
     let recovering = matches!(journal.phase, OwnedFilesPhase::Cleaning { .. });
     if let Some(reason) = verify_marker(
         &location.dirfd,
-        &journal,
-        entries,
-        recovering && step != CleanupStep::StagedFile,
+        &proof.marker,
+        !proof.marker.is_bound() || (recovering && step != CleanupStep::StagedFile),
     )? {
         return lost(reason);
     }
-    if FileIdentity::from(fstat(&location.dirfd).map_err(std::io::Error::from)?)
-        != entries.directory
-    {
+    if !proof.directory.matches(&location.dirfd)? {
         return lost(StagingOwnershipLossReason::DirectoryReplaced);
     }
-    match identity_at(&location.dirfd, STAGED_ENTRY_FILE_NAME)? {
-        Some(id) if step == CleanupStep::StagedFile && id == entries.staged => {}
-        None if recovering || step != CleanupStep::StagedFile => {}
+    match proof
+        .staged
+        .matches_file_at(&location.dirfd, STAGED_ENTRY_FILE_NAME)?
+    {
+        EntryMatch::Owned if step == CleanupStep::StagedFile => {}
+        EntryMatch::Missing
+            if !proof.staged.is_bound() || recovering || step != CleanupStep::StagedFile => {}
         _ => return lost(StagingOwnershipLossReason::StagedEntryMissingOrReplaced),
     }
 
@@ -146,13 +180,38 @@ pub(in super::super) fn remove_staged_dir_with_hook(
 }
 
 #[cfg(unix)]
-fn target_identity(parent: &OwnedFd, target: &str) -> Result<Option<FileIdentity>> {
-    if !normal_segments(Path::new(target)).is_some_and(|parts| parts.as_slice() == [target]) {
-        return Err(Error::InvalidArgument(
+fn validate_target(target: &str) -> Result<()> {
+    if normal_segments(Path::new(target)).is_some_and(|parts| parts.as_slice() == [target]) {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(
             "invalid staged publication target".into(),
-        ));
+        ))
     }
+}
+
+#[cfg(unix)]
+fn target_identity(parent: &OwnedFd, target: &str) -> Result<Option<FileIdentity>> {
+    validate_target(target)?;
     identity_at(parent, target)
+}
+
+#[cfg(unix)]
+fn relinquish_target(stack: &mut StackState, journal: &StagingJournal, target: &str) -> Result<()> {
+    validate_target(target)?;
+    let parent = Path::new(&journal.dir)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    let path = parent.join(target);
+    if let Some(rel) = path.to_str() {
+        stack.owned_files.remove(rel);
+        stack.pending_direct_tls_files.remove(rel);
+        if rel == super::super::OWNER_OVERRIDE_FILE_NAME {
+            stack.pending_owner_override_sha256 = None;
+        }
+        eprintln!("gamja: warning: leaving unproven bootstrap publication `{rel}`");
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -167,7 +226,7 @@ impl StagingLocation {
         before_remove: impl FnOnce() -> Result<()>,
     ) -> Result<StagingCleanup> {
         let lost = |reason| Ok(journal.ownership_lost(reason));
-        let Some(entries) = &journal.entries else {
+        let Some(proof) = &journal.proof else {
             return lost(StagingOwnershipLossReason::InvalidJournal);
         };
         let steps = match first {
@@ -191,17 +250,19 @@ impl StagingLocation {
             {
                 set_staging_phase(state_dir, stack, phase)?;
             }
-            let (entry, identity, intent, applied, synced) = match step {
+            let (entry, entry_proof, reason, intent, applied, synced) = match step {
                 CleanupStep::StagedFile => (
                     STAGED_ENTRY_FILE_NAME,
-                    entries.staged,
+                    &proof.staged,
+                    StagingOwnershipLossReason::StagedEntryMissingOrReplaced,
                     "staged unlink intent",
                     "staged unlinked",
                     "staged unlink synced",
                 ),
                 CleanupStep::Marker => (
                     STAGING_MARKER_FILE_NAME,
-                    entries.marker,
+                    &proof.marker,
+                    StagingOwnershipLossReason::MarkerMismatch,
                     "marker unlink intent",
                     "marker unlinked",
                     "marker unlink synced",
@@ -211,19 +272,12 @@ impl StagingLocation {
             checkpoint(intent)?;
             // POSIX has no fd-bound unlink. The compare/unlink window inside this private
             // directory requires the same UID, which bootstrap's threat model excludes.
-            match identity_at(&self.dirfd, entry)? {
-                Some(actual) if actual != identity => {
-                    return lost(match step {
-                        CleanupStep::StagedFile => {
-                            StagingOwnershipLossReason::StagedEntryMissingOrReplaced
-                        }
-                        _ => StagingOwnershipLossReason::MarkerMismatch,
-                    });
-                }
-                Some(_) => {
+            match entry_proof.matches_file_at(&self.dirfd, entry)? {
+                EntryMatch::Foreign => return lost(reason),
+                EntryMatch::Owned => {
                     unlinkat(&self.dirfd, entry, AtFlags::empty()).map_err(std::io::Error::from)?
                 }
-                None => {}
+                EntryMatch::Missing => {}
             }
             checkpoint(applied)?;
             sync_fd(&self.dirfd)?;
@@ -232,7 +286,10 @@ impl StagingLocation {
 
         checkpoint("staging directory removal intent")?;
         before_remove()?;
-        if identity_at(&self.parent_fd, &self.dir_name)? != Some(entries.directory) {
+        let Ok(current) = open_dir_child(&self.parent_fd, &self.dir_name)? else {
+            return lost(StagingOwnershipLossReason::DirectoryReplaced);
+        };
+        if !proof.directory.matches(&current)? {
             return lost(StagingOwnershipLossReason::DirectoryReplaced);
         }
         match unlinkat(&self.parent_fd, &self.dir_name, AtFlags::REMOVEDIR) {
@@ -258,47 +315,24 @@ impl StagingLocation {
 #[cfg(unix)]
 fn verify_marker(
     dirfd: &OwnedFd,
-    journal: &StagingJournal,
-    entries: &StagingEntries,
+    proof: &EntryProof,
     may_be_missing: bool,
 ) -> Result<Option<StagingOwnershipLossReason>> {
-    use std::io::Read;
-
-    let marker_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let marker_fd = match openat(dirfd, STAGING_MARKER_FILE_NAME, marker_flags, Mode::empty()) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) if may_be_missing => return Ok(None),
-        Err(
-            Errno::NOENT
-            | Errno::LOOP
-            | Errno::MLINK
-            | Errno::NXIO
-            | Errno::OPNOTSUPP
-            | Errno::ISDIR
-            | Errno::NOTDIR,
-        ) => return Ok(Some(StagingOwnershipLossReason::MarkerMissingOrUnreadable)),
-        Err(err) => return Err(std::io::Error::from(err).into()),
-    };
-    let marker_file = File::from(marker_fd);
-    let meta = marker_file.metadata()?;
-    if !meta.is_file() {
-        return Ok(Some(StagingOwnershipLossReason::MarkerMissingOrUnreadable));
-    }
-    if meta.len() != STAGING_NONCE_HEX_LEN as u64
-        || FileIdentity::from(fstat(&marker_file).map_err(std::io::Error::from)?) != entries.marker
-    {
-        return Ok(Some(StagingOwnershipLossReason::MarkerMismatch));
-    }
-    let mut bytes = Vec::with_capacity(STAGING_NONCE_HEX_LEN + 1);
-    (&marker_file)
-        .take((STAGING_NONCE_HEX_LEN + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() != journal.nonce.len() || !model::crypto::ct_eq(&bytes, journal.nonce.as_bytes())
-    {
-        return Ok(Some(StagingOwnershipLossReason::MarkerMismatch));
-    }
-
-    Ok(None)
+    Ok(
+        match proof.matches_file_at(dirfd, STAGING_MARKER_FILE_NAME)? {
+            EntryMatch::Owned => None,
+            EntryMatch::Missing if may_be_missing => None,
+            EntryMatch::Missing => Some(StagingOwnershipLossReason::MarkerMissingOrUnreadable),
+            EntryMatch::Foreign => {
+                let stat = statat(dirfd, STAGING_MARKER_FILE_NAME, AtFlags::SYMLINK_NOFOLLOW);
+                if stat.is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_file()) {
+                    Some(StagingOwnershipLossReason::MarkerMismatch)
+                } else {
+                    Some(StagingOwnershipLossReason::MarkerMissingOrUnreadable)
+                }
+            }
+        },
+    )
 }
 
 #[cfg(not(unix))]

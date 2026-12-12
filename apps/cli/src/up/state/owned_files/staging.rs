@@ -1,7 +1,11 @@
 //! Exclusive per-run staging directory creation, handle-bound I/O, and verified cleanup.
 
+mod proof;
 mod recovery;
 
+#[cfg(unix)]
+pub(super) use proof::EntryMatch;
+pub(super) use proof::{EntryProof, FileIdentity};
 pub(super) use recovery::remove_staged_dir_with_hook;
 
 use super::super::StackState;
@@ -15,10 +19,7 @@ use model::{Error, Result};
 #[cfg(unix)]
 use rustix::{
     fd::OwnedFd,
-    fs::{
-        AtFlags, CWD, Mode, OFlags, Stat, fchmod, fstat, fsync, linkat, mkdirat, openat, renameat,
-        statat,
-    },
+    fs::{AtFlags, CWD, Mode, OFlags, fchmod, fsync, linkat, mkdirat, openat, renameat, statat},
     io::Errno,
 };
 use serde::{Deserialize, Serialize};
@@ -45,8 +46,9 @@ pub struct StagingJournal {
     pub dir: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub nonce: String,
+    /// Missing proof on an older staging record grants no cleanup authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    entries: Option<StagingEntries>,
+    proof: Option<StagingProof>,
     pub(super) phase: OwnedFilesPhase,
 }
 
@@ -54,6 +56,7 @@ pub struct StagingJournal {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum OwnedFilesPhase {
+    Creating,
     Staged,
     Renaming(RenameIntent),
     Cleaning {
@@ -69,7 +72,7 @@ impl StagingJournal {
         Self {
             dir: String::new(),
             nonce: String::new(),
-            entries: None,
+            proof: None,
             phase,
         }
     }
@@ -87,6 +90,20 @@ impl StagingJournal {
             dir: self.dir.clone(),
             reason,
         })
+    }
+
+    #[cfg(unix)]
+    pub(super) fn published_proof(&self, relative_file: &str) -> Option<&EntryProof> {
+        let target = match &self.phase {
+            OwnedFilesPhase::Renaming(intent) => &intent.target,
+            OwnedFilesPhase::Cleaning {
+                publication: Publication::Published(target),
+                ..
+            } => target,
+            _ => return None,
+        };
+        let path = Path::new(&self.dir).parent()?.join(target);
+        (path == Path::new(relative_file)).then_some(&self.proof.as_ref()?.staged)
     }
 
     pub(super) fn has_rename(&self) -> bool {
@@ -130,26 +147,10 @@ pub(crate) enum StagedWritePhase {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct StagingEntries {
-    directory: FileIdentity,
-    marker: FileIdentity,
-    staged: FileIdentity,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct FileIdentity {
-    dev: i128,
-    ino: i128,
-}
-
-#[cfg(unix)]
-impl From<Stat> for FileIdentity {
-    fn from(stat: Stat) -> Self {
-        Self {
-            dev: stat.st_dev.into(),
-            ino: stat.st_ino.into(),
-        }
-    }
+struct StagingProof {
+    directory: EntryProof,
+    marker: EntryProof,
+    staged: EntryProof,
 }
 
 pub(super) enum StagingCleanup {
@@ -182,9 +183,7 @@ pub(crate) fn replace_staged_file(
     discard_staged_file(state_dir, stack)
 }
 
-/// Create an exclusive `0700` per-run staging directory on the destination filesystem beneath
-/// `state_dir`, write its ownership marker, persist the journal, and create the staged file
-/// through the held directory fd.
+/// Journal ownership before creating a private staging directory on the destination filesystem.
 #[cfg(test)]
 pub(crate) fn stage_owned_file(
     state_dir: &Path,
@@ -232,6 +231,7 @@ pub(super) fn stage_owned_handle(
 pub(super) struct StagedHandle {
     location: StagingLocation,
     path: PathBuf,
+    proof: StagingProof,
 }
 
 #[cfg(unix)]
@@ -249,6 +249,7 @@ impl StagedHandle {
     }
 
     pub(super) fn link_to(&self, target_name: &str) -> std::io::Result<()> {
+        self.verify_source().map_err(std::io::Error::other)?;
         linkat(
             &self.location.dirfd,
             STAGED_ENTRY_FILE_NAME,
@@ -270,19 +271,6 @@ impl StagedHandle {
         target: &str,
         after_sync: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let entries = stack
-            .staging
-            .as_ref()
-            .and_then(|journal| journal.entries.as_ref())
-            .ok_or_else(|| Error::backend_message("live staging entries are missing"))?;
-        if identity_at(&self.location.dirfd, STAGED_ENTRY_FILE_NAME)? != Some(entries.staged)
-            || identity_at(&self.location.parent_fd, &self.location.dir_name)?
-                != Some(entries.directory)
-        {
-            return Err(Error::Conflict(
-                "staged publication source was replaced".into(),
-            ));
-        }
         let previous = identity_at(&self.location.parent_fd, target)?;
         set_staging_phase(
             state_dir,
@@ -293,6 +281,7 @@ impl StagedHandle {
             }),
         )?;
         checkpoint("rename intent")?;
+        self.verify_source()?;
         renameat(
             &self.location.dirfd,
             STAGED_ENTRY_FILE_NAME,
@@ -306,6 +295,23 @@ impl StagedHandle {
         sync_fd(&self.location.dirfd)?;
         checkpoint("rename source synced")?;
         after_sync()
+    }
+
+    fn verify_source(&self) -> Result<()> {
+        let dir = open_dir_child(&self.location.parent_fd, &self.location.dir_name)?;
+        if let Ok(fd) = dir
+            && self.proof.directory.matches(&fd)?
+            && self
+                .proof
+                .staged
+                .matches_file_at(&self.location.dirfd, STAGED_ENTRY_FILE_NAME)?
+                == EntryMatch::Owned
+        {
+            return Ok(());
+        }
+        Err(Error::Conflict(
+            "staged publication source was replaced".into(),
+        ))
     }
 }
 
@@ -341,9 +347,25 @@ fn stage_owned_handle_with_hooks(
     let dir_path = parent_dir.join(&dir_name);
     before_mkdir(&dir_path)?;
 
+    EntryProof::check_support(&parent_fd)?;
+    let mut proof = StagingProof {
+        directory: EntryProof::new(generate_owner_id()?),
+        marker: EntryProof::new(generate_owner_id()?),
+        staged: EntryProof::new(generate_owner_id()?),
+    };
+    let journal = StagingJournal {
+        dir: rel_dir,
+        nonce,
+        proof: Some(proof.clone()),
+        phase: OwnedFilesPhase::Creating,
+    };
+    save_staging(state_dir, stack, Some(journal.clone()))?;
+    checkpoint("staging intent")?;
+
     match mkdirat(&parent_fd, &dir_name, Mode::RWXU) {
         Ok(()) => {}
         Err(Errno::EXIST) => {
+            save_staging(state_dir, stack, None)?;
             return Err(Error::Conflict(
                 format!(
                     "bootstrap staging directory `{}` already exists",
@@ -359,32 +381,42 @@ fn stage_owned_handle_with_hooks(
         .map_err(|reason| Error::Conflict(format!("staging directory race: {reason}").into()))?;
     fchmod(&dirfd, Mode::RWXU).map_err(std::io::Error::from)?;
 
-    let mut marker = open_excl_file(&dirfd, STAGING_MARKER_FILE_NAME)?;
-    let marker_identity = fstat(&marker).map_err(std::io::Error::from)?.into();
-    marker.write_all(nonce.as_bytes())?;
-    marker.sync_all()?;
-    let mut file = open_excl_file(&dirfd, STAGED_ENTRY_FILE_NAME)?;
-    let staged_identity = fstat(&file).map_err(std::io::Error::from)?.into();
-    fsync(&dirfd).map_err(std::io::Error::from)?;
-    fsync(&parent_fd).map_err(std::io::Error::from)?;
+    // A crash before an entry is stamped leaves it unowned. Persist the stamp
+    // before syncing the directory entry that makes the inode reachable.
+    proof.directory.stamp(&dirfd)?;
+    sync_fd(&dirfd)?;
+    sync_fd(&parent_fd)?;
+    checkpoint("staging directory tagged")?;
 
-    stack.staging = Some(StagingJournal {
-        dir: rel_dir,
-        nonce,
-        entries: Some(StagingEntries {
-            directory: fstat(&dirfd).map_err(std::io::Error::from)?.into(),
-            marker: marker_identity,
-            staged: staged_identity,
-        }),
+    let mut marker = open_excl_file(&dirfd, STAGING_MARKER_FILE_NAME)?;
+    proof.marker.stamp(&marker)?;
+    marker.write_all(journal.nonce.as_bytes())?;
+    marker.sync_all()?;
+    sync_fd(&dirfd)?;
+    proof.marker.record_contents(&marker)?;
+    checkpoint("staging marker tagged")?;
+
+    let mut file = open_excl_file(&dirfd, STAGED_ENTRY_FILE_NAME)?;
+    proof.staged.stamp(&file)?;
+    file.sync_all()?;
+    sync_fd(&dirfd)?;
+    checkpoint("staging file tagged")?;
+
+    // During the write, the inode's nonce and identity cover partial contents.
+    let mut journal = StagingJournal {
+        proof: Some(proof.clone()),
         phase: OwnedFilesPhase::Staged,
-    });
-    stack.save(state_dir)?;
+        ..journal
+    };
+    save_staging(state_dir, stack, Some(journal.clone()))?;
     checkpoint("staging recorded")?;
 
     write(&mut file)?;
     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     file.sync_all()?;
-    sync_fd(&dirfd)?;
+    proof.staged.record_contents(&file)?;
+    journal.proof = Some(proof.clone());
+    save_staging(state_dir, stack, Some(journal))?;
     checkpoint("staged contents synced")?;
 
     Ok(StagedHandle {
@@ -395,6 +427,7 @@ fn stage_owned_handle_with_hooks(
             dir_name,
         },
         path: dir_path.join(STAGED_ENTRY_FILE_NAME),
+        proof,
     })
 }
 
@@ -466,11 +499,22 @@ fn set_staging_phase(
     stack: &mut StackState,
     phase: OwnedFilesPhase,
 ) -> Result<()> {
+    let mut journal = stack
+        .staging
+        .clone()
+        .ok_or_else(|| Error::backend_message("live staging journal is missing"))?;
+    journal.phase = phase;
+    save_staging(state_dir, stack, Some(journal))
+}
+
+#[cfg(unix)]
+fn save_staging(
+    state_dir: &Path,
+    stack: &mut StackState,
+    journal: Option<StagingJournal>,
+) -> Result<()> {
     let mut next = stack.clone();
-    next.staging
-        .as_mut()
-        .ok_or_else(|| Error::backend_message("live staging journal is missing"))?
-        .phase = phase;
+    next.staging = journal;
     next.save(state_dir)?;
     stack.staging = next.staging;
     Ok(())

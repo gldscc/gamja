@@ -1,6 +1,6 @@
 use super::*;
 use crate::up::spec::StackProfile;
-use std::cell::RefCell;
+use std::{cell::RefCell, fs::FileTimes, os::unix::fs::MetadataExt};
 use tempfile::TempDir;
 
 const TRIPLET: [&str; 3] = [
@@ -105,6 +105,40 @@ impl Fixture {
         };
         inject(Some(index), || self.replace_leaf(rel));
         self.reload()
+    }
+
+    fn edit_journal(&mut self, edit: impl FnOnce(&mut serde_json::Value)) -> Result<()> {
+        let state = self.dir.path().join(STATE_FILE_NAME);
+        let raw = model::fs::read_bounded(&state, MAX_CONFIG_BYTES)?;
+        let mut value: serde_json::Value = serde_json::from_slice(&raw).map_err(Error::backend)?;
+        edit(&mut value["staging"]);
+        model::fs::atomic_write(
+            &state,
+            &serde_json::to_vec(&value).map_err(Error::backend)?,
+            Some(ENV_FILE_MODE),
+        )?;
+        self.reload()
+    }
+
+    fn recover_or_purge(&mut self, purge: bool) -> Result<Option<StagingOwnershipLost>> {
+        let dir = self.dir.path();
+        if purge {
+            let (_, warning) = purge_state_dir_reporting_staging(dir, &self.stack)?;
+            assert!(StackState::load(dir)?.is_none());
+            Ok(warning)
+        } else {
+            let warning = discard_staged_file_reporting(dir, &mut self.stack)?;
+            self.reload()?;
+            assert!(self.stack.staging.is_none());
+            Ok(warning)
+        }
+    }
+
+    fn staged_dir(&self) -> PathBuf {
+        let Some(journal) = &self.stack.staging else {
+            panic!("missing staging journal");
+        };
+        self.dir.path().join(&journal.dir)
     }
 
     fn reload(&mut self) -> Result<()> {
@@ -283,8 +317,198 @@ fn purge_intent_preserves_a_replacement() {
     let path = fixture.dir.path().join(TRIPLET[0]);
     model::fs::atomic_write(&path, b"unrelated", None).unwrap();
     let saved = StackState::load(fixture.dir.path()).unwrap().unwrap();
-    assert!(purge_state_dir_reporting_staging(fixture.dir.path(), &saved).is_err());
+    purge_state_dir_reporting_staging(fixture.dir.path(), &saved).unwrap();
     assert_eq!(model::fs::read_bounded(&path, 32).unwrap(), b"unrelated");
+    assert!(StackState::load(fixture.dir.path()).unwrap().is_none());
+}
+
+#[test]
+fn staging_intent_precedes_creation_and_never_claims_an_unstamped_entry() {
+    for purge in [false, true] {
+        let mut fixture = Fixture::new().unwrap();
+        fixture.crash_at("staging intent", TRIPLET[2]).unwrap();
+        let dir = fixture.staged_dir();
+        assert!(!dir.exists());
+        fixture
+            .edit_journal(|journal| {
+                for name in ["directory", "marker", "staged"] {
+                    assert_eq!(journal["proof"][name]["nonce"].as_str().unwrap().len(), 32);
+                    assert!(journal["proof"][name].get("identity").is_none());
+                }
+            })
+            .unwrap();
+        fs::create_dir(&dir).unwrap();
+        let loss = fixture.recover_or_purge(purge).unwrap().unwrap();
+        assert_eq!(loss.reason, StagingOwnershipLossReason::DirectoryReplaced);
+        assert!(dir.exists());
+
+        let mut fixture = Fixture::new().unwrap();
+        fixture
+            .crash_at("staging marker tagged", TRIPLET[2])
+            .unwrap();
+        let file = fixture.staged_dir().join("staged");
+        assert!(!file.exists());
+        model::fs::atomic_write(&file, b"untagged", None).unwrap();
+        let loss = fixture.recover_or_purge(purge).unwrap().unwrap();
+        assert_eq!(
+            loss.reason,
+            StagingOwnershipLossReason::StagedEntryMissingOrReplaced
+        );
+        assert_eq!(model::fs::read_bounded(&file, 32).unwrap(), b"untagged");
+    }
+}
+
+fn same_metadata_replacement(path: &Path, bytes: &[u8]) -> Result<serde_json::Value> {
+    let original = fs::metadata(path)?;
+    let modified = original.modified()?;
+    assert_eq!(original.len(), bytes.len() as u64);
+    fs::remove_file(path)?;
+    model::fs::atomic_write(path, bytes, None)?;
+    fs::File::open(path)?.set_times(FileTimes::new().set_modified(modified))?;
+    let foreign = fs::metadata(path)?;
+    assert_eq!(foreign.modified()?, modified);
+    // Substitute the new inode numbers in the fixture so only the inode-bound nonce can differ.
+    Ok(serde_json::json!({ "dev": foreign.dev(), "ino": foreign.ino() }))
+}
+
+#[test]
+fn retry_and_purge_preserve_a_recycled_staged_inode_in_the_original_directory() {
+    for purge in [false, true] {
+        let mut fixture = Fixture::new().unwrap();
+        fixture
+            .crash_at("staged contents synced", TRIPLET[2])
+            .unwrap();
+        let file = fixture.staged_dir().join("staged");
+        let foreign = b"foreign";
+        let recycled = same_metadata_replacement(&file, foreign).unwrap();
+        fixture
+            .edit_journal(|journal| journal["proof"]["staged"]["identity"] = recycled)
+            .unwrap();
+        let loss = fixture.recover_or_purge(purge).unwrap().unwrap();
+        assert_eq!(
+            loss.reason,
+            StagingOwnershipLossReason::StagedEntryMissingOrReplaced
+        );
+        assert_eq!(model::fs::read_bounded(&file, 32).unwrap(), foreign);
+    }
+}
+
+#[test]
+fn retry_and_purge_remove_a_matching_staged_entry() {
+    for purge in [false, true] {
+        let mut fixture = Fixture::new().unwrap();
+        fixture
+            .crash_at("staged contents synced", TRIPLET[2])
+            .unwrap();
+        let dir = fixture.staged_dir();
+        assert!(dir.join("staged").exists());
+        assert_eq!(fixture.recover_or_purge(purge).unwrap(), None);
+        assert!(!dir.exists());
+    }
+}
+
+#[test]
+fn retry_and_purge_keep_a_recycled_published_inode() {
+    for purge in [false, true] {
+        let mut fixture = published_with_journal().unwrap();
+        let file = fixture.dir.path().join(TRIPLET[0]);
+        let foreign = b"foreign";
+        let recycled = same_metadata_replacement(&file, foreign).unwrap();
+        fixture
+            .edit_journal(|journal| journal["proof"]["staged"]["identity"] = recycled)
+            .unwrap();
+        let loss = fixture.recover_or_purge(purge).unwrap().unwrap();
+        assert_eq!(
+            loss.reason,
+            StagingOwnershipLossReason::PublishedEntryReplaced
+        );
+        assert_eq!(model::fs::read_bounded(&file, 32).unwrap(), foreign);
+        if !purge {
+            let saved = StackState::load(fixture.dir.path()).unwrap().unwrap();
+            assert!(!saved.owned_files.contains(TRIPLET[0]));
+        }
+    }
+}
+
+#[test]
+fn purge_replay_requires_the_published_stage_proof() {
+    let complete = published_with_journal().unwrap();
+    let trace = inject(None, || complete.purge());
+    let index = trace
+        .iter()
+        .position(|step| *step == "purge plan saved")
+        .unwrap();
+    let mut fixture = published_with_journal().unwrap();
+    inject(Some(index), || fixture.purge());
+    let file = fixture.dir.path().join(TRIPLET[0]);
+    let foreign = b"foreign";
+    let recycled = same_metadata_replacement(&file, foreign).unwrap();
+    fixture
+        .edit_journal(|journal| {
+            let entry = &mut journal["phase"]["purging"]["files"][0];
+            assert_eq!(entry["path"], TRIPLET[0]);
+            entry["proof"]["staged"]["identity"] = recycled;
+        })
+        .unwrap();
+    fixture.recover_or_purge(true).unwrap();
+    assert_eq!(model::fs::read_bounded(&file, 32).unwrap(), foreign);
+}
+
+#[test]
+fn legacy_staging_journal_never_authorizes_removal() {
+    for purge in [false, true] {
+        let mut fixture = Fixture::new().unwrap();
+        fixture
+            .crash_at("staged contents synced", TRIPLET[2])
+            .unwrap();
+        let dir = fixture.staged_dir();
+        let marker = dir.join(".gamja-staging-marker");
+        let staged = dir.join("staged");
+        fixture
+            .edit_journal(|journal| {
+                let proof = journal.as_object_mut().unwrap().remove("proof").unwrap();
+                journal["entries"] = serde_json::json!({
+                    "directory": proof["directory"]["identity"],
+                    "marker": proof["marker"]["identity"],
+                    "staged": proof["staged"]["identity"],
+                });
+            })
+            .unwrap();
+        let loss = fixture.recover_or_purge(purge).unwrap().unwrap();
+        assert_eq!(loss.reason, StagingOwnershipLossReason::MissingEntryProof);
+        let warning = loss.to_string();
+        assert!(warning.contains(dir.file_name().unwrap().to_str().unwrap()));
+        assert!(warning.contains("staged"));
+        assert!(warning.contains(".gamja-staging-marker"));
+        assert!(marker.exists());
+        assert_eq!(model::fs::read_bounded(&staged, 32).unwrap(), b"new key");
+    }
+}
+
+#[test]
+fn legacy_purge_plan_leaves_inventory_entries_in_place() {
+    let complete = published_with_journal().unwrap();
+    let trace = inject(None, || complete.purge());
+    let index = trace
+        .iter()
+        .position(|step| *step == "purge plan saved")
+        .unwrap();
+    let mut fixture = published_with_journal().unwrap();
+    inject(Some(index), || fixture.purge());
+    fixture
+        .edit_journal(|journal| {
+            let plan = &mut journal["phase"]["purging"];
+            for list in ["files", "directories"] {
+                for entry in plan[list].as_array_mut().unwrap() {
+                    entry.as_object_mut().unwrap().remove("proof");
+                }
+            }
+        })
+        .unwrap();
+    fixture.recover_or_purge(true).unwrap();
+    for rel in TRIPLET {
+        assert!(fixture.dir.path().join(rel).is_file());
+    }
 }
 
 #[test]

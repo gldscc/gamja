@@ -10,7 +10,7 @@ use super::{
     OWNER_OVERRIDE_FILE_NAME, STATE_FILE_NAME, StagingJournal, checkpoint,
     file_matches_sha256_no_follow, normal_segments, remove_staged_dir_with_hook,
     require_safe_publication_cleanup,
-    staging::{FileIdentity, OwnedFilesPhase, StagingCleanup, open_dir_chain, sync_fd},
+    staging::{EntryMatch, OwnedFilesPhase, StagingCleanup, open_dir_chain, sync_fd},
 };
 #[cfg(unix)]
 use model::Error;
@@ -32,8 +32,18 @@ pub(super) struct PurgePlan {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct PurgeEntry {
     path: String,
-    identity: super::staging::FileIdentity,
-    modified_at: Option<(i128, i128)>,
+    #[serde(default)]
+    proof: Option<PurgeProof>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PurgeProof {
+    Staged(super::staging::EntryProof),
+    Inventory {
+        identity: super::staging::FileIdentity,
+        modified_at: Option<(i128, i128)>,
+    },
 }
 
 /// Remove bootstrap-owned files without following symlinks or deleting unrelated files.
@@ -141,10 +151,24 @@ impl PurgePlan {
             };
             match statat(&fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) if FileType::from_raw_mode(stat.st_mode).is_file() => {
+                    let proof = stack
+                        .staging
+                        .as_ref()
+                        .and_then(|journal| journal.published_proof(rel))
+                        .cloned()
+                        .map_or_else(
+                            || PurgeProof::Inventory {
+                                identity: stat.into(),
+                                modified_at: Some((
+                                    stat.st_mtime.into(),
+                                    stat.st_mtime_nsec.into(),
+                                )),
+                            },
+                            PurgeProof::Staged,
+                        );
                     files.push(PurgeEntry {
                         path: rel.to_owned(),
-                        identity: stat.into(),
-                        modified_at: Some((stat.st_mtime.into(), stat.st_mtime_nsec.into())),
+                        proof: Some(proof),
                     });
                     record_ancestors(state_dir, &parent, &mut parents);
                 }
@@ -166,8 +190,10 @@ impl PurgePlan {
                 Ok(stat) if FileType::from_raw_mode(stat.st_mode).is_dir() => {
                     directories.push(PurgeEntry {
                         path: rel.to_owned(),
-                        identity: stat.into(),
-                        modified_at: None,
+                        proof: Some(PurgeProof::Inventory {
+                            identity: stat.into(),
+                            modified_at: None,
+                        }),
                     });
                 }
                 Ok(_) | Err(Errno::NOENT) => {}
@@ -183,17 +209,46 @@ impl PurgePlan {
 #[cfg(unix)]
 impl PurgeEntry {
     fn remove(&self, state_dir: &Path, flags: AtFlags, kind: FileType) -> Result<bool> {
+        let Some(proof) = &self.proof else {
+            eprintln!(
+                "gamja: warning: leaving purge entry `{}` without ownership proof",
+                self.path
+            );
+            return Ok(false);
+        };
         let Some((parent, _, name)) = open_parent(state_dir, &self.path)? else {
             return Ok(false);
         };
-        let removed = match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat)
-                if FileIdentity::from(stat) == self.identity
-                    && FileType::from_raw_mode(stat.st_mode) == kind
-                    && self.modified_at.is_none_or(|timestamp| {
-                        timestamp == (stat.st_mtime.into(), stat.st_mtime_nsec.into())
-                    }) =>
-            {
+        let status = match proof {
+            PurgeProof::Staged(staged) => staged.matches_file_at(&parent, name)?,
+            PurgeProof::Inventory {
+                identity,
+                modified_at,
+            } => match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat)
+                    if *identity == stat.into()
+                        && FileType::from_raw_mode(stat.st_mode) == kind
+                        && modified_at.is_none_or(|timestamp| {
+                            timestamp == (stat.st_mtime.into(), stat.st_mtime_nsec.into())
+                        }) =>
+                {
+                    EntryMatch::Owned
+                }
+                Ok(_) => return Err(purge_conflict(&state_dir.join(&self.path))),
+                Err(Errno::NOENT) => EntryMatch::Missing,
+                Err(err) => return Err(std::io::Error::from(err).into()),
+            },
+        };
+        let removed = match status {
+            EntryMatch::Foreign => {
+                eprintln!(
+                    "gamja: warning: leaving foreign staged purge entry `{}`",
+                    self.path
+                );
+                false
+            }
+            EntryMatch::Missing => false,
+            EntryMatch::Owned => {
                 checkpoint("before purge entry removal")?;
                 match unlinkat(&parent, name, flags) {
                     Ok(()) => true,
@@ -202,9 +257,6 @@ impl PurgeEntry {
                     Err(err) => return Err(std::io::Error::from(err).into()),
                 }
             }
-            Ok(_) => return Err(purge_conflict(&state_dir.join(&self.path))),
-            Err(Errno::NOENT) => false,
-            Err(err) => return Err(std::io::Error::from(err).into()),
         };
         checkpoint(if kind.is_dir() {
             "purge directory removed"
