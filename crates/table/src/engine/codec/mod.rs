@@ -1,6 +1,8 @@
 //! Compact deterministic binary encodings for table rows, LSI entries, and `SlabPort` extents.
 
 mod meta;
+#[cfg(test)]
+mod row_frame_tests;
 pub mod tx_cdc;
 
 use crate::engine::write_tx::TableWriteTx;
@@ -8,8 +10,9 @@ use bytes::Bytes;
 use contracts::{
     slab::{Codec, ExtentPtr, MAX_CHUNK_BYTES, PTR_DELTA_BYTES, PTR_INLINE_BYTES, SlabPort},
     table::{
-        AttributeValue, Item, MAX_ITEM_BYTES, decode_attribute_value_with_limit,
-        encode_item_into_with_limit,
+        AttributeValue, Item, MAX_ITEM_BYTES,
+        codec::{decode_attribute_chunks_with_limit, frame_cap_for_item_limit},
+        decode_attribute_value_with_limit, encode_item_into_with_limit,
     },
 };
 pub use meta::{
@@ -119,7 +122,11 @@ pub fn decode_item_bytes(bytes: &[u8]) -> Result<Item> {
 
 /// Decodes a `GJTB01`-encoded `Item` enforcing `max_item_bytes`.
 pub fn decode_item_bytes_with_limit(bytes: &[u8], max_item_bytes: usize) -> Result<Item> {
-    match decode_attribute_value_with_limit(bytes, max_item_bytes)? {
+    as_item(decode_attribute_value_with_limit(bytes, max_item_bytes)?)
+}
+
+fn as_item(value: AttributeValue) -> Result<Item> {
+    match value {
         AttributeValue::M(map) => Ok(map),
         _ => Err(Error::corruption(
             "expected map attribute for encoded table item",
@@ -211,23 +218,67 @@ fn release_tagged_slab_tx(tx: &mut TableWriteTx, tag: u8, rest: &[u8]) -> Result
     Ok(())
 }
 
+fn checked_total(mut lengths: impl Iterator<Item = usize>) -> Result<usize> {
+    lengths
+        .try_fold(0usize, usize::checked_add)
+        .ok_or_else(|| Error::corruption("slab payload size overflow"))
+}
+
+fn declared_bytes(ptrs: &[ExtentPtr]) -> Result<usize> {
+    checked_total(ptrs.iter().map(|ptr| ptr.raw_len as usize))
+}
+
+fn check_frame_size(size: usize, cap: usize) -> Result<()> {
+    if size > cap {
+        return Err(Error::corruption("invalid table wire frame size"));
+    }
+    Ok(())
+}
+
+fn verified_chunk(ptr: &ExtentPtr, chunk: Bytes) -> Result<Bytes> {
+    if chunk.len() != ptr.raw_len as usize {
+        return Err(Error::corruption("slab chunk length mismatch"));
+    }
+    Ok(chunk)
+}
+
+fn read_single(slab: &dyn SlabPort, ptr: &ExtentPtr) -> Result<Bytes> {
+    verified_chunk(ptr, slab.get(ptr)?)
+}
+
+// At most 4 MiB of full-size writer chunks per batch.
+const READ_BATCH_PTRS: usize = 16;
+
+fn read_chunks(
+    slab: &dyn SlabPort,
+    ptrs: &[ExtentPtr],
+    mut consume: impl FnMut(Bytes),
+) -> Result<()> {
+    for batch in ptrs.chunks(READ_BATCH_PTRS) {
+        let chunks = slab.get_batch(batch)?;
+        if chunks.len() != batch.len() {
+            return Err(Error::corruption("slab chunk count mismatch"));
+        }
+        for (ptr, chunk) in batch.iter().zip(chunks) {
+            consume(verified_chunk(ptr, chunk)?);
+        }
+    }
+    Ok(())
+}
+
 fn decode_slab_payload(slab: &dyn SlabPort, tag: u8, rest: &[u8]) -> Result<RawOrSlab<'static>> {
     match tag {
-        ROW_TAG_SLAB => {
-            let ptr = ExtentPtr::decode(rest)?;
-            Ok(RawOrSlab::Slab(slab.get(&ptr)?))
-        }
+        ROW_TAG_SLAB => Ok(RawOrSlab::Slab(read_single(
+            slab,
+            &ExtentPtr::decode(rest)?,
+        )?)),
         ROW_TAG_SLAB_MULTI => {
             let ptrs = decode_slab_multi_ptrs(rest)?;
-            let chunks = slab.get_batch(&ptrs)?;
-            let total_len: usize = ptrs
-                .iter()
-                .try_fold(0usize, |acc, p| acc.checked_add(p.raw_len as usize))
-                .ok_or_else(|| Error::corruption("ROW_TAG_SLAB_MULTI size overflow"))?;
-            let mut out = Vec::with_capacity(total_len);
-            for chunk in chunks {
-                out.extend_from_slice(&chunk);
-            }
+            let total = declared_bytes(&ptrs)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(total)
+                .map_err(|_| Error::corruption("slab payload too large"))?;
+            read_chunks(slab, &ptrs, |chunk| out.extend_from_slice(&chunk))?;
             Ok(RawOrSlab::Owned(out))
         }
         _ => Err(Error::corruption("unknown slab payload tag")),
@@ -372,10 +423,23 @@ fn decode_row_with(raw: &[u8], slab: &dyn SlabPort, max_item_bytes: usize) -> Re
     let (&tag, body) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty stored row value"))?;
-    decode_item_bytes_with_limit(
-        &decode_tagged_payload(slab, row_payload_tag(tag), body)?,
-        max_item_bytes,
-    )
+    let cap = frame_cap_for_item_limit(max_item_bytes);
+    match row_payload_tag(tag) {
+        ROW_TAG_INLINE => decode_item_bytes_with_limit(body, max_item_bytes),
+        ROW_TAG_SLAB => {
+            let ptr = ExtentPtr::decode(body)?;
+            check_frame_size(ptr.raw_len as usize, cap)?;
+            decode_item_bytes_with_limit(&read_single(slab, &ptr)?, max_item_bytes)
+        }
+        ROW_TAG_SLAB_MULTI => {
+            let ptrs = decode_slab_multi_ptrs(body)?;
+            check_frame_size(declared_bytes(&ptrs)?, cap)?;
+            let mut chunks = Vec::with_capacity(ptrs.len());
+            read_chunks(slab, &ptrs, |chunk| chunks.push(chunk))?;
+            as_item(decode_attribute_chunks_with_limit(&chunks, max_item_bytes)?)
+        }
+        _ => Err(Error::corruption("unknown stored row tag")),
+    }
 }
 
 /// Decodes a strict tagged envelope, borrowing the inline body and rejecting empty/unknown tags.
@@ -410,7 +474,7 @@ pub(crate) fn decode_tagged_payload_prefix<'a>(
     if let Some((&ROW_TAG_SLAB_MULTI, rest)) = raw.split_first() {
         let (count, rest) = slab_multi_header(rest)?;
         let (first, _) = take_slab_multi_ptr(rest)?;
-        return Ok((RawOrSlab::Slab(slab.get(&first)?), count == 1));
+        return Ok((RawOrSlab::Slab(read_single(slab, &first)?), count == 1));
     }
     Ok((decode_tagged_or_slab(slab, raw)?, true))
 }
@@ -423,10 +487,7 @@ pub fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
     match row_payload_tag(tag) {
         ROW_TAG_INLINE => Ok(rest.len()),
         ROW_TAG_SLAB => Ok(ExtentPtr::decode(rest)?.raw_len as usize),
-        ROW_TAG_SLAB_MULTI => decode_slab_multi_ptrs(rest)?
-            .iter()
-            .try_fold(0usize, |acc, p| acc.checked_add(p.raw_len as usize))
-            .ok_or_else(|| Error::corruption("ROW_TAG_SLAB_MULTI logical size overflow")),
+        ROW_TAG_SLAB_MULTI => declared_bytes(&decode_slab_multi_ptrs(rest)?),
         _ => Err(Error::corruption("unknown stored row tag")),
     }
 }
