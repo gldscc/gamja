@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
-    engine::codec::{
-        TableCounters, decode_slab_row_ptrs, snapshot_row_is_visible, stored_row_logical_bytes,
+    engine::{
+        codec::{
+            TableCounters, decode_slab_row_ptrs, snapshot_row_is_visible, stored_row_logical_bytes,
+        },
+        store_io,
     },
     test_support::{
         branch_ctx, create_branch_meta, get, hybrid_req, hybrid_schema, make_hybrid_item, put,
@@ -168,6 +171,15 @@ fn marked_rows_are_absent_to_write_conditions_and_updates() -> Result<()> {
         counters.total_bytes,
         row_bytes(&first)? + row_bytes(&second)?
     );
+    // Retained CDC records carry the same payload, so the slab may delta-encode them against the
+    // row extent and hold their own reference to it. Drop those before checking the row's release.
+    let mut cdc_extents = Vec::new();
+    store_io::scan_snapshot_prefix(&snap, &keys::cdc_prefix(TABLE)?, None, true, |_, raw| {
+        cdc_extents.extend(decode_slab_row_ptrs(raw)?);
+        Ok(true)
+    })?;
+    assert!(!cdc_extents.is_empty());
+    slab.cas_index().release_batch(&cdc_extents)?;
     for extent in &old_extents {
         assert!(
             slab.cas_index()
