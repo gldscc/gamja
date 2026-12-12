@@ -100,9 +100,7 @@ impl SecretsManager {
             "CreateSecret" => self.create_secret(body, caller, &branch),
             "PutSecretValue" => {
                 let id = req_str(body, "SecretId")?;
-                let meta = self
-                    .load_for_write(caller.principal.namespace(), &branch, secret_name(id)?)?
-                    .ok_or(Error::NotFound)?;
+                let meta = self.resolve_for_write(caller.principal.namespace(), &branch, id)?;
                 self.put_secret_value(body, caller, meta).map(|v| v.aws)
             }
             "GetSecretValue" => self
@@ -135,13 +133,9 @@ impl SecretsManager {
         }
         self.authz
             .authorize_caller(caller, sm_act::PUT_SECRET_VALUE, &meta.arn, &meta.tags)?;
-        let (plaintext, is_binary) = extract_secret_bytes(body)?;
-        let requested_id = body.get("ClientRequestToken").and_then(Value::as_str);
         let stages = parse_string_list(body.get("VersionStages"))
             .unwrap_or_else(|| vec!["AWSCURRENT".to_owned()]);
-        let ver =
-            self.prepare_secret_version(&mut meta, &plaintext, is_binary, requested_id, &stages)?;
-        self.commit_secret(&meta, Some(&ver), Some(previous))?;
+        let ver = self.commit_value(&mut meta, body, previous, &stages)?;
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
@@ -154,7 +148,7 @@ impl SecretsManager {
                 "ARN": meta.arn,
                 "Name": meta.name,
                 "VersionId": ver.version_id,
-                "VersionStages": stages,
+                "VersionStages": stages_for_version(&meta.version_stages, &ver.version_id),
             }),
             version_num: ver.version_num,
         })
@@ -219,13 +213,8 @@ impl SecretsManager {
 
     fn update_secret(&self, body: &Value, caller: &VerifiedCaller, branch: &str) -> Result<Value> {
         let secret_id = req_str(body, "SecretId")?;
-        let (mut meta, previous) = self
-            .load_for_write(
-                caller.principal.namespace(),
-                branch,
-                secret_name(secret_id)?,
-            )?
-            .ok_or(Error::NotFound)?;
+        let (mut meta, previous) =
+            self.resolve_for_write(caller.principal.namespace(), branch, secret_id)?;
         self.authz
             .authorize_caller(caller, sm_act::UPDATE_SECRET, &meta.arn, &meta.tags)?;
         if let Some(desc) = body.get("Description").and_then(Value::as_str) {
@@ -234,9 +223,13 @@ impl SecretsManager {
         if let Some(kid) = body.get("KmsKeyId").and_then(Value::as_str) {
             meta.kms_key_id = Some(kid.to_owned());
         }
-        let version = self.prepare_initial_value(&mut meta, body)?;
-        meta.last_changed_ms = now_ms();
-        self.commit_secret(&meta, version.as_ref(), Some(previous))?;
+        let version = if body.get("SecretString").is_some() || body.get("SecretBinary").is_some() {
+            Some(self.commit_value(&mut meta, body, previous, &["AWSCURRENT".to_owned()])?)
+        } else {
+            meta.last_changed_ms = now_ms();
+            self.commit_secret(&meta, None, Some(previous))?;
+            None
+        };
         let ver_id = version.map(|v| v.version_id);
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
@@ -255,7 +248,8 @@ impl SecretsManager {
         branch: &str,
     ) -> Result<Value> {
         let secret_id = req_str(body, "SecretId")?;
-        let mut meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
+        let (mut meta, previous) =
+            self.resolve_for_write(caller.principal.namespace(), branch, secret_id)?;
         self.authz
             .authorize_caller(caller, sm_act::DELETE_SECRET, &meta.arn, &meta.tags)?;
         let force = body
@@ -295,7 +289,7 @@ impl SecretsManager {
         let sched = now.saturating_add(days.saturating_mul(MS_PER_DAY));
         meta.deleted_at_ms = Some(now);
         meta.scheduled_deletion_ms = Some(sched);
-        self.save_meta(&meta)?;
+        self.commit_secret(&meta, None, Some(previous))?;
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
@@ -312,13 +306,14 @@ impl SecretsManager {
 
     fn restore_secret(&self, body: &Value, caller: &VerifiedCaller, branch: &str) -> Result<Value> {
         let secret_id = req_str(body, "SecretId")?;
-        let mut meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
+        let (mut meta, previous) =
+            self.resolve_for_write(caller.principal.namespace(), branch, secret_id)?;
         self.authz
             .authorize_caller(caller, sm_act::RESTORE_SECRET, &meta.arn, &meta.tags)?;
         meta.deleted_at_ms = None;
         meta.scheduled_deletion_ms = None;
         meta.last_changed_ms = now_ms();
-        self.save_meta(&meta)?;
+        self.commit_secret(&meta, None, Some(previous))?;
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
@@ -423,14 +418,6 @@ impl SecretsManager {
         let pk = secret_pk(tenant, branch, name);
         self.store
             .get_json(self.store.ids.vault_secrets, &pk, SK_META)
-    }
-
-    pub(crate) fn save_meta(&self, meta: &SecretMeta) -> Result<()> {
-        let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
-        self.store
-            .put_json(self.store.ids.vault_secrets, &pk, SK_META, meta, |item| {
-                add_meta_index(meta, item)
-            })
     }
 
     fn secret_arn(&self, account_id: &str, name: &str) -> String {

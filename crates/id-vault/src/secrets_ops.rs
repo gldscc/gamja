@@ -209,7 +209,8 @@ impl SecretsManager {
     ) -> Result<Value> {
         let secret_id = req_str(body, "SecretId")?;
         let stage = req_str(body, "VersionStage")?;
-        let mut meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
+        let (mut meta, previous) =
+            self.resolve_for_write(caller.principal.namespace(), branch, secret_id)?;
         self.authz.authorize_caller(
             caller,
             sm_act::UPDATE_SECRET_VERSION_STAGE,
@@ -224,7 +225,7 @@ impl SecretsManager {
             meta.version_stages.remove(stage);
         }
         meta.last_changed_ms = now_ms();
-        self.save_meta(&meta)?;
+        self.commit_secret(&meta, None, Some(previous))?;
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
@@ -242,7 +243,8 @@ impl SecretsManager {
         branch: &str,
     ) -> Result<Value> {
         let secret_id = req_str(body, "SecretId")?;
-        let mut meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
+        let (mut meta, previous) =
+            self.resolve_for_write(caller.principal.namespace(), branch, secret_id)?;
         let new_tags = parse_tags_array(body.get("Tags"))?;
         self.authz
             .authorize_caller(caller, sm_act::TAG_RESOURCE, &meta.arn, &new_tags)?;
@@ -252,7 +254,7 @@ impl SecretsManager {
         if meta.tags.len() > MAX_PRINCIPAL_TAGS {
             return Err(Error::InvalidArgument("too many secret tags".into()));
         }
-        self.save_meta(&meta)?;
+        self.commit_secret(&meta, None, Some(previous))?;
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
@@ -270,13 +272,14 @@ impl SecretsManager {
         branch: &str,
     ) -> Result<Value> {
         let secret_id = req_str(body, "SecretId")?;
-        let mut meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
+        let (mut meta, previous) =
+            self.resolve_for_write(caller.principal.namespace(), branch, secret_id)?;
         self.authz
             .authorize_caller(caller, sm_act::UNTAG_RESOURCE, &meta.arn, &meta.tags)?;
         for key in parse_string_list(body.get("TagKeys")).unwrap_or_default() {
             meta.tags.remove(&key);
         }
-        self.save_meta(&meta)?;
+        self.commit_secret(&meta, None, Some(previous))?;
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
