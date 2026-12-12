@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Single-source-of-truth helpers for the 12-job Gamja CI pipeline (#884, #934).
+"""Single-source-of-truth helpers for the six-job Gamja CI pipeline (#884, #934).
 
 Subcommands:
-  check-workflow   Verify crate-group coverage, the LPT plan (spread, partitions) and the ci.yml
-                   job topology (expanded PR job count <= 12, required names, one per-shard test
+  check-workflow   Verify workspace coverage, the LPT plan (spread, partitions) and the ci.yml
+                   job topology (expanded PR job count <= 6, required names, one per-shard test
                    archive per `test (N)` job, no Rust compilation in any `test (N)` job).
-  plan             Print the LPT plan for the five `test (N)` jobs, or one job with --job (from
+  plan             Print the LPT plan for the two `test (N)` jobs, or one job with --job (from
                    the plan the `build` job shipped with --plan-file).
   build-archive    Compile selected test and spawn binaries ONCE (the `build` job), then
                    archive each `test (N)` job's binaries into its own nextest archive from the
@@ -44,92 +44,20 @@ import affected
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 TIMINGS_PATH = REPO_ROOT / "scripts" / "ci" / "timings.json"
 
-# Canonical crate groups: every workspace member belongs to exactly one group. The groups
-# label the LPT units (one unit per package) and are the only hand-kept package list.
-CRATE_GROUPS: dict[str, tuple[str, ...]] = {
-    "core-storage": (
-        "model",
-        "contracts",
-        "branch",
-        "erasure",
-        "volume",
-        "replication",
-        "placement",
-        "pool",
-        "stack",
-    ),
-    "data-engines": (
-        "metadata",
-        "kv",
-        "kvstore",
-        "objects",
-        "filesystem",
-        "table",
-        "vector",
-        "streaming",
-        "hooks",
-    ),
-    "protocols": (
-        "auth",
-        "pki",
-        "transport",
-        "gateway-kit",
-        "s3",
-        "sqs",
-        "rdb",
-        "nfs",
-        "webdav",
-        "registry",
-        "function",
-        "id-vault",
-        "autopilot",
-    ),
-    "core-apps": (
-        "gamja-controller",
-        "gamja-agent",
-        "gamja-autopilot",
-        "gamja-id",
-        "gamja-edge",
-        "gamja-csi",
-        "gamja-operator",
-        "bench",
-    ),
-    "gateway-apps": (
-        "gamja-gw-s3",
-        "gamja-gw-sqs",
-        "gamja-gw-function",
-        "gamja-gw-rdb",
-        "gamja-gw-table",
-        "gamja-gw-kvstore",
-        "gamja-gw-nfs",
-        "gamja-gw-registry",
-        "gamja-gw-webdav",
-    ),
-    "ui-apps": (
-        "dashboard",
-        "gamja-console",
-        "gamja",
-    ),
-}
-
-# Fixed topology of a pull_request run. Every job GitHub reports as a check counts, including
-# matrix expansions and jobs skipped by `if:` (they still appear as skipped checks). The shared
-# `build` job took the sixth test slot (#934), so the cap stays at 12.
-TEST_JOBS = 5
-PR_JOB_CAP = 12
+# Upper bound including skipped checks and the expanded build plan.
+TEST_JOBS = 2
+PR_JOB_CAP = 6
+TEST_MATRIX = "job: ${{ fromJSON(needs.build.outputs.active_jobs) }}"
 MAX_SPREAD = 0.15
 CPU_TARGET_PCT = 85.0
 PR_JOBS: dict[str, str | None] = {
-    "review-signal-reset": "Review signal (reset)",
-    "fmt": "Format (cargo fmt)",
     "web": "Console Web (typecheck, build, test)",
     "lint": "Lint (DAG + clippy)",
     "build": "Build test archive (nextest)",
-    "test": None,  # matrix job: GitHub names the checks `test (1)` .. `test (5)`
+    "test": None,  # matrix job: GitHub names the checks `test (1)` .. `test (2)`
     "test-and-deploy": "Test & Deploy (fast, durability, helm, compose)",
-    "review-signal": "Review signal (ready-for-review)",
 }
-REQUIRED_GATES = ("fmt", "web", "lint", "test-and-deploy")
+REQUIRED_GATES = ("lint", "test-and-deploy")
 
 # Fixed (non-package) units. `deploy`: deploy render, Helm and script smoke. `metrics`: CI
 # metrics hotpath, ci_metrics tests, collect/compare and the sticky comment. Both consume the
@@ -187,11 +115,11 @@ COMPILE_TOKENS = ("cargo build", "cargo test", "cargo nextest archive", "cargo n
 # one pinned toolchain; no job or step may set a fingerprint variable of its own.
 CACHE_WRITE_ENV = "CI_CACHE_WRITE"
 CACHE_WRITE_EXPR = "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
-CACHE_WRITE_GUARD = "env.CI_CACHE_WRITE == 'true'"
+CACHE_WRITE_GUARD = "env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true'"
 COMPILER_CACHE_MARKERS = ("target", "sccache")
 BANNED_CACHE_WRITERS = ("SCCACHE_GHA_ENABLED", "Swatinem/rust-cache")
 COMPILE_JOBS = ("lint", "build")
-# Fingerprint once in fmt from the profile, dependency lock, workspace-hack manifest, pinned
+# Fingerprint once in lint from the profile, dependency lock, workspace-hack manifest, pinned
 # toolchain/linker workflow and Cargo config; the exact revision suffix makes immutable main
 # snapshots refresh on pushes.
 CACHE_FINGERPRINT_EXPR = "${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/workspace-hack/Cargo.toml', '.github/workflows/ci.yml', '.cargo/config*', 'rust-toolchain*') }}"
@@ -385,30 +313,6 @@ def validate_staged_binary_targets(metadata: dict[str, Any]) -> list[str]:
     return errors
 
 
-def validate_crate_groups(
-    actual_packages: set[str],
-    groups: dict[str, tuple[str, ...]] = CRATE_GROUPS,
-) -> list[str]:
-    errors: list[str] = []
-    seen: dict[str, str] = {}
-    for group_name, pkgs in groups.items():
-        if not pkgs:
-            errors.append(f"crate group `{group_name}` is empty")
-        for pkg in pkgs:
-            if pkg in seen:
-                errors.append(
-                    f"package `{pkg}` duplicated in crate groups `{seen[pkg]}` and `{group_name}`"
-                )
-            seen[pkg] = group_name
-    missing = sorted(actual_packages - set(seen))
-    extra = sorted(set(seen) - actual_packages)
-    if missing:
-        errors.append(f"workspace members missing from CRATE_GROUPS: {', '.join(missing)}")
-    if extra:
-        errors.append(f"unknown packages in CRATE_GROUPS not in workspace: {', '.join(extra)}")
-    return errors
-
-
 # --------------------------------------------------------------------------- LPT plan
 
 
@@ -416,10 +320,20 @@ def load_timings(path: pathlib.Path = TIMINGS_PATH) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def seed_packages(timings: dict[str, Any], packages: set[str]) -> list[str]:
+    """Unmeasured Cargo members still run before the first timing refresh."""
+    added = sorted(packages - timings["units"].keys())
+    for pkg in added:
+        timings["units"][pkg] = {"fast": 0.0, "durability": 0.0}
+    return added
+
+
 def scoped_timings(timings: dict[str, Any], scope: dict[str, Any]) -> dict[str, Any]:
     """Select only the units in the affected.py job output; never rederive scope."""
     packages = scope["test_packages"]
     fixed = scope["fixed_units"]
+    timings = {**timings, "units": timings["units"].copy()}
+    seed_packages(timings, set(packages))
     return {
         **timings,
         "units": {p: timings["units"][p] for p in packages},
@@ -548,7 +462,7 @@ def _spread(loads: list[float]) -> float:
     return (max(loads) - min(loads)) / max(loads) if loads and max(loads) > 0 else 0.0
 
 
-def plan_test_jobs(timings: dict[str, Any], jobs: int = TEST_JOBS) -> dict[str, Any]:
+def plan_test_jobs(timings: dict[str, Any]) -> dict[str, Any]:
     """Pack units into `jobs` by longest-processing-time, then refine with single moves/swaps.
 
     Loads are whole job walls (`job_load`): a unit weighs its execution plus the archive bytes
@@ -557,6 +471,7 @@ def plan_test_jobs(timings: dict[str, Any], jobs: int = TEST_JOBS) -> dict[str, 
     a deterministic local search then moves or swaps single units out of the heaviest / into the
     lightest job while the max-min spread shrinks.
     """
+    jobs = TEST_JOBS
     units = plan_units(timings)
     assignments: list[list[str]] = [[] for _ in range(jobs)]
     for unit in sorted(units, key=lambda u: (-unit_weight(u, timings), u)):
@@ -828,7 +743,7 @@ def archive_partition_errors(
 
 def validate_archive_config(nextest_toml_text: str) -> list[str]:
     """`archive.include` is per shard (ARCHIVE_INCLUDES via ARCHIVE_TOOL): a repo-level one would
-    override every shard's tool config and ship the MSA binaries in all five archives."""
+    override every shard's tool config and ship the MSA binaries in both archives."""
     if re.search(r"^\s*archive\.include\s*=|^\s*\[profile\.[^\]]+\.archive\]", nextest_toml_text, re.MULTILINE):
         return [
             ".config/nextest.toml must not set `archive.include`: shard archives carry their own "
@@ -883,7 +798,7 @@ def expanded_job_counts(ci_yml_text: str) -> dict[str, int]:
         n = 1
         matrix = re.search(r"^      matrix:\s*\n((?:        .*\n?)+)", block + "\n", re.MULTILINE)
         if matrix:
-            n = 1
+            n = TEST_JOBS if TEST_MATRIX in matrix.group(1) else 1
             for values in re.findall(r"^        [A-Za-z0-9_-]+:\s*\[([^\]]*)\]\s*$", matrix.group(1), re.MULTILINE):
                 n *= max(1, len([v for v in values.split(",") if v.strip()]))
         if re.search(r"^    uses:\s*", block, re.MULTILINE):
@@ -1083,17 +998,18 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
     blocks = job_blocks(ci_yml_text)
     if re.search(r"\blld\b", ci_yml_text):
         errors.append("ci.yml must use mold, never lld")
-    fmt = blocks.get("fmt", "")
-    if (f"COMPILER_CACHE_FINGERPRINT: {CACHE_FINGERPRINT_EXPR}" not in fmt
-            or "compiler_cache_fingerprint: ${{ steps.scope.outputs.compiler_cache_fingerprint }}" not in fmt
-            or "compiler_cache_fingerprint=%s" not in fmt):
-        errors.append("ci.yml fmt must compute and export the shared compiler cache fingerprint")
+    lint = blocks.get("lint", "")
+    if (f"COMPILER_CACHE_FINGERPRINT: {CACHE_FINGERPRINT_EXPR}" not in lint
+            or "compiler_cache_fingerprint: ${{ steps.scope.outputs.compiler_cache_fingerprint }}" not in lint
+            or "compiler_cache_fingerprint=%s" not in lint):
+        errors.append("ci.yml lint must compute and export the shared compiler cache fingerprint")
     for job_id in COMPILE_JOBS:
         block = blocks.get(job_id, "")
         steps = [step for _, step in workflow_steps(block)]
+        source = "steps.scope" if job_id == "lint" else "needs.lint"
         keys = [step for step in steps if "id: compiler-cache-key" in step]
         if len(keys) != 1 or not all(token in keys[0] for token in (
-            CACHE_KEY_STEP, "CI_CACHE_FINGERPRINT: ${{ needs.fmt.outputs.compiler_cache_fingerprint }}",
+            CACHE_KEY_STEP, "CI_CACHE_FINGERPRINT: ${{ " + source + ".outputs.compiler_cache_fingerprint }}",
             "CI_CACHE_BASE_SHA: ${{ github.event.pull_request.base.sha }}",
         )):
             errors.append(f"ci.yml compiling job `{job_id}` must derive and log its main compiler cache keys")
@@ -1113,10 +1029,10 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
             errors.append(
                 f"ci.yml compiling job `{job_id}` must install mold from a cached, pinned archive, not apt-get"
             )
-        mold_caches = [step for step in steps if "id: mold-cache" in step and "actions/cache@" in step]
-        active = f"        if: needs.fmt.outputs.{job_id} == 'true'"
+        mold_caches = [step for step in steps if "id: mold-cache" in step and "actions/cache/restore@" in step]
+        active = "        if: steps.scope.outputs.lint == 'true'" if job_id == "lint" else None
         if len(mold_caches) != 1 or not all(
-            line in mold_caches[0].splitlines() for line in (
+            line is None or line in mold_caches[0].splitlines() for line in (
                 active,
                 f"          path: {MOLD_CACHE_PATH}",
                 f"          key: {MOLD_CACHE_KEY}",
@@ -1127,7 +1043,8 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
             )
         installs = [step for step in steps if MOLD_INSTALL_STEP in step]
         if (len(installs) != 1 or len(mold_caches) != 1
-                or active not in installs[0].splitlines()
+                or (active and active not in installs[0].splitlines())
+                or (not active and "if:" in installs[0])
                 or f"        run: {MOLD_INSTALL_STEP}" not in installs[0].splitlines()
                 or "continue-on-error:" in installs[0]
                 or steps.index(installs[0]) != steps.index(mold_caches[0]) + 1
@@ -1164,8 +1081,13 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
 
     if set(blocks) != set(PR_JOBS):
         errors.append(
-            f"ci.yml jobs {sorted(blocks)} != the fixed 12-check topology {sorted(PR_JOBS)}"
+            f"ci.yml jobs {sorted(blocks)} != the fixed six-check topology {sorted(PR_JOBS)}"
         )
+    for job, block in blocks.items():
+        if "    strategy:" in block and (job != "test" or
+                block.partition("    strategy:")[2].partition("    steps:")[0].strip() !=
+                f"fail-fast: false\n      matrix:\n        {TEST_MATRIX}"):
+            errors.append(f"ci.yml unexpected matrix strategy in {job}")
     nested = sorted(j for j, n in counts.items() if n < 0)
     if nested:
         errors.append(f"ci.yml jobs must not call reusable workflows (nested checks): {', '.join(nested)}")
@@ -1178,26 +1100,23 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         if name is not None and not re.search(rf"^    name:\s*{re.escape(name)}\s*$", block, re.MULTILINE):
             errors.append(f"ci.yml job `{job_id}` must keep check name `{name}`")
 
-    # Shared build: scope comes from fmt, compiled once and handed to every test job.
+    # Shared build: scope comes from lint, compiled once and handed to every test job.
     build = blocks.get("build", "")
     if "scripts/ci/pipeline.py build-archive" not in build:
         errors.append("ci.yml `build` must run `scripts/ci/pipeline.py build-archive`")
-    if not re.search(r"^    needs:\s*\[fmt\]\s*$", build, re.MULTILINE):
-        errors.append("ci.yml `build` must need [fmt], the shared scope producer")
+    if not re.search(r"^    needs:\s*\[lint\]\s*$", build, re.MULTILINE):
+        errors.append("ci.yml `build` must need [lint], the shared scope producer")
     for token in COMPILE_TOKENS:
         if token.startswith("cargo ") and token in build:
             errors.append(f"ci.yml `build` must compile only via build-archive (found `{token}`)")
-    if "CI_SCOPE: ${{ needs.fmt.outputs.scope }}" not in build or '--scope "$CI_SCOPE"' not in build:
+    if "CI_SCOPE: ${{ needs.lint.outputs.scope }}" not in build or '--scope "$CI_SCOPE"' not in build:
         errors.append("ci.yml `build` must consume the shared affected scope output")
 
     test = blocks.get("test", "")
     if re.search(r"^    name:", test, re.MULTILINE):
         errors.append(f"ci.yml `test` must stay unnamed so its checks read `test (1)`..`test ({TEST_JOBS})`")
-    matrix_vals = re.search(r"^        job:\s*\[([0-9,\s]+)\]\s*$", test, re.MULTILINE)
-    if not matrix_vals or [int(x) for x in matrix_vals.group(1).split(",") if x.strip()] != list(
-        range(1, TEST_JOBS + 1)
-    ):
-        errors.append(f"ci.yml `test` matrix must be `job: [1..{TEST_JOBS}]`")
+    if f"        {TEST_MATRIX}" not in test.splitlines():
+        errors.append("ci.yml test matrix must run the active build plan")
     if "scripts/ci/pipeline.py run-job" not in test:
         errors.append("ci.yml `test` must run `scripts/ci/pipeline.py run-job`")
     baseline_step = test.find("- id: restore-metrics-baseline")
@@ -1243,44 +1162,40 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         errors.append("ci.yml must not run on schedule (nightly soak lives in nightly.yml)")
 
     agg = blocks.get("test-and-deploy", "")
-    if not re.search(r"^    needs:\s*\[test\]\s*$", agg, re.MULTILINE):
-        errors.append("ci.yml `test-and-deploy` must aggregate exactly `needs: [test]`")
-    if "actions/checkout" in agg:
-        errors.append("ci.yml `test-and-deploy` aggregate must stay zero-checkout")
-
-    signal = blocks.get("review-signal", "")
-    if not re.search(r"^    needs:\s*\[fmt, web, lint, test-and-deploy\]\s*$", signal, re.MULTILINE):
-        errors.append("ci.yml `review-signal` must need [fmt, web, lint, test-and-deploy]")
-    for gate in REQUIRED_GATES:
-        if f"needs.{gate}.result == 'success'" not in signal:
-            errors.append(f"ci.yml `review-signal` must require `{gate}` success")
-    if "headRefOid" not in signal or "EXPECTED_SHA" not in signal:
-        errors.append("ci.yml `review-signal` must keep its stale-head guard")
-
-    fmt = blocks.get("fmt", "")
+    if "    needs: [lint, build, web, test]\n    if: always()" not in agg or "actions/checkout" in agg:
+        errors.append("ci.yml must always aggregate all direct results without checkout")
+    if "toJSON(needs)" not in agg or "actual != expected" not in agg:
+        errors.append("ci.yml gate must verify each planned result")
+    if ("group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n"
+            "  cancel-in-progress: true") not in ci_yml_text:
+        errors.append("ci.yml must cancel superseded PR and main heads")
+    if "git/ref/heads/main" not in ci_yml_text or '"$head" == "$GITHUB_SHA"' not in ci_yml_text:
+        errors.append("ci.yml must verify the current main head before cache publication")
+    for job in ("web", "build"):
+        if f"    needs: [lint]\n    if: needs.lint.outputs.{job} == 'true'" not in blocks.get(job, ""):
+            errors.append(f"ci.yml must gate {job} at job level on lint scope")
+    lint = blocks.get("lint", "")
     for needle in (
         SCOPE_PR,
         SCOPE_FULL,
         "scope: ${{ steps.scope.outputs.scope }}",
         "lint: ${{ steps.scope.outputs.lint }}",
     ):
-        if needle not in fmt:
-            errors.append(f"ci.yml `fmt` must produce shared scope: `{needle}`")
+        if needle not in lint:
+            errors.append(f"ci.yml `lint` must produce shared scope: `{needle}`")
     web = blocks.get("web", "")
     if "bash scripts/ci/console_binary_audit.sh --dist crates/dashboard/ui" not in web:
         errors.append("ci.yml `web` must run `bash scripts/ci/console_binary_audit.sh --dist crates/dashboard/ui`")
     if ci_yml_text.count("scripts/ci/affected.py ci-scope") != 2 or "git diff" in build or "git diff" in test:
-        errors.append("ci.yml must compute affected scope once, in fmt")
-    if "needs.build.outputs.active_jobs" not in test:
-        errors.append("ci.yml `test` must consume the build's scoped job plan")
-    if "cargo fmt --all --check" not in fmt:
-        errors.append("ci.yml `fmt` must run `cargo fmt --all --check`")
-    lint = blocks.get("lint", "")
+        errors.append("ci.yml must compute affected scope once, in lint")
+    fmt = "if: steps.scope.outputs.active == 'true'\n        run: cargo fmt --all --check"
+    if not (0 <= lint.find(SCOPE_FULL) < lint.find(fmt) < lint.find("bash scripts/ci/dag.sh")):
+        errors.append("ci.yml lint must format active changes before the fan-out")
     for needle in (
         "scripts/ci/pipeline.py parallel",
-        "CLIPPY_SCOPE: ${{ needs.fmt.outputs.clippy_scope }}",
-        "RUN_CONSOLE: ${{ needs.fmt.outputs.console }}",
-        "RUN_SMOKE: ${{ needs.fmt.outputs.smoke }}",
+        "CLIPPY_SCOPE: ${{ steps.scope.outputs.clippy_scope }}",
+        "RUN_CONSOLE: ${{ steps.scope.outputs.console }}",
+        "RUN_SMOKE: ${{ steps.scope.outputs.smoke }}",
         LINT_CLIPPY_CMD,
         "bash scripts/ci/dag.sh",
         "python3 scripts/ci/pipeline.py check-workflow",
@@ -1293,12 +1208,8 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     ):
         if needle not in lint:
             errors.append(f"ci.yml `lint` must run `{needle}`")
-    if not re.search(r"^    needs:\s*\[fmt\]\s*$", lint, re.MULTILINE) or "git diff" in lint:
-        errors.append("ci.yml `lint` must consume the shared scope, not re-derive it")
-    if "needs.fmt.outputs.lint != 'true'" not in lint or "needs.fmt.outputs.lint == 'true'" not in lint:
-        errors.append("ci.yml `lint` must gate on `needs.fmt.outputs.lint`")
-    if "needs.fmt.outputs.active" in lint:
-        errors.append("ci.yml `lint` must gate on `needs.fmt.outputs.lint`, not `needs.fmt.outputs.active`")
+    if "git diff" in lint or "steps.scope.outputs.active" in lint.partition("    steps:")[2].replace(fmt, ""):
+        errors.append("ci.yml lint fan-out must gate on steps.scope.outputs.lint")
     for token in ("cargo build", "cargo test", "cargo nextest list", "cargo nextest archive"):
         if token in lint:
             errors.append(f"ci.yml `lint` must not add an unscoped compile command: `{token}`")
@@ -1328,7 +1239,7 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     if (not command_array or not fetch or not parallel
             or f"            {LINT_WORKSPACE_HACK_CMD}" not in command_array.group(1).splitlines()
             or not fetch.end() < command_array.start() < command_array.end() < parallel.start()
-            or "        if: needs.fmt.outputs.lint == 'true'" not in fanout.splitlines()
+            or "        if: steps.scope.outputs.lint == 'true'" not in fanout.splitlines()
             or "continue-on-error:" in fanout
             or lint.count("scripts/ci/test_workspace_hack.py") != 1):
         errors.append("ci.yml `lint` must run test_workspace_hack.py in the required parallel fan-out after cargo fetch")
@@ -1523,9 +1434,9 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     metadata = workspace_metadata(repo_root)
     packages = {pkg["name"] for pkg in metadata["packages"]} - {affected.WORKSPACE_HACK_PACKAGE}
     timings = load_timings(repo_root / "scripts" / "ci" / "timings.json")
+    seed_packages(timings, packages)
     plan = plan_test_jobs(timings)
     errors: list[str] = []
-    errors.extend(validate_crate_groups(packages))
     errors.extend(validate_staged_binary_targets(metadata))
     errors.extend(verify_partitions(plan, packages, timings))
     nextest_toml = (repo_root / ".config/nextest.toml").read_text(encoding="utf-8")
@@ -1553,7 +1464,7 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
     total = sum(expanded_job_counts(ci_yml).values())
     print(
         f"Workflow SSOT check PASSED: {total}/{PR_JOB_CAP} PR checks, {len(packages)} packages in "
-        f"{len(CRATE_GROUPS)} crate groups packed into {TEST_JOBS} test jobs, "
+        f"{TEST_JOBS} test jobs, "
         f"LPT spread {plan['spread']:.1%} (loads {plan['loads_secs']})."
     )
     return 0
@@ -1574,7 +1485,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
             raise SystemExit("--plan-file needs --job")
         plan = load_shard_plan(pathlib.Path(args.plan_file), args.job)
     else:
-        plan = plan_test_jobs(load_timings(pathlib.Path(args.timings)))
+        timings = load_timings(pathlib.Path(args.timings))
+        seed_packages(timings, workspace_packages())
+        plan = plan_test_jobs(timings)
     if args.job is None:
         print(json.dumps(plan, indent=2))
         return 0
@@ -2370,19 +2283,17 @@ def cmd_measure(args: argparse.Namespace) -> int:
 def cmd_seed_timings(args: argparse.Namespace) -> int:
     path = pathlib.Path(args.timings)
     timings = load_timings(path)
-    added = sorted(workspace_packages(pathlib.Path(args.repo_root)) - set(timings["units"]))
-    for pkg in added:
-        timings["units"][pkg] = {"fast": 0.0, "durability": 0.0}
+    added = seed_packages(timings, workspace_packages(pathlib.Path(args.repo_root)))
     write_timings(timings, path)
     print(f"seeded: {', '.join(added) or 'nothing'}")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Gamja 12-job CI pipeline helper")
+    p = argparse.ArgumentParser(description="Gamja six-job CI pipeline helper")
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_cw = sub.add_parser("check-workflow", help="Verify crate groups, LPT plan, partitions, ci.yml topology")
+    p_cw = sub.add_parser("check-workflow", help="Verify workspace coverage, LPT plan, partitions, ci.yml topology")
     p_cw.add_argument("--repo-root", default=str(REPO_ROOT))
     p_cw.set_defaults(func=cmd_check_workflow)
 
