@@ -57,13 +57,11 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-branch = { path = "../../crates/branch" }
 gamja-edge = { path = "../edge", features = ["test-support"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
-pool = { path = "../../crates/pool" }
 tempfile.workspace = true
 tokio-rustls.workspace = true
 

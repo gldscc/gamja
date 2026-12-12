@@ -280,25 +280,14 @@ mod tests {
     use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput};
     use contracts::{
         authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
-        branch::{
-            AsOfPoint, BranchFrameFormatSource, BranchPort, BranchScope, CreateBranchReq,
-            DeleteBranchReq,
-        },
+        branch::{AsOfPoint, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
         branch_rpc::{
             BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_req,
             encode_branch_rpc_resp,
         },
-        files::ROOT_INODE,
         rpc_wire::decode_rpc_wire,
-        storage::KvBatchOp,
-        unified_view::{
-            CreateProjectionReq, MountProjectionSpec, ProjectionId, ProjectionMode, ProjectionPort,
-            ProjectionRbacScope, ProjectionSource,
-        },
     };
-    use model::{DatasetId, binary::Magic};
-    use placement::MediaClass;
-    use pool::{DiskSpec, MicroStoreConfig, MicroStoreRouter, microstore::projection_route_key};
+    use model::binary::Magic;
     use std::{collections::BTreeMap, time::Instant};
     use transport::{
         AgentEndpoint, AgentPool, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
@@ -932,136 +921,62 @@ mod tests {
 
     #[tokio::test]
     async fn projection_branch_denies_stranded_legacy_owner() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let format = BranchFrameFormatSource::new_gjbr02();
-        let router = MicroStoreRouter::open_with_image_capacity(
-            MicroStoreConfig::default(),
-            (0..4)
-                .map(|index| DiskSpec {
-                    disk_id: format!("disk-{index}"),
-                    control_path: dir.path().join(format!("disk-{index}")),
-                    devices: Vec::new(),
-                    media_class: MediaClass::Nvme,
-                    shards_override: Some(1),
-                })
-                .collect(),
-            16 << 20,
-            format,
-        )?;
-        let origin = router.shard_for_key_healthy(b"bucket:shared-bucket")?;
-        let origin_branches = Arc::new(origin.branch_store());
+        // A failed legacy row cleanup left Alice's ID pointing at a different shard's
+        // ownerless projection. Pool tests cover the stored frame and adoption rules.
+        let branch_id = BranchId::parse("recreated-with-projection")?;
+        let projected_branch =
+            InMemoryBranchBackend::default().create_branch(&CreateBranchReq {
+                branch_id: branch_id.clone(),
+                parent_branch: None,
+                scope: BranchScope::Namespace("projection:stranded-owner".into()),
+                as_of: None,
+                owner: None,
+            })?;
+        let mut router = MultiplexRouter::new();
+        router.register(ExtensionRoute::new(
+            PATH_BRANCH_CALL,
+            ExtensionRbacPolicy::roles([pki::PeerRole::Console]),
+            Arc::new({
+                let branch = projected_branch.clone();
+                move |ctx: ExtensionContext| {
+                    let branch = branch.clone();
+                    async move {
+                        let reply = match decode_branch_rpc_req(&ctx.body)? {
+                            BranchRpcReq::GetFrameFormat => {
+                                BranchRpcResp::FrameFormat(BranchFrameFormat::Gjbr02)
+                            }
+                            BranchRpcReq::GetBranch(id) if id == branch.branch_id => {
+                                BranchRpcResp::Branch(Some(branch))
+                            }
+                            BranchRpcReq::ListBranches { .. } => {
+                                BranchRpcResp::Branches(vec![branch])
+                            }
+                            BranchRpcReq::AdoptLegacyOwner { branch_id, .. }
+                                if branch_id == branch.branch_id =>
+                            {
+                                return Err(Error::Conflict("ownerless GJBR02 projection".into()));
+                            }
+                            _ => {
+                                return Err(Error::InvalidArgument(
+                                    "unexpected projection request".into(),
+                                ));
+                            }
+                        };
+                        Ok(encode_branch_rpc_resp(&reply)?.into())
+                    }
+                }
+            }),
+        ))?;
+        let pki = crate::test_mtls::get();
+        let server = pki.serve(MultiplexServices::default().with_router(router)?)?;
+        let pool = AgentPool::direct(AgentEndpoint::direct(server.address()), pki.pool_cfg())?;
         let owners = Arc::new(InMemoryOwnerStateBackend::default());
         let ops = test_user_ops(None)
             .await
-            .with_branch_catalog(origin_branches.clone())
+            .with_branch_catalog(Arc::new(RpcBranchBackend::new(pool.branch_client()?)))
             .with_owner_state_backend(owners.clone());
-        let (alice, bob, _) = setup_roles(&ops).await;
-        let branch_id = BranchId::parse("recreated-with-projection")?;
-        let request = CreateBranchReq {
-            branch_id: branch_id.clone(),
-            parent_branch: None,
-            scope: BranchScope::Bucket("shared-bucket".into()),
-            as_of: None,
-            owner: None,
-        };
-
-        // Seed a pre-activation catalog frame through the shard durability port.
-        let legacy = origin_branches.create_branch(&request)?;
-        let encoded = branch::codec::encode_branch_ref(&legacy, BranchFrameFormat::Gjbr01)?;
-        origin.kv_durability().commit_replicated_batch(
-            DatasetId::SYSTEM.0,
-            &[KvBatchOp::Put(
-                &branch::keys::branch_meta_key(&branch_id),
-                &encoded,
-            )],
-            encoded.len(),
-        )?;
-        origin_branches
-            .open_view(&branch_id, None)?
-            .put(b"legacy", b"write")?;
+        let (alice, _, _) = setup_roles(&ops).await;
         owners.save_legacy_branch_owner(branch_id.as_str(), alice.principal.as_bytes())?;
-        ops.validate_user_branch_selector(&alice, Some(branch_id.as_str()))
-            .await
-            .expect("Alice can select the legacy branch");
-        owners.fail_legacy_branch_owner_removal();
-        assert!(matches!(
-            ops.user_delete_branch(
-                &alice,
-                &DeleteBranchReq {
-                    branch_id: branch_id.clone(),
-                },
-            )
-            .await,
-            Err(UserApiError::Core(Error::Io(_)))
-        ));
-        assert!(matches!(
-            origin_branches.get_branch(&branch_id),
-            Err(Error::NotFound)
-        ));
-
-        let bob_owner = BranchOwner::parse(&bob.principal)?;
-        origin_branches.create_branch(&CreateBranchReq {
-            owner: Some(bob_owner.clone()),
-            ..request
-        })?;
-        assert_eq!(
-            origin_branches.get_branch(&branch_id)?.owner,
-            Some(bob_owner)
-        );
-        assert_eq!(
-            owners
-                .find_legacy_branch_owner(branch_id.as_str())?
-                .as_deref(),
-            Some(alice.principal.as_bytes())
-        );
-
-        // A projection routed away from the origin creates its own COW branch frame.
-        let projection_id = (0..64)
-            .map(|index| ProjectionId::parse(format!("stranded-owner-{index}")))
-            .find_map(|id| {
-                let id = id.expect("valid projection ID");
-                let key = projection_route_key(id.as_str().as_bytes());
-                (router.shard_for_key(&key).shard_id != origin.shard_id).then_some(id)
-            })
-            .expect("a projection route on another shard");
-        let (target, _) = router.pin_key_healthy_with_status(&projection_route_key(
-            projection_id.as_str().as_bytes(),
-        ))?;
-        assert_ne!(target.shard_id, origin.shard_id);
-        let projection = target.projection_store();
-        projection.create_projection(&CreateProjectionReq::new(MountProjectionSpec {
-            projection_id: projection_id.clone(),
-            export_path: "/stranded-owner".into(),
-            source: ProjectionSource::S3Bucket {
-                bucket: "shared-bucket".into(),
-                prefix: String::new(),
-            },
-            mode: ProjectionMode::CowBranchOverlay {
-                branch_id: branch_id.clone(),
-            },
-            rbac: ProjectionRbacScope {
-                owner_principal: bob.principal.clone(),
-                allowed_principals: Vec::new(),
-                allow_read_roles: Vec::new(),
-                allow_write_roles: Vec::new(),
-                read_only_for_non_owners: true,
-            },
-            entries: Vec::new(),
-        }))?;
-        let projected_branches = Arc::new(target.branch_store());
-        let projected_branch = projected_branches.get_branch(&branch_id)?;
-        assert_eq!(projected_branch.owner, None);
-        assert_eq!(
-            projected_branches.branch_frame_format()?,
-            BranchFrameFormat::Gjbr02
-        );
-        projection.getattr(&projection_id, ROOT_INODE, &bob.principal, &[])?;
-        assert!(matches!(
-            projection.getattr(&projection_id, ROOT_INODE, &alice.principal, &[]),
-            Err(Error::Unauthorized)
-        ));
-
-        let ops = ops.with_branch_catalog(projected_branches);
         ops.authorize_branch_scope(&alice, &projected_branch.scope, false)
             .await
             .expect("the projection branch scope permits IAM reads for Alice");
