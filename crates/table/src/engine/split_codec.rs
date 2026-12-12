@@ -1,9 +1,9 @@
 //! Binary codec for cursor-paginated partition split snapshot frames.
 
-use crate::{engine::codec::decode_item_bytes, keys};
+use crate::{engine::codec::decode_item_bytes_with_limit, keys};
 use contracts::table::{
     Item, MAX_WIRE_FRAME_BYTES, TableId, TableKey, TableSchema, decode_table_schema,
-    encode_item_into, encode_table_schema,
+    encode_item_into_with_limit, encode_table_schema,
 };
 use model::{Error, Result};
 
@@ -169,12 +169,13 @@ pub(super) fn append_split_snapshot_row(
     out: &mut Vec<u8>,
     key: &TableKey,
     item: &Item,
+    max_item_bytes: usize,
 ) -> Result<()> {
     append_split_snapshot_key(out, key, 0)?;
     let len_pos = out.len();
     out.extend_from_slice(&[0u8; 4]);
     let item_start = out.len();
-    encode_item_into(item, out)?;
+    encode_item_into_with_limit(item, max_item_bytes, out)?;
     let item_len = u32::try_from(out.len() - item_start)
         .map_err(|_| Error::InvalidArgument("item exceeds u32".into()))?;
     out[len_pos..len_pos + 4].copy_from_slice(&item_len.to_be_bytes());
@@ -291,7 +292,7 @@ pub(super) fn decode_split_snapshot(
                 raw: payload.to_vec(),
             });
         } else {
-            let item = decode_item_bytes(payload)?;
+            let item = decode_item_bytes_with_limit(payload, schema.max_item_bytes())?;
             // Ordered keys normalize numbers (10 can decode as 1e1). Verify row
             // identity, then retain the exact item key required by projection.
             let item_key = TableKey::from_item(&item, &schema.key_schema)?;
