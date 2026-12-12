@@ -3,6 +3,7 @@
 use super::TableRuntime;
 use contracts::table::{TableId, TableSchema};
 use model::{Error, Result};
+use table::engine::split::SplitSnapshotHeader;
 use transport::TableSplitPort;
 
 impl TableSplitPort for TableRuntime {
@@ -53,11 +54,7 @@ impl TableSplitPort for TableRuntime {
     }
 
     fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
-        let res = self.timed_write(|| self.engine.import_range_snapshot_for_op(bytes, op_id));
-        if res.is_ok() {
-            self.metrics.refresh_inventory(&self.engine);
-        }
-        res
+        self.timed_import(|| self.engine.import_range_snapshot_for_op(bytes, op_id))
     }
 
     fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
@@ -94,5 +91,23 @@ impl TableSplitPort for TableRuntime {
             Ok(()) | Err(Error::NotFound) => Ok(()),
             Err(err) => Err(err),
         }
+    }
+}
+
+impl TableRuntime {
+    pub(crate) fn import_routed_snapshot(
+        &self,
+        header: SplitSnapshotHeader<'_>,
+        op_id: u64,
+    ) -> Result<usize> {
+        self.timed_import(|| self.engine.import_routed_snapshot(header, op_id))
+    }
+
+    fn timed_import(&self, import: impl FnOnce() -> Result<usize>) -> Result<usize> {
+        let res = self.timed_write(import);
+        if res.is_ok() {
+            self.metrics.refresh_inventory(&self.engine);
+        }
+        res
     }
 }

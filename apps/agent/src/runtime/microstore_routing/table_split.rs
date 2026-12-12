@@ -3,10 +3,11 @@
 
 use super::MicroStoreTableRouter;
 use contracts::table::{
-    MAX_WIRE_FRAME_BYTES, SplitPurgePage, SplitPurgeReq, SplitSealReq, TableDdlPort, TableId,
-    TableSchema, TableSchemaUpdate, TableSpec, decode_table_schema,
+    SplitPurgePage, SplitPurgeReq, SplitSealReq, TableDdlPort, TableId, TableSchema,
+    TableSchemaUpdate, TableSpec,
 };
-use model::{Error, Result, binary::Magic};
+use model::{Error, Result};
+use table::engine::split::SplitSnapshotHeader;
 use transport::TableSplitPort;
 
 impl TableSplitPort for MicroStoreTableRouter {
@@ -48,19 +49,20 @@ impl TableSplitPort for MicroStoreTableRouter {
     }
 
     fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
-        let schema = peek_split_snapshot_schema(bytes)?;
+        let header = SplitSnapshotHeader::read(bytes)?;
+        let table_id = header.table_id();
         // A split snapshot carries the fenced source schema and owns target
         // installation, including when that schema is no longer revision zero.
         let _ddl = self.ddl_lock.lock();
-        let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
+        let shard = self.router.pin_key_healthy(&table_id.0.to_be_bytes())?;
         let eng = self.resolve_shard_engine(&shard)?;
-        let res = eng.import_range_snapshot(bytes, op_id);
-        match eng.get_table_schema(schema.id) {
+        let res = eng.import_routed_snapshot(header, op_id);
+        match eng.get_table_schema(table_id) {
             Ok(installed) => {
                 self.cache_local_name(&installed);
             }
             Err(Error::NotFound) => {
-                self.router.unpin_key(&schema.id.0.to_be_bytes())?;
+                self.router.unpin_key(&table_id.0.to_be_bytes())?;
             }
             Err(_) => {} // Preserve a possibly committed pin when health is uncertain.
         }
@@ -137,22 +139,4 @@ impl TableDdlPort for MicroStoreTableRouter {
     fn delete_table(&self, table_id: TableId) -> Result<()> {
         MicroStoreTableRouter::delete_table(self, table_id)
     }
-}
-
-/// Extract the [`TableSchema`] from the `GJSPL1` split snapshot header so `import_range_snapshot`
-/// routes deterministically to the owning [`pool::MicroStoreShard`].
-fn peek_split_snapshot_schema(bytes: &[u8]) -> Result<TableSchema> {
-    const MAGIC: &[u8; 6] = &Magic::TableSplitSnapshot.as_6();
-    if bytes.len() > MAX_WIRE_FRAME_BYTES {
-        return Err(Error::corruption("split snapshot exceeds 8 MiB limit"));
-    }
-    if bytes.len() < 18 || &bytes[..6] != MAGIC {
-        return Err(Error::corruption("invalid split snapshot magic"));
-    }
-    let mut cur = model::binary::ByteCursor::new(&bytes[6..]);
-    let _epoch = cur.read_u64_be()?;
-    let schema_len = cur.read_u32_be()? as usize;
-    let schema = decode_table_schema(cur.read_slice(schema_len)?)?;
-    schema.validate()?;
-    Ok(schema)
 }
