@@ -5,7 +5,7 @@ use super::{PageCollector, PreparedQuery, gsi_sk_bounds, lsi_sk_bounds};
 use crate::{
     engine::{
         projection::{
-            resolve_gsi_item_from_snap_with_limit, resolve_lsi_item_from_snap_with_limit,
+            resolve_gsi_item_from_snap_with_limit, resolve_lsi_item_from_snap,
             validate_key_against_schema,
         },
         store_io::scan_snapshot_range,
@@ -118,14 +118,8 @@ pub(super) fn execute_lsi_query(
                 pk: row_pk.clone(),
                 sk: Some(base_sk),
             };
-            let Some(item) = resolve_lsi_item_from_snap_with_limit(
-                snap,
-                slab,
-                prepared.schema.id,
-                &base_key,
-                v,
-                prepared.schema.max_item_bytes(),
-            )?
+            let Some(item) =
+                resolve_lsi_item_from_snap(snap, slab, &prepared.schema, lsi, &base_key, v)?
             else {
                 return Ok(true);
             };
