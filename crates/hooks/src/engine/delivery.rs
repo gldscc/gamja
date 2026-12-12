@@ -113,9 +113,6 @@ impl HookEngine {
         apply_filter_and_dedup: bool,
     ) -> Result<HookGateOutcome> {
         let mut state = self.lock_state()?;
-        if apply_filter_and_dedup && !state.dedup_seen_ms.is_empty() {
-            state.prune_dedup_entries(now_ms);
-        }
         let hook = state
             .hooks
             .get(hook_id)
