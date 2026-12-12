@@ -24,37 +24,84 @@ impl Class {
     }
 
     // Consume the closing bracket only on success. An unmatched '[' is literal.
-    fn parse(mut rest: &[u8]) -> Option<(Self, &[u8])> {
+    fn parse<'a>(mut rest: &'a [u8], failed: &mut FailedPaths<'a>) -> Option<(Self, &'a [u8])> {
         #[cfg(test)]
         PARSES.update(|n| n + 1);
         let negate = rest.starts_with(b"^");
         rest = &rest[usize::from(negate)..];
+        #[cfg(test)]
+        VISITS.update(|n| n + usize::from(negate));
+        failed.advance_to(rest);
+        let mut probe = *failed;
         let mut mask = Self::default();
-        loop {
-            match rest {
-                [] => return None,
-                [b']', tail @ ..] => {
-                    if negate {
-                        for word in &mut mask.0 {
-                            *word = !*word;
-                        }
+        while !rest.is_empty() {
+            probe.advance_to(rest);
+            if probe.starts_here() {
+                break;
+            }
+            if let [b']', tail @ ..] = rest {
+                #[cfg(test)]
+                VISITS.update(|n| n + 1);
+                if negate {
+                    for word in &mut mask.0 {
+                        *word = !*word;
                     }
-                    return Some((mask, tail));
                 }
-                [b'\\', _, ..] => rest = &rest[1..],
-                _ => {}
+                return Some((mask, tail));
             }
-            if let [start, b'-', end, tail @ ..] = rest
-                && *end != b']'
-            {
-                for byte in *start..=*end {
-                    mask.insert(byte);
-                }
-                rest = tail;
-            } else {
-                mask.insert(rest[0]);
-                rest = &rest[1..];
+            let (range, tail) = Self::item(rest);
+            for byte in range {
+                mask.insert(byte);
             }
+            rest = tail;
+        }
+        failed.offsets |= 1;
+        None
+    }
+
+    // A nonempty class item consumes at most four bytes (escaped start, '-', end).
+    fn item(rest: &[u8]) -> (std::ops::RangeInclusive<u8>, &[u8]) {
+        let bytes = match rest {
+            [b'\\', _, ..] => &rest[1..],
+            _ => rest,
+        };
+        let item = match bytes {
+            [start, b'-', end, tail @ ..] if *end != b']' => (*start..=*end, tail),
+            _ => (bytes[0]..=bytes[0], &bytes[1..]),
+        };
+        #[cfg(test)]
+        VISITS.update(|n| n + rest.len() - item.1.len());
+        item
+    }
+}
+
+// Bit i marks a known failing class body at rest[i..]. Each failed path
+// advances deterministically by one item, so only four offsets can be live.
+// A speculative parse stops on joining any failed path. Thus failed probes
+// visit disjoint item starts, and successful probes consume disjoint spans.
+#[derive(Clone, Copy, Default)]
+struct FailedPaths<'a> {
+    rest: &'a [u8],
+    offsets: u8,
+}
+
+impl<'a> FailedPaths<'a> {
+    fn starts_here(&self) -> bool {
+        self.offsets & 1 != 0
+    }
+
+    fn advance_to(&mut self, target: &'a [u8]) {
+        if self.offsets == 0 {
+            self.rest = target;
+            return;
+        }
+        while self.rest.len() > target.len() {
+            if self.starts_here() {
+                let (_, tail) = Class::item(self.rest);
+                self.offsets |= 1 << (self.rest.len() - tail.len());
+            }
+            self.offsets >>= 1;
+            self.rest = &self.rest[1..];
         }
     }
 }
@@ -69,8 +116,10 @@ pub(super) struct ScanPattern {
 impl ScanPattern {
     pub(super) fn compile(mut rest: &[u8]) -> Self {
         let mut pattern = Self::default();
-        let mut last_bracket = None;
+        let mut failed = FailedPaths::default();
         while let Some((&byte, tail)) = rest.split_first() {
+            #[cfg(test)]
+            VISITS.update(|n| n + 1);
             rest = tail;
             if byte == b'*' {
                 if !matches!(pattern.tokens.last(), Some(Token::Star)) {
@@ -87,20 +136,14 @@ impl ScanPattern {
             let token = match byte {
                 b'?' => Token::Any,
                 b'\\' if !rest.is_empty() => {
+                    #[cfg(test)]
+                    VISITS.update(|n| n + 1);
                     let literal = rest[0];
                     rest = &rest[1..];
                     Token::Literal(literal)
                 }
-                b'[' if rest.len()
-                    > *last_bracket.get_or_insert_with(|| {
-                        // Skip all unmatched openers beyond the last possible terminator.
-                        rest.iter()
-                            .rev()
-                            .position(|&b| b == b']')
-                            .unwrap_or(rest.len())
-                    }) =>
-                {
-                    if let Some((mask, tail)) = Class::parse(rest) {
+                b'[' => {
+                    if let Some((mask, tail)) = Class::parse(rest, &mut failed) {
                         rest = tail;
                         pattern.classes.push(mask);
                         Token::Class(pattern.classes.len() - 1)
@@ -153,6 +196,7 @@ impl ScanPattern {
 
 #[cfg(test)]
 thread_local! {
+    static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -201,6 +245,24 @@ mod tests {
         assert!(ScanPattern::compile(b"").matches(b""));
         assert!(!ScanPattern::compile(b"?").matches(b""));
         assert!(ScanPattern::compile(b"*a*b[0-9]*").matches(b"aabb2"));
+    }
+
+    #[test]
+    fn failed_classes_share_the_escaped_suffix() {
+        for openers in [1, 32, MAX_KEY_BYTES] {
+            let mut source = vec![b'['; openers];
+            source.extend(std::iter::repeat_n(b'a', 65536));
+            source.extend_from_slice(br"\]");
+            VISITS.set(0);
+            let pattern = ScanPattern::compile(&source);
+            assert!(pattern.classes.is_empty());
+            assert!(VISITS.get() <= 3 * source.len(), "{}", VISITS.get());
+        }
+
+        assert!(ScanPattern::compile(br"[[\]").matches(b"[[]"));
+        // The outer range consumes A, but the inner range consumes the
+        // backslash instead, making the closing bracket a terminator.
+        assert!(ScanPattern::compile(br"[[-A-\]").matches(b"[B"));
     }
 
     #[test]
