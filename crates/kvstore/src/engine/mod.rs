@@ -20,7 +20,96 @@ use model::cache::ShardedCache;
 use model::time::Clock;
 
 use crate::auth::AuthVerifier;
-use crate::resp::{RespValue, RespVersion};
+use crate::resp::{
+    MAX_FRAME_BYTES, RespValue, RespVersion, encoded_len,
+    encoder::{aggregate_header_len, map_header_len},
+};
+
+/// Bytes still available after the elements, excluding the variable-width
+/// outer header. Recheck that header at each append, including digit changes.
+#[derive(Clone, Copy)]
+struct ReplyBudget {
+    remaining: usize,
+    version: RespVersion,
+}
+
+impl ReplyBudget {
+    fn new(limit: usize, version: RespVersion) -> Self {
+        Self {
+            remaining: limit,
+            version,
+        }
+    }
+
+    fn exceeded() -> RespValue {
+        RespValue::error("ERR collection exceeds response frame limit")
+    }
+
+    fn page_limit(&self, max: usize) -> usize {
+        // TablePort limits rows, not bytes. One row is the smallest probe.
+        (self.remaining / contracts::table::MAX_ITEM_BYTES).clamp(1, max)
+    }
+
+    fn next_batch<'a, T>(&self, rest: &mut &'a [T]) -> Option<&'a [T]> {
+        if rest.is_empty() {
+            return None;
+        }
+        let count = rest
+            .len()
+            .min(self.page_limit(contracts::table::MAX_BATCH_GET_ITEMS));
+        rest.split_off(..count)
+    }
+
+    fn charge(&mut self, header: usize, values: &[RespValue]) -> Result<(), RespValue> {
+        self.remaining = values
+            .iter()
+            .try_fold(self.remaining, |left, value| {
+                left.checked_sub(encoded_len(value, self.version))
+            })
+            .filter(|left| *left >= header)
+            .ok_or_else(Self::exceeded)?;
+        Ok(())
+    }
+
+    fn push_scored(
+        &mut self,
+        out: &mut Vec<RespValue>,
+        pair: [RespValue; 2],
+    ) -> Result<(), RespValue> {
+        match self.version {
+            RespVersion::Resp2 => {
+                self.charge(aggregate_header_len(out.len() + pair.len()), &pair)?;
+                out.extend(pair);
+            }
+            RespVersion::Resp3 => {
+                self.remaining = self
+                    .remaining
+                    .checked_sub(aggregate_header_len(pair.len()))
+                    .ok_or_else(Self::exceeded)?;
+                self.charge(aggregate_header_len(out.len() + 1), &pair)?;
+                out.push(RespValue::Array(Vec::from(pair)));
+            }
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, out: &mut Vec<RespValue>, value: RespValue) -> Result<(), RespValue> {
+        self.charge(
+            aggregate_header_len(out.len() + 1),
+            std::slice::from_ref(&value),
+        )?;
+        out.push(value);
+        Ok(())
+    }
+
+    fn empty(self, value: RespValue) -> RespValue {
+        if encoded_len(&value, self.version) <= self.remaining {
+            value
+        } else {
+            Self::exceeded()
+        }
+    }
+}
 
 pub use schema::{
     ERR_NOAUTH, ERR_WRONGTYPE, KEYSPACE_STRIPES, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
@@ -171,6 +260,32 @@ impl KvEngine {
 
     /// Execute a parsed command slice `[cmd, arg1, arg2, ...]` against `session`.
     pub fn execute(&self, session: &mut SessionState, cmd: &[Bytes]) -> RespValue {
+        self.dispatch(
+            session,
+            cmd,
+            ReplyBudget::new(MAX_FRAME_BYTES, session.resp_version),
+        )
+    }
+
+    /// Limit collection replies to the remaining connection allowance.
+    pub fn execute_with_budget(
+        &self,
+        session: &mut SessionState,
+        cmd: &[Bytes],
+        remaining: &mut usize,
+    ) -> RespValue {
+        let budget = ReplyBudget::new(*remaining, session.resp_version);
+        let reply = self.dispatch(session, cmd, budget);
+        *remaining = remaining.saturating_sub(encoded_len(&reply, session.resp_version));
+        reply
+    }
+
+    fn dispatch(
+        &self,
+        session: &mut SessionState,
+        cmd: &[Bytes],
+        budget: ReplyBudget,
+    ) -> RespValue {
         let Some(raw_name) = cmd.first() else {
             return RespValue::error("ERR empty command");
         };
@@ -218,27 +333,27 @@ impl KvEngine {
             // Hash commands
             "HGET" => hash::cmd_hget(self, &ks, args),
             "HSET" => hash::cmd_hset(self, &ks, args),
-            "HMGET" => hash::cmd_hmget(self, &ks, args),
-            "HGETALL" => hash::cmd_hgetall(self, &ks, args),
+            "HMGET" => hash::cmd_hmget(self, &ks, args, budget),
+            "HGETALL" => hash::cmd_hgetall(self, &ks, args, budget),
             "HDEL" => hash::cmd_hdel(self, &ks, args),
             "HINCRBY" => hash::cmd_hincrby(self, &ks, args),
             // List commands
             "LPUSH" => list::cmd_push(self, &ks, args, true),
             "RPUSH" => list::cmd_push(self, &ks, args, false),
-            "LPOP" => list::cmd_pop(self, &ks, args, true),
-            "RPOP" => list::cmd_pop(self, &ks, args, false),
-            "LRANGE" => list::cmd_lrange(self, &ks, args),
+            "LPOP" => list::cmd_pop(self, &ks, args, true, budget),
+            "RPOP" => list::cmd_pop(self, &ks, args, false, budget),
+            "LRANGE" => list::cmd_lrange(self, &ks, args, budget),
             "LLEN" => list::cmd_llen(self, &ks, args),
             // Set commands
             "SADD" => set::cmd_sadd(self, &ks, args),
             "SREM" => set::cmd_srem(self, &ks, args),
-            "SMEMBERS" => set::cmd_smembers(self, &ks, args),
+            "SMEMBERS" => set::cmd_smembers(self, &ks, args, budget),
             "SISMEMBER" => set::cmd_sismember(self, &ks, args),
             "SCARD" => set::cmd_scard(self, &ks, args),
             // ZSet commands
             "ZADD" => zset::cmd_zadd(self, &ks, args),
             "ZREM" => zset::cmd_zrem(self, &ks, args),
-            "ZRANGE" => zset::cmd_zrange(self, &ks, args, session.resp_version),
+            "ZRANGE" => zset::cmd_zrange(self, &ks, args, budget),
             "ZSCORE" => zset::cmd_zscore(self, &ks, args),
             "ZCARD" => zset::cmd_zcard(self, &ks, args),
             // Explicit unsupported boundary

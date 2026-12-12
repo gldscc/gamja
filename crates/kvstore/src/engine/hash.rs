@@ -178,7 +178,12 @@ fn hset_chunk(
 }
 
 /// `HMGET key field [field ...]`
-pub fn cmd_hmget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_hmget(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    args: &[Bytes],
+    mut budget: super::ReplyBudget,
+) -> RespValue {
     if args.len() < 2 {
         return arity_err("HMGET");
     }
@@ -194,51 +199,66 @@ pub fn cmd_hmget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue 
         Ok(m) => m,
         Err(e) => return e,
     }) else {
-        return RespValue::Array(vec![RespValue::Null; fields.len()]);
+        let mut out = Vec::new();
+        for _ in fields {
+            if let Err(e) = budget.push(&mut out, RespValue::Null) {
+                return e;
+            }
+        }
+        return RespValue::Array(out);
     };
     if meta.kind != KeyType::Hash {
         return RespValue::error(ERR_WRONGTYPE);
     }
 
-    let mut sks = Vec::with_capacity(fields.len());
-    let mut seen = HashSet::with_capacity(fields.len());
-    let mut keys = Vec::with_capacity(fields.len());
-    for f in fields {
-        let sk = match schema::hash_sk(meta.version, f) {
-            Ok(sk) => sk,
+    let mut out = Vec::new();
+    let mut rest = fields;
+    while let Some(chunk) = budget.next_batch(&mut rest) {
+        let mut sks = Vec::new();
+        let mut seen = HashSet::new();
+        let mut keys = Vec::new();
+        for f in chunk {
+            let sk = match schema::hash_sk(meta.version, f) {
+                Ok(sk) => sk,
+                Err(e) => return e,
+            };
+            if seen.insert(sk.clone()) {
+                keys.push(schema::table_key(pk.clone(), sk.clone()));
+            }
+            sks.push(sk);
+        }
+        let items = match engine.batch_get_chunked(&keys) {
+            Ok(items) => items,
             Err(e) => return e,
         };
-        if seen.insert(sk.clone()) {
-            keys.push(schema::table_key(pk.clone(), sk.clone()));
+        let mut vals = HashMap::new();
+        for mut item in items {
+            if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
+                (item.remove(ATTR_SK), item.remove(ATTR_VAL))
+            {
+                vals.insert(sk, Bytes::from(val));
+            }
         }
-        sks.push(sk);
-    }
-
-    let items = match engine.batch_get_chunked(&keys) {
-        Ok(items) => items,
-        Err(e) => return e,
-    };
-    let mut vals: HashMap<String, Bytes> = HashMap::with_capacity(items.len());
-    for mut item in items {
-        if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
-            (item.remove(ATTR_SK), item.remove(ATTR_VAL))
-        {
-            vals.insert(sk, Bytes::from(val));
+        for sk in sks {
+            let value = vals
+                .get(&sk)
+                .cloned()
+                .map_or(RespValue::Null, RespValue::BulkString);
+            if let Err(e) = budget.push(&mut out, value) {
+                return e;
+            }
         }
     }
-
-    let out = sks
-        .into_iter()
-        .map(|sk| match vals.get(&sk) {
-            Some(b) => RespValue::BulkString(b.clone()),
-            None => RespValue::Null,
-        })
-        .collect();
     RespValue::Array(out)
 }
 
 /// `HGETALL key`
-pub fn cmd_hgetall(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
+pub(super) fn cmd_hgetall(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    args: &[Bytes],
+    mut budget: super::ReplyBudget,
+) -> RespValue {
     if args.len() != 1 {
         return arity_err("HGETALL");
     }
@@ -250,26 +270,29 @@ pub fn cmd_hgetall(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
         Ok(m) => m,
         Err(e) => return e,
     }) else {
-        return RespValue::Map(Vec::new());
+        return budget.empty(RespValue::Map(Vec::new()));
     };
     if meta.kind != KeyType::Hash {
         return RespValue::error(ERR_WRONGTYPE);
     }
 
     let prefix = schema::hash_prefix(meta.version);
+    if let Err(e) = budget.charge(super::aggregate_header_len(0), &[]) {
+        return e;
+    }
     let mut pairs = Vec::new();
     let mut start_key = None;
     loop {
         let resp = match engine.query_pk(
             &pk,
             QuerySkFilter::BeginsWith(&prefix),
-            MAX_QUERY_LIMIT,
+            budget.page_limit(MAX_QUERY_LIMIT),
             start_key,
         ) {
             Ok(r) => r,
             Err(e) => return e,
         };
-        if let Err(e) = append_hash_page(&mut pairs, resp.items, &prefix) {
+        if let Err(e) = append_hash_page(&mut pairs, resp.items, &prefix, &mut budget) {
             return e;
         }
         match resp.last_evaluated_key {
@@ -508,6 +531,7 @@ pub(super) fn append_hash_page(
     pairs: &mut Vec<(RespValue, RespValue)>,
     items: Vec<Item>,
     prefix: &str,
+    budget: &mut super::ReplyBudget,
 ) -> Result<(), RespValue> {
     for mut item in items {
         if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
@@ -515,10 +539,16 @@ pub(super) fn append_hash_page(
             && let Some(field_enc) = sk.strip_prefix(prefix)
         {
             let raw_field = schema::decode_key_bytes(field_enc)?;
-            pairs.push((
+            let pair = [
                 RespValue::BulkString(Bytes::from(raw_field)),
                 RespValue::BulkString(Bytes::from(val)),
-            ));
+            ];
+            budget.charge(
+                super::map_header_len(pairs.len() + 1, budget.version),
+                &pair,
+            )?;
+            let [key, value] = pair;
+            pairs.push((key, value));
         }
     }
     Ok(())
