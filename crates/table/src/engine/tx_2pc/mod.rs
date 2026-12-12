@@ -17,7 +17,7 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{PreparedTxRecord, decode_lock_holder, encode_lock_holder, hash_opt_item},
-        projection::{enforce_split_range_tx, load_row_tx_with_limit},
+        projection::{enforce_split_range_tx, load_row_preimage_tx, load_row_tx_with_limit},
         write_tx::TableWriteTx,
     },
     keys,
@@ -292,9 +292,8 @@ impl TableEngine {
             enforce_no_active_2pc_lock(tx, &r_key, Some((req.tx_id, req.partition_id)), now_ms)?;
             let lock_key = PreparedTxRecord::global_lock_key(&r_key)?;
 
-            let old_item = load_row_tx_with_limit(tx, table_id, &key, schema.max_item_bytes())?
-                .map(|(doc, _)| doc);
-            validate_action_preconditions(&req.action, &schema, &key, old_item.as_ref())?;
+            let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
+            validate_action_preconditions(&req.action, &schema, &key, old.logical_item())?;
 
             let expires_at_ms = now_ms.saturating_add(self.tx_lock_ttl_ms);
             let record = PreparedTxRecord {
@@ -304,7 +303,7 @@ impl TableEngine {
                 row_key: r_key,
                 lock_key: lock_key.clone(),
                 action: req.action.clone(),
-                expected_old_hash: hash_opt_item(old_item.as_ref())?,
+                expected_old_hash: hash_opt_item(old.item.as_ref())?,
                 expires_at_ms,
             };
             tx.put(&lock_key, &expected_lock_holder)?;

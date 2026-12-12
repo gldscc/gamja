@@ -1,14 +1,18 @@
 //! Atomic single-item transition projection across Primary Row, LSIs, TTL, `vec_delta`, and CDC.
 
+mod preimage;
+
+pub(crate) use preimage::load_row_preimage_tx;
+pub use preimage::{load_row_tx, load_row_tx_with_limit};
+
 use crate::{
     engine::{
         cdc_gate::{CdcEmission, maybe_emit_cdc_tx},
         codec::{
             SplitFenceState, TableCounters, decode_lsi_value_with_limit,
-            decode_row_from_snapshot_with_limit, decode_row_from_write_tx_with_limit,
-            encode_lsi_value_with_limit, encode_row_for_write_tx_with_limit, encode_vec_delta_live,
-            encode_vec_delta_tombstone, release_slab_row_tx, snapshot_row_is_visible,
-            stored_row_logical_bytes,
+            decode_row_from_snapshot_with_limit, encode_lsi_value_with_limit,
+            encode_row_for_write_tx_with_limit, encode_vec_delta_live, encode_vec_delta_tombstone,
+            release_slab_row_tx, snapshot_row_is_visible, stored_row_logical_bytes,
         },
         write_tx::TableWriteTx,
     },
@@ -73,30 +77,6 @@ pub fn enforce_split_range_snapshot(
 ) -> Result<()> {
     let fence = load_split_state_snapshot(snap, table_id)?;
     check_split_range(&fence, table_id, pk)
-}
-
-/// Reads an existing `Item` at `(table_id, key)` inside `tx`, returning `(old_item, logical_bytes)`.
-pub fn load_row_tx(
-    tx: &TableWriteTx,
-    table_id: TableId,
-    key: &TableKey,
-) -> Result<Option<(Item, usize)>> {
-    load_row_tx_with_limit(tx, table_id, key, MAX_ITEM_BYTES)
-}
-
-/// Reads an existing `Item` at `(table_id, key)` inside `tx` enforcing `max_item_bytes`.
-pub fn load_row_tx_with_limit(
-    tx: &TableWriteTx,
-    table_id: TableId,
-    key: &TableKey,
-    max_item_bytes: usize,
-) -> Result<Option<(Item, usize)>> {
-    let r_key = keys::row_key(table_id, key)?;
-    tx.with_value(&r_key, |raw| {
-        let bytes = stored_row_logical_bytes(raw)?;
-        let item = decode_row_from_write_tx_with_limit(tx, raw, max_item_bytes)?;
-        Ok((item, bytes))
-    })
 }
 
 /// Input parameters for [`apply_item_transition`].

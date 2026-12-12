@@ -12,7 +12,6 @@ use super::{
 use crate::{
     engine::{
         TableEngine,
-        codec::snapshot_row_is_visible,
         projection::{enforce_split_range_snapshot, key_matches_partition},
         vector_search::MainDenseCandidates,
     },
@@ -137,11 +136,6 @@ pub(super) fn execute_dense_branch_query(
     let merge_cap = req.top_k;
     let mut heap: BinaryHeap<DenseMergedEntry> = BinaryHeap::with_capacity(merge_cap.min(1024));
     for (score, key) in main_candidates {
-        if schema.ttl.as_ref().is_some_and(|ttl| ttl.enabled)
-            && !snapshot_row_is_visible(&snap, &keys::row_key(req.table_id, &key)?)?
-        {
-            continue;
-        }
         if let Some(pk_filter) = &req.partition_key
             && !key_matches_partition(&key.pk, pk_filter, schema.key_schema.partition_key.kind)?
         {

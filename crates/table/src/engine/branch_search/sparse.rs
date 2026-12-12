@@ -15,7 +15,7 @@ use crate::{
         hybrid::cache::{CachedPayloadIndex, CachedSparseIndex, resolve_doc_key_from_snap},
         hybrid_search::{
             HybridSearchScratch, fusion::FilterStage, snapshot_rank_key,
-            with_visible_sparse_candidates,
+            with_visible_doc_candidates,
         },
         sparse::ops::{SparseScoreMode, wand_search_lists_with_df_and_scratch},
     },
@@ -205,7 +205,7 @@ pub(super) fn run_branch_sparse_leg(
                 SparseMetric::DotProduct => SparseScoreMode::Dot,
             };
             let main_hits =
-                with_visible_sparse_candidates(ctx.engine, ctx.snap, ctx.table_id, |visible| {
+                with_visible_doc_candidates(ctx.engine, ctx.snap, ctx.table_id, |visible| {
                     wand_search_lists_with_df_and_scratch(
                         &refs,
                         mode,

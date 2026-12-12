@@ -151,6 +151,10 @@ impl TableEngine {
         let metric = req.vidx.metric;
         let delta_tracker = self.vec_delta_tracker(req.table_id, vidx_id);
         let observed_delta_state = delta_tracker.snapshot_state();
+        let check_visibility = self
+            .get_table_schema_from_snap(snap, req.table_id)?
+            .ttl
+            .is_some();
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
         let mut delta_candidates: Vec<(f32, TableKey)> = Vec::with_capacity(req.top_k);
         scan_hot_vec_delta(
@@ -166,6 +170,7 @@ impl TableEngine {
                 cap: req.top_k,
                 target_pk: None,
                 bitset: req.bitset.as_deref(),
+                check_visibility,
             },
             DeltaScanOutput {
                 shadowed: &mut delta_shadowed,
@@ -184,6 +189,7 @@ impl TableEngine {
                 filter_multiplier: 1,
                 target_pk: None,
                 bitset: req.bitset,
+                check_visibility,
             },
             &delta_shadowed,
         )?;

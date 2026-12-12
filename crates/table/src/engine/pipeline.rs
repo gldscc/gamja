@@ -7,7 +7,7 @@ use crate::{
         codec::{decode_row_from_snapshot_with_limit, row_is_expired},
         projection::{
             ItemTransition, apply_item_transition, enforce_split_range_snapshot,
-            enforce_split_range_tx, load_row_tx_with_limit, validate_key_against_schema,
+            enforce_split_range_tx, load_row_preimage_tx, validate_key_against_schema,
             validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
@@ -39,20 +39,6 @@ pub(crate) struct PreparedUpdate<'a> {
 pub(crate) struct PreparedDelete<'a> {
     pub schema: Arc<TableSchema>,
     pub cond: Option<CompiledCondition<'a>>,
-}
-
-pub(super) fn load_existing_row(
-    tx: &TableWriteTx,
-    table_id: TableId,
-    key: &TableKey,
-    max_item_bytes: usize,
-) -> Result<(Option<Item>, usize)> {
-    Ok(
-        match load_row_tx_with_limit(tx, table_id, key, max_item_bytes)? {
-            Some((doc, len)) => (Some(doc), len),
-            None => (None, 0),
-        },
-    )
 }
 
 pub(crate) fn check_condition(
@@ -216,24 +202,23 @@ impl TableEngine {
         enforce_split_range_tx(tx, req.table_id, &key.pk)?;
         let r_key = keys::row_key(req.table_id, key)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
-        let (old_item, old_bytes) =
-            load_existing_row(tx, req.table_id, key, schema.max_item_bytes())?;
-        check_condition(cond, old_item.as_ref(), ConditionCheck::Put)?;
+        let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
+        check_condition(cond, old.logical_item(), ConditionCheck::Put)?;
         apply_item_transition(
             tx,
             ItemTransition {
                 schema: &schema,
                 partition_id: self.default_partition_id,
                 key,
-                old_item: old_item.as_ref(),
-                old_logical_bytes: old_bytes,
+                old_item: old.item.as_ref(),
+                old_logical_bytes: old.logical_bytes,
                 new_item: Some(&req.item),
                 preencoded_raw: None,
                 timestamp_ms: now_ms,
                 cdc: CdcEmission::DemandGated,
             },
         )?;
-        compute_put_delete_return(req.return_values, old_item.as_ref(), Some(&req.item))
+        compute_put_delete_return(req.return_values, old.logical_item(), Some(&req.item))
     }
 
     pub(crate) fn get_item_impl(&self, req: &GetItemReq) -> Result<GetItemResp> {
@@ -309,10 +294,10 @@ impl TableEngine {
         enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
-        let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key, max_item_bytes)?;
-        check_condition(cond, old_item.as_ref(), ConditionCheck::Update)?;
+        let old = load_row_preimage_tx(tx, &r_key, max_item_bytes)?;
+        check_condition(cond, old.logical_item(), ConditionCheck::Update)?;
         let (new_item, returned) = compiled_update.apply_with_limit(
-            old_item.as_ref(),
+            old.logical_item(),
             &req.key,
             &schema.key_schema,
             req.return_values,
@@ -324,8 +309,8 @@ impl TableEngine {
                 schema: &schema,
                 partition_id: self.default_partition_id,
                 key: &req.key,
-                old_item: old_item.as_ref(),
-                old_logical_bytes: old_bytes,
+                old_item: old.item.as_ref(),
+                old_logical_bytes: old.logical_bytes,
                 new_item: Some(&new_item),
                 preencoded_raw: None,
                 timestamp_ms: now_ms,
@@ -382,18 +367,17 @@ impl TableEngine {
         enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
-        let (old_item, old_bytes) =
-            load_existing_row(tx, req.table_id, &req.key, schema.max_item_bytes())?;
-        check_condition(cond, old_item.as_ref(), ConditionCheck::Delete)?;
-        if old_item.is_some() {
+        let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
+        check_condition(cond, old.logical_item(), ConditionCheck::Delete)?;
+        if old.item.is_some() {
             apply_item_transition(
                 tx,
                 ItemTransition {
                     schema: &schema,
                     partition_id: self.default_partition_id,
                     key: &req.key,
-                    old_item: old_item.as_ref(),
-                    old_logical_bytes: old_bytes,
+                    old_item: old.item.as_ref(),
+                    old_logical_bytes: old.logical_bytes,
                     new_item: None,
                     preencoded_raw: None,
                     timestamp_ms: now_ms,
@@ -401,7 +385,7 @@ impl TableEngine {
                 },
             )?;
         }
-        compute_put_delete_return(req.return_values, old_item.as_ref(), None)
+        compute_put_delete_return(req.return_values, old.logical_item(), None)
     }
 }
 

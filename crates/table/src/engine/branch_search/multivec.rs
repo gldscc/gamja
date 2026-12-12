@@ -11,7 +11,6 @@ use super::{
 use crate::{
     engine::{
         TableEngine,
-        codec::snapshot_row_is_visible,
         hybrid_search::{
             fusion::FilterStage,
             legs::{SearchLeg, execute_leg, plan_payload_filter},
@@ -109,11 +108,6 @@ pub(super) fn execute_multivec_branch_query(
             .into_multivec();
             main_index_len = index_len;
             for (key, score) in main_hits {
-                if schema.ttl.as_ref().is_some_and(|ttl| ttl.enabled)
-                    && !snapshot_row_is_visible(&snap, &keys::row_key(req.table_id, &key)?)?
-                {
-                    continue;
-                }
                 push_top_k(&mut heap, req.top_k, score, key, || None);
             }
         }

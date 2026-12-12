@@ -15,6 +15,7 @@ use self::{
 use crate::{
     engine::{
         TableEngine, codec::snapshot_row_is_visible, hybrid::cache::resolve_doc_key_from_snap,
+        vector_search::with_fallible_candidate_filter,
     },
     keys,
 };
@@ -89,47 +90,31 @@ pub(crate) fn snapshot_rank_key(
         .ok_or_else(|| Error::corruption("table index document is missing its key mapping"))
 }
 
-/// Apply row visibility before sparse candidates consume the top-k budget.
-pub(crate) fn with_visible_sparse_candidates<T>(
+/// Apply row visibility before document IDs consume the ranking budget.
+pub(crate) fn with_visible_doc_candidates<T>(
     engine: &TableEngine,
     snap: &Snapshot,
     table_id: TableId,
     search: impl FnOnce(&mut dyn FnMut(u64) -> bool) -> Result<T>,
 ) -> Result<T> {
-    if !engine
-        .get_table_schema(table_id)?
+    if engine
+        .get_table_schema_from_snap(snap, table_id)?
         .ttl
-        .as_ref()
-        .is_some_and(|ttl| ttl.enabled)
+        .is_none()
     {
         return search(&mut |_| true);
     }
-    let check = |doc_id: u64| -> Result<bool> {
-        let doc_id =
-            u32::try_from(doc_id).map_err(|_| Error::corruption("invalid table document ID"))?;
-        let Some(key) = resolve_doc_key_from_snap(snap, table_id, doc_id)? else {
-            return Ok(false);
-        };
-        snapshot_row_is_visible(snap, &keys::row_key(table_id, &key)?)
-    };
-    let mut read_error = None;
-    let mut visible = |doc_id| {
-        if read_error.is_some() {
-            return false;
-        }
-        match check(doc_id) {
-            Ok(visible) => visible,
-            Err(error) => {
-                read_error = Some(error);
-                false
-            }
-        }
-    };
-    let ranked = search(&mut visible)?;
-    match read_error {
-        Some(error) => Err(error),
-        None => Ok(ranked),
-    }
+    with_fallible_candidate_filter(
+        |doc_id| {
+            let doc_id = u32::try_from(doc_id)
+                .map_err(|_| Error::corruption("invalid table document ID"))?;
+            let Some(key) = resolve_doc_key_from_snap(snap, table_id, doc_id)? else {
+                return Ok(false);
+            };
+            snapshot_row_is_visible(snap, &keys::row_key(table_id, &key)?)
+        },
+        search,
+    )
 }
 
 impl TableEngine {

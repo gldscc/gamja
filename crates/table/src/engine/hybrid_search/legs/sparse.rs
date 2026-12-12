@@ -4,7 +4,7 @@ use crate::{
         hybrid_search::{
             HybridSearchScratch,
             fusion::{FilterConstraint, FilterStage},
-            snapshot_rank_key, with_visible_sparse_candidates,
+            snapshot_rank_key, with_visible_doc_candidates,
         },
         sparse::ops::{SparseScoreMode, wand_search_lists_with_scratch},
     },
@@ -80,7 +80,7 @@ pub(super) fn run_sparse_leg(
         },
         contracts::table::SparseMetric::DotProduct => SparseScoreMode::Dot,
     };
-    with_visible_sparse_candidates(ctx.engine, ctx.snap, ctx.table_id, |visible| {
+    with_visible_doc_candidates(ctx.engine, ctx.snap, ctx.table_id, |visible| {
         Ok(wand_search_lists_with_scratch(
             &refs,
             mode,
@@ -106,23 +106,26 @@ pub(super) fn run_multivec_leg(
         FilterStage::Unfiltered => None,
     };
     let (ranked, index_len) =
-        ctx.engine
-            .with_multivec_index(ctx.snap, ctx.table_id, input.spec, |index| {
-                let hits = index.search_ranked_with_scratch(
-                    &q_refs,
-                    input.top_k,
-                    exact_ids,
-                    |doc_id| {
-                        input
-                            .shadowed
-                            .is_none_or(|ids| !ids.contains(&(doc_id as u32)))
-                            && filter.allows_doc_id(doc_id)
-                    },
-                    |doc_id| snapshot_rank_key(ctx.snap, ctx.table_id, doc_id),
-                    &mut scratch.multivec,
-                )?;
-                Ok((hits, index.len()))
-            })?;
+        with_visible_doc_candidates(ctx.engine, ctx.snap, ctx.table_id, |visible| {
+            ctx.engine
+                .with_multivec_index(ctx.snap, ctx.table_id, input.spec, |index| {
+                    let hits = index.search_ranked_with_scratch(
+                        &q_refs,
+                        input.top_k,
+                        exact_ids,
+                        |doc_id| {
+                            input
+                                .shadowed
+                                .is_none_or(|ids| !ids.contains(&(doc_id as u32)))
+                                && filter.allows_doc_id(doc_id)
+                                && visible(doc_id)
+                        },
+                        |doc_id| snapshot_rank_key(ctx.snap, ctx.table_id, doc_id),
+                        &mut scratch.multivec,
+                    )?;
+                    Ok((hits, index.len()))
+                })
+        })?;
     let hits = ranked
         .into_iter()
         .map(|(key, score)| Ok((keys::decode_composite_table_key(&key)?, score)))

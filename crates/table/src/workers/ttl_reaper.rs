@@ -232,3 +232,6 @@ fn load_expired_row_tx(
     }
     Ok(row)
 }
+
+#[cfg(test)]
+mod tests;

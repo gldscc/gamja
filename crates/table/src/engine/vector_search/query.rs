@@ -6,7 +6,7 @@ use super::{
 use crate::{
     engine::{
         TableEngine,
-        codec::{decode_row_from_snapshot, snapshot_row_is_visible},
+        codec::decode_row_from_snapshot,
         projection::{enforce_split_range_snapshot, key_matches_partition},
     },
     expr::CompiledFilter,
@@ -107,6 +107,10 @@ impl TableEngine {
         let metric = vidx.metric;
         let delta_tracker = self.vec_delta_tracker(req.table_id, vidx_id);
         let observed_delta_state = delta_tracker.snapshot_state();
+        let check_visibility = self
+            .get_table_schema_from_snap(snap, req.table_id)?
+            .ttl
+            .is_some();
 
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
         let delta_cap = effective_top_k.saturating_mul(filter_multiplier).max(1);
@@ -125,6 +129,7 @@ impl TableEngine {
                 cap: delta_cap,
                 target_pk,
                 bitset: None,
+                check_visibility,
             },
             DeltaScanOutput {
                 shadowed: &mut delta_shadowed,
@@ -147,6 +152,7 @@ impl TableEngine {
                 filter_multiplier,
                 target_pk,
                 bitset: None,
+                check_visibility,
             },
             &delta_shadowed,
         )? {
@@ -195,11 +201,6 @@ impl TableEngine {
                 continue;
             }
             let r_key = keys::row_key(req.table_id, &key)?;
-            if schema.ttl.as_ref().is_some_and(|ttl| ttl.enabled)
-                && !snapshot_row_is_visible(snap, &r_key)?
-            {
-                continue;
-            }
             if !req.include_item && filter.is_none() {
                 hits.push(VectorSearchHit {
                     key,

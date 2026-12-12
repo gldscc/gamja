@@ -279,19 +279,23 @@ fn materialize_dense_only_items(
     raw_dense: Vec<(f32, TableKey)>,
 ) -> Result<Vec<HybridScoredItem>> {
     let mut out = Vec::with_capacity(req.top_k.min(raw_dense.len()));
-    for (idx, (dist, key)) in raw_dense.into_iter().take(req.top_k).enumerate() {
+    for (dist, key) in raw_dense {
         let HydratedRow::Present(item) =
             hydrate_row_if_requested(engine, snap, req.table_id, &key, req.include_item)?
         else {
             continue;
         };
+        let rank = (out.len() as u32).saturating_add(1);
         out.push(HybridScoredItem {
             key,
             item,
             score: dist,
-            dense_rank: Some((idx as u32).saturating_add(1)),
+            dense_rank: Some(rank),
             sparse_rank: None,
         });
+        if out.len() == req.top_k {
+            break;
+        }
     }
     Ok(out)
 }

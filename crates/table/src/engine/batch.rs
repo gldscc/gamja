@@ -4,10 +4,10 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         cdc_gate::CdcEmission,
-        pipeline::{decode_and_project_row, load_existing_row},
+        pipeline::decode_and_project_row,
         projection::{
             ItemTransition, apply_item_transition, check_split_range, enforce_split_range_tx,
-            load_split_state_snapshot, validate_key_against_schema,
+            load_row_preimage_tx, load_split_state_snapshot, validate_key_against_schema,
             validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
@@ -528,17 +528,16 @@ impl TableEngine {
         enforce_split_range_tx(tx, table_id, &key.pk)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
         self.with_table_io_class(schema, || {
-            let (old_item, old_bytes) =
-                load_existing_row(tx, table_id, &key, schema.max_item_bytes())?;
-            if let (None, None) = (&new_item, &old_item) {
+            let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
+            if let (None, None) = (&new_item, &old.item) {
                 return Ok(());
             }
             let transition = ItemTransition {
                 schema,
                 partition_id: self.default_partition_id,
                 key: &key,
-                old_item: old_item.as_ref(),
-                old_logical_bytes: old_bytes,
+                old_item: old.item.as_ref(),
+                old_logical_bytes: old.logical_bytes,
                 new_item,
                 preencoded_raw: None,
                 timestamp_ms: now_ms,
