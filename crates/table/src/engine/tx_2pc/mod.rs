@@ -47,6 +47,22 @@ enum CommitOutcome {
     ExpiredAborted,
 }
 
+fn stage_commit_decision(
+    tx: &mut TableWriteTx,
+    rec: &PreparedTxRecord,
+    rec_key: &[u8],
+    now_ms: u64,
+) -> Result<()> {
+    tx.delete(&rec.lock_key)?;
+    PreparedTxRecord::delete_tx(tx, rec_key)?;
+    tx.delete(&gc_prepare_key(
+        rec.expires_at_ms,
+        rec.tx_id,
+        rec.partition_id,
+    )?)?;
+    write_done_marker_tx(tx, rec.tx_id, rec.partition_id, rec.table_id, true, now_ms)
+}
+
 fn table_id_from_row_key(r_key: &[u8]) -> TableId {
     if r_key.len() >= TABLE_KEY_PREFIX.len() + 8
         && r_key.starts_with(TABLE_KEY_PREFIX)
@@ -91,8 +107,8 @@ pub(crate) fn enforce_no_active_2pc_lock(
         .is_some()
     {
         tx.delete(&lock_key)?;
-        if let Some(rec) = tx.with_value(&holder_rec_key, PreparedTxRecord::decode)? {
-            tx.delete(&holder_rec_key)?;
+        if let Some(rec) = PreparedTxRecord::load_tx(tx, &holder_rec_key)? {
+            PreparedTxRecord::delete_tx(tx, &holder_rec_key)?;
             tx.delete(&gc_prepare_key(
                 rec.expires_at_ms,
                 holder_tx_id,
@@ -102,7 +118,7 @@ pub(crate) fn enforce_no_active_2pc_lock(
         return Ok(());
     }
 
-    match tx.with_value(&holder_rec_key, PreparedTxRecord::decode)? {
+    match PreparedTxRecord::load_tx(tx, &holder_rec_key)? {
         Some(rec) if now_ms < rec.expires_at_ms => Err(TableConflict::ItemLocked.into()),
         Some(rec) => {
             let expected_holder = encode_lock_holder(holder_tx_id, holder_partition_id);
@@ -284,7 +300,7 @@ impl TableEngine {
                 }
                 delete_done_marker_tx(tx, req.tx_id, req.partition_id, decided_at_ms)?;
             }
-            if let Some(existing) = tx.with_value(&rec_key, PreparedTxRecord::decode)? {
+            if let Some(existing) = PreparedTxRecord::load_tx(tx, &rec_key)? {
                 if now_ms >= existing.expires_at_ms {
                     abort_prepared_record_tx(
                         tx,
@@ -312,19 +328,6 @@ impl TableEngine {
 
             let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
             let update_image = plan_action(&req.action, &schema, &key, old.logical_item())?;
-            // Exercise the full projection path without publishing KV, CDC or Slab effects.
-            let plan = PlannedAction {
-                action: &req.action,
-                update_image: update_image.as_ref(),
-                key: &key,
-                old: &old,
-            };
-            tx.probe_empty_overlay(|probe| {
-                self.limit_table_write_ops(probe)?;
-                plan.project(probe, &schema, req.partition_id, now_ms)?;
-                self.validate_batch_write_bytes(probe, &mut Default::default(), false)
-            })?;
-
             let expires_at_ms = now_ms.saturating_add(self.tx_lock_ttl_ms);
             let record = PreparedTxRecord {
                 tx_id: req.tx_id,
@@ -335,12 +338,27 @@ impl TableEngine {
                 action: req.action.clone(),
                 schema_version: schema.schema_version,
                 incarnation: schema.incarnation_fingerprint(),
+                max_item_bytes: schema.max_item_bytes(),
                 update_image,
-                expected_old_hash: hash_opt_item(old.item.as_ref())?,
+                expected_old_hash: hash_opt_item(old.item.as_ref(), schema.max_item_bytes())?,
                 expires_at_ms,
             };
+            // Exercise the full projection path without publishing KV, CDC or Slab effects.
+            let plan = PlannedAction {
+                action: &record.action,
+                update_image: record.update_image.as_ref(),
+                key: &key,
+                old: &old,
+            };
+            tx.probe_empty_overlay(|probe| {
+                self.limit_table_write_ops(probe)?;
+                plan.project(probe, &schema, req.partition_id, now_ms)?;
+                stage_commit_decision(probe, &record, &rec_key, now_ms)?;
+                self.validate_batch_write_bytes(probe, &mut Default::default(), false)
+            })?;
+
             tx.put(&lock_key, &expected_lock_holder)?;
-            tx.put_value_owned(&rec_key, record.encode()?)?;
+            record.store_tx(tx, &rec_key)?;
             tx.put(
                 &gc_prepare_key(expires_at_ms, req.tx_id, req.partition_id)?,
                 &table_id.get().to_be_bytes(),
@@ -370,15 +388,9 @@ impl TableEngine {
                 Err(TableConflict::TransactionAborted.into())
             };
         }
-        let pre_rec = snap
-            .get_with(&rec_key, PreparedTxRecord::decode)?
-            .ok_or(Error::NotFound)?;
+        // Read the prepared image once under the write transaction. The snapshot
+        // fast path only needs the decision marker for idempotent retries.
         drop(snap);
-        if pre_rec.table_id != req.table_id {
-            return Err(Error::InvalidArgument(
-                "commit_transact table_id mismatches prepared record".into(),
-            ));
-        }
 
         let write_ctx = WriteContext {
             table_id: req.table_id,
@@ -395,9 +407,7 @@ impl TableEngine {
                     Err(TableConflict::TransactionAborted.into())
                 };
             }
-            let rec = tx
-                .with_value(&rec_key, PreparedTxRecord::decode)?
-                .ok_or(Error::NotFound)?;
+            let rec = PreparedTxRecord::load_tx(tx, &rec_key)?.ok_or(Error::NotFound)?;
             if rec.table_id != req.table_id {
                 return Err(Error::InvalidArgument(
                     "commit_transact table_id mismatches prepared record".into(),
@@ -411,6 +421,7 @@ impl TableEngine {
 
             let schema = self.get_table_schema_for_write(tx, rec.table_id)?;
             if schema.schema_version != rec.schema_version
+                || schema.max_item_bytes() != rec.max_item_bytes
                 || schema.incarnation_fingerprint() != rec.incarnation
                 || !tx.value_equals(&rec.lock_key, &expected_lock_holder)?
             {
@@ -419,7 +430,7 @@ impl TableEngine {
             let key = extract_action_key(&rec.action, &schema)?;
             enforce_split_range_tx(tx, rec.table_id, &key.pk)?;
             let old = load_row_preimage_tx(tx, &rec.row_key, schema.max_item_bytes())?;
-            if hash_opt_item(old.item.as_ref())? != rec.expected_old_hash {
+            if hash_opt_item(old.item.as_ref(), schema.max_item_bytes())? != rec.expected_old_hash {
                 return Err(TableConflict::PreparedItemChanged.into());
             }
             PlannedAction {
@@ -429,14 +440,7 @@ impl TableEngine {
                 old: &old,
             }
             .project(tx, &schema, req.partition_id, now_ms)?;
-            tx.delete(&rec.lock_key)?;
-            tx.delete(&rec_key)?;
-            tx.delete(&gc_prepare_key(
-                rec.expires_at_ms,
-                req.tx_id,
-                req.partition_id,
-            )?)?;
-            write_done_marker_tx(tx, req.tx_id, req.partition_id, rec.table_id, true, now_ms)?;
+            stage_commit_decision(tx, &rec, &rec_key, now_ms)?;
             Ok(CommitOutcome::Committed(rec.table_id))
         })?;
 
@@ -492,7 +496,7 @@ impl TableEngine {
                     Ok(false)
                 };
             }
-            if let Some(rec) = tx.with_value(&rec_key, PreparedTxRecord::decode)? {
+            if let Some(rec) = PreparedTxRecord::load_tx(tx, &rec_key)? {
                 abort_prepared_record_tx(tx, &rec, &rec_key, &expected_lock_holder, now_ms)?;
             } else {
                 write_done_marker_tx(tx, req.tx_id, req.partition_id, req.table_id, false, now_ms)?;

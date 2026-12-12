@@ -2,16 +2,16 @@
 
 use crate::{
     engine::{
-        codec::{decode_tagged_or_slab, encode_inline_or_slab_tx, encode_item_bytes},
+        codec::{decode_tagged_or_slab, encode_inline_or_slab_tx, encode_item_bytes_with_limit},
         write_tx::TableWriteTx,
     },
     keys,
 };
 use contracts::slab::SlabPort;
 use contracts::table::{
-    AttributeValue, CdcEventKind, Item, KeyScalar, MAX_ITEM_BYTES, PartitionId, TableId, TableKey,
-    TableStreamRecord, TransactId, TransactWriteAction, decode_transact_action,
-    encode_item_into_with_limit, encode_transact_action_into,
+    AttributeValue, CdcEventKind, Item, KeyScalar, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES,
+    PartitionId, TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction,
+    decode_transact_action, encode_item_into_with_limit, encode_transact_action_into,
 };
 use model::{
     Error, Result,
@@ -57,12 +57,30 @@ pub struct PreparedTxRecord {
     pub action: TransactWriteAction,
     pub schema_version: u64,
     pub incarnation: u64,
+    pub max_item_bytes: usize,
     pub update_image: Option<Item>,
     pub expected_old_hash: Option<[u8; 32]>,
     pub expires_at_ms: u64,
 }
 
 impl PreparedTxRecord {
+    pub(crate) fn store_tx(&self, tx: &mut TableWriteTx, key: &[u8]) -> Result<()> {
+        let stored = super::encode_raw_or_slab_owned_tx(tx, self.encode()?, None)?;
+        tx.put_value_owned(key, stored)
+    }
+
+    pub(crate) fn load_tx(tx: &TableWriteTx, key: &[u8]) -> Result<Option<Self>> {
+        tx.with_value(key, |raw| {
+            Self::decode(&super::decode_raw_or_slab_tx(tx, raw)?)
+        })
+    }
+
+    pub(crate) fn delete_tx(tx: &mut TableWriteTx, key: &[u8]) -> Result<()> {
+        let stored = tx.get(key)?;
+        super::release_slab_blob_tx(tx, stored.as_deref())?;
+        tx.delete(key)
+    }
+
     pub fn global_record_key(tx_id: TransactId, partition_id: PartitionId) -> Result<Vec<u8>> {
         let mut suffix = Vec::with_capacity(4 + 16 + 8);
         suffix.extend_from_slice(b"2pc/");
@@ -116,7 +134,12 @@ impl PreparedTxRecord {
             {
                 return Err(Error::corruption("2pc update image mismatch"));
             }
-            write_opt_item(out, self.update_image.as_ref(), MAX_ITEM_BYTES)?;
+            out.push(match self.max_item_bytes {
+                MAX_ITEM_BYTES => 0,
+                MAX_PLATFORM_ITEM_BYTES => 1,
+                _ => return Err(Error::corruption("invalid prepared item limit")),
+            });
+            write_opt_item(out, self.update_image.as_ref(), self.max_item_bytes)?;
             let act_len_pos = out.len();
             out.extend_from_slice(&[0u8; 4]);
             let act_start = out.len();
@@ -152,7 +175,12 @@ impl PreparedTxRecord {
 
         let schema_version = cur.read_u64_be()?;
         let incarnation = cur.read_u64_be()?;
-        let update_image = read_opt_item(&mut cur, MAX_ITEM_BYTES)?;
+        let max_item_bytes = match cur.read_u8()? {
+            0 => MAX_ITEM_BYTES,
+            1 => MAX_PLATFORM_ITEM_BYTES,
+            _ => return Err(Error::corruption("invalid prepared item limit")),
+        };
+        let update_image = read_opt_item(&mut cur, max_item_bytes)?;
         let act_slice = read_bounded_slice(
             &mut cur,
             contracts::table::MAX_WIRE_FRAME_BYTES,
@@ -172,6 +200,7 @@ impl PreparedTxRecord {
             action,
             schema_version,
             incarnation,
+            max_item_bytes,
             update_image,
             expected_old_hash,
             expires_at_ms,
@@ -399,11 +428,11 @@ fn read_opt_item(cur: &mut ByteCursor<'_>, max_item_bytes: usize) -> Result<Opti
 }
 
 /// Computes an item's BLAKE3 hash from its encoded representation (for 2PC optimistic checks).
-pub fn hash_opt_item(item: Option<&Item>) -> Result<Option<[u8; 32]>> {
+pub fn hash_opt_item(item: Option<&Item>, max_item_bytes: usize) -> Result<Option<[u8; 32]>> {
     match item {
         None => Ok(None),
         Some(doc) => {
-            let encoded = encode_item_bytes(doc)?;
+            let encoded = encode_item_bytes_with_limit(doc, max_item_bytes)?;
             Ok(Some(*blake3::hash(&encoded).as_bytes()))
         }
     }

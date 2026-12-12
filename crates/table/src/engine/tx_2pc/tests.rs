@@ -127,6 +127,7 @@ fn prepared_tx_record_and_lock_holder_codec_contracts() -> Result<()> {
         },
         schema_version: 1,
         incarnation: 42,
+        max_item_bytes: contracts::table::MAX_ITEM_BYTES,
         update_image: None,
         expected_old_hash: Some([0xCD; 32]),
         expires_at_ms: 1_700_000_030_000,
@@ -1068,47 +1069,225 @@ mod secondary_keys {
     }
 
     #[test]
-    fn prepared_update_survives_engine_reopen_and_fences_ddl() -> Result<()> {
-        let (dir, store, engine) = temp_engine("prepared-update")?;
-        engine.create_table(&indexed_schema())?;
-        let mut schema = (*engine.get_table_schema(ID)?).clone();
-        let mut update = set_val_update("unused");
-        update
-            .expr_attr_values
-            .insert(":v".into(), AttributeValue::N("7".into()));
-        let req = PrepareTransactReq {
-            tx_id: TransactId([12; 16]),
-            partition_id: PartitionId(4),
-            action: TransactWriteAction::Update {
+    fn tight_final_shard_budget_rejects_before_commit_fanout() -> Result<()> {
+        let mut shards = Shards(Vec::new());
+        let mut items = Vec::new();
+        for i in 0..4 {
+            let (dir, store, engine) = temp_engine("budget")?;
+            engine.create_table(&simple_schema(ID, "aperture", "pk", false))?;
+            let engine = if i == 3 {
+                drop(engine);
+                drop(store);
+                // Prepare fits (3 ops), as does projection alone, but a row plus
+                // the five operations for the decision cannot fit.
+                let group = volume::device::Group::open(&[dir.path().join("budget")])?;
+                TableEngine::new_for_test(Arc::new(volume::Store::new(
+                    group,
+                    volume::Limits {
+                        max_write_operations: 5,
+                        ..Default::default()
+                    },
+                )?))
+            } else {
+                engine
+            };
+            items.push(TransactWriteAction::Put {
                 table_id: ID,
-                key: tkey("quasar", None),
-                update,
                 condition: None,
-            },
+                item: row(&format!("aperture-{i}"), "x"),
+            });
+            shards.0.push(Arc::new(Participant {
+                engine,
+                commits: AtomicUsize::new(0),
+                _dir: dir,
+            }));
+        }
+        let req = TransactWriteReq {
+            items,
+            client_request_token: None,
         };
-        engine.prepare_transact_item(&req)?;
-        drop(engine);
-        drop(store);
-        let engine = TableEngine::new_for_test(crate::test_support::open_store(
-            &dir.path().join("prepared-update"),
-        ));
-        engine.prepare_transact_item(&req)?;
-        schema.schema_version += 1;
-        assert_conflict(
-            engine.sync_table_schema_revision(&schema),
-            TableConflict::ItemLocked,
-        );
-        assert_conflict(engine.delete_table(ID), TableConflict::ItemLocked);
-        engine.commit_transact(&CommitTransactReq {
-            table_id: ID,
-            tx_id: req.tx_id,
-            partition_id: req.partition_id,
-        })?;
-        assert_eq!(
-            get(&engine, ID, tkey("quasar", None), true)?.unwrap()["val"],
-            AttributeValue::N("7".into())
-        );
-        engine.sync_table_schema_revision(&schema)?;
+        let Err(Tx2pcError::Canceled { failures, .. }) =
+            Table2pcCoordinator::execute(&shards, &req)
+        else {
+            panic!("expected prepare budget rejection");
+        };
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].index, 3);
+        for shard in &shards.0 {
+            assert_eq!(shard.commits.load(Ordering::SeqCst), 0);
+            for prefix in [b"2pc/".as_slice(), b"2pc_lock/"] {
+                assert_eq!(count_global_prefix(&shard.engine, prefix)?, 0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn promoted_followers_resolve_slab_updates_once_and_release_all_state() -> Result<()> {
+        use crate::test_support::{
+            K4TableCluster, assert_zero_residual_storage, put, slab_live_extent_count,
+        };
+        use contracts::slab::SlabPort;
+        let mut cluster = K4TableCluster::new("prepared-update")?;
+        let platform = TableId(73);
+        let mut schema = simple_schema(platform, "_gamja.s3.quasar_images", "pk", false);
+        schema.ownership = TableOwnership::PlatformManaged {
+            service: PlatformService::S3,
+        };
+        let seed = |i: usize| {
+            let mut item = row("quasar", "seed");
+            // Distinguish chunks across shards and image offsets, including
+            // the copies of the old row still live after abort.
+            let blob = (0..390 * 1024u32)
+                .flat_map(|n| (n + ((i as u32) << 24)).to_le_bytes())
+                .take(390 * 1024)
+                .collect();
+            item.insert("blob".into(), AttributeValue::B(blob));
+            item
+        };
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(100_000));
+        let attach_clock = |engines: &mut Vec<TableEngine>| {
+            *engines = engines
+                .drain(..)
+                .map(|engine| {
+                    let clock = clock.clone();
+                    engine.with_clock(Arc::new(move || clock.load(Ordering::SeqCst)))
+                })
+                .collect();
+        };
+        attach_clock(&mut cluster.primary_engines);
+        let added = "z".repeat(20 * 1024);
+        let request = |table_id, i: usize, id| {
+            let mut update = set_val_update(&added);
+            update.expression = "SET extra = :v".into();
+            PrepareTransactReq {
+                tx_id: TransactId([id; 16]),
+                partition_id: PartitionId(i as u64 + 1),
+                action: TransactWriteAction::Update {
+                    table_id,
+                    key: tkey("quasar", None),
+                    update,
+                    condition: None,
+                },
+            }
+        };
+        for (i, engine) in cluster.primary_engines.iter().enumerate() {
+            engine.create_table(&simple_schema(ID, "quasar_user", "pk", false))?;
+            engine.create_table(&schema)?;
+            put(engine, ID, seed(i))?;
+            put(engine, platform, seed(i))?;
+            assert!(matches!(
+                engine.prepare_transact_item(&request(ID, i, 11)),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert_eq!(count_global_prefix(engine, b"2pc/")?, 0);
+            engine.prepare_transact_item(&request(platform, i, 12))?;
+            assert_eq!(
+                count_global_prefix(&cluster.follower_engines[i], b"2pc_lock/")?,
+                1
+            );
+        }
+        assert!(slab_live_extent_count(&cluster.slab) > 0);
+        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+        cluster.restart();
+        attach_clock(&mut cluster.primary_engines);
+        for (i, engine) in cluster.primary_engines.iter().enumerate() {
+            let req = request(platform, i, 12);
+            engine.prepare_transact_item(&req)?;
+            let key = super::PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
+            let ptrs = engine
+                .store()
+                .snapshot()?
+                .get_with(&key, crate::engine::codec::decode_slab_row_ptrs)?
+                .unwrap();
+            assert!(!ptrs.is_empty());
+            let cas = cluster.slab.cas_index();
+            for ptr in &ptrs {
+                assert!(cas.lookup_live_ptr(ptr.content_id).is_some());
+            }
+            let mut revision = (*engine.get_table_schema(platform)?).clone();
+            revision.schema_version += 1;
+            assert_conflict(
+                engine.sync_table_schema_revision(&revision),
+                TableConflict::ItemLocked,
+            );
+            assert_conflict(engine.delete_table(platform), TableConflict::ItemLocked);
+            if i == 0 {
+                let commit = CommitTransactReq {
+                    table_id: platform,
+                    tx_id: req.tx_id,
+                    partition_id: req.partition_id,
+                };
+                engine.commit_transact(&commit)?;
+                let generation = engine.store().generation()?;
+                engine.commit_transact(&commit)?;
+                assert_eq!(engine.store().generation()?, generation);
+            } else if i == 1 {
+                engine.abort_transact(&AbortTransactReq {
+                    table_id: platform,
+                    tx_id: req.tx_id,
+                    partition_id: req.partition_id,
+                })?;
+            } else {
+                clock.store(200_000, Ordering::SeqCst);
+                if i == 2 {
+                    assert_conflict(
+                        engine.commit_transact(&CommitTransactReq {
+                            table_id: platform,
+                            tx_id: req.tx_id,
+                            partition_id: req.partition_id,
+                        }),
+                        TableConflict::TransactionAborted,
+                    );
+                } else {
+                    assert_eq!(engine.sweep_expired_2pc_state_once(32)?, 1);
+                }
+                clock.store(100_000, Ordering::SeqCst);
+            }
+            for ptr in ptrs {
+                assert!(
+                    cas.lookup_live_ptr(ptr.content_id).is_none(),
+                    "leaked prepared extent on shard {i}"
+                );
+            }
+            engine.sync_table_schema_revision(&revision)?;
+        }
+        cluster.restart();
+        for (i, engine) in cluster.primary_engines.iter().enumerate() {
+            let mut expected = seed(i);
+            if i == 0 {
+                expected.insert("extra".into(), AttributeValue::S(added.clone()));
+            }
+            for replica in [engine, &cluster.follower_engines[i]] {
+                assert_eq!(
+                    get(replica, platform, tkey("quasar", None), true)?.as_ref(),
+                    Some(&expected)
+                );
+                assert_eq!(count_global_prefix(replica, b"2pc_lock/")?, 0);
+                assert_eq!(count_global_prefix(replica, b"2pc/")?, 0);
+            }
+            engine.delete_table(platform)?;
+            engine.delete_table(ID)?;
+        }
+        for engine in cluster.primary_engines.drain(..) {
+            let engine = engine.with_clock(Arc::new(|| u64::MAX));
+            engine.sweep_expired_2pc_state_once(32)?;
+        }
+        cluster.restart();
+        for engine in cluster
+            .primary_engines
+            .iter()
+            .chain(&cluster.follower_engines)
+        {
+            for prefix in [b"2pc/".as_slice(), b"2pc_lock/", b"2pc_done/", b"2pc_gc/"] {
+                assert_eq!(count_global_prefix(engine, prefix)?, 0);
+            }
+        }
+        cluster.slab.seal_active_slab()?;
+        cluster.slab.compact()?;
+        for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+            assert_zero_residual_storage(stores, &[ID, platform], &cluster.slab)?;
+        }
         Ok(())
     }
 }
