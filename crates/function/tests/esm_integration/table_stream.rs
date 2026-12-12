@@ -14,6 +14,8 @@ struct State {
     shards: usize,
     high: [u64; 5],
     horizon: u64,
+    hole: Option<u64>,
+    read_gate: Option<Arc<(Notify, Notify)>>,
     tokens: Vec<(u64, usize, u64)>,
     latest: Vec<usize>,
     probes: Vec<u64>,
@@ -37,6 +39,22 @@ fn response(status: StatusCode, value: Value) -> FunctionResult<InternalCallResp
 #[async_trait]
 impl InternalPlatformBridge for Bridge {
     async fn call(&self, req: InternalCallRequest) -> FunctionResult<InternalCallResponse> {
+        let result = self.respond(&req)?;
+        let gate = if req.headers["x-amz-target"] == "DynamoDBStreams_20120810.GetRecords" {
+            self.0.lock().read_gate.take()
+        } else {
+            None
+        };
+        if let Some(gate) = gate {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
+        Ok(result)
+    }
+}
+
+impl Bridge {
+    fn respond(&self, req: &InternalCallRequest) -> FunctionResult<InternalCallResponse> {
         assert_eq!(req.credentials.principal, ROLE);
         let body: Value = serde_json::from_slice(&req.body).unwrap();
         let target = req.headers["x-amz-target"].to_str().unwrap();
@@ -82,7 +100,7 @@ impl InternalPlatformBridge for Bridge {
                     "AT_SEQUENCE_NUMBER" => {
                         let n = body["SequenceNumber"].as_str().unwrap().parse().unwrap();
                         state.probes.push(n);
-                        if n < state.horizon {
+                        if n < state.horizon || state.hole == Some(n) {
                             return response(
                                 StatusCode::BAD_REQUEST,
                                 json!({"__type":"com.amazonaws.dynamodb#TrimmedDataAccessException"}),
@@ -105,7 +123,7 @@ impl InternalPlatformBridge for Bridge {
                 let (at, id, start) = state.tokens[token - 1];
                 assert!(state.now - at < 900);
                 let high = state.high[id].min(start + body["Limit"].as_u64().unwrap() - 1);
-                let records:Vec<_>=(start..=high).map(|n|json!({"eventID":format!("{id}/{n}"),"eventName":(["INSERT","MODIFY","REMOVE"][(n as usize-1)%3]),"eventSource":"aws:dynamodb","awsRegion":REGION,"eventVersion":"1.1","dynamodb":{"SequenceNumber":format!("{n:021}"),"NewImage":{"secret":"never forward"}}})).collect();
+                let records:Vec<_>=(start..=high).filter(|n| Some(*n) != state.hole).map(|n|json!({"eventID":format!("{id}/{n}"),"eventName":(["INSERT","MODIFY","REMOVE"][(n as usize-1)%3]),"eventSource":"aws:dynamodb","awsRegion":REGION,"eventVersion":"1.1","dynamodb":{"SequenceNumber":format!("{n:021}"),"NewImage":{"secret":"never forward"}}})).collect();
                 let mut result = json!({"Records":records});
                 if !state.closed {
                     result["NextShardIterator"] = json!(token.to_string());
@@ -140,7 +158,7 @@ async fn create(s: &Arc<TestService>, options: Value) -> String {
         .extend(options.as_object().unwrap().clone());
     let (status, out) = http_call(s, Method::POST, ESM_PATH, "", Some(req.clone())).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{out}");
-    assert_eq!(out["BatchSize"], 100);
+    assert_eq!(out["BatchSize"], req["BatchSize"].as_u64().unwrap_or(100));
     assert_eq!(
         out["State"],
         if req["Enabled"] == false {
@@ -155,6 +173,15 @@ async fn create(s: &Arc<TestService>, options: Value) -> String {
 }
 
 async fn poll(s: &Arc<TestService>, uuid: &str, owner: &str) -> PollOutcome {
+    poll_with_limit(s, uuid, owner, 4).await
+}
+
+async fn poll_with_limit(
+    s: &Arc<TestService>,
+    uuid: &str,
+    owner: &str,
+    limit: usize,
+) -> PollOutcome {
     let mapping = s
         .metadata()
         .acquire_or_renew_esm_lease(EsmLeaseRequest {
@@ -167,7 +194,7 @@ async fn poll(s: &Arc<TestService>, uuid: &str, owner: &str) -> PollOutcome {
         .await
         .unwrap()
         .unwrap();
-    let mut config = EsmSupervisorConfig::from_gateway(owner.into(), 4);
+    let mut config = EsmSupervisorConfig::from_gateway(owner.into(), limit);
     config.initial_backoff = Duration::ZERO;
     TableStreamPoller::new(s.clone(), config)
         .poll_once(&mapping, &CancellationToken::new())
@@ -553,4 +580,134 @@ async fn denied_on_failure_uses_default_dlq_before_advancing() {
     assert_eq!(s.metrics().events_lost(), 0);
     assert_eq!(poll(&s, &id, "one").await, PollOutcome::Idle);
     assert_eq!(b.0.lock().probes, vec![4]);
+}
+
+async fn check_gap(restart: bool) {
+    let b = Arc::new(Bridge::default());
+    {
+        let mut state = b.0.lock();
+        state.high[0] = 5;
+        state.hole = Some(3);
+    }
+    let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+    let s = service(&b, client.clone());
+    let size = if restart { 2 } else { 5 };
+    let id = create(&s, json!({"BatchSize":size})).await;
+    assert!(matches!(
+        poll(&s, &id, "one").await,
+        PollOutcome::Processed { .. }
+    ));
+    assert_eq!(events(&s), vec![vec!["0/1", "0/2"]]);
+    let (s, owner) = if restart {
+        assert!(b.0.lock().failures.is_empty());
+        s.metadata()
+            .release_esm_lease(NS, &id, "one")
+            .await
+            .unwrap();
+        drop(s);
+        let s = service(&b, client);
+        assert!(matches!(
+            poll(&s, &id, "two").await,
+            PollOutcome::Processed { .. }
+        ));
+        assert_eq!(b.0.lock().probes, vec![3, 4]);
+        assert!(events(&s).is_empty());
+        (s, "two")
+    } else {
+        (s, "one")
+    };
+    assert_eq!(s.metrics().esm_records_trimmed(), 1);
+    assert!(matches!(
+        poll(&s, &id, owner).await,
+        PollOutcome::Processed { .. }
+    ));
+    assert_eq!(events(&s).last().unwrap(), &vec!["0/4", "0/5"]);
+    let state = b.0.lock();
+    assert_eq!(state.failures.len(), 1);
+    let info = &state.failures[0]["DDBStreamBatchInfo"];
+    assert_eq!(info["startSequenceNumber"], "3");
+    assert_eq!(info["endSequenceNumber"], "3");
+    assert_eq!(info["nextSequenceNumber"], "4");
+}
+
+#[tokio::test]
+async fn interior_gap_settles_only_retained_prefix() {
+    check_gap(false).await;
+}
+
+#[tokio::test]
+async fn restart_at_interior_gap_skips_only_missing_sequence() {
+    check_gap(true).await;
+}
+
+#[tokio::test]
+async fn unlimited_retry_yields_the_only_slot_to_healthy_shard() {
+    let (b, s) = setup_stream();
+    {
+        let mut state = b.0.lock();
+        state.shards = 2;
+        state.high[1] = 4;
+    }
+    let id = create(&s, json!({"BatchSize":1})).await;
+    let drained = Arc::new(AtomicBool::new(false));
+    *s.runtime().handler.lock() = Arc::new(move |event| {
+        let id = &event["Records"][0]["eventID"];
+        if id == "1/4" {
+            drained.store(true, Ordering::SeqCst);
+        }
+        outcome(id == "0/1" && !drained.load(Ordering::SeqCst), json!({}))
+    });
+    let result = tokio::time::timeout(Duration::from_secs(5), poll_with_limit(&s, &id, "one", 1))
+        .await
+        .unwrap();
+    assert!(matches!(result, PollOutcome::Processed { .. }));
+    let ids: Vec<_> = events(&s).into_iter().flatten().collect();
+    assert_eq!(
+        ids,
+        [
+            "0/1", "1/1", "0/1", "1/2", "0/1", "1/3", "0/1", "1/4", "0/1"
+        ]
+    );
+    assert_eq!(s.runtime().max_observed_in_flight.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn role_change_after_read_keeps_invocation_and_dispatch_pinned() {
+    let (b, s) = setup_stream();
+    let id = create(&s, json!({"MaximumRetryAttempts":0})).await;
+    *s.runtime().handler.lock() = Arc::new(|_| outcome(true, json!({})));
+    let gate = Arc::new((Notify::new(), Notify::new()));
+    b.0.lock().read_gate = Some(gate.clone());
+    let run = {
+        let s = s.clone();
+        tokio::spawn(async move { poll(&s, &id, "one").await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.0.notified())
+        .await
+        .unwrap();
+    let mut record = s
+        .metadata()
+        .get_function(NS, "worker")
+        .await
+        .unwrap()
+        .unwrap();
+    record.settings.role_arn = "arn:aws:iam::acme:role/no-stream-access".into();
+    s.metadata()
+        .update_function_configuration(
+            NS,
+            "worker",
+            function::record::ConfigurationUpdate {
+                settings: record.settings,
+                revision_id: "rev-2".into(),
+                last_modified_ms: model::time::now_ms(),
+            },
+            &record.revision_id,
+        )
+        .await
+        .unwrap();
+    gate.1.notify_one();
+    assert!(matches!(run.await.unwrap(), PollOutcome::Processed { .. }));
+    assert_eq!(events(&s), vec![vec!["0/1", "0/2", "0/3"]]);
+    assert_eq!(s.runtime().invocation_roles.lock().as_slice(), &[ROLE]);
+    assert_eq!(b.0.lock().failures.len(), 1);
 }

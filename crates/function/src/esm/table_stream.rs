@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use auth::TemporaryCredentials;
 use http::HeaderValue;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -38,8 +38,32 @@ struct Cycle<C, R> {
     mapping: EventSourceMappingRecord,
     stream: TableStream,
     arn: String,
-    role: String,
+    snapshot: crate::service::FunctionSnapshot,
     cancel: CancellationToken,
+}
+
+// Keep only exclusive sequence bounds during backoff. Left halves are
+// popped first and every attempt re-reads under a fresh authorized snapshot.
+struct Part {
+    end: u64,
+    attempts: u32,
+    bisect: bool,
+}
+
+struct Retry {
+    next: u64,
+    started: u64,
+    ready: Instant,
+    pending: Vec<Part>,
+}
+
+type Retries = BTreeMap<String, Retry>;
+
+#[derive(Default)]
+struct Round {
+    processed: bool,
+    failure: Option<FunctionError>,
+    retries: Retries,
 }
 
 fn invalid() -> FunctionError {
@@ -93,28 +117,44 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> TableStreamPoller<C, R> {
         m: &EventSourceMappingRecord,
         cancel: &CancellationToken,
     ) -> FunctionResult<bool> {
-        let mapping = self
-            .service
-            .metadata()
-            .leased_stream(m, &self.config.owner_id)
-            .await?;
-        let EventSource::TableStream(stream) = mapping.source.clone() else {
-            return Err(invalid());
-        };
-        let snapshot = self
-            .service
-            .resolve_esm_snapshot(&mapping.namespace, &mapping_target(&mapping)?)
-            .await?;
-        let cycle = Arc::new(Cycle {
-            service: self.service.clone(),
-            config: self.config.clone(),
-            arn: mapping.parsed_arns()?.0.to_aws_arn(),
-            mapping,
-            stream,
-            role: snapshot.settings.role_arn,
-            cancel: cancel.clone(),
-        });
-        cycle.run().await
+        let mut retries = Retries::new();
+        let mut processed = false;
+        loop {
+            let mapping = self
+                .service
+                .metadata()
+                .leased_stream(m, &self.config.owner_id)
+                .await?;
+            let EventSource::TableStream(stream) = mapping.source.clone() else {
+                return Err(invalid());
+            };
+            let snapshot = self
+                .service
+                .resolve_esm_snapshot(&mapping.namespace, &mapping_target(&mapping)?)
+                .await?;
+            let cycle = Arc::new(Cycle {
+                service: self.service.clone(),
+                config: self.config.clone(),
+                arn: mapping.parsed_arns()?.0.to_aws_arn(),
+                mapping,
+                stream,
+                snapshot,
+                cancel: cancel.clone(),
+            });
+            let round = cycle.run(retries).await?;
+            processed |= round.processed;
+            if let Some(error) = round.failure {
+                return Err(error);
+            }
+            retries = round.retries;
+            let Some(ready) = retries.values().map(|r| r.ready).min() else {
+                return Ok(processed);
+            };
+            if !round.processed {
+                tokio::time::sleep_until(ready.min(Instant::now() + Duration::from_millis(250)))
+                    .await;
+            }
+        }
     }
 }
 
@@ -125,7 +165,7 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
             .assume_execution_credentials(
                 &self.mapping.namespace,
                 &self.mapping.function_name,
-                &self.role,
+                &self.snapshot.settings.role_arn,
                 30,
             )
             .await
@@ -185,15 +225,14 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
         Ok(Some((token.to_owned(), n)))
     }
 
-    async fn run(self: Arc<Self>) -> FunctionResult<bool> {
+    async fn run(self: Arc<Self>, mut retries: Retries) -> FunctionResult<Round> {
         let arn = self.mapping.parsed_arns()?.0;
         let table = arn.resource.split('/').nth(1).ok_or_else(invalid)?;
         self.call("ListStreams", json!({"TableName":table,"Limit":1}))
             .await?
             .ok_or_else(invalid)?;
         let mut marker = None;
-        let mut processed = false;
-        let mut failure = None;
+        let mut round = Round::default();
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             let mut req = json!({"StreamArn":self.arn});
@@ -235,10 +274,23 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
                     }
                     continue;
                 }
+                let mut retry = retries.remove(&id).unwrap_or_else(|| Retry {
+                    next: 0,
+                    started: model::time::now_ms(),
+                    ready: Instant::now(),
+                    pending: Vec::new(),
+                });
+                if retry.ready > Instant::now() {
+                    round.retries.insert(id, retry);
+                    continue;
+                }
                 let cycle = self.clone();
-                tasks.spawn(async move { cycle.read(&id).await });
+                tasks.spawn(async move {
+                    let result = cycle.read(&id, &mut retry).await;
+                    (id, retry, result)
+                });
                 if tasks.len() >= self.config.node_max_concurrency.clamp(1, 16) {
-                    collect(&mut tasks, &mut processed, &mut failure).await?;
+                    collect(&mut tasks, &mut round).await?;
                 }
             }
             let Some(next) = desc.get("LastEvaluatedShardId") else {
@@ -257,21 +309,31 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
                 .await?;
         }
         while !tasks.is_empty() {
-            collect(&mut tasks, &mut processed, &mut failure).await?;
+            collect(&mut tasks, &mut round).await?;
         }
-        failure.map_or(Ok(processed), Err)
+        Ok(round)
     }
 
-    async fn read(&self, shard: &str) -> FunctionResult<bool> {
+    async fn read(&self, shard: &str, retry: &mut Retry) -> FunctionResult<bool> {
         let store = self.service.metadata();
         let mut checkpoint = store.checkpoint(&self.mapping, shard).await?;
-        let next = checkpoint.as_ref().map(|cp| cp.next);
+        let mut next = checkpoint.as_ref().map(|cp| cp.next);
+        let mut limit = self.mapping.batch_size as usize;
+        if let Some(part) = retry.pending.last() {
+            if next.is_some_and(|n| n != retry.next) {
+                return Err(invalid());
+            }
+            next = Some(retry.next);
+            limit = usize::try_from(part.end.checked_sub(retry.next).ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+        }
         let kind = if next.is_some() {
             "AT_SEQUENCE_NUMBER"
         } else {
             "TRIM_HORIZON"
         };
         let Some((mut token, first)) = self.iterator(shard, kind, next).await? else {
+            retry.pending.clear();
             return self
                 .trim(shard, checkpoint.as_ref(), next.ok_or_else(invalid)?)
                 .await;
@@ -279,10 +341,14 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
         let mut batch = Vec::new();
         let mut bytes = br#"{"Records":[]}"#.len();
         let mut deadline = None;
+        let mut gap = None;
         let closed = loop {
-            let request =
-                json!({"ShardIterator":token,"Limit":self.mapping.batch_size as usize-batch.len()});
+            let request = json!({"ShardIterator":token,"Limit":limit-batch.len()});
             let Some(mut page) = self.call("GetRecords", request).await? else {
+                if !batch.is_empty() {
+                    break false;
+                }
+                retry.pending.clear();
                 return self.trim(shard, checkpoint.as_ref(), first).await;
             };
             let mut full = false;
@@ -291,11 +357,15 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
                 .ok_or_else(invalid)?
                 .drain(..)
             {
-                if !record.is_object()
-                    || sequence(&record)?
-                        != first.checked_add(batch.len() as u64).ok_or_else(invalid)?
-                {
+                let expected = first.checked_add(batch.len() as u64).ok_or_else(invalid)?;
+                let actual = sequence(&record)?;
+                if actual < expected || batch.len() >= limit {
                     return Err(invalid());
+                }
+                if actual > expected {
+                    gap = Some((expected, actual));
+                    full = true;
+                    break;
                 }
                 record["eventSourceARN"] = json!(self.arn);
                 bytes += record.to_string().len() + usize::from(!batch.is_empty());
@@ -312,7 +382,7 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
                 break true;
             };
             token = value.as_str().ok_or_else(invalid)?.to_owned();
-            if batch.is_empty() || batch.len() >= self.mapping.batch_size as usize {
+            if batch.is_empty() || batch.len() >= limit {
                 break false;
             }
             let end = *deadline.get_or_insert_with(|| {
@@ -324,8 +394,17 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
             }
             tokio::time::sleep_until(end.min(Instant::now() + Duration::from_millis(250))).await;
         };
-        if !batch.is_empty() && !self.settle(shard, &batch, &mut checkpoint).await? {
-            return Ok(true);
+        if !batch.is_empty() {
+            self.settle(shard, &batch, &mut checkpoint, retry).await?;
+            if !retry.pending.is_empty() {
+                return Ok(true);
+            }
+        }
+        if let Some((start, end)) = gap {
+            retry.pending.clear();
+            return self
+                .discard_gap(shard, checkpoint.as_ref(), start, end)
+                .await;
         }
         if closed {
             store
@@ -343,18 +422,22 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
 }
 
 async fn collect(
-    tasks: &mut tokio::task::JoinSet<FunctionResult<bool>>,
-    processed: &mut bool,
-    failure: &mut Option<FunctionError>,
+    tasks: &mut tokio::task::JoinSet<(String, Retry, FunctionResult<bool>)>,
+    round: &mut Round,
 ) -> FunctionResult<()> {
-    match tasks
+    let (id, retry, result) = tasks
         .join_next()
         .await
         .ok_or_else(invalid)?
-        .map_err(|e| FunctionError::Service(e.to_string()))?
-    {
-        Ok(did_work) => *processed |= did_work,
-        Err(e) => *failure = Some(e),
+        .map_err(|e| FunctionError::Service(e.to_string()))?;
+    match result {
+        Ok(did_work) => {
+            round.processed |= did_work;
+            if !retry.pending.is_empty() {
+                round.retries.insert(id, retry);
+            }
+        }
+        Err(e) => round.failure = Some(e),
     }
     Ok(())
 }

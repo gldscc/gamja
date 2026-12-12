@@ -1,4 +1,4 @@
-//! Ordered settlement of one bounded batch. The pending stack holds only slice indices.
+//! Ordered settlement of one bounded batch per shard and polling round.
 use super::*;
 use crate::esm::pull::batch_failures;
 use crate::{
@@ -36,13 +36,35 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
         cp: Option<&Checkpoint>,
         first: u64,
     ) -> FunctionResult<bool> {
-        let (_, end) = self
+        let (_, mut end) = self
             .iterator(shard, "TRIM_HORIZON", None)
             .await?
             .ok_or_else(invalid)?;
+        // TRIM_HORIZON can precede an interior hole. AT accepts the first
+        // retained sequence or the position just beyond the high watermark.
         if end <= first {
-            return Err(invalid());
+            end = first;
+            loop {
+                end = end.checked_add(1).ok_or_else(invalid)?;
+                if self
+                    .iterator(shard, "AT_SEQUENCE_NUMBER", Some(end))
+                    .await?
+                    .is_some()
+                {
+                    break;
+                }
+            }
         }
+        self.discard_gap(shard, cp, first, end).await
+    }
+
+    pub(super) async fn discard_gap(
+        &self,
+        shard: &str,
+        cp: Option<&Checkpoint>,
+        first: u64,
+        end: u64,
+    ) -> FunctionResult<bool> {
         self.route(Discard {
             shard,
             first,
@@ -52,11 +74,11 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
             reason: "TrimmedDataAccessException",
         })
         .await?;
-        self.service.metrics().add_trimmed(end - first);
         self.service
             .metadata()
             .commit_position(&self.mapping, &self.config.owner_id, shard, cp, Some(end))
             .await?;
+        self.service.metrics().add_trimmed(end - first);
         Ok(true)
     }
 
@@ -74,15 +96,13 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
             "batchSize":discard.end-discard.first},
             "condition":discard.reason,"approximateInvokeCount":discard.attempts})
         .to_string();
-        let envelope = self
-            .service
-            .prepare_async_event(
-                &m.namespace,
-                &mapping_target(m)?,
-                crate::new_uuid_v4()?,
-                payload,
-            )
-            .await?;
+        let envelope = Service::<C, R>::snapshot_envelope(
+            &m.namespace,
+            &mapping_target(m)?,
+            &self.snapshot,
+            crate::new_uuid_v4()?,
+            payload,
+        );
         let failure = DeadLetterFailure {
             attempts: discard.attempts,
             last_error_type: discard.reason.into(),
@@ -98,7 +118,7 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
                 crate::esm::dispatch_sqs_destination(
                     self.service.runtime(),
                     &envelope,
-                    &self.role,
+                    &self.snapshot.settings.role_arn,
                     30,
                     dest,
                     &envelope.payload,
@@ -122,10 +142,6 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
     async fn invoke(&self, records: &[Value]) -> FunctionResult<Outcome> {
         let m = &self.mapping;
         let target = mapping_target(m)?;
-        let snapshot = self
-            .service
-            .resolve_esm_snapshot(&m.namespace, &target)
-            .await?;
         self.service
             .metadata()
             .leased_stream(m, &self.config.owner_id)
@@ -140,7 +156,7 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
         };
         match self
             .service
-            .invoke_snapshot(&m.namespace, &target, snapshot, input)
+            .invoke_snapshot(&m.namespace, &target, self.snapshot.clone(), input)
             .await
         {
             Ok(InvokeOutput::Completed {
@@ -173,81 +189,75 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
         shard: &str,
         records: &[Value],
         cp: &mut Option<Checkpoint>,
-    ) -> FunctionResult<bool> {
-        let mut pending = vec![(
-            0,
-            records.len(),
-            0u32,
-            self.stream.bisect_batch_on_function_error,
-        )];
-        let started = now_ms();
-        while let Some((lo, hi, retries, bisect)) = pending.pop() {
-            let batch = &records[lo..hi];
-            let first = sequence(&batch[0])?;
-            if retries > 0 {
-                tokio::time::sleep(self.config.retry_delay(retries)).await;
-                if self.stream.maximum_retry_attempts == -1
-                    && self
-                        .iterator(shard, "AT_SEQUENCE_NUMBER", Some(first))
-                        .await?
-                        .is_none()
-                {
-                    self.trim(shard, cp.as_ref(), first).await?;
-                    return Ok(false);
-                }
+        retry: &mut Retry,
+    ) -> FunctionResult<()> {
+        let hi = records.len();
+        let (retries, bisect) = retry
+            .pending
+            .last()
+            .map_or((0, self.stream.bisect_batch_on_function_error), |part| {
+                (part.attempts, part.bisect)
+            });
+        let end = sequence(&records[hi - 1])?
+            .checked_add(1)
+            .ok_or_else(invalid)?;
+        if retry.pending.last().is_some_and(|part| part.end == end) {
+            retry.pending.pop();
+        }
+        let trace = self.service.trace_esm_batch(&self.mapping, hi as u32);
+        let outcome = self.invoke(records).await?;
+        let can_retry = self.stream.maximum_retry_attempts < 0
+            || retries < self.stream.maximum_retry_attempts as u32;
+        let (settled, split) = match outcome {
+            Outcome::Complete => (hi, false),
+            Outcome::Partial(index) => {
+                trace.failed(TraceFailure::BatchFailureResponseError);
+                (index, false)
             }
-            let trace = self
-                .service
-                .trace_esm_batch(&self.mapping, batch.len() as u32);
-            let outcome = self.invoke(batch).await?;
-            let can_retry = self.stream.maximum_retry_attempts < 0
-                || retries < self.stream.maximum_retry_attempts as u32;
-            let (settled, split) = match outcome {
-                Outcome::Complete => (hi, false),
-                Outcome::Partial(index) => {
-                    trace.failed(TraceFailure::BatchFailureResponseError);
-                    (lo + index, false)
-                }
-                Outcome::Failed => {
-                    trace.failed(TraceFailure::Unhandled);
-                    (lo, bisect && hi - lo > 1)
-                }
-            };
-            if settled > lo {
-                self.advance(shard, cp, &records[settled - 1]).await?;
-                trace.checkpoint_advanced((settled - lo) as u32);
-                trace.settled((settled - lo) as u32);
+            Outcome::Failed => {
+                trace.failed(TraceFailure::Unhandled);
+                (0, bisect && hi > 1)
             }
-            if settled == hi {
-                continue;
-            }
+        };
+        if settled > 0 {
+            self.advance(shard, cp, &records[settled - 1]).await?;
+            trace.checkpoint_advanced(settled as u32);
+            trace.settled(settled as u32);
+        }
+        if settled < hi {
             if !can_retry {
-                let end = sequence(&records[hi - 1])?
-                    .checked_add(1)
-                    .ok_or_else(invalid)?;
                 self.route(Discard {
                     shard,
                     first: sequence(&records[settled])?,
                     end,
                     attempts: retries.saturating_add(1),
-                    started,
+                    started: retry.started,
                     reason: "RetryAttemptsExhausted",
                 })
                 .await?;
                 self.advance(shard, cp, &records[hi - 1]).await?;
                 trace.checkpoint_advanced((hi - settled) as u32);
-                continue;
-            }
-            let retry = retries.saturating_add(1);
-            if split {
-                let mid = lo + (hi - lo) / 2;
-                pending.push((mid, hi, retry, true));
-                pending.push((lo, mid, retry, true));
             } else {
-                pending.push((settled, hi, retry, false));
+                let attempts = retries.saturating_add(1);
+                retry.pending.push(Part {
+                    end,
+                    attempts,
+                    bisect: split,
+                });
+                if split {
+                    retry.pending.push(Part {
+                        end: sequence(&records[hi / 2])?,
+                        attempts,
+                        bisect: true,
+                    });
+                }
             }
         }
-        Ok(true)
+        retry.next = cp.as_ref().map_or(sequence(&records[0])?, |cp| cp.next);
+        if let Some(part) = retry.pending.last() {
+            retry.ready = Instant::now() + self.config.retry_delay(part.attempts);
+        }
+        Ok(())
     }
 
     async fn advance(
