@@ -10,7 +10,7 @@ pub use peer_rpc::{
     FRONT_DOOR_PEER_ROLES, listener_peer_roles, serve_unavailable as serve_peer_rpc_unavailable,
 };
 
-use crate::IdVaultService;
+use crate::{IdVaultService, json_fields::req_str};
 use auth::http::front_door::FrontDoorTransport;
 use auth::sigv4::SigV4Request;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -437,13 +437,6 @@ pub(crate) fn parse_json_or_empty(bytes: &[u8]) -> Result<Value> {
     } else {
         parse_json(bytes)
     }
-}
-
-pub(crate) fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
-    v.get(field)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::InvalidArgument(format!("missing field: {field}").into()))
 }
 
 pub(crate) fn json_resp<T: serde::Serialize>(
