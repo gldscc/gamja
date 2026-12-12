@@ -173,8 +173,16 @@ impl Runtime {
             return table_kv::apply_tkv1_with_generation(store, &encoded_ops);
         }
         let batch = table_kv::ValidatedTableKvBatch::new(store, encoded_ops)?;
+        self.submit_kv_batch(table_id, batch)
+    }
+
+    pub(in crate::approval) fn submit_kv_batch(
+        &self,
+        table_id: u64,
+        batch: table_kv::ValidatedTableKvBatch,
+    ) -> Result<Option<u64>> {
         if batch.is_empty() {
-            return store.generation().map(Some);
+            return self.bound.pool.store.generation().map(Some);
         }
         let applied = Arc::new(std::sync::OnceLock::new());
         let footprint = Footprint::Single([volume::journal::approval::Access {

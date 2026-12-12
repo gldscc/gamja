@@ -180,13 +180,25 @@ pub(crate) struct K4ReplicatedAgentPair {
 
 impl K4ReplicatedAgentPair {
     pub(crate) fn start(tag: &str, group_id: u8) -> Result<Self> {
+        Self::open_pair(tag, group_id, None, false)
+    }
+
+    /// A caller-owned root lets a new process reopen both peers after a
+    /// crash without first draining either agent.
+    pub(crate) fn open_pair(
+        tag: &str,
+        group_id: u8,
+        root: Option<&std::path::Path>,
+        promote: bool,
+    ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
+        let root = root.unwrap_or(dir.path());
         let mut listeners = bind_ephemeral_listeners(2).into_iter();
         let p_listener = listeners.next().unwrap();
         let f_listener = listeners.next().unwrap();
         let (p_addr, f_addr) = (p_listener.addr(), f_listener.addr());
 
-        let p_root = dir.path().join("primary");
+        let p_root = root.join("primary");
         let p_name = format!("{tag}-primary");
         let f_name = format!("{tag}-follower");
         let mut p_cfg = k4_agent_cfg(&p_name, "rack-a", &p_root.join("data"), p_addr, false, 32);
@@ -203,9 +215,8 @@ impl K4ReplicatedAgentPair {
                 root: &p_root,
             },
         );
-        let primary = AgentNode::start_with_listener(p_cfg.clone(), p_listener)?;
 
-        let f_root = dir.path().join("follower");
+        let f_root = root.join("follower");
         let mut f_cfg = k4_agent_cfg(&f_name, "rack-b", &f_root.join("data"), f_addr, false, 32);
         attach_repl(
             &mut f_cfg,
@@ -220,6 +231,22 @@ impl K4ReplicatedAgentPair {
                 root: &f_root,
             },
         );
+        let (p_listener, f_listener) = if promote {
+            use gamja_agent::config::ReplicationRole;
+            std::mem::swap(&mut p_cfg, &mut f_cfg);
+            for (cfg, role) in [
+                (&mut p_cfg, ReplicationRole::Primary),
+                (&mut f_cfg, ReplicationRole::Follower),
+            ] {
+                let repl = cfg.replication.as_mut().unwrap();
+                repl.role = role;
+                repl.term += 1;
+            }
+            (f_listener, p_listener)
+        } else {
+            (p_listener, f_listener)
+        };
+        let primary = AgentNode::start_with_listener(p_cfg.clone(), p_listener)?;
         let follower = AgentNode::start_with_listener(f_cfg.clone(), f_listener)?;
 
         assert_eq!(

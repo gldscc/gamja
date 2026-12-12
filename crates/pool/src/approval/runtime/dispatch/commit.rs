@@ -117,6 +117,16 @@ impl Runtime {
             return;
         }
 
+        // A request may have waited across a role change after admission.
+        for stage in prepared.stages[..prepared.survivor_count].iter().flatten() {
+            if let PreparedStage::TableKv(kv) = stage
+                && let Some(expected) = kv.term
+                && !matches!(&active_quorum,BatchQuorum::Primary{term,..} if *term==expected)
+            {
+                fail_survivors(prepared, &Error::Conflict("stale acquisition term".into()));
+                return;
+            }
+        }
         let fast_wire = if matches!(active_quorum, BatchQuorum::Primary { .. }) {
             clone_wire_payloads(&prepared.stages[..prepared.survivor_count])
         } else {
@@ -192,7 +202,12 @@ impl Runtime {
             PreparedContext::Block(_, ctx) => ctx.project(&shared.block, payload, record),
             PreparedContext::Files(ctx) => ctx.project(&shared.files, payload, record),
             PreparedContext::Put(ctx) => ctx.project(&shared.objects, payload, record),
-            PreparedContext::TableKv(ctx) => ctx.project(&pool.store, payload, record),
+            PreparedContext::TableKv(ctx) => ctx.project(
+                &pool.store,
+                payload,
+                record,
+                pool.blob.fabric().map(std::sync::Arc::as_ref),
+            ),
         }
     }
 
