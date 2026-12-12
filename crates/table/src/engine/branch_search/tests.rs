@@ -1181,7 +1181,7 @@ fn branch_sparse_and_multivec_break_main_cutoff_ties_by_table_key() {
 fn branch_multivec_scores_captured_version_after_main_update() {
     use crate::engine::hybrid_search::{
         fusion::FilterStage,
-        legs::{SearchLeg, execute_leg},
+        legs::{LegExecCtx, MultivecLegInput, run_multivec_leg},
         with_hybrid_scratch,
     };
 
@@ -1209,11 +1209,13 @@ fn branch_multivec_scores_captured_version_after_main_update() {
     let shadowed = HashSet::new();
     let score = |snapshot| {
         with_hybrid_scratch(|scratch| {
-            execute_leg(
-                &engine,
-                snapshot,
-                tid,
-                SearchLeg::MultiVectorMaxSim {
+            run_multivec_leg(
+                &LegExecCtx {
+                    engine: &engine,
+                    snap: snapshot,
+                    table_id: tid,
+                },
+                MultivecLegInput {
                     spec,
                     query_vectors: &query,
                     top_k: 1,
@@ -1222,7 +1224,7 @@ fn branch_multivec_scores_captured_version_after_main_update() {
                 &FilterStage::Unfiltered,
                 scratch,
             )
-            .map(|output| output.into_multivec().0)
+            .map(|(hits, _)| hits)
         })
         .unwrap()
     };

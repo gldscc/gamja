@@ -13,7 +13,7 @@ use crate::{
         TableEngine,
         hybrid_search::{
             fusion::FilterStage,
-            legs::{SearchLeg, execute_leg, plan_payload_filter},
+            legs::{LegExecCtx, MultivecLegInput, plan_payload_filter, run_multivec_leg},
             with_hybrid_scratch,
         },
     },
@@ -92,11 +92,13 @@ pub(super) fn execute_multivec_branch_query(
         // Set 1: Main multi-vector index excluding shadowed docs and respecting payload filter.
         if !filter_stage.is_empty_exact() {
             let shadowed_doc_ids = delta.shadowed_doc_ids(&snap, req.table_id)?;
-            let (main_hits, index_len) = execute_leg(
-                engine,
-                &snap,
-                req.table_id,
-                SearchLeg::MultiVectorMaxSim {
+            let (main_hits, index_len) = run_multivec_leg(
+                &LegExecCtx {
+                    engine,
+                    snap: &snap,
+                    table_id: req.table_id,
+                },
+                MultivecLegInput {
                     spec: mv_spec,
                     query_vectors: &req.query_vectors,
                     top_k: req.top_k,
@@ -104,8 +106,7 @@ pub(super) fn execute_multivec_branch_query(
                 },
                 &filter_stage,
                 scratch,
-            )?
-            .into_multivec();
+            )?;
             main_index_len = index_len;
             for (key, score) in main_hits {
                 push_top_k(&mut heap, req.top_k, score, key, || None);
