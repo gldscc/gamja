@@ -332,7 +332,7 @@ async fn kvstore_direct_tls_sni_routing_and_unknown_sni_and_plaintext_rejection(
 
     let mut sni_routes = BTreeMap::new();
     sni_routes.insert(
-        "kv-a.gamja.local".into(),
+        "KV-A.gamja.local".into(),
         UpstreamTarget::new(up_a.to_string(), "gamja-gw-kvstore"),
     );
     sni_routes.insert(
@@ -348,7 +348,7 @@ async fn kvstore_direct_tls_sni_routing_and_unknown_sni_and_plaintext_rejection(
         listener_cfg: TcpListenerConfig {
             bind: front_addr,
             default_upstream: UpstreamTarget::new(up_a.to_string(), "gamja-gw-kvstore"),
-            sni_routes,
+            sni_routes: sni_routes.try_into().expect("unique routes"),
         },
         server_tls: pki.ext_server_tls(&dir),
         pg_direct_server_tls: None,
