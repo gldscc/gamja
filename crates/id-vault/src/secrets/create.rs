@@ -169,6 +169,14 @@ impl SecretsManager {
         let (plain, binary) = extract_secret_bytes(body)?;
         let token = body.get("ClientRequestToken").and_then(Value::as_str);
         if let Some(existing) = self.replayed_version(meta, token, &plain, binary)? {
+            // The token may have appeared after authorization. Only report stages
+            // from the same metadata snapshot, including its tags and deletion state.
+            let (_, current) = self
+                .load_for_write(&meta.tenant, &meta.branch, &meta.name)?
+                .ok_or(Error::NotFound)?;
+            if current != previous {
+                return Err(Error::Conflict("secret changed during token replay".into()));
+            }
             return Ok(existing);
         }
         let version = self.prepare_secret_version(meta, &plain, binary, token, stages)?;
@@ -578,7 +586,22 @@ mod tests {
         let tenant = caller.principal.namespace();
         let body = json!({"SecretId":path,"SecretString":"iris","ClientRequestToken":"violet"});
         manager.handle_target("CreateSecret", &json!({"Name":path}), &caller, &opts)?;
-        manager.handle_target("PutSecretValue", &body, &caller, &opts)?;
+        let snapshot = || manager.resolve_for_write(tenant, DEFAULT_BRANCH, path);
+        // A reads the empty secret, then B commits the same token.
+        let before_insert = snapshot()?;
+        let committed = manager.put_secret_value(&body, &caller, snapshot()?)?;
+        let (meta, after_insert) = snapshot()?;
+        assert_eq!(meta.next_ver_num, 2);
+        assert!(matches!(
+            manager.put_secret_value(&body, &caller, before_insert),
+            Err(Error::Conflict(_))
+        ));
+        let retried = manager.put_secret_value(&body, &caller, snapshot()?)?;
+        assert_eq!(retried.aws["VersionId"], "violet");
+        assert_eq!(retried.aws["VersionStages"], json!(["AWSCURRENT"]));
+        assert_eq!(retried.version_num, committed.version_num);
+        assert_eq!(retried.version_num, 1);
+        assert_eq!(snapshot()?.1, after_insert);
         let row = || {
             manager.store.get_item(
                 manager.store.ids.vault_secrets,
@@ -588,7 +611,6 @@ mod tests {
         };
         let original = row()?.unwrap();
         manager.vault_kv_put(path, &json!({"data":{"n":2}}), &caller, &opts)?;
-        let snapshot = || manager.resolve_for_write(tenant, DEFAULT_BRANCH, path);
         let (mut meta, raw) = snapshot()?;
         let replay = manager.put_secret_value(&body, &caller, snapshot()?)?;
         assert_eq!(replay.version_num, 1);
