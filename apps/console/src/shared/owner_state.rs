@@ -69,7 +69,7 @@ pub(crate) trait OwnerStateBackend: Send + Sync {
     /// Delete a legacy `"branch"` row AFTER `adopt_legacy_owner` has durably succeeded.
     #[cfg(feature = "user")]
     fn remove_legacy_branch_owner(&self, branch_id: &str) -> Result<()>;
-    #[cfg(all(test, feature = "user"))]
+    #[cfg(all(any(test, feature = "test-support"), feature = "user"))]
     fn save_legacy_branch_owner(&self, branch_id: &str, raw_owner: &[u8]) -> Result<()>;
     /// Returns `true` once the one-shot legacy branch owner migration marker has been persisted.
     #[cfg(feature = "user")]
@@ -293,7 +293,7 @@ impl OwnerStateBackend for TableOwnerStateBackend {
         self.delete_record(KIND_LEGACY_BRANCH_OWNER, branch_id)
     }
 
-    #[cfg(all(test, feature = "user"))]
+    #[cfg(all(any(test, feature = "test-support"), feature = "user"))]
     fn save_legacy_branch_owner(&self, branch_id: &str, raw_owner: &[u8]) -> Result<()> {
         self.put_record(KIND_LEGACY_BRANCH_OWNER, branch_id, raw_owner)
     }
@@ -388,7 +388,7 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
         Err(controller_unavailable())
     }
 
-    #[cfg(all(test, feature = "user"))]
+    #[cfg(all(any(test, feature = "test-support"), feature = "user"))]
     fn save_legacy_branch_owner(&self, _branch_id: &str, _raw_owner: &[u8]) -> Result<()> {
         Err(controller_unavailable())
     }

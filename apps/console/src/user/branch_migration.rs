@@ -268,18 +268,21 @@ impl UserOpsService {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+mod fixture;
+#[cfg(feature = "test-support")]
+pub use fixture::BranchMigrationFixture;
+
 #[cfg(test)]
 mod tests {
+    use super::fixture::setup_roles;
     use super::*;
     use crate::{
         branch_ops::{InMemoryBranchBackend, RpcBranchBackend},
-        router::user::UserHttpAuth,
         shared::owner_state::InMemoryOwnerStateBackend,
         user_ops::{UserApiError, tests::test_user_ops},
     };
-    use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput};
     use contracts::{
-        authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
         branch::{AsOfPoint, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
         branch_rpc::{
             BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, decode_branch_rpc_req,
@@ -288,115 +291,11 @@ mod tests {
         rpc_wire::decode_rpc_wire,
     };
     use model::binary::Magic;
-    use std::{collections::BTreeMap, time::Instant};
+    use std::time::Instant;
     use transport::{
         AgentEndpoint, AgentPool, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
         MultiplexRouter, MultiplexServices,
     };
-
-    async fn setup_roles(ops: &UserOpsService) -> (UserHttpAuth, UserHttpAuth, UserHttpAuth) {
-        let actor = ActorAuthority::root();
-        let store = ops.authority.authorizer().store();
-        for ns in ["tenant-a", "tenant-b", "root"] {
-            store
-                .upsert_namespace(
-                    &actor,
-                    UpsertNamespaceInput {
-                        namespace: ns.into(),
-                        display_name: None,
-                        description: None,
-                        boundary_policy_json: None,
-                    },
-                )
-                .unwrap();
-        }
-        let make_role = |ns: &str, name: &str, policy: &str, admin: bool| {
-            store
-                .upsert_role(
-                    &actor,
-                    UpsertRoleInput {
-                        namespace: ns.into(),
-                        name: name.into(),
-                        description: None,
-                        trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
-                        attached_policies: vec![],
-                        inline_policy_json: Some(policy.into()),
-                        permission_boundary: None,
-                        max_session_secs: 3600,
-                        allow_console_admin: admin,
-                        enabled: true,
-                    },
-                )
-                .unwrap();
-        };
-        make_role(
-            "tenant-a",
-            "dev-a",
-            r#"{"Version":"2012-10-17","Statement":[
-                {"Effect":"Allow","Action":"branch:*","Resource":"arn:gamja:branch:*:tenant-a:stack/*"},
-                {"Effect":"Allow","Action":"branch:GetBranch","Resource":"arn:gamja:branch:*:projection:*"},
-                {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]}
-            ]}"#,
-            false,
-        );
-        make_role(
-            "tenant-b",
-            "dev-b",
-            r#"{"Version":"2012-10-17","Statement":[
-                {"Effect":"Allow","Action":"branch:*","Resource":"arn:gamja:branch:*:tenant-b:stack/*"},
-                {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]}
-            ]}"#,
-            false,
-        );
-        make_role(
-            "root",
-            "ops-admin",
-            r#"{"Version":"2012-10-17","Statement":[
-                {"Effect":"Allow","Action":"*","Resource":"*"}
-            ]}"#,
-            true,
-        );
-
-        let mk_auth = |ns: &str, role: &str, user: &str| {
-            let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
-                kind: PrincipalKind::RoleSession,
-                arn: format!("arn:gamja:iam::{ns}:role/{role}"),
-                namespace: ns.into(),
-                userid: user.into(),
-                role_name: Some(role.into()),
-                role_session_name: Some(user.into()),
-                source_identity: None,
-                issuer: Some("https://idp".into()),
-                sub: Some(user.into()),
-                aud: Vec::new(),
-                tags: BTreeMap::new(),
-                transitive_tag_keys: Vec::new(),
-                claims: BTreeMap::new(),
-                auth_method: AuthMethod::OidcCookie,
-                expires_at: None,
-                revocation_epoch: None,
-                scim_active: true,
-                access_key_id: None,
-                service_account_id: None,
-                peer_node_id: None,
-            })
-            .unwrap();
-            UserHttpAuth {
-                principal: BranchOwner::from(&principal).into_inner(),
-                cookie: String::new(),
-                csrf_token: String::new(),
-                signing_access_key: None,
-                signing_credential: None,
-                authz_principal: Some(principal),
-            }
-        };
-
-        (
-            mk_auth("tenant-a", "dev-a", "alice"),
-            mk_auth("tenant-b", "dev-b", "bob"),
-            mk_auth("root", "ops-admin", "admin-user"),
-        )
-    }
 
     #[tokio::test]
     async fn upgrade_migration_adopts_unrelated_prefix_and_no_prefix_and_resumes_after_crash()
@@ -409,7 +308,7 @@ mod tests {
             .await
             .with_branch_catalog(branches.clone())
             .with_owner_state_backend(owners.clone());
-        let (alice, _bob, _admin) = setup_roles(&ops).await;
+        let (alice, _bob, _admin) = setup_roles(&ops)?;
 
         // Seed legacy branches created pre-GJBR02 (owner: None) with legacy owner rows pointing
         // to `alice`, including one with an unrelated account prefix (`tenant-b/...`) and one
@@ -463,7 +362,7 @@ mod tests {
             .await
             .with_branch_catalog(branches.clone())
             .with_owner_state_backend(owners.clone());
-        let (alice, bob, _admin) = setup_roles(&ops).await;
+        let (alice, bob, _admin) = setup_roles(&ops)?;
         assert_eq!(ops.user_list_branches(&alice, None).await.unwrap().len(), 2);
 
         // A fresh serving worker replays the idempotent adoption, then writes the marker.
@@ -534,7 +433,7 @@ mod tests {
             .await
             .with_branch_catalog(branches.clone())
             .with_owner_state_backend(owners.clone());
-        let (alice, _bob, admin) = setup_roles(&ops).await;
+        let (alice, _bob, admin) = setup_roles(&ops)?;
 
         let bad_branch = BranchId::parse("legacy/corrupt-owner")?;
         let anon_branch = BranchId::parse("legacy/anon-owner")?;
@@ -616,7 +515,7 @@ mod tests {
             .await
             .with_branch_catalog(branches.clone())
             .with_owner_state_backend(owners.clone());
-        let (alice, bob, _admin) = setup_roles(&ops).await;
+        let (alice, bob, _admin) = setup_roles(&ops)?;
 
         let legacy_id = BranchId::parse("tenant-b/pre-activation")?;
         branches.create_branch(&CreateBranchReq {
@@ -740,7 +639,7 @@ mod tests {
         let ops = test_user_ops(None)
             .await
             .with_branch_catalog(Arc::new(RpcBranchBackend::new(pool.branch_client()?)));
-        let (alice, _, _) = setup_roles(&ops).await;
+        let (alice, _, _) = setup_roles(&ops)?;
         let branch_id = BranchId::parse("blocked-before-activation")?;
         let result = ops
             .user_create_branch(
@@ -784,7 +683,7 @@ mod tests {
             .await
             .with_branch_catalog(branches.clone())
             .with_owner_state_backend(owners.clone());
-        let (alice, bob, _) = setup_roles(&ops).await;
+        let (alice, bob, _) = setup_roles(&ops)?;
         let branch_id = BranchId::parse("reused-name")?;
         let req = CreateBranchReq {
             branch_id: branch_id.clone(),
@@ -848,7 +747,7 @@ mod tests {
             .await
             .with_branch_catalog(branches.clone())
             .with_owner_state_backend(owners.clone());
-        let (alice, bob, _) = setup_roles(&ops).await;
+        let (alice, bob, _) = setup_roles(&ops)?;
         let console_id = BranchId::parse("recreated-via-console")?;
         let direct_id = BranchId::parse("recreated-via-catalog")?;
         let request = |branch_id: &BranchId| CreateBranchReq {
@@ -916,104 +815,6 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(ops.user_list_branches(&bob, None).await.unwrap().len(), 2);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn projection_branch_denies_stranded_legacy_owner() -> Result<()> {
-        // A failed legacy row cleanup left Alice's ID pointing at a different shard's
-        // ownerless projection. Pool tests cover the stored frame and adoption rules.
-        let branch_id = BranchId::parse("recreated-with-projection")?;
-        let projected_branch =
-            InMemoryBranchBackend::default().create_branch(&CreateBranchReq {
-                branch_id: branch_id.clone(),
-                parent_branch: None,
-                scope: BranchScope::Namespace("projection:stranded-owner".into()),
-                as_of: None,
-                owner: None,
-            })?;
-        let mut router = MultiplexRouter::new();
-        router.register(ExtensionRoute::new(
-            PATH_BRANCH_CALL,
-            ExtensionRbacPolicy::roles([pki::PeerRole::Console]),
-            Arc::new({
-                let branch = projected_branch.clone();
-                move |ctx: ExtensionContext| {
-                    let branch = branch.clone();
-                    async move {
-                        let reply = match decode_branch_rpc_req(&ctx.body)? {
-                            BranchRpcReq::GetFrameFormat => {
-                                BranchRpcResp::FrameFormat(BranchFrameFormat::Gjbr02)
-                            }
-                            BranchRpcReq::GetBranch(id) if id == branch.branch_id => {
-                                BranchRpcResp::Branch(Some(branch))
-                            }
-                            BranchRpcReq::ListBranches { .. } => {
-                                BranchRpcResp::Branches(vec![branch])
-                            }
-                            BranchRpcReq::AdoptLegacyOwner { branch_id, .. }
-                                if branch_id == branch.branch_id =>
-                            {
-                                return Err(Error::Conflict("ownerless GJBR02 projection".into()));
-                            }
-                            _ => {
-                                return Err(Error::InvalidArgument(
-                                    "unexpected projection request".into(),
-                                ));
-                            }
-                        };
-                        Ok(encode_branch_rpc_resp(&reply)?.into())
-                    }
-                }
-            }),
-        ))?;
-        let pki = crate::test_mtls::get();
-        let server = pki.serve(MultiplexServices::default().with_router(router)?)?;
-        let pool = AgentPool::direct(AgentEndpoint::direct(server.address()), pki.pool_cfg())?;
-        let owners = Arc::new(InMemoryOwnerStateBackend::default());
-        let ops = test_user_ops(None)
-            .await
-            .with_branch_catalog(Arc::new(RpcBranchBackend::new(pool.branch_client()?)))
-            .with_owner_state_backend(owners.clone());
-        let (alice, _, _) = setup_roles(&ops).await;
-        owners.save_legacy_branch_owner(branch_id.as_str(), alice.principal.as_bytes())?;
-        ops.authorize_branch_scope(&alice, &projected_branch.scope, false)
-            .await
-            .expect("the projection branch scope permits IAM reads for Alice");
-        for migrated in [false, true] {
-            if migrated {
-                assert_eq!(
-                    ops.run_branch_owner_migration().await?,
-                    MigrationOutcome::Unresolved
-                );
-                assert_eq!(ops.branch_migration_metrics().snapshot().conflict_total, 1);
-            }
-            assert!(matches!(
-                ops.validate_user_branch_selector(&alice, Some(branch_id.as_str()))
-                    .await,
-                Err(UserApiError::Forbidden("cross-tenant branch access denied"))
-            ));
-            assert!(
-                ops.user_list_branches(&alice, None)
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-            assert!(matches!(
-                ops.user_delete_branch(
-                    &alice,
-                    &DeleteBranchReq {
-                        branch_id: branch_id.clone()
-                    }
-                )
-                .await,
-                Err(UserApiError::Forbidden("cross-tenant branch access denied"))
-            ));
-            assert_eq!(
-                ops.catalogs.branches.get_branch(&branch_id)?,
-                projected_branch
-            );
-        }
         Ok(())
     }
 
@@ -1123,7 +924,7 @@ mod tests {
                 .with_branch_catalog(Arc::new(RpcBranchBackend::new(pool.branch_client()?)))
                 .with_owner_state_backend(owners.clone()),
         );
-        let (alice, bob, _) = setup_roles(&ops).await;
+        let (alice, bob, _) = setup_roles(&ops)?;
         assert_eq!(ops.user_list_branches(&alice, None).await.unwrap().len(), 2);
         let probes_before_retry = probes.load(Ordering::Relaxed);
         let (stop, stopping) = watch::channel(false);
