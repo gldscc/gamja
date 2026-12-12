@@ -401,7 +401,18 @@ impl DirectoryService {
         group_name: &str,
         ttl_secs: Option<u64>,
     ) -> Result<GroupMembership> {
-        let expires_at_sec = ttl_secs.map(|d| now_secs().saturating_add(d));
+        let expires_at_sec = ttl_secs
+            .map(|ttl| {
+                now_secs()
+                    .checked_add(ttl)
+                    .filter(|_| ttl > 0)
+                    .ok_or_else(|| {
+                        Error::InvalidArgument(
+                            "ttl_secs must be positive and fit the expiration timestamp".into(),
+                        )
+                    })
+            })
+            .transpose()?;
         let mem = GroupMembership {
             tenant: tenant.to_owned(),
             user_id: user_id.to_owned(),
