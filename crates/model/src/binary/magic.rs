@@ -116,6 +116,8 @@ define_magics! {
     // --- Branch & Objects (crates/branch, crates/objects) ---
     /// Branch reference sealed binary frame (`crates/branch/src/codec.rs`).
     BranchRef => b"GJBR01",
+    /// Resumable branch merge progress sealed binary frame (`crates/branch/src/codec.rs`).
+    BranchMergeProgress => b"GJBM01",
     /// Branch object record header (`crates/objects/src/branch_codec.rs`).
     BranchObjectRecord => b"\x82BROBJ1\0",
 
@@ -407,7 +409,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 119);
+        assert_eq!(Magic::ALL.len(), 120);
     }
 
     #[test]

@@ -6,8 +6,8 @@ use crate::{
         BlockVolumeRestoreResp, VolumeId,
     },
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchScope, CreateBranchReq,
-        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchId, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq,
+        DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
     },
     rpc_wire::{decode_rpc_wire, encode_rpc_wire},
 };
@@ -40,7 +40,7 @@ pub enum BranchRpcResp {
     Branch(Option<BranchRef>),
     ResolvedGen(u64),
     CreatedBranch(BranchRef),
-    Diff(Vec<BranchDiffEntry>),
+    Diff(DiffPage),
     Merge(MergeReport),
     Unit,
     BlockVolumes(Vec<BlockVolumeInfo>),

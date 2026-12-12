@@ -11,6 +11,10 @@ pub use branch::{
     BranchedObjectService, ObjectBranchStore, ObjectBranchView, SyncBlobPort, SyncNamespacePort,
     decode_branch_object_key, encode_branch_object_key,
 };
+pub use branch_codec::{
+    BranchObjectEntry, dataset_obj_key, dataset_obj_prefix, decode_branch_entry,
+    parse_dataset_obj_key,
+};
 
 use contracts::{
     BlobPort, NamespacePort, ObjectPublication, ObjectService,

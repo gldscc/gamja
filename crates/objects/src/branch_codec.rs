@@ -32,7 +32,7 @@ pub fn decode_branch_object_key(raw_key: &str) -> Result<Option<(BranchSelector,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum BranchObjectEntry {
+pub enum BranchObjectEntry {
     Deleted,
     LiveReceipt {
         modified_secs: Option<u64>,
@@ -41,7 +41,7 @@ pub(crate) enum BranchObjectEntry {
     },
 }
 
-pub(crate) fn dataset_obj_prefix(dataset: DatasetId) -> Vec<u8> {
+pub fn dataset_obj_prefix(dataset: DatasetId) -> Vec<u8> {
     let mut out = Vec::with_capacity(BRANCH_OBJ_PREFIX.len() + 9);
     out.extend_from_slice(BRANCH_OBJ_PREFIX);
     out.extend_from_slice(&dataset.0.to_be_bytes());
@@ -49,7 +49,7 @@ pub(crate) fn dataset_obj_prefix(dataset: DatasetId) -> Vec<u8> {
     out
 }
 
-pub(crate) fn dataset_obj_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
+pub fn dataset_obj_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
     validate_object_key_len(key)?;
     let mut out = Vec::with_capacity(BRANCH_OBJ_PREFIX.len() + 9 + key.len());
     out.extend_from_slice(BRANCH_OBJ_PREFIX);
@@ -57,6 +57,20 @@ pub(crate) fn dataset_obj_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> 
     out.push(b'/');
     out.extend_from_slice(key.as_bytes());
     Ok(out)
+}
+
+/// Parse `\x82obj/<dataset_id_be>/<key>` into `(DatasetId, &str)`.
+pub fn parse_dataset_obj_key(raw: &[u8]) -> Option<(DatasetId, &str)> {
+    let rest = raw.strip_prefix(BRANCH_OBJ_PREFIX)?;
+    if rest.len() < 10 || rest[8] != b'/' {
+        return None;
+    }
+    let ds = DatasetId(model::binary::read_u64_be(&rest[..8]).ok()?);
+    let key = std::str::from_utf8(&rest[9..]).ok()?;
+    if key.is_empty() {
+        return None;
+    }
+    Some((ds, key))
 }
 
 pub(crate) fn encode_deleted_entry() -> Vec<u8> {
@@ -116,7 +130,7 @@ fn decode_receipt_payload_bytes(raw: &[u8]) -> Result<Option<(PreparedReceipt, &
     )))
 }
 
-pub(crate) fn decode_branch_entry(raw: &[u8]) -> Result<BranchObjectEntry> {
+pub fn decode_branch_entry(raw: &[u8]) -> Result<BranchObjectEntry> {
     if let Some((receipt, meta_bytes)) = decode_receipt_payload_bytes(raw)? {
         if meta_bytes.len() < 13 {
             return Err(Error::Corruption("truncated branch receipt meta".into()));

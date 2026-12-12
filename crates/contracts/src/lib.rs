@@ -20,6 +20,8 @@ pub mod auto_rag;
 pub mod block;
 #[cfg(feature = "object")]
 pub mod branch;
+#[cfg(feature = "object")]
+pub mod branch_merge;
 #[cfg(all(feature = "object", feature = "block"))]
 pub mod branch_rpc;
 pub mod console;
@@ -101,9 +103,10 @@ pub use auto_rag::{
 };
 #[cfg(feature = "object")]
 pub use branch::{
-    AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchPort, BranchRef, BranchScope,
-    BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH,
-    MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
+    ApplyReport, AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchMergeApplier,
+    BranchPort, BranchRef, BranchScope, BranchSelector, BranchStatus, CreateBranchReq,
+    DeleteBranchReq, DiffBranchReq, DiffKey, DiffPage, MAIN_BRANCH, MemberService, MergeBranchReq,
+    MergeCtx, MergeReport, MergeStrategy, TableMergePort, TypedChange, TypedChangePayload,
 };
 #[cfg(feature = "control")]
 pub use quarantine::QuarantineSet;

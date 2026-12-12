@@ -3,7 +3,8 @@
 
 use bytes::Bytes;
 use contracts::branch::BranchId;
-use model::{Error, Result};
+use model::{CachePadded, Error, Result};
+use parking_lot::{Mutex, MutexGuard};
 use volume::Value;
 
 /// Catalog metadata key prefix: `\x82branch/<branch_id>`.
@@ -32,17 +33,42 @@ pub const HIST_GEN_MARKER_VALUE: [u8; 2] = HIST_GEN_FORMAT_VERSION.to_be_bytes()
 pub const OHIST: &[u8] = b"\x82branch_ohist/";
 /// Per-branch internal state prefix: `\x82branch_state/<branch_id>`.
 pub const STATE: &[u8] = b"\x82branch_state/";
+/// Resumable merge progress checkpoint prefix: `\x82branch_merge/<merge_id>`.
+pub const MERGE_PROGRESS: &[u8] = b"\x82branch_merge/";
 /// Main trunk mutation tracker key.
 pub const MAIN_LAST_GEN: &[u8] = b"\x82branch_main/last_write_gen";
 
 /// Number of striped lock shards for per-branch overlay serialization.
 pub const BRANCH_LOCK_SHARDS: usize = 64;
+static CATALOG_LOCK: Mutex<()> = Mutex::new(());
+static OVERLAY_LOCKS: [CachePadded<Mutex<()>>; BRANCH_LOCK_SHARDS] =
+    [const { CachePadded::new(Mutex::new(())) }; BRANCH_LOCK_SHARDS];
+static MERGE_LOCKS: [CachePadded<Mutex<()>>; BRANCH_LOCK_SHARDS] =
+    [const { CachePadded::new(Mutex::new(())) }; BRANCH_LOCK_SHARDS];
+
+/// Lifecycle mutations take catalog before overlay. Service writes take overlay before table.
+pub fn lock_catalog() -> MutexGuard<'static, ()> {
+    CATALOG_LOCK.lock()
+}
+
+pub fn lock_overlay(branch_id: &BranchId) -> MutexGuard<'static, ()> {
+    OVERLAY_LOCKS[branch_lock_shard(branch_id)].lock()
+}
+
+/// Serializes a merge identifier for the entire invocation, independently of catalog/overlay locks.
+pub fn lock_merge(merge_id: &str) -> MutexGuard<'static, ()> {
+    MERGE_LOCKS[lock_shard(merge_id.as_bytes())].lock()
+}
 
 /// Map `branch_id` to a deterministic 64-shard overlay lock index (`0..BRANCH_LOCK_SHARDS`).
 #[inline]
 pub fn branch_lock_shard(branch_id: &BranchId) -> usize {
+    lock_shard(branch_id.as_bytes())
+}
+
+fn lock_shard(bytes: &[u8]) -> usize {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in branch_id.as_str().as_bytes() {
+    for &byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
@@ -116,6 +142,7 @@ pub fn is_internal_branch_key(key: &[u8]) -> bool {
         || key.starts_with(HIST_GEN_META)
         || key.starts_with(OHIST)
         || key.starts_with(STATE)
+        || key.starts_with(MERGE_PROGRESS)
         || key == MAIN_LAST_GEN
 }
 
@@ -190,6 +217,20 @@ pub fn decode_overlay_value_owner(raw: Value) -> Result<Option<Bytes>> {
         OverlayEntry::Live(_) => Ok(Some(Bytes::from_owner(raw).slice(1..))),
         OverlayEntry::Tombstone => Ok(None),
     }
+}
+
+/// Encode resumable merge progress key: `\x82branch_merge/<merge_id>`.
+pub fn branch_merge_key(merge_id: &str) -> Result<Vec<u8>> {
+    contracts::branch::validate_merge_id(merge_id)?;
+    let mut key = Vec::with_capacity(MERGE_PROGRESS.len() + merge_id.len());
+    key.extend_from_slice(MERGE_PROGRESS);
+    key.extend_from_slice(merge_id.as_bytes());
+    Ok(key)
+}
+
+/// Per-incarnation merge binding; the NUL discriminator cannot occur in a validated merge ID.
+pub fn branch_merge_binding_key(branch_id: &BranchId) -> Vec<u8> {
+    [MERGE_PROGRESS, b"\0", branch_id.as_bytes()].concat()
 }
 
 /// Encode catalog metadata key: `\x82branch/<branch_id>`.
