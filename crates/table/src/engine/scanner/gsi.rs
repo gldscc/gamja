@@ -4,9 +4,12 @@
 use super::{PageCollector, PreparedQuery, gsi_sk_bounds, lsi_sk_bounds};
 use crate::{
     engine::{
+        TableEngine,
+        cdc_gate::has_async_gsi,
+        pipeline::decode_and_project_row,
         projection::{
-            resolve_gsi_item_from_snap_with_limit, resolve_lsi_item_from_snap,
-            validate_key_against_schema,
+            GsiCandidate, LocalGsiResolver, check_split_range, current_gsi_projection,
+            load_split_state_snapshot, resolve_lsi_item_from_snap, validate_key_against_schema,
         },
         store_io::scan_snapshot_range,
     },
@@ -139,7 +142,7 @@ pub(super) fn execute_lsi_query(
 
 pub(super) fn execute_gsi_query(
     snap: &Snapshot,
-    slab: &dyn contracts::slab::SlabPort,
+    engine: &TableEngine,
     req: &QueryReq,
     prepared: &PreparedQuery<'_>,
     gsi: &GlobalSecondaryIndex,
@@ -156,38 +159,74 @@ pub(super) fn execute_gsi_query(
     )?;
     let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
 
+    let schema = &prepared.schema;
+    let now_secs = (engine.now_ms)() / 1000;
+    // Synchronous platform indexes are always written alongside the base row.
+    let resolver = if has_async_gsi(schema) {
+        engine.gsi_resolver.as_ref()
+    } else {
+        &LocalGsiResolver
+    };
+    let route = resolver.begin(schema.id, &gsi.name, &prepared.parsed.pk)?;
+    let split = load_split_state_snapshot(snap, schema.id)?;
+    let local = |key: &TableKey| {
+        check_split_range(&split, schema.id, &key.pk)?;
+        snap.get_with(&keys::row_key(schema.id, key)?, |raw| {
+            decode_and_project_row(
+                snap,
+                engine.slab_port().as_ref(),
+                raw,
+                None,
+                schema.max_item_bytes(),
+            )
+        })
+        .map(Option::flatten)
+    };
+    // Reserve room for framing even when every owner row is at the schema limit.
+    let batch_size = (contracts::table::MAX_WIRE_FRAME_BYTES / 2 / schema.max_item_bytes())
+        .clamp(1, contracts::table::MAX_BATCH_GET_ITEMS)
+        .min(req.limit.max(1));
+    let mut candidates = Vec::with_capacity(batch_size);
+    let consume = |page: &mut PageCollector<'_>, batch: &mut Vec<GsiCandidate>| -> Result<bool> {
+        let rows = route.resolve(schema, batch, &local)?;
+        if rows.len() != batch.len() {
+            return Err(Error::corruption(
+                "GSI resolver returned wrong batch length",
+            ));
+        }
+        for (candidate, row) in batch.drain(..).zip(rows) {
+            if !page.has_budget() {
+                return Ok(false);
+            }
+            if let Some(row) = row
+                && let Some(item) = current_gsi_projection(schema, gsi, &candidate, row, now_secs)?
+            {
+                page.accept(candidate.index, item)?;
+            }
+        }
+        Ok(true)
+    };
     scan_snapshot_range(
         snap,
         &range_start,
         range_end.as_deref(),
         start_after.as_deref(),
         req.scan_index_forward,
-        |k, v| {
+        |k, _| {
             if !page.has_budget() {
                 return Ok(false);
             }
-            let (gsi_pk, gsi_sk, base_key) = keys::decode_gsi_key(req.table_id, gsi_id, k)?;
-            let Some(item) = resolve_gsi_item_from_snap_with_limit(
-                snap,
-                slab,
-                &prepared.schema,
-                gsi,
-                &base_key,
-                v,
-            )?
-            else {
-                return Ok(true);
-            };
-            page.accept(
-                TableKey {
-                    pk: gsi_pk,
-                    sk: gsi_sk,
-                },
-                item,
-            )?;
-            Ok(true)
+            let (pk, sk, base) = keys::decode_gsi_key(req.table_id, gsi_id, k)?;
+            candidates.push(GsiCandidate {
+                index: TableKey { pk, sk },
+                base,
+            });
+            Ok(candidates.len() < batch_size || consume(&mut page, &mut candidates)?)
         },
     )?;
-
+    if !candidates.is_empty() {
+        consume(&mut page, &mut candidates)?;
+    }
+    route.revalidate()?;
     Ok(page.into_query_resp())
 }
