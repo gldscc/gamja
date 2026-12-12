@@ -101,12 +101,12 @@ pub(crate) fn handle_device_approve(
 
 pub(crate) async fn handle_oauth_authorize(
     svc: &IdVaultService,
-    v: &Value,
+    v: Value,
     remote: FrontDoorTransport,
 ) -> Result<String> {
     let client_ip = remote.source_ip;
     let tenant = v.get("tenant").and_then(Value::as_str).unwrap_or("default");
-    let user_id = req_str(v, "user_id")?;
+    let user_id = req_str(&v, "user_id")?;
     let user = svc
         .dir
         .get_user(tenant, user_id)?
@@ -174,9 +174,12 @@ pub(crate) async fn handle_oauth_authorize(
         }
     }
 
-    let req: IssueAuthCodeReq = serde_json::from_value(v.clone())
-        .map_err(|_| Error::InvalidArgument("invalid authorize request".into()))?;
-    svc.idp.issue_auth_code(&req)
+    svc.idp.issue_auth_code(&decode_authorize(v)?)
+}
+
+pub(super) fn decode_authorize(v: Value) -> Result<IssueAuthCodeReq> {
+    serde_json::from_value(v)
+        .map_err(|_| Error::InvalidArgument("invalid authorize request".into()))
 }
 
 pub(crate) async fn handle_oauth_token(
