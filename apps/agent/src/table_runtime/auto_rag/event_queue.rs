@@ -9,7 +9,7 @@ use super::{
     },
 };
 use contracts::{
-    auto_rag::{AutoRagEventKind, AutoRagObjectEvent},
+    auto_rag::{AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, BucketAutoIndexJobRecord},
     events::CloudEvent,
 };
 use model::{DatasetId, Error, Result, io};
@@ -171,9 +171,20 @@ impl AutoRagRuntime {
                         .map(Some);
                 }
             }
-            let worker = match self.worker_for_policy_event(&policy, full_evt.kind, expected_epoch)
-            {
-                Ok(worker) => worker,
+            let serving = bucket_job
+                .as_ref()
+                .filter(|job| {
+                    full_evt.kind == AutoRagEventKind::Put
+                        && policy.provider_fingerprint() != job.active_provider_fingerprint
+                })
+                .map(|job| self.serving_policy(&policy, job))
+                .transpose();
+            let (policy, worker) = match serving.and_then(|serving| {
+                let selected = serving.as_ref().unwrap_or(&policy);
+                self.worker_for_policy_event(selected, full_evt.kind, expected_epoch)
+                    .map(|worker| (serving, worker))
+            }) {
+                Ok((serving, worker)) => (serving.unwrap_or(policy), worker),
                 Err(err) => {
                     if self.policy_epoch.load(Ordering::Acquire) != expected_epoch {
                         continue;
@@ -185,30 +196,15 @@ impl AutoRagRuntime {
                 }
             };
             let dispatch = if let Some(job) = bucket_job {
-                let mut outcome = None;
-                let same_provider =
-                    job.active_provider_fingerprint == policy.provider_fingerprint();
-                if same_provider || full_evt.kind == AutoRagEventKind::Delete {
-                    outcome = Some(worker.process_event_for_generation(
+                worker
+                    .process_event_for_generation(
                         &policy,
                         full_evt,
                         Some(job.active_table_id),
                         job.active_generation,
                         true,
-                    )?);
-                }
-                if let Some(pending) = &job.pending_generation
-                    && pending.provider_fingerprint == policy.provider_fingerprint()
-                {
-                    outcome = Some(worker.process_event_for_generation(
-                        &policy,
-                        full_evt,
-                        Some(pending.table_id),
-                        pending.generation,
-                        true,
-                    )?);
-                }
-                Ok(outcome)
+                    )
+                    .map(Some)
             } else {
                 worker.process_event_for_policy(&policy, full_evt)
             };
@@ -228,5 +224,38 @@ impl AutoRagRuntime {
         self.zero_egress_worker()
             .record_policy_failure(&policy, full_evt, &err)
             .map(Some)
+    }
+
+    /// The stored policy describes the requested reindex. Until binding commits,
+    /// use only a trusted provider matching the serving generation's fingerprint.
+    fn serving_policy(
+        &self,
+        policy: &AutoRagPolicy,
+        job: &BucketAutoIndexJobRecord,
+    ) -> Result<AutoRagPolicy> {
+        let schema = self.catalog_port().get_table_by_id(job.active_table_id)?;
+        let mut serving = policy.clone();
+        serving.sparse_bm25 = !schema.sparse_indexes.is_empty();
+        serving.sparse_index_name = schema
+            .sparse_indexes
+            .first()
+            .map(|index| index.name.clone());
+        serving.vector_index_name = schema
+            .vector_indexes
+            .first()
+            .map(|index| index.name.clone());
+        serving.provider_id = None;
+        serving.dense_embed = None;
+        if serving.provider_fingerprint() == job.active_provider_fingerprint {
+            return Ok(serving);
+        }
+        for (id, config) in self.bucket_providers.iter() {
+            serving.provider_id = Some(id.clone());
+            serving.dense_embed = Some(config.clone());
+            if serving.provider_fingerprint() == job.active_provider_fingerprint {
+                return Ok(serving);
+            }
+        }
+        Err(Error::conflict("serving generation provider unavailable"))
     }
 }

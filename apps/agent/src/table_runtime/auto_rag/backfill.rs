@@ -235,15 +235,20 @@ impl AutoRagRuntime {
             }
             // The destination commit can succeed before the router publishes its name cache.
             // Its durable stamp still wins when this process observes the old cached binding.
-            if binding.id == job.active_table_id
-                && matches!(
-                    self.catalog_port()
-                        .read_generation_activation(pending.table_id),
-                    super::catalog_port::GenerationActivation::Activated(_)
-                )
-            {
-                self.checkpoint_generation_swap(job, pending)?;
-                return Ok(BucketBinding::Recovered);
+            if binding.id == job.active_table_id {
+                use super::catalog_port::GenerationActivation;
+                match self
+                    .catalog_port()
+                    .read_generation_activation(pending.table_id)
+                {
+                    GenerationActivation::Activated(_) => {
+                        self.checkpoint_generation_swap(job, pending)?;
+                        return Ok(BucketBinding::Recovered);
+                    }
+                    GenerationActivation::NotActivated => {}
+                    // Keep the event queued until the committed binding can be proven.
+                    GenerationActivation::Unavailable(error) => return Err(error),
+                }
             }
         }
         if binding.id != job.active_table_id {

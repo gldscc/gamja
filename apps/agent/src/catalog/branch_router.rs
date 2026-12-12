@@ -200,7 +200,7 @@ impl MicroStoreBranchRouter {
         }
     }
 
-    fn resolve_table_schema(
+    pub(super) fn resolve_table_schema(
         &self,
         ctx: &TableBranchContext,
         table_name: &str,

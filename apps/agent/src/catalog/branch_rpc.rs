@@ -13,8 +13,8 @@ use contracts::{
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     slab::SlabPort,
     table::{
-        BranchRpcError, BranchTableRpcReq, BranchTableRpcResp, TableBranchContext, TableGeneration,
-        TableId, TableSchema,
+        BranchRpcError, BranchTableRpcReq, BranchTableRpcResp, TableBranchContext, TableId,
+        TableSchema,
     },
 };
 use model::{Error, Result};
@@ -129,26 +129,10 @@ impl AgentBranchRpc {
                 name,
                 id,
                 fork_as_of,
-                branch.as_ref().map(|branch| &branch.scope),
-                |table, pending| self.fork_generation_evidence(branch.as_ref()?, table, pending),
+                branch
+                    .as_ref()
+                    .map(|branch| (branch, self as &dyn AutoRagBranchReader)),
             )
-    }
-
-    fn fork_generation_evidence(
-        &self,
-        branch: &BranchRef,
-        table: &str,
-        pending: TableId,
-    ) -> Option<(Box<TableSchema>, TableGeneration)> {
-        let binding = self.table_router.inspect_generation_binding(pending)?;
-        let ctx = TableBranchContext {
-            branch_name: Some(branch.branch_id.as_str().to_owned()),
-            as_of_ms: None,
-        };
-        match self.branch_router.describe_table(&ctx, table) {
-            BranchTableRpcResp::TableSchema(schema) => Some((schema, binding)),
-            _ => None,
-        }
     }
 
     // Schema pinning at the gateway means execution can also arrive with a cached TableId.
@@ -220,6 +204,16 @@ impl AgentBranchRpc {
 }
 
 impl AutoRagBranchReader for AgentBranchRpc {
+    fn pinned_table(&self, branch: &BranchId, table: &str) -> Result<TableId> {
+        let ctx = TableBranchContext {
+            branch_name: Some(branch.as_str().to_owned()),
+            as_of_ms: None,
+        };
+        self.branch_router
+            .resolve_table_schema(&ctx, table)
+            .map(|schema| schema.id)
+    }
+
     fn list_branches(&self) -> Result<Vec<BranchRef>> {
         if self.all_shards_healthy() {
             let branches = self.branch_router.list_branches(None)?;

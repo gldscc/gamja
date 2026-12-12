@@ -61,6 +61,10 @@ type ObjectMap = BTreeMap<(String, String), (String, Vec<u8>)>;
 struct EmptyBranchReader;
 
 impl AutoRagBranchReader for EmptyBranchReader {
+    fn pinned_table(&self, _: &BranchId, _: &str) -> Result<TableId> {
+        unreachable!("no branches returned")
+    }
+
     fn list_branches(&self) -> Result<Vec<BranchRef>> {
         Ok(Vec::new())
     }
@@ -674,7 +678,6 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     let before_switch = 1_100;
     let switch_at = 1_200;
     let after_switch = 1_500;
-    engine.record_branch_timestamp(before_switch)?;
 
     rt.attach_embedder_factory(Arc::new(|_| Ok(Arc::new(Unavailable))));
     let mut reindex = put_req("docs", true);
@@ -712,7 +715,12 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
 
     // Insert an event after the old pre-lock clock sample and before the binding lock.
     // Keep the backfill paused so this step can process the event without initiating the swap.
+    let indexed = rt.stats(&job.policy_id)?.indexed_objects;
     let delayed_runtime = Arc::clone(&rt);
+    let before = engine.clone();
+    let serving_name = name.clone();
+    let replacement = pending.table_id;
+    let policy_id = job.policy_id.clone();
     rt.generation_clock_ms
         .store(before_switch, Ordering::Relaxed);
     rt.reader.store(None);
@@ -722,6 +730,18 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
             Some(b"document ingested before binding commits".to_vec()),
         )?);
         assert_eq!(delayed_runtime.step_once(16)?, 1);
+        let serving = before.get_table_schema_by_name(&serving_name)?.id;
+        assert_eq!(serving, old_id);
+        assert_eq!(query_doc_chunks(&before, serving, "docs", "during.txt")?, 1);
+        assert_eq!(
+            query_doc_chunks(&before, replacement, "docs", "during.txt")?,
+            0
+        );
+        assert_eq!(
+            delayed_runtime.stats(&policy_id)?.indexed_objects,
+            indexed + 1
+        );
+        before.record_branch_timestamp(before_switch)?;
         delayed_runtime
             .generation_clock_ms
             .store(switch_at, Ordering::Relaxed);
@@ -731,12 +751,12 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
         rt.generation_activation_time()
     })?;
     rt.attach_object_reader(reader);
-    assert_eq!(query_doc_chunks(&engine, old_id, "docs", "during.txt")?, 0);
+    assert_eq!(query_doc_chunks(&engine, old_id, "docs", "during.txt")?, 1);
     assert_eq!(
         query_doc_chunks(&engine, pending.table_id, "docs", "during.txt")?,
-        1
+        0
     );
-    engine.record_branch_timestamp(after_switch)?;
+
     assert_eq!(
         engine
             .get_table_generation(pending.table_id)?
@@ -745,13 +765,13 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     );
     // Even before job checkpoint recovery, history resolves both sides of the committed switch.
     assert_eq!(
-        rt.branch_generation(Some(name.as_str()), None, before_switch, None, |_, _| None)?
+        rt.branch_generation(Some(name.as_str()), None, before_switch, None)?
             .unwrap()
             .id,
         old_id
     );
     assert_eq!(
-        rt.branch_generation(Some(name.as_str()), None, after_switch, None, |_, _| None)?
+        rt.branch_generation(Some(name.as_str()), None, after_switch, None)?
             .unwrap()
             .id,
         pending.table_id
@@ -765,6 +785,8 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
         Some(b"document ingested after binding commits".to_vec()),
     )?);
     rt.step_once(16)?;
+    engine.record_branch_timestamp(after_switch)?;
+    assert_eq!(engine.get_table_schema_by_name(&name)?.id, pending.table_id);
     assert_eq!(query_doc_chunks(&engine, old_id, "docs", "after.txt")?, 0);
     assert_eq!(
         query_doc_chunks(&engine, pending.table_id, "docs", "after.txt")?,
@@ -772,7 +794,7 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     );
     assert_eq!(
         query_doc_chunks(&engine, pending.table_id, "docs", "during.txt")?,
-        1
+        0
     );
     let mut recovered = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
     assert_eq!(recovered.active_table_id, pending.table_id);
@@ -796,10 +818,12 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     rt.step_bucket_jobs(1)?;
     let repeated = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
     assert_eq!(recovered, repeated);
+    assert_eq!(rt.drain_pending()?, 0);
+    assert_eq!(rt.stats(&job.policy_id)?.indexed_objects, indexed + 2);
 
     // Historical queries on each side of the committed switch resolve to the exact generation.
     let pre_binding = rt
-        .branch_generation(Some(name.as_str()), None, before_switch, None, |_, _| None)?
+        .branch_generation(Some(name.as_str()), None, before_switch, None)?
         .unwrap();
     assert_eq!(pre_binding.id, old_id);
     let pre_hits = engine.vector_query_branch(
@@ -809,10 +833,10 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
             as_of_ms: Some(before_switch),
         }),
     )?;
-    assert!(!pre_hits.hits.is_empty());
+    assert_eq!(pre_hits.hits.len(), 2);
 
     let post_binding = rt
-        .branch_generation(Some(name.as_str()), None, after_switch, None, |_, _| None)?
+        .branch_generation(Some(name.as_str()), None, after_switch, None)?
         .unwrap();
     assert_eq!(post_binding.id, pending.table_id);
     let post_hits = engine.vector_query_branch(
@@ -822,26 +846,20 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
             as_of_ms: Some(after_switch),
         }),
     )?;
-    assert!(!post_hits.hits.is_empty());
+    assert_eq!(post_hits.hits.len(), 2);
 
     // After retiring the old generation, timestamps before `switch_at` fail closed as retired,
     // while `after_switch` (< recovery clock `2_000`) continues serving the new generation.
-    struct EmptyBranches;
-    impl AutoRagBranchReader for EmptyBranches {
-        fn list_branches(&self) -> Result<Vec<BranchRef>> {
-            Ok(Vec::new())
-        }
-    }
-    let no_branches: Arc<dyn AutoRagBranchReader> = Arc::new(EmptyBranches);
+    let no_branches: Arc<dyn AutoRagBranchReader> = Arc::new(EmptyBranchReader);
     rt.attach_branch_reader(Arc::downgrade(&no_branches));
     assert!(rt.drain_retired_generations(&mut recovered, u64::MAX)? >= 1);
     assert_retired(
-        rt.branch_generation(Some(name.as_str()), None, before_switch, None, |_, _| None)
+        rt.branch_generation(Some(name.as_str()), None, before_switch, None)
             .err()
             .expect("before-switch timestamp must resolve to retired old generation"),
     );
     let post_after_retire = rt
-        .branch_generation(Some(name.as_str()), None, after_switch, None, |_, _| None)?
+        .branch_generation(Some(name.as_str()), None, after_switch, None)?
         .unwrap();
     assert_eq!(post_after_retire.id, pending.table_id);
     assert!(
@@ -1813,7 +1831,7 @@ impl K4BucketFixture {
 fn k4_generation_fork_retains_owning_snapshot_across_restart_and_holds_only_its_generation()
 -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (name, first, second, first_branch, second_branch, historical) = {
+    let (name, first, second, first_branch, second_branch, same_tick, historical) = {
         let mut fixture = K4BucketFixture::open(dir.path())?;
         let (tables, rpc, branches) = fixture.generation_services()?;
         let authority = rpc.authority_engine()?;
@@ -1864,6 +1882,8 @@ fn k4_generation_fork_retains_owning_snapshot_across_restart_and_holds_only_its_
         );
 
         rag.generation_clock_ms.store(1_200, Ordering::Relaxed);
+        first_table.engine().record_branch_timestamp(1_200)?;
+        let same_tick = fork_branch(&branches, name.as_str(), "before-swap", 1_200)?;
         req.provider_id = Some("p1".into());
         rag.put_bucket_auto_index(&req)?;
         rag.drain_bucket_jobs(16)?;
@@ -1876,6 +1896,20 @@ fn k4_generation_fork_retains_owning_snapshot_across_restart_and_holds_only_its_
             .shard_for_key_healthy(&second.0.to_be_bytes())?;
         assert_ne!(first_owner.shard_id, second_owner.shard_id);
 
+        assert_eq!(first_table.get_branch(&same_tick)?.base_timestamp_ms, 1_200);
+        assert_eq!(
+            rag.zero_egress_worker()
+                .get_bucket_job("k4docs")?
+                .unwrap()
+                .activated_at,
+            1_200
+        );
+        assert_eq!(
+            query_branch_vectors(&branches, &same_tick, second, 4)?
+                .hits
+                .len(),
+            2
+        );
         let first_branch = fork_branch(&branches, name.as_str(), "first-generation", 1_100)?;
         assert!(first_table.get_branch(&first_branch).is_ok());
         let second_table = tables.engine_for_table(second)?;
@@ -1903,7 +1937,15 @@ fn k4_generation_fork_retains_owning_snapshot_across_restart_and_holds_only_its_
             .unwrap();
         tables.swap_table_name_binding(&name, second, pending.table_id, &|| 1_400)?;
         fixture.workers.shutdown()?;
-        (name, first, second, first_branch, second_branch, original)
+        (
+            name,
+            first,
+            second,
+            first_branch,
+            second_branch,
+            same_tick,
+            original,
+        )
     };
 
     let mut fixture = K4BucketFixture::open(dir.path())?;
@@ -1956,6 +1998,16 @@ fn k4_generation_fork_retains_owning_snapshot_across_restart_and_holds_only_its_
     );
     branches.handle_branch(BranchRpcReq::DeleteBranch(DeleteBranchReq {
         branch_id: first_branch,
+    }))?;
+    assert_eq!(rag.drain_retired_generations(&mut job, u64::MAX)?, 0);
+    assert_eq!(
+        query_branch_vectors(&branches, &same_tick, second, 4)?
+            .hits
+            .len(),
+        2
+    );
+    branches.handle_branch(BranchRpcReq::DeleteBranch(DeleteBranchReq {
+        branch_id: same_tick,
     }))?;
     assert_eq!(rag.drain_retired_generations(&mut job, u64::MAX)?, 1);
     assert!(matches!(
@@ -2058,7 +2110,7 @@ fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
         runtime.engine().record_branch_timestamp(fork_at)?;
         let branch = fork_branch(&branch_rpc, name.as_str(), branch_name, fork_at)?;
         assert_eq!(
-            rag.branch_generation(Some(name.as_str()), None, fork_at, None, |_, _| None)?
+            rag.branch_generation(Some(name.as_str()), None, fork_at, None)?
                 .is_some(),
             has_binding,
         );
@@ -2555,6 +2607,10 @@ impl UploadActivity for NoUploads {
 struct UnavailableBranches;
 
 impl AutoRagBranchReader for UnavailableBranches {
+    fn pinned_table(&self, _: &BranchId, _: &str) -> Result<TableId> {
+        unreachable!("no branches returned")
+    }
+
     fn list_branches(&self) -> Result<Vec<BranchRef>> {
         Err(Error::backend_message("injected branch list failure"))
     }
