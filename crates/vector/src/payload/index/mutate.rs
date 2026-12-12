@@ -408,18 +408,6 @@ fn posting_len(val: &PayloadValue) -> usize {
     }
 }
 
-fn values_equal(a: &PayloadValue, b: &PayloadValue) -> bool {
-    match (a, b) {
-        (PayloadValue::Keyword(x), PayloadValue::Keyword(y)) => x == y,
-        (
-            a @ (PayloadValue::Int(_) | PayloadValue::Float(_)),
-            b @ (PayloadValue::Int(_) | PayloadValue::Float(_)),
-        ) => a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits),
-        (PayloadValue::Bool(x), PayloadValue::Bool(y)) => x == y,
-        _ => false,
-    }
-}
-
 fn tag_slice(value: Option<&PayloadValue>) -> &[String] {
     match value {
         Some(PayloadValue::TagSet(tags)) => tags,
@@ -459,7 +447,7 @@ fn plan_field_change(
         );
     }
     if let Some(old) = old_val
-        && values_equal(old, new_val)
+        && super::scalar_eq(old, new_val)
     {
         return (FieldChange::Unchanged, 0, 0, 0, 0);
     }

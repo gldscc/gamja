@@ -408,13 +408,8 @@ fn lookup_eq_slice<'a>(fidx: &'a FieldIndex, value: &PayloadValue) -> Result<&'a
         (FieldIndex::Keyword(map), PayloadValue::Keyword(k)) => {
             Ok(map.get(k).map_or(&[], Vec::as_slice))
         }
-        (FieldIndex::Numeric(map), v @ (PayloadValue::Int(_) | PayloadValue::Float(_))) => {
-            let n = v.as_f64().ok_or_else(|| {
-                Error::InvalidArgument(
-                    "payload predicate value type does not match field type".into(),
-                )
-            })?;
-            let ord = OrderedNumeric::new(n)?;
+        (FieldIndex::Numeric(map), v) => {
+            let ord = OrderedNumeric::from_payload(v)?;
             Ok(map.get(&ord).map_or(&[], Vec::as_slice))
         }
         (FieldIndex::Bool(buckets), PayloadValue::Bool(b)) => Ok(&buckets[usize::from(*b)]),
