@@ -20,7 +20,7 @@ use crate::{
 };
 use contracts::table::{
     AttributeType, AttributeValue, GlobalSecondaryIndex, Item, KeyScalar, LocalSecondaryIndex,
-    MAX_ITEM_BYTES, PartitionId, Projection, TableId, TableKey, TableSchema,
+    PartitionId, Projection, TableId, TableKey, TableSchema,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -244,7 +244,7 @@ pub(crate) fn project_lsis(
             tx.delete(ok)?;
         }
         if let (Some(nk), Some(item)) = (new_k, new_item) {
-            let projected = project_lsi_item(item, schema, lsi);
+            let projected = project_lsi_item(Cow::Borrowed(item), schema, lsi);
             tx.put_owned(
                 nk,
                 encode_lsi_value_with_limit(&projected, schema.max_item_bytes())?,
@@ -262,17 +262,23 @@ fn extract_lsi_sk(item: &Item, lsi: &LocalSecondaryIndex) -> Result<Option<KeySc
 }
 
 fn project_lsi_item<'a>(
-    item: &'a Item,
+    item: Cow<'a, Item>,
     schema: &TableSchema,
     lsi: &LocalSecondaryIndex,
 ) -> Cow<'a, Item> {
-    match &lsi.projection {
-        Projection::All => Cow::Borrowed(item),
-        Projection::KeysOnly => Cow::Owned(copy_attrs(item, key_attr_names(schema, lsi, &[]))),
-        Projection::Include(extra) => {
-            Cow::Owned(copy_attrs(item, key_attr_names(schema, lsi, extra)))
+    let extra = match &lsi.projection {
+        Projection::All => return item,
+        Projection::KeysOnly => &[][..],
+        Projection::Include(extra) => extra.as_slice(),
+    };
+    let names = key_attr_names(schema, lsi, extra);
+    Cow::Owned(match item {
+        Cow::Borrowed(item) => copy_attrs(item, names),
+        Cow::Owned(mut item) => {
+            item.retain(|name, _| names.contains(name.as_str()));
+            item
         }
-    }
+    })
 }
 
 fn key_attr_names<'a>(
@@ -540,36 +546,38 @@ pub fn validate_key_against_schema(
     }
 }
 
-/// Decodes an LSI entry, falling back to the primary row when the LSI entry is pointer-only.
+/// Resolve pointer entries through the same projection used to encode inline values.
+pub(super) fn resolve_lsi_value(
+    schema: &TableSchema,
+    lsi: &LocalSecondaryIndex,
+    raw: &[u8],
+    load: impl FnOnce() -> Result<Option<Item>>,
+) -> Result<Option<Item>> {
+    match decode_lsi_value_with_limit(raw, schema.max_item_bytes())? {
+        Some(item) => Ok(Some(item)),
+        None => {
+            Ok(load()?.map(|item| project_lsi_item(Cow::Owned(item), schema, lsi).into_owned()))
+        }
+    }
+}
+
 pub fn resolve_lsi_item_from_snap(
     snap: &volume::Snapshot,
     slab: &dyn contracts::slab::SlabPort,
-    table_id: TableId,
+    schema: &TableSchema,
+    lsi: &LocalSecondaryIndex,
     key: &TableKey,
     raw_lsi: &[u8],
 ) -> Result<Option<Item>> {
-    resolve_lsi_item_from_snap_with_limit(snap, slab, table_id, key, raw_lsi, MAX_ITEM_BYTES)
-}
-
-/// Decodes an LSI entry enforcing `max_item_bytes`, falling back to the primary row when pointer-only.
-pub fn resolve_lsi_item_from_snap_with_limit(
-    snap: &volume::Snapshot,
-    slab: &dyn contracts::slab::SlabPort,
-    table_id: TableId,
-    key: &TableKey,
-    raw_lsi: &[u8],
-    max_item_bytes: usize,
-) -> Result<Option<Item>> {
-    let r_key = keys::row_key(table_id, key)?;
+    let r_key = keys::row_key(schema.id, key)?;
     if !snapshot_row_is_visible(snap, &r_key)? {
         return Ok(None);
     }
-    match decode_lsi_value_with_limit(raw_lsi, max_item_bytes)? {
-        Some(item) => Ok(Some(item)),
-        None => snap.get_with(&r_key, |raw_row| {
-            decode_row_from_snapshot_with_limit(snap, slab, raw_row, max_item_bytes)
-        }),
-    }
+    resolve_lsi_value(schema, lsi, raw_lsi, || {
+        snap.get_with(&r_key, |raw_row| {
+            decode_row_from_snapshot_with_limit(snap, slab, raw_row, schema.max_item_bytes())
+        })
+    })
 }
 
 /// Decodes a materialized GSI entry, falling back to projecting the base row when pointer-only.
