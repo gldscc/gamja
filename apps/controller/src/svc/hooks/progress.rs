@@ -34,6 +34,19 @@ impl OutboxProgress {
         }
     }
 
+    pub(super) async fn admit(&self) -> model::Result<()> {
+        let first = self.seq;
+        if !self.store.hook_record_pinned(first) {
+            let propose = self.propose.clone();
+            tokio::task::spawn_blocking(move || propose(ControllerCommand::PinHookBatch { first }))
+                .await
+                .map_err(|_| {
+                    model::Error::OutcomeUnknown("hook batch admission interrupted".into())
+                })??;
+        }
+        Ok(())
+    }
+
     fn target(&self, id: &str, incarnation: u64) -> HookTarget {
         HookTarget {
             seq: self.seq,

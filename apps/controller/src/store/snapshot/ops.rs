@@ -10,6 +10,7 @@ use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 /// Operational policies, event outbox/hooks, and runtime limits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct OpsSnapshot {
+    pub(in crate::store) hook_batch: PersistentMap<u64, Arc<OutboxEventRecord>>,
     pub(in crate::store) outbox: PersistentMap<u64, Arc<OutboxEventRecord>>,
     pub(in crate::store) hooks: PersistentMap<Arc<str>, Arc<HookRegistration>>,
     pub(in crate::store) hook_outcomes: PersistentMap<HookTarget, ()>,
@@ -24,6 +25,7 @@ pub(in crate::store) struct OpsSnapshot {
 /// Incremental operational state mutations from a transaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct OpsSnapshotDelta {
+    pub(in crate::store) pinned: Vec<OutboxEventRecord>,
     pub(in crate::store) outbox_events: Vec<OutboxEventRecord>,
     pub(in crate::store) hook_changes: Vec<(String, Option<HookRegistration>)>,
     pub(in crate::store) hook_outcomes: Vec<HookTarget>,
@@ -38,6 +40,7 @@ pub(in crate::store) struct OpsSnapshotDelta {
 
 impl OpsSnapshotDelta {
     pub(in crate::store) fn merge(&mut self, other: Self) {
+        self.pinned.extend(other.pinned);
         self.outbox_events.extend(other.outbox_events);
         self.hook_changes.extend(other.hook_changes);
         self.hook_outcomes.extend(other.hook_outcomes);
@@ -63,6 +66,16 @@ impl OpsSnapshot {
             }
         }
         apply_changes(&mut self.hooks, delta.hook_changes);
+        for rec in delta.pinned {
+            self.hook_batch.insert(rec.seq, Arc::new(rec));
+        }
+        while self
+            .hook_batch
+            .first_key_value()
+            .is_some_and(|(seq, _)| *seq <= delta.completed_through)
+        {
+            self.hook_batch.pop_first();
+        }
         for target in delta.hook_outcomes {
             self.hook_outcomes.insert(target, ());
         }

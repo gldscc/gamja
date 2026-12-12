@@ -46,6 +46,22 @@ impl ControllerStore {
         )
     }
 
+    pub fn hook_record_pinned(&self, seq: u64) -> bool {
+        self.snapshot.load().ops.hook_batch.get(&seq).is_some()
+    }
+
+    pub fn hook_dispatch_batch(
+        &self,
+        cursor: u64,
+        limit: usize,
+    ) -> model::Result<Vec<Arc<contracts::events::OutboxEventRecord>>> {
+        let snap = self.snapshot.load();
+        if snap.ops.hook_batch.is_empty() {
+            return self.list_outbox_events(cursor, limit);
+        }
+        Ok(snap.ops.hook_batch.values().take(limit).cloned().collect())
+    }
+
     pub fn hook_target_complete(&self, target: &HookTarget) -> bool {
         let snap = self.snapshot.load();
         target.seq <= snap.topology.meta.outbox_dispatch_cursor

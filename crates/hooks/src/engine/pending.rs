@@ -152,9 +152,20 @@ impl HookEngine {
                 .dispatch_to_hook(id, event, now, Some(incarnation))
                 .await?;
             if report.skipped_circuit_open && progress.sequence().is_some() {
-                return Err(HookError::CircuitOpen(format!("hook {id} circuit open")));
+                // No HTTP attempt or probe took place. The controller assigns
+                // the durable entry id atomically with the target outcome.
+                report.dlq_entry = Some(HookDlqEntry {
+                    entry_id: String::new(),
+                    hook_id: id.into(),
+                    event: event.clone(),
+                    attempts: 0,
+                    last_error: HookError::CircuitOpen(format!("hook {id} circuit open"))
+                        .to_string(),
+                    last_http_status: None,
+                    failed_at_ms: now,
+                });
             }
-            if report.record.is_some() || report.suppressed_dedup {
+            if report.record.is_some() || report.suppressed_dedup || report.dlq_entry.is_some() {
                 let confirmed = progress
                     .commit(id, incarnation, &mut report.dlq_entry)
                     .await?;

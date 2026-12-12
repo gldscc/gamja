@@ -168,8 +168,9 @@ mod tests {
             format!(
                 r#"{{"cmd":"flip_partition_directory","table_id":42,"expected_epoch":1,"directory":{dir}}}"#
             ),
-            // Ops (15)
+            // Ops (16)
             format!(r#"{{"cmd":"record_outbox_event","event":{cloud_evt},"created_at_ms":1}}"#),
+            r#"{"cmd":"pin_hook_batch","first":1}"#.into(),
             r#"{"cmd":"set_outbox_dispatch_cursor","seq":1}"#.into(),
             format!(
                 r#"{{"cmd":"upsert_hook","hook":{{"id":"h1","name":"n","url":"https://example.com/hook"}},"audit":{audit}}}"#
@@ -232,7 +233,7 @@ mod tests {
             r#"{"cmd":"drop_generation_table","table_id":42}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 51);
+        assert_eq!(ControllerCommand::METADATA.len(), 52);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();

@@ -7,7 +7,7 @@ use progress::OutboxProgress;
 
 use crate::{
     consensus::{ConsensusEngine, ProposeError},
-    store::{ControllerCommand, ControllerStore},
+    store::{ControllerCommand, ControllerStore, OUTBOX_DISPATCH_BATCH_LIMIT},
 };
 use contracts::{
     events::{
@@ -214,6 +214,7 @@ impl ControllerHooks {
             } else {
                 let revision = self.last_synced_hooks_rev.load(Ordering::Acquire);
                 let progress = OutboxProgress::new(consensus, authority, rec);
+                progress.admit().await?;
                 self.engine
                     .dispatch_with_progress(&rec.event, now_ms(), progress)
                     .await?;
@@ -228,7 +229,6 @@ impl ControllerHooks {
     }
 }
 
-const OUTBOX_DISPATCH_BATCH_LIMIT: usize = 64;
 const OUTBOX_CATCHUP_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 trait OutboxDispatchDriver {
@@ -258,7 +258,7 @@ impl OutboxDispatchDriver for ConsensusOutboxDriver {
     }
 
     fn list_after(&self, cursor: u64, limit: usize) -> Result<Vec<Arc<OutboxEventRecord>>> {
-        self.consensus.store().list_outbox_events(cursor, limit)
+        self.consensus.store().hook_dispatch_batch(cursor, limit)
     }
 
     async fn dispatch_record(&self, record: Arc<OutboxEventRecord>) -> Result<()> {

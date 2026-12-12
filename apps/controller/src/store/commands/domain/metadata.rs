@@ -258,6 +258,7 @@ register_controller_commands! {
     },
     Ops => {
         RecordOutboxEvent => ("record_outbox_event", none),
+        PinHookBatch => ("pin_hook_batch", none),
         SetOutboxDispatchCursor => ("set_outbox_dispatch_cursor", none),
         UpsertHook => ("upsert_hook", required),
         DeleteHook => ("delete_hook", required),

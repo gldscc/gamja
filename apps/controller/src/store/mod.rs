@@ -123,6 +123,9 @@ pub(super) const OUTBOX_EVENTS_TABLE: TypedStoreTable<OutboxEventRecord> =
     TypedStoreTable::new("outbox_events", "corrupt outbox_events record");
 pub(super) const HOOK_CONFIGS_TABLE: TypedStoreTable<HookRegistration> =
     TypedStoreTable::new("hook_configs", "corrupt hook_configs record");
+pub(crate) const OUTBOX_DISPATCH_BATCH_LIMIT: usize = 64;
+const HOOK_BATCH: TypedStoreTable<OutboxEventRecord> =
+    TypedStoreTable::new("hook_batch", "corrupt hook batch record");
 const HOOK_OUTCOMES: TypedStoreTable<HookTarget> =
     TypedStoreTable::new("hook_outcomes", "corrupt hook target");
 pub(super) const HOOK_DLQ_TABLE: TypedStoreTable<HookDlqEntry> =
@@ -237,6 +240,7 @@ impl ControllerStore {
         tx.open_table(PLACEMENT_POLICIES_TABLE.def())?;
         tx.open_table(OUTBOX_EVENTS_TABLE.def())?;
         tx.open_table(HOOK_CONFIGS_TABLE.def())?;
+        tx.open_table(HOOK_BATCH.def())?;
         tx.open_table(HOOK_OUTCOMES.def())?;
         tx.open_table(HOOK_DLQ_TABLE.def())?;
         tx.open_table(TENANT_QUOTAS_TABLE.def())?;

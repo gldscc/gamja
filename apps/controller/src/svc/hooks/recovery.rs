@@ -70,17 +70,21 @@ fn record(store: &ControllerStore) -> Arc<OutboxEventRecord> {
     store.list_outbox_events(seq - 1, 1).unwrap().pop().unwrap()
 }
 
-fn progress(store: &Arc<ControllerStore>, rec: &OutboxEventRecord) -> OutboxProgress {
+async fn progress(store: &Arc<ControllerStore>, rec: &OutboxEventRecord) -> OutboxProgress {
     let writer = store.clone();
-    OutboxProgress {
+    let proposals = Mutex::new(());
+    let progress = OutboxProgress {
         store: store.clone(),
         source: rec.event.source.clone(),
         seq: rec.seq,
         propose: Arc::new(move |cmd| {
+            let _guard = proposals.lock();
             commit_store_cmd(&writer, &cmd);
             Ok(())
         }),
-    }
+    };
+    progress.admit().await.unwrap();
+    progress
 }
 
 fn engine(store: &ControllerStore) -> HookEngine {
@@ -119,6 +123,160 @@ async fn endpoint(status: u16) -> (String, Arc<AtomicUsize>, tokio::task::JoinHa
 }
 
 #[tokio::test]
+async fn evicted_inflight_failure_survives_rejection_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    register(
+        &store,
+        "salak",
+        &format!("http://{}/events", listener.local_addr().unwrap()),
+    );
+    let rec = record(&store);
+    let capacity = crate::store::MAX_OUTBOX_EVENTS as u64;
+    for start in (2..=capacity).step_by(64) {
+        let commands = (start..=capacity)
+            .take(64)
+            .map(|seq| ControllerCommand::RecordOutboxEvent {
+                event: Box::new(make_test_outbox_event(seq).event),
+                created_at_ms: seq,
+            })
+            .collect();
+        let batch = store
+            .stage_leader_batch(AuthorityTerm(1), &ControllerCommand::Batch { commands })
+            .unwrap();
+        store.apply_committed_up_to(batch.last_order()).unwrap();
+    }
+    assert_eq!(store.raft_meta().outbox_head_seq, capacity);
+    let e = engine(&store);
+    let mut p = progress(&store, &rec).await;
+    assert_eq!(
+        store.hook_dispatch_batch(0, usize::MAX).unwrap().len(),
+        OUTBOX_DISPATCH_BATCH_LIMIT
+    );
+    let rejected = Arc::new(Mutex::new(None));
+    let capture = rejected.clone();
+    p.propose = Arc::new(move |cmd| {
+        *capture.lock() = Some(cmd);
+        Err(ProposeError::NoQuorum("reject after eviction".into()))
+    });
+    let fail = |evict: Option<Arc<ControllerStore>>| {
+        let listener = &listener;
+        async move {
+            let (mut socket, _) = streaming::net::accept_resilient(listener).await;
+            let mut buf = [0; 4096];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            if let Some(store) = evict {
+                record(&store);
+                assert_eq!(store.list_outbox_events(0, 1).unwrap()[0].seq, 2);
+            }
+            socket
+                .write_all(b"HTTP/1.1 503 Failed\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    };
+    let (result, ()) = tokio::join!(
+        e.dispatch_with_progress(&rec.event, 10, p),
+        fail(Some(store.clone()))
+    );
+    assert!(result.is_err());
+    assert!(store.list_hook_dlq().unwrap().is_empty());
+    drop(store);
+    let store = open(&dir);
+    let retry = store
+        .hook_dispatch_batch(store.outbox_dispatch_cursor(), 1)
+        .unwrap();
+    assert_eq!(retry[0], rec);
+    let cmd = rejected.lock().take().unwrap();
+    let retry_engine = engine(&store);
+    let p = progress(&store, &retry[0]).await;
+    let (result, ()) = tokio::join!(
+        retry_engine.dispatch_with_progress(&retry[0].event, 11, p),
+        fail(None)
+    );
+    result.unwrap();
+    drop(store);
+    let store = open(&dir);
+    commit_store_cmd(&store, &cmd);
+    engine(&store)
+        .dispatch_with_progress(&rec.event, 11, progress(&store, &rec).await)
+        .await
+        .unwrap();
+    let entries = store.list_hook_dlq().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].event, rec.event);
+    assert_eq!(entries[0].last_http_status, Some(503));
+    assert_eq!(store.raft_meta().hook_dlq_head_seq, 1);
+    commit_store_cmd(
+        &store,
+        &ControllerCommand::SetOutboxDispatchCursor { seq: rec.seq },
+    );
+    assert_eq!(store.hook_dispatch_batch(rec.seq, 1).unwrap()[0].seq, 2);
+}
+
+#[tokio::test]
+async fn open_circuit_commits_without_blocking_healthy_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let (good, ok, first) = endpoint(204).await;
+    let (bad, failed, second) = endpoint(503).await;
+    for (id, url) in [("durian", good), ("rambutan", bad)] {
+        let mut cmd = registration(id, &url);
+        if let ControllerCommand::UpsertHook { hook, .. } = &mut cmd {
+            hook.dedup_window_secs = 0;
+        }
+        commit_store_cmd(&store, &cmd);
+    }
+    let e = engine(&store);
+    for seq in 1..=7 {
+        let rec = record(&store);
+        let p = progress(&store, &rec).await;
+        if seq == 4 {
+            let mut reject = p.clone();
+            let write = p.propose.clone();
+            reject.propose = Arc::new(move |cmd| {
+                if let ControllerCommand::CompleteHookTarget {
+                    entry: Some(entry), ..
+                } = &cmd
+                {
+                    assert_eq!(entry.attempts, 0);
+                    return Err(ProposeError::NoQuorum("reject open circuit".into()));
+                }
+                write(cmd)
+            });
+            assert!(
+                e.dispatch_with_progress(&rec.event, seq, reject)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(store.outbox_dispatch_cursor(), 3);
+            assert_eq!(store.list_hook_dlq().unwrap().len(), 3);
+            assert_eq!(ok.load(Ordering::SeqCst), 4);
+        }
+        e.dispatch_with_progress(&rec.event, seq, p).await.unwrap();
+        let entries = store.list_hook_dlq().unwrap();
+        assert_eq!(entries.len() as u64, seq);
+        let entry = entries
+            .iter()
+            .find(|entry| entry.event == rec.event)
+            .unwrap();
+        assert_eq!(entry.hook_id, "rambutan");
+        if seq > 3 {
+            assert_eq!(entry.attempts, 0);
+            assert_eq!(entry.last_http_status, None);
+            assert!(entry.last_error.contains("circuit open"));
+        }
+        commit_store_cmd(&store, &ControllerCommand::SetOutboxDispatchCursor { seq });
+        assert!(!store.hook_record_pinned(seq));
+    }
+    assert_eq!(ok.load(Ordering::SeqCst), 7);
+    assert_eq!(failed.load(Ordering::SeqCst), 3);
+    first.abort();
+    second.abort();
+}
+
+#[tokio::test]
 async fn rejected_then_lost_ack_coalesces_and_removal_does_not_resurrect_dlq() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(&dir);
@@ -126,7 +284,7 @@ async fn rejected_then_lost_ack_coalesces_and_removal_does_not_resurrect_dlq() {
     register(&store, "quince", &url);
     let rec = record(&store);
     let e = engine(&store);
-    let mut attempt = progress(&store, &rec);
+    let mut attempt = progress(&store, &rec).await;
     attempt.propose = Arc::new(|_| Err(ProposeError::NoQuorum("rejected".into())));
     let dispatch = |p| e.dispatch_with_progress(&rec.event, 100, p);
     let (a, b) = tokio::join!(dispatch(attempt.clone()), dispatch(attempt));
@@ -137,7 +295,7 @@ async fn rejected_then_lost_ack_coalesces_and_removal_does_not_resurrect_dlq() {
 
     let lost = Arc::new(Mutex::new(None));
     let capture = lost.clone();
-    let mut retry = progress(&store, &rec);
+    let mut retry = progress(&store, &rec).await;
     let write = retry.propose.clone();
     retry.propose = Arc::new(move |cmd| {
         *capture.lock() = Some(cmd.clone());
@@ -167,7 +325,7 @@ async fn rejected_then_lost_ack_coalesces_and_removal_does_not_resurrect_dlq() {
     assert!(store.list_hook_dlq().unwrap().is_empty());
     let fresh = engine(&store);
     fresh
-        .dispatch_with_progress(&rec.event, 200, progress(&store, &rec))
+        .dispatch_with_progress(&rec.event, 200, progress(&store, &rec).await)
         .await
         .unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 2);
@@ -189,7 +347,7 @@ async fn restart_skips_only_acknowledged_siblings() {
     register(&store, "apricot", &bad);
     register(&store, "tangelo", &good);
     let rec = record(&store);
-    let mut p = progress(&store, &rec);
+    let mut p = progress(&store, &rec).await;
     let write = p.propose.clone();
     p.propose = Arc::new(move |cmd| {
         if matches!(
@@ -212,7 +370,7 @@ async fn restart_skips_only_acknowledged_siblings() {
     let store = open(&dir);
     assert_eq!(store.hook_registrations(), before);
     engine(&store)
-        .dispatch_with_progress(&rec.event, 101, progress(&store, &rec))
+        .dispatch_with_progress(&rec.event, 101, progress(&store, &rec).await)
         .await
         .unwrap();
     assert_eq!(ok.load(Ordering::SeqCst), 1);
@@ -235,7 +393,7 @@ async fn cancelled_owner_releases_reservation() {
     let rec = record(&store);
     let e = engine(&store);
     {
-        let dispatch = e.dispatch_with_progress(&rec.event, 100, progress(&store, &rec));
+        let dispatch = e.dispatch_with_progress(&rec.event, 100, progress(&store, &rec).await);
         tokio::select! {
             result=dispatch=>panic!("completed before cancellation: {result:?}"),
             (socket,_)=streaming::net::accept_resilient(&listener)=>drop(socket),
@@ -244,7 +402,7 @@ async fn cancelled_owner_releases_reservation() {
     tokio::task::yield_now().await;
     assert_eq!(e.dedup_cache_len(), 0);
     drop(listener);
-    e.dispatch_with_progress(&rec.event, 101, progress(&store, &rec))
+    e.dispatch_with_progress(&rec.event, 101, progress(&store, &rec).await)
         .await
         .unwrap();
     assert_eq!(store.list_hook_dlq().unwrap().len(), 1);
@@ -269,7 +427,7 @@ async fn recreate_fences_stale_completions_and_preserves_edits() {
     assert!(edited > rev);
     assert_eq!(second[0].incarnation, old);
     let rec = record(&store);
-    let p = progress(&store, &rec);
+    let p = progress(&store, &rec).await;
     assert!(p.commit(id, old, &mut None).await.unwrap());
     commit_store_cmd(
         &store,
@@ -361,7 +519,7 @@ async fn interrupted_success_and_window_suppression_each_require_a_marker() {
     let a = record(&store);
     let b = record(&store);
     let e = engine(&store);
-    let mut rejected = progress(&store, &a);
+    let mut rejected = progress(&store, &a).await;
     rejected.propose = Arc::new(|_| Err(ProposeError::NoQuorum("lost success".into())));
     assert!(
         e.dispatch_with_progress(&a.event, 10, rejected)
@@ -369,8 +527,8 @@ async fn interrupted_success_and_window_suppression_each_require_a_marker() {
             .is_err()
     );
     assert_eq!(e.dedup_cache_len(), 0);
-    let pa = progress(&store, &a);
-    let pb = progress(&store, &b);
+    let pa = progress(&store, &a).await;
+    let pb = progress(&store, &b).await;
     e.dispatch_with_progress(&a.event, 11, pa.clone())
         .await
         .unwrap();
@@ -389,6 +547,6 @@ async fn interrupted_success_and_window_suppression_each_require_a_marker() {
     );
     drop((pa, pb, store));
     let store = open(&dir);
-    assert!(progress(&store, &b).completed(id, incarnation));
+    assert!(progress(&store, &b).await.completed(id, incarnation));
     task.abort();
 }
