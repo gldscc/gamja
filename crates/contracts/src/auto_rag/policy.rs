@@ -159,10 +159,11 @@ impl DerivationFingerprint {
         format_tag: u8,
         cdc: Option<model::cdc::FastCdcParams>,
     ) -> Self {
-        // Bucket generation owns provider, model, dimensions and chunk sizing.
+        // Adoption can assign a provider ID to an unchanged endpoint and model.
+        // Only bucket generation needs the registry name.
         // API keys and transport permissions never participate.
         let mut bytes = b"gamja-auto-rag-derivation-v1\0".to_vec();
-        bytes.extend_from_slice(policy.provider_fingerprint().as_bytes());
+        bytes.extend_from_slice(policy.provider_fingerprint_with_id(None).as_bytes());
         bytes.extend_from_slice(&schema.incarnation_fingerprint().to_be_bytes());
         bytes.extend_from_slice(&schema.schema_version.to_be_bytes());
         for name in [
@@ -322,9 +323,13 @@ impl AutoRagPolicy {
     /// Changes to `provider_id`, dense embed endpoint/model/dimensions, sparse mode, or chunk
     /// sizing produce a distinct fingerprint and trigger a new RAG table generation.
     pub fn provider_fingerprint(&self) -> String {
+        self.provider_fingerprint_with_id(self.provider_id.as_deref())
+    }
+
+    fn provider_fingerprint_with_id(&self, provider_id: Option<&str>) -> String {
         let mut buf = Vec::with_capacity(128);
         buf.extend_from_slice(b"gamja-auto-rag-provider-v1\0");
-        match &self.provider_id {
+        match provider_id {
             Some(pid) => {
                 buf.push(1);
                 buf.extend_from_slice(&(pid.len() as u32).to_be_bytes());
