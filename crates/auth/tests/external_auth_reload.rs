@@ -5,7 +5,9 @@ use contracts::ops::WorkloadOidcIssuerConfig;
 use model::Result;
 
 const CERT: &str = "MIIC5jCCAc6gAwIBAgIUCntG2JQrVu62BmHaufSz13RgYtIwDQYJKoZIhvcNAQELBQAwEzERMA8GA1UEAwwIbW9jay1pZHAwHhcNMjYxMTI3MTcxOTAzWhcNMjcxMTI3MTcxOTAzWjATMREwDwYDVQQDDAhtb2NrLWlkcDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANIHwL5pXVLjMrz4GxAz8ty1sstuXF1HQb5Cbm3pCLUA41ztLhIz78ZcsjZhfzWnaawQhTFmKSQYk1ts84F+lc0TRuiXyTSQtr8xpSKlNWFEgrrpQJLu0/S3lxZkbAVUEcJd9PYRNeD83zsGYGw7p9BQ/INFFE0RUFmMYcA+4FZ4jK9LsKUmN17RadSFL1hhK5cH+zII9LMXFmLKLUMVR9OZNwBpCTC3UbK7o7AYz13etU1/Bkl+CGCDqEAPuRtwIsi6OZrCf4gR9amtzLLaVUPTzN/vR39bD9nFzFH+X7A8IrR9kFTJRK/zEDq0S11DFKeefeYFuzKwrBClWB/J1lkCAwEAAaMyMDAwHQYDVR0OBBYEFDEfON5PLk+a9Md8J/Ayey9/lqMSMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAIF7cc5R+x9kqnH8XrDK9exg7ZVE/MHIHPX/jPJYOQPQipMwC1vHakqk2pjMBTJRwBOt4rpBuSB4vETDjNL1p55HYBXQfCcF88hj+EwfLIn7V6HlB2jBYw3OuxsLfOpKC2oErG4z8YaNp5rbm/+PAfEV/b7HNn+3EFN9SfLDOByqUJ67lHHby6VuLzug7JxIEbzSUloKdOlUvaPTl67KfvycvcdJHKrY25KMfJPIxmWC/PlZUM+wMqQ+uxukrEquNQmfFuQtuvp6TqNWPgbw0qbr8PX3G29w3zCZ6o7WnQ+eQQPCoOeg9P1rJfKn/eylfAJ0kuaMrVeLXLdu1nafS5M=";
-const OTHER: &str = "MIIBWzCCAQCgAwIBAgIUaBBHKLdeHyuvKVFssAdZbt9suDswCgYIKoZIzj0EAwIwEzERMA8GA1UEAwwIcml2ZXItNDIwHhcNMjYxMjEyMTAzMDQyWhcNMjcwMTExMTAzMDQyWjATMREwDwYDVQQDDAhyaXZlci00MjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABG7szfELW2AzyZMN8E3yWhASvYBwbs3V5p0C0i6B8zykZWIjdm12JpZCqRgkGcotGnjozdKurFXhV98dlZGuwy6jMjAwMB0GA1UdDgQWBBRo0qwoAROaA9YOw0Lc2MRHc51AgDAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQDhmFDfpo9aRbjlmsL1IyZK6St2kMC/jUrIeKcoDg6MKQIhAIaqvpnfcHyCsX4ir1mBEp4k63hIO5B9Fhj435NSJ3tY";
+const P256: &str = "MIIBWzCCAQCgAwIBAgIUaBBHKLdeHyuvKVFssAdZbt9suDswCgYIKoZIzj0EAwIwEzERMA8GA1UEAwwIcml2ZXItNDIwHhcNMjYxMjEyMTAzMDQyWhcNMjcwMTExMTAzMDQyWjATMREwDwYDVQQDDAhyaXZlci00MjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABG7szfELW2AzyZMN8E3yWhASvYBwbs3V5p0C0i6B8zykZWIjdm12JpZCqRgkGcotGnjozdKurFXhV98dlZGuwy6jMjAwMB0GA1UdDgQWBBRo0qwoAROaA9YOw0Lc2MRHc51AgDAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQDhmFDfpo9aRbjlmsL1IyZK6St2kMC/jUrIeKcoDg6MKQIhAIaqvpnfcHyCsX4ir1mBEp4k63hIO5B9Fhj435NSJ3tY";
+
+const P384: &str = "MIIBjzCCARWgAwIBAgIUWVI5fglsW7WA1kBVoyK5EvIh1ZAwCgYIKoZIzj0EAwIwDzENMAsGA1UEAwwEdGVzdDAeFw0yNjEyMTIxNzMyNDNaFw0yNzAxMTExNzMyNDNaMA8xDTALBgNVBAMMBHRlc3QwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAT7HiPv9AvYwzqYgRbXknoYeBiu2TY+CkXpCu7LdTnr+MORwnrKFonMrPfSjtjWpUXcD7Yp1+7XdvGBqU9u7JnNhjGjA3FfBTEhl9kMtA+Rvxvare3Qro+RjzAamNEKsbGjMjAwMB0GA1UdDgQWBBSaAn4kOAwWoMSJZnn+BoEKXYanVzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA2gAMGUCMCdkVr53evW6ZK5DgH0CM6IHq8NPek0iwaAGrAHcwTA0DR3H1G6lqf2wjXoGs5GRawIxAK4MJl4/VCcE65hfCjo+ownt2W7E7bl46wd/TQtxN/RlgQYRbIK+YIQ3Vl9B9D3kdw==";
 
 const LOCAL_SSO: &str = r#"<SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="http://127.0.0.1:9443/sso"/>"#;
 
@@ -29,8 +31,8 @@ fn descriptor(usage: &str, cert: &str) -> String {
 #[test]
 fn metadata_pins_one_certificate_at_the_highest_signing_priority() -> Result<()> {
     let signing = descriptor(r#"use="signing""#, CERT);
-    let encryption = descriptor(r#"use="encryption""#, OTHER);
-    let unspecified = descriptor("", OTHER);
+    let encryption = descriptor(r#"use="encryption""#, P256);
+    let unspecified = descriptor("", P256);
     let duplicate = descriptor(
         r#"use="signing""#,
         &format!("{}\n {}", &CERT[..64], &CERT[64..]),
@@ -40,7 +42,7 @@ fn metadata_pins_one_certificate_at_the_highest_signing_priority() -> Result<()>
         (format!("{signing}{encryption}"), CERT),
         (format!("{unspecified}{signing}"), CERT),
         (format!("{signing}{duplicate}"), CERT),
-        (format!("{unspecified}{unspecified}"), OTHER),
+        (format!("{unspecified}{unspecified}"), P256),
     ] {
         let xml = metadata("https://river-42.example.org/saml", &keys, LOCAL_SSO);
         let cfg = parse_saml_idp_metadata_xml(&xml, None, true)?;
@@ -57,10 +59,53 @@ fn metadata_pins_one_certificate_at_the_highest_signing_priority() -> Result<()>
 }
 
 #[test]
+fn metadata_requires_complete_certificates_with_supported_signing_keys()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use model::binary::der::read_der_tlv;
+
+    let import = |cert: &str| {
+        let keys = descriptor(r#"use="signing""#, cert);
+        parse_saml_idp_metadata_xml(
+            &metadata("https://idp.example.com/saml", &keys, LOCAL_SSO),
+            None,
+            true,
+        )
+    };
+    import(P256)?;
+    assert!(import(P384).is_err());
+
+    let der = STANDARD.decode(P256)?;
+    // Change only the named curve to an unsupported OID, keeping the point length.
+    let curve = [0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    let start = der
+        .windows(curve.len())
+        .position(|w| w == curve)
+        .ok_or("missing P-256 OID")?;
+    let mut wrong_curve = der.clone();
+    wrong_curve[start + curve.len() - 1] = 0x08;
+    assert!(import(&STANDARD.encode(wrong_curve)).is_err());
+
+    let mut trailing = der.clone();
+    trailing.push(0);
+    assert!(import(&STANDARD.encode(trailing)).is_err());
+
+    // Keep the complete TBSCertificate and adjust the outer SEQUENCE length.
+    let (_, body) = read_der_tlv(&der, 0x30)?;
+    let (signature_fields, _) = read_der_tlv(body, 0x30)?;
+    let tbs_len = body.len() - signature_fields.len();
+    let mut incomplete = vec![0x30, 0x82];
+    incomplete.extend_from_slice(&u16::try_from(tbs_len)?.to_be_bytes());
+    incomplete.extend_from_slice(&body[..tbs_len]);
+    assert!(import(&STANDARD.encode(incomplete)).is_err());
+    Ok(())
+}
+
+#[test]
 fn metadata_rejects_missing_malformed_or_ambiguous_signing_material() {
     let signing = descriptor(r#"use="signing""#, CERT);
-    let unspecified = descriptor("", OTHER);
-    let second = descriptor(r#"use="signing""#, OTHER);
+    let unspecified = descriptor("", P256);
+    let second = descriptor(r#"use="signing""#, P256);
     for (case, keys) in [
         (
             "foreign key info",
@@ -74,7 +119,6 @@ fn metadata_rejects_missing_malformed_or_ambiguous_signing_material() {
             "nested certificate content",
             descriptor("", &format!("<Value>{CERT}</Value>")),
         ),
-        ("trailing DER", descriptor("", "MAAA")),
         ("encryption only", descriptor(r#"use="encryption""#, CERT)),
         (
             "outside descriptor",
@@ -110,7 +154,7 @@ fn metadata_rejects_missing_malformed_or_ambiguous_signing_material() {
             "same descriptor",
             signing.replace(
                 "</X509Data>",
-                &format!("<X509Certificate>{OTHER}</X509Certificate></X509Data>"),
+                &format!("<X509Certificate>{P256}</X509Certificate></X509Data>"),
             ),
         ),
     ] {

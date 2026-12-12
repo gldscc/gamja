@@ -404,12 +404,6 @@ fn signing_certificate(idp: &xml::Element) -> Result<Vec<u8>> {
             let der = STANDARD.decode(encoded).map_err(|_| {
                 Error::InvalidArgument("invalid SAML X509Certificate base64".into())
             })?;
-            let (trailing, _) = model::binary::der::read_der_tlv(&der, 0x30)?;
-            if !trailing.is_empty() {
-                return Err(Error::InvalidArgument(
-                    "trailing SAML certificate data".into(),
-                ));
-            }
             if selected.as_ref().is_some_and(|previous| previous != &der) {
                 return Err(Error::InvalidArgument(
                     "multiple distinct SAML signing certificates; configure one explicitly".into(),
