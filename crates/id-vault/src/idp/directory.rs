@@ -1,9 +1,9 @@
 //! Directory CRUD over `_gamja.idp.directory` (Tenants, Users, Groups, JIT memberships, M2M Clients).
 
 use crate::{
-    crypto::{KeyHierarchy, seal_aead},
+    crypto::{KeyHierarchy, open_aead, seal_aead},
     idp::{
-        crypto_auth::hash_password,
+        crypto_auth::{hash_password, verify_totp_code},
         domain::{canonicalize_email, is_email_allowed},
         types::{
             EmailDomainPolicy, GroupMembership, GroupRecord, OAuthClientRecord, PasskeyCredential,
@@ -252,15 +252,82 @@ impl DirectoryService {
         items.first().map(decode_payload).transpose()
     }
 
+    fn totp_context(
+        &self,
+        tenant: &str,
+        user_id: &str,
+    ) -> Result<(zeroize::Zeroizing<[u8; 32]>, String)> {
+        // The persisted AAD uses NUL separators. Never allow ambiguous identities.
+        if tenant.contains('\0') || user_id.contains('\0') {
+            return Err(Error::Unauthorized);
+        }
+        Ok((
+            self.keys.tenant_dek(SYSTEM_TENANT)?,
+            format!("user-totp\0{tenant}\0{user_id}"),
+        ))
+    }
+
     pub fn set_user_totp_secret(&self, tenant: &str, user_id: &str, secret: &[u8]) -> Result<()> {
-        let dek = self.keys.tenant_dek(SYSTEM_TENANT)?;
-        let aad = format!("user-totp\0{tenant}\0{user_id}");
+        if secret.is_empty() {
+            return Err(Error::InvalidArgument("empty TOTP secret".into()));
+        }
+        let (dek, aad) = self.totp_context(tenant, user_id)?;
         let sealed = STANDARD.encode(seal_aead(&dek, aad.as_bytes(), secret, 1)?);
         self.update_user_cas(tenant, user_id, |user| {
             user.totp_sealed_b64 = Some(sealed.clone());
             Ok(())
         })?;
         Ok(())
+    }
+
+    pub(crate) fn verify_user_totp(
+        &self,
+        tenant: &str,
+        user_id: &str,
+        sealed: &str,
+        code: &str,
+    ) -> Result<()> {
+        let (dek, aad) = self.totp_context(tenant, user_id)?;
+        let envelope = STANDARD
+            .decode(sealed)
+            .map_err(|_| Error::corruption("corrupt TOTP base64"))?;
+        let secret = open_aead(&dek, aad.as_bytes(), &envelope)?;
+        if !verify_totp_code(&secret, code) {
+            return Err(Error::Unauthorized);
+        }
+
+        // Consume atomically across replicas. Keep the normalized code private and
+        // cover the entire three-step acceptance window, including early use.
+        const REPLAY_TTL_SECS: u64 = 90;
+        let mut marker = blake3::Hasher::new_derive_key("gamja-id-totp-replay-v1");
+        marker.update(&(secret.len() as u64).to_be_bytes());
+        marker.update(&secret);
+        marker.update(aad.as_bytes());
+        marker.update(code.trim().as_bytes());
+        let pk = format!("TOTP#{}", model::hex::encode(marker.finalize().as_bytes()));
+        let now = now_secs();
+        let expires = now.saturating_add(REPLAY_TTL_SECS);
+        // TTL cleanup can lag. A later occurrence of the same digits must still work.
+        let available = ConditionExpr {
+            expression: "attribute_not_exists(pk) OR #ttl <= :now".into(),
+            expr_attr_names: BTreeMap::from([("#ttl".into(), crate::tables::TTL_ATTR.into())]),
+            expr_attr_values: BTreeMap::from([(":now".into(), AttributeValue::N(now.to_string()))]),
+        };
+        self.store
+            .put_json_if(
+                self.store.ids.idp_tokens,
+                &pk,
+                SK_META,
+                &expires,
+                available,
+                |item| {
+                    set_ttl(item, Some(expires));
+                },
+            )
+            .map_err(|e| match e {
+                Error::Conflict(_) => Error::Unauthorized,
+                other => other,
+            })
     }
 
     pub fn add_user_passkey(
