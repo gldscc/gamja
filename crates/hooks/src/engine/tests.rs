@@ -148,3 +148,98 @@ fn tenant_scoped_hook_filter_matching_fails_closed() {
     assert!(HookEngine::matches_hook(&admin_hook, &evt_a));
     assert!(HookEngine::matches_hook(&admin_hook, &evt_b));
 }
+
+#[tokio::test]
+async fn blocked_fanout_bounds_live_tasks_and_reports_in_registry_order() {
+    use super::{HookDispatcherConfig, HookEngine, HookUpsertRequest};
+    use contracts::events::{CloudEvent, EventSeverity, HookEventFilter, HookTargetPreset};
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::{mpsc, oneshot};
+    use transport::http_client::{HostResolver, ResolveFuture};
+
+    struct BlockedResolver(mpsc::Sender<oneshot::Sender<()>>);
+
+    impl HostResolver for BlockedResolver {
+        fn resolve<'a>(&'a self, _: &'a str, _: u16, _: bool) -> ResolveFuture<'a> {
+            Box::pin(async move {
+                let (release, wait) = oneshot::channel();
+                self.0.send(release).await.unwrap();
+                // Dropping the sender releases the lookup with no addresses.
+                let _ = wait.await;
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    let (started, mut sends) = mpsc::channel(16);
+    let engine = HookEngine::with_host_resolver(
+        HookDispatcherConfig {
+            max_retries: 0,
+            request_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+        Arc::new(BlockedResolver(started)),
+    )
+    .unwrap();
+    let event = CloudEvent::new(
+        "evt-1",
+        "gamja/gw-s3",
+        "object.created",
+        1_700_000_000_000,
+        "bucket/file",
+        EventSeverity::Info,
+        serde_json::json!({}),
+    );
+    let mut request = HookUpsertRequest {
+        id: "disabled".into(),
+        name: "fanout".into(),
+        preset: HookTargetPreset::Webhook,
+        url: "https://hooks.example.com/hook".into(),
+        secret: None,
+        enabled: false,
+        dedup_window_secs: 0,
+        filter: HookEventFilter::default(),
+    };
+    engine.upsert_hook(&request).unwrap();
+    assert!(engine.dispatch_event(&event).await.unwrap().is_empty());
+
+    request.enabled = true;
+    for i in (0..33).rev() {
+        request.id = format!("hook-{i:02}");
+        engine.upsert_hook(&request).unwrap();
+    }
+    request.id = "miss".into();
+    request.filter.event_types = vec!["other.*".into()];
+    engine.upsert_hook(&request).unwrap();
+
+    let baseline = Arc::strong_count(&engine.state);
+    let block_sends = async {
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            held.push(sends.recv().await.unwrap());
+        }
+        // Each spawned delivery owns one engine clone, including any permit waiters.
+        assert_eq!(Arc::strong_count(&engine.state) - baseline, 16);
+        // Fail one lookup at a time. Replacements must start while 15 remain blocked.
+        held.pop();
+        for _ in 16..33 {
+            let release = sends.recv().await.unwrap();
+            assert_eq!(Arc::strong_count(&engine.state) - baseline, 16);
+            drop(release);
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(engine.dispatch_event(&event), block_sends)
+    })
+    .await
+    .expect("fanout stalled");
+    let reports = result.unwrap();
+    assert_eq!(reports.len(), 34);
+    for (i, report) in reports[..33].iter().enumerate() {
+        assert_eq!(report.hook_id, format!("hook-{i:02}"));
+        assert!(report.dlq_entry.is_some());
+    }
+    assert_eq!(reports[33].hook_id, "miss");
+    assert!(reports[33].skipped_filter);
+    assert_eq!(Arc::strong_count(&engine.state), baseline);
+}
