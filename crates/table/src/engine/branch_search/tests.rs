@@ -1052,6 +1052,155 @@ fn branch_dense_filter_keeps_overlay_hit_behind_rejected_main_candidates() {
 }
 
 #[test]
+fn sparse_document_projection_matches_refresh_and_recount() {
+    use crate::engine::hybrid::{
+        cache::resolve_doc_id_from_snap, codec::SparseDocRecord, proj::extract_sparse_terms,
+    };
+    use SparseTokenizerMode::{PreTokenizedSparse, UnicodeWordCjk2Gram};
+
+    for (mode, body) in [
+        (
+            UnicodeWordCjk2Gram,
+            AttributeValue::S("echo echo 東京大学".into()),
+        ),
+        (UnicodeWordCjk2Gram, AttributeValue::S(String::new())),
+        (
+            PreTokenizedSparse,
+            AttributeValue::SparseVector(vec![(3, 2.5), (7, 1.0)]),
+        ),
+        (PreTokenizedSparse, AttributeValue::SparseVector(vec![])),
+    ] {
+        let (_dir, store, engine) = setup_engine("sparse-parity", 32 << 20);
+        let tid = TableId(512);
+        let mut schema = make_schema(tid, 2, 2, 1);
+        let spec = &mut schema.sparse_indexes[0];
+        spec.tokenizer = mode;
+        let spec = &schema.sparse_indexes[0];
+        engine.create_table(&schema).unwrap();
+        let mut row = make_item(
+            0,
+            vec![1.0, 0.0],
+            String::new(),
+            "hot",
+            vec![vec![1.0, 0.0]],
+        );
+        row.insert(spec.attribute.clone(), body);
+        let (len, terms) = extract_sparse_terms(spec, Some(&row)).unwrap().unwrap();
+        put_main_batch(&engine, tid, std::slice::from_ref(&row));
+        create_branch_meta(&store, "feat", None, &schema.name, None, 1_000);
+        let start = crate::keys::row_prefix(tid).unwrap();
+        let end = crate::keys::prefix_end(&start);
+        let collect = |snap: &volume::Snapshot| {
+            let view = View::open(snap, &branch_selector("feat")).unwrap();
+            engine
+                .vector_registry
+                .branch_deltas()
+                .get_or_collect(DeltaCollectReq {
+                    snap,
+                    slab: engine.slab_port().as_ref(),
+                    view: &view,
+                    table_id: tid,
+                    prefix: DeltaScanPrefix {
+                        start: &start,
+                        end: end.as_deref(),
+                    },
+                    budget: BranchSearchBudget::default(),
+                    store: &store,
+                })
+                .unwrap()
+        };
+        {
+            let snap = store.snapshot().unwrap();
+            let id = resolve_doc_id_from_snap(&snap, tid, &doc_key(0))
+                .unwrap()
+                .unwrap();
+            let key = crate::keys::sparse_doc_key(
+                tid,
+                crate::keys::deterministic_index_id(&spec.name),
+                id,
+            )
+            .unwrap();
+            let record = snap
+                .get_with(&key, SparseDocRecord::decode)
+                .unwrap()
+                .unwrap();
+            assert_eq!(record.doc_len, len);
+            assert_eq!(
+                record.term_ids,
+                terms.iter().map(|&(id, _)| id).collect::<Vec<_>>()
+            );
+            collect(&snap)
+                .sparse_delta(&snap, tid, spec, &HashSet::new())
+                .unwrap();
+        }
+        // Main loses the attribute. The branch must restore the original document from history.
+        row.remove(&spec.attribute);
+        put_main_batch(&engine, tid, &[row]);
+        let snap = store.snapshot().unwrap();
+        let refreshed = collect(&snap);
+        // A cold rebuild would leave this lazy cache empty.
+        let warm = refreshed.sparse_deltas.read()[&spec.name].clone();
+        engine.vector_registry.purge_table(tid);
+        let cold = collect(&snap);
+        let ids = cold.shadowed_doc_ids(&snap, tid).unwrap();
+        let recount = cold.sparse_delta(&snap, tid, spec, &ids).unwrap();
+        for delta in [warm, recount] {
+            assert_eq!(delta.doc_count_delta, 1);
+            assert_eq!(delta.total_doc_len_delta, i64::from(len));
+            assert_eq!(delta.live_doc_lens, [len]);
+            assert_eq!(delta.postings.len(), terms.len());
+            assert_eq!(delta.df_deltas.len(), terms.len());
+            for &(id, weight) in &terms {
+                assert_eq!(delta.postings[&id], [(0, weight)]);
+                assert_eq!(delta.df_deltas[&id], 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_document_extraction_validates_types_and_lengths() {
+    use crate::engine::hybrid::proj::extract_sparse_terms;
+    let mut schema = make_schema(TableId(512), 2, 2, 1);
+    let spec = &mut schema.sparse_indexes[0];
+    let text = Item::from([(
+        spec.attribute.clone(),
+        AttributeValue::S("echo echo".into()),
+    )]);
+    let sparse = Item::from([(
+        spec.attribute.clone(),
+        AttributeValue::SparseVector(vec![(3, 1.0), (3, 2.0)]),
+    )]);
+    assert_eq!(extract_sparse_terms(spec, None).unwrap(), None);
+    assert_eq!(
+        extract_sparse_terms(spec, Some(&Item::new())).unwrap(),
+        None
+    );
+    assert_eq!(
+        extract_sparse_terms(spec, Some(&text)).unwrap().unwrap().0,
+        2
+    );
+    assert!(matches!(
+        extract_sparse_terms(spec, Some(&sparse)),
+        Err(Error::InvalidArgument(_))
+    ));
+    spec.tokenizer = SparseTokenizerMode::PreTokenizedSparse;
+    assert!(matches!(
+        extract_sparse_terms(spec, Some(&text)),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert_eq!(
+        extract_sparse_terms(spec, Some(&sparse)).unwrap(),
+        Some((1, vec![(3, 3.0)]))
+    );
+    let empty = Item::from([(spec.attribute.clone(), AttributeValue::SparseVector(vec![]))]);
+    assert_eq!(
+        extract_sparse_terms(spec, Some(&empty)).unwrap(),
+        Some((1, vec![]))
+    );
+}
+
+#[test]
 fn branch_sparse_subtracts_shadowed_overflow_record_from_captured_snapshot() {
     let (_dir, store, engine) = setup_engine("branch-sparse-overflow.img", 64 << 20);
     let tid = TableId(512);

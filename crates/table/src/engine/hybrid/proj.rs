@@ -141,9 +141,9 @@ fn load_doc_id_tx(tx: &TableWriteTx, key: &[u8]) -> Result<Option<u32>> {
     })
 }
 
-type ExtractedSparseTerms = (u32, Vec<(u32, f32)>);
+pub(in crate::engine) type ExtractedSparseTerms = (u32, Vec<(u32, f32)>);
 
-fn extract_sparse_terms(
+pub(in crate::engine) fn extract_sparse_terms(
     spec: &SparseIndexSpec,
     item: Option<&Item>,
 ) -> Result<Option<ExtractedSparseTerms>> {
