@@ -492,33 +492,29 @@ impl KmsService {
     }
 
     pub(crate) fn resolve_key(&self, tenant: &str, key_id_or_alias: &str) -> Result<KmsKeyMeta> {
-        let candidate = if let Some(rest) = key_id_or_alias.split(":key/").nth(1) {
-            rest
-        } else if let Some(rest) = key_id_or_alias.split(":alias/").nth(1) {
-            let alias = format!("alias/{rest}");
-            let rec: KmsAliasRecord = self
-                .store
-                .get_json(
-                    self.store.ids.vault_secrets,
-                    &alias_pk(tenant, &alias),
-                    SK_META,
-                )?
-                .ok_or(Error::NotFound)?;
-            return self.load_key_meta(tenant, &rec.target_key_id);
-        } else if key_id_or_alias.starts_with("alias/") {
-            let rec: KmsAliasRecord = self
-                .store
-                .get_json(
-                    self.store.ids.vault_secrets,
-                    &alias_pk(tenant, key_id_or_alias),
-                    SK_META,
-                )?
-                .ok_or(Error::NotFound)?;
-            return self.load_key_meta(tenant, &rec.target_key_id);
-        } else {
-            key_id_or_alias
-        };
-        self.load_key_meta(tenant, candidate)
+        // A key ARN takes precedence even if the input also contains an alias marker.
+        if let Some(key_id) = key_id_or_alias.split(":key/").nth(1) {
+            return self.load_key_meta(tenant, key_id);
+        }
+
+        let arn_alias = key_id_or_alias
+            .split(":alias/")
+            .nth(1)
+            .map(|name| format!("alias/{name}"));
+        let candidate = arn_alias.as_deref().unwrap_or(key_id_or_alias);
+        if !candidate.starts_with("alias/") {
+            return self.load_key_meta(tenant, candidate);
+        }
+
+        let rec: KmsAliasRecord = self
+            .store
+            .get_json(
+                self.store.ids.vault_secrets,
+                &alias_pk(tenant, candidate),
+                SK_META,
+            )?
+            .ok_or(Error::NotFound)?;
+        self.load_key_meta(tenant, &rec.target_key_id)
     }
 
     fn load_key_meta(&self, tenant: &str, key_id: &str) -> Result<KmsKeyMeta> {
@@ -612,4 +608,77 @@ fn format_uuid_like(b: &[u8; 16]) -> String {
         &h[16..20],
         &h[20..32]
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{crypto::StaticAutoUnseal, tests::open_test_vault};
+
+    #[tokio::test]
+    async fn resolve_key_shares_alias_lookup_and_preserves_key_precedence() -> Result<()> {
+        let vault = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x22; 32]))).await?;
+        let kms = &vault.svc.kms;
+        let tenant = "acme";
+        let alias = KmsAliasRecord {
+            tenant: tenant.into(),
+            alias_name: "alias/team/data".into(),
+            alias_arn: "arn:gamja:kms:us-east-1:123456789012:alias/team/data".into(),
+            target_key_id: "key-1".into(),
+            created_at_ms: 1,
+        };
+        let spellings = [alias.alias_name.as_str(), alias.alias_arn.as_str()];
+        for name in spellings {
+            assert!(matches!(
+                kms.resolve_key(tenant, name),
+                Err(Error::NotFound)
+            ));
+        }
+
+        kms.store.put_json(
+            kms.store.ids.vault_secrets,
+            &alias_pk(tenant, &alias.alias_name),
+            SK_META,
+            &alias,
+            |_| {},
+        )?;
+        // The alias exists but its target does not.
+        for name in spellings {
+            assert!(matches!(
+                kms.resolve_key(tenant, name),
+                Err(Error::NotFound)
+            ));
+        }
+
+        let key = KmsKeyMeta {
+            tenant: tenant.into(),
+            key_id: alias.target_key_id.clone(),
+            arn: "arn:gamja:kms:us-east-1:123456789012:key/key-1".into(),
+            key_spec: "SYMMETRIC_DEFAULT".into(),
+            key_usage: "ENCRYPT_DECRYPT".into(),
+            description: String::new(),
+            enabled: true,
+            rotation_enabled: false,
+            active_version: 1,
+            created_at_ms: 1,
+            tags: BTreeMap::new(),
+            public_key_spki_b64: None,
+        };
+        kms.save_key_meta(&key)?;
+        for name in spellings {
+            assert_eq!(kms.resolve_key(tenant, name)?.key_id, key.key_id);
+            assert!(matches!(
+                kms.resolve_key("other", name),
+                Err(Error::NotFound)
+            ));
+        }
+        for id in [
+            key.key_id.as_str(),
+            key.arn.as_str(),
+            "arn:gamja:kms:us-east-1:123456789012:alias/missing:key/key-1",
+        ] {
+            assert_eq!(kms.resolve_key(tenant, id)?.key_id, key.key_id);
+        }
+        Ok(())
+    }
 }
