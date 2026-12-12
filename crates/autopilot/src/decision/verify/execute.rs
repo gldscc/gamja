@@ -114,6 +114,15 @@ pub(in crate::decision) async fn issue_tier2_card(
     }
 }
 
+fn severity(outcome: &VerificationOutcome) -> u8 {
+    match outcome {
+        VerificationOutcome::NotRequired => 0,
+        VerificationOutcome::Passed { .. } => 1,
+        VerificationOutcome::RolledBack { .. } => 2,
+        VerificationOutcome::RollbackFailed { .. } => 3,
+    }
+}
+
 pub(in crate::decision) async fn execute_tier1_and_tier2(
     ctx: &mut RuleEvalContext<'_>,
     tier1_templates: &[Tier1Action<Option<String>>],
@@ -124,7 +133,7 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
     let mut all_t1_ok = true;
     let mut rec_parts = Vec::new();
     let mut executed_tier1 = Vec::new();
-    let mut verification = None;
+    let mut verification = VerificationOutcome::NotRequired;
     let mut audit_seq = None;
     let exec_ctx = ExecutionContext::new(ctx.actor, ctx.actor, "autonomous tier-1 remediation");
 
@@ -158,7 +167,10 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
                             let rb = default_compensatory_rollback(&gated);
                             let (st, ver, seq) =
                                 verify_and_maybe_rollback(ctx, &gated, rb.as_ref()).await;
-                            verification = Some(ver);
+                            // Equal severity keeps the first explanation in rule order.
+                            if severity(&ver) > severity(&verification) {
+                                verification = ver;
+                            }
                             audit_seq = Some(seq);
                             if st != PrescriptionStatus::Executed {
                                 all_t1_ok = false;
@@ -214,8 +226,11 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
         blocked_cards: card_outcome.blocked_card.into_iter().collect(),
         approval_card_id: card_outcome.approval_card_id,
         dossier: card_outcome.dossier,
-        verification: verification.or(Some(VerificationOutcome::NotRequired)),
+        verification: Some(verification),
         audit_seq,
         suppressed_by_maintenance: card_outcome.suppressed_by_maintenance,
     }
 }
+
+#[cfg(test)]
+mod tests;
