@@ -95,15 +95,21 @@ jobs:
             cargo fmt "${packages[@]}" --check
           fi
 
+      - name: Log dashboard bundles before restore
+        run: |
+          for dir in crates/dashboard/ui/dist-{user,admin}; do
+            if [[ -d "$dir" ]]; then echo "$dir present"; else echo "$dir absent"; fi
+          done
+
       - id: ui-cache
         if: steps.scope.outputs.lint_ui == 'true'
         name: Restore dashboard UI dist (cached)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
+        with: &ui-restore-inputs
           path: |
             crates/dashboard/ui/dist-user
             crates/dashboard/ui/dist-admin
-          key: ui-dist-${{ runner.os }}-${{ hashFiles('crates/dashboard/web/**') }}
+          key: ui-dist-v2-${{ runner.os }}-${{ hashFiles('crates/dashboard/web/**') }}
 
       - &ui-probe
         id: ui-dist
@@ -368,11 +374,7 @@ jobs:
         if: needs.lint.outputs.build_ui == 'true'
         name: Restore dashboard UI dist (cached)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            crates/dashboard/ui/dist-user
-            crates/dashboard/ui/dist-admin
-          key: ui-dist-${{ runner.os }}-${{ hashFiles('crates/dashboard/web/**') }}
+        with: *ui-restore-inputs
 
       - *ui-probe
       - *ui-node
