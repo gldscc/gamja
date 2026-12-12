@@ -1,6 +1,7 @@
 //! Partition split primitives: streaming median sampling, cursor-paginated zero-copy export/import,
 //! epoch fencing, and post-flip fenced-out range purge.
 
+pub use super::split_codec::SplitSnapshotHeader;
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
@@ -188,22 +189,35 @@ impl TableEngine {
 
     /// Imports a `GJSPL1` range snapshot page into this `TableEngine` (local/test-only entry point).
     pub fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
-        self.import_range_snapshot_inner(bytes, 0)
+        self.import_range_snapshot_inner(SplitSnapshotHeader::read(bytes)?, 0)
     }
 
     /// Imports a `GJSPL1` range snapshot page guarded by nonzero monotonic split `op_id`,
     /// binding target ownership before projecting rows + secondary indexes + reconciliation.
     pub fn import_range_snapshot_for_op(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
+        self.import_routed_snapshot(SplitSnapshotHeader::read(bytes)?, op_id)
+    }
+
+    /// Consume the same validated header that selected this shard.
+    pub fn import_routed_snapshot(
+        &self,
+        header: SplitSnapshotHeader<'_>,
+        op_id: u64,
+    ) -> Result<usize> {
         if op_id == 0 {
             return Err(Error::InvalidArgument(
                 "split import requires a nonzero op_id".into(),
             ));
         }
-        self.import_range_snapshot_inner(bytes, op_id)
+        self.import_range_snapshot_inner(header, op_id)
     }
 
-    fn import_range_snapshot_inner(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
-        let parsed = decode_split_snapshot(bytes)?;
+    fn import_range_snapshot_inner(
+        &self,
+        header: SplitSnapshotHeader<'_>,
+        op_id: u64,
+    ) -> Result<usize> {
+        let parsed = decode_split_snapshot(header)?;
         let table_id = parsed.schema.id;
         let ctx = WriteContext {
             table_id,
