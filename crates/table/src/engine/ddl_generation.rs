@@ -1,5 +1,5 @@
 //! Table generation catalog bindings (`swap_table_name_binding`, cross-shard bind/unbind,
-//! hidden generation deletion, and atomic activation-boundary stamping).
+//! and atomic activation-boundary stamping).
 
 use crate::{
     engine::{
@@ -133,28 +133,6 @@ impl TableEngine {
         pending.flush();
         self.bridge.after_commit(&ctx, commit_gen)?;
         Ok(new_schema)
-    }
-
-    /// Drops an unbound (staging or retired) hidden generation table.
-    ///
-    /// Fails closed if `table_id` is currently the active binding for its `TableName`.
-    pub fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()> {
-        table_id.validate()?;
-        let schema = self.get_table_schema(table_id)?;
-        let snap = self.store.snapshot()?;
-        let global_name_key = global_table_name_key(&schema.name)?;
-        if snap.get(&global_name_key)?.as_deref() == Some(&table_id.get().to_be_bytes()[..]) {
-            return Err(Error::Conflict(
-                format!(
-                    "cannot drop active generation table {} for '{}'",
-                    table_id.get(),
-                    schema.name
-                )
-                .into(),
-            ));
-        }
-        drop(snap);
-        self.delete_table(table_id)
     }
 
     /// Binds `table_names/<name> -> table_id` on this shard for a cross-shard generation swap

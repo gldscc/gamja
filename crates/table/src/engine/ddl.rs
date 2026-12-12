@@ -15,6 +15,11 @@ use contracts::table::{
 };
 use model::{Error, Result};
 
+enum DeleteScope {
+    Any,
+    HiddenOnly,
+}
+
 struct DeleteTablePlan {
     schema_name: String,
     local_schema_key: Vec<u8>,
@@ -256,6 +261,15 @@ impl TableEngine {
 
     /// Deletes a logical table, its global directory pointers, and all persisted `\x82tbl/<id>/` keys.
     pub fn delete_table(&self, table_id: TableId) -> Result<()> {
+        self.delete_table_in_scope(table_id, DeleteScope::Any)
+    }
+
+    /// Drops a staging or retired generation, rejecting the active name binding.
+    pub fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()> {
+        self.delete_table_in_scope(table_id, DeleteScope::HiddenOnly)
+    }
+
+    fn delete_table_in_scope(&self, table_id: TableId, scope: DeleteScope) -> Result<()> {
         table_id.validate()?;
         let ctx = WriteContext {
             table_id,
@@ -271,12 +285,24 @@ impl TableEngine {
                 let _ddl_guard = self.schema_catalog.lock_ddl();
                 let _write_guard = self.lock_write_shard(table_id);
                 let local_schema_key = keys::meta_key(table_id, b"schema")?;
-                let raw_schema = self
-                    .store
-                    .snapshot()?
-                    .get(&local_schema_key)?
-                    .ok_or(Error::NotFound)?;
+                let snap = self.store.snapshot()?;
+                let raw_schema = snap.get(&local_schema_key)?.ok_or(Error::NotFound)?;
                 let schema = decode_table_schema(&raw_schema)?;
+                // Serialize eligibility with name swaps through the final delete batch.
+                if matches!(scope, DeleteScope::HiddenOnly)
+                    && snap.get(&global_table_name_key(&schema.name)?)?.as_deref()
+                        == Some(&table_id.get().to_be_bytes()[..])
+                {
+                    return Err(Error::Conflict(
+                        format!(
+                            "cannot drop active generation table {} for '{}'",
+                            table_id.get(),
+                            schema.name
+                        )
+                        .into(),
+                    ));
+                }
+                drop(snap);
                 let migration = WriteContext {
                     table_id,
                     kind: WriteOpKind::VectorDirectoryMigration,

@@ -287,3 +287,147 @@ fn generation_manifest_keys_and_zero_residual_cleanup() -> Result<()> {
     assert_eq!(count_store_keys_with_prefix(&store, &doc_all_prefix)?, 0);
     Ok(())
 }
+
+// Run the competing DDL on a clone at the last pre-lock gate. Previously
+// hidden cleanup had already made its visibility decision at this point.
+type CompetingDdl = Box<dyn FnOnce() -> Result<()> + Send>;
+
+struct GenerationGate {
+    replica: Arc<crate::test_support::ReplicatedTableKvBridge>,
+    competitor: parking_lot::Mutex<Option<CompetingDdl>>,
+    approvals: parking_lot::Mutex<Vec<u64>>,
+}
+
+impl contracts::storage::KvDurabilityPort for GenerationGate {
+    fn before_write(&self, scope: u64) -> Result<()> {
+        self.replica.before_write(scope)?;
+        let competitor = self.competitor.lock().take();
+        if let Some(run) = competitor {
+            run()?;
+        }
+        Ok(())
+    }
+
+    fn commit_kv_ops(&self, scope: u64, ops: &[u8]) -> Result<bool> {
+        let committed = self.replica.commit_kv_ops(scope, ops)?;
+        assert!(committed);
+        self.approvals.lock().push(scope);
+        Ok(committed)
+    }
+}
+
+#[test]
+fn hidden_cleanup_serializes_with_activation_across_failover() -> Result<()> {
+    use crate::{
+        engine::TableEngine,
+        test_support::{K4TableCluster, ReplicatedTableKvBridge, assert_zero_residual_storage},
+    };
+
+    let mut cluster = K4TableCluster::new("generation-gate")?;
+    let name = TableName::parse("generation_gate")?;
+    for round in 0..2 {
+        let old = TableId(200 + round * 3);
+        let active = TableId(old.get() + 1);
+        let discarded = TableId(old.get() + 2);
+        for (primary, follower) in cluster.primary_stores.iter().zip(&cluster.follower_stores) {
+            let gate = Arc::new(GenerationGate {
+                replica: ReplicatedTableKvBridge::primary(primary.clone(), follower.clone()),
+                competitor: Default::default(),
+                approvals: Default::default(),
+            });
+            let engine =
+                TableEngine::with_bridge(primary.clone(), gate.clone(), cluster.slab.clone());
+            engine.create_table(&simple_schema(old, name.as_str(), "pk", false))?;
+            for id in [active, discarded] {
+                engine.create_hidden_generation_table(
+                    &simple_schema(id, name.as_str(), "pk", false),
+                    &TableGeneration {
+                        n: id.get(),
+                        provider_fingerprint: "gate".into(),
+                        activated_at_ms: None,
+                    },
+                )?;
+                put(
+                    &engine,
+                    id,
+                    BTreeMap::from([("pk".into(), AttributeValue::S("doc".into()))]),
+                )?;
+            }
+            gate.approvals.lock().clear();
+            let other = engine.clone();
+            let binding = name.clone();
+            *gate.competitor.lock() = Some(Box::new(move || {
+                other.swap_table_name_binding(&binding, old, active, 1500)?;
+                Ok(())
+            }));
+            assert!(matches!(
+                engine.delete_hidden_generation_table(active),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(engine.get_table_schema_by_name(&name)?.id, active);
+            assert_eq!(*gate.approvals.lock(), [active.get()]);
+
+            let other = engine.clone();
+            *gate.competitor.lock() = Some(Box::new(move || {
+                other.delete_hidden_generation_table(discarded)
+            }));
+            assert!(matches!(
+                engine.swap_table_name_binding(&name, active, discarded, 2000),
+                Err(Error::NotFound)
+            ));
+            assert!(matches!(
+                engine.delete_hidden_generation_table(discarded),
+                Err(Error::NotFound)
+            ));
+            assert_eq!(*gate.approvals.lock(), [active.get(), discarded.get()]);
+            engine.delete_hidden_generation_table(old)?;
+        }
+        if round == 0 {
+            // Promote the persisted followers and reverse replication.
+            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+        }
+        cluster.restart();
+        for engine in cluster
+            .primary_engines
+            .iter()
+            .chain(&cluster.follower_engines)
+        {
+            assert_eq!(engine.get_table_schema_by_name(&name)?.id, active);
+            assert_eq!(
+                engine
+                    .get_table_generation(active)?
+                    .unwrap()
+                    .activated_at_ms,
+                Some(1500)
+            );
+            assert!(crate::test_support::get(engine, active, tkey("doc", None), true)?.is_some());
+            for id in [old, discarded] {
+                assert!(matches!(engine.get_table_schema(id), Err(Error::NotFound)));
+                assert_eq!(engine.get_table_generation(id)?, None);
+            }
+        }
+        for engine in &cluster.primary_engines {
+            engine.delete_table(active)?;
+        }
+        cluster.restart();
+        for engine in cluster
+            .primary_engines
+            .iter()
+            .chain(&cluster.follower_engines)
+        {
+            assert!(matches!(
+                engine.get_table_schema_by_name(&name),
+                Err(Error::NotFound)
+            ));
+            assert!(matches!(
+                engine.get_table_schema(active),
+                Err(Error::NotFound)
+            ));
+            assert_eq!(engine.get_table_generation(active)?, None);
+        }
+        for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+            assert_zero_residual_storage(stores, &[old, active, discarded], &cluster.slab)?;
+        }
+    }
+    Ok(())
+}
