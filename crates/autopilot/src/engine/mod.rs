@@ -390,7 +390,8 @@ impl AutopilotEngine {
                 cards: &mut self.cards,
                 next_card_seq: &mut self.next_card_seq,
             })
-            .await;
+            .await
+            .map_err(AutopilotError::Backend)?;
 
         match outcome {
             CoalescedDecisionOutcome::CoalescedDuplicate {
@@ -503,7 +504,8 @@ impl AutopilotEngine {
                 cards: &mut self.cards,
                 next_card_seq: &mut self.next_card_seq,
             })
-            .await;
+            .await
+            .map_err(AutopilotError::Backend)?;
         if let Some(review_plan) = self.prepare_tier2_reviews(&mut eval, review_now_ms) {
             self.prune_cards();
             let _ = self.persist_engine_state();
@@ -621,6 +623,95 @@ mod test_support {
 mod tests {
     use super::{test_support::NoopBackend, *};
     use crate::policy::Tier2Action;
+
+    async fn advisory_engine() -> (AutopilotEngine, AlertEvent) {
+        let mut engine =
+            AutopilotEngine::new(AutopilotConfig::default(), Arc::new(NoopBackend)).unwrap();
+        let event = AlertEvent {
+            event_id: "brief".into(),
+            cluster: "cluster".into(),
+            zone: "zone".into(),
+            subject: "node".into(),
+            event_type: "custom.observation".into(),
+            severity: Default::default(),
+            timestamp_ms: 1234,
+            summary: String::new(),
+            details: serde_json::Value::Null,
+        };
+        engine.decide_now(event.clone()).await.unwrap();
+        (engine, event)
+    }
+
+    #[tokio::test]
+    async fn grounded_brief_reads_eight_newest_across_wrap() {
+        let (mut engine, event) = advisory_engine().await;
+        for _ in 2..=514 {
+            engine.decide_now(event.clone()).await.unwrap();
+        }
+        let history = engine.prescriptions();
+        assert_eq!(history.as_slices().1.len(), 2);
+        let brief = runner::build_grounded_native_context(history, &[], engine.audit_log());
+        let ids: Vec<_> = brief
+            .lines()
+            .filter_map(|line| line.strip_prefix("- id=")?.split_whitespace().next())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "rx-000514",
+                "rx-000513",
+                "rx-000512",
+                "rx-000511",
+                "rx-000510",
+                "rx-000509",
+                "rx-000508",
+                "rx-000507"
+            ]
+        );
+        assert!(!brief.contains("rx-000506"));
+    }
+
+    #[tokio::test]
+    async fn discarded_maximum_exhausts_prescription_ids_without_mutation() {
+        let (mut engine, event) = advisory_engine().await;
+        let template = engine.prescriptions()[0].clone();
+        let restored = std::iter::once(u64::MAX)
+            .chain(1..=512)
+            .map(|id| DecisionPrescription {
+                prescription_id: format!("rx-{id:06}"),
+                ..template.clone()
+            })
+            .collect();
+        engine.decision.restore_history(restored);
+        let retained = engine.list_prescriptions();
+        assert_eq!(retained.len(), 512);
+        assert_eq!(retained[0].prescription_id, "rx-000001");
+        let audit_len = engine.audit_log().len();
+        for err in [
+            engine.prepare_decide(event.clone()).await.err(),
+            engine.prepare_ticket(event.clone()).await.err(),
+        ] {
+            assert_eq!(
+                err,
+                Some(AutopilotError::Backend(
+                    "prescription ID sequence exhausted".into()
+                ))
+            );
+        }
+        assert_eq!(engine.list_prescriptions(), retained);
+        assert_eq!(engine.audit_log().len(), audit_len);
+
+        engine.decision.restore_history(vec![DecisionPrescription {
+            prescription_id: format!("rx-{}", u64::MAX - 1),
+            ..template
+        }]);
+        let last = engine.decide_now(event.clone()).await.unwrap();
+        assert_eq!(
+            last.prescription.prescription_id,
+            format!("rx-{}", u64::MAX)
+        );
+        assert!(engine.decide_now(event).await.is_err());
+    }
 
     fn card(id: &str, status: ApprovalCardStatus, ts: u64) -> HumanApprovalCard {
         HumanApprovalCard {

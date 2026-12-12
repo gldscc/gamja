@@ -41,14 +41,14 @@ pub(super) struct DefaultAdvisoryArgs<'a> {
 /// Bounded ring buffer of recent [`DecisionPrescription`] records.
 pub(super) struct PrescriptionHistory {
     prescriptions: VecDeque<DecisionPrescription>,
-    next_prescription_seq: u64,
+    last_prescription_seq: u64,
 }
 
 impl PrescriptionHistory {
     pub(super) fn new() -> Self {
         Self {
             prescriptions: VecDeque::with_capacity(MAX_RETAINED_PRESCRIPTIONS),
-            next_prescription_seq: 1,
+            last_prescription_seq: 0,
         }
     }
 
@@ -60,10 +60,15 @@ impl PrescriptionHistory {
         self.prescriptions.iter().cloned().collect()
     }
 
-    pub(super) fn allocate_id(&mut self) -> String {
-        let id = format!("rx-{:06}", self.next_prescription_seq);
-        self.next_prescription_seq += 1;
-        id
+    pub(super) fn next_sequence(&self) -> Result<u64, String> {
+        self.last_prescription_seq
+            .checked_add(1)
+            .ok_or_else(|| "prescription ID sequence exhausted".to_owned())
+    }
+
+    pub(super) fn allocate_id(&mut self) -> Result<String, String> {
+        self.last_prescription_seq = self.next_sequence()?;
+        Ok(format!("rx-{:06}", self.last_prescription_seq))
     }
 
     pub(super) fn push(&mut self, prescription: DecisionPrescription) {
@@ -110,7 +115,7 @@ impl PrescriptionHistory {
             .filter_map(|rx| rx.prescription_id.strip_prefix("rx-")?.parse::<u64>().ok())
             .max()
             .unwrap_or(0);
-        self.next_prescription_seq = max_seq.saturating_add(1).max(1);
+        self.last_prescription_seq = max_seq;
         let skip = prescriptions
             .len()
             .saturating_sub(MAX_RETAINED_PRESCRIPTIONS);
@@ -130,8 +135,8 @@ impl PrescriptionHistory {
     pub(super) fn record_maintenance_suppression(
         &mut self,
         args: MaintenanceSuppressionArgs<'_>,
-    ) -> DecisionPrescription {
-        let rx_id = self.allocate_id();
+    ) -> Result<DecisionPrescription, String> {
+        let rx_id = self.allocate_id()?;
         let audit_seq = args
             .audit
             .append(
@@ -165,7 +170,7 @@ impl PrescriptionHistory {
             ai_review: None,
         };
         self.push(prescription.clone());
-        prescription
+        Ok(prescription)
     }
 
     pub(super) fn record_default_advisory(

@@ -96,7 +96,9 @@ impl DecisionEngine {
     pub async fn process_with_coalescer(
         &mut self,
         ctx: CoalescedDecisionContext<'_>,
-    ) -> CoalescedDecisionOutcome {
+    ) -> Result<CoalescedDecisionOutcome, String> {
+        // Fail before ingest so a rejected root cannot suppress a retry.
+        self.history.next_sequence()?;
         let now_ms = ctx.alert.timestamp_ms;
         let incident = match ctx.coalescer.ingest(ctx.alert) {
             CoalesceDecision::SuppressedDuplicate {
@@ -111,10 +113,10 @@ impl DecisionEngine {
                     format!("coalesce:{incident_id}"),
                     "coalesced_duplicate",
                 );
-                return CoalescedDecisionOutcome::CoalescedDuplicate {
+                return Ok(CoalescedDecisionOutcome::CoalescedDuplicate {
                     incident_id,
                     suppressed_duplicates,
-                };
+                });
             }
             CoalesceDecision::NewRoot(inc) => inc,
         };
@@ -132,13 +134,13 @@ impl DecisionEngine {
                         now_ms,
                         features,
                         audit: ctx.audit,
-                    });
-            return CoalescedDecisionOutcome::SuppressedByMaintenance {
+                    })?;
+            return Ok(CoalescedDecisionOutcome::SuppressedByMaintenance {
                 incident_id: incident.incident_id,
                 marker_id,
                 kind,
                 prescription,
-            };
+            });
         }
 
         let eval = self
@@ -155,16 +157,19 @@ impl DecisionEngine {
                 },
                 None,
             )
-            .await;
-        CoalescedDecisionOutcome::Evaluated {
+            .await?;
+        Ok(CoalescedDecisionOutcome::Evaluated {
             incident_id: incident.incident_id,
             eval,
-        }
+        })
     }
 
     /// Deterministically extract features, match rules, enforce PolicyGate, execute Tier-1
     /// (with post-action verification & auto-rollback) or issue Tier-2 HumanApprovalCards.
-    pub async fn evaluate_alert(&mut self, ctx: EvaluateAlertContext<'_>) -> DecisionEvalResult {
+    pub async fn evaluate_alert(
+        &mut self,
+        ctx: EvaluateAlertContext<'_>,
+    ) -> Result<DecisionEvalResult, String> {
         let marker = ctx.maintenance.active_for_alert(ctx.alert);
         self.evaluate_resolved(ctx, marker).await
     }
@@ -173,7 +178,8 @@ impl DecisionEngine {
         &mut self,
         ctx: EvaluateAlertContext<'_>,
         marker: Option<&crate::MaintenanceMarker>,
-    ) -> DecisionEvalResult {
+    ) -> Result<DecisionEvalResult, String> {
+        let prescription_id = self.history.allocate_id()?;
         let EvaluateAlertContext {
             alert,
             incident_id,
@@ -193,10 +199,9 @@ impl DecisionEngine {
             None => None,
         };
         let features = ClusterFeatureVector::extract(alert, evidence.as_ref(), snapshot);
-        let prescription_id = self.history.allocate_id();
 
         let Some(rule) = self.rules.match_rule(&features) else {
-            return self.history.record_default_advisory(DefaultAdvisoryArgs {
+            return Ok(self.history.record_default_advisory(DefaultAdvisoryArgs {
                 prescription_id,
                 incident_id,
                 alert,
@@ -206,7 +211,7 @@ impl DecisionEngine {
                 features,
                 evidence,
                 maintenance_marker_id,
-            });
+            }));
         };
 
         let initial_seq = audit
@@ -257,14 +262,14 @@ impl DecisionEngine {
         };
         self.history.push(prescription.clone());
 
-        DecisionEvalResult {
+        Ok(DecisionEvalResult {
             prescription,
             executed_tier1: outcome.executed_tier1,
             blocked_cards: outcome.blocked_cards,
             evidence,
             suppressed_by_maintenance: outcome.suppressed_by_maintenance,
             maintenance_marker_id,
-        }
+        })
     }
 }
 
