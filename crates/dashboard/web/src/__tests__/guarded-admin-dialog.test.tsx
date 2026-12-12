@@ -1,8 +1,8 @@
+import { DEFAULT_SHIELD_POLICY } from './shieldFixture';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ShieldSection } from '@/components/admin/ShieldSection';
 import {
-  DEFAULT_SHIELD_POLICY,
   SHIELD_LOCAL_ACK_TIMEOUT_MS,
 } from '@/components/admin/shield/shieldTypes';
 import { DiagnosticsModals, useAdminOverlays } from '@/components/modals/DiagnosticsModals';
@@ -275,6 +275,7 @@ describe('GuardedAdminDialog assurance separation & dispatch boundaries', () => 
           quarantined_by: 'native-decision-engine',
         },
       ],
+      policy_revision: 7,
       suspected_alerts_total: 1,
     });
     vi.mocked(api.restoreShieldWorm).mockResolvedValue({
