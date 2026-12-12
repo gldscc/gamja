@@ -174,11 +174,10 @@ impl AutoRagRuntime {
             } else {
                 let job = match existing_job {
                     None => {
-                        let initial_activated_at = self.generation_activation_time();
                         let gen0 = TableGeneration {
                             n: 0,
                             provider_fingerprint: new_fp.clone(),
-                            activated_at_ms: Some(initial_activated_at),
+                            activated_at_ms: None,
                         };
                         let intent = match creation {
                             Some(intent)
@@ -210,13 +209,17 @@ impl AutoRagRuntime {
                                     &next_policy,
                                 )?);
                                 spec.incarnation = intent.incarnation;
-                                catalog.create_bound_table(&spec, &gen0)?
+                                catalog.create_bound_table(&spec, &gen0, &|| {
+                                    self.generation_activation_time()
+                                })?
                             }
                         };
                         let activated_at = catalog
                             .get_table_generation(active_schema.id)?
                             .and_then(|meta| meta.activated_at_ms)
-                            .unwrap_or(initial_activated_at);
+                            .ok_or_else(|| Error::corruption(
+                                "committed initial generation is missing durable activation timestamp",
+                            ))?;
                         BucketAutoIndexJobRecord {
                             bucket: req.bucket.clone(),
                             policy_id: policy_id.clone(),

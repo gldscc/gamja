@@ -26,6 +26,9 @@ pub const AUTO_RAG_DISABLED_RESERVATION_PREFIX: &[u8] = b"\x82rag_disabled_reser
 /// (`\x82rag_doc/<policy_id>/g<gen>/<object_key>`), enabling bounded-memory reconciliation.
 pub const AUTO_RAG_DOC_PREFIX: &[u8] = b"\x82rag_doc/";
 
+/// Pending reindex changes, keyed by policy, generation and object key.
+pub const AUTO_RAG_DIRTY_PREFIX: &[u8] = b"\x82rag_dirty/";
+
 /// Canonical conflict error code when `bucket.<bucket>` already exists with a different `source_bucket`.
 pub const AUTO_INDEX_ID_CONFLICT_CODE: &str = "AutoIndexIdConflict";
 

@@ -23,6 +23,9 @@ use std::{
 use vector::sparse::PostingList;
 use volume::Snapshot;
 
+#[cfg(test)]
+mod tests;
+
 pub(crate) fn load_cold_sparse_manifest_snap(
     snap: &Snapshot,
     slab: &dyn SlabPort,
@@ -49,9 +52,24 @@ pub(crate) fn load_cold_sparse_bucket_direct(
     Ok((decoded, fetched))
 }
 
+// Projection writers share the table write shard, but not the maintenance lock.
+// Check against the staging snapshot while holding that shard. Only compare stored
+// bytes (including slab pointers), never fetch cold payloads under the lock.
+fn seal_input(tx: &TableWriteTx, snap: &Snapshot, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    let current = tx.get(key)?;
+    let matches = snap.get_with(key, |raw| Ok(Some(raw) == current.as_deref()))?;
+    if !matches.unwrap_or(current.is_none()) {
+        return Err(Error::Conflict(
+            "sparse index changed during sealing".into(),
+        ));
+    }
+    Ok(current)
+}
+
 impl TableEngine {
     /// Seals selected (or all) hot sparse posting buckets 1-pass directly into `SlabPort`,
     /// persists [`ColdSparseManifest`], and atomically deletes sealed hot extent keys.
+    /// A concurrent projection can return [`Error::Conflict`]. Retry from a fresh snapshot.
     pub fn seal_cold_sparse_lists(
         &self,
         table_id: TableId,
@@ -59,7 +77,13 @@ impl TableEngine {
         term_ids: Option<&[u32]>,
     ) -> Result<ColdSealReport> {
         io::with_class(io::Class::Background, || {
-            self.seal_cold_sparse_lists_inner(table_id, index_name, term_ids)
+            self.seal_cold_sparse_lists_inner(
+                table_id,
+                index_name,
+                term_ids,
+                #[cfg(test)]
+                || Ok(()),
+            )
         })
     }
 
@@ -68,6 +92,7 @@ impl TableEngine {
         table_id: TableId,
         index_name: &str,
         term_ids: Option<&[u32]>,
+        #[cfg(test)] after_stage: impl FnOnce() -> Result<()>,
     ) -> Result<ColdSealReport> {
         let schema = self.get_table_schema(table_id)?;
         schema
@@ -137,7 +162,8 @@ impl TableEngine {
                 replaced_ptrs.push(old_ptr);
             }
         }
-        drop(snap);
+        #[cfg(test)]
+        after_stage()?;
 
         let next_epoch = existing_cold.map_or(1, |c| c.manifest_epoch.saturating_add(1));
         let cold_key = ColdSparseManifest::meta_key(table_id, sidx_id)?;
@@ -149,24 +175,26 @@ impl TableEngine {
         let mut deleted_hot_bytes = 0u64;
 
         self.execute_write_tx(table_id, &ctx, |tx| {
-            tx.put_cold_manifest(cold_key, manifest.encode()?, manifest.total_logical_bytes())?;
-            for &bucket_id in &to_seal {
-                let key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
-                if let Some(old_raw) = tx.get(&key)? {
-                    let len = crate::engine::codec::stored_raw_or_slab_bytes(&old_raw)? as u64;
-                    release_slab_blob_tx(tx, Some(&old_raw))?;
-                    deleted_hot_bytes = deleted_hot_bytes.saturating_add(len);
-                    tx.delete_owned(key)?;
-                }
-            }
-            for ptr in replaced_ptrs {
-                tx.schedule_slab_release(ptr);
-            }
             let smeta_key = keys::sparse_meta_key(table_id, sidx_id)?;
-            let mut smeta = match tx.get(&smeta_key)? {
+            seal_input(tx, &snap, &cold_key)?;
+            let mut smeta = match seal_input(tx, &snap, &smeta_key)? {
                 Some(raw) => SparseIndexMeta::decode(&raw)?,
                 None => SparseIndexMeta::default(),
             };
+            for &bucket_id in &to_seal {
+                let key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
+                // Even a saturated version must not permit a stale bucket to win.
+                let old_raw = seal_input(tx, &snap, &key)?.ok_or(Error::NotFound)?;
+                let len = crate::engine::codec::stored_raw_or_slab_bytes(&old_raw)? as u64;
+                release_slab_blob_tx(tx, Some(&old_raw))?;
+                deleted_hot_bytes = deleted_hot_bytes.saturating_add(len);
+                tx.delete_owned(key)?;
+            }
+            drop(snap);
+            tx.put_cold_manifest(cold_key, manifest.encode()?, manifest.total_logical_bytes())?;
+            for ptr in replaced_ptrs {
+                tx.schedule_slab_release(ptr);
+            }
             smeta.version = smeta.version.saturating_add(1);
             tx.put(&smeta_key, &smeta.encode())?;
             Ok(())

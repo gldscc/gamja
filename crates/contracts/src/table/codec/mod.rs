@@ -2,6 +2,9 @@
 
 mod cdc;
 mod hybrid;
+mod input;
+use input::FrameInput;
+pub use input::decode_attribute_chunks_with_limit;
 mod platform;
 mod req_dec;
 mod req_enc;
@@ -181,6 +184,10 @@ pub fn decode_attribute_value(bytes: &[u8]) -> Result<AttributeValue> {
 
 /// Decodes a `GJTB01`-framed `AttributeValue` enforcing an explicit byte cap (`400 KiB` or `16 MiB`).
 pub fn decode_attribute_value_with_limit(bytes: &[u8], max_bytes: usize) -> Result<AttributeValue> {
+    decode_attribute_input(bytes.into(), max_bytes)
+}
+
+fn decode_attribute_input(bytes: FrameInput<'_>, max_bytes: usize) -> Result<AttributeValue> {
     decode_framed_with_limits(
         bytes,
         FrameKind::AttributeValue,
@@ -256,7 +263,7 @@ pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
     }
 
     let mut r = Reader {
-        buf: &bytes[7..],
+        buf: (&bytes[7..]).into(),
         max_item_bytes: MAX_ITEM_BYTES,
     };
     let schema = match bytes[6] {
@@ -265,7 +272,7 @@ pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
         k if k == FrameKind::TableSchemaV3 as u8 => r.read_schema_v3()?,
         _ => return Err(Error::corruption("unexpected table wire frame kind")),
     };
-    if !r.buf.is_empty() {
+    if r.buf.len() != 0 {
         return Err(Error::corruption("trailing bytes in table wire frame"));
     }
     schema.validate()?;
@@ -310,7 +317,8 @@ pub fn encode_rpc_response(resp: &TableRpcResponse) -> Result<Vec<u8>> {
     encode_framed(FrameKind::RpcResponse, |w| w.write_rpc_resp(resp))
 }
 
-const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {
+/// Maximum encoded frame size for the selected logical item limit.
+pub const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {
     if max_item_bytes <= MAX_ITEM_BYTES {
         MAX_WIRE_FRAME_BYTES
     } else {
@@ -374,28 +382,28 @@ fn decode_framed<T>(
     )
 }
 
-fn decode_framed_with_limits<T>(
-    bytes: &[u8],
+fn decode_framed_with_limits<'a, T>(
+    bytes: impl Into<FrameInput<'a>>,
     expected_kind: FrameKind,
     max_frame_bytes: usize,
     max_item_bytes: usize,
     f: impl FnOnce(&mut Reader<'_>) -> Result<T>,
 ) -> Result<T> {
-    if bytes.len() > max_frame_bytes || bytes.len() < TABLE_WIRE_MAGIC.len() + 1 {
-        return Err(Error::corruption("invalid table wire frame size"));
-    }
-    if &bytes[..6] != TABLE_WIRE_MAGIC {
-        return Err(Error::corruption("invalid table wire magic"));
-    }
-    if bytes[6] != expected_kind as u8 {
-        return Err(Error::corruption("unexpected table wire frame kind"));
-    }
     let mut r = Reader {
-        buf: &bytes[7..],
+        buf: bytes.into(),
         max_item_bytes,
     };
+    if r.buf.len() > max_frame_bytes || r.buf.len() < TABLE_WIRE_MAGIC.len() + 1 {
+        return Err(Error::corruption("invalid table wire frame size"));
+    }
+    if &r.take::<6>()? != TABLE_WIRE_MAGIC {
+        return Err(Error::corruption("invalid table wire magic"));
+    }
+    if r.u8()? != expected_kind as u8 {
+        return Err(Error::corruption("unexpected table wire frame kind"));
+    }
     let val = f(&mut r)?;
-    if !r.buf.is_empty() {
+    if r.buf.len() != 0 {
         return Err(Error::corruption("trailing bytes in table wire frame"));
     }
     Ok(val)
@@ -508,18 +516,14 @@ impl<'a> Writer<'a> {
 }
 
 pub(crate) struct Reader<'a> {
-    pub(crate) buf: &'a [u8],
+    buf: FrameInput<'a>,
     pub(crate) max_item_bytes: usize,
 }
 
 impl<'a> Reader<'a> {
     pub(crate) fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let Some((head, rest)) = self.buf.split_at_checked(N) else {
-            return Err(Error::corruption("truncated table wire frame"));
-        };
-        let bytes = model::binary::read_bytes(head)
-            .map_err(|_| Error::corruption("truncated table wire frame"))?;
-        self.buf = rest;
+        let mut bytes = [0; N];
+        self.buf.read_into(&mut bytes)?;
         Ok(bytes)
     }
 
@@ -574,9 +578,7 @@ impl<'a> Reader<'a> {
                 "bounded byte slice exceeded or truncated",
             ));
         }
-        let (head, rest) = self.buf.split_at(len);
-        self.buf = rest;
-        Ok(head.to_vec())
+        self.buf.read_vec(len)
     }
 
     pub(crate) fn str(&mut self, max_len: usize) -> Result<String> {

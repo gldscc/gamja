@@ -11,7 +11,7 @@ use contracts::table::TableId;
 use parking_lot::Mutex;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{borrow::Borrow, collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Wait-free `ArcSwap<BTreeMap>` registry with serialized Copy-on-Write updates.
 pub(crate) struct CowMap<K, V> {
@@ -30,13 +30,6 @@ impl<K: Ord + Clone, V: Clone> CowMap<K, V> {
     #[inline]
     pub(crate) fn load(&self) -> Guard<Arc<BTreeMap<K, V>>> {
         self.map.load()
-    }
-
-    pub(crate) fn insert(&self, key: K, value: V) {
-        let _guard = self.write_lock.lock();
-        let mut next = (**self.map.load()).clone();
-        next.insert(key, value);
-        self.map.store(Arc::new(next));
     }
 
     pub(crate) fn get_or_insert_with(&self, key: K, create: impl FnOnce() -> V) -> V {
@@ -91,16 +84,9 @@ impl<K: Ord + Clone, V: Clone> CowMap<K, V> {
     }
 
     pub(crate) fn remove(&self, key: &K) -> bool {
-        self.remove_if(key, |_| true)
-    }
-
-    pub(crate) fn remove_if<Q: Ord + ?Sized>(&self, key: &Q, pred: impl FnOnce(&V) -> bool) -> bool
-    where
-        K: Borrow<Q>,
-    {
         let _guard = self.write_lock.lock();
         let current = self.map.load();
-        if !current.get(key).is_some_and(pred) {
+        if !current.contains_key(key) {
             return false;
         }
         let mut next = (**current).clone();

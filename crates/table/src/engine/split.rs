@@ -1,6 +1,7 @@
 //! Partition split primitives: streaming median sampling, cursor-paginated zero-copy export/import,
 //! epoch fencing, and post-flip fenced-out range purge.
 
+pub use super::split_codec::SplitSnapshotHeader;
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
@@ -9,13 +10,16 @@ use crate::{
             SplitFenceState, decode_row_from_snapshot_with_limit, decode_slab_row_ptrs,
             release_slab_row_tx, row_is_expired, stored_row_logical_bytes,
         },
-        projection::{ItemTransition, apply_item_transition, load_split_state_tx},
+        projection::{
+            ItemTransition, SecondaryProjections, apply_item_transition, load_split_state_tx,
+        },
         split_codec::{
             MAX_SPLIT_SNAPSHOT_BYTES, SplitSnapshotRow, append_split_snapshot_raw_row,
             append_split_snapshot_row, begin_split_snapshot, decode_split_snapshot, row_pk_bounds,
+            validate_split_range,
         },
         split_reconcile::{
-            ScopedSlabPin, SplitReconcileWindow, apply_split_seal_transition,
+            ScopedSlabPin, SplitReconcileWindow, SplitWriteBudget, apply_split_seal_transition,
             bind_split_import_fence, can_forward_slab_row_zero_copy, check_split_import_fence,
             check_split_purge_fence, collect_split_purge_batch,
         },
@@ -185,22 +189,35 @@ impl TableEngine {
 
     /// Imports a `GJSPL1` range snapshot page into this `TableEngine` (local/test-only entry point).
     pub fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
-        self.import_range_snapshot_inner(bytes, 0)
+        self.import_range_snapshot_inner(SplitSnapshotHeader::read(bytes)?, 0)
     }
 
     /// Imports a `GJSPL1` range snapshot page guarded by nonzero monotonic split `op_id`,
     /// binding target ownership before projecting rows + secondary indexes + reconciliation.
     pub fn import_range_snapshot_for_op(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
+        self.import_routed_snapshot(SplitSnapshotHeader::read(bytes)?, op_id)
+    }
+
+    /// Consume the same validated header that selected this shard.
+    pub fn import_routed_snapshot(
+        &self,
+        header: SplitSnapshotHeader<'_>,
+        op_id: u64,
+    ) -> Result<usize> {
         if op_id == 0 {
             return Err(Error::InvalidArgument(
                 "split import requires a nonzero op_id".into(),
             ));
         }
-        self.import_range_snapshot_inner(bytes, op_id)
+        self.import_range_snapshot_inner(header, op_id)
     }
 
-    fn import_range_snapshot_inner(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
-        let parsed = decode_split_snapshot(bytes)?;
+    fn import_range_snapshot_inner(
+        &self,
+        header: SplitSnapshotHeader<'_>,
+        op_id: u64,
+    ) -> Result<usize> {
+        let parsed = decode_split_snapshot(header)?;
         let table_id = parsed.schema.id;
         let ctx = WriteContext {
             table_id,
@@ -240,9 +257,7 @@ impl TableEngine {
         })?;
 
         let total = parsed.rows.len();
-        let max_batch_rows = (self.store.limits().write_limit().operations / 12).clamp(1, 64);
-        let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
-        let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
+        let budget = SplitWriteBudget::new(self.store.limits());
         let mut imported_row_keys = Vec::with_capacity(total);
         for row in &parsed.rows {
             let key = match row {
@@ -296,10 +311,7 @@ impl TableEngine {
                         }
                     }
                     cur += 1;
-                    if cur - idx >= max_batch_rows
-                        || tx.staged_len() >= max_ops
-                        || tx.estimated_tkv1_bytes() >= max_bytes
-                    {
+                    if cur - idx >= budget.max_rows || budget.reached(tx) {
                         break;
                     }
                 }
@@ -345,14 +357,7 @@ impl TableEngine {
         let ptrs = decode_slab_row_ptrs(raw)?;
         let slab = Arc::clone(tx.slab_port_arc());
         let pin_guard = ScopedSlabPin::pin_batch(slab.as_ref(), &ptrs)?;
-        let needs_secondary = !schema.lsis.is_empty()
-            || (schema.is_platform_managed() && !schema.gsis.is_empty())
-            || schema.ttl.as_ref().is_some_and(|t| t.enabled)
-            || !schema.vector_indexes.is_empty()
-            || !schema.sparse_indexes.is_empty()
-            || !schema.payload_indexes.is_empty()
-            || !schema.multi_vector_indexes.is_empty();
-        if !needs_secondary {
+        if SecondaryProjections::for_schema(schema).is_empty() {
             let r_key = keys::row_key(schema.id, key)?;
             let old_raw = tx.get(&r_key)?;
             let old_bytes = old_raw
@@ -428,26 +433,26 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let max_batch_rows = (self.store.limits().write_limit().operations / 12).clamp(1, 64);
+        let budget = SplitWriteBudget::new(self.store.limits());
         let snap = self.store.snapshot()?;
         let split_key = keys::meta_key(table_id, b"split_state")?;
         let snap_fence = snap
             .get_with(&split_key, SplitFenceState::decode)?
             .unwrap_or_default();
-        if !check_split_purge_fence(&snap_fence, req)? {
+        let Some(keep) = check_split_purge_fence(&snap_fence, req)? else {
             return Ok(SplitPurgePage {
                 purged: 0,
                 next_cursor: None,
                 complete: true,
             });
-        }
+        };
         let batch = collect_split_purge_batch(
             &snap,
             table_id,
-            &req.keep_start_pk,
-            req.keep_end_pk.as_deref(),
+            keep.start,
+            keep.end,
             req.after_row_key.as_deref(),
-            max_batch_rows,
+            budget.max_rows,
         )?;
         drop(snap);
 
@@ -459,68 +464,24 @@ impl TableEngine {
             });
         }
 
-        let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
-        let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
         let now_ms = (self.now_ms)();
         let (purged_in_tx, processed) = self.execute_write_tx(table_id, &ctx, |tx| {
             let fence = load_split_state_tx(tx, table_id)?;
-            if !check_split_purge_fence(&fence, req)? {
+            if check_split_purge_fence(&fence, req)?.is_none() {
                 return Ok((0u64, batch.keys.len()));
             }
-            let schema = self.get_table_schema_for_write(tx, table_id)?;
-            let mut count = 0u64;
-            let mut processed = 0usize;
-            for (_, key) in &batch.keys {
-                processed += 1;
-                let Some((old_item, old_bytes)) =
-                    crate::engine::projection::load_row_tx(tx, table_id, key)?
-                else {
-                    continue;
-                };
-                apply_item_transition(
-                    tx,
-                    ItemTransition {
-                        schema: &schema,
-                        partition_id: self.default_partition_id,
-                        key,
-                        old_item: Some(&old_item),
-                        old_logical_bytes: old_bytes,
-                        new_item: None,
-                        preencoded_raw: None,
-                        timestamp_ms: now_ms,
-                        cdc: CdcEmission::Suppress,
-                    },
-                )?;
-                count += 1;
-                if tx.staged_len() >= max_ops || tx.estimated_tkv1_bytes() >= max_bytes {
-                    break;
-                }
-            }
-            Ok((count, processed))
+            self.delete_split_rows_tx(tx, table_id, &batch, &budget, now_ms)
         })?;
         if purged_in_tx > 0 {
             self.bridge.after_commit(&ctx, self.store.generation()?)?;
         }
 
-        if processed < batch.keys.len() {
-            Ok(SplitPurgePage {
-                purged: purged_in_tx,
-                next_cursor: Some(batch.keys[processed - 1].0.clone()),
-                complete: false,
-            })
-        } else if batch.hit_batch_cap {
-            Ok(SplitPurgePage {
-                purged: purged_in_tx,
-                next_cursor: batch.last_scanned,
-                complete: false,
-            })
-        } else {
-            Ok(SplitPurgePage {
-                purged: purged_in_tx,
-                next_cursor: None,
-                complete: true,
-            })
-        }
+        let next_cursor = batch.next_cursor(processed);
+        Ok(SplitPurgePage {
+            purged: purged_in_tx,
+            complete: next_cursor.is_none(),
+            next_cursor,
+        })
     }
 
     /// Drains all out-of-range rows across bounded write-budget continuation pages.
@@ -551,13 +512,7 @@ impl TableEngine {
     /// Advances the partition split epoch for `table_id`, optionally verifying the persisted
     /// `owner_token`, and restricts active writes to `[start_pk, end_pk)`.
     pub fn seal_split_range(&self, req: &SplitSealReq) -> Result<u64> {
-        if let Some(end) = req.end_pk.as_deref()
-            && req.start_pk.as_slice() >= end
-        {
-            return Err(Error::InvalidArgument(
-                "split range start_pk must be strictly less than end_pk".into(),
-            ));
-        }
+        validate_split_range(&req.start_pk, req.end_pk.as_deref())?;
         let ctx = WriteContext {
             table_id: req.table_id,
             kind: WriteOpKind::SplitSeal,
@@ -586,3 +541,6 @@ impl TableEngine {
             .unwrap_or_default())
     }
 }
+
+#[cfg(test)]
+mod projection_tests;

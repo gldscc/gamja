@@ -19,6 +19,11 @@ use contracts::table::{
 };
 use model::{Error, Result};
 
+enum DeleteScope {
+    Any,
+    HiddenOnly,
+}
+
 struct DeleteTablePlan {
     schema_name: String,
     local_schema_key: Vec<u8>,
@@ -80,20 +85,17 @@ impl TableEngine {
 
     /// Creates a new logical table and persists its validated `TableSchema`.
     pub fn create_table(&self, schema: &TableSchema) -> Result<()> {
-        self.create_table_with_generation(schema, None)
+        self.create_table_inner_validated(schema, None, true, &*self.now_ms)
     }
 
     /// Creates a new name-bound logical table with optional catalog [`TableGeneration`] metadata.
     pub fn create_table_with_generation(
         &self,
         schema: &TableSchema,
-        generation: Option<&TableGeneration>,
+        generation: &TableGeneration,
+        clock: &dyn Fn() -> u64,
     ) -> Result<()> {
-        schema.validate()?;
-        if let Some(meta) = generation {
-            meta.validate()?;
-        }
-        self.with_table_io_class(schema, || self.create_table_inner(schema, generation, true))
+        self.create_table_inner_validated(schema, Some(generation), true, clock)
     }
 
     /// Creates a hidden generation table with its own [`TableId`] and schema without binding
@@ -104,10 +106,27 @@ impl TableEngine {
         schema: &TableSchema,
         generation: &TableGeneration,
     ) -> Result<()> {
+        self.create_table_inner_validated(schema, Some(generation), false, &*self.now_ms)
+    }
+
+    fn create_table_inner_validated(
+        &self,
+        schema: &TableSchema,
+        generation: Option<&TableGeneration>,
+        bind_name: bool,
+        clock: &dyn Fn() -> u64,
+    ) -> Result<()> {
         schema.validate()?;
-        generation.validate()?;
+        if let Some(meta) = generation {
+            meta.validate()?;
+            if meta.activated_at_ms.is_some() {
+                return Err(Error::InvalidArgument(
+                    "new generation already has an activation timestamp".into(),
+                ));
+            }
+        }
         self.with_table_io_class(schema, || {
-            self.create_table_inner(schema, Some(generation), false)
+            self.create_table_inner(schema, generation, bind_name, clock)
         })
     }
 
@@ -116,6 +135,7 @@ impl TableEngine {
         schema: &TableSchema,
         generation: Option<&TableGeneration>,
         bind_name: bool,
+        clock: &dyn Fn() -> u64,
     ) -> Result<()> {
         let mut persisted_owned;
         let schema = if schema.incarnation == 0 {
@@ -135,7 +155,6 @@ impl TableEngine {
         let global_id_key = global_table_id_key(schema.id)?;
         let global_name_key = global_table_name_key(&schema.name)?;
         let global_gen_key = global_table_generation_key(schema.id)?;
-        let gen_bytes = generation.map(TableGeneration::encode).transpose()?;
         let local_schema_key = keys::meta_key(schema.id, b"schema")?;
         let counters_key = keys::meta_key(schema.id, b"counters")?;
         let split_key = keys::meta_key(schema.id, b"split_state")?;
@@ -160,8 +179,12 @@ impl TableEngine {
                 if bind_name {
                     tx.put(&global_name_key, &id_bytes)?;
                 }
-                if let Some(ref gbytes) = gen_bytes {
-                    tx.put(&global_gen_key, gbytes)?;
+                if let Some(meta) = generation {
+                    let mut meta = meta.clone();
+                    if bind_name {
+                        meta.activated_at_ms = Some(clock());
+                    }
+                    tx.put(&global_gen_key, &meta.encode()?)?;
                 }
                 tx.put(&local_schema_key, &encoded)?;
                 tx.put(&counters_key, &counters_bytes)?;
@@ -276,6 +299,15 @@ impl TableEngine {
 
     /// Deletes a logical table, its global directory pointers, and all persisted `\x82tbl/<id>/` keys.
     pub fn delete_table(&self, table_id: TableId) -> Result<()> {
+        self.delete_table_in_scope(table_id, DeleteScope::Any)
+    }
+
+    /// Drops a staging or retired generation, rejecting the active name binding.
+    pub fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()> {
+        self.delete_table_in_scope(table_id, DeleteScope::HiddenOnly)
+    }
+
+    fn delete_table_in_scope(&self, table_id: TableId, scope: DeleteScope) -> Result<()> {
         table_id.validate()?;
         let ctx = WriteContext {
             table_id,
@@ -291,12 +323,24 @@ impl TableEngine {
                 let _ddl_guard = self.schema_catalog.lock_ddl();
                 let _write_guard = self.lock_write_shard(table_id);
                 let local_schema_key = keys::meta_key(table_id, b"schema")?;
-                let raw_schema = self
-                    .store
-                    .snapshot()?
-                    .get(&local_schema_key)?
-                    .ok_or(Error::NotFound)?;
+                let snap = self.store.snapshot()?;
+                let raw_schema = snap.get(&local_schema_key)?.ok_or(Error::NotFound)?;
                 let schema = decode_table_schema(&raw_schema)?;
+                // Serialize eligibility with name swaps through the final delete batch.
+                if matches!(scope, DeleteScope::HiddenOnly)
+                    && snap.get(&global_table_name_key(&schema.name)?)?.as_deref()
+                        == Some(&table_id.get().to_be_bytes()[..])
+                {
+                    return Err(Error::Conflict(
+                        format!(
+                            "cannot drop active generation table {} for '{}'",
+                            table_id.get(),
+                            schema.name
+                        )
+                        .into(),
+                    ));
+                }
+                drop(snap);
                 let migration = WriteContext {
                     table_id,
                     kind: WriteOpKind::VectorDirectoryMigration,
