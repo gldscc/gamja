@@ -41,14 +41,14 @@ pub struct AuditInput<'a> {
     pub outcome: &'a str,
 }
 
-/// Upper bound on conditional appends lost to concurrent replicas within one [`AuditLog::record`].
-/// Each lost race re-reads the durable log tail, so a stale in-memory head never repeats.
+/// Upper bound on conditional appends lost to concurrent writers within one [`AuditLog::record`].
+/// After a race, use a newer local commit or reload the durable tail.
 const MAX_APPEND_RACES: usize = 8;
 
 /// Fail-closed `BLAKE3` hash-chained audit writer and verifier.
 ///
 /// Each writer discovers the durable log tail on its first append. A conditional insert
-/// fences competing writers at the next sequence. A conflict invalidates the cached head.
+/// fences competing writers at the next sequence. The cache is only a hint.
 pub struct AuditLog {
     store: VaultStore,
     head: Mutex<Option<HashChain>>,
@@ -63,13 +63,13 @@ impl AuditLog {
     }
 
     /// Commit a `BLAKE3`-linked audit record into `_gamja.vault.kms_audit`.
-    ///
     pub fn record(&self, input: AuditInput<'_>) -> Result<AuditEvent> {
-        let mut head = self.head.lock();
         for _ in 0..MAX_APPEND_RACES {
-            let chain = match *head {
+            // Drop the guard before any table call, including a cold tail read.
+            let cached = *self.head.lock();
+            let chain = match cached {
                 Some(chain) => chain,
-                None => *head.insert(self.load_tail()?),
+                None => self.load_tail()?,
             };
             let (next_seq, prev_hash) = chain.checked_next()?;
             let ts_ms = now_ms();
@@ -92,20 +92,23 @@ impl AuditLog {
                 .put_json_if_absent(tbl, PK_AUDIT_LOG, &sk, &event, |item| {
                     item.insert("seq".to_owned(), AttributeValue::N(next_seq.to_string()));
                 });
+            // Another writer may have committed a later entry while this put was
+            // in flight. Neither a late success nor a stale failure may replace it.
+            let mut head = self.head.lock();
+            if head.is_none_or(|current| current.seq() <= chain.seq()) {
+                *head = appended
+                    .as_ref()
+                    .ok()
+                    .map(|_| HashChain::from_head(next_seq, entry_hash));
+            }
             match appended {
-                Ok(()) => {
-                    *head = Some(HashChain::from_head(next_seq, entry_hash));
-                    return Ok(event);
-                }
-                Err(Error::Conflict(_)) => *head = None,
-                Err(error) => {
-                    *head = None;
-                    return Err(error);
-                }
+                Ok(()) => return Ok(event),
+                Err(Error::Conflict(_)) => continue,
+                Err(error) => return Err(error),
             }
         }
         Err(Error::ResourceExhausted(
-            "audit chain append lost to concurrent replicas".into(),
+            "audit chain append lost to concurrent writers".into(),
         ))
     }
 
