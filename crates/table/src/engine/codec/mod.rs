@@ -245,8 +245,8 @@ fn encode_slab_payload_into_tx(
     if payload_len <= chunk_cap {
         let ptr = tx.slab_put_chunk(&out[payload_start..])?;
         release_slab_blob_tx(tx, old_raw)?;
-        out.clear();
-        out.reserve(1 + PTR_INLINE_BYTES);
+        // Owned staging retains the entire allocation until commit. Drop the payload here.
+        *out = Vec::with_capacity(1 + ptr.encoded_len());
         out.push(ROW_TAG_SLAB);
         ptr.encode_into(out)?;
         return Ok(());
@@ -258,8 +258,8 @@ fn encode_slab_payload_into_tx(
     let count = u16::try_from(ptrs.len())
         .map_err(|_| Error::InvalidArgument("multi-slab chunk count exceeds u16::MAX".into()))?;
     release_slab_blob_tx(tx, old_raw)?;
-    out.clear();
-    out.reserve(3 + ptrs.len() * PTR_DELTA_BYTES);
+    let pointer_bytes: usize = ptrs.iter().map(ExtentPtr::encoded_len).sum();
+    *out = Vec::with_capacity(3 + pointer_bytes);
     out.push(ROW_TAG_SLAB_MULTI);
     out.extend_from_slice(&count.to_be_bytes());
     for ptr in &ptrs {
@@ -507,3 +507,6 @@ pub fn decode_raw_or_slab<'a>(slab: &dyn SlabPort, raw: &'a [u8]) -> Result<RawO
 pub(crate) fn decode_raw_or_slab_tx<'a>(tx: &TableWriteTx, raw: &'a [u8]) -> Result<RawOrSlab<'a>> {
     decode_raw_or_slab(tx.slab_port(), raw)
 }
+
+#[cfg(test)]
+mod spill_capacity_tests;
