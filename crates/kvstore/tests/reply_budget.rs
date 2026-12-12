@@ -217,6 +217,129 @@ fn repeated_fields_charge_each_occurrence_and_respect_direct_limit() {
         run(&engine, &mut session, &parts, &mut (128 * 1024)),
         overflow()
     );
-    assert_eq!(table.batch_get_calls.load(Ordering::SeqCst) - start, 2);
+    assert_eq!(table.batch_get_calls.load(Ordering::SeqCst) - start, 1);
     assert_eq!(exec(&engine, &mut session, &parts), overflow());
+}
+
+#[test]
+fn hmget_reuses_hits_and_misses_after_intervening_write() {
+    for version in [RespVersion::Resp2, RespVersion::Resp3] {
+        for (field, original) in [("f", RespValue::bulk("old")), ("missing", RespValue::Null)] {
+            let (engine, mut session, table) = fixture(version);
+            let engine = Arc::new(engine);
+            assert_eq!(
+                exec(
+                    &engine,
+                    &mut session,
+                    &["HSET", "h", "f", "old", "g", "before"]
+                ),
+                RespValue::Integer(2)
+            );
+            let writer = engine.clone();
+            let mut other = session.clone();
+            let hooks = table.clone();
+            *table.before_batch_get_hook.lock() = Some(Box::new(move || {
+                *hooks.before_batch_get_hook.lock() = Some(Box::new(move || {
+                    assert_eq!(
+                        exec(
+                            &writer,
+                            &mut other,
+                            &["HSET", "h", "f", "new", "missing", "new", "g", "after"]
+                        ),
+                        RespValue::Integer(1)
+                    );
+                }));
+            }));
+            let start = table.batch_get_calls.load(Ordering::SeqCst);
+            let expected =
+                RespValue::Array(vec![original.clone(), RespValue::bulk("after"), original]);
+            let mut remaining = encode_to_bytes(&expected, version).len();
+            assert_eq!(
+                run(
+                    &engine,
+                    &mut session,
+                    &["HMGET", "h", field, "g", field],
+                    &mut remaining
+                ),
+                expected
+            );
+            assert_eq!(remaining, 0);
+            // Two distinct HMGET reads plus the intervening HSET preflight.
+            assert_eq!(table.batch_get_calls.load(Ordering::SeqCst) - start, 3);
+        }
+    }
+}
+
+#[test]
+fn mget_bounds_reads_and_charges_nulls_and_duplicates() {
+    for version in [RespVersion::Resp2, RespVersion::Resp3] {
+        let (engine, mut session, table) = fixture(version);
+        let value = "q".repeat(64 * 1024);
+        for key in ["a", "b", "c", "d", "e"] {
+            assert_eq!(
+                exec(&engine, &mut session, &["SET", key, &value]),
+                RespValue::ok()
+            );
+        }
+        let parts = ["MGET", "a", "absent", "a"];
+        let expected = RespValue::Array(vec![
+            RespValue::bulk(value.clone()),
+            RespValue::Null,
+            RespValue::bulk(value),
+        ]);
+        let size = encode_to_bytes(&expected, version).len();
+        assert_eq!(
+            run(&engine, &mut session, &parts, &mut (size - 1)),
+            overflow()
+        );
+        let mut remaining = size;
+        assert_eq!(run(&engine, &mut session, &parts, &mut remaining), expected);
+        assert_eq!(remaining, 0);
+        let start = table.batch_get_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            run(
+                &engine,
+                &mut session,
+                &["MGET", "a", "b", "c", "d", "e"],
+                &mut (256 * 1024)
+            ),
+            overflow()
+        );
+        assert_eq!(table.batch_get_calls.load(Ordering::SeqCst) - start, 4);
+    }
+}
+
+#[test]
+fn scan_charges_nested_array_and_cursor_digit_growth() {
+    for version in [RespVersion::Resp2, RespVersion::Resp3] {
+        let (engine, mut session, _) = fixture(version);
+        for i in 0..256 {
+            assert_eq!(
+                exec(&engine, &mut session, &["SET", &format!("key-{i}"), "v"]),
+                RespValue::ok()
+            );
+        }
+        let parts = ["SCAN", "0", "COUNT", "1"];
+        let RespValue::Array(first) = exec(&engine, &mut session, &parts) else {
+            panic!("expected SCAN array")
+        };
+        assert!(matches!(&first[1],RespValue::Array(keys) if keys.len()==1));
+        for i in 2..=9 {
+            assert_eq!(
+                exec(&engine, &mut session, &parts),
+                RespValue::Array(vec![RespValue::bulk(i.to_string()), first[1].clone()])
+            );
+        }
+        let expected = RespValue::Array(vec![RespValue::bulk("10"), first[1].clone()]);
+        let mut size = encode_to_bytes(&expected, version).len();
+        assert_eq!(
+            run(&engine, &mut session, &parts, &mut (size - 1)),
+            overflow()
+        );
+        assert_eq!(
+            run(&engine, &mut session, &parts, &mut size),
+            RespValue::Array(vec![RespValue::bulk("11"), first[1].clone()])
+        );
+        assert_eq!(size, 0);
+    }
 }

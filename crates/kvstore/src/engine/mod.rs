@@ -71,6 +71,80 @@ impl ReplyBudget {
         Ok(())
     }
 
+    /// Remember the first output slot even for misses. Only the current
+    /// bounded batch needs scratch values, and duplicates share Bytes.
+    fn multi_get(
+        mut self,
+        engine: &KvEngine,
+        mut rest: &[Bytes],
+        key: impl Fn(&Bytes) -> Result<(String, contracts::table::TableKey), RespValue>,
+        decode: impl Fn(contracts::table::Item) -> Option<(String, Bytes)>,
+    ) -> RespValue {
+        use std::collections::{HashMap, hash_map::Entry};
+        let mut first = HashMap::new();
+        let mut out: Vec<RespValue> = Vec::new();
+        if let Err(e) = self.charge(aggregate_header_len(rest.len()), &[]) {
+            return e;
+        }
+        while let Some(chunk) = self.next_batch(&mut rest) {
+            let mut keys = Vec::new();
+            let mut ids = Vec::new();
+            for (offset, raw) in chunk.iter().enumerate() {
+                if let Entry::Vacant(slot) = first.entry(raw) {
+                    let (id, lookup) = match key(raw) {
+                        Ok(pair) => pair,
+                        Err(e) => return e,
+                    };
+                    slot.insert(out.len() + offset);
+                    ids.push(id);
+                    keys.push(lookup);
+                }
+            }
+            let mut values = HashMap::new();
+            if !keys.is_empty() {
+                let rows = match engine.batch_get_chunked(&keys) {
+                    Ok(rows) => rows,
+                    Err(e) => return e,
+                };
+                values.extend(rows.into_iter().filter_map(&decode));
+            }
+            let mut ids = ids.into_iter();
+            for raw in chunk {
+                let value = match out.get(first[raw]) {
+                    Some(previous) => previous.clone(),
+                    None => ids
+                        .next()
+                        .and_then(|id| values.remove(&id))
+                        .map_or(RespValue::Null, RespValue::BulkString),
+                };
+                if let Err(e) = self.push(&mut out, value) {
+                    return e;
+                }
+            }
+        }
+        RespValue::Array(out)
+    }
+
+    fn reserve_scan_frame(&mut self, cursor: &RespValue) -> Result<(), RespValue> {
+        let outer = aggregate_header_len(2);
+        self.charge(
+            outer + aggregate_header_len(0),
+            std::slice::from_ref(cursor),
+        )?;
+        self.remaining -= outer;
+        Ok(())
+    }
+
+    fn replace_scan_cursor(
+        &mut self,
+        reserved: &RespValue,
+        cursor: &RespValue,
+        count: usize,
+    ) -> Result<(), RespValue> {
+        self.remaining += encoded_len(reserved, self.version);
+        self.charge(aggregate_header_len(count), std::slice::from_ref(cursor))
+    }
+
     fn push_scored(
         &mut self,
         out: &mut Vec<RespValue>,
@@ -226,11 +300,10 @@ impl KvEngine {
         (u128::from(self.engine_nonce) << 64) | u128::from(seq)
     }
 
-    pub(crate) fn allocate_scan_cursor(&self, ks: &Keyspace, state: ScanCursorState) -> u64 {
+    fn next_scan_token(&self) -> u64 {
         loop {
             let token = self.next_scan_cursor.fetch_add(1, Ordering::Relaxed);
             if token != 0 {
-                self.scan_cursors.insert((ks.clone(), token), state);
                 return token;
             }
         }
@@ -321,11 +394,11 @@ impl KvEngine {
             "TTL" => key_scan::cmd_ttl(self, &ks, args, false),
             "PTTL" => key_scan::cmd_ttl(self, &ks, args, true),
             "TYPE" => key_scan::cmd_type(self, &ks, args),
-            "SCAN" => key_scan::cmd_scan(self, &ks, args),
+            "SCAN" => key_scan::cmd_scan(self, &ks, args, budget),
             // String commands
             "GET" => string::cmd_get(self, &ks, args),
             "SET" => string::cmd_set(self, &ks, args),
-            "MGET" => string::cmd_mget(self, &ks, args),
+            "MGET" => string::cmd_mget(self, &ks, args, budget),
             "MSET" => string::cmd_mset(self, &ks, args),
             "INCR" => string::cmd_incr_by(self, &ks, args, Some(1)),
             "DECR" => string::cmd_incr_by(self, &ks, args, Some(-1)),

@@ -211,45 +211,20 @@ pub(super) fn cmd_hmget(
         return RespValue::error(ERR_WRONGTYPE);
     }
 
-    let mut out = Vec::new();
-    let mut rest = fields;
-    while let Some(chunk) = budget.next_batch(&mut rest) {
-        let mut sks = Vec::new();
-        let mut seen = HashSet::new();
-        let mut keys = Vec::new();
-        for f in chunk {
-            let sk = match schema::hash_sk(meta.version, f) {
-                Ok(sk) => sk,
-                Err(e) => return e,
-            };
-            if seen.insert(sk.clone()) {
-                keys.push(schema::table_key(pk.clone(), sk.clone()));
+    budget.multi_get(
+        engine,
+        fields,
+        |field| {
+            let sk = schema::hash_sk(meta.version, field)?;
+            Ok((sk.clone(), schema::table_key(pk.clone(), sk)))
+        },
+        |mut item| match (item.remove(ATTR_SK), item.remove(ATTR_VAL)) {
+            (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) => {
+                Some((sk, Bytes::from(val)))
             }
-            sks.push(sk);
-        }
-        let items = match engine.batch_get_chunked(&keys) {
-            Ok(items) => items,
-            Err(e) => return e,
-        };
-        let mut vals = HashMap::new();
-        for mut item in items {
-            if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
-                (item.remove(ATTR_SK), item.remove(ATTR_VAL))
-            {
-                vals.insert(sk, Bytes::from(val));
-            }
-        }
-        for sk in sks {
-            let value = vals
-                .get(&sk)
-                .cloned()
-                .map_or(RespValue::Null, RespValue::BulkString);
-            if let Err(e) = budget.push(&mut out, value) {
-                return e;
-            }
-        }
-    }
-    RespValue::Array(out)
+            _ => None,
+        },
+    )
 }
 
 /// `HGETALL key`
