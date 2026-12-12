@@ -36,15 +36,9 @@ impl SecretMeta {
     }
 }
 
-impl SecretsManager {
-    pub fn vault_kv_get(
-        &self,
-        path: &str,
-        caller: &VerifiedCaller,
-        opts: &SecretRequestOpts,
-    ) -> Result<Value> {
-        let resp =
-            self.handle_target("GetSecretValue", &json!({ "SecretId": path }), caller, opts)?;
+impl crate::secrets::VersionedSecret {
+    pub(crate) fn into_vault_response(self) -> Result<Value> {
+        let resp = self.aws;
         let raw_str = resp
             .get("SecretString")
             .and_then(Value::as_str)
@@ -56,11 +50,25 @@ impl SecretsManager {
             "data": {
                 "data": data,
                 "metadata": {
-                    "version": 1,
+                    "version": self.version_num,
                     "created_time": resp.get("CreatedDate").cloned().unwrap_or(Value::Null),
                 }
             }
         }))
+    }
+}
+
+impl SecretsManager {
+    pub fn vault_kv_get(
+        &self,
+        path: &str,
+        caller: &VerifiedCaller,
+        opts: &SecretRequestOpts,
+    ) -> Result<Value> {
+        let branch = normalize_branch(opts.branch.as_deref())?;
+        let selected =
+            self.get_secret_value(&json!({ "SecretId": path }), caller, &branch, opts.as_of_ms)?;
+        selected.into_vault_response()
     }
 
     pub fn vault_kv_put(
@@ -73,10 +81,10 @@ impl SecretsManager {
         let data = body.get("data").unwrap_or(body);
         let secret_string = serde_json::to_string(data).map_err(Error::backend)?;
         let branch = normalize_branch(opts.branch.as_deref())?;
-        let out = self.write_vault_secret(path, secret_string, caller, &branch)?;
+        let version_num = self.write_vault_secret(path, secret_string, caller, &branch)?;
         Ok(json!({
             "data": {
-                "version": out.get("VersionId").cloned().unwrap_or(Value::Null),
+                "version": version_num,
                 "destroyed": false,
             }
         }))
