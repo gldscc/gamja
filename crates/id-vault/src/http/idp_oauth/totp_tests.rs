@@ -17,12 +17,9 @@ fn remote() -> FrontDoorTransport {
     FrontDoorTransport::resolved(Some(std::net::Ipv4Addr::LOCALHOST.into()), Some(true))
 }
 
-#[tokio::test]
-async fn enrolled_and_existing_secrets_authorize_once() -> Result<()> {
-    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([17; 32]))).await?;
-    let svc = &h.svc;
+fn enroll(svc: &IdVaultService) -> Result<Value> {
     svc.bootstrap_auto_unseal()?;
-    let mut request = json!({
+    let request = json!({
         "tenant": TENANT, "user_id": USER, "email": "violet83@example.org",
         "password": "Orchid!Passw0rd", "email_verified": true, "client_id": "petal",
         "redirect_uri": "https://example.org/callback", "scope": "openid",
@@ -47,6 +44,68 @@ async fn enrolled_and_existing_secrets_authorize_once() -> Result<()> {
         None,
     )?;
     svc.dir.set_user_totp_secret(TENANT, USER, SECRET)?;
+    Ok(request)
+}
+
+#[tokio::test]
+async fn failed_issuance_still_consumes_totp() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([17; 32]))).await?;
+    let svc = &h.svc;
+    let mut request = enroll(svc)?;
+    request["totp_code"] = json!(totp_code_at(SECRET, now_secs())?);
+    let mut invalid = request.clone();
+    invalid["redirect_uri"] = json!("https://example.org/unregistered");
+    let error = handle_oauth_authorize(svc, invalid, remote())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::InvalidArgument(msg) if msg.contains("redirect")),
+        "{error:?}"
+    );
+    assert!(matches!(
+        handle_oauth_authorize(svc, request, remote()).await,
+        Err(Error::Unauthorized)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_verifications_consume_totp_once() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([17; 32]))).await?;
+    let svc = &h.svc;
+    svc.bootstrap_auto_unseal()?;
+    let dek = svc.keys.tenant_dek(SYSTEM_TENANT)?;
+    let sealed = STANDARD.encode(seal_aead(
+        &dek,
+        b"user-totp\0orchid-97\0violet.83",
+        SECRET,
+        1,
+    )?);
+    let code = totp_code_at(SECRET, now_secs())?;
+    let start = std::sync::Barrier::new(2);
+    let verify = || {
+        start.wait();
+        svc.dir.verify_user_totp(TENANT, USER, &sealed, &code)
+    };
+    let results = std::thread::scope(|scope| {
+        let other = scope.spawn(verify);
+        (verify(), other.join().unwrap())
+    });
+    assert!(
+        matches!(
+            results,
+            (Ok(()), Err(Error::Unauthorized)) | (Err(Error::Unauthorized), Ok(()))
+        ),
+        "{results:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn enrolled_and_existing_secrets_authorize_once() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([17; 32]))).await?;
+    let svc = &h.svc;
+    let mut request = enroll(svc)?;
     assert!(matches!(
         handle_oauth_authorize(svc, request.clone(), remote()).await,
         Err(Error::Unauthorized)

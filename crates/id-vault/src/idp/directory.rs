@@ -298,14 +298,17 @@ impl DirectoryService {
 
         // Consume atomically across replicas. Keep the normalized code private and
         // cover the entire three-step acceptance window, including early use.
-        const REPLAY_TTL_SECS: u64 = 90;
         let mut marker = blake3::Hasher::new_derive_key("gamja-id-totp-replay-v1");
         marker.update(&(secret.len() as u64).to_be_bytes());
         marker.update(&secret);
         marker.update(aad.as_bytes());
         marker.update(code.trim().as_bytes());
         let pk = format!("TOTP#{}", model::hex::encode(marker.finalize().as_bytes()));
-        let now = now_secs();
+        self.claim_totp(&pk, now_secs())
+    }
+
+    fn claim_totp(&self, pk: &str, now: u64) -> Result<()> {
+        const REPLAY_TTL_SECS: u64 = 90;
         let expires = now.saturating_add(REPLAY_TTL_SECS);
         // TTL cleanup can lag. A later occurrence of the same digits must still work.
         let available = ConditionExpr {
@@ -316,7 +319,7 @@ impl DirectoryService {
         self.store
             .put_json_if(
                 self.store.ids.idp_tokens,
-                &pk,
+                pk,
                 SK_META,
                 &expires,
                 available,
@@ -585,3 +588,32 @@ fn validated_user_put(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+    use crate::{crypto::StaticAutoUnseal, tests::open_test_vault};
+
+    #[tokio::test]
+    async fn claim_replaces_present_marker_at_exact_expiry() -> Result<()> {
+        let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([17; 32]))).await?;
+        h.svc.bootstrap_auto_unseal()?;
+        let dir = &h.svc.dir;
+        let pk = "TOTP#expiry";
+        // Advance claim time only, keeping the row ahead of physical TTL cleanup.
+        let start = now_secs() + 3600;
+        let marker = || {
+            dir.store
+                .get_json::<u64>(dir.store.ids.idp_tokens, pk, SK_META)
+        };
+        dir.claim_totp(pk, start)?;
+        assert!(matches!(
+            dir.claim_totp(pk, start + 89),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!(marker()?, Some(start + 90));
+        dir.claim_totp(pk, start + 90)?;
+        assert_eq!(marker()?, Some(start + 180));
+        Ok(())
+    }
+}
