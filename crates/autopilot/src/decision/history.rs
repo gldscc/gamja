@@ -1,5 +1,7 @@
 //! Bounded in-memory prescription history and approval-card synchronization.
 
+use std::collections::VecDeque;
+
 use super::{
     features::ClusterFeatureVector,
     review::Tier2AiReview,
@@ -36,26 +38,26 @@ pub(super) struct DefaultAdvisoryArgs<'a> {
     pub maintenance_marker_id: Option<String>,
 }
 
-/// Bounded ring-like history of recent [`DecisionPrescription`] records.
+/// Bounded ring buffer of recent [`DecisionPrescription`] records.
 pub(super) struct PrescriptionHistory {
-    prescriptions: Vec<DecisionPrescription>,
+    prescriptions: VecDeque<DecisionPrescription>,
     next_prescription_seq: u64,
 }
 
 impl PrescriptionHistory {
     pub(super) fn new() -> Self {
         Self {
-            prescriptions: Vec::new(),
+            prescriptions: VecDeque::with_capacity(MAX_RETAINED_PRESCRIPTIONS),
             next_prescription_seq: 1,
         }
     }
 
-    pub(super) fn as_slice(&self) -> &[DecisionPrescription] {
+    pub(super) fn entries(&self) -> &VecDeque<DecisionPrescription> {
         &self.prescriptions
     }
 
     pub(super) fn clone_list(&self) -> Vec<DecisionPrescription> {
-        self.prescriptions.clone()
+        self.prescriptions.iter().cloned().collect()
     }
 
     pub(super) fn allocate_id(&mut self) -> String {
@@ -65,11 +67,10 @@ impl PrescriptionHistory {
     }
 
     pub(super) fn push(&mut self, prescription: DecisionPrescription) {
-        if self.prescriptions.len() >= MAX_RETAINED_PRESCRIPTIONS {
-            let drain_count = self.prescriptions.len() - MAX_RETAINED_PRESCRIPTIONS + 1;
-            self.prescriptions.drain(0..drain_count);
+        if self.prescriptions.len() == MAX_RETAINED_PRESCRIPTIONS {
+            self.prescriptions.pop_front();
         }
-        self.prescriptions.push(prescription);
+        self.prescriptions.push_back(prescription);
     }
 
     pub(super) fn sync_card_status(&mut self, card_id: &str, status: ApprovalCardStatus) {
@@ -102,18 +103,20 @@ impl PrescriptionHistory {
             .map(|rx| rx.status)
     }
 
-    pub(super) fn restore(&mut self, mut prescriptions: Vec<DecisionPrescription>) {
-        if prescriptions.len() > MAX_RETAINED_PRESCRIPTIONS {
-            let drain_count = prescriptions.len() - MAX_RETAINED_PRESCRIPTIONS;
-            prescriptions.drain(0..drain_count);
-        }
+    pub(super) fn restore(&mut self, prescriptions: Vec<DecisionPrescription>) {
+        // Even an expired entry can hold the highest allocated ID.
         let max_seq = prescriptions
             .iter()
             .filter_map(|rx| rx.prescription_id.strip_prefix("rx-")?.parse::<u64>().ok())
             .max()
             .unwrap_or(0);
         self.next_prescription_seq = max_seq.saturating_add(1).max(1);
-        self.prescriptions = prescriptions;
+        let skip = prescriptions
+            .len()
+            .saturating_sub(MAX_RETAINED_PRESCRIPTIONS);
+        self.prescriptions.clear();
+        self.prescriptions
+            .extend(prescriptions.into_iter().skip(skip));
     }
 
     pub(super) fn attach_card_review(&mut self, card_id: &str, review: Tier2AiReview) {

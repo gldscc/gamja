@@ -1,5 +1,7 @@
 //! Plane 1: Event-Driven Pure-Rust Native Decision Engine (`0` background LLM calls).
 
+use std::collections::VecDeque;
+
 use super::{
     features::ClusterFeatureVector,
     history::{DefaultAdvisoryArgs, MaintenanceSuppressionArgs, PrescriptionHistory},
@@ -56,8 +58,8 @@ impl DecisionEngine {
         Ok(count)
     }
 
-    pub fn prescriptions(&self) -> &[DecisionPrescription] {
-        self.history.as_slice()
+    pub fn prescriptions(&self) -> &VecDeque<DecisionPrescription> {
+        self.history.entries()
     }
 
     pub fn list_prescriptions(&self) -> Vec<DecisionPrescription> {

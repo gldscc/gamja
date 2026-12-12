@@ -22,7 +22,7 @@ use crate::{
     scrubber::{ScrubReport, scrub_json_value, scrub_outbound},
 };
 use serde::{Deserialize, Serialize};
-use std::{fmt, fmt::Write as _, sync::Arc};
+use std::{collections::VecDeque, fmt, fmt::Write as _, sync::Arc};
 use tier2_review::{CompletedTier2Reviews, Tier2ReviewPlan};
 
 /// Errors returned by [`AutopilotEngine`].
@@ -319,7 +319,7 @@ impl AutopilotEngine {
         &mut self.maintenance
     }
 
-    pub fn prescriptions(&self) -> &[DecisionPrescription] {
+    pub fn prescriptions(&self) -> &VecDeque<DecisionPrescription> {
         self.decision.prescriptions()
     }
 
