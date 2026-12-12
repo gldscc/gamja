@@ -96,7 +96,7 @@ fn transition_record<'a>(
         timestamp_ms: transition.timestamp_ms,
         kind,
         key: transition.key,
-        old_image: transition.old_item,
+        old_image: transition.old.item.as_ref(),
         new_image: transition.new_item,
     }
 }
@@ -115,7 +115,7 @@ pub(crate) fn maybe_emit_cdc_tx(
     if !should_emit_cdc(schema) {
         return Ok(false);
     }
-    let kind = match (transition.old_item, transition.new_item) {
+    let kind = match (transition.old.item.as_ref(), transition.new_item) {
         (None, Some(_)) => CdcEventKind::Insert,
         (Some(_), Some(_)) => CdcEventKind::Modify,
         (Some(_), None) => CdcEventKind::Remove,
@@ -205,8 +205,7 @@ mod tests {
                 schema: &schema,
                 partition_id: PartitionId(2),
                 key: &key,
-                old_item,
-                old_logical_bytes: 0,
+                old: &crate::engine::projection::RowPreimage::for_cdc(old_item.cloned()),
                 new_item,
                 preencoded_raw: None,
                 timestamp_ms: 3,
@@ -235,15 +234,14 @@ mod tests {
         let key = tkey("k", None);
         let binary = |byte, len| Item::from([("v".into(), AttributeValue::B(vec![byte; len]))]);
         let size = MAX_ITEM_BYTES - 127;
-        let old = binary(1, size);
+        let old = crate::engine::projection::RowPreimage::for_cdc(Some(binary(1, size)));
         let new = binary(2, size);
         let oversized = binary(3, MAX_ITEM_BYTES + 1);
         let mut transition = ItemTransition {
             schema: &disabled,
             partition_id: PartitionId(2),
             key: &key,
-            old_item: Some(&old),
-            old_logical_bytes: 0,
+            old: &old,
             new_item: Some(&new),
             preencoded_raw: None,
             timestamp_ms: 3,
@@ -260,13 +258,16 @@ mod tests {
         transition.new_item = Some(&new);
         let view = transition_record(&transition, 1, CdcEventKind::Modify);
         assert!(std::ptr::eq(view.key, &key));
-        assert!(std::ptr::eq(view.old_image.unwrap(), &old));
+        assert!(std::ptr::eq(
+            view.old_image.unwrap(),
+            old.item.as_ref().unwrap()
+        ));
         assert!(std::ptr::eq(view.new_image.unwrap(), &new));
         assert!(maybe_emit_cdc_tx(&mut tx, &transition)?);
         tx.with_value(&keys::cdc_key(schema.id, 1)?, |raw| {
             let frame = decode_tagged_or_slab(slab.as_ref(), raw)?;
             let record = decode_cdc_record(&frame)?;
-            assert_eq!(record.old_image.as_ref(), Some(&old));
+            assert_eq!(record.old_image.as_ref(), old.item.as_ref());
             assert_eq!(record.new_image.as_ref(), Some(&new));
             Ok(())
         })?

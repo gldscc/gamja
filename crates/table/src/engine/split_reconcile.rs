@@ -322,16 +322,15 @@ impl TableEngine {
         let schema = self.get_table_schema_for_write(tx, table_id)?;
         let mut deleted = 0u64;
         let mut processed = 0usize;
-        for (_, key) in &batch.keys {
+        for (row_key, key) in &batch.keys {
             // A vanished preimage still advances the scan, but changes no counters.
             processed += 1;
-            let Some((old_item, old_bytes)) = crate::engine::projection::load_row_tx_with_limit(
+            let old = crate::engine::projection::load_row_preimage_tx(
                 tx,
-                table_id,
-                key,
+                row_key,
                 schema.max_item_bytes(),
-            )?
-            else {
+            )?;
+            if old.item.is_none() {
                 continue;
             };
             apply_item_transition(
@@ -340,8 +339,7 @@ impl TableEngine {
                     schema: &schema,
                     partition_id: self.default_partition_id,
                     key,
-                    old_item: Some(&old_item),
-                    old_logical_bytes: old_bytes,
+                    old: &old,
                     new_item: None,
                     preencoded_raw: None,
                     timestamp_ms: now_ms,
