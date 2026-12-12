@@ -212,32 +212,41 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
             meta.len = meta.len.saturating_sub(1);
         }
 
-        let keys: Vec<_> = seqs
+        let delete_keys: Vec<_> = seqs
             .iter()
             .map(|&seq| schema::table_key(pk.clone(), schema::list_sk(meta.version, seq)))
             .collect();
-        let items = match engine.batch_get_chunked(&keys) {
+        let items = match engine.batch_get_chunked(&delete_keys) {
             Ok(items) => items,
             Err(e) => return e,
         };
-        let mut by_sk: BTreeMap<String, Bytes> = BTreeMap::new();
-        for item in items {
+        let mut by_sk = BTreeMap::new();
+        for mut item in items {
             if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
-                (item.get(ATTR_SK), item.get(ATTR_VAL))
+                (item.remove(ATTR_SK), item.remove(ATTR_VAL))
             {
-                by_sk.insert(sk.clone(), Bytes::from(val.clone()));
+                by_sk.insert(sk, Bytes::from(val));
             }
         }
 
-        let mut popped = Vec::with_capacity(seqs.len());
-        let mut delete_keys = Vec::with_capacity(seqs.len());
-        for seq in seqs {
-            let sk = schema::list_sk(meta.version, seq);
-            if let Some(val) = by_sk.remove(&sk) {
-                popped.push(RespValue::BulkString(val));
+        let mut values = seqs.into_iter().map(|seq| {
+            by_sk
+                .remove(&schema::list_sk(meta.version, seq))
+                .map(RespValue::BulkString)
+        });
+        let response = if multi_count.is_some() {
+            values.collect::<Option<Vec<_>>>().map(RespValue::Array)
+        } else {
+            values.next().flatten()
+        };
+        let Some(response) = response else {
+            // A concurrent pop may have removed a slot after we read the root.
+            match engine.get_live_meta(&pk) {
+                Ok(current) if current.as_ref() != Some(&prev) => continue,
+                Ok(_) => return RespValue::error("ERR corrupt list element"),
+                Err(e) => return e,
             }
-            delete_keys.push(schema::table_key(pk.clone(), sk));
-        }
+        };
 
         let cond = schema::meta_cas_condition(Some(&prev));
         let final_meta = if meta.len == 0 {
@@ -306,11 +315,7 @@ pub fn cmd_pop(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> 
                 if meta.len == 0 {
                     let _ = engine.reclaim_retired_rows_pk(&pk, Some(&final_meta), None, 256);
                 }
-                return if multi_count.is_some() {
-                    RespValue::Array(popped)
-                } else {
-                    popped.into_iter().next().unwrap_or(RespValue::Null)
-                };
+                return response;
             }
             Err(WriteErr::Conflict) => continue,
             Err(WriteErr::Fatal(e)) => return e,
