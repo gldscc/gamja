@@ -17,6 +17,7 @@ use auth::http::front_door::FrontDoorTransport;
 use auth::{authz::pure_eval::mint_principal, sigv4::SigV4Request};
 use bytes::Bytes;
 use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, PrincipalKind};
+use contracts::headers::{AS_OF, BRANCH, amz};
 use gateway_kit::runtime::{spawn_blocking_mutation, spawn_blocking_read};
 use http::{HeaderMap, Method, Response, StatusCode, header};
 use http_body_util::Full;
@@ -45,7 +46,7 @@ pub async fn handle_aws_and_vault_route(
     // mutation worker before returning any secret, signature or credential.
     // 1. AWS JSON 1.1 Targets (`X-Amz-Target: secretsmanager.*` | `TrentService.*`)
     if method == Method::POST
-        && let Some(target) = headers.get("x-amz-target").and_then(|v| v.to_str().ok())
+        && let Some(target) = headers.get(amz::TARGET).and_then(|v| v.to_str().ok())
     {
         if let Some(op) = target.strip_prefix("secretsmanager.") {
             let caller = match verify_sigv4(svc, ctx, &["secretsmanager"]).await {
@@ -366,11 +367,11 @@ fn verify_bearer(
 
 fn extract_secret_opts(headers: &HeaderMap) -> SecretRequestOpts {
     let branch = headers
-        .get("x-gamja-branch")
+        .get(BRANCH)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let as_of_ms = headers
-        .get("x-gamja-as-of")
+        .get(AS_OF)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
     SecretRequestOpts { branch, as_of_ms }
@@ -415,4 +416,46 @@ fn xml_error_resp(err: &Error) -> Response<Full<Bytes>> {
         aws_status_for_error(err),
         format_sts_error_xml(code, &err.to_string()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn router_does_not_redeclare_contract_header_names() {
+        let source = include_str!("aws_compat.rs");
+        for name in [amz::TARGET, BRANCH, AS_OF] {
+            assert!(
+                !source.contains(&format!("{name:?}")),
+                "use the shared constant for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_options_preserve_branch_and_timestamp_bounds() {
+        let mut headers = HeaderMap::new();
+        headers.insert(BRANCH, "Release".parse().unwrap());
+        for timestamp in [0, u64::MAX] {
+            headers.insert(AS_OF, timestamp.into());
+            let opts = extract_secret_opts(&headers);
+            assert_eq!(opts.branch.as_deref(), Some("Release"));
+            assert_eq!(opts.as_of_ms, Some(timestamp));
+        }
+    }
+
+    #[test]
+    fn missing_or_invalid_secret_options_are_ignored() {
+        let mut headers = HeaderMap::new();
+        let opts = extract_secret_opts(&headers);
+        assert_eq!(opts.branch, None);
+        assert_eq!(opts.as_of_ms, None);
+
+        headers.insert(BRANCH, http::HeaderValue::from_bytes(b"\xff").unwrap());
+        headers.insert(AS_OF, "18446744073709551616".parse().unwrap());
+        let opts = extract_secret_opts(&headers);
+        assert_eq!(opts.branch, None);
+        assert_eq!(opts.as_of_ms, None);
+    }
 }
