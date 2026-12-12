@@ -1,5 +1,6 @@
 //! Sharded epoch-validated table schema catalog, DDL lock, and schema lookup operations.
 
+use super::ddl::lifecycle::{check_cached, check_visible, dropping_key};
 use crate::{
     engine::{TableEngine, projection::load_schema_tx, store_io, write_tx::TableWriteTx},
     keys,
@@ -217,9 +218,11 @@ impl SchemaCatalog {
         table_id: TableId,
     ) -> Result<Arc<TableSchema>> {
         table_id.validate()?;
+        check_visible(snap, table_id)?;
         let snap_gen = snap.generation();
         let (ddl_epoch, cached, hit) = self.lookup_cached(snap_gen, table_id);
         if let Some(schema) = hit {
+            check_cached(snap, table_id)?;
             return Ok(schema);
         }
 
@@ -244,8 +247,11 @@ impl SchemaCatalog {
         table_id: TableId,
     ) -> Result<Arc<TableSchema>> {
         table_id.validate()?;
+        let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
+        check_visible(snap, table_id)?;
         let (ddl_epoch, cached, hit) = self.lookup_cached(pre_gen, table_id);
         if let Some(schema) = hit {
+            check_cached(snap, table_id)?;
             #[cfg(test)]
             self.write_hits.fetch_add(1, Ordering::AcqRel);
             return Ok(schema);
@@ -359,6 +365,7 @@ impl TableEngine {
         snap: &volume::Snapshot,
         table_id: TableId,
     ) -> Result<TableSchema> {
+        check_visible(snap, table_id)?;
         let schema = SchemaCatalog::read_schema(snap, table_id)?.ok_or(Error::NotFound)?;
         self.verify_schema_fence(&schema)?;
         Ok(schema)
@@ -392,6 +399,7 @@ impl TableEngine {
     pub fn get_table_generation(&self, table_id: TableId) -> Result<Option<TableGeneration>> {
         table_id.validate()?;
         let snap = self.store.snapshot()?;
+        check_visible(&snap, table_id)?;
         snap.get_with(
             &global_table_generation_key(table_id)?,
             TableGeneration::decode,
@@ -436,6 +444,9 @@ impl TableEngine {
             .get_key(&snap, &global_table_name_key(name.as_str())?)?
             .ok_or(Error::NotFound)?;
         let id = decode_name_binding(&raw_id)?;
+        if view.get_key(&snap, &dropping_key(id)?)?.is_some() {
+            return Err(Error::NotFound);
+        }
         let raw_schema = view
             .get_key(&snap, &keys::meta_key(id, b"schema")?)?
             .ok_or(Error::NotFound)?;
@@ -451,7 +462,10 @@ impl TableEngine {
         let mut out = Vec::new();
         store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
             let id = decode_name_binding(v)?;
-            if let Some(schema) = snap.get_with(&global_table_id_key(id)?, decode_table_schema)? {
+            if snap.get(&dropping_key(id)?)?.is_none()
+                && let Some(schema) =
+                    snap.get_with(&global_table_id_key(id)?, decode_table_schema)?
+            {
                 out.push(schema);
             }
             Ok(true)
