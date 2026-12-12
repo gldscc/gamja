@@ -6,7 +6,7 @@ use crate::{
         cdc_gate::CdcEmission,
         codec::{ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SplitFenceState, decode_slab_row_ptrs},
         projection::{ItemTransition, apply_item_transition, load_split_state_tx},
-        split_codec::{row_pk_bounds, split_purge_ranges},
+        split_codec::{DecodedSplitSnapshot, SplitSnapshotRow, row_pk_bounds, split_purge_ranges},
         store_io::{SnapshotRangeScan, scan_snapshot_range, scan_snapshot_range_limited},
     },
     keys,
@@ -15,7 +15,7 @@ use contracts::{
     slab::{ExtentPtr, ScopedSlabWrite, SlabPort},
     table::{SplitPurgeReq, SplitSealReq, TableId, TableKey, split_fence_token_mismatch_error},
 };
-use model::Result;
+use model::{Error, Result};
 
 /// Binds a target partition's `SplitFenceState` to `op_id` before importing snapshot pages,
 /// rejecting retired or superseded operations and retiring any older unsealed import owner.
@@ -203,14 +203,87 @@ pub(super) fn apply_split_seal_transition(
     Ok(true)
 }
 
+/// Only a fully checked page can supply the sorted keys and bounds for reconciliation.
 pub(super) struct SplitReconcileWindow<'a> {
-    pub(super) table_id: TableId,
-    pub(super) op_id: u64,
-    pub(super) start_pk: &'a [u8],
-    pub(super) end_pk: Option<&'a [u8]>,
-    pub(super) after_row_key: Option<&'a [u8]>,
-    pub(super) page_end_inclusive: Option<&'a [u8]>,
-    pub(super) live_row_keys: &'a [Vec<u8>],
+    table_id: TableId,
+    op_id: u64,
+    range_start: Vec<u8>,
+    range_end: Option<Vec<u8>>,
+    after_row_key: Option<&'a [u8]>,
+    is_final_page: bool,
+    live_row_keys: Vec<Vec<u8>>,
+}
+
+impl<'a> SplitReconcileWindow<'a> {
+    pub(super) fn validate(page: &'a DecodedSplitSnapshot, op_id: u64) -> Result<Self> {
+        let table_id = page.schema.id;
+        let schema = &page.schema.key_schema;
+        if page
+            .end_pk
+            .as_ref()
+            .is_some_and(|end| page.start_pk >= *end)
+        {
+            return Err(Error::corruption("invalid split snapshot range"));
+        }
+        if !page.is_final_page && page.rows.is_empty() {
+            return Err(Error::corruption(
+                "non-final split snapshot page must contain at least one row",
+            ));
+        }
+        let (range_start, range_end) =
+            row_pk_bounds(table_id, &page.start_pk, page.end_pk.as_deref())?;
+        let in_range = |raw: &[u8]| {
+            raw >= range_start.as_slice() && range_end.as_deref().is_none_or(|end| raw < end)
+        };
+        let after_row_key = page.after_row_key.as_deref();
+        if let Some(cursor) = after_row_key {
+            let key = keys::decode_row_key(table_id, cursor)?;
+            super::projection::validate_key_against_schema(&key, schema)?;
+            if !in_range(cursor) || keys::row_key(table_id, &key)? != cursor {
+                return Err(Error::corruption("invalid split snapshot cursor"));
+            }
+        }
+        let mut live_row_keys: Vec<Vec<u8>> = Vec::with_capacity(page.rows.len());
+        for row in &page.rows {
+            let key = match row {
+                SplitSnapshotRow::InlineItem { key, .. }
+                | SplitSnapshotRow::PinnedSlabRaw { key, .. } => key,
+            };
+            super::projection::validate_key_against_schema(key, schema)?;
+            let raw_key = keys::row_key(table_id, key)?;
+            let previous = live_row_keys.last().map(Vec::as_slice).or(after_row_key);
+            if !in_range(&raw_key) || previous.is_some_and(|prev| raw_key.as_slice() <= prev) {
+                return Err(Error::corruption(
+                    "split snapshot row outside range or out of order",
+                ));
+            }
+            match row {
+                SplitSnapshotRow::InlineItem { item, .. } => {
+                    let item_key = TableKey::from_item(item, schema)?;
+                    if keys::row_key(table_id, &item_key)? != raw_key {
+                        return Err(Error::corruption(
+                            "split snapshot row key mismatches item key",
+                        ));
+                    }
+                }
+                SplitSnapshotRow::PinnedSlabRaw { raw, .. } => {
+                    if decode_slab_row_ptrs(raw)?.is_empty() {
+                        return Err(Error::corruption("missing pinned split row extents"));
+                    }
+                }
+            }
+            live_row_keys.push(raw_key);
+        }
+        Ok(Self {
+            table_id,
+            op_id,
+            range_start,
+            range_end,
+            after_row_key,
+            is_final_page: page.is_final_page,
+            live_row_keys,
+        })
+    }
 }
 
 impl TableEngine {
@@ -223,7 +296,11 @@ impl TableEngine {
         window: &SplitReconcileWindow<'_>,
     ) -> Result<()> {
         let table_id = window.table_id;
-        let (range_start, range_end) = row_pk_bounds(table_id, window.start_pk, window.end_pk)?;
+        let page_end_inclusive = if window.is_final_page {
+            None
+        } else {
+            window.live_row_keys.last().map(Vec::as_slice)
+        };
         let max_batch_rows = (self.store.limits().write_limit().operations / 12).clamp(1, 64);
         let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
         let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
@@ -236,12 +313,12 @@ impl TableEngine {
             let mut hit_batch_cap = false;
             scan_snapshot_range(
                 &snap,
-                &range_start,
-                range_end.as_deref(),
+                &window.range_start,
+                window.range_end.as_deref(),
                 cursor.as_deref(),
                 true,
                 |k, _v| {
-                    if let Some(end_inc) = window.page_end_inclusive
+                    if let Some(end_inc) = page_end_inclusive
                         && k > end_inc
                     {
                         return Ok(false);
@@ -439,3 +516,6 @@ pub(crate) fn collect_split_purge_batch(
         fetched_entries,
     })
 }
+
+#[cfg(test)]
+mod page_tests;

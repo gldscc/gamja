@@ -201,6 +201,7 @@ impl TableEngine {
 
     fn import_range_snapshot_inner(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
         let parsed = decode_split_snapshot(bytes)?;
+        let window = SplitReconcileWindow::validate(&parsed, op_id)?;
         let table_id = parsed.schema.id;
         let ctx = WriteContext {
             table_id,
@@ -243,16 +244,6 @@ impl TableEngine {
         let max_batch_rows = (self.store.limits().write_limit().operations / 12).clamp(1, 64);
         let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
         let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
-        let mut imported_row_keys = Vec::with_capacity(total);
-        for row in &parsed.rows {
-            let key = match row {
-                SplitSnapshotRow::InlineItem { key, .. }
-                | SplitSnapshotRow::PinnedSlabRaw { key, .. } => key,
-            };
-            imported_row_keys.push(keys::row_key(table_id, key)?);
-        }
-        imported_row_keys.sort();
-
         let mut idx = 0usize;
         while idx < total {
             let next_idx = self.execute_write_tx(table_id, &ctx, |tx| {
@@ -263,15 +254,8 @@ impl TableEngine {
                 while cur < total {
                     match &parsed.rows[cur] {
                         SplitSnapshotRow::InlineItem { key, item } => {
-                            let item_key = TableKey::from_item(item, &schema.key_schema)?;
-                            if keys::row_key(table_id, &item_key)? != keys::row_key(table_id, key)?
-                            {
-                                return Err(Error::corruption(
-                                    "split snapshot row key mismatches item key",
-                                ));
-                            }
                             let existing =
-                                crate::engine::projection::load_row_tx(tx, table_id, &item_key)?;
+                                crate::engine::projection::load_row_tx(tx, table_id, key)?;
                             let (old_item, old_bytes) = match existing {
                                 Some((doc, len)) => (Some(doc), len),
                                 None => (None, 0),
@@ -281,7 +265,7 @@ impl TableEngine {
                                 ItemTransition {
                                     schema: &schema,
                                     partition_id: self.default_partition_id,
-                                    key: &item_key,
+                                    key,
                                     old_item: old_item.as_ref(),
                                     old_logical_bytes: old_bytes,
                                     new_item: Some(item),
@@ -311,26 +295,7 @@ impl TableEngine {
 
         // B4: Reconcile any stale rows in this page's authoritative key window that were deleted
         // on the source between initial warm copy and final cutover, preventing row resurrection.
-        let page_end_inclusive = if parsed.is_final_page {
-            None
-        } else {
-            let last = imported_row_keys.last().ok_or_else(|| {
-                Error::corruption("non-final split snapshot page must contain at least one row")
-            })?;
-            Some(last.as_slice())
-        };
-        self.reconcile_deleted_rows_in_window(
-            &ctx,
-            &SplitReconcileWindow {
-                table_id,
-                op_id,
-                start_pk: &parsed.start_pk,
-                end_pk: parsed.end_pk.as_deref(),
-                after_row_key: parsed.after_row_key.as_deref(),
-                page_end_inclusive,
-                live_row_keys: &imported_row_keys,
-            },
-        )?;
+        self.reconcile_deleted_rows_in_window(&ctx, &window)?;
         Ok(total)
     }
 
