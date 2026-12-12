@@ -421,6 +421,7 @@
         "console",
         "function",
         "kvstore",
+        "branch",
         "system"
       ],
       "type": "string"
