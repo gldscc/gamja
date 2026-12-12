@@ -1459,3 +1459,94 @@ fn near_limit_exact_source_chunk_indexes_and_repairs_through_user_batch_path() -
     validate_item_with_limit(&restored[0], target_row_bytes)?;
     Ok(())
 }
+
+#[test]
+fn target_admission_and_indexing_reject_incompatible_specs() -> Result<()> {
+    use contracts::table::{AttributeType, DistanceMetric, SparseMetric, SparseTokenizerMode};
+
+    let policy = recovery_policy(Some(4))?;
+    let base = default_rag_table_schema(TableId(910), &policy)?;
+    let check = |change: fn(&mut TableSchema), reason: &str| -> Result<()> {
+        let mut schema = base.clone();
+        change(&mut schema);
+        let err = crate::auto_rag::validate_rag_target(&schema, &policy).unwrap_err();
+        assert!(
+            matches!(&err, Error::InvalidArgument(message) if message.contains(reason)),
+            "{err}"
+        );
+        let target = PartialAckTarget::with_schema(&schema, None)?;
+        let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default());
+        let chunks = [b"example".to_vec()];
+        let result = indexer.index_object(exact_chunk_request(&policy, &chunks));
+        assert!(matches!(result, Err(Error::InvalidArgument(message)) if message.contains(reason)));
+        Ok(())
+    };
+    check(
+        |s| s.sparse_indexes[0].tokenizer = SparseTokenizerMode::PreTokenizedSparse,
+        "tokenizer",
+    )?;
+    check(
+        |s| s.sparse_indexes[0].metric = SparseMetric::DotProduct,
+        "metric",
+    )?;
+    check(
+        |s| {
+            s.sparse_indexes[0].metric = SparseMetric::Bm25 {
+                k1_millis: 900,
+                b_millis: 750,
+            }
+        },
+        "metric",
+    )?;
+    check(|s| s.vector_indexes[0].dimension += 1, "dimension")?;
+    check(
+        |s| s.vector_indexes[0].metric = DistanceMetric::Dot,
+        "Cosine",
+    )?;
+    check(
+        |s| s.vector_indexes[0].vector_attr = "body".into(),
+        "distinct",
+    )?;
+    check(|s| s.sparse_indexes[0].attribute = "emb".into(), "distinct")?;
+    check(
+        |s| s.key_schema.partition_key.kind = AttributeType::Number,
+        "partition key",
+    )?;
+    check(
+        |s| s.key_schema.partition_key.name = "bucket".into(),
+        "metadata",
+    )?;
+    check(
+        |s| s.sparse_indexes[0].attribute = "chunk_index".into(),
+        "metadata",
+    )?;
+    check(|s| s.key_schema.sort_key = None, "sort key")?;
+    check(|s| s.sparse_indexes.clear(), "missing configured sparse")?;
+    check(|s| s.vector_indexes.clear(), "missing configured vector")
+}
+
+#[test]
+fn ensure_target_validates_existing_tables_and_creates_missing_ones() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let group = Group::create_image(dir.path().join("admission.img"), 16 << 20)?;
+    let engine = TableEngine::new_for_test(Arc::new(Store::new(group, Limits::default())?));
+    let policy = test_policy()?;
+    let indexer = AutoRagIndexer::new(&engine, &NoopEmbedder, FastCdcParams::default());
+    let chunks = [b"example".to_vec()];
+    assert!(matches!(
+        indexer.index_object(exact_chunk_request(&policy, &chunks)),
+        Err(Error::NotFound)
+    ));
+    let created = ensure_rag_table(&engine, TableId(910), &policy)?;
+    let existing = ensure_rag_table(&engine, TableId(911), &policy)?;
+    assert_eq!(created, existing);
+
+    let mut other = policy;
+    other.target_table = "pretokenized_target".into();
+    let mut schema = default_rag_table_schema(TableId(912), &other)?;
+    schema.sparse_indexes[0].tokenizer = contracts::table::SparseTokenizerMode::PreTokenizedSparse;
+    engine.create_table(&schema)?;
+    assert!(matches!(ensure_rag_table(&engine, TableId(913), &other),
+        Err(Error::InvalidArgument(message)) if message.contains("tokenizer")));
+    Ok(())
+}

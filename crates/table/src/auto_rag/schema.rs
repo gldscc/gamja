@@ -13,6 +13,13 @@ use contracts::{
 use model::{Error, Result};
 use std::sync::Arc;
 
+const VECTOR_METRIC: DistanceMetric = DistanceMetric::Cosine;
+const SPARSE_METRIC: SparseMetric = SparseMetric::Bm25 {
+    k1_millis: 1200,
+    b_millis: 750,
+};
+const SPARSE_TOKENIZER: SparseTokenizerMode = SparseTokenizerMode::UnicodeWordCjk2Gram;
+
 /// Build a canonical Auto-RAG target [`TableSchema`] matching `policy`.
 pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Result<TableSchema> {
     policy.validate()?;
@@ -25,7 +32,7 @@ pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Re
             vector_attr: "emb".to_owned(),
             dimension: u16::try_from(dense.dimensions)
                 .map_err(|_| Error::InvalidArgument("vector dimension exceeds u16".into()))?,
-            metric: DistanceMetric::Cosine,
+            metric: VECTOR_METRIC,
             quantization: QuantizationKind::RaBitQ4,
             nlist: 8,
         });
@@ -36,11 +43,8 @@ pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Re
         sparse_indexes.push(SparseIndexSpec {
             name: policy.effective_sparse_index_name().to_owned(),
             attribute: "body".to_owned(),
-            metric: SparseMetric::Bm25 {
-                k1_millis: 1200,
-                b_millis: 750,
-            },
-            tokenizer: SparseTokenizerMode::UnicodeWordCjk2Gram,
+            metric: SPARSE_METRIC,
+            tokenizer: SPARSE_TOKENIZER,
         });
     }
 
@@ -103,15 +107,17 @@ pub fn ensure_rag_table(
     policy: &AutoRagPolicy,
 ) -> Result<Arc<TableSchema>> {
     let table_name = TableName::parse(&policy.target_table)?;
-    match engine.get_table_schema_by_name(&table_name) {
-        Ok(schema) => Ok(schema),
+    let schema = match engine.get_table_schema_by_name(&table_name) {
+        Ok(schema) => schema,
         Err(Error::NotFound) => {
             let schema = default_rag_table_schema(table_id, policy)?;
             engine.create_table(&schema)?;
-            engine.get_table_schema_by_name(&table_name)
+            engine.get_table_schema_by_name(&table_name)?
         }
-        Err(err) => Err(err),
-    }
+        Err(err) => return Err(err),
+    };
+    validate_rag_target(&schema, policy)?;
+    Ok(schema)
 }
 
 /// Whether the target schema keeps `"chunk_hash"` as an independent proof attribute.
@@ -166,6 +172,11 @@ pub(crate) fn resolve_table_attrs(
             .ok_or(Error::InvalidArgument(
                 "Auto-RAG target table missing configured sparse BM25 index".into(),
             ))?;
+        if spec.tokenizer != SPARSE_TOKENIZER || spec.metric != SPARSE_METRIC {
+            return Err(Error::InvalidArgument(
+                format!("Auto-RAG sparse index {sparse_name} requires {SPARSE_TOKENIZER:?} tokenizer and {SPARSE_METRIC:?} metric").into(),
+            ));
+        }
         spec.attribute.clone()
     } else {
         "body".to_owned()
@@ -184,19 +195,48 @@ pub(crate) fn resolve_table_attrs(
                 "Auto-RAG target table vector index dimension mismatches policy".into(),
             ));
         }
+        if spec.metric != VECTOR_METRIC {
+            return Err(Error::InvalidArgument(
+                format!("Auto-RAG vector index {vec_name} requires {VECTOR_METRIC:?} metric")
+                    .into(),
+            ));
+        }
         Some((spec.vector_attr.clone(), dense.dimensions))
     } else {
         None
     };
     let pk_attr = schema.key_schema.partition_key.name.clone();
     let sk_attr = sk.name.clone();
-    let chunk_hash_proof = if pk_attr == "chunk_hash"
-        || sk_attr == "chunk_hash"
-        || body_attr == "chunk_hash"
+    // Custom column names are supported, but each required value needs its own slot.
+    // A dense-only target may store its vector in place of the optional body.
+    let is_key = |attr: &str| attr == pk_attr || attr == sk_attr;
+    if pk_attr == sk_attr
+        || is_key(&body_attr)
         || vec_attr_dim
             .as_ref()
-            .is_some_and(|(attr, _)| attr == "chunk_hash")
+            .is_some_and(|(attr, _)| is_key(attr) || (policy.sparse_bm25 && attr == &body_attr))
     {
+        return Err(Error::InvalidArgument(
+            "Auto-RAG keys, text and vector must use distinct attributes".into(),
+        ));
+    }
+    let roles = [
+        Some(&pk_attr),
+        Some(&sk_attr),
+        Some(&body_attr),
+        vec_attr_dim.as_ref().map(|(attr, _)| attr),
+    ];
+    if roles.into_iter().flatten().any(|attr| {
+        matches!(
+            attr.as_str(),
+            "bucket" | "object_key" | "policy_id" | "chunk_index" | "source_chunk_hash"
+        )
+    }) {
+        return Err(Error::InvalidArgument(
+            "Auto-RAG keys, text and vector cannot overwrite required chunk metadata".into(),
+        ));
+    }
+    let chunk_hash_proof = if roles.into_iter().flatten().any(|attr| attr == "chunk_hash") {
         ChunkHashProof::Unavailable
     } else {
         ChunkHashProof::Available
