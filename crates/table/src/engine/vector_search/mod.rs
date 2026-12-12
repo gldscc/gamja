@@ -13,10 +13,7 @@ pub(crate) use delta::VecDeltaTracker;
 pub(crate) use hybrid::DenseHybridQuery;
 pub(crate) use query::MainDenseCandidates;
 
-use self::{
-    cache::select_target_list_ids,
-    rerank::{AllowIdFn, build_allow_id, resolve_shadowed_ids, resolve_spfresh_key},
-};
+use self::rerank::{AllowIdFn, build_allow_id, resolve_shadowed_ids, resolve_spfresh_key};
 use crate::{
     engine::{TableEngine, codec::snapshot_row_is_visible},
     keys,
@@ -30,7 +27,7 @@ use std::{
 };
 use vector::{
     DocBitset, QuantizerKind, SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx,
-    search_spfresh_with_cascade, spfresh::PostingListId,
+    spfresh::{PostingListId, search::search_planned},
 };
 use volume::Snapshot;
 
@@ -174,21 +171,19 @@ impl TableEngine {
             allow_id,
             check_visibility,
         } = spec;
-        let prefetch_ids =
-            select_target_list_ids(&cached.directory, query, params.nprobe, candidate_lists)?;
-        let slab = self.slab_port().as_ref();
-        cached.prefetch_hot_entries(snap, slab, table_id, vidx_id, &prefetch_ids)?;
-
-        let loaded_meta: RefCell<HashMap<PostingListId, LoadedSearchList>> = RefCell::new(
-            HashMap::with_capacity(params.nprobe.min(cached.directory.entries.len())),
-        );
-
-        let ctx = SpfreshSearchCtx {
+        let plan = SpfreshSearchCtx {
             dir: &cached.directory,
             query,
             params,
             candidate_lists,
-        };
+        }
+        .plan()?;
+        let slab = self.slab_port().as_ref();
+        cached.prefetch_hot_entries(snap, slab, table_id, vidx_id, plan.list_ids())?;
+
+        let loaded_meta: RefCell<HashMap<PostingListId, LoadedSearchList>> =
+            RefCell::new(HashMap::with_capacity(plan.list_ids().len()));
+
         let load_list = |list_id| {
             self.load_search_list_meta(
                 snap,
@@ -213,8 +208,8 @@ impl TableEngine {
                     snapshot_row_is_visible(snap, &keys::row_key(table_id, &key)?)
                 },
                 |visible| {
-                    search_spfresh_with_cascade(
-                        ctx,
+                    search_planned(
+                        plan,
                         visible,
                         load_list,
                         rerank_fetch,
@@ -225,7 +220,7 @@ impl TableEngine {
         } else {
             cached
                 .microbatch
-                .search_with_rerank(ctx, allow_id, load_list, rerank_fetch)?
+                .search_planned(plan, allow_id, load_list, rerank_fetch)?
         };
 
         let perf = self.cold_runtime.perf();
