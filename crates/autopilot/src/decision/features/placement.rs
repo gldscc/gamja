@@ -23,6 +23,8 @@ struct Group {
     conflict: bool,
 }
 
+const REPLICA_KEYS: [&str; 2] = ["standby_replica_id", "target_replica_id"];
+
 type Object = Map<String, Value>;
 
 fn merge_id(slot: &mut Option<String>, value: &Value) -> bool {
@@ -40,17 +42,28 @@ fn merge_id(slot: &mut Option<String>, value: &Value) -> bool {
 
 impl Placement {
     pub(super) fn observe(&mut self, obj: &Object, features: &mut ClusterFeatureVector) {
-        let count = read_u32(
-            obj,
-            &[
-                "sub_quorum_groups",
-                "degraded_groups",
-                "sub_quorum_fail_closed_count",
-            ],
-        );
-        self.invalid |= count == Some(0);
-        if let Some(target) = obj.get("target_replica_id") {
-            self.invalid |= !merge_id(&mut self.target, target);
+        let mut count = None;
+        for key in [
+            "sub_quorum_groups",
+            "degraded_groups",
+            "sub_quorum_fail_closed_count",
+        ] {
+            if !obj.contains_key(key) {
+                continue;
+            }
+            let Some(value) = read_u32(obj, &[key]) else {
+                self.invalid = true;
+                continue;
+            };
+            self.invalid |= value == 0 || count.is_some_and(|prior| prior != value);
+            // Preserve the strongest signal for rule matching even on disagreement.
+            count = Some(value.max(count.unwrap_or_default()));
+        }
+        // Root hints constrain selection but cannot supply a group's missing standby.
+        for key in REPLICA_KEYS {
+            if let Some(value) = obj.get(key) {
+                self.invalid |= !merge_id(&mut self.target, value);
+            }
         }
         for key in ["replica_groups", "matching_groups"] {
             let Some(value) = obj.get(key) else { continue };
@@ -68,7 +81,7 @@ impl Placement {
             }
         }
         // A flat, single-group alert can carry its own health and standby together.
-        self.record(obj, true, count == Some(1));
+        self.record(obj, true, !self.invalid && count == Some(1));
         let affected = self.affected_ids().count();
         features.sub_quorum_groups = features
             .sub_quorum_groups
@@ -96,13 +109,11 @@ impl Placement {
             Some(Value::Bool(true)) => group.affected = true,
             Some(Value::Bool(false)) => group.healthy = true,
             None if root => {
-                group.flat_alert |= single
-                    && (obj.contains_key("standby_replica_id")
-                        || obj.contains_key("target_replica_id"))
+                group.flat_alert |= single && REPLICA_KEYS.iter().any(|key| obj.contains_key(*key))
             }
             _ => group.conflict = true,
         }
-        for key in ["standby_replica_id", "target_replica_id"] {
+        for key in REPLICA_KEYS {
             if let Some(value) = obj.get(key) {
                 group.conflict |= !merge_id(&mut group.standby, value);
             }

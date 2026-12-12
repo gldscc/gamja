@@ -341,6 +341,7 @@ async fn failover(
             next_card_seq: &mut 1,
         })
         .await
+        .expect("evaluate failover alert")
 }
 
 fn assert_pending(result: crate::decision::DecisionEvalResult) {
@@ -456,8 +457,46 @@ async fn failover_rejects_missing_unrelated_and_contradictory_placement() {
 }
 
 #[tokio::test]
-async fn combined_rule_rejects_a_mismatched_template_before_tier_one() {
+async fn flat_failover_requires_consistent_counts() {
     use serde_json::json;
+    for (groups, degraded, closed) in [(1, 1, 0), (0, 1, 1), (1, 2, 1), (1, 1, 1)] {
+        let details = json!({
+            "sub_quorum_groups": groups, "degraded_groups": degraded,
+            "sub_quorum_fail_closed_count": closed, "group_id":"B","target_replica_id":"b2"
+        });
+        let result = failover(details, Value::Null, RuleSet::default_builtin()).await;
+        if groups == degraded && groups == closed {
+            assert_pending(result);
+        } else {
+            assert_advisory(result);
+        }
+    }
+}
+
+#[tokio::test]
+async fn unscoped_replica_hints_only_constrain_group_evidence() {
+    use serde_json::json;
+    let snapshot = json!({"replica_groups":[
+        {"group_id":"B","sub_quorum_fail_closed":true,"standby_replica_id":"b2"}
+    ]});
+    let hints = json!({"target_replica_id":"b2","standby_replica_id":"a2"});
+    assert_advisory(failover(hints.clone(), snapshot.clone(), RuleSet::default_builtin()).await);
+    assert_advisory(failover(hints, snapshot.clone(), combined_failover("b2")).await);
+    let matching = json!({"target_replica_id":"b2","standby_replica_id":"b2"});
+    assert_pending(failover(matching.clone(), snapshot, RuleSet::default_builtin()).await);
+    assert_advisory(
+        failover(
+            matching,
+            json!({"replica_groups":[
+                {"group_id":"B","sub_quorum_fail_closed":true}
+            ]}),
+            RuleSet::default_builtin(),
+        )
+        .await,
+    );
+}
+
+fn combined_failover(target: &str) -> RuleSet {
     let mut rules = RuleSet::default_builtin();
     let rule = rules
         .rules
@@ -468,18 +507,24 @@ async fn combined_rule_rejects_a_mismatched_template_before_tier_one() {
         tier1_actions: vec![scrub_action()],
         tier2_action: Tier2Template::ForceFailover {
             group_id: Some("B".into()),
-            target_replica_id: Some("a2".into()),
+            target_replica_id: Some(target.into()),
             reason: "quorum".into(),
         },
         verify_after_exec: false,
     };
+    rules
+}
+
+#[tokio::test]
+async fn combined_rule_rejects_a_mismatched_template_before_tier_one() {
+    use serde_json::json;
     assert_advisory(
         failover(
             Value::Null,
             json!({"replica_groups":[
                 {"group_id":"B","sub_quorum_fail_closed":true,"standby_replica_id":"b2"}
             ]}),
-            rules,
+            combined_failover("a2"),
         )
         .await,
     );
