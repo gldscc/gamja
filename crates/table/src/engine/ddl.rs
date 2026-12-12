@@ -357,13 +357,7 @@ impl TableEngine {
                     schema_name: schema.name,
                     local_schema_key,
                 };
-                self.delete_table_pages(&ctx, &plan.local_schema_key)?;
-                // Keep the schema discoverable for retries until all data and intents are gone.
-                let (_, pending) = self.run_write_tx_locked_deferred(table_id, &ctx, |tx| {
-                    plan.stage_catalog_delete(tx, table_id)?;
-                    self.schema_catalog.begin_delete(table_id);
-                    Ok(())
-                })?;
+                let pending = self.delete_table_pages(&ctx, &plan)?;
                 let generation = self.store.generation()?;
                 self.schema_catalog
                     .finish_delete(table_id, &plan.schema_name, generation);
@@ -382,7 +376,12 @@ impl TableEngine {
         Ok(())
     }
 
-    fn delete_table_pages(&self, ctx: &WriteContext, schema_key: &[u8]) -> Result<()> {
+    fn delete_table_pages(
+        &self,
+        ctx: &WriteContext,
+        plan: &DeleteTablePlan,
+    ) -> Result<write_tx::PendingSlabRelease> {
+        let schema_key = plan.local_schema_key.as_slice();
         let id = ctx.table_id;
         let prefix = keys::table_prefix(id)?;
         let releases = drop_release_prefix(id)?;
@@ -392,8 +391,9 @@ impl TableEngine {
             keys::sparse_extent_table_prefix(id)?,
             keys::mv_extent_table_prefix(id)?,
         ];
-        let limit =
-            (self.store.limits().write_limit().operations / 2).clamp(16, volume::tree::MAX_SCAN);
+        // Reserve room for the local schema and global id, generation and name keys.
+        let limit = ((self.store.limits().write_limit().operations / 2).max(16) - 4)
+            .min(volume::tree::MAX_SCAN);
         let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
         self.drain_drop_releases(ctx, &releases)?;
         // A malformed extent must still fail before the first data delete, even
@@ -441,6 +441,13 @@ impl TableEngine {
                 cursor.as_ref().map_or(0, Vec::capacity),
             );
             drop(page);
+            // Commit the last inline page and catalog under one approval. A page with
+            // releases must leave the schema discoverable until its intents drain.
+            let final_batch = !more && ptrs.is_empty();
+            if final_batch {
+                plan.stage_catalog_delete(&mut tx, id)?;
+                self.schema_catalog.begin_delete(id);
+            }
             // Commit the release proof with each delete. A failed drain replays the same
             // tokens before a retry can visit any more data or remove the schema.
             for chunk in ptrs.chunks(volume::tree::MAX_SCAN) {
@@ -452,15 +459,14 @@ impl TableEngine {
                     tx.put_owned(key, value)?;
                 }
             }
-            let pending: write_tx::PendingSlabRelease =
-                self.commit_write_tx_locked_deferred(id, ctx, tx)?;
-            pending.flush();
+            let pending = self.commit_write_tx_locked_deferred(id, ctx, tx)?;
             self.cold_runtime.perf().adjust_hot_extent_bytes(0, removed);
+            if final_batch {
+                return Ok(pending);
+            }
+            pending.flush();
             if !ptrs.is_empty() {
                 self.drain_drop_releases(ctx, &releases)?;
-            }
-            if !more {
-                return Ok(());
             }
         }
     }
