@@ -729,6 +729,38 @@ mod tests {
     }
 
     #[test]
+    fn publication_reuses_last_read_permit_and_rejects_changed_secondary() -> Result<()> {
+        let cluster = K4TableCluster::new("publication-permit")?;
+        let id = TableId(334);
+        let other = TableId(335);
+        let ctx = WriteContext {
+            table_id: id,
+            kind: WriteOpKind::PutItem,
+        };
+        for (s, engine) in cluster.primary_engines.iter().enumerate() {
+            let store = &cluster.primary_stores[s];
+            engine.create_table(&simple_schema(id, "meridian", "pk", false))?;
+            let mut stale = write_tx::TableWriteTx::new(store.snapshot()?, cluster.slab.clone());
+            stale.put(&keys::meta_key(other, b"late")?, b"late")?;
+            engine.create_table(&simple_schema(other, "zenith", "pk", false))?;
+            let _held = (1..store.limits().max_read_views)
+                .map(|_| store.snapshot())
+                .collect::<Result<Vec<_>>>()?;
+            assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
+            assert!(matches!(
+                engine.validate_and_release_snapshot(&ctx, &mut stale),
+                Err(Error::Conflict(_))
+            ));
+            let mut current = write_tx::TableWriteTx::new(store.snapshot()?, cluster.slab.clone());
+            current.put(&keys::meta_key(other, b"late")?, b"late")?;
+            engine.validate_and_release_snapshot(&ctx, &mut current)?;
+            assert!(current.snapshot_ref().is_none());
+            store.snapshot()?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn inline_drop_rejects_peer_insert_before_publication() -> Result<()> {
         let mut cluster = K4TableCluster::new("inline-drop-race")?;
         let id = TableId(333);

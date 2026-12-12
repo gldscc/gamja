@@ -142,8 +142,7 @@ impl TableEngine {
         );
         let writer = exclusive.then(|| barrier.write());
         let reader = (!exclusive).then(|| barrier.read());
-        self.check_publication(ctx, &wtx)?;
-        wtx.drop_snapshot();
+        self.validate_and_release_snapshot(ctx, &mut wtx)?;
         let generation = (|| {
             if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration) {
                 if let Some(generation) = self

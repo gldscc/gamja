@@ -165,14 +165,14 @@ impl TableEngine {
         &PUBLICATION[usize::from(self.store.id()[0])]
     }
 
-    pub(in crate::engine) fn check_publication(
+    pub(in crate::engine) fn validate_and_release_snapshot(
         &self,
         ctx: &WriteContext,
-        tx: &write_tx::TableWriteTx,
+        tx: &mut write_tx::TableWriteTx,
     ) -> Result<()> {
         let before = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
-        let now = self.store.snapshot()?;
         if ctx.kind == WriteOpKind::DeleteTable {
+            let now = self.store.snapshot()?;
             let marker = dropping_key(ctx.table_id)?;
             unchanged(before, &now, &marker)?;
             let key = keys::meta_key(ctx.table_id, b"schema")?;
@@ -198,24 +198,40 @@ impl TableEngine {
                     .ok_or(Error::NotFound)?;
                 unchanged(before, &now, &global_table_name_key(&schema.name)?)?;
             }
+            tx.drop_snapshot();
             return Ok(());
         }
-        let check = |id| {
-            check_visible(&now, id)?;
-            unchanged(before, &now, &keys::meta_key(id, b"schema")?)
+        // Overlay commits can change schemas without advancing the tree generation.
+        // Keep only fixed-size fingerprints so publication needs one read permit
+        // even when every other permit is occupied by concurrent callers.
+        let capture = |id| -> Result<_> {
+            let key = keys::meta_key(id, b"schema")?;
+            let digest = before.get_with(&key, |raw| Ok(blake3::hash(raw)))?;
+            Ok((id, key, digest))
         };
-        if ctx.table_id.get() != 0 {
-            check(ctx.table_id)?;
-        }
+        let primary = (ctx.table_id.get() != 0)
+            .then(|| capture(ctx.table_id))
+            .transpose()?;
+        let mut secondary = Vec::new();
         // Include secondary tables in multi-table batches, skipping global metadata.
         let mut last = ctx.table_id;
         for (key, _) in tx.staged_table_ops() {
             if let Some((bytes, _)) = key[TABLE_KEY_PREFIX.len()..].split_first_chunk::<8>() {
                 let id = TableId(u64::from_be_bytes(*bytes));
                 if id.get() != 0 && id != last && id != ctx.table_id {
-                    check(id)?;
+                    secondary.push(capture(id)?);
                     last = id;
                 }
+            }
+        }
+        tx.drop_snapshot();
+        let now = self.store.snapshot()?;
+        for (id, key, expected) in primary.into_iter().chain(secondary) {
+            check_visible(&now, id)?;
+            if now.get_with(&key, |raw| Ok(blake3::hash(raw)))? != expected {
+                return Err(Error::Conflict(
+                    "table lifecycle changed before commit".into(),
+                ));
             }
         }
         Ok(())

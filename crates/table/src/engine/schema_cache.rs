@@ -1,6 +1,7 @@
 //! Sharded epoch-validated table schema catalog, DDL lock, and schema lookup operations.
 
 use super::ddl::lifecycle::{check_cached, check_visible, dropping_key};
+use super::registry::{WRITE_LOCK_SHARDS, write_lock_shard_index};
 use crate::{
     engine::{TableEngine, projection::load_schema_tx, store_io, write_tx::TableWriteTx},
     keys,
@@ -10,7 +11,7 @@ use contracts::{
     table::{TableConflict, TableGeneration, TableId, TableName, TableSchema, decode_table_schema},
 };
 use model::{CachePadded, Error, Result, cache::ShardedCache};
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -26,11 +27,39 @@ struct CachedTableSchema {
     ddl_epoch: u64,
 }
 
+/// Bound standalone lookups before they can exhaust read views during a
+/// hot-table burst. The counter lock is never held during snapshot I/O.
+#[derive(Default)]
+struct LookupGate {
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+struct LookupPermit<'a>(&'a LookupGate);
+
+impl LookupGate {
+    fn acquire(&self, limit: usize) -> LookupPermit<'_> {
+        let mut active = self.active.lock();
+        self.available
+            .wait_while(&mut active, |count| *count >= limit);
+        *active += 1;
+        LookupPermit(self)
+    }
+}
+
+impl Drop for LookupPermit<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock() -= 1;
+        self.0.available.notify_one();
+    }
+}
+
 /// Cohesive schema catalog subsystem: bounded schema cache, DDL serialization lock,
 /// and epoch/generation validation state.
 #[derive(Clone)]
 pub(super) struct SchemaCatalog {
     schemas: Arc<ShardedCache<TableId, CachedTableSchema>>,
+    lookup_gates: Arc<[CachePadded<LookupGate>; WRITE_LOCK_SHARDS]>,
     ddl_lock: Arc<Mutex<()>>,
     ddl_epoch: Arc<CachePadded<AtomicU64>>,
     ddl_gen: Arc<CachePadded<AtomicU64>>,
@@ -48,6 +77,9 @@ impl SchemaCatalog {
     pub(super) fn new() -> Self {
         Self {
             schemas: Arc::new(ShardedCache::new(CATALOG_CAPACITY)),
+            lookup_gates: Arc::new(std::array::from_fn(|_| {
+                CachePadded::new(LookupGate::default())
+            })),
             ddl_lock: Arc::new(Mutex::new(())),
             ddl_epoch: Arc::new(CachePadded::new(AtomicU64::new(0))),
             ddl_gen: Arc::new(CachePadded::new(AtomicU64::new(0))),
@@ -327,6 +359,12 @@ impl TableEngine {
     /// Looks up a table schema by `TableId` (cached in memory, verified against `volume::Snapshot`).
     pub fn get_table_schema(&self, table_id: TableId) -> Result<Arc<TableSchema>> {
         table_id.validate()?;
+        // Writers prepare before joining the combiner. Leave half the read
+        // budget for transactions and other readers during a same-shard burst.
+        // Callers borrowing a transaction snapshot never wait on this gate.
+        let limit = (self.store.limits().max_read_views / 2).max(1);
+        let _permit =
+            self.schema_catalog.lookup_gates[write_lock_shard_index(table_id)].acquire(limit);
         let snap = self.store.snapshot()?;
         self.get_table_schema_from_snap(&snap, table_id)
     }
