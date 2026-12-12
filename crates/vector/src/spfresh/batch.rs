@@ -2,12 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::{BTreeMap, BinaryHeap},
-    sync::Arc,
-};
+use std::{collections::BinaryHeap, sync::Arc};
 
-use model::{IntHashMap, IntHashSet, int_hash_map_with_capacity};
+use model::{IntHashMap, int_hash_map_with_capacity};
 
 use super::{
     CentroidDirectory, PostingListId, VectorRecordId,
@@ -19,13 +16,10 @@ use super::{
     },
     list::PostingList,
     loader::{PostingListLoader, validate_posting_list},
-    search::{
-        SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh_with_cascade,
-        select_candidate_centroids,
-    },
+    search::{ProbePlan, SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_planned},
 };
 use crate::{
-    DistanceMetric, Error, PreparedQuery, Quantizer, QuantizerKind, RaBitQ4Quantizer, Result,
+    DistanceMetric, PreparedQuery, Quantizer, QuantizerKind, RaBitQ4Quantizer, Result,
     fastscan::{FASTSCAN_BLOCK_LANES, QueryLut4},
     quantizer::make_quantizer,
     simd,
@@ -81,12 +75,45 @@ struct QueryState {
 
 /// Executes a fused batch of SPFresh queries (`2..=32`+) using an external `rerank_fetch`.
 ///
-/// Deduplicates/unions probed `PostingListId`s across the batch, streams each `AlignedBlock32`
-/// once through [`crate::simd::fastscan32_lut_blocks_batch`] scoring active queries simultaneously,
+/// Shares posting loads and scores queries with compatible probe order together
+/// through [`crate::simd::fastscan32_lut_blocks_batch`] scoring active queries simultaneously,
 /// and finishes with per-query provable error-bound early-stopping rerank.
 pub fn search_spfresh_batch_with_rerank<L, R>(
     dir: &CentroidDirectory,
     queries: &[BatchQuery<'_>],
+    load_list: L,
+    rerank_fetch: R,
+) -> Result<Vec<(Vec<SearchHit>, usize, CascadeStats)>>
+where
+    L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
+    R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
+{
+    let plans = queries
+        .iter()
+        .map(|q| {
+            Ok(PlannedQuery {
+                plan: SpfreshSearchCtx {
+                    dir,
+                    query: q.query,
+                    params: q.params,
+                    candidate_lists: q.candidate_lists,
+                }
+                .plan()?,
+                allow_id: q.allow_id,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    execute_plans(dir, plans, load_list, rerank_fetch)
+}
+
+pub(super) struct PlannedQuery<'a> {
+    pub plan: ProbePlan<'a>,
+    pub allow_id: Option<&'a (dyn Fn(u64) -> bool + Sync)>,
+}
+
+pub(super) fn execute_plans<L, R>(
+    dir: &CentroidDirectory,
+    mut plans: Vec<PlannedQuery<'_>>,
     mut load_list: L,
     mut rerank_fetch: R,
 ) -> Result<Vec<(Vec<SearchHit>, usize, CascadeStats)>>
@@ -95,19 +122,15 @@ where
     R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
 {
     dir.config.validate()?;
-    if queries.is_empty() {
+    if plans.is_empty() {
         return Ok(Vec::new());
     }
-    if queries.len() == 1 {
-        let q = &queries[0];
+    if plans.len() == 1
+        && let Some(q) = plans.pop()
+    {
         let mut scratch = SearchScratch::new();
-        let res = search_spfresh_with_cascade(
-            SpfreshSearchCtx {
-                dir,
-                query: q.query,
-                params: q.params,
-                candidate_lists: q.candidate_lists,
-            },
+        let res = search_planned(
+            q.plan,
             |id| q.allow_id.is_none_or(|f| f(id)),
             load_list,
             rerank_fetch,
@@ -116,7 +139,7 @@ where
         return Ok(vec![res]);
     }
 
-    validate_batch_queries(dir, queries)?;
+    let queries = plans.as_slice();
     let dim = dir.config.dim;
     let is_rabitq4 = dir.config.quantizer_kind == QuantizerKind::RaBitQ4;
     let rabitq4 = is_rabitq4.then(|| RaBitQ4Quantizer::with_seed(dim, dir.config.rotation_seed));
@@ -131,20 +154,34 @@ where
     let PreparedBatchQueries {
         states: mut q_states,
         list_assignments: list_to_queries,
+        last_use: positions,
     } = prepare_batch_queries(dir, queries, rabitq4.as_ref(), std_quantizer.as_deref())?;
     let mut loaded_lists: IntHashMap<PostingListId, Arc<PostingList>> =
-        int_hash_map_with_capacity(list_to_queries.len());
+        int_hash_map_with_capacity(positions.len());
     let mut scratch = BatchScratch::new(dim);
 
-    for (list_id, active_qs) in &list_to_queries {
-        let list = load_list(*list_id)?;
+    for (pos, (list_id, active_qs)) in list_to_queries.iter().enumerate() {
+        let list = if let Some(list) = loaded_lists.get(list_id) {
+            Arc::clone(list)
+        } else {
+            let list = load_list(*list_id)?;
+            if !list.is_empty() {
+                validate_posting_list(dir, *list_id, &list)?;
+            }
+            if is_rabitq4 || positions[list_id] > pos {
+                loaded_lists.insert(*list_id, Arc::clone(&list));
+            }
+            list
+        };
+        if !is_rabitq4 && positions[list_id] == pos {
+            loaded_lists.remove(list_id);
+        }
         for &qi in active_qs {
             q_states[qi].probed_lists += 1;
         }
         if list.is_empty() {
             continue;
         }
-        validate_posting_list(dir, *list_id, &list)?;
 
         if let Some(rq) = &rabitq4 {
             score_batch_list_rabitq4(
@@ -160,7 +197,6 @@ where
                 &mut q_states,
                 &mut scratch,
             )?;
-            loaded_lists.insert(*list_id, list);
         } else if let Some(sq) = &std_quantizer {
             score_batch_list_std(
                 BatchListTarget {
@@ -216,65 +252,55 @@ impl BatchScratch {
     }
 }
 
-fn validate_batch_queries(dir: &CentroidDirectory, queries: &[BatchQuery<'_>]) -> Result<()> {
-    let dim = dir.config.dim;
-    for q in queries {
-        if q.query.len() != dim {
-            return Err(Error::InvalidArgument("query dimension mismatch".into()));
-        }
-        if q.params.k > 0
-            && !dir.entries.is_empty()
-            && (q.params.nprobe == 0 || q.params.oversample == 0)
-        {
-            return Err(Error::InvalidArgument(
-                "nprobe and oversample must be >= 1".into(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 struct PreparedBatchQueries {
     states: Vec<QueryState>,
-    list_assignments: BTreeMap<PostingListId, Vec<usize>>,
+    list_assignments: Vec<(PostingListId, Vec<usize>)>,
+    last_use: IntHashMap<PostingListId, usize>,
 }
 
 fn prepare_batch_queries(
     dir: &CentroidDirectory,
-    queries: &[BatchQuery<'_>],
+    queries: &[PlannedQuery<'_>],
     rabitq4: Option<&RaBitQ4Quantizer>,
     std_quantizer: Option<&dyn Quantizer>,
 ) -> Result<PreparedBatchQueries> {
-    let mut centroid_dists = Vec::new();
-    let mut seen_list_ids = IntHashSet::default();
-    let mut list_to_queries: BTreeMap<PostingListId, Vec<usize>> = BTreeMap::new();
+    // Fuse a list only if its scheduled slot follows the preceding probe.
+    // A conflicting order needs another scoring slot but shares the same load.
+    let mut positions = IntHashMap::default();
+    let mut list_to_queries: Vec<(PostingListId, Vec<usize>)> = Vec::new();
     let mut q_states = Vec::with_capacity(queries.len());
 
     for (qi, q) in queries.iter().enumerate() {
         let mut prepared = PreparedQuery::default();
-        if q.params.k > 0 && !dir.entries.is_empty() {
+        if q.plan.ctx.params.k > 0 && !dir.entries.is_empty() {
             if let Some(rq) = rabitq4 {
                 if dir.config.metric != DistanceMetric::L2 {
-                    rq.prepare_query_into(q.query, &mut prepared)?;
+                    rq.prepare_query_into(q.plan.ctx.query, &mut prepared)?;
                 }
             } else if let Some(sq) = std_quantizer {
-                sq.prepare_query_into(q.query, &mut prepared)?;
+                sq.prepare_query_into(q.plan.ctx.query, &mut prepared)?;
             }
-            select_candidate_centroids(
-                dir,
-                q.query,
-                q.params.nprobe,
-                q.candidate_lists,
-                &mut centroid_dists,
-                &mut seen_list_ids,
-            )?;
-            for &(_, list_id) in &centroid_dists {
-                list_to_queries.entry(list_id).or_default().push(qi);
+            let mut next = 0;
+            for &id in q.plan.list_ids() {
+                let pos = match positions.get(&id) {
+                    Some(&pos) if pos >= next => pos,
+                    _ => {
+                        let pos = list_to_queries.len();
+                        list_to_queries.push((id, Vec::new()));
+                        positions.insert(id, pos);
+                        pos
+                    }
+                };
+                list_to_queries[pos].1.push(qi);
+                next = pos + 1;
             }
         }
         q_states.push(QueryState {
-            query_norm_sq: simd::dot_f32(q.query, q.query),
-            candidate_cap: super::search::bounded_candidate_cap(q.params.k, q.params.oversample),
+            query_norm_sq: simd::dot_f32(q.plan.ctx.query, q.plan.ctx.query),
+            candidate_cap: super::search::bounded_candidate_cap(
+                q.plan.ctx.params.k,
+                q.plan.ctx.params.oversample,
+            ),
             probed_lists: 0,
             stats: CascadeStats::default(),
             prepared,
@@ -285,6 +311,7 @@ fn prepare_batch_queries(
     Ok(PreparedBatchQueries {
         states: q_states,
         list_assignments: list_to_queries,
+        last_use: positions,
     })
 }
 
@@ -292,7 +319,7 @@ struct BatchListTarget<'a> {
     metric: DistanceMetric,
     list_id: PostingListId,
     list: &'a PostingList,
-    queries: &'a [BatchQuery<'a>],
+    queries: &'a [PlannedQuery<'a>],
     active_qs: &'a [usize],
 }
 
@@ -319,12 +346,12 @@ fn score_batch_list_rabitq4(
         let q = &queries[qi];
         if metric == DistanceMetric::L2 {
             scratch.query_residual.clear();
-            for (&qv, &cv) in q.query.iter().zip(list.centroid.iter()) {
+            for (&qv, &cv) in q.plan.ctx.query.iter().zip(list.centroid.iter()) {
                 scratch.query_residual.push(qv - cv);
             }
             rq.prepare_query_into(&scratch.query_residual, &mut q_states[qi].prepared)?;
         }
-        scratch.centroid_dots[a_idx] = simd::dot_f32(q.query, &list.centroid);
+        scratch.centroid_dots[a_idx] = simd::dot_f32(q.plan.ctx.query, &list.centroid);
         let mut allow = |id: u64| q.allow_id.is_none_or(|f| f(id));
         let st = &mut q_states[qi];
         let list_query = CascadeListQuery {
@@ -437,7 +464,7 @@ fn score_batch_list_std(
 
 struct BatchRerankCtx<'a, 'q> {
     dir: &'a CentroidDirectory,
-    queries: &'a [BatchQuery<'q>],
+    queries: &'a [PlannedQuery<'q>],
     rabitq4: Option<&'a RaBitQ4Quantizer>,
     loaded_lists: &'a IntHashMap<PostingListId, Arc<PostingList>>,
 }
@@ -461,7 +488,7 @@ where
 
     for (qi, st) in q_states.iter_mut().enumerate() {
         let q = &ctx.queries[qi];
-        if q.params.k == 0 || st.dedup_map.is_empty() {
+        if q.plan.ctx.params.k == 0 || st.dedup_map.is_empty() {
             results.push((Vec::new(), st.probed_lists, st.stats));
             continue;
         }
@@ -470,14 +497,14 @@ where
             &mut rerank_vecs,
             st.dedup_map.len(),
             st.candidate_cap,
-            q.params.k,
+            q.plan.ctx.params.k,
             ctx.dir.config.dim,
         )?;
         let rerank_ctx = RerankContext {
             dir: ctx.dir,
-            query: q.query,
+            query: q.plan.ctx.query,
             query_norm_sq: st.query_norm_sq,
-            k: q.params.k,
+            k: q.plan.ctx.params.k,
             candidate_cap: st.candidate_cap,
             max_batch_targets: batch_cap,
             rabitq4: ctx.rabitq4,

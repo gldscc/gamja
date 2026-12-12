@@ -468,7 +468,7 @@ fn stage_backfill_sub_batch(
             }
             Err(err) => {
                 let evt = AutoRagObjectEvent {
-                    event_id: format!("backfill-err-{ts}"),
+                    event_id: super::runtime::synthetic_event_id()?,
                     kind: AutoRagEventKind::Put,
                     bucket: policy.source_bucket.clone(),
                     object_key: obj.key,
@@ -486,7 +486,7 @@ fn stage_backfill_sub_batch(
             }
         };
         let evt = AutoRagObjectEvent {
-            event_id: format!("backfill-{generation}-{ts}"),
+            event_id: super::runtime::synthetic_event_id()?,
             kind,
             bucket: policy.source_bucket.clone(),
             object_key: obj.key,
