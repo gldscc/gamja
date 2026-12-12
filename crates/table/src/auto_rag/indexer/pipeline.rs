@@ -91,7 +91,7 @@ impl AutoRagIndexer<'_> {
             ));
         }
 
-        let (by_sk, by_body) = index_existing_items(existing_items, &attrs, &planned);
+        let (by_sk, by_body) = index_existing_items(existing_items, &req, &attrs, &planned);
         let skipped_unchanged_chunks =
             reuse_cached_chunks(&mut planned, &by_body, attrs.vec_attr_dim.is_some());
         drop(by_body);
@@ -433,11 +433,13 @@ type CachedBodies = HashMap<Rc<String>, Option<Rc<Vec<f32>>>>;
 
 fn index_existing_items(
     items: Vec<Item>,
+    req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
     planned: &[PlannedChunk<'_>],
 ) -> (BTreeMap<String, ExistingItem>, CachedBodies) {
-    // A row may move to another slot after editing. Reuse payloads by exact planned
-    // text only when the row's independent chunk-hash proof also identifies that text.
+    // A row may move to another slot after editing. Reuse a single deduplicated payload
+    // template per exact planned text only when the row's source/policy identity and
+    // independent chunk-hash proof both match the current request.
     let expected_hashes_by_body: HashMap<_, _> = planned
         .iter()
         .map(|chunk| (chunk.text.as_str(), chunk.chunk_hash.as_str()))
@@ -450,12 +452,28 @@ fn index_existing_items(
             continue;
         };
         let sk = sk.clone();
-        let body_matches_plan = matches!(
-            item.get(&attrs.body_attr),
-            Some(AttributeValue::S(body)) if expected_hashes_by_body
-                .get(body.as_str())
-                .is_some_and(|hash| verify_chunk_hash(&item, attrs, hash))
-        );
+        let same_identity = (attrs.payload_overrides("policy_id")
+            || matches!(
+                item.get("policy_id"),
+                Some(AttributeValue::S(v)) if v == &req.policy.policy_id
+            ))
+            && (attrs.payload_overrides("bucket")
+                || matches!(
+                    item.get("bucket"),
+                    Some(AttributeValue::S(v)) if v == req.bucket
+                ))
+            && (attrs.payload_overrides("object_key")
+                || matches!(
+                    item.get("object_key"),
+                    Some(AttributeValue::S(v)) if v == req.object_key
+                ));
+        let body_matches_plan = same_identity
+            && matches!(
+                item.get(&attrs.body_attr),
+                Some(AttributeValue::S(body)) if expected_hashes_by_body
+                    .get(body.as_str())
+                    .is_some_and(|hash| verify_chunk_hash(&item, attrs, hash))
+            );
         let vec_attr_dim = attrs.vec_attr_dim.as_ref();
         let existing = ExistingItem::new(item, &attrs.body_attr, vec_attr_dim);
         if body_matches_plan && let Some(body) = &existing.body {

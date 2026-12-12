@@ -1606,3 +1606,298 @@ fn dense_only_targets_check_all_sparse_projections_before_embedding() -> Result<
     }
     Ok(())
 }
+
+fn fresh_oracle_rows(
+    policy: &AutoRagPolicy,
+    dense_dim: Option<usize>,
+    fastcdc: FastCdcParams,
+    req: IndexObjectRequest<'_>,
+) -> Result<(IndexedObjectOutcome, Vec<Item>)> {
+    let target = PartialAckTarget::new(policy, None)?;
+    let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
+    let pk = object_partition_key(req.bucket, req.object_key);
+    let fresh_req = IndexObjectRequest {
+        prev_record: None,
+        ..req
+    };
+    let outcome = match dense_dim {
+        Some(dim) => {
+            let embedder = CountingDenseEmbedder::new(dim);
+            AutoRagIndexer::new(&target, &embedder, fastcdc).index_object(fresh_req)?
+        }
+        None => AutoRagIndexer::new(&target, &NoopEmbedder, fastcdc).index_object(fresh_req)?,
+    };
+    let rows = batch::query_object_items(&target, &schema, &pk)?;
+    Ok((outcome, rows))
+}
+
+#[test]
+fn repeated_sections_incremental_update_matches_fresh_index_oracle() -> Result<()> {
+    let boilerplate: Vec<u8> = (0..18)
+        .map(|i| format!("Repeated boilerplate clause {i:02} with deterministic words.\n\n"))
+        .collect::<String>()
+        .into_bytes();
+    let inserted = b"Inserted unique paragraph between repeated sections.".to_vec();
+    let fastcdc = FastCdcParams::new(512, 1024, 2048);
+
+    for dense_dim in [None, Some(4)] {
+        let policy = recovery_policy(dense_dim)?;
+        let target = PartialAckTarget::new(&policy, None)?;
+        let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
+        let embedder = CountingDenseEmbedder::new(dense_dim.unwrap_or(4));
+        let pk = object_partition_key("docs", "guides/repeated.md");
+
+        let index_step = |chunks: &[Vec<u8>], prev: Option<&DocChunkIndexRecord>, now_ms: u64| {
+            let req = IndexObjectRequest {
+                policy: &policy,
+                bucket: "docs",
+                object_key: "guides/repeated.md",
+                etag: Some("etag-rep"),
+                content_type: Some("text/plain"),
+                payload: &[],
+                exact_source_chunks: Some(chunks),
+                prev_record: prev,
+                now_ms,
+            };
+            let outcome = match dense_dim {
+                Some(_) => AutoRagIndexer::new(&target, &embedder, fastcdc).index_object(req)?,
+                None => AutoRagIndexer::new(&target, &NoopEmbedder, fastcdc).index_object(req)?,
+            };
+            let actual_rows = batch::query_object_items(&target, &schema, &pk)?;
+            let (oracle, expected_rows) = fresh_oracle_rows(&policy, dense_dim, fastcdc, req)?;
+            assert_eq!(actual_rows, expected_rows);
+            assert_eq!(
+                outcome.record.source_chunk_hashes,
+                oracle.record.source_chunk_hashes
+            );
+            assert_eq!(
+                outcome.record.chunk_item_keys,
+                oracle.record.chunk_item_keys
+            );
+            Ok::<_, model::Error>((outcome, actual_rows.len()))
+        };
+
+        // 1. Two identical multi-chunk sections.
+        let initial_chunks = vec![boilerplate.clone(), boilerplate.clone()];
+        let (step1, count1) = index_step(&initial_chunks, None, 1_700_000_001_000)?;
+        assert!(count1 >= 4 && count1 % 2 == 0);
+        let _ = embedder.take_embedded_texts();
+
+        // 2. Insert a small paragraph between the two identical sections.
+        let inserted_chunks = vec![boilerplate.clone(), inserted.clone(), boilerplate.clone()];
+        let (step2, count2) = index_step(&inserted_chunks, Some(&step1.record), 1_700_000_002_000)?;
+        assert_eq!(count2, count1 + 1);
+        if dense_dim.is_some() {
+            assert_eq!(
+                embedder.take_embedded_texts(),
+                vec!["Inserted unique paragraph between repeated sections."]
+            );
+        }
+
+        // 3. Add a third identical boilerplate section: must not multiply rows quadratically
+        //    and must reuse the cached boilerplate embeddings without re-embedding.
+        let grown_chunks = vec![
+            boilerplate.clone(),
+            inserted.clone(),
+            boilerplate.clone(),
+            boilerplate.clone(),
+        ];
+        let (step3, count3) = index_step(&grown_chunks, Some(&step2.record), 1_700_000_003_000)?;
+        assert_eq!(count3, count1 + 1 + count1 / 2);
+        if dense_dim.is_some() {
+            assert!(embedder.take_embedded_texts().is_empty());
+        }
+
+        // 4. Shrink back to a single boilerplate section: stale rows must be deleted cleanly.
+        let shrunk_chunks = vec![boilerplate.clone()];
+        let (_step4, count4) = index_step(&shrunk_chunks, Some(&step3.record), 1_700_000_004_000)?;
+        assert_eq!(count4, count1 / 2);
+        if dense_dim.is_some() {
+            assert!(embedder.take_embedded_texts().is_empty());
+        }
+    }
+
+    // Also verify end-to-end FastCDC splitting on raw bytes with repeated identical sections.
+    let policy = recovery_policy(Some(4))?;
+    let target = PartialAckTarget::new(&policy, None)?;
+    let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
+    let embedder = CountingDenseEmbedder::new(4);
+    let pk = object_partition_key("docs", "guides/fastcdc-repeated.md");
+    let section: String = (0..60)
+        .map(|i| format!("FastCDC repeated section line {i:03} with stable content.\n"))
+        .collect();
+    let doc_v1 = format!("{section}\n{section}");
+    let doc_v2 = format!("{section}\nInserted bridge paragraph for FastCDC.\n\n{section}");
+
+    let req_v1 = IndexObjectRequest {
+        policy: &policy,
+        bucket: "docs",
+        object_key: "guides/fastcdc-repeated.md",
+        etag: Some("etag-v1"),
+        content_type: Some("text/markdown"),
+        payload: doc_v1.as_bytes(),
+        exact_source_chunks: None,
+        prev_record: None,
+        now_ms: 1_700_000_010_000,
+    };
+    let out_v1 = AutoRagIndexer::new(&target, &embedder, fastcdc).index_object(req_v1)?;
+    let _ = embedder.take_embedded_texts();
+
+    let req_v2 = IndexObjectRequest {
+        etag: Some("etag-v2"),
+        payload: doc_v2.as_bytes(),
+        prev_record: Some(&out_v1.record),
+        now_ms: 1_700_000_011_000,
+        ..req_v1
+    };
+    let out_v2 = AutoRagIndexer::new(&target, &embedder, fastcdc).index_object(req_v2)?;
+    let actual_v2 = batch::query_object_items(&target, &schema, &pk)?;
+    let (oracle_v2, expected_v2) = fresh_oracle_rows(&policy, Some(4), fastcdc, req_v2)?;
+    assert_eq!(actual_v2, expected_v2);
+    assert_eq!(
+        out_v2.record.chunk_item_keys,
+        oracle_v2.record.chunk_item_keys
+    );
+    assert_eq!(
+        out_v2.record.source_chunk_hashes,
+        oracle_v2.record.source_chunk_hashes
+    );
+    Ok(())
+}
+
+#[test]
+fn identical_bytes_across_distinct_sources_rename_reingest_policy_and_empty_boundaries()
+-> Result<()> {
+    let policy = recovery_policy(Some(4))?;
+    let target = PartialAckTarget::new(&policy, None)?;
+    let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
+    let embedder = CountingDenseEmbedder::new(4);
+    let fastcdc = FastCdcParams::default();
+    let indexer = AutoRagIndexer::new(&target, &embedder, fastcdc);
+
+    let shared_chunks = vec![
+        b"Shared identical document section alpha.".to_vec(),
+        b"Shared identical document section alpha.".to_vec(),
+    ];
+
+    // 1. Two distinct sources with identical bytes stay isolated.
+    let req_a = IndexObjectRequest {
+        policy: &policy,
+        bucket: "docs",
+        object_key: "guides/a.md",
+        etag: Some("etag-same"),
+        content_type: Some("text/plain"),
+        payload: &[],
+        exact_source_chunks: Some(&shared_chunks),
+        prev_record: None,
+        now_ms: 1_700_000_001_000,
+    };
+    let req_b = IndexObjectRequest {
+        object_key: "guides/b.md",
+        ..req_a
+    };
+    let out_a = indexer.index_object(req_a)?;
+    let out_b = indexer.index_object(req_b)?;
+    let pk_a = object_partition_key("docs", "guides/a.md");
+    let pk_b = object_partition_key("docs", "guides/b.md");
+    let rows_a = batch::query_object_items(&target, &schema, &pk_a)?;
+    let rows_b = batch::query_object_items(&target, &schema, &pk_b)?;
+    assert_eq!(rows_a.len(), 2);
+    assert_eq!(rows_b.len(), 2);
+    assert!(
+        rows_a
+            .iter()
+            .all(|r| r.get("object_key") == Some(&AttributeValue::S("guides/a.md".into())))
+    );
+    assert!(
+        rows_b
+            .iter()
+            .all(|r| r.get("object_key") == Some(&AttributeValue::S("guides/b.md".into())))
+    );
+
+    // 2. Rename/move: indexing new key with identical bytes (even with old key's prev_record)
+    //    must not short-circuit or reuse old key's identity.
+    let _ = embedder.take_embedded_texts();
+    let req_renamed = IndexObjectRequest {
+        object_key: "guides/renamed.md",
+        prev_record: Some(&out_a.record),
+        now_ms: 1_700_000_002_000,
+        ..req_a
+    };
+    let out_renamed = indexer.index_object(req_renamed)?;
+    let pk_renamed = object_partition_key("docs", "guides/renamed.md");
+    let rows_renamed = batch::query_object_items(&target, &schema, &pk_renamed)?;
+    let (_oracle_renamed, expected_renamed) =
+        fresh_oracle_rows(&policy, Some(4), fastcdc, req_renamed)?;
+    assert_eq!(out_renamed.indexed_chunks, 2);
+    assert_eq!(rows_renamed, expected_renamed);
+    assert_eq!(
+        embedder.take_embedded_texts(),
+        vec!["Shared identical document section alpha."]
+    );
+
+    // 3. Delete source A: source B remains intact; re-ingest after delete (both fresh and
+    //    with stale prev_record) restores exact rows.
+    let deleted =
+        indexer.delete_object_chunks(&policy, "docs", "guides/a.md", Some(&out_a.record))?;
+    assert_eq!(deleted, 2);
+    assert!(batch::query_object_items(&target, &schema, &pk_a)?.is_empty());
+    assert_eq!(batch::query_object_items(&target, &schema, &pk_b)?, rows_b);
+
+    let _ = embedder.take_embedded_texts();
+    let reingested = indexer.index_object(IndexObjectRequest {
+        prev_record: Some(&out_a.record),
+        now_ms: 1_700_000_003_000,
+        ..req_a
+    })?;
+    assert_eq!(reingested.indexed_chunks, 2);
+    assert_eq!(batch::query_object_items(&target, &schema, &pk_a)?, rows_a);
+    assert_eq!(
+        embedder.take_embedded_texts(),
+        vec!["Shared identical document section alpha."]
+    );
+
+    // 4. Different policy_id targeting the same table/object must not reuse another policy's
+    //    cached embedding even when chunk text is identical.
+    let mut other_policy = policy.clone();
+    other_policy.policy_id = "other-embed-policy".into();
+    let _ = embedder.take_embedded_texts();
+    let other_out = indexer.index_object(IndexObjectRequest {
+        policy: &other_policy,
+        prev_record: None,
+        now_ms: 1_700_000_004_000,
+        ..req_a
+    })?;
+    assert_eq!(other_out.indexed_chunks, 2);
+    assert_eq!(other_out.skipped_unchanged_chunks, 0);
+    assert_eq!(
+        embedder.take_embedded_texts(),
+        vec!["Shared identical document section alpha."]
+    );
+
+    // 5. Empty content boundary: transition non-empty -> empty -> non-empty cleanly.
+    let empty_out = indexer.index_object(IndexObjectRequest {
+        policy: &other_policy,
+        exact_source_chunks: None,
+        payload: b"",
+        prev_record: Some(&other_out.record),
+        now_ms: 1_700_000_005_000,
+        ..req_a
+    })?;
+    assert_eq!(empty_out.indexed_chunks, 0);
+    assert!(empty_out.record.chunk_item_keys.is_empty());
+    assert!(empty_out.record.source_chunk_hashes.is_empty());
+    assert!(batch::query_object_items(&target, &schema, &pk_a)?.is_empty());
+
+    let restored_after_empty = indexer.index_object(IndexObjectRequest {
+        policy: &policy,
+        prev_record: Some(&empty_out.record),
+        now_ms: 1_700_000_006_000,
+        ..req_a
+    })?;
+    assert_eq!(restored_after_empty.indexed_chunks, 2);
+    assert_eq!(batch::query_object_items(&target, &schema, &pk_a)?, rows_a);
+    assert_eq!(batch::query_object_items(&target, &schema, &pk_b)?, rows_b);
+    assert_eq!(out_b.indexed_chunks, 2);
+    Ok(())
+}
