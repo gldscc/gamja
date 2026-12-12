@@ -191,10 +191,9 @@ impl DecisionEngine {
             None => None,
         };
         let features = ClusterFeatureVector::extract(alert, evidence.as_ref(), snapshot);
-        let matched = self.rules.match_rule(&features).cloned();
         let prescription_id = self.history.allocate_id();
 
-        let Some(rule) = matched else {
+        let Some(rule) = self.rules.match_rule(&features) else {
             return self.history.record_default_advisory(DefaultAdvisoryArgs {
                 prescription_id,
                 incident_id,
@@ -219,7 +218,7 @@ impl DecisionEngine {
             .seq;
 
         let outcome = evaluate_matched_rule(RuleEvalContext {
-            rule: &rule,
+            rule,
             alert,
             incident_id,
             features: &features,
@@ -238,9 +237,9 @@ impl DecisionEngine {
         let prescription = DecisionPrescription {
             prescription_id,
             incident_id: incident_id.to_owned(),
-            rule_id: rule.rule_id,
-            title: rule.title,
-            root_cause: rule.root_cause,
+            rule_id: rule.rule_id.clone(),
+            title: rule.title.clone(),
+            root_cause: rule.root_cause.clone(),
             confidence_pct: rule.confidence_pct,
             tier: rule.action.action_tier(),
             recommended_action: outcome.recommended_action,
@@ -266,3 +265,6 @@ impl DecisionEngine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
