@@ -1,11 +1,15 @@
 //! O(k) generation-bounded incremental refresh for cached [`BranchDelta`] across snapshot advances.
 
 use super::delta::{
-    BranchDelta, BranchDeltaCache, BranchDeltaCacheKey, DeltaCollectReq, ExtractedSparseDoc,
-    LiveBranchRow, check_budget, extract_item_sparse, read_hist_preimage,
+    BranchDelta, BranchDeltaCache, BranchDeltaCacheKey, DeltaCollectReq, LiveBranchRow,
+    check_budget, read_hist_preimage,
 };
 use crate::{
-    engine::hybrid::{cache::resolve_doc_id_from_snap, codec::SparseDocRecord},
+    engine::hybrid::{
+        cache::resolve_doc_id_from_snap,
+        codec::SparseDocRecord,
+        proj::{ExtractedSparseTerms, extract_sparse_terms},
+    },
     keys,
 };
 use branch::{ChangeScanStats, MAX_CHANGE_SCAN_LIMIT, changed_since_counted};
@@ -23,7 +27,7 @@ struct RawTouchedKey {
 
 struct PreparedSparseUpdate {
     index_name: String,
-    pre_sparse: Option<ExtractedSparseDoc>,
+    pre_sparse: Option<ExtractedSparseTerms>,
     cur_sparse: Option<SparseDocRecord>,
 }
 
@@ -212,11 +216,7 @@ fn prepare_drift_updates(
 
         let mut sparse_updates = Vec::with_capacity(sparse_specs.len());
         for spec in &sparse_specs {
-            let pre_sparse = preimage
-                .as_ref()
-                .map(|doc| extract_item_sparse(spec, doc))
-                .transpose()?
-                .flatten();
+            let pre_sparse = extract_sparse_terms(spec, preimage.as_ref())?;
             let cur_sparse = match current_doc_id {
                 Some(doc_id) => {
                     let sidx_id = keys::deterministic_index_id(&spec.name);

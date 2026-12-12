@@ -8,6 +8,7 @@ use crate::{
         hybrid::{
             cache::resolve_doc_id_from_snap,
             codec::{SparseDocRecord, extract_payload_attrs},
+            proj::extract_sparse_terms,
         },
     },
     keys,
@@ -21,8 +22,8 @@ use contracts::{
     branch::BranchId,
     slab::SlabPort,
     table::{
-        AttributeValue, Item, MultiVectorIndexSpec, PayloadValue, SparseIndexSpec,
-        SparseTokenizerMode, TableId, TableKey, TableSchema, VectorIndexSpec,
+        AttributeValue, Item, MultiVectorIndexSpec, PayloadValue, SparseIndexSpec, TableId,
+        TableKey, TableSchema, VectorIndexSpec,
     },
 };
 use model::{ClockCache, Error, Result};
@@ -34,7 +35,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use vector::sparse::coalesce_sparse_terms;
 use volume::{Snapshot, Store};
 
 const MAX_CACHED_BRANCH_DELTAS: usize = 16;
@@ -69,7 +69,6 @@ pub(crate) struct DeltaCollectReq<'a> {
 
 type RowPayloadAttrs = Vec<(String, PayloadValue)>;
 type CachedPayloadAttrs = Arc<Vec<RowPayloadAttrs>>;
-pub(super) type ExtractedSparseDoc = (u32, Vec<(u32, f32)>);
 
 /// RAII guard marking an in-flight main-trunk COW pre-image commit so incremental drift refresh
 /// never advances its safe watermark past a concurrently staging write.
@@ -452,7 +451,7 @@ impl BranchDelta {
         let mut live_doc_lens = vec![0u32; self.live_rows.len()];
         let mut postings: HashMap<u32, Vec<(u32, f32)>> = HashMap::new();
         for (idx, row) in self.live_rows.iter().enumerate() {
-            let Some((dl, terms)) = extract_item_sparse(spec, &row.item)? else {
+            let Some((dl, terms)) = extract_sparse_terms(spec, Some(&row.item))? else {
                 continue;
             };
             doc_count_delta += 1;
@@ -537,31 +536,4 @@ fn read_chain_overlay_gens(snap: &Snapshot, view: &View) -> Result<Vec<u64>> {
         }
     }
     Ok(gens)
-}
-
-pub(super) fn extract_item_sparse(
-    spec: &SparseIndexSpec,
-    item: &Item,
-) -> Result<Option<ExtractedSparseDoc>> {
-    let Some(val) = item.get(&spec.attribute) else {
-        return Ok(None);
-    };
-    match (spec.tokenizer, val) {
-        (SparseTokenizerMode::UnicodeWordCjk2Gram, AttributeValue::S(text)) => {
-            let (tf_pairs, total_tokens) = vector::tokenize_for_bm25(text);
-            let terms = tf_pairs
-                .into_iter()
-                .map(|(tid, tf)| (tid, tf as f32))
-                .collect();
-            Ok(Some((total_tokens.max(1), terms)))
-        }
-        (SparseTokenizerMode::PreTokenizedSparse, AttributeValue::SparseVector(sv)) => {
-            let terms = coalesce_sparse_terms(sv.iter().copied())?;
-            let term_len = model::binary::checked_u32_len(terms.len(), "sparse terms")?.max(1);
-            Ok(Some((term_len, terms)))
-        }
-        _ => Err(Error::InvalidArgument(
-            "sparse attribute type does not match SparseIndexSpec tokenizer mode".into(),
-        )),
-    }
 }
