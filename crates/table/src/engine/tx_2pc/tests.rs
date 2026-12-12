@@ -125,6 +125,9 @@ fn prepared_tx_record_and_lock_holder_codec_contracts() -> Result<()> {
             key: tkey("user-1", None),
             condition: None,
         },
+        schema_version: 1,
+        incarnation: 42,
+        update_image: None,
         expected_old_hash: Some([0xCD; 32]),
         expires_at_ms: 1_700_000_030_000,
     };
@@ -879,4 +882,233 @@ fn sweep_expired_2pc_state_achieves_exact_zero_residual_across_all_2pc_namespace
     let encoded_done = gc::encode_done_marker(true, 123_456);
     assert_eq!(gc::decode_done_marker(&encoded_done)?, (true, 123_456));
     Ok(())
+}
+
+mod secondary_keys {
+    use super::{
+        assert_conflict, count_global_prefix, get, row, set_val_update, simple_schema, temp_engine,
+        tkey,
+    };
+    use crate::engine::TableEngine;
+    use contracts::table::*;
+    use model::{Error, Result};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use transport::table_2pc::{
+        ResolvedTxAction, Table2pcCoordinator, Tx2pcCancelKind, Tx2pcError, Tx2pcResolver,
+    };
+
+    const ID: TableId = TableId(72);
+
+    fn indexed_schema() -> TableSchema {
+        let mut schema = simple_schema(ID, "observatory", "pk", false);
+        schema.gsis.push(GlobalSecondaryIndex {
+            name: "orbit-by-elevation".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "val".into(),
+                    kind: AttributeType::Number,
+                },
+                sort_key: None,
+            },
+            projection: Projection::KeysOnly,
+        });
+        schema
+    }
+
+    struct Participant {
+        engine: TableEngine,
+        commits: AtomicUsize,
+        _dir: tempfile::TempDir,
+    }
+
+    impl TablePort for Participant {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            self.engine.put_item(req)
+        }
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            self.engine.get_item(req)
+        }
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.engine.delete_item(req)
+        }
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            self.engine.update_item(req)
+        }
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            self.engine.query(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            self.engine.batch_write(req)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+            self.engine.batch_get(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            self.engine.transact_write(req)
+        }
+        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            self.engine.prepare_transact_item(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+            self.engine.abort_transact(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            self.engine.commit_transact(req)
+        }
+
+        fn table_metrics(&self, id: TableId) -> Result<TableMetricsSnapshot> {
+            self.engine.table_metrics(id)
+        }
+    }
+
+    struct Shards(Vec<Arc<Participant>>);
+    impl Tx2pcResolver for Shards {
+        fn resolve_actions(
+            &self,
+            req: &TransactWriteReq,
+        ) -> std::result::Result<Vec<ResolvedTxAction>, Tx2pcError> {
+            assert_eq!(self.0.len(), req.items.len());
+            Ok(self
+                .0
+                .iter()
+                .enumerate()
+                .map(|(index, shard)| {
+                    let pid = index as u64 + 1;
+                    ResolvedTxAction {
+                        index,
+                        table_id: ID,
+                        partition_id: PartitionId(pid),
+                        participant_key: (ID.get(), pid),
+                        port: shard.clone(),
+                    }
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn final_shard_rejects_invalid_put_and_update_before_any_commit() -> Result<()> {
+        let mut shards = Shards(Vec::new());
+        for _ in 0..4 {
+            let (dir, _, engine) = temp_engine("secondary-keys")?;
+            engine.create_table(&indexed_schema())?;
+            shards.0.push(Arc::new(Participant {
+                engine,
+                commits: AtomicUsize::new(0),
+                _dir: dir,
+            }));
+        }
+        let keys = ["nova", "luna", "ursa", "vega"];
+        let sparse = keys.map(|pk| TransactWriteAction::Put {
+            table_id: ID,
+            condition: None,
+            item: Item::from([("pk".into(), AttributeValue::S(pk.into()))]),
+        });
+        for invalid in [
+            TransactWriteAction::Put {
+                table_id: ID,
+                item: row("vega", "wrong"),
+                condition: None,
+            },
+            TransactWriteAction::Update {
+                table_id: ID,
+                key: tkey("vega", None),
+                update: set_val_update("wrong"),
+                condition: None,
+            },
+        ] {
+            let mut req = TransactWriteReq {
+                items: sparse.to_vec(),
+                client_request_token: None,
+            };
+            req.items[3] = invalid;
+            let Err(Error::InvalidArgument(local)) = shards.0[3].engine.transact_write(&req) else {
+                panic!("expected local validation error")
+            };
+            let Err(Tx2pcError::Canceled { failures, .. }) =
+                Table2pcCoordinator::execute(&shards, &req)
+            else {
+                panic!("expected prepare cancellation")
+            };
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].index, 3);
+            assert_eq!(failures[0].kind, Tx2pcCancelKind::ValidationError);
+            assert_eq!(failures[0].message, local);
+            for shard in &shards.0 {
+                assert_eq!(shard.commits.load(Ordering::SeqCst), 0);
+                for pk in keys {
+                    assert_eq!(get(&shard.engine, ID, tkey(pk, None), true)?, None);
+                }
+                for prefix in [b"2pc/".as_slice(), b"2pc_lock/"] {
+                    assert_eq!(count_global_prefix(&shard.engine, prefix)?, 0);
+                }
+                assert_eq!(
+                    count_global_prefix(&shard.engine, b"2pc_gc/")?,
+                    count_global_prefix(&shard.engine, b"2pc_done/")?
+                );
+            }
+        }
+        Table2pcCoordinator::execute(
+            &shards,
+            &TransactWriteReq {
+                items: sparse.to_vec(),
+                client_request_token: None,
+            },
+        )
+        .unwrap();
+        for (shard, pk) in shards.0.iter().zip(keys) {
+            assert_eq!(shard.commits.load(Ordering::SeqCst), 1);
+            assert!(get(&shard.engine, ID, tkey(pk, None), true)?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_update_survives_engine_reopen_and_fences_ddl() -> Result<()> {
+        let (dir, store, engine) = temp_engine("prepared-update")?;
+        engine.create_table(&indexed_schema())?;
+        let mut schema = (*engine.get_table_schema(ID)?).clone();
+        let mut update = set_val_update("unused");
+        update
+            .expr_attr_values
+            .insert(":v".into(), AttributeValue::N("7".into()));
+        let req = PrepareTransactReq {
+            tx_id: TransactId([12; 16]),
+            partition_id: PartitionId(4),
+            action: TransactWriteAction::Update {
+                table_id: ID,
+                key: tkey("quasar", None),
+                update,
+                condition: None,
+            },
+        };
+        engine.prepare_transact_item(&req)?;
+        drop(engine);
+        drop(store);
+        let engine = TableEngine::new_for_test(crate::test_support::open_store(
+            &dir.path().join("prepared-update"),
+        ));
+        engine.prepare_transact_item(&req)?;
+        schema.schema_version += 1;
+        assert_conflict(
+            engine.sync_table_schema_revision(&schema),
+            TableConflict::ItemLocked,
+        );
+        assert_conflict(engine.delete_table(ID), TableConflict::ItemLocked);
+        engine.commit_transact(&CommitTransactReq {
+            table_id: ID,
+            tx_id: req.tx_id,
+            partition_id: req.partition_id,
+        })?;
+        assert_eq!(
+            get(&engine, ID, tkey("quasar", None), true)?.unwrap()["val"],
+            AttributeValue::N("7".into())
+        );
+        engine.sync_table_schema_revision(&schema)?;
+        Ok(())
+    }
 }
