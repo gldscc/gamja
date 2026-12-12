@@ -211,10 +211,25 @@ pub(crate) struct SparseBranchDelta {
     pub(crate) postings: HashMap<u32, Vec<(u32, f32)>>,
 }
 
-/// Pre-extracted multi-vector token sets across [`BranchDelta::live_rows`].
+/// Indices of rows with token matrices owned by [`BranchDelta::live_rows`].
 pub(crate) struct MultiVecDeltaView {
-    pub(super) attribute: String,
-    pub(crate) rows: Vec<(usize, Vec<Vec<f32>>)>,
+    attribute: String,
+    pub(super) live_indices: Vec<usize>,
+}
+
+impl MultiVecDeltaView {
+    pub(super) fn tokens<'a>(&self, item: &'a Item) -> Option<&'a [Vec<f32>]> {
+        match item.get(&self.attribute) {
+            Some(AttributeValue::MultiVector(tokens)) => Some(tokens),
+            _ => None,
+        }
+    }
+
+    pub(super) fn index_row(&mut self, idx: usize, item: &Item) {
+        if self.tokens(item).is_some() {
+            self.live_indices.push(idx);
+        }
+    }
 }
 
 /// Snapshot-consistent Set 2 (overlay) + Set 3 (main drift) materialized within [`BranchSearchBudget`].
@@ -465,16 +480,14 @@ impl BranchDelta {
         if let Some(existing) = self.multivec_views.read().get(&spec.name) {
             return Arc::clone(existing);
         }
-        let mut rows = Vec::with_capacity(self.live_rows.len());
-        for (idx, row) in self.live_rows.iter().enumerate() {
-            if let Some(AttributeValue::MultiVector(doc_tokens)) = row.item.get(&spec.attribute) {
-                rows.push((idx, doc_tokens.clone()));
-            }
-        }
-        let built = Arc::new(MultiVecDeltaView {
+        let mut view = MultiVecDeltaView {
             attribute: spec.attribute.clone(),
-            rows,
-        });
+            live_indices: Vec::with_capacity(self.live_rows.len()),
+        };
+        for (idx, row) in self.live_rows.iter().enumerate() {
+            view.index_row(idx, &row.item);
+        }
+        let built = Arc::new(view);
         let mut guard = self.multivec_views.write();
         Arc::clone(guard.entry(spec.name.clone()).or_insert(built))
     }

@@ -29,6 +29,11 @@ use contracts::{
 use model::{Error, Result};
 use std::collections::BinaryHeap;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DELTA_ITEM_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn execute_multivec_branch_query(
     engine: &TableEngine,
     req: &MultiVectorQueryReq,
@@ -121,12 +126,16 @@ pub(super) fn execute_multivec_branch_query(
                 None => None,
             };
             let mv_view = delta.multivec_view(mv_spec);
-            for (live_idx, doc_tokens) in &mv_view.rows {
+            for &live_idx in &mv_view.live_indices {
                 if let (Some(pred), Some(attrs)) = (req.payload_filter.as_ref(), &payload_attrs)
-                    && !matches_payload_pred(&attrs[*live_idx], pred)
+                    && !matches_payload_pred(&attrs[live_idx], pred)
                 {
                     continue;
                 }
+                let row = &delta.live_rows[live_idx];
+                let doc_tokens = mv_view.tokens(&row.item).ok_or_else(|| {
+                    Error::Corruption("branch MaxSim row missing indexed tokens".into())
+                })?;
                 delta_matched += 1;
                 let d_refs: Vec<&[f32]> = doc_tokens.iter().map(Vec::as_slice).collect();
                 let sim = vector::max_sim_metric_exact(&q_refs, &d_refs, mv_spec.metric)?;
@@ -137,9 +146,8 @@ pub(super) fn execute_multivec_branch_query(
                 {
                     continue;
                 }
-                let row = &delta.live_rows[*live_idx];
                 push_top_k(&mut heap, req.top_k, sim, row.key.clone(), || {
-                    req.include_item.then(|| row.item.clone())
+                    Some(live_idx)
                 });
             }
         }
@@ -149,8 +157,10 @@ pub(super) fn execute_multivec_branch_query(
         for entry in sorted {
             let item = if !req.include_item {
                 None
-            } else if entry.item.is_some() {
-                entry.item
+            } else if let Some(idx) = entry.live_idx {
+                #[cfg(test)]
+                DELTA_ITEM_CLONES.update(|count| count + 1);
+                Some(delta.live_rows[idx].item.clone())
             } else {
                 hydrate_main_row_optional(engine, &snap, req.table_id, &entry.key)?
             };
