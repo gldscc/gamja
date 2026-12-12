@@ -20,7 +20,7 @@ use contracts::table::{
 use model::{Error, Result};
 
 pub(super) mod lifecycle;
-use lifecycle::{DeleteTablePlan, dropping_key};
+use lifecycle::DeleteTablePlan;
 
 enum DeleteScope {
     Any,
@@ -302,19 +302,8 @@ impl TableEngine {
                 let raw_schema = snap.get(&local_schema_key)?.ok_or(Error::NotFound)?;
                 let schema = decode_table_schema(&raw_schema)?;
                 // Serialize eligibility with name swaps through the final delete batch.
-                if matches!(scope, DeleteScope::HiddenOnly)
-                    && snap.get(&global_table_name_key(&schema.name)?)?.as_deref()
-                        == Some(&table_id.get().to_be_bytes()[..])
-                {
-                    return Err(Error::Conflict(
-                        format!(
-                            "cannot drop active generation table {} for '{}'",
-                            table_id.get(),
-                            schema.name
-                        )
-                        .into(),
-                    ));
-                }
+                let plan = DeleteTablePlan::new(&schema, local_schema_key, scope)?;
+                plan.check_scope(&snap, &schema)?;
                 drop(snap);
                 let migration = WriteContext {
                     table_id,
@@ -325,14 +314,6 @@ impl TableEngine {
                     let prefix = keys::spfresh_dir_release_prefix(table_id, index_id)?;
                     self.drain_vector_directory_release_locked(&migration, &prefix)?;
                 }
-                let plan = DeleteTablePlan {
-                    marker: dropping_key(table_id)?,
-                    incarnation: schema.incarnation.to_be_bytes(),
-                    global_name_key: global_table_name_key(&schema.name)?,
-                    global_id_key: global_table_id_key(table_id)?,
-                    global_generation_key: global_table_generation_key(table_id)?,
-                    local_schema_key,
-                };
                 let pending = self.delete_table_pages(&ctx, &plan)?;
                 let generation = self.store.generation()?;
                 self.schema_catalog.finish_delete(table_id, generation);
@@ -381,52 +362,19 @@ impl TableEngine {
                 })?;
             }
         }
-        let mut cursor = {
-            let snap = self.store.snapshot()?;
-            match plan.resume(&snap, &prefix)? {
-                Some(saved) => (!saved.is_empty()).then_some(saved),
-                None => {
-                    let mut tx =
-                        write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
-                    plan.mark(&mut tx, &[])?;
-                    self.schema_catalog.begin_delete(id);
-                    self.commit_drop(ctx, tx)?.flush();
-                    None
-                }
-            }
-        };
-        // A progress record disarms *all* staged intents until the source delete.
         let progress = keys::meta_key(id, b"drop_progress")?;
-        let saved = self.store.snapshot()?.get(&progress)?;
-        if let Some(saved) = saved {
-            let (count, rest) = saved
-                .split_first_chunk::<8>()
-                .ok_or_else(|| Error::corruption("short drop cursor"))?;
-            let (digest, key) = rest
-                .split_first_chunk::<32>()
-                .ok_or_else(|| Error::corruption("short drop digest"))?;
-            let raw = self
-                .store
-                .snapshot()?
-                .get(key)?
-                .ok_or_else(|| Error::corruption("missing drop source"))?;
-            if !key.starts_with(&prefix) || drop_digest(count, key, &raw).as_bytes() != digest {
-                return Err(Error::corruption("drop source changed"));
-            }
-            self.drop_manifest(
-                ctx,
-                key,
-                &raw,
-                &progress,
-                &releases,
-                u64::from_be_bytes(*count),
-            )?;
+        let snap = self.store.snapshot()?;
+        let saved = plan.resume(&snap, &prefix)?;
+        let mut fresh = saved.is_none();
+        let mut cursor = saved.filter(|key| !key.is_empty());
+        drop(snap);
+        if !fresh {
+            self.replay_drop(ctx, &prefix, &progress, &releases)?;
         }
-        self.drain_drop_releases(ctx, &releases)?;
         'pages: loop {
             let snap = self.store.snapshot()?;
-            if plan.resume(&snap, &prefix)?.is_none() {
-                return Err(Error::Conflict("drop already finalized".into()));
+            if plan.resume(&snap, &prefix)?.is_none() != fresh {
+                return Err(Error::Conflict("drop state changed".into()));
             }
             let page = snap.scan_prefix(&prefix, cursor.as_deref(), limit)?;
             let mut tx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
@@ -435,6 +383,15 @@ impl TableEngine {
             let mut more = page.next_cursor.is_some();
             for (key, raw) in &page.entries {
                 if key.as_slice() != schema_key {
+                    if fresh
+                        && (more
+                            || key == &progress
+                            || key.starts_with(&releases)
+                            || ColdManifestKind::from_key(key).is_some())
+                    {
+                        more = true;
+                        break;
+                    }
                     if ColdManifestKind::from_key(key).is_some() {
                         if !tx.is_empty() {
                             more = true;
@@ -470,10 +427,30 @@ impl TableEngine {
                 cursor.as_ref().map_or(0, Vec::capacity),
             );
             drop(page);
-            // The catalog is removed only after an empty scan and a complete drain.
-            let final_batch = !more && tx.is_empty();
+            // A complete inline drop is its own fence. Publish no intermediate
+            // state. Paged deletes and release replay require a durable marker.
+            if fresh && (more || !ptrs.is_empty()) {
+                drop(tx);
+                let snap = self.store.snapshot()?;
+                if plan.resume(&snap, &prefix)?.is_some() {
+                    return Err(Error::Conflict("drop already started".into()));
+                }
+                let mut fence =
+                    write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+                plan.mark(&mut fence, &[])?;
+                self.schema_catalog.begin_delete(id);
+                self.commit_drop(ctx, fence)?.flush();
+                self.replay_drop(ctx, &prefix, &progress, &releases)?;
+                fresh = false;
+                cursor = None;
+                continue;
+            }
+            let final_batch = fresh || (!more && tx.is_empty());
             if final_batch {
                 plan.stage_catalog_delete(&mut tx, id)?;
+                if fresh {
+                    self.schema_catalog.begin_delete(id);
+                }
             } else if let Some(key) = &cursor {
                 plan.mark(&mut tx, key)?;
             }
@@ -640,7 +617,12 @@ mod tests {
             Err(Error::Corruption(_))
         ));
         assert_eq!(store.generation()?, generation);
-        assert!(store.snapshot()?.get(&super::dropping_key(tid)?)?.is_none());
+        assert!(
+            store
+                .snapshot()?
+                .get(&super::lifecycle::dropping_key(tid)?)?
+                .is_none()
+        );
         assert_eq!(engine.get_table_schema(tid)?.id, tid);
         Ok(())
     }
@@ -747,13 +729,64 @@ mod tests {
     }
 
     #[test]
+    fn inline_drop_rejects_peer_insert_before_publication() -> Result<()> {
+        let mut cluster = K4TableCluster::new("inline-drop-race")?;
+        let id = TableId(333);
+        let ctx = WriteContext {
+            table_id: id,
+            kind: WriteOpKind::DeleteTable,
+        };
+        for (s, engine) in cluster.primary_engines.iter().enumerate() {
+            let store = &cluster.primary_stores[s];
+            let peer = TableEngine::with_bridge(
+                store.clone(),
+                ReplicatedTableKvBridge::primary(store.clone(), cluster.follower_stores[s].clone()),
+                cluster.slab.clone(),
+            );
+            engine.create_table(&simple_schema(id, "polar_echo", "pk", false))?;
+            let schema = engine.get_table_schema(id)?;
+            let plan = super::DeleteTablePlan::new(
+                &schema,
+                keys::meta_key(id, b"schema")?,
+                super::DeleteScope::Any,
+            )?;
+            let mut stale = write_tx::TableWriteTx::new(store.snapshot()?, cluster.slab.clone());
+            plan.stage_catalog_delete(&mut stale, id)?;
+            seed(&peer, id, 1, false)?;
+            let generation = store.generation()?;
+            assert!(matches!(
+                engine.commit_drop(&ctx, stale),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(store.generation()?, generation);
+            assert_eq!(engine.get_table_schema(id)?.id, id);
+            assert!(
+                store
+                    .snapshot()?
+                    .get(&super::lifecycle::dropping_key(id)?)?
+                    .is_none()
+            );
+        }
+        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+        cluster.restart();
+        for engine in &cluster.primary_engines {
+            engine.delete_table(id)?;
+        }
+        cluster.restart();
+        for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+            assert_zero_residual_storage(stores, &[id], &cluster.slab)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mismatched_drop_incarnation_cannot_resume() -> Result<()> {
         let (_dir, store) = temp_store("stale-drop.img", 16 << 20)?;
         let engine = TableEngine::new_for_test(store.clone());
         let id = TableId(328);
         engine.create_table(&simple_schema(id, "orion_signal", "pk", false))?;
         let wrong = engine.get_table_schema(id)?.incarnation ^ 1;
-        let marker = super::dropping_key(id)?;
+        let marker = super::lifecycle::dropping_key(id)?;
         store.transaction(|tx| tx.put(&marker, &wrong.to_be_bytes()))?;
         let generation = store.generation()?;
         assert!(matches!(engine.delete_table(id), Err(Error::Corruption(_))));
@@ -787,7 +820,7 @@ mod tests {
         fn commit_kv_ops(&self, scope: u64, encoded: &[u8]) -> Result<bool> {
             use std::sync::atomic::Ordering;
             let ops = decode_tkv1_ops(encoded, &Tkv1Limits::default(), |_| true)?;
-            let marker = super::dropping_key(TableId(scope))?;
+            let marker = super::lifecycle::dropping_key(TableId(scope))?;
             let releases = super::drop_release_prefix(TableId(scope))?;
             if ops
                 .iter()
@@ -821,7 +854,7 @@ mod tests {
         let mut cluster = K4TableCluster::new("drop-fence")?;
         let id = TableId(331);
         let next = TableId(332);
-        let marker = super::dropping_key(id)?;
+        let marker = super::lifecycle::dropping_key(id)?;
         let name = TableName::parse("azimuth_events_331")?;
         for s in 0..cluster.shard_count() {
             let engine = &cluster.primary_engines[s];

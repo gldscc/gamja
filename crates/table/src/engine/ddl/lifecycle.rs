@@ -23,15 +23,49 @@ pub(in crate::engine) fn check_cached(snap: &Snapshot, id: TableId) -> Result<()
 }
 
 pub(super) struct DeleteTablePlan {
-    pub(super) marker: Vec<u8>,
-    pub(super) incarnation: [u8; 8],
+    scope: DeleteScope,
+    marker: Vec<u8>,
+    incarnation: [u8; 8],
     pub(super) local_schema_key: Vec<u8>,
-    pub(super) global_id_key: Vec<u8>,
-    pub(super) global_name_key: Vec<u8>,
-    pub(super) global_generation_key: Vec<u8>,
+    global_id_key: Vec<u8>,
+    global_name_key: Vec<u8>,
+    global_generation_key: Vec<u8>,
 }
 
 impl DeleteTablePlan {
+    pub(super) fn new(
+        schema: &TableSchema,
+        local_schema_key: Vec<u8>,
+        scope: DeleteScope,
+    ) -> Result<Self> {
+        Ok(Self {
+            scope,
+            marker: dropping_key(schema.id)?,
+            incarnation: schema.incarnation.to_be_bytes(),
+            global_name_key: global_table_name_key(&schema.name)?,
+            global_id_key: global_table_id_key(schema.id)?,
+            global_generation_key: global_table_generation_key(schema.id)?,
+            local_schema_key,
+        })
+    }
+
+    pub(super) fn check_scope(&self, snap: &Snapshot, schema: &TableSchema) -> Result<()> {
+        if matches!(self.scope, DeleteScope::HiddenOnly)
+            && snap.get(&self.global_name_key)?.as_deref()
+                == Some(&schema.id.get().to_be_bytes()[..])
+        {
+            return Err(Error::Conflict(
+                format!(
+                    "cannot drop active generation table {} for '{}'",
+                    schema.id.get(),
+                    schema.name
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn stage_catalog_delete(
         &self,
         tx: &mut write_tx::TableWriteTx,
@@ -39,11 +73,13 @@ impl DeleteTablePlan {
     ) -> Result<()> {
         // A damaged cursor must never hide an undeleted row or release intent.
         let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
-        let remaining = snap.scan_prefix(&keys::table_prefix(table_id)?, None, 2)?;
-        if remaining.entries.len() != 1 || remaining.entries[0].0 != self.local_schema_key {
-            return Err(Error::corruption("drop cursor skipped table keys"));
+        if snap.get(&self.marker)?.is_some() {
+            let remaining = snap.scan_prefix(&keys::table_prefix(table_id)?, None, 2)?;
+            if remaining.entries.len() != 1 || remaining.entries[0].0 != self.local_schema_key {
+                return Err(Error::corruption("drop cursor skipped table keys"));
+            }
+            tx.delete(&self.marker)?;
         }
-        tx.delete(&self.marker)?;
         tx.delete(&self.local_schema_key)?;
         tx.delete(&self.global_id_key)?;
         if tx.get(&self.global_generation_key)?.is_some() {
@@ -70,6 +106,7 @@ impl DeleteTablePlan {
             if current.incarnation.to_be_bytes() != self.incarnation {
                 return Err(Error::Conflict("table replaced before drop".into()));
             }
+            self.check_scope(snap, &current)?;
             return Ok(None);
         };
         let cursor = raw
@@ -88,6 +125,42 @@ impl DeleteTablePlan {
 static PUBLICATION: [RwLock<()>; 256] = [const { RwLock::new(()) }; 256];
 
 impl TableEngine {
+    pub(super) fn replay_drop(
+        &self,
+        ctx: &WriteContext,
+        prefix: &[u8],
+        progress: &[u8],
+        releases: &[u8],
+    ) -> Result<()> {
+        // A progress record disarms *all* staged intents until the source delete.
+        let saved = self.store.snapshot()?.get(progress)?;
+        if let Some(saved) = saved {
+            let (count, rest) = saved
+                .split_first_chunk::<8>()
+                .ok_or_else(|| Error::corruption("short drop cursor"))?;
+            let (digest, key) = rest
+                .split_first_chunk::<32>()
+                .ok_or_else(|| Error::corruption("short drop digest"))?;
+            let raw = self
+                .store
+                .snapshot()?
+                .get(key)?
+                .ok_or_else(|| Error::corruption("missing drop source"))?;
+            if !key.starts_with(prefix) || drop_digest(count, key, &raw).as_bytes() != digest {
+                return Err(Error::corruption("drop source changed"));
+            }
+            self.drop_manifest(
+                ctx,
+                key,
+                &raw,
+                progress,
+                releases,
+                u64::from_be_bytes(*count),
+            )?;
+        }
+        self.drain_drop_releases(ctx, releases)
+    }
+
     pub(in crate::engine) fn publication_barrier(&self) -> &'static RwLock<()> {
         &PUBLICATION[usize::from(self.store.id()[0])]
     }
@@ -104,7 +177,22 @@ impl TableEngine {
             unchanged(before, &now, &marker)?;
             let key = keys::meta_key(ctx.table_id, b"schema")?;
             unchanged(before, &now, &key)?;
-            if tx.staged_table_ops().any(|(k, put)| !put && k == key) {
+            let finalizing = tx.staged_table_ops().any(|(k, put)| !put && k == key);
+            let unfenced = before.get(&marker)?.is_none();
+            if finalizing && unfenced {
+                // A different handle could have inserted a row or spilled an
+                // inline value since planning. Compare the entire bounded page
+                // under the exclusive publication barrier before deleting it.
+                let prefix = keys::table_prefix(ctx.table_id)?;
+                let limit = tx.staged_len().min(volume::tree::MAX_SCAN);
+                let current = now.scan_prefix(&prefix, None, limit)?;
+                if current.next_cursor.is_some()
+                    || current.entries != before.scan_prefix(&prefix, None, limit)?.entries
+                {
+                    return Err(Error::Conflict("table changed during inline drop".into()));
+                }
+            }
+            if finalizing || unfenced {
                 let schema = before
                     .get_with(&key, decode_table_schema)?
                     .ok_or(Error::NotFound)?;
