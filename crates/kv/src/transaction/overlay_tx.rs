@@ -31,7 +31,7 @@ impl ScanBatch {
     }
 }
 
-/// Bounded local write overlay committed atomically via `OverlayWriteGuard::commit_kv_ops`.
+/// Bounded local write overlay committed atomically via `OverlayWriteGuard::commit_kv_ops_with_generation`.
 pub(crate) struct OverlayWriter<'db> {
     snapshot: Option<Snapshot>,
     store_id: [u8; 16],
@@ -257,14 +257,17 @@ impl<'db> OverlayWriter<'db> {
             commit_guards.disarm_all();
             return Ok(true);
         }
-        let result = staged.commit_kv_ops(overlay_guard);
+        let result = {
+            let (guards, ops) = staged.borrowed_batch();
+            overlay_guard.commit_kv_ops_with_generation(&guards, &ops, COMMIT_TIMEOUT)
+        };
         drop(staged);
         match result {
-            Ok(true) => {
+            Ok(Some(_)) => {
                 commit_guards.disarm_all();
                 Ok(true)
             }
-            Ok(false) => Ok(false),
+            Ok(None) => Ok(false),
             Err(KvCommitFailure::MayBeDurable(error)) => {
                 commit_guards.disarm_all();
                 Err(error)
@@ -347,11 +350,7 @@ impl StagedMutations {
         })
     }
 
-    /// Borrow the staged map and guards across the consumed session's commit return boundary.
-    fn commit_kv_ops(
-        &self,
-        overlay_guard: OverlayWriteGuard<'_>,
-    ) -> std::result::Result<bool, KvCommitFailure> {
+    fn borrowed_batch(&self) -> (Vec<KvGuard<'_>>, Vec<KvOp<'_>>) {
         let ops: Vec<KvOp<'_>> = self
             .entries
             .iter()
@@ -368,7 +367,7 @@ impl StagedMutations {
                 None => KvGuard::Absent(key.as_slice()),
             })
             .collect();
-        overlay_guard.commit_kv_ops_checked(&guards, &ops, COMMIT_TIMEOUT)
+        (guards, ops)
     }
 }
 
