@@ -161,11 +161,7 @@ impl SecretsManager {
             .authorize_caller(caller, sm_act::GET_SECRET_VALUE, &meta.arn, &meta.tags)?;
         let ver = self.select_version(&meta, body, as_of_ms)?;
         let plain = self.open_secret_version(&meta, &ver)?;
-        let stages: Vec<String> = meta
-            .version_stages
-            .iter()
-            .filter_map(|(st, vid)| (vid == &ver.version_id).then_some(st.clone()))
-            .collect();
+        let stages = stages_for_version(&meta.version_stages, &ver.version_id);
         self.audit.record(AuditInput {
             tenant: &meta.tenant,
             actor: caller.principal.arn(),
@@ -551,21 +547,34 @@ pub(crate) fn parse_string_list(val: Option<&Value>) -> Option<Vec<String>> {
     })
 }
 
+// The stage map is ordered by label. Borrow labels in that order until JSON serialization.
+pub(crate) fn group_version_stages<'a>(
+    stages: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> BTreeMap<&'a str, Vec<&'a str>> {
+    let mut grouped = BTreeMap::<&str, Vec<&str>>::new();
+    for (label, id) in stages {
+        grouped.entry(id).or_default().push(label);
+    }
+    grouped
+}
+
+pub(crate) fn stages_for_version<'a>(
+    stages: &'a BTreeMap<String, String>,
+    version_id: &str,
+) -> Vec<&'a str> {
+    stages
+        .iter()
+        .filter(|(_, id)| *id == version_id)
+        .map(|(label, _)| label.as_str())
+        .collect()
+}
+
 pub(crate) fn meta_to_json(meta: &SecretMeta) -> Value {
     let tags: Vec<Value> = meta
         .tags
         .iter()
         .map(|(k, v)| json!({ "Key": k, "Value": v }))
         .collect();
-    let mut ver_map = serde_json::Map::new();
-    for (stage, vid) in &meta.version_stages {
-        ver_map
-            .entry(vid.clone())
-            .or_insert_with(|| Value::Array(Vec::new()))
-            .as_array_mut()
-            .into_iter()
-            .for_each(|arr| arr.push(Value::String(stage.clone())));
-    }
     let mut out = json!({
         "ARN": meta.arn,
         "Name": meta.name,
@@ -574,7 +583,7 @@ pub(crate) fn meta_to_json(meta: &SecretMeta) -> Value {
         "Tags": tags,
         "CreatedDate": (meta.created_at_ms as f64) / 1000.0,
         "LastChangedDate": (meta.last_changed_ms as f64) / 1000.0,
-        "VersionIdsToStages": Value::Object(ver_map),
+        "VersionIdsToStages": group_version_stages(&meta.version_stages),
     });
     if let Some(del) = meta.deleted_at_ms {
         out["DeletedDate"] = json!((del as f64) / 1000.0);
