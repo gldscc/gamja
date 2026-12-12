@@ -135,34 +135,13 @@ pub fn cmd_exists(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
         return RespValue::error(format!("ERR too many keys (max {MAX_CMD_KEYS})"));
     }
 
-    let mut pk_by_arg = Vec::with_capacity(args.len());
-    let mut seen = HashSet::with_capacity(args.len());
-    let mut meta_keys = Vec::with_capacity(args.len());
-    for raw in args {
-        let pk = match schema::data_pk(ks, raw) {
-            Ok(pk) => pk,
-            Err(e) => return e,
-        };
-        if seen.insert(pk.clone()) {
-            meta_keys.push(schema::table_key(pk.clone(), META_SK));
-        }
-        pk_by_arg.push(pk);
-    }
-
-    let items = match engine.batch_get_chunked(&meta_keys) {
-        Ok(items) => items,
+    let mut live_pks = HashSet::with_capacity(args.len());
+    let pk_by_arg = match engine.visit_live_batch(ks, args, |pk, _| {
+        live_pks.insert(pk);
+    }) {
+        Ok(pks) => pks,
         Err(e) => return e,
     };
-
-    let now = engine.now_ms();
-    let mut live_pks = HashSet::with_capacity(items.len());
-    for mut item in items {
-        if let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK)
-            && schema::parse_meta(item).is_ok_and(|m| m.is_live(now))
-        {
-            live_pks.insert(pk);
-        }
-    }
 
     let count = pk_by_arg
         .iter()
