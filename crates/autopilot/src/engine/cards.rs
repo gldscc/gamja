@@ -403,6 +403,7 @@ mod tests {
     use crate::{
         audit::{AuditCheckpoint, DEFAULT_MAX_AUDIT_ENTRIES, audit_work_counters},
         config::AutopilotConfig,
+        engine::test_support::NoopBackend,
         persistence::AutopilotDurabilityPort,
         playbooks::{BoxFuture, ClusterBackend},
         policy::{Tier0Tool, Tier1Action, Tier2Action},
