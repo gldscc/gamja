@@ -1,10 +1,7 @@
 //! Server-issued single-use WebAuthn challenges and RP ID / origin derivation.
 
 use crate::{idp::oauth::OidcIdp, tables::set_ttl};
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::ConditionExpr;
 use model::{Error, Result, time::now_secs};
 use serde::{Deserialize, Serialize};
@@ -61,21 +58,6 @@ pub fn derive_rp_id_and_origin(issuer: &str) -> Result<(String, String)> {
         host => host.to_string(),
     };
     Ok((rp_id, url.origin().ascii_serialization()))
-}
-
-/// Extract the `challenge` field from a base64url/base64-encoded `clientDataJSON` payload.
-pub fn extract_client_data_challenge(client_data_json_b64: &str) -> Result<String> {
-    let raw = URL_SAFE_NO_PAD
-        .decode(client_data_json_b64.trim())
-        .or_else(|_| STANDARD.decode(client_data_json_b64.trim()))
-        .map_err(|_| Error::InvalidArgument("invalid clientDataJSON base64".into()))?;
-    let v: serde_json::Value = serde_json::from_slice(&raw)
-        .map_err(|_| Error::InvalidArgument("invalid clientDataJSON".into()))?;
-    v.get("challenge")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or(Error::Unauthorized)
 }
 
 impl OidcIdp {
@@ -221,7 +203,8 @@ mod tests {
 
     #[test]
     fn signed_assertion_requires_exact_browser_origin() -> Result<()> {
-        use crate::idp::crypto_auth::{PasskeyAssertion, verify_passkey_assertion};
+        use crate::idp::crypto_auth::{ClientData, PasskeyAssertion, verify_passkey_assertion};
+        use base64::engine::general_purpose::STANDARD;
         use ed25519_dalek::{Signer, SigningKey};
         use sha2::{Digest, Sha256};
 
@@ -244,7 +227,7 @@ mod tests {
                 rp_id: &rp_id,
                 expected_origin: &expected_origin,
                 expected_challenge: "challenge",
-                client_data_json_b64: &URL_SAFE_NO_PAD.encode(client_data),
+                client_data: &ClientData::parse(&URL_SAFE_NO_PAD.encode(client_data))?,
                 authenticator_data_b64: &URL_SAFE_NO_PAD.encode(&auth_data),
                 signature_b64: &URL_SAFE_NO_PAD.encode(key.sign(&message).to_bytes()),
                 prev_sign_count: 0,

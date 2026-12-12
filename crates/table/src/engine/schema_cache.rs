@@ -1,10 +1,7 @@
 //! Sharded epoch-validated table schema catalog, DDL lock, and schema lookup operations.
 
 use crate::{
-    engine::{
-        TableEngine, WriteContext, WriteOpKind, projection::load_schema_tx, store_io,
-        write_tx::TableWriteTx,
-    },
+    engine::{TableEngine, projection::load_schema_tx, store_io, write_tx::TableWriteTx},
     keys,
 };
 use contracts::{
@@ -36,6 +33,7 @@ pub(super) struct SchemaCatalog {
     ddl_lock: Arc<Mutex<()>>,
     ddl_epoch: Arc<CachePadded<AtomicU64>>,
     ddl_gen: Arc<CachePadded<AtomicU64>>,
+    coverage_start: Arc<CachePadded<AtomicU64>>,
     known_gen: Arc<CachePadded<AtomicU64>>,
     #[cfg(test)]
     snap_lookups: Arc<CachePadded<AtomicU64>>,
@@ -52,6 +50,7 @@ impl SchemaCatalog {
             ddl_lock: Arc::new(Mutex::new(())),
             ddl_epoch: Arc::new(CachePadded::new(AtomicU64::new(0))),
             ddl_gen: Arc::new(CachePadded::new(AtomicU64::new(0))),
+            coverage_start: Arc::new(CachePadded::new(AtomicU64::new(0))),
             known_gen: Arc::new(CachePadded::new(AtomicU64::new(0))),
             #[cfg(test)]
             snap_lookups: Arc::new(CachePadded::new(AtomicU64::new(0))),
@@ -111,16 +110,18 @@ impl SchemaCatalog {
         self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
     }
 
-    pub(super) fn note_non_ddl_commit(&self, pre_gen: Option<u64>, post_gen: u64) {
+    /// Only an owned CoW commit proves that the tree advanced without DDL.
+    pub(super) fn note_local_cow_commit(&self, pre_gen: u64, commit_gen: u64) {
         let known = self.known_gen.load(Ordering::Acquire);
-        let safe_to_advance = if known == 0 {
-            pre_gen.is_some_and(|g| post_gen == g.saturating_add(1))
-        } else {
-            pre_gen.is_some_and(|g| g <= known) && post_gen >= known
-        };
-        if safe_to_advance {
-            self.known_gen.fetch_max(post_gen, Ordering::AcqRel);
+        if known.max(pre_gen).checked_add(1) != Some(commit_gen) {
+            return;
         }
+        // A cold catalog or a gap starts a new interval. Publish its lower bound
+        // first so even late refills from historical snapshots cannot bridge it.
+        if pre_gen > known {
+            self.coverage_start.fetch_max(pre_gen, Ordering::AcqRel);
+        }
+        self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
     }
 
     fn lookup_cached(
@@ -135,7 +136,9 @@ impl SchemaCatalog {
         if let Some(entry) = self.schemas.get(&table_id) {
             if entry.ddl_epoch == ddl_epoch
                 && snap_gen >= entry.verified_snap_gen
-                && (snap_gen == entry.verified_snap_gen || snap_gen <= known_gen)
+                && (snap_gen == entry.verified_snap_gen
+                    || (snap_gen <= known_gen
+                        && entry.verified_snap_gen >= self.coverage_start.load(Ordering::Acquire)))
             {
                 return (ddl_epoch, None, Some(entry.schema));
             }
@@ -320,22 +323,6 @@ impl TableEngine {
         table_id.validate()?;
         let snap = self.store.snapshot()?;
         self.get_table_schema_from_snap(&snap, table_id)
-    }
-
-    pub(crate) fn note_local_write_commit(&self, ctx: &WriteContext, pre_gen: Option<u64>) {
-        if matches!(
-            ctx.kind,
-            WriteOpKind::CreateTable
-                | WriteOpKind::UpdateTableSchema
-                | WriteOpKind::DeleteTable
-                | WriteOpKind::MigrateTable
-        ) {
-            return;
-        }
-        let Ok(post_gen) = self.store.generation() else {
-            return;
-        };
-        self.schema_catalog.note_non_ddl_commit(pre_gen, post_gen);
     }
 
     pub(crate) fn verify_schema_fence(&self, schema: &TableSchema) -> Result<()> {
@@ -687,6 +674,155 @@ mod tests {
             }
             for stores in [&cluster.primary_stores, &cluster.follower_stores] {
                 assert_zero_residual_storage(stores, &[old, next, fresh], &cluster.slab)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_contiguous_local_commits_extend_coverage() {
+        let catalog = SchemaCatalog::new();
+        let id = TableId(1);
+        let schema = Arc::new(simple_schema(id, "orders", "pk", false));
+        let epoch = catalog.current_ddl_epoch();
+        catalog.populate_live_epoch(id, 2, epoch, &schema);
+        catalog.note_local_cow_commit(4, 5);
+        assert!(catalog.lookup_cached(5, id).2.is_none());
+        catalog.populate_live_epoch(id, 5, epoch, &schema);
+        catalog.note_local_cow_commit(5, 6);
+        catalog.note_local_cow_commit(5, 7);
+        assert!(Arc::ptr_eq(
+            &schema,
+            &catalog.lookup_cached(7, id).2.unwrap()
+        ));
+        catalog.note_local_cow_commit(6, 9);
+        assert!(catalog.lookup_cached(9, id).2.is_none());
+        catalog.note_local_cow_commit(9, 10);
+        assert!(catalog.lookup_cached(10, id).2.is_none());
+        catalog.populate_live_epoch(id, 9, epoch, &schema);
+        assert!(catalog.lookup_cached(10, id).2.is_some());
+        catalog.note_local_cow_commit(u64::MAX, u64::MAX);
+        assert!(catalog.lookup_cached(u64::MAX, id).2.is_none());
+    }
+
+    fn interleave_peer_revision(
+        writer: &TableEngine,
+        follower: &TableEngine,
+        a: TableId,
+        b: TableId,
+    ) -> Result<()> {
+        use crate::engine::{
+            WriteContext, WriteOpKind,
+            cdc_gate::CdcEmission,
+            projection::{ItemTransition, RowPreimage, apply_item_transition},
+        };
+        use crate::test_support::ReplicatedTableKvBridge;
+        use contracts::table::{StreamSpecification, StreamViewType, TableSchemaUpdate};
+
+        writer.create_table(&simple_schema(a, "orders", "pk", false))?;
+        writer.store.flush_delta_overlay()?;
+        writer.create_table(&simple_schema(b, "items", "pk", false))?;
+        let warm = writer.get_table_schema(a)?;
+        put(writer, b, item_pk("pk", "control", "local"))?;
+        assert!(Arc::ptr_eq(&warm, &writer.get_table_schema(a)?));
+        let peer = TableEngine::with_bridge_for_test(
+            Arc::clone(&writer.store),
+            ReplicatedTableKvBridge::primary(
+                Arc::clone(&writer.store),
+                Arc::clone(&follower.store),
+            ),
+        );
+        let ctx = WriteContext {
+            table_id: b,
+            kind: WriteOpKind::PutItem,
+        };
+        writer.bridge.before_write(&ctx)?;
+        writer.execute_write_tx(b, &ctx, |tx| {
+            let schema = writer.get_table_schema_for_write(tx, b)?;
+            apply_item_transition(
+                tx,
+                ItemTransition {
+                    schema: &schema,
+                    partition_id: writer.default_partition_id,
+                    key: &tkey("paused", None),
+                    old: &RowPreimage::default(),
+                    new_item: Some(&item_pk("pk", "paused", "approved")),
+                    preencoded_raw: None,
+                    timestamp_ms: 1_700_000_001_001,
+                    cdc: CdcEmission::DemandGated,
+                },
+            )?;
+            let revised = peer.update_table_schema(
+                a,
+                0,
+                &TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+                    enabled: true,
+                    view_type: Some(StreamViewType::OldImage),
+                    label_ms: 1_700_000_001_000,
+                }),
+            )?;
+            assert_eq!(
+                follower.point_read_schema(&follower.store.snapshot()?, a)?,
+                revised
+            );
+            assert!(get(follower, b, tkey("paused", None), true)?.is_none());
+            // The replicated bridge stages DDL in the overlay. Publish it to the
+            // tree while B still owns its original snapshot.
+            writer.store.flush_delta_overlay()?;
+            assert!(writer.store.generation()? > tx.snapshot_ref().unwrap().generation());
+            Ok(())
+        })?;
+        writer
+            .bridge
+            .after_commit(&ctx, writer.store.generation()?)?;
+        let stored = writer.point_read_schema(&writer.store.snapshot()?, a)?;
+        assert!(stored.stream_enabled());
+        assert_eq!(*writer.get_table_schema(a)?, stored);
+        assert_eq!(
+            get(follower, b, tkey("paused", None), true)?,
+            Some(item_pk("pk", "paused", "approved"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_write_cannot_certify_peer_ddl() -> Result<()> {
+        use crate::test_support::{K4TableCluster, assert_zero_residual_storage};
+        let mut cluster = K4TableCluster::new("schema_peer_gap")?;
+        for round in 0..2 {
+            let a = TableId(300 + round * 2);
+            let b = TableId(a.get() + 1);
+            for (writer, follower) in cluster
+                .primary_engines
+                .iter()
+                .zip(&cluster.follower_engines)
+            {
+                interleave_peer_revision(writer, follower, a, b)?;
+            }
+            if round == 0 {
+                std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+            }
+            cluster.restart();
+            for engine in cluster
+                .primary_engines
+                .iter()
+                .chain(&cluster.follower_engines)
+            {
+                let schema = engine.get_table_schema(a)?;
+                assert!(schema.stream_enabled());
+                assert_eq!(schema.schema_version, 1);
+                assert_eq!(
+                    get(engine, b, tkey("paused", None), true)?,
+                    Some(item_pk("pk", "paused", "approved"))
+                );
+            }
+            for writer in &cluster.primary_engines {
+                writer.delete_table(a)?;
+                writer.delete_table(b)?;
+            }
+            cluster.restart();
+            for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+                assert_zero_residual_storage(stores, &[a, b], &cluster.slab)?;
             }
         }
         Ok(())
