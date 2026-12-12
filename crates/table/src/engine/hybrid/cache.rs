@@ -633,7 +633,7 @@ mod tests {
         let ptr = local_slab.put(&enc)?;
         let cm = Arc::new(ColdSparseManifest {
             manifest_epoch: 1,
-            buckets: BTreeMap::from([(bid, ptr)]),
+            buckets: BTreeMap::from([(bid, vec![ptr])]),
         });
         let tier = Arc::new(CountingSlab(
             local_slab,
