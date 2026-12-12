@@ -17,6 +17,10 @@ impl TableWriteTx {
         encode_tkv1_ops(ops, self.estimated_bytes)
     }
 
+    pub(super) fn requires_cow_generation(&self) -> bool {
+        self.staged.keys().any(|key| is_cow_gen_key(key))
+    }
+
     /// Applies all staged mutations atomically to `store` within `timeout`.
     ///
     /// Pure KV batches commit via [`Store::commit_kv_ops`] (RPO=0 delta overlay WAL);
@@ -25,7 +29,7 @@ impl TableWriteTx {
         if self.staged.is_empty() {
             return store.generation();
         }
-        if !self.staged.keys().any(|key| is_cow_gen_key(key)) {
+        if !self.requires_cow_generation() {
             let mut ops = Vec::with_capacity(self.staged.len());
             for (key, val) in &self.staged {
                 match val {
