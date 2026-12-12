@@ -281,14 +281,20 @@ pub async fn handle_idp_route(
                 Err(e) => return Some(json_error_response(&e)),
             };
             Some(match serde_json::from_slice::<SendVerificationReq>(body) {
-                Ok(mut req) => {
+                Ok(req) => {
                     if req.tenant != claims.tenant || req.user_id != claims.sub {
                         return Some(json_error_response(&Error::Unauthorized));
                     }
-                    if req.client_ip.is_none() {
-                        req.client_ip = remote.source_ip.map(|ip| ip.to_string());
-                    }
-                    match svc.email_verifier.send_verification(&svc.keys, &req).await {
+                    let Some(source_ip) = remote.source_ip else {
+                        return Some(json_error_response(&Error::InvalidArgument(
+                            "verification requires a transport source address".into(),
+                        )));
+                    };
+                    match svc
+                        .email_verifier
+                        .send_verification(&svc.keys, &req, source_ip)
+                        .await
+                    {
                         Ok(r) => json_resp(StatusCode::OK, &r),
                         Err(e) => json_error_response(&e),
                     }

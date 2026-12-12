@@ -756,6 +756,60 @@ mod security_tests {
     }
 
     #[tokio::test]
+    async fn verification_requires_transport_ip_and_charges_only_that_peer() -> Result<()> {
+        let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x45u8; 32]))).await?;
+        h.svc.bootstrap_auto_unseal()?;
+        let svc = &h.svc;
+        let token = setup_user_and_client(
+            svc,
+            "orchard",
+            "lin",
+            "lin@orchard.test",
+            true,
+            "mail-client",
+        )
+        .await?;
+        let headers = bearer_headers(&token);
+        let send = |body: &Value, peer| {
+            svc.handle_raw(
+                &Method::POST,
+                "/v1/idp/email/send-verification",
+                &headers,
+                Bytes::from(serde_json::to_vec(body).expect("verification request")),
+                peer,
+            )
+        };
+        let peer = Some([192, 0, 2, 10].into());
+        let mut request = json!({"tenant":"orchard", "user_id":"lin"});
+        let mut conflicting = request.clone();
+        conflicting["client_ip"] = json!("192.0.2.11");
+        assert_eq!(
+            send(&conflicting, peer).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(send(&request, None).await.status(), StatusCode::BAD_REQUEST);
+        assert!(h.mail.sent.lock().is_empty());
+
+        // Both quotas must still have their full five sends available.
+        for _ in 0..5 {
+            assert_eq!(send(&request, peer).await.status(), StatusCode::OK);
+        }
+        // A fresh destination isolates the IP limit. Changing peers restores access.
+        request["email"] = json!("linden@orchard.test");
+        assert_eq!(
+            send(&request, peer).await.status(),
+            crate::http::status_for_error(&Error::ResourceExhausted("quota".into()))
+        );
+        assert_eq!(h.mail.sent.lock().len(), 5);
+        assert_eq!(
+            send(&request, Some([192, 0, 2, 11].into())).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(h.mail.sent.lock().len(), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a5_email_verification_session_binding_and_mail_egress_bounds() -> Result<()> {
         let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x44u8; 32]))).await?;
         h.svc.bootstrap_auto_unseal()?;
@@ -822,7 +876,7 @@ mod security_tests {
                     }))
                     .expect("j"),
                 ),
-                None,
+                Some(std::net::Ipv4Addr::LOCALHOST.into()),
             )
             .await;
         assert_eq!(send_ok.status(), StatusCode::OK);
