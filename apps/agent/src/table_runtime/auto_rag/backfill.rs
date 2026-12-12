@@ -144,14 +144,13 @@ impl AutoRagRuntime {
             }
 
             let table_name = TableName::parse(&job.target_table)?;
-            let activated_at = self.generation_activation_time().max(job.activated_at);
             self.catalog_port().swap_table_generation(
                 &table_name,
                 job.active_table_id,
                 pending.table_id,
-                activated_at,
+                &|| self.generation_activation_time().max(job.activated_at),
             )?;
-            self.checkpoint_generation_swap(&mut job, pending, activated_at)?;
+            self.checkpoint_generation_swap(&mut job, pending)?;
             return Ok(work.max(1));
         }
 
@@ -229,20 +228,23 @@ impl AutoRagRuntime {
             Err(Error::NotFound) => return Ok(BucketBinding::Broken(Error::NotFound)),
             Err(err) => return Err(err),
         };
-        if let Some(pending) = job.pending_generation.clone()
-            && binding.id == pending.table_id
-        {
-            let activated_at = self
-                .catalog_port()
-                .get_table_generation(pending.table_id)?
-                .and_then(|meta| meta.activated_at_ms)
-                .ok_or_else(|| {
-                    Error::corruption(
-                        "committed generation swap is missing durable activation timestamp",
-                    )
-                })?;
-            self.checkpoint_generation_swap(job, pending, activated_at)?;
-            return Ok(BucketBinding::Recovered);
+        if let Some(pending) = job.pending_generation.clone() {
+            if binding.id == pending.table_id {
+                self.checkpoint_generation_swap(job, pending)?;
+                return Ok(BucketBinding::Recovered);
+            }
+            // The destination commit can succeed before the router publishes its name cache.
+            // Its durable stamp still wins when this process observes the old cached binding.
+            if binding.id == job.active_table_id
+                && matches!(
+                    self.catalog_port()
+                        .read_generation_activation(pending.table_id),
+                    super::catalog_port::GenerationActivation::Activated(_)
+                )
+            {
+                self.checkpoint_generation_swap(job, pending)?;
+                return Ok(BucketBinding::Recovered);
+            }
         }
         if binding.id != job.active_table_id {
             return Ok(BucketBinding::Broken(Error::conflict(
@@ -256,20 +258,35 @@ impl AutoRagRuntime {
         &self,
         job: &mut BucketAutoIndexJobRecord,
         pending: PendingGeneration,
-        activated_at: u64,
     ) -> Result<()> {
         if !job.owned {
             return Err(auto_index_legacy_table_not_owned(&job.target_table));
         }
-        let swap_ts = now_ms();
+        let activated_at = self
+            .catalog_port()
+            .get_table_generation(pending.table_id)?
+            .filter(|meta| meta.n == pending.generation)
+            .and_then(|meta| meta.activated_at_ms)
+            .ok_or_else(|| {
+                Error::corruption(
+                    "committed generation swap is missing durable activation timestamp",
+                )
+            })?;
+        self.catalog_port().finish_generation_swap(
+            &TableName::parse(&job.target_table)?,
+            job.active_table_id,
+            pending.table_id,
+        )?;
+        let checkpoint_at = now_ms();
+        let drain_until_ms = checkpoint_at.saturating_add(self.generation_drain_ms());
         job.retiring_generations.push(RetiringGeneration {
             generation: job.active_generation,
             table_id: job.active_table_id,
             activated_at: Some(job.activated_at),
             owned: true,
             state: GenerationRetirement::Pending,
-            swapped_at_ms: swap_ts,
-            drain_until_ms: swap_ts.saturating_add(self.generation_drain_ms()),
+            swapped_at_ms: activated_at,
+            drain_until_ms,
         });
         job.activated_at = activated_at;
         job.active_generation = pending.generation;
@@ -280,7 +297,7 @@ impl AutoRagRuntime {
         job.backfill_pending = 0;
         job.backfill_done = true;
         job.pending_generation = None;
-        job.updated_at_ms = swap_ts;
+        job.updated_at_ms = checkpoint_at;
         self.zero_egress_worker().put_bucket_job(job)
     }
 

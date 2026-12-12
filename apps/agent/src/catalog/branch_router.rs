@@ -119,6 +119,37 @@ impl MicroStoreBranchRouter {
         Err(Error::NotFound)
     }
 
+    /// Pin a generation fork on the shard that owns the resolved table incarnation.
+    pub(super) fn create_generation_branch(
+        &self,
+        req: &CreateBranchReq,
+        table_id: contracts::table::TableId,
+    ) -> Result<BranchRef> {
+        if self.get_branch(&req.branch_id)?.is_some() {
+            return Err(Error::conflict(format!(
+                "branch '{}' already exists",
+                req.branch_id
+            )));
+        }
+        let owner = self
+            .router
+            .shard_for_key_healthy(&table_id.0.to_be_bytes())?;
+        if let Some(parent) = req
+            .parent_branch
+            .as_ref()
+            .filter(|parent| !parent.is_main())
+            && self.shard_for_branch(parent)?.shard_id != owner.shard_id
+        {
+            return Err(Error::conflict(
+                "fork generation and parent branch occupy different shards",
+            ));
+        }
+        let created = owner.branch_store().create_branch(req)?;
+        self.branch_shards
+            .insert(created.branch_id.as_str().to_owned(), owner.shard_id);
+        Ok(created)
+    }
+
     pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
         let mut by_id = BTreeMap::new();
         for shard in self.router.healthy_shards() {
