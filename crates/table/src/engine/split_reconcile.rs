@@ -259,6 +259,7 @@ impl<'a> SplitReconcileWindow<'a> {
                 | SplitSnapshotRow::PinnedSlabRaw { key, .. } => key,
             };
             super::projection::validate_key_against_schema(key, schema)?;
+            super::projection::validate_platform_key_not_reserved(&page.schema, key)?;
             let raw_key = keys::row_key(table_id, key)?;
             let previous = live_row_keys.last().map(Vec::as_slice).or(after_row_key);
             if !in_range(&raw_key) || previous.is_some_and(|prev| raw_key.as_slice() <= prev) {
@@ -267,9 +268,9 @@ impl<'a> SplitReconcileWindow<'a> {
                 ));
             }
             if let SplitSnapshotRow::PinnedSlabRaw { raw, .. } = row
-                && decode_slab_row_ptrs(raw)?.is_empty()
+                && (super::codec::row_is_expired(raw) || decode_slab_row_ptrs(raw)?.is_empty())
             {
-                return Err(Error::corruption("missing pinned split row extents"));
+                return Err(Error::corruption("invalid pinned split row extents"));
             }
             live_row_keys.push(raw_key);
         }
