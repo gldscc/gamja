@@ -309,24 +309,51 @@ fn incomplete_batches_and_later_chunk_failures_preserve_consistency() {
         RespValue::integer(0)
     );
 
-    // Now succeed LPUSH 105 items, then LPOP 105 items while delete chunk 2 fails:
-    // M was atomically updated FIRST, so list is empty (never leaves head pointing at deleted items).
+    // A pop that cannot fit one transaction must leave the whole list intact.
     assert_eq!(
         exec(&engine, &mut sess, &push_refs),
         RespValue::integer(105)
     );
     table.batch_write_calls.store(0, Ordering::SeqCst);
-    table.fail_batch_write_on_call.store(2, Ordering::SeqCst);
-    let popped = exec(&engine, &mut sess, &["LPOP", "biglist", "105"]);
-    table.fail_batch_write_on_call.store(0, Ordering::SeqCst);
-    let RespValue::Array(items) = popped else {
-        panic!("expected Array from LPOP");
-    };
-    assert_eq!(items.len(), 105);
+    assert!(matches!(
+        exec(&engine, &mut sess, &["LPOP", "biglist", "105"]),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(table.batch_write_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         exec(&engine, &mut sess, &["LLEN", "biglist"]),
-        RespValue::integer(0)
+        RespValue::integer(105)
     );
+}
+
+#[test]
+fn draining_recreated_list_reclaims_staged_rows_from_failed_push() {
+    for command in ["LPOP", "RPOP"] {
+        let (engine, table, _clock) = make_engine(1_000);
+        let mut sess = SessionState::new(1, "ns", "cl", false);
+        let key = "staged-list";
+        let pk = schema::data_pk(&sess.keyspace(), key.as_bytes()).unwrap();
+        let mut push = vec!["RPUSH", key];
+        push.extend(["staged"; 105]);
+        table.fail_batch_write_on_call.store(2, Ordering::SeqCst);
+        assert!(matches!(
+            exec(&engine, &mut sess, &push),
+            RespValue::SimpleError(_)
+        ));
+        table.fail_batch_write_on_call.store(0, Ordering::SeqCst);
+        assert!(!table.rows_for_pk(&pk).is_empty());
+        assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
+
+        assert_eq!(
+            exec(&engine, &mut sess, &["RPUSH", key, "live"]),
+            RespValue::integer(1)
+        );
+        assert_eq!(
+            exec(&engine, &mut sess, &[command, key]),
+            RespValue::bulk("live")
+        );
+        assert_eq!(table.row_count(), 0, "{command} left rows after drain");
+    }
 }
 
 /// Finding #5 & #6: Total RESP frame byte/node budgets, incremental decoding, and single-line framing.
