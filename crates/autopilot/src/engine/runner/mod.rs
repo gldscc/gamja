@@ -11,10 +11,11 @@ pub(super) use strategies::{ApprovalCardDraft, PendingAuditEvent};
 use super::AutopilotError;
 use crate::{
     audit::AuditLog,
-    config::MAX_AGENT_STEPS,
     playbooks::ClusterBackend,
     policy::{ActionTier, HumanApprovalCard, PolicyGate, ToolDefinition},
-    provider::{ChatMessage, LlmClient, ModelTier, ToolCall},
+    provider::{
+        ChatCompletionResponse, ChatMessage, LlmClient, ModelTier, ProviderError, ToolCall,
+    },
     scrubber::{ScrubReport, scrub_outbound},
 };
 use std::sync::Arc;
@@ -61,6 +62,18 @@ pub(super) struct LoopRunContext<'a> {
 pub(super) async fn execute_unlocked_llm_loop(
     plan: LlmLoopPlan,
 ) -> Result<UnlockedLoopOutcome, AutopilotError> {
+    run_loop(plan, LlmClient::chat_completion).await
+}
+
+async fn run_loop(
+    plan: LlmLoopPlan,
+    mut complete: impl AsyncFnMut(
+        &LlmClient,
+        ModelTier,
+        &[ChatMessage],
+        &[ToolDefinition],
+    ) -> Result<(ChatCompletionResponse, ScrubReport), ProviderError>,
+) -> Result<UnlockedLoopOutcome, AutopilotError> {
     let LlmLoopPlan {
         client,
         backend,
@@ -74,7 +87,7 @@ pub(super) async fn execute_unlocked_llm_loop(
         now_ms,
     } = plan;
 
-    let max_steps = client.config().effective_max_steps().min(MAX_AGENT_STEPS);
+    let max_steps = client.config().effective_max_steps();
     let mut tier = initial_tier;
     let mut escalated_to_deep = tier == ModelTier::Deep;
     let mut messages = vec![
@@ -101,7 +114,7 @@ pub(super) async fn execute_unlocked_llm_loop(
         steps_taken += 1;
         let actor = AuditLog::autopilot_actor(tier.model_name(client.config()));
 
-        let (resp, req_scrub) = client.chat_completion(tier, &messages, &tools).await?;
+        let (resp, req_scrub) = complete(&client, tier, &messages, &tools).await?;
         ctx.total_scrub.merge(&req_scrub);
 
         let Some(choice) = resp.choices.into_iter().next() else {
@@ -164,9 +177,8 @@ pub(super) async fn execute_unlocked_llm_loop(
                 "agent_loop".to_owned(),
                 "step_cap_reached",
             );
-            if final_text.is_empty() {
-                final_text = "Autopilot stopped at maximum step cap (8 steps).".to_owned();
-            }
+            let unit = if max_steps == 1 { "step" } else { "steps" };
+            final_text = format!("Autopilot stopped at maximum step cap ({max_steps} {unit}).");
         }
     }
 
