@@ -37,7 +37,7 @@ fn list(
 
 #[test]
 fn missing_middle_slot_preserves_root_and_every_surviving_row() {
-    for count in [3, MAX_TRANSACT_WRITE_ITEMS + 1] {
+    for count in [3, MAX_TRANSACT_WRITE_ITEMS - 2] {
         let (engine, table, _, mut session, pk) = list(&vec!["value"; count]);
         let root = schema::parse_meta(table.get_raw_row(&pk, schema::META_SK).unwrap()).unwrap();
         let middle = schema::list_sk(root.version, root.head + (count / 2) as i64);
@@ -123,4 +123,115 @@ fn root_expiry_during_a_short_read_returns_null() {
         exec(&engine, &mut session, &["LPOP", "list"]),
         RespValue::Null
     );
+}
+
+#[test]
+fn pop_count_is_validated_before_lookup_and_only_shortened_by_live_length() {
+    for command in ["LPOP", "RPOP"] {
+        for long in [false, true] {
+            let (engine, table, _, mut session, pk) = list(&["first", "last"]);
+            if long {
+                let mut push = vec!["RPUSH", "list"];
+                push.extend(["x"; 549]);
+                for len in [551, 1100] {
+                    assert_eq!(exec(&engine, &mut session, &push), RespValue::integer(len));
+                }
+            }
+            let before = table.rows_for_pk(&pk);
+            let writes = table.transact_write_calls.load(Ordering::SeqCst);
+            let reads = table.batch_get_calls.load(Ordering::SeqCst);
+            for count in ["-1", "1025", "1100", "4294967297", "9223372036854775808"] {
+                for key in ["missing", "list"] {
+                    assert!(matches!(
+                        exec(&engine, &mut session, &[command, key, count]),
+                        RespValue::SimpleError(_)
+                    ));
+                }
+            }
+            assert_eq!(
+                exec(&engine, &mut session, &[command, "list", "0"]),
+                RespValue::Array(vec![])
+            );
+            assert_eq!(table.rows_for_pk(&pk), before);
+            assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), writes);
+            let result = exec(&engine, &mut session, &[command, "list", "1024"]);
+            if long {
+                assert!(matches!(result, RespValue::SimpleError(_)));
+                assert_eq!(table.batch_get_calls.load(Ordering::SeqCst), reads);
+                assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), writes);
+                assert_eq!(table.rows_for_pk(&pk), before);
+            } else {
+                let mut expected = vec![RespValue::bulk("first"), RespValue::bulk("last")];
+                if command == "RPOP" {
+                    expected.reverse();
+                }
+                assert_eq!(result, RespValue::Array(expected));
+                assert_eq!(
+                    table.transact_write_calls.load(Ordering::SeqCst),
+                    writes + 1
+                );
+                assert_eq!(table.row_count(), 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn pop_budgets_the_index_delete_only_on_drain() {
+    for command in ["LPOP", "RPOP"] {
+        for drain in [false, true] {
+            let len = MAX_TRANSACT_WRITE_ITEMS - usize::from(drain);
+            let (engine, table, _, mut session, pk) = list(&vec!["x"; len]);
+            let before = table.rows_for_pk(&pk);
+            let writes = table.transact_write_calls.load(Ordering::SeqCst);
+            let limit = len - 1;
+            assert!(matches!(
+                exec(&engine, &mut session, &[command, "list", &len.to_string()]),
+                RespValue::SimpleError(_)
+            ));
+            assert_eq!(table.rows_for_pk(&pk), before);
+            assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), writes);
+            if drain {
+                assert_eq!(
+                    exec(&engine, &mut session, &[command, "list"]),
+                    RespValue::bulk("x")
+                );
+            }
+            assert_eq!(
+                exec(
+                    &engine,
+                    &mut session,
+                    &[command, "list", &limit.to_string()]
+                ),
+                RespValue::Array(vec![RespValue::bulk("x"); limit])
+            );
+            assert_eq!(
+                table.transact_write_calls.load(Ordering::SeqCst),
+                writes + 1 + usize::from(drain)
+            );
+            if !drain {
+                assert_eq!(
+                    exec(&engine, &mut session, &[command, "list"]),
+                    RespValue::bulk("x")
+                );
+            }
+            assert_eq!(table.row_count(), 0);
+        }
+    }
+}
+
+#[test]
+fn pop_rejects_oversized_encoded_reply_before_writing() {
+    let value = "x".repeat(kvstore::resp::MAX_FRAME_BYTES / 16);
+    let (engine, table, _, mut session, pk) = list(&[value.as_str(); 16]);
+    let before = table.rows_for_pk(&pk);
+    let writes = table.transact_write_calls.load(Ordering::SeqCst);
+    for command in ["LPOP", "RPOP"] {
+        assert_eq!(
+            exec(&engine, &mut session, &[command, "list", "16"]),
+            RespValue::error("ERR list pop exceeds response frame limit")
+        );
+        assert_eq!(table.rows_for_pk(&pk), before);
+        assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), writes);
+    }
 }
