@@ -16,6 +16,8 @@ use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, ScanCursorState, arity_err};
 use crate::resp::RespValue;
 
+mod pattern;
+
 const DEFAULT_SCAN_COUNT: usize = 10;
 const MAX_SCAN_PAGES_PER_CALL: usize = 16;
 const MAX_DEL_TX_KEYS: usize = MAX_TRANSACT_WRITE_ITEMS / 2;
@@ -362,6 +364,7 @@ pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         }
     }
 
+    let pattern = pattern.map(pattern::ScanPattern::compile);
     let now = engine.now_ms();
     let mut results = Vec::new();
     let mut pages_queried = 0usize;
@@ -404,8 +407,8 @@ pub fn cmd_scan(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
                     _ => continue,
                 },
             };
-            if let Some(pat) = pattern
-                && !glob_match_bytes(pat, &raw_key)
+            if let Some(pat) = &pattern
+                && !pat.matches(&raw_key)
             {
                 continue;
             }
@@ -473,109 +476,4 @@ fn parse_scan_cursor(
     engine
         .lookup_scan_cursor(ks, token)
         .ok_or_else(|| RespValue::error("ERR invalid cursor"))
-}
-
-/// Lossless byte-level Redis glob matcher (`*`, `?`, `[abc]`, `[^a]`, `[a-z]`, `\x`).
-pub(crate) fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
-    let (mut p, mut t) = (0usize, 0usize);
-    let mut star: Option<(usize, usize)> = None;
-
-    while t < text.len() {
-        if p < pattern.len() && pattern[p] == b'*' {
-            while p < pattern.len() && pattern[p] == b'*' {
-                p += 1;
-            }
-            if p == pattern.len() {
-                return true;
-            }
-            star = Some((p, t));
-        } else if p < pattern.len() && pattern[p] == b'?' {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == b'[' {
-            if let Some((matched, next_p)) = match_char_class(pattern, p + 1, text[t]) {
-                if matched {
-                    p = next_p;
-                    t += 1;
-                    continue;
-                }
-            } else if text[t] == b'[' {
-                p += 1;
-                t += 1;
-                continue;
-            }
-            if let Some((sp, st)) = star {
-                p = sp;
-                t = st + 1;
-                star = Some((sp, t));
-            } else {
-                return false;
-            }
-        } else if p < pattern.len() && pattern[p] == b'\\' {
-            let expected = if p + 1 < pattern.len() {
-                pattern[p + 1]
-            } else {
-                b'\\'
-            };
-            if text[t] == expected {
-                p = (p + 2).min(pattern.len());
-                t += 1;
-            } else if let Some((sp, st)) = star {
-                p = sp;
-                t = st + 1;
-                star = Some((sp, t));
-            } else {
-                return false;
-            }
-        } else if p < pattern.len() && pattern[p] == text[t] {
-            p += 1;
-            t += 1;
-        } else if let Some((sp, st)) = star {
-            p = sp;
-            t = st + 1;
-            star = Some((sp, t));
-        } else {
-            return false;
-        }
-    }
-
-    while p < pattern.len() && pattern[p] == b'*' {
-        p += 1;
-    }
-    p == pattern.len()
-}
-
-fn match_char_class(pattern: &[u8], mut i: usize, ch: u8) -> Option<(bool, usize)> {
-    if i >= pattern.len() {
-        return None;
-    }
-    let negate = pattern[i] == b'^';
-    if negate {
-        i += 1;
-    }
-    let mut matched = false;
-    while i < pattern.len() && pattern[i] != b']' {
-        let start = if pattern[i] == b'\\' && i + 1 < pattern.len() {
-            i += 1;
-            pattern[i]
-        } else {
-            pattern[i]
-        };
-        if i + 2 < pattern.len() && pattern[i + 1] == b'-' && pattern[i + 2] != b']' {
-            let end = pattern[i + 2];
-            if start <= ch && ch <= end {
-                matched = true;
-            }
-            i += 3;
-        } else {
-            if ch == start {
-                matched = true;
-            }
-            i += 1;
-        }
-    }
-    if i >= pattern.len() || pattern[i] != b']' {
-        return None;
-    }
-    Some((if negate { !matched } else { matched }, i + 1))
 }
