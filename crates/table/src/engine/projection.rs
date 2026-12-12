@@ -3,7 +3,7 @@
 mod preimage;
 mod split_fence;
 
-pub(crate) use preimage::load_row_preimage_tx;
+pub(crate) use preimage::{RowPreimage, load_row_preimage_tx};
 pub use preimage::{load_row_tx, load_row_tx_with_limit};
 pub use split_fence::{
     check_split_range, enforce_split_range_snapshot, enforce_split_range_tx,
@@ -16,8 +16,7 @@ use crate::{
         codec::{
             TableCounters, decode_lsi_value_with_limit, decode_row_from_snapshot_with_limit,
             encode_lsi_value_with_limit, encode_row_for_write_tx_with_limit, encode_vec_delta_live,
-            encode_vec_delta_tombstone, release_slab_row_tx, snapshot_row_is_visible,
-            stored_row_logical_bytes,
+            encode_vec_delta_tombstone, snapshot_row_is_visible, stored_row_logical_bytes,
         },
         write_tx::TableWriteTx,
     },
@@ -42,8 +41,7 @@ pub struct ItemTransition<'a> {
     pub schema: &'a TableSchema,
     pub partition_id: PartitionId,
     pub key: &'a TableKey,
-    pub old_item: Option<&'a Item>,
-    pub old_logical_bytes: usize,
+    pub(crate) old: &'a RowPreimage,
     pub new_item: Option<&'a Item>,
     /// Optional pre-encoded zero-copy Slab row (`ROW_TAG_SLAB*`) from partition split import.
     /// When `Some`, persists these exact bytes without re-uploading or re-pinning Slab chunks
@@ -87,16 +85,11 @@ impl<'a> SecondaryProjections<'a> {
 pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'_>) -> Result<()> {
     let schema = transition.schema;
     let key = transition.key;
-    let old_item = transition.old_item;
-    let old_logical_bytes = transition.old_logical_bytes;
+    let old_item = transition.old.item.as_ref();
+    let old_logical_bytes = transition.old.logical_bytes;
     let new_item = transition.new_item;
     let table_id = schema.id;
     let r_key = keys::row_key(table_id, key)?;
-    let old_raw = if old_item.is_some() {
-        tx.get(&r_key)?
-    } else {
-        None
-    };
     let max_item_bytes = schema.max_item_bytes();
     let new_logical_bytes = if let Some(item) = new_item {
         validate_platform_key_not_reserved(schema, key)?;
@@ -107,24 +100,20 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
             ));
         }
         let encoded = match transition.preencoded_raw {
-            Some(raw) => {
-                release_slab_row_tx(tx, old_raw.as_deref())?;
-                raw.to_vec()
-            }
-            None => {
-                encode_row_for_write_tx_with_limit(tx, item, old_raw.as_deref(), max_item_bytes)?
-            }
+            Some(raw) => raw.to_vec(),
+            None => encode_row_for_write_tx_with_limit(tx, item, None, max_item_bytes)?,
         };
         let logical = stored_row_logical_bytes(&encoded)?;
         tx.put_owned(r_key, encoded)?;
         logical
     } else {
         if old_item.is_some() {
-            release_slab_row_tx(tx, old_raw.as_deref())?;
             tx.delete_owned(r_key)?;
         }
         0
     };
+
+    transition.old.schedule_releases(tx);
 
     let projections = SecondaryProjections::for_schema(schema);
     if projections.lsi {

@@ -231,6 +231,7 @@ where
         let req_id_for_record = input.request_id.clone();
         let req_payload_for_record = input.payload.clone();
         self.publish_invocation_event(InvocationEventInput {
+            started_ms,
             event_type: TraceEventType::FunctionInvocationStarted,
             namespace: ns,
             function_name: &target.name,
@@ -270,6 +271,7 @@ where
             Err(err) => {
                 let duration_ms = started_at.elapsed().as_millis() as u64;
                 self.publish_invocation_event(InvocationEventInput {
+                    started_ms,
                     event_type: TraceEventType::FunctionInvocationFailed,
                     namespace: ns,
                     function_name: &target.name,
@@ -322,6 +324,7 @@ where
         };
         let duration_ms = started_at.elapsed().as_millis() as u64;
         self.publish_invocation_event(InvocationEventInput {
+            started_ms,
             event_type: trace_type,
             namespace: ns,
             function_name: &target.name,

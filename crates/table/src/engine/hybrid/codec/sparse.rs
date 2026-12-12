@@ -1,15 +1,13 @@
 //! Binary codecs and BM25 adapter for sparse inverted indexes and `SlabPort` cold manifests.
 
+use crate::engine::codec::cold_manifest::ManifestReader;
 use contracts::{
     slab::{ExtentPtr, PTR_DELTA_BYTES, PTR_INLINE_BYTES},
     table::TableId,
 };
 use model::{
     Error, Result,
-    binary::{
-        BinaryReader, BinaryWriter, ByteCursor, Endian, Magic, seal_blake3_frame_with,
-        verify_blake3_frame,
-    },
+    binary::{BinaryWriter, ByteCursor, Endian, Magic, seal_blake3_frame_with},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -180,30 +178,27 @@ impl ColdSparseManifest {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let body = verify_blake3_frame(bytes, COLD_SPARSE_MAGIC, 2 + 8 + 4)?;
-        let mut r = BinaryReader::new(body, "ColdSparseManifest");
-        let version = r.read_u16_le()?;
-        if version != COLD_SPARSE_VERSION {
-            return Err(Error::Corruption(
-                format!("corrupt ColdSparseManifest: unsupported version {version}").into(),
-            ));
-        }
-        let manifest_epoch = r.read_u64_le()?;
-        let bucket_count = r.read_len_u32(MAX_COLD_BUCKETS, "buckets", Endian::Little)?;
         let mut buckets = BTreeMap::new();
-        for _ in 0..bucket_count {
-            let bucket_id = r.read_u32_le()?;
-            let extent = ExtentPtr::decode(r.read_bytes_u8(PTR_DELTA_BYTES, "bucket_ptr")?)?;
-            if buckets.insert(bucket_id, extent).is_some() {
-                return Err(Error::Corruption(
-                    "corrupt ColdSparseManifest: duplicate bucket_id".into(),
-                ));
-            }
-        }
-        r.finish()?;
+        let manifest_epoch = Self::visit(ManifestReader::inline(bytes), |id, ptr| {
+            buckets.insert(id, ptr);
+            Ok(())
+        })?;
         Ok(Self {
             manifest_epoch,
             buckets,
         })
+    }
+
+    pub(crate) fn visit(
+        mut r: ManifestReader<'_>,
+        mut emit: impl FnMut(u32, ExtentPtr) -> Result<()>,
+    ) -> Result<u64> {
+        let epoch = r.header(COLD_SPARSE_MAGIC, COLD_SPARSE_VERSION)?;
+        let mut previous = None;
+        for _ in 0..r.count(MAX_COLD_BUCKETS, "buckets")? {
+            emit(r.next_id(&mut previous)?, r.pointer()?)?;
+        }
+        r.finish()?;
+        Ok(epoch)
     }
 }

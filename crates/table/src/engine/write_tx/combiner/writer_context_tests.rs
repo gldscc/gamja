@@ -229,3 +229,104 @@ fn incompatible_slab_is_a_same_table_ordering_barrier() -> Result<()> {
     }
     Ok(())
 }
+
+fn spilled_row(version: u8) -> Item {
+    Item::from([
+        ("pk".into(), AttributeValue::S("row".into())),
+        ("payload".into(), AttributeValue::B(vec![version; 8192])),
+    ])
+}
+
+#[test]
+fn continuous_refill_hands_off_after_each_commit_and_reclaims_slabs() -> Result<()> {
+    use crate::test_support::slab_live_extent_count;
+    use std::sync::mpsc::channel;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const TURNS: u8 = 32;
+    let mut cluster = K4TableCluster::new("combiner-refill")?;
+    let engine = &cluster.primary_engines[0];
+    engine.create_table(&simple_schema(TARGET, "refill", "pk", false))?;
+    put(engine, TARGET, spilled_row(0))?;
+    let shard = &engine.write_coordinator.shards[write_lock_shard_index(TARGET)];
+
+    // Pause each real PutItem inside its transaction, before staging the row.
+    // Refill before releasing it, keeping the next transaction blocked until
+    // the previous leader has returned and reclaimed its superseded extent.
+    std::thread::scope(|scope| -> Result<()> {
+        let (entered, starts) = channel();
+        let (finished, returns) = channel();
+        let mut previous: Option<std::sync::mpsc::Sender<()>> = None;
+        for version in 1..=TURNS {
+            let (resume, pause) = channel();
+            let pause = Mutex::new(pause);
+            let entered = entered.clone();
+            let finished = finished.clone();
+            let view = engine.clone().with_clock(Arc::new(move || {
+                entered.send(version).unwrap();
+                pause.lock().recv_timeout(TIMEOUT).unwrap();
+                model::time::now_ms()
+            }));
+            scope.spawn(move || {
+                let result = put(&view, TARGET, spilled_row(version));
+                finished.send((version, result)).unwrap();
+            });
+            if let Some(release) = previous.take() {
+                let start = Instant::now();
+                while engine.write_coordinator.shard_queued_len(TARGET) == 0 {
+                    assert!(start.elapsed() < TIMEOUT, "refill did not queue");
+                    std::thread::yield_now();
+                }
+                let exclusive = (version == TURNS / 2).then(|| {
+                    let (acquired, ready) = channel();
+                    scope.spawn(move || {
+                        let _guard = engine.lock_write_shard(TARGET);
+                        acquired.send(()).unwrap();
+                    });
+                    while shard.state.lock().exclusive_waiters == 0 {
+                        assert!(start.elapsed() < TIMEOUT, "exclusive waiter did not queue");
+                        std::thread::yield_now();
+                    }
+                    ready
+                });
+                release.send(()).unwrap();
+                if let Some(ready) = exclusive {
+                    ready
+                        .recv_timeout(TIMEOUT)
+                        .expect("exclusive waiter starved");
+                }
+                let (done, result) = returns.recv_timeout(TIMEOUT).expect("leader kept draining");
+                result?;
+                assert_eq!(done, version - 1);
+            }
+            assert_eq!(starts.recv_timeout(TIMEOUT).unwrap(), version);
+            assert_eq!(slab_live_extent_count(&cluster.slab), 1);
+            previous = Some(resume);
+        }
+        previous.unwrap().send(()).unwrap();
+        let (done, result) = returns.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(done, TURNS);
+        result
+    })?;
+
+    cluster.restart();
+    let bridge = ReplicatedTableKvBridge::primary(
+        cluster.follower_stores[0].clone(),
+        cluster.primary_stores[0].clone(),
+    );
+    let promoted = TableEngine::with_bridge(
+        cluster.follower_stores[0].clone(),
+        bridge,
+        cluster.slab.clone(),
+    );
+    assert_eq!(
+        get(&promoted, TARGET, tkey("row", None), true)?,
+        Some(spilled_row(TURNS))
+    );
+    del(&promoted, TARGET, tkey("row", None))?;
+    promoted.delete_table(TARGET)?;
+    for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+        assert_zero_residual_storage(stores, &[TARGET], &cluster.slab)?;
+    }
+    Ok(())
+}

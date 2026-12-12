@@ -90,8 +90,7 @@ impl TableEngine {
                 Ok(new_schema)
             })?;
             let commit_gen = self.store.generation()?;
-            self.schema_catalog
-                .record_name_binding_swapped(name.as_str(), &new_schema, commit_gen);
+            self.schema_catalog.record_upserted(&new_schema, commit_gen);
             (new_schema, commit_gen, pending)
         };
         pending.flush();
@@ -140,8 +139,7 @@ impl TableEngine {
                 Ok(schema)
             })?;
             let commit_gen = self.store.generation()?;
-            self.schema_catalog
-                .record_name_binding_swapped(name.as_str(), &schema, commit_gen);
+            self.schema_catalog.record_upserted(&schema, commit_gen);
             (schema, commit_gen, pending)
         };
         pending.flush();
@@ -172,10 +170,6 @@ impl TableEngine {
                     }
                 })?;
             let commit_gen = self.store.generation()?;
-            if removed {
-                self.schema_catalog
-                    .evict_name_if(name.as_str(), expected_id);
-            }
             (removed, commit_gen, pending)
         };
         pending.flush();

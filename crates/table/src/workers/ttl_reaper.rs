@@ -4,14 +4,16 @@ use crate::{
         cdc_gate::CdcEmission,
         codec::{mark_row_expired, row_is_expired},
         hybrid::proj::{has_sparse_cleanup_tx, prune_expired_sparse_postings_tx},
-        projection::{ItemTransition, apply_item_transition, load_row_tx_with_limit},
+        projection::{ItemTransition, RowPreimage, apply_item_transition, load_row_preimage_tx},
         store_io::scan_snapshot_range,
         tx_2pc::enforce_no_active_2pc_lock,
         write_tx::TableWriteTx,
     },
     keys,
 };
-use contracts::table::{Item, TableConflict, TableId, TableKey, TableSchema};
+#[cfg(test)]
+use contracts::table::Item;
+use contracts::table::{TableConflict, TableId, TableKey, TableSchema};
 use model::Result;
 use volume::AppendedPageBudgetExceeded;
 
@@ -188,8 +190,7 @@ impl<'a> TtlReaper<'a> {
         key: &TableKey,
         now_ms: u64,
     ) -> Result<bool> {
-        let Some((old_item, old_bytes)) = load_expired_row_tx(tx, schema, ttl_k, key, now_ms)?
-        else {
+        let Some(old) = load_expired_row_tx(tx, schema, ttl_k, key, now_ms)? else {
             return Ok(false);
         };
         apply_item_transition(
@@ -198,8 +199,7 @@ impl<'a> TtlReaper<'a> {
                 schema,
                 partition_id: self.engine.default_partition_id,
                 key,
-                old_item: Some(&old_item),
-                old_logical_bytes: old_bytes,
+                old: &old,
                 new_item: None,
                 preencoded_raw: None,
                 timestamp_ms: now_ms,
@@ -216,7 +216,7 @@ fn load_expired_row_tx(
     ttl_key: &[u8],
     key: &TableKey,
     now_ms: u64,
-) -> Result<Option<(Item, usize)>> {
+) -> Result<Option<RowPreimage>> {
     if tx.get(ttl_key)?.is_none() {
         return Ok(None);
     }
@@ -226,11 +226,12 @@ fn load_expired_row_tx(
         Err(err) if TableConflict::of(&err) == Some(TableConflict::ItemLocked) => return Ok(None),
         Err(err) => return Err(err),
     }
-    let row = load_row_tx_with_limit(tx, schema.id, key, schema.max_item_bytes())?;
-    if row.is_none() {
+    let row = load_row_preimage_tx(tx, &row_key, schema.max_item_bytes())?;
+    if row.item.is_none() {
         tx.delete(ttl_key)?;
+        return Ok(None);
     }
-    Ok(row)
+    Ok(Some(row))
 }
 
 #[cfg(test)]

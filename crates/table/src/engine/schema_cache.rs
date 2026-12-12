@@ -18,7 +18,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-// Bound each index independently. Evicted entries reload from the caller's snapshot.
+// Evicted entries reload from the caller's snapshot.
 const CATALOG_CAPACITY: usize = 4096;
 
 #[cfg_attr(not(test), derive(Clone))]
@@ -28,12 +28,11 @@ struct CachedTableSchema {
     ddl_epoch: u64,
 }
 
-/// Cohesive schema catalog subsystem: bounded schema/name caches, DDL serialization lock,
+/// Cohesive schema catalog subsystem: bounded schema cache, DDL serialization lock,
 /// and epoch/generation validation state.
 #[derive(Clone)]
 pub(super) struct SchemaCatalog {
     schemas: Arc<ShardedCache<TableId, CachedTableSchema>>,
-    names: Arc<ShardedCache<String, TableId>>,
     ddl_lock: Arc<Mutex<()>>,
     ddl_epoch: Arc<CachePadded<AtomicU64>>,
     ddl_gen: Arc<CachePadded<AtomicU64>>,
@@ -50,7 +49,6 @@ impl SchemaCatalog {
     pub(super) fn new() -> Self {
         Self {
             schemas: Arc::new(ShardedCache::new(CATALOG_CAPACITY)),
-            names: Arc::new(ShardedCache::new(CATALOG_CAPACITY)),
             ddl_lock: Arc::new(Mutex::new(())),
             ddl_epoch: Arc::new(CachePadded::new(AtomicU64::new(0))),
             ddl_gen: Arc::new(CachePadded::new(AtomicU64::new(0))),
@@ -90,52 +88,9 @@ impl SchemaCatalog {
                 ddl_epoch,
             },
         );
-        self.names.insert(schema.name.clone(), schema.id);
         // Advance `known_gen` last so concurrent callers observing `commit_gen` via
         // Acquire-load of `known_gen` are guaranteed to observe the bumped `ddl_epoch`
         // and updated `schemas` map.
-        self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
-    }
-
-    pub(super) fn record_hidden_created(&self, schema: &TableSchema, commit_gen: u64) {
-        let arc = Arc::new(schema.clone());
-        self.ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
-        let ddl_epoch = self
-            .ddl_epoch
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        self.schemas.insert(
-            schema.id,
-            CachedTableSchema {
-                schema: arc,
-                verified_snap_gen: commit_gen,
-                ddl_epoch,
-            },
-        );
-        self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
-    }
-
-    pub(super) fn record_name_binding_swapped(
-        &self,
-        name: &str,
-        new_schema: &TableSchema,
-        commit_gen: u64,
-    ) {
-        let arc = Arc::new(new_schema.clone());
-        self.ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
-        let ddl_epoch = self
-            .ddl_epoch
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        self.schemas.insert(
-            new_schema.id,
-            CachedTableSchema {
-                schema: arc,
-                verified_snap_gen: commit_gen,
-                ddl_epoch,
-            },
-        );
-        self.names.insert(name.to_owned(), new_schema.id);
         self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
     }
 
@@ -146,14 +101,13 @@ impl SchemaCatalog {
         self.schemas.remove(&table_id);
     }
 
-    pub(super) fn finish_delete(&self, table_id: TableId, table_name: &str, commit_gen: u64) {
+    pub(super) fn finish_delete(&self, table_id: TableId, commit_gen: u64) {
         // Advance `ddl_gen` and `ddl_epoch` and evict cached entries before advancing
         // `known_gen` so no caller observing `known_gen >= commit_gen` can hit a stale
         // pre-delete entry inserted during the commit window.
         self.ddl_gen.fetch_max(commit_gen, Ordering::AcqRel);
         self.ddl_epoch.fetch_add(1, Ordering::AcqRel);
         self.schemas.remove(&table_id);
-        self.evict_name_if(table_name, table_id);
         self.known_gen.fetch_max(commit_gen, Ordering::AcqRel);
     }
 
@@ -198,24 +152,18 @@ impl SchemaCatalog {
     ) {
         // Only evict when the snapshot is at least as new as the cached entry;
         // historical `as_of` snapshots before `create_table` must not evict live schemas.
-        if let Some(entry) = cached
-            && snap_gen >= entry.verified_snap_gen
-            && self
-                .schemas
-                .try_update_entry(table_id, |slot| {
-                    if slot
-                        .as_ref()
-                        .is_some_and(|cur| cur.verified_snap_gen <= snap_gen)
-                    {
-                        *slot = None;
-                        Ok(())
-                    } else {
-                        Err(())
-                    }
-                })
-                .is_ok()
-        {
-            self.evict_name_if(&entry.schema.name, table_id);
+        if cached.is_some_and(|entry| snap_gen >= entry.verified_snap_gen) {
+            let _ = self.schemas.try_update_entry(table_id, |slot| {
+                if slot
+                    .as_ref()
+                    .is_some_and(|entry| snap_gen >= entry.verified_snap_gen)
+                {
+                    *slot = None;
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            });
         }
     }
 
@@ -251,22 +199,7 @@ impl SchemaCatalog {
         });
     }
 
-    pub(super) fn cache_name_binding(
-        &self,
-        name: &str,
-        table_id: TableId,
-        snap_gen: u64,
-        ddl_epoch: u64,
-    ) {
-        let _ = self.names.try_update_entry(name.to_owned(), |slot| {
-            if !self.is_live_epoch(snap_gen, ddl_epoch) || *slot == Some(table_id) {
-                return Err(());
-            }
-            *slot = Some(table_id);
-            Ok(())
-        });
-    }
-
+    #[cfg(test)]
     pub(super) fn current_ddl_epoch(&self) -> u64 {
         self.ddl_epoch.load(Ordering::Acquire)
     }
@@ -329,20 +262,6 @@ impl SchemaCatalog {
         Ok(schema)
     }
 
-    pub(super) fn cached_id_by_name(&self, name: &str) -> Option<TableId> {
-        self.names.get(name)
-    }
-
-    pub(super) fn evict_name_if(&self, name: &str, expected_id: TableId) {
-        let _ = self.names.try_update_entry(name.to_owned(), |slot| {
-            if *slot != Some(expected_id) {
-                return Err(());
-            }
-            *slot = None;
-            Ok(())
-        });
-    }
-
     #[cfg(test)]
     pub(super) fn snap_lookups(&self) -> u64 {
         self.snap_lookups.load(Ordering::Acquire)
@@ -377,6 +296,15 @@ pub(super) fn global_table_name_key(name: &str) -> Result<Vec<u8>> {
     suffix.extend_from_slice(b"table_names/");
     suffix.extend_from_slice(name.as_bytes());
     keys::global_meta_key(&suffix)
+}
+
+fn decode_name_binding(raw: &[u8]) -> Result<TableId> {
+    if raw.len() != 8 {
+        return Err(Error::corruption("invalid table_name id pointer"));
+    }
+    let id = TableId(model::binary::read_u64_be(raw)?);
+    id.validate()?;
+    Ok(id)
 }
 
 pub(super) fn global_table_generation_key(table_id: TableId) -> Result<Vec<u8>> {
@@ -485,28 +413,22 @@ impl TableEngine {
 
     /// Looks up a table schema by validated `TableName` on `main`.
     pub fn get_table_schema_by_name(&self, name: &TableName) -> Result<Arc<TableSchema>> {
-        if let Some(id) = self.schema_catalog.cached_id_by_name(name.as_str()) {
-            match self.get_table_schema(id) {
-                Ok(schema) if schema.name == name.as_str() => return Ok(schema),
-                Ok(_) | Err(Error::NotFound) => {
-                    self.schema_catalog.evict_name_if(name.as_str(), id);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        let ddl_epoch = self.schema_catalog.current_ddl_epoch();
-        let snap = self.store.snapshot()?;
-        let raw_id = snap
-            .get(&global_table_name_key(name.as_str())?)?
+        self.resolve_name(&self.store.snapshot()?, name)
+    }
+
+    // Hidden generations share the same schema name. Only the directory pointer
+    // in this snapshot identifies the active generation, including peer swaps.
+    fn resolve_name(&self, snap: &volume::Snapshot, name: &TableName) -> Result<Arc<TableSchema>> {
+        let id = snap
+            .get_with(&global_table_name_key(name.as_str())?, decode_name_binding)?
             .ok_or(Error::NotFound)?;
-        if raw_id.len() != 8 {
-            return Err(Error::corruption("invalid table_name id pointer"));
+        let schema = self.point_read_schema(snap, id)?;
+        if schema.id != id || schema.name != name.as_str() {
+            return Err(Error::corruption(
+                "table name binding disagrees with schema",
+            ));
         }
-        let id = TableId(model::binary::read_u64_be(raw_id.as_ref())?);
-        let schema = self.get_table_schema_from_snap(&snap, id)?;
-        self.schema_catalog
-            .cache_name_binding(name.as_str(), id, snap.generation(), ddl_epoch);
-        Ok(schema)
+        Ok(Arc::new(schema))
     }
 
     /// Looks up a table schema by validated `TableName` respecting a branch / `as_of` selector.
@@ -526,10 +448,7 @@ impl TableEngine {
         let raw_id = view
             .get_key(&snap, &global_table_name_key(name.as_str())?)?
             .ok_or(Error::NotFound)?;
-        if raw_id.len() != 8 {
-            return Err(Error::corruption("invalid table_name id pointer"));
-        }
-        let id = TableId(model::binary::read_u64_be(raw_id.as_ref())?);
+        let id = decode_name_binding(&raw_id)?;
         let raw_schema = view
             .get_key(&snap, &keys::meta_key(id, b"schema")?)?
             .ok_or(Error::NotFound)?;
@@ -544,10 +463,7 @@ impl TableEngine {
         let prefix = keys::global_meta_key(b"table_names/")?;
         let mut out = Vec::new();
         store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
-            if v.len() != 8 {
-                return Err(Error::corruption("invalid table_name id pointer"));
-            }
-            let id = TableId(model::binary::read_u64_be(v)?);
+            let id = decode_name_binding(v)?;
             if let Some(schema) = snap.get_with(&global_table_id_key(id)?, decode_table_schema)? {
                 out.push(schema);
             }
@@ -641,20 +557,139 @@ mod tests {
     }
 
     #[test]
-    fn historical_name_refills_and_late_evictions_preserve_rebound_names() {
-        let catalog = SchemaCatalog::new();
-        let old = catalog.current_ddl_epoch();
-        let schema = simple_schema(TableId(2), "orders", "pk", false);
-        catalog.record_name_binding_swapped("orders", &schema, 2);
-        let epoch = catalog.current_ddl_epoch();
-        catalog.cache_name_binding("orders", TableId(1), 3, old);
-        catalog.cache_name_binding("orders", TableId(1), 1, epoch);
-        catalog.evict_name_if("orders", TableId(1));
-        assert_eq!(catalog.cached_id_by_name("orders"), Some(schema.id));
-        catalog.evict_name_if("orders", schema.id);
-        assert_eq!(catalog.cached_id_by_name("orders"), None);
-        catalog.cache_name_binding("orders", schema.id, 2, epoch);
-        assert_eq!(catalog.cached_id_by_name("orders"), Some(schema.id));
+    fn name_binding_requires_exactly_one_table_id() -> Result<()> {
+        assert!(decode_name_binding(&[1; 7]).is_err());
+        assert!(decode_name_binding(&[1; 9]).is_err());
+        assert_eq!(decode_name_binding(&42u64.to_be_bytes())?, TableId(42));
+        Ok(())
+    }
+
+    fn assert_binding(engine: &TableEngine, name: &TableName, id: TableId) -> Result<()> {
+        let schema = engine.get_table_schema_by_name(name)?;
+        assert_eq!(schema.id, id);
+        assert_eq!(engine.list_tables()?, vec![schema.as_ref().clone()]);
+        Ok(())
+    }
+
+    #[test]
+    fn durable_binding_survives_hidden_revisions_and_peer_swaps() -> Result<()> {
+        use crate::test_support::{K4TableCluster, assert_zero_residual_storage};
+        use contracts::table::{StreamSpecification, StreamViewType, TableSchemaUpdate};
+
+        let mut cluster = K4TableCluster::new("binding_authority")?;
+        let name = TableName::parse("orders")?;
+        for round in 0..2 {
+            let old = TableId(200 + round * 3);
+            let next = TableId(old.get() + 1);
+            let fresh = TableId(old.get() + 2);
+            for (writer, peer) in cluster
+                .primary_engines
+                .iter()
+                .zip(&cluster.follower_engines)
+            {
+                writer.create_table(&simple_schema(old, name.as_str(), "pk", false))?;
+                // Each approved mutation must already be visible on the follower.
+                assert_binding(peer, &name, old)?;
+                writer.create_hidden_generation_table(
+                    &simple_schema(next, name.as_str(), "pk", false),
+                    &TableGeneration {
+                        n: next.get(),
+                        provider_fingerprint: "orders".into(),
+                        activated_at_ms: None,
+                    },
+                )?;
+                assert_eq!(peer.get_table_schema(next)?.schema_version, 0);
+                assert_binding(writer, &name, old)?;
+                writer.update_table_schema(
+                    next,
+                    0,
+                    &TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+                        enabled: true,
+                        view_type: Some(StreamViewType::OldImage),
+                        label_ms: 1_700_000_001_000,
+                    }),
+                )?;
+                assert_binding(writer, &name, old)?;
+                assert_binding(peer, &name, old)?;
+                assert_eq!(
+                    peer.get_table_generation(next)?.unwrap().activated_at_ms,
+                    None
+                );
+                writer.swap_table_name_binding(&name, old, next, &|| 1_500)?;
+                assert_binding(peer, &name, next)?;
+                assert_eq!(peer.get_table_schema_by_name(&name)?.schema_version, 1);
+                assert_binding(writer, &name, next)?;
+            }
+            if round == 0 {
+                std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+            }
+            cluster.restart();
+            for engine in cluster
+                .primary_engines
+                .iter()
+                .chain(&cluster.follower_engines)
+            {
+                assert_binding(engine, &name, next)?;
+                assert_eq!(
+                    engine.get_table_generation(next)?.unwrap().activated_at_ms,
+                    Some(1_500)
+                );
+            }
+            for writer in &cluster.primary_engines {
+                assert!(!writer.unbind_table_name_if(&name, old)?);
+                assert_binding(writer, &name, next)?;
+                // Resume a cold lookup on its captured snapshot after unbinding.
+                let prior = writer.store.snapshot()?;
+                assert!(writer.unbind_table_name_if(&name, next)?);
+                assert_eq!(writer.resolve_name(&prior, &name)?.id, next);
+                assert!(matches!(
+                    writer.get_table_schema_by_name(&name),
+                    Err(Error::NotFound)
+                ));
+                assert!(writer.list_tables()?.is_empty());
+                assert!(matches!(
+                    writer.bind_table_name_for_generation(&name, next, &|| 2_000),
+                    Err(Error::Conflict(_))
+                ));
+                assert!(matches!(
+                    writer.get_table_schema_by_name(&name),
+                    Err(Error::NotFound)
+                ));
+                writer.create_hidden_generation_table(
+                    &simple_schema(fresh, name.as_str(), "pk", false),
+                    &TableGeneration {
+                        n: fresh.get(),
+                        provider_fingerprint: "orders".into(),
+                        activated_at_ms: None,
+                    },
+                )?;
+                writer.bind_table_name_for_generation(&name, fresh, &|| 2_500)?;
+                assert_eq!(writer.resolve_name(&prior, &name)?.id, next);
+                drop(prior);
+                writer.delete_hidden_generation_table(old)?;
+                writer.delete_hidden_generation_table(next)?;
+                assert_binding(writer, &name, fresh)?;
+                writer.delete_table(fresh)?;
+            }
+            cluster.restart();
+            for engine in cluster
+                .primary_engines
+                .iter()
+                .chain(&cluster.follower_engines)
+            {
+                assert!(matches!(
+                    engine.get_table_schema_by_name(&name),
+                    Err(Error::NotFound)
+                ));
+                assert!(engine.list_all_tables_including_hidden()?.is_empty());
+                assert_eq!(engine.get_table_generation(next)?, None);
+                assert_eq!(engine.get_table_generation(fresh)?, None);
+            }
+            for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+                assert_zero_residual_storage(stores, &[old, next, fresh], &cluster.slab)?;
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -676,13 +711,11 @@ mod tests {
             &catalog.lookup_cached(4, id).2.unwrap(),
             &winner
         ));
-        assert_eq!(catalog.cached_id_by_name("orders"), Some(id));
         let (_, cached, hit) = catalog.lookup_cached(5, id);
         assert!(hit.is_none());
         catalog.evict_on_not_found(id, 5, cached);
         catalog.populate_live_epoch(id, 1, epoch, &old);
         assert!(catalog.lookup_cached(1, id).2.is_none());
-        assert_eq!(catalog.cached_id_by_name("orders"), None);
     }
 
     fn item_pk(pk_attr: &str, pk_val: &str, val: &str) -> contracts::table::Item {

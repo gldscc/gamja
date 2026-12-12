@@ -6,7 +6,7 @@
 
 use crate::tables::VaultStore;
 use contracts::{
-    audit::{AuditHashBuilder, GENESIS_HASH, HashChain},
+    audit::{AuditHashBuilder, HashChain},
     table::AttributeValue,
 };
 use model::{
@@ -41,14 +41,14 @@ pub struct AuditInput<'a> {
     pub outcome: &'a str,
 }
 
-/// Upper bound on conditional appends lost to concurrent replicas within one [`AuditLog::record`].
-/// Each lost race re-reads the durable log tail, so a stale in-memory head never repeats.
+/// Upper bound on conditional appends lost to concurrent writers within one [`AuditLog::record`].
+/// After a race, use a newer local commit or reload the durable tail.
 const MAX_APPEND_RACES: usize = 8;
 
 /// Fail-closed `BLAKE3` hash-chained audit writer and verifier.
 ///
 /// Each writer discovers the durable log tail on its first append. A conditional insert
-/// fences competing writers at the next sequence. A conflict invalidates the cached head.
+/// fences competing writers at the next sequence. The cache is only a hint.
 pub struct AuditLog {
     store: VaultStore,
     head: Mutex<Option<HashChain>>,
@@ -63,13 +63,13 @@ impl AuditLog {
     }
 
     /// Commit a `BLAKE3`-linked audit record into `_gamja.vault.kms_audit`.
-    ///
     pub fn record(&self, input: AuditInput<'_>) -> Result<AuditEvent> {
-        let mut head = self.head.lock();
         for _ in 0..MAX_APPEND_RACES {
-            let chain = match *head {
+            // Drop the guard before any table call, including a cold tail read.
+            let cached = *self.head.lock();
+            let chain = match cached {
                 Some(chain) => chain,
-                None => *head.insert(self.load_tail()?),
+                None => self.load_tail()?,
             };
             let (next_seq, prev_hash) = chain.checked_next()?;
             let ts_ms = now_ms();
@@ -85,27 +85,30 @@ impl AuditLog {
                 prev_hash_hex: hex_encode(&prev_hash),
                 entry_hash_hex: hex_encode(&entry_hash),
             };
-            let sk = format!("{next_seq:020}");
+            let sk = sequence_key(next_seq);
             let tbl = self.store.ids.vault_kms_audit;
             let appended = self
                 .store
                 .put_json_if_absent(tbl, PK_AUDIT_LOG, &sk, &event, |item| {
                     item.insert("seq".to_owned(), AttributeValue::N(next_seq.to_string()));
                 });
+            // Another writer may have committed a later entry while this put was
+            // in flight. Neither a late success nor a stale failure may replace it.
+            let mut head = self.head.lock();
+            if head.is_none_or(|current| current.seq() <= chain.seq()) {
+                *head = appended
+                    .as_ref()
+                    .ok()
+                    .map(|_| HashChain::from_head(next_seq, entry_hash));
+            }
             match appended {
-                Ok(()) => {
-                    *head = Some(HashChain::from_head(next_seq, entry_hash));
-                    return Ok(event);
-                }
-                Err(Error::Conflict(_)) => *head = None,
-                Err(error) => {
-                    *head = None;
-                    return Err(error);
-                }
+                Ok(()) => return Ok(event),
+                Err(Error::Conflict(_)) => continue,
+                Err(error) => return Err(error),
             }
         }
         Err(Error::ResourceExhausted(
-            "audit chain append lost to concurrent replicas".into(),
+            "audit chain append lost to concurrent writers".into(),
         ))
     }
 
@@ -124,33 +127,45 @@ impl AuditLog {
     }
 
     pub fn list(&self, after_seq: u64, limit: usize) -> Result<Vec<AuditEvent>> {
-        let items = self.store.query_pk(
-            self.store.ids.vault_kms_audit,
-            PK_AUDIT_LOG,
-            None,
-            true,
-            limit.saturating_add(after_seq as usize).min(1024),
-        )?;
         let mut out = Vec::new();
-        for item in items {
-            let ev: AuditEvent = crate::tables::decode_payload(&item)?;
-            if ev.seq > after_seq {
-                out.push(ev);
-                if out.len() >= limit {
-                    break;
-                }
-            }
+        if limit == 0 || after_seq == u64::MAX {
+            return Ok(out);
         }
+        self.visit(Some(after_seq), Some(limit), |ev| {
+            out.push(ev);
+            Ok(())
+        })?;
         Ok(out)
     }
 
-    /// Re-compute and verify the contiguous `BLAKE3` hash chain from sequence 1.
+    fn visit(
+        &self,
+        after: Option<u64>,
+        limit: Option<usize>,
+        mut visit: impl FnMut(AuditEvent) -> Result<()>,
+    ) -> Result<()> {
+        let after_key = after.map(sequence_key);
+        self.store.visit_pk_after(
+            self.store.ids.vault_kms_audit,
+            PK_AUDIT_LOG,
+            after_key.as_deref(),
+            limit,
+            |item| {
+                let event: AuditEvent = crate::tables::decode_payload(item)?;
+                let key = sequence_key(event.seq);
+                if !matches!(item.get("sk"), Some(AttributeValue::S(sk)) if sk == &key) {
+                    return Err(Error::corruption("audit log sort key mismatch"));
+                }
+                visit(event)
+            },
+        )
+    }
+
+    /// Re-compute and verify the contiguous BLAKE3 hash chain from sequence 1.
     pub fn verify_chain(&self) -> Result<u64> {
-        let events = self.list(0, 1024)?;
-        let mut expected_prev = GENESIS_HASH;
-        let mut expected_seq = 0u64;
-        for ev in &events {
-            expected_seq = expected_seq.saturating_add(1);
+        let mut chain = HashChain::new();
+        self.visit(None, None, |ev| {
+            let (expected_seq, expected_prev) = chain.checked_next()?;
             if ev.seq != expected_seq {
                 return Err(Error::corruption("audit log sequence gap detected"));
             }
@@ -172,10 +187,15 @@ impl AuditLog {
             if ev.entry_hash_hex != hex_encode(&recomputed) {
                 return Err(Error::corruption("audit log entry_hash mismatch"));
             }
-            expected_prev = recomputed;
-        }
-        Ok(expected_seq)
+            chain.commit(ev.seq, recomputed);
+            Ok(())
+        })?;
+        Ok(chain.seq())
     }
+}
+
+fn sequence_key(seq: u64) -> String {
+    format!("{seq:020}")
 }
 
 pub(crate) fn compute_entry_hash(

@@ -558,7 +558,16 @@ impl Fixture {
         path: &str,
         payload: Option<Value>,
     ) -> HttpResponse {
-        let mut request = self.prepare(method, path, payload);
+        let request = self.prepare(method, path, payload);
+        self.send_with_key(key, path, request).await
+    }
+
+    pub async fn send_with_key(
+        &self,
+        key: &StaticKeyCreated,
+        path: &str,
+        mut request: HttpRequest,
+    ) -> HttpResponse {
         let (p, query) = path.split_once('?').unwrap_or((path, ""));
         let date = model::time::format_amz_date(model::time::now_secs());
         let hash = sha256_hex(&request.body);

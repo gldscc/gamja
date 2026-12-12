@@ -26,6 +26,8 @@ pub enum RoutePlaneKind {
 /// `request_body_limit`, and `classify_route_plane`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RouteMatch {
+    ListInvocations,
+    GetInvocation,
     ListDeadLetters,
     RedriveDeadLetters,
     CreateFunction,
@@ -66,7 +68,9 @@ impl RouteMatch {
     pub(super) const fn plane_kind(&self) -> RoutePlaneKind {
         match self {
             Self::Invoke(_) => RoutePlaneKind::Invoke,
-            Self::ListDeadLetters
+            Self::ListInvocations
+            | Self::GetInvocation
+            | Self::ListDeadLetters
             | Self::ListFunctions
             | Self::GetFunction(_)
             | Self::GetFunctionConfiguration(_)
@@ -123,6 +127,8 @@ pub(super) fn match_route(
             ));
         }
         return match op {
+            "ListInvocations" => Ok(RouteMatch::ListInvocations),
+            "GetInvocation" => Ok(RouteMatch::GetInvocation),
             "ListDeadLetters" => Ok(RouteMatch::ListDeadLetters),
             "RedriveDeadLetters" => Ok(RouteMatch::RedriveDeadLetters),
             _ => Err(FunctionError::ResourceNotFound(format!(

@@ -7,6 +7,9 @@ mod legacy_guard;
 #[path = "store_integration/sharded.rs"]
 mod sharded;
 
+use function::history::{
+    GetInvocationRequest, InvocationSummary, ListInvocationsRequest, ListInvocationsResponse,
+};
 use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
@@ -956,36 +959,52 @@ async fn invocation_records_persist_and_expire_by_ttl() {
         source: InvocationSource::Sync,
         error_type: None,
         payload_digest: digest.clone(),
-        ttl: 10_000,
+        ttl: model::time::now_secs() + 3600,
     };
     store.put_invocation_record(expired.clone()).await.unwrap();
     store.put_invocation_record(live.clone()).await.unwrap();
 
     let all = store
-        .list_invocation_records(NS, "ttl-fn", 10)
+        .list_invocations(NS, "ttl-fn".into())
         .await
-        .unwrap();
-    assert_eq!(all.len(), 2);
-    assert_eq!(all[0], expired);
-    assert_eq!(all[1], live);
+        .unwrap()
+        .invocations;
+    assert_eq!(all, vec![InvocationSummary::from(live.clone())]);
+    assert!(matches!(
+        store
+            .get_invocation(
+                NS,
+                GetInvocationRequest {
+                    function: "ttl-fn".into(),
+                    started_ms: expired.started_ms,
+                    request_id: expired.request_id
+                }
+            )
+            .await,
+        Err(FunctionError::ResourceNotFound(_))
+    ));
 
     // Reaping at now_secs=5_000 removes only the expired record (ttl=1_000).
     let reaper = TtlReaper::new(sharded.engine(table_id));
     let reaped_first = reaper.reap_expired_once(table_id, 5_000, 100).unwrap();
     assert_eq!(reaped_first, 1);
     let remaining = store
-        .list_invocation_records(NS, "ttl-fn", 10)
+        .list_invocations(NS, "ttl-fn".into())
         .await
-        .unwrap();
-    assert_eq!(remaining, vec![live]);
+        .unwrap()
+        .invocations;
+    assert_eq!(remaining, vec![InvocationSummary::from(live.clone())]);
 
-    // Reaping at now_secs=20_000 removes the remaining record (ttl=10_000).
-    let reaped_second = reaper.reap_expired_once(table_id, 20_000, 100).unwrap();
+    // Reaping at the live record deadline removes the remaining record.
+    let reaped_second = reaper
+        .reap_expired_once(table_id, live.ttl + 1, 100)
+        .unwrap();
     assert_eq!(reaped_second, 1);
     let after = store
-        .list_invocation_records(NS, "ttl-fn", 10)
+        .list_invocations(NS, "ttl-fn".into())
         .await
-        .unwrap();
+        .unwrap()
+        .invocations;
     assert!(after.is_empty());
 }
 
@@ -1351,9 +1370,10 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
 
     // Recreated generation 2 sees zero stale invocation records from generation 1.
     let gen2_before = store
-        .list_invocation_records(NS, "recreated-fn", 50)
+        .list_invocations(NS, "recreated-fn".into())
         .await
-        .unwrap();
+        .unwrap()
+        .invocations;
     assert!(gen2_before.is_empty());
 
     // Generation 2 writes succeed and are visible.
@@ -1375,9 +1395,10 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
         .await
         .unwrap();
     let gen2_after = store
-        .list_invocation_records(NS, "recreated-fn", 50)
+        .list_invocations(NS, "recreated-fn".into())
         .await
-        .unwrap();
+        .unwrap()
+        .invocations;
     assert_eq!(gen2_after.len(), 1);
     assert_eq!(gen2_after[0].request_id, "req-gen2-live");
 
@@ -1476,7 +1497,11 @@ fn bounded_invocation_writer_releases_blocking_handles_on_current_thread_drop_an
                     reopened,
                 ))
                 .unwrap();
-                let records = store.list_invocation_records(NS, "fn", 10).await.unwrap();
+                let records = store
+                    .list_invocations(NS, "fn".into())
+                    .await
+                    .unwrap()
+                    .invocations;
                 assert_eq!(records.len(), 1);
                 assert_eq!(records[0].request_id, "req-held");
                 done_tx.send(()).unwrap();
@@ -1518,17 +1543,20 @@ fn bounded_invocation_writer_drop_on_saturated_single_blocking_thread_cancels_qu
             self.inner.put_invocation_record(record).await
         }
 
-        async fn list_invocation_records(
+        async fn list_invocations(
             &self,
             namespace: &str,
-            function_name: &str,
-            limit: usize,
-        ) -> FunctionResult<Vec<InvocationRecord>> {
-            self.inner
-                .list_invocation_records(namespace, function_name, limit)
-                .await
+            request: ListInvocationsRequest,
+        ) -> FunctionResult<ListInvocationsResponse> {
+            self.inner.list_invocations(namespace, request).await
         }
-
+        async fn get_invocation(
+            &self,
+            namespace: &str,
+            request: GetInvocationRequest,
+        ) -> FunctionResult<InvocationSummary> {
+            self.inner.get_invocation(namespace, request).await
+        }
         fn begin_put_invocation_record(
             self: Arc<Self>,
             record: InvocationRecord,
@@ -1626,9 +1654,10 @@ fn bounded_invocation_writer_drop_on_saturated_single_blocking_thread_cancels_qu
             ))
             .unwrap();
             let records = store
-                .list_invocation_records(NS, "queued-fn", 10)
+                .list_invocations(NS, "queued-fn".into())
                 .await
-                .unwrap();
+                .unwrap()
+                .invocations;
             assert!(records.is_empty());
             done_tx.send(()).unwrap();
         });
@@ -1806,7 +1835,109 @@ async fn persisted_pre_generation_functions_and_versions_upgrade_durably() {
         .await
         .unwrap();
     assert_eq!(
-        store.list_invocation_records(NS, "old", 10).await.unwrap(),
-        vec![invocation]
+        store
+            .list_invocations(NS, "old".into())
+            .await
+            .unwrap()
+            .invocations,
+        vec![InvocationSummary::from(invocation)]
     );
+}
+
+#[tokio::test]
+async fn succeeded_event_opens_authorized_invocation_only() {
+    use contracts::{
+        events::{TraceCloudEvent, TraceEventPublisher, TraceEventType},
+        iam_actions::lambda,
+    };
+    use function::aws::wire::X_AMZN_REQUEST_ID;
+    #[derive(Default)]
+    struct Capture(parking_lot::Mutex<Option<TraceCloudEvent>>);
+    impl TraceEventPublisher for Capture {
+        fn publish(&self, event: TraceCloudEvent) {
+            if event.event_type == TraceEventType::FunctionInvocationSucceeded {
+                *self.0.lock() = Some(event);
+            }
+        }
+    }
+    let capture = Arc::new(Capture::default());
+    let (_, store) = metadata();
+    let bundles = ObjectCodeBundleStore::new(Arc::new(MemObjects::new()), DATASET, 1024);
+    let service = Arc::new(
+        FunctionService::new(
+            "us-east-1",
+            RuntimePolicyConfig::default(),
+            store,
+            bundles,
+            StubRuntime,
+            Arc::new(NoopAsyncQueue),
+        )
+        .unwrap()
+        .with_event_publisher(capture.clone()),
+    );
+    request(
+        &service,
+        Method::POST,
+        FUNCTIONS,
+        json!({
+            "FunctionName":"trace","Runtime":"nodejs22.x","Role":ROLE,"Handler":"index.handler",
+            "Code":{"ZipFile":STANDARD.encode(b"PK\x03\x04bundle")}
+        }),
+        201,
+    )
+    .await;
+    request(
+        &service,
+        Method::POST,
+        &format!("{FUNCTIONS}/trace/invocations"),
+        json!({"secret":"private-input"}),
+        200,
+    )
+    .await;
+    service
+        .shutdown_invocation_writer(std::time::Duration::from_secs(5))
+        .await;
+    let data = capture.0.lock().take().unwrap().data;
+    let mut responses = Vec::new();
+    for (target, action, body) in [
+        (
+            "GetInvocation",
+            lambda::GET_INVOCATION,
+            json!({"function":data.function_name,"started_ms":data.started_ms.unwrap(),"request_id":data.invocation_id.as_ref().unwrap()}),
+        ),
+        (
+            "ListInvocations",
+            lambda::LIST_INVOCATIONS,
+            json!({"function":data.function_name}),
+        ),
+    ] {
+        let mut req = LambdaHttpRequest {
+            request_id: "history-test".into(),
+            method: Method::POST,
+            path: "/".into(),
+            query: String::new(),
+            headers: Default::default(),
+            body: Bytes::from(body.to_string()),
+        };
+        req.headers.insert(
+            contracts::headers::amz::TARGET,
+            format!("GamjaFunction_20260101.{target}").parse().unwrap(),
+        );
+        let denied = dispatch(&service, &req, NS, None, |auth| async move {
+            assert_eq!(auth.action, action);
+            assert!(auth.resource_arn.ends_with(":acme:function:trace"));
+            Err(FunctionError::AccessDenied("denied".into()))
+        })
+        .await;
+        assert_eq!(denied.status, 403);
+        assert_eq!(denied.headers[X_AMZN_REQUEST_ID], "history-test");
+        let other = dispatch(&service, &req, "elsewhere", None, |_| async { Ok(()) }).await;
+        assert_eq!(other.status, 404);
+        let ok = dispatch(&service, &req, NS, None, |_| async { Ok(()) }).await;
+        assert_eq!(ok.status, 200);
+        assert!(!String::from_utf8_lossy(&ok.body).contains("private-input"));
+        responses.push(serde_json::from_slice::<Value>(&ok.body).unwrap());
+    }
+    assert_eq!(responses[0]["status"], "Succeeded");
+    assert_eq!(responses[0], responses[1]["invocations"][0]);
 }

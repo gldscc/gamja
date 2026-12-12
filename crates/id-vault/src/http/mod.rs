@@ -385,7 +385,7 @@ pub(crate) async fn require_operator_or_tenant_iam(
 
 fn parse_share_input(v: &Value) -> Result<crate::crypto::ShamirShare> {
     if let Some(obj) = v.get("share") {
-        return serde_json::from_value(obj.clone())
+        return serde::Deserialize::deserialize(obj)
             .map_err(|_| Error::InvalidArgument("invalid share object".into()));
     }
     let raw = req_str(v, "key")?;
@@ -450,19 +450,22 @@ pub(crate) fn json_resp<T: serde::Serialize>(
     status: StatusCode,
     payload: &T,
 ) -> Response<Full<Bytes>> {
-    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(body)))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+    json_response(status, payload, "application/json")
 }
 
 pub(crate) fn amz_json_resp(status: StatusCode, payload: &Value) -> Response<Full<Bytes>> {
+    json_response(status, payload, "application/x-amz-json-1.1")
+}
+
+fn json_response<T: serde::Serialize>(
+    status: StatusCode,
+    payload: &T,
+    content_type: &'static str,
+) -> Response<Full<Bytes>> {
     let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
     Response::builder()
         .status(status)
-        .header(header::CONTENT_TYPE, "application/x-amz-json-1.1")
+        .header(header::CONTENT_TYPE, content_type)
         .body(Full::new(Bytes::from(body)))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
@@ -501,4 +504,93 @@ fn body_collect_error_response(err: BodyCollectError) -> Response<Full<Bytes>> {
         status,
         &json!({ "__type": code, "message": message, "error": message }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[test]
+    fn share_input_preserves_struct_and_key_representations() {
+        let expected = crate::crypto::ShamirShare {
+            index: u8::MAX,
+            value_b64: "AQI=".into(),
+        };
+        for request in [
+            json!({"share": {"index": 255, "value_b64": "AQI=", "extra": [{"ignored": true}]}, "key": "1:Aw=="}),
+            json!({"share": [255, "AQI="]}),
+            json!({"key": " 255 : AQI= "}),
+        ] {
+            assert_eq!(parse_share_input(&request).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_share_cannot_fall_through_to_a_valid_key() {
+        for share in [
+            Value::Null,
+            json!({"index": 256, "value_b64": "AQI="}),
+            json!({"index": 1}),
+            json!({"index": 1, "value_b64": false}),
+        ] {
+            let request = json!({"share": share, "key": "1:AQI="});
+            assert!(matches!(
+                parse_share_input(&request),
+                Err(Error::InvalidArgument(message)) if message == "invalid share object"
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn json_wrappers_preserve_status_media_type_and_exact_bytes() {
+        let payload = json!({"values": [null, true, "雪\n"]});
+        for (response, status, media_type) in [
+            (
+                json_resp(StatusCode::CREATED, &payload),
+                StatusCode::CREATED,
+                "application/json",
+            ),
+            (
+                amz_json_resp(StatusCode::BAD_REQUEST, &payload),
+                StatusCode::BAD_REQUEST,
+                "application/x-amz-json-1.1",
+            ),
+        ] {
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], media_type);
+            assert_eq!(
+                response.into_body().collect().await.unwrap().to_bytes(),
+                r#"{"values":[null,true,"雪\n"]}"#.as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_string_tuple_key_returns_empty_object_with_requested_status() {
+        let payload = BTreeMap::from([((1, 2), true)]);
+        let response = json_resp(StatusCode::UNPROCESSABLE_ENTITY, &payload);
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "{}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_header_returns_default_empty_response() {
+        let response = json_response(StatusCode::BAD_REQUEST, &true, "invalid\nheader");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().is_empty());
+        assert!(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty()
+        );
+    }
 }

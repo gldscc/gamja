@@ -3,9 +3,9 @@
 mod execute;
 mod rollback;
 
-pub(super) use execute::{execute_tier1_and_tier2, issue_tier2_card};
+pub(super) use execute::{Tier1Run, execute_tier1_and_tier2, issue_tier2_card};
+pub(super) use rollback::default_compensatory_rollback;
 pub use rollback::verify_post_action_snapshot;
-pub(super) use rollback::{default_compensatory_rollback, verify_and_maybe_rollback};
 
 use super::{dossier::Tier2EvidenceDossier, engine::PrescriptionStatus, types::RuleEvalContext};
 use crate::{policy::HumanApprovalCard, scrubber::scrub_outbound};

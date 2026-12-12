@@ -12,6 +12,7 @@
 pub mod aws;
 pub mod dlq;
 pub mod esm;
+pub mod history;
 pub mod invocations;
 pub mod metrics;
 pub mod ports;

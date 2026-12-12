@@ -3,15 +3,9 @@
 use super::{
     rules::{RuleActionSpec, Tier2Template},
     types::{PrescriptionStatus, RuleEvalContext, RuleExecOutcome, VerificationOutcome},
-    verify::{
-        default_compensatory_rollback, execute_tier1_and_tier2, issue_tier2_card,
-        verify_and_maybe_rollback,
-    },
+    verify::{Tier1Run, default_compensatory_rollback, execute_tier1_and_tier2, issue_tier2_card},
 };
-use crate::{
-    playbooks::ExecutionContext,
-    policy::{ActionTier, PolicyDecision, PolicyGate, Tier1Action},
-};
+use crate::policy::{ActionTier, PolicyDecision, PolicyGate, Tier1Action};
 
 pub(super) const NATIVE_DECISION_ACTOR: &str = "native-decision-engine";
 
@@ -84,39 +78,18 @@ async fn evaluate_tier1_rule(
             .unwrap_or_else(|| "No compensatory action".to_owned())
     });
     let json_args = t1.to_args_json();
-    let mut executed_tier1 = Vec::new();
+    let mut run = Tier1Run::new(ctx.actor, verify_after_exec);
     let mut verification = Some(VerificationOutcome::NotRequired);
     let mut suppressed_by_maintenance = false;
     let mut audit_seq = None;
-    let exec_ctx = ExecutionContext::new(ctx.actor, ctx.actor, "autonomous tier-1 remediation");
 
-    let status = match PolicyGate::evaluate(t1.name(), &json_args, ctx.maintenance_active) {
+    let status = match PolicyGate::evaluate(t1.name(), &json_args, ctx.maintenance_marker.is_some())
+    {
         PolicyDecision::ExecuteTier1(gated) => {
-            match gated.dispatch_backend(ctx.backend, &exec_ctx).await {
-                Ok(_) => {
-                    executed_tier1.push(gated.name().to_owned());
-                    let seq =
-                        ctx.append_audit(ActionTier::Tier1SafeAutonomous, gated.name(), "executed");
-                    if verify_after_exec && gated.descriptor().supports_post_verification {
-                        let (st, ver, ver_seq) =
-                            verify_and_maybe_rollback(ctx, &gated, rb.as_ref()).await;
-                        verification = Some(ver);
-                        audit_seq = Some(ver_seq);
-                        st
-                    } else {
-                        audit_seq = Some(seq);
-                        PrescriptionStatus::Executed
-                    }
-                }
-                Err(_) => {
-                    audit_seq = Some(ctx.append_audit(
-                        ActionTier::Tier1SafeAutonomous,
-                        gated.name(),
-                        "backend_error",
-                    ));
-                    PrescriptionStatus::Failed
-                }
-            }
+            let (status, outcome, seq) = run.dispatch(ctx, &gated, || rb).await;
+            verification = Some(outcome);
+            audit_seq = Some(seq);
+            status
         }
         PolicyDecision::SuppressedByMaintenance { action_name, .. } => {
             suppressed_by_maintenance = true;
@@ -152,7 +125,7 @@ async fn evaluate_tier1_rule(
         recommended_action,
         rollback_hint,
         status,
-        executed_tier1,
+        executed_tier1: run.executed,
         blocked_cards: Vec::new(),
         approval_card_id: None,
         dossier: None,

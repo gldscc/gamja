@@ -1,7 +1,9 @@
 //! Low-level KMS cryptographic primitives: self-identifying `KmsCiphertext`
 //! (`GJIVK01`), P-256 / Ed25519 keygen, SPKI encoding, Sign, and Verify.
 
-use crate::crypto::{KmsCiphertext, csprng_bytes, decode_kms_ciphertext, encode_kms_ciphertext};
+use crate::crypto::{
+    KmsCiphertext, csprng_bytes, decode_kms_ciphertext, encode_kms_ciphertext, seal_payload,
+};
 use ed25519_dalek::{Signature as EdSig, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use model::{Error, Result};
 use ring::{
@@ -13,7 +15,7 @@ use ring::{
     },
 };
 use std::collections::BTreeMap;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const SPKI_ED25519_PREFIX: &[u8] = &[
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
@@ -49,25 +51,19 @@ pub fn kms_encrypt(
     plaintext: &[u8],
     enc_ctx: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>> {
-    let unbound = UnboundKey::new(&AES_256_GCM, key_material)
-        .map_err(|_| Error::backend_message("KMS AEAD key"))?;
-    let aead = LessSafeKey::new(unbound);
-    let nonce_bytes = csprng_bytes::<12>()?;
-    let nonce = Nonce::assume_unique_for_key(*nonce_bytes);
     let aad = build_enc_context_aad(key_id, key_ver, enc_ctx);
-    let mut buf = plaintext.to_vec();
-    if let Err(err) = aead
-        .seal_in_place_append_tag(nonce, Aad::from(&aad), &mut buf)
-        .map_err(|_| Error::backend_message("KMS AEAD seal failed"))
-    {
-        buf.zeroize();
-        return Err(err);
-    }
+    let (nonce, ciphertext) = seal_payload(
+        key_material,
+        &aad,
+        plaintext,
+        "KMS AEAD key",
+        "KMS AEAD seal failed",
+    )?;
     encode_kms_ciphertext(&KmsCiphertext {
         key_id: key_id.to_owned(),
         key_version: key_ver,
-        nonce: *nonce_bytes,
-        ciphertext: buf,
+        nonce,
+        ciphertext,
     })
 }
 

@@ -6,7 +6,7 @@
 
 use contracts::table::{
     AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq, Item,
-    KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort,
+    KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, MAX_QUERY_LIMIT, PartitionDirectoryPort,
     PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TableName,
     TablePort,
     platform_specs::{
@@ -213,16 +213,9 @@ impl VaultStore {
         pk: &str,
         sk: &str,
     ) -> Result<Option<(T, String)>> {
-        let Some(item) = self.get_item(table_id, pk, sk)? else {
-            return Ok(None);
-        };
-        let raw = match item.get("payload") {
-            Some(AttributeValue::S(s)) => s.clone(),
-            _ => return Err(Error::corruption("missing JSON payload attribute")),
-        };
-        let decoded = serde_json::from_str(&raw)
-            .map_err(|e| Error::corruption(format!("corrupt JSON payload: {e}")))?;
-        Ok(Some((decoded, raw)))
+        self.get_item(table_id, pk, sk)?
+            .map(decode_payload_with_raw)
+            .transpose()
     }
 
     pub fn delete_item(&self, table_id: TableId, pk: &str, sk: &str) -> Result<()> {
@@ -246,6 +239,17 @@ impl VaultStore {
         forward: bool,
         limit: usize,
     ) -> Result<Vec<Item>> {
+        let req = Self::pk_query(table_id, pk, sk_prefix, forward, limit);
+        Ok(self.table.query(&req)?.items)
+    }
+
+    fn pk_query(
+        table_id: TableId,
+        pk: &str,
+        sk_prefix: Option<&str>,
+        forward: bool,
+        limit: usize,
+    ) -> QueryReq {
         let mut expr_attr_values = BTreeMap::new();
         expr_attr_values.insert(":pk".to_owned(), AttributeValue::S(pk.to_owned()));
         let expression = if let Some(prefix) = sk_prefix {
@@ -254,7 +258,7 @@ impl VaultStore {
         } else {
             "pk = :pk".to_owned()
         };
-        let resp = self.table.query(&QueryReq {
+        QueryReq {
             table_id,
             index_name: None,
             key_condition: KeyCondition {
@@ -267,10 +271,64 @@ impl VaultStore {
             expr_attr_names: BTreeMap::new(),
             consistent_read: true,
             scan_index_forward: forward,
-            limit: limit.clamp(1, 1024),
+            limit: limit.clamp(1, MAX_QUERY_LIMIT),
             exclusive_start_key: None,
-        })?;
-        Ok(resp.items)
+        }
+    }
+
+    /// Visit a forward range one consistent page at a time. The initial bound
+    /// need not exist. Only a storage continuation advances subsequent pages.
+    pub(crate) fn visit_pk_after(
+        &self,
+        table_id: TableId,
+        pk: &str,
+        after: Option<&str>,
+        mut remaining: Option<usize>,
+        mut visit: impl FnMut(&Item) -> Result<()>,
+    ) -> Result<()> {
+        let mut req = Self::pk_query(table_id, pk, None, true, MAX_QUERY_LIMIT);
+        if let Some(sk) = after {
+            req.key_condition.expression.push_str(" AND sk > :after");
+            req.key_condition
+                .expr_attr_values
+                .insert(":after".into(), AttributeValue::S(sk.into()));
+        }
+        while remaining != Some(0) {
+            req.limit = remaining.unwrap_or(MAX_QUERY_LIMIT).min(MAX_QUERY_LIMIT);
+            let page = self.table.query(&req)?;
+            if page.items.len() > req.limit {
+                return Err(Error::corruption("oversized vault query page"));
+            }
+            for item in &page.items {
+                visit(item)?;
+            }
+            remaining = remaining.map(|n| n - page.items.len());
+            let Some(next) = page.last_evaluated_key else {
+                break;
+            };
+            let Some(KeyScalar::String(sk)) = &next.sk else {
+                return Err(Error::corruption("invalid vault query continuation"));
+            };
+            if !matches!(&next.pk, KeyScalar::String(value) if value == pk) {
+                return Err(Error::corruption(
+                    "vault query continuation changed partition",
+                ));
+            }
+            let previous = match &req.exclusive_start_key {
+                Some(TableKey {
+                    sk: Some(KeyScalar::String(old)),
+                    ..
+                }) => Some(old.as_str()),
+                _ => after,
+            };
+            if previous.is_some_and(|old| old >= sk.as_str()) {
+                return Err(Error::corruption(
+                    "vault query continuation did not advance",
+                ));
+            }
+            req.exclusive_start_key = Some(next);
+        }
+        Ok(())
     }
 
     pub fn query_gsi(
@@ -375,9 +433,56 @@ pub fn decode_payload<T: DeserializeOwned>(item: &Item) -> Result<T> {
     serde_json::from_str(raw).map_err(|_| Error::corruption("corrupt JSON payload in vault item"))
 }
 
+/// CAS conditions need the exact stored JSON, including whitespace and escapes.
+fn decode_payload_with_raw<T: DeserializeOwned>(mut item: Item) -> Result<(T, String)> {
+    let Some(AttributeValue::S(raw)) = item.remove("payload") else {
+        return Err(Error::corruption("missing JSON payload attribute"));
+    };
+    let decoded = serde_json::from_str(&raw)
+        .map_err(|e| Error::corruption(format!("corrupt JSON payload: {e}")))?;
+    Ok((decoded, raw))
+}
+
 /// Set `expires_at_sec` TTL attribute on an [`Item`] when `expires_at_sec` is `Some`.
 pub fn set_ttl(item: &mut Item, expires_at_sec: Option<u64>) {
     if let Some(exp) = expires_at_sec {
         item.insert(TTL_ATTR.to_owned(), AttributeValue::N(exp.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_payload_preserves_exact_bytes_and_allocation() -> Result<()> {
+        let expected = r#"  { "z" : "\u0061", "a": "한글" }  "#;
+        let payload = expected.to_owned();
+        let original = payload.as_ptr();
+        let item = Item::from([
+            ("payload".into(), AttributeValue::S(payload)),
+            ("used".into(), AttributeValue::Bool(false)),
+        ]);
+
+        let (decoded, raw) = decode_payload_with_raw::<BTreeMap<String, String>>(item)?;
+        assert_eq!(decoded["z"], "a");
+        assert_eq!(decoded["a"], "한글");
+        assert_eq!(raw.as_bytes(), expected.as_bytes());
+        assert_eq!(raw.as_ptr(), original);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_payload_rejects_missing_wrong_type_and_invalid_json() {
+        for item in [
+            Item::new(),
+            Item::from([("payload".into(), AttributeValue::Bool(false))]),
+            Item::from([("payload".into(), AttributeValue::S("{".into()))]),
+        ] {
+            assert!(matches!(
+                decode_payload_with_raw::<serde_json::Value>(item),
+                Err(Error::Corruption(_))
+            ));
+        }
     }
 }
