@@ -46,9 +46,7 @@ impl TableEngine {
             return self.get_item_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        let (_schema, proj) = self.prepare_get_item(req)?;
-
-        let snap = self.store.snapshot()?;
+        let (snap, _schema, proj) = self.prepare_get_item(req)?;
         let view = View::open(&snap, sel)?;
         enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
