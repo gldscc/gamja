@@ -408,6 +408,15 @@ pub fn zset_member_score_condition(expected_score: f64) -> ConditionExpr {
     }
 }
 
+/// Hash fields and list elements share a binary row with a type-specific sort key.
+pub(super) fn binary_item(pk: &str, sk: String, val: Vec<u8>) -> Item {
+    Item::from([
+        (ATTR_PK.into(), AttributeValue::S(pk.to_owned())),
+        (ATTR_SK.into(), AttributeValue::S(sk)),
+        (ATTR_VAL.into(), AttributeValue::B(val)),
+    ])
+}
+
 /// Serialize `KeyMeta` into a DDB `Item` for `sk = "M"`.
 /// Moves the payload into the row, leaving the generation and CAS fields available.
 pub fn meta_item(pk: String, meta: &mut KeyMeta) -> Item {

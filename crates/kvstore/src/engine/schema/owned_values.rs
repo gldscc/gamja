@@ -56,11 +56,26 @@ fn missing_empty_invalid_and_oversize_values_remain_distinct() {
     assert!(parse_meta(item).is_err());
 }
 
-fn row(sk: String, val: Vec<u8>) -> Item {
-    Item::from([
-        (ATTR_SK.into(), AttributeValue::S(sk)),
-        (ATTR_VAL.into(), AttributeValue::B(val)),
-    ])
+#[test]
+fn hash_and_list_rows_preserve_exact_binary_attributes() {
+    for sk in [hash_sk(7, &[0, 255]).unwrap(), list_sk(7, i64::MIN)] {
+        for val in [vec![], vec![0, 255, 128]] {
+            let expected = Item::from([
+                ("pk".into(), AttributeValue::S("partition".into())),
+                ("sk".into(), AttributeValue::S(sk.clone())),
+                ("val".into(), AttributeValue::B(val.clone())),
+            ]);
+            assert_eq!(binary_item("partition", sk.clone(), val), expected);
+        }
+    }
+}
+
+#[test]
+fn binary_rows_respect_item_size_preflight() {
+    for sk in [hash_sk(7, b"").unwrap(), list_sk(7, i64::MAX)] {
+        assert!(preflight_item(&binary_item("p", sk.clone(), vec![0; NEAR_LIMIT])).is_ok());
+        assert!(preflight_item(&binary_item("p", sk, vec![0; MAX_ITEM_BYTES])).is_err());
+    }
 }
 
 #[test]
@@ -75,11 +90,14 @@ fn paged_replies_retain_every_payload_allocation_in_order() {
         allocations.push((hash_value.as_ptr(), list_value.as_ptr()));
         append_hash_page(
             &mut pairs,
-            vec![row(hash_sk(7, &[page]).unwrap(), hash_value)],
+            vec![binary_item("p", hash_sk(7, &[page]).unwrap(), hash_value)],
             &prefix,
         )
         .unwrap();
-        append_list_page(&mut list, vec![row(list_sk(7, page.into()), list_value)]);
+        append_list_page(
+            &mut list,
+            vec![binary_item("p", list_sk(7, page.into()), list_value)],
+        );
     }
     assert_eq!(pairs.len(), allocations.len());
     assert_eq!(list.len(), allocations.len());
@@ -114,7 +132,7 @@ fn malformed_rows_skip_missing_values_and_reject_invalid_hash_fields() {
     assert!(
         append_hash_page(
             &mut pairs,
-            vec![row(format!("{prefix}!"), vec![1])],
+            vec![binary_item("p", format!("{prefix}!"), vec![1])],
             &prefix
         )
         .is_err()
