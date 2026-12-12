@@ -74,27 +74,24 @@ pub(crate) fn handle_device_approve(
         Ok(c) => c,
         Err(e) => return json_error_response(&e),
     };
-    match parse_json(body) {
-        Ok(v) => {
-            if v.get("user_id").is_some() {
-                return json_error_response(&Error::InvalidArgument(
-                    "user_id must be derived from authenticated session".into(),
-                ));
-            }
-            match req_str(&v, "device_code") {
-                Ok(dc) => {
-                    let approve = v.get("approve").and_then(Value::as_bool).unwrap_or(true);
-                    match svc
-                        .idp
-                        .approve_device_code(dc, &claims.tenant, &claims.sub, approve)
-                    {
-                        Ok(()) => json_resp(StatusCode::OK, &json!({ "approved": approve })),
-                        Err(e) => json_error_response(&e),
-                    }
-                }
-                Err(e) => json_error_response(&e),
-            }
-        }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DeviceDecision {
+        #[serde(deserialize_with = "super::idp::required_string")]
+        device_code: String,
+        approve: bool,
+    }
+    let decision = match super::idp::decode_input::<DeviceDecision>(body) {
+        Ok(req) => req,
+        Err(e) => return json_error_response(&e),
+    };
+    match svc.idp.approve_device_code(
+        &decision.device_code,
+        &claims.tenant,
+        &claims.sub,
+        decision.approve,
+    ) {
+        Ok(()) => json_resp(StatusCode::OK, &json!({ "approved": decision.approve })),
         Err(e) => json_error_response(&e),
     }
 }

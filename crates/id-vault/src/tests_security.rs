@@ -131,6 +131,165 @@ mod security_tests {
         Ok(tok.access_token)
     }
 
+    async fn post_option(
+        svc: &IdVaultService,
+        path: &str,
+        headers: &HeaderMap,
+        body: &Value,
+        expected: StatusCode,
+    ) -> Value {
+        let response = svc
+            .handle_raw(
+                &Method::POST,
+                path,
+                headers,
+                Bytes::from(body.to_string()),
+                None,
+            )
+            .await;
+        assert_eq!(response.status(), expected, "{path} {body}");
+        body_json(response).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn directory_options_reject_invalid_values_without_replacing_records() -> Result<()> {
+        let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x19; 32]))).await?;
+        let svc = &h.svc;
+        svc.bootstrap_auto_unseal()?;
+        let admin = admin_headers();
+        let table = svc.store.ids.idp_directory;
+        for (path, pk, sk, mut body, field, valid, invalid) in [
+            (
+                "/v1/idp/tenants",
+                "TENANT#larch",
+                "META",
+                json!({"tenant":"larch"}),
+                "allowed_email_domains",
+                json!(["larch.test"]),
+                vec![
+                    json!("larch.test"),
+                    json!([1]),
+                    json!(["larch.test", null]),
+                    json!(["bad domain"]),
+                ],
+            ),
+            (
+                "/v1/idp/groups",
+                "GROUP#larch#quartz",
+                "META",
+                json!({"tenant":"larch","group_name":"quartz"}),
+                "principal_tags",
+                json!({"orbit_7":"blue"}),
+                vec![
+                    json!([]),
+                    json!({"orbit_7":"blue","z":1}),
+                    json!({"Bad":"v"}),
+                    json!({"k":"x".repeat(257)}),
+                ],
+            ),
+            (
+                "/v1/idp/groups/members",
+                "MEMBER#larch#ivy",
+                "quartz",
+                json!({"tenant":"larch","user_id":"ivy","group_name":"quartz"}),
+                "ttl_secs",
+                json!(3600),
+                vec![
+                    json!("60"),
+                    json!(false),
+                    json!(-1),
+                    json!(0),
+                    json!(1.5),
+                    json!(u64::MAX),
+                ],
+            ),
+        ] {
+            let defaults = post_option(svc, path, &admin, &body, StatusCode::OK).await;
+            body[field] = valid.clone();
+            let saved = post_option(svc, path, &admin, &body, StatusCode::OK).await;
+            match field {
+                "allowed_email_domains" => {
+                    assert_eq!(defaults["email_policy"][field], json!([]));
+                    assert_eq!(saved["email_policy"][field], valid);
+                }
+                "principal_tags" => {
+                    assert_eq!(defaults[field], json!({}));
+                    assert_eq!(saved[field], valid);
+                }
+                _ => {
+                    assert!(defaults.get("expires_at_sec").is_none());
+                    assert!(saved["expires_at_sec"].is_u64());
+                }
+            }
+            let before = svc.store.get_item(table, pk, sk)?.expect("seed record");
+            for bad in invalid.into_iter().chain([Value::Null]) {
+                body[field] = bad;
+                post_option(svc, path, &admin, &body, StatusCode::BAD_REQUEST).await;
+                assert_eq!(
+                    svc.store.get_item(table, pk, sk)?.as_ref(),
+                    Some(&before),
+                    "{body}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn device_options_require_explicit_boolean_before_changing_pending_state() -> Result<()> {
+        let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x29; 32]))).await?;
+        let svc = &h.svc;
+        svc.bootstrap_auto_unseal()?;
+        let token =
+            setup_user_and_client(svc, "larch", "ivy", "ivy@larch.test", true, "quartz").await?;
+        let headers = bearer_headers(&token);
+        let path = "/oauth2/device/approve";
+        for approve in [false, true] {
+            let grant = post_option(
+                svc,
+                "/oauth2/device_authorization",
+                &headers,
+                &json!({"tenant":"larch","client_id":"quartz","scope":"openid"}),
+                StatusCode::OK,
+            )
+            .await;
+            let code = grant["device_code"].as_str().expect("device code");
+            let pk = format!("OIDC#DEVICE#{code}");
+            let read = || svc.store.get_item(svc.store.ids.idp_tokens, &pk, "META");
+            let pending = read()?.expect("pending grant");
+            for body in [
+                json!({"device_code":code}),
+                json!({"device_code":code,"approve":null}),
+                json!({"device_code":code,"approve":1}),
+                json!({"device_code":code,"approve":"false"}),
+                json!({"device_code":code,"approve":true,"user_id":"ivy"}),
+                json!([code, true]),
+            ] {
+                post_option(svc, path, &headers, &body, StatusCode::BAD_REQUEST).await;
+                assert_eq!(read()?.as_ref(), Some(&pending));
+            }
+            let reply = post_option(
+                svc,
+                path,
+                &headers,
+                &json!({"device_code":code,"approve":approve}),
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(reply["approved"], approve);
+            let record: Value = svc
+                .store
+                .get_json(svc.store.ids.idp_tokens, &pk, "META")?
+                .expect("decision");
+            assert_eq!(record["denied"], !approve);
+            assert_eq!(
+                record["authorized_user_id"].as_str(),
+                approve.then_some("ivy")
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a1_unauthorized_lifecycle_and_directory_calls_rejected() -> Result<()> {
         let h = open_test_vault(Arc::new(ShamirUnsealProvider {
