@@ -144,7 +144,7 @@ fn discard_staged_file_reporting_with_hook(
     if stack.staging.is_none() {
         return Ok(None);
     }
-    let outcome = remove_staged_dir_with_hook(state_dir, stack, before_remove)?;
+    let (outcome, _) = remove_staged_dir_with_hook(state_dir, stack, before_remove)?;
     let outcome = require_safe_publication_cleanup(stack, outcome)?;
     let mut next = stack.clone();
     next.staging = None;
@@ -168,7 +168,8 @@ fn require_safe_publication_cleanup(
     if stack
         .staging
         .as_ref()
-        .is_some_and(StagingJournal::has_rename)
+        .and_then(StagingJournal::rename_target)
+        .is_some()
         && let StagingCleanup::OwnershipLost(warning) = &outcome
         && warning.blocks_publication_recovery()
     {

@@ -10,7 +10,7 @@ use super::{
     OWNER_OVERRIDE_FILE_NAME, STATE_FILE_NAME, StagingJournal, checkpoint,
     file_matches_sha256_no_follow, normal_segments, remove_staged_dir_with_hook,
     require_safe_publication_cleanup,
-    staging::{EntryMatch, OwnedFilesPhase, StagingCleanup, open_dir_chain, sync_fd},
+    staging::{EntryMatch, OwnedFilesPhase, Publication, StagingCleanup, open_dir_chain, sync_fd},
 };
 #[cfg(unix)]
 use model::Error;
@@ -77,7 +77,8 @@ pub(crate) fn purge_state_dir_reporting_staging(
     {
         // Keep the published targets available for verifying the staging journal. The
         // purge plan replaces that journal only after its last operation is durable.
-        let outcome = remove_staged_dir_with_hook(state_dir, &mut recovery, || Ok(()))?;
+        let (outcome, publication) =
+            remove_staged_dir_with_hook(state_dir, &mut recovery, || Ok(()))?;
         let staging_parent = match require_safe_publication_cleanup(&recovery, outcome)? {
             StagingCleanup::None => None,
             StagingCleanup::Cleaned { parent_dir } => {
@@ -89,7 +90,12 @@ pub(crate) fn purge_state_dir_reporting_staging(
                 None
             }
         };
-        let plan = PurgePlan::capture(state_dir, &recovery, staging_parent.as_deref())?;
+        let plan = PurgePlan::capture(
+            state_dir,
+            &recovery,
+            &publication,
+            staging_parent.as_deref(),
+        )?;
         if !has_state && plan.files.is_empty() && plan.directories.is_empty() {
             return Ok((removed_any, warning));
         }
@@ -127,6 +133,7 @@ impl PurgePlan {
     fn capture(
         state_dir: &Path,
         stack: &StackState,
+        publication: &Publication,
         staging_parent: Option<&Path>,
     ) -> Result<Self> {
         let mut files = Vec::new();
@@ -154,7 +161,7 @@ impl PurgePlan {
                     let proof = stack
                         .staging
                         .as_ref()
-                        .and_then(|journal| journal.published_proof(rel))
+                        .and_then(|journal| journal.published_proof(publication, rel))
                         .cloned()
                         .map_or_else(
                             || PurgeProof::Inventory {

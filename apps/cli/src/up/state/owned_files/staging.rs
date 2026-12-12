@@ -92,28 +92,32 @@ impl StagingJournal {
         })
     }
 
-    #[cfg(unix)]
-    pub(super) fn published_proof(&self, relative_file: &str) -> Option<&EntryProof> {
-        let target = match &self.phase {
-            OwnedFilesPhase::Renaming(intent) => &intent.target,
+    pub(super) fn rename_target(&self) -> Option<&str> {
+        match &self.phase {
+            OwnedFilesPhase::Renaming(intent)
+            | OwnedFilesPhase::Cleaning {
+                publication: Publication::RolledBackRename(intent),
+                ..
+            } => Some(&intent.target),
             OwnedFilesPhase::Cleaning {
                 publication: Publication::Published(target),
                 ..
-            } => target,
-            _ => return None,
+            } => Some(target),
+            _ => None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn published_proof(
+        &self,
+        publication: &Publication,
+        relative_file: &str,
+    ) -> Option<&EntryProof> {
+        let Publication::Published(target) = publication else {
+            return None;
         };
         let path = Path::new(&self.dir).parent()?.join(target);
         (path == Path::new(relative_file)).then_some(&self.proof.as_ref()?.staged)
-    }
-
-    pub(super) fn has_rename(&self) -> bool {
-        match &self.phase {
-            OwnedFilesPhase::Renaming(_) => true,
-            OwnedFilesPhase::Cleaning { publication, .. } => {
-                *publication != Publication::Unpublished
-            }
-            _ => false,
-        }
     }
 }
 

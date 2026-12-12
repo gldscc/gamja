@@ -522,3 +522,57 @@ fn rollback_intent_preserves_a_replaced_destination() {
         b"unrelated destination"
     );
 }
+
+#[test]
+fn retry_without_tls_parent_relinquishes_target_before_purging_replacement() -> Result<()> {
+    for pending in [false, true] {
+        let mut fixture = Fixture::new()?;
+        let rel = TRIPLET[0];
+        if pending {
+            fixture.stack.owned_files.remove(rel);
+            fixture
+                .stack
+                .pending_direct_tls_files
+                .insert(rel.to_owned());
+            fs::remove_file(fixture.dir.path().join(rel))?;
+        }
+        fixture.crash_at("rename applied", rel)?;
+        let parent = fixture.dir.path().join("secrets/direct-tls");
+        let moved = fixture.dir.path().join("moved");
+        fs::rename(&parent, &moved)?;
+        let warning = fixture.recover_or_purge(false)?;
+        assert_eq!(
+            warning.map(|w| w.reason),
+            Some(StagingOwnershipLossReason::Missing)
+        );
+
+        fs::create_dir(&parent)?;
+        let replacement = fixture.dir.path().join(rel);
+        model::fs::atomic_write(&replacement, b"foreign", None)?;
+        fixture.purge()?;
+        assert_eq!(model::fs::read_bounded(&replacement, 32)?, b"foreign");
+        assert_eq!(
+            model::fs::read_bounded(&moved.join("ca.crt"), 32)?,
+            b"new key"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn purge_after_rollback_with_missing_marker_removes_only_owned_destination() -> Result<()> {
+    let mut fixture = unexecuted_rename()?;
+    let staging = fixture.staged_dir();
+    fs::remove_file(staging.join(".gamja-staging-marker"))?;
+    let warning = fixture.recover_or_purge(true)?;
+    assert_eq!(
+        warning.map(|w| w.reason),
+        Some(StagingOwnershipLossReason::MarkerMissingOrUnreadable)
+    );
+    assert!(!fixture.dir.path().join(TRIPLET[2]).exists());
+    assert_eq!(
+        model::fs::read_bounded(&staging.join("staged"), 32)?,
+        b"new key"
+    );
+    Ok(())
+}

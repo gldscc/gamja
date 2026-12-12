@@ -4,12 +4,12 @@
 use super::StagingOwnershipLost;
 #[cfg(unix)]
 use super::{
-    CleanupStep, EntryMatch, EntryProof, FileIdentity, OwnedFilesPhase, Publication,
-    STAGED_ENTRY_FILE_NAME, STAGING_DIR_PREFIX, STAGING_MARKER_FILE_NAME, STAGING_NONCE_HEX_LEN,
-    StagingJournal, StagingLocation, checkpoint, identity_at, normal_segments, open_dir_chain,
-    open_dir_child, set_staging_phase, sync_fd,
+    CleanupStep, EntryMatch, EntryProof, FileIdentity, OwnedFilesPhase, STAGED_ENTRY_FILE_NAME,
+    STAGING_DIR_PREFIX, STAGING_MARKER_FILE_NAME, STAGING_NONCE_HEX_LEN, StagingJournal,
+    StagingLocation, checkpoint, identity_at, normal_segments, open_dir_chain, open_dir_child,
+    set_staging_phase, sync_fd,
 };
-use super::{StackState, StagingCleanup, StagingOwnershipLossReason};
+use super::{Publication, StackState, StagingCleanup, StagingOwnershipLossReason};
 #[cfg(unix)]
 use model::Error;
 use model::Result;
@@ -42,35 +42,28 @@ pub(in super::super) fn remove_staged_dir_with_hook(
     state_dir: &Path,
     stack: &mut StackState,
     before_remove: impl FnOnce() -> Result<()>,
-) -> Result<StagingCleanup> {
+) -> Result<(StagingCleanup, Publication)> {
     let Some(journal) = stack.staging.clone() else {
-        return Ok(StagingCleanup::None);
+        return Ok((StagingCleanup::None, Publication::Unpublished));
     };
-    let lost = |reason| Ok(journal.ownership_lost(reason));
+    let lost = |reason| Ok((journal.ownership_lost(reason), Publication::Unpublished));
     let Some((parent_segments, dir_name)) = parse_journal_dir(&journal) else {
         return lost(StagingOwnershipLossReason::InvalidJournal);
     };
-    let Some(proof) = &journal.proof else {
-        let target = match &journal.phase {
-            OwnedFilesPhase::Renaming(intent)
-            | OwnedFilesPhase::Cleaning {
-                publication: Publication::RolledBackRename(intent),
-                ..
-            } => Some(intent.target.as_str()),
-            OwnedFilesPhase::Cleaning {
-                publication: Publication::Published(target),
-                ..
-            } => Some(target.as_str()),
-            _ => None,
-        };
-        if let Some(target) = target {
+    // Without a verifiable destination, clearing the journal must also drop
+    // the inventory claim that would otherwise authorize a later purge.
+    let unverified = |stack: &mut StackState, reason| {
+        if let Some(target) = journal.rename_target() {
             relinquish_target(stack, &journal, target)?;
         }
-        return lost(StagingOwnershipLossReason::MissingEntryProof);
+        lost(reason)
+    };
+    let Some(proof) = &journal.proof else {
+        return unverified(stack, StagingOwnershipLossReason::MissingEntryProof);
     };
     let (parent_fd, parent_dir) = match open_dir_chain(state_dir, &parent_segments)? {
         Ok(res) => res,
-        Err(reason) => return lost(reason),
+        Err(reason) => return unverified(stack, reason),
     };
 
     let opened = open_dir_child(&parent_fd, dir_name)?;
@@ -95,8 +88,7 @@ pub(in super::super) fn remove_staged_dir_with_hook(
                 )
             } else {
                 // The source is gone or foreign and the destination lacks the publication proof.
-                relinquish_target(stack, &journal, &intent.target)?;
-                return lost(StagingOwnershipLossReason::PublishedEntryReplaced);
+                return unverified(stack, StagingOwnershipLossReason::PublishedEntryReplaced);
             }
         }
         OwnedFilesPhase::Cleaning { publication, step } => (publication.clone(), *step),
@@ -106,8 +98,7 @@ pub(in super::super) fn remove_staged_dir_with_hook(
         Publication::Published(target) => {
             validate_target(target)?;
             if proof.staged.matches_file_at(&parent_fd, target)? != EntryMatch::Owned {
-                relinquish_target(stack, &journal, target)?;
-                return lost(StagingOwnershipLossReason::PublishedEntryReplaced);
+                return unverified(stack, StagingOwnershipLossReason::PublishedEntryReplaced);
             }
         }
         Publication::RolledBackRename(intent)
@@ -118,16 +109,19 @@ pub(in super::super) fn remove_staged_dir_with_hook(
         _ => {}
     }
 
+    // Staging cleanup can lose ownership before its first phase checkpoint.
+    // Purge still needs the verified rename outcome in that case.
+    let lost = |reason| Ok((journal.ownership_lost(reason), publication.clone()));
     let dirfd = match opened {
         Ok(fd) => fd,
         Err(StagingOwnershipLossReason::Missing) if step == CleanupStep::Directory => {
             sync_fd(&parent_fd)?;
             checkpoint("staging directory removal synced")?;
-            return Ok(StagingCleanup::Cleaned { parent_dir });
+            return Ok((StagingCleanup::Cleaned { parent_dir }, publication));
         }
         Err(StagingOwnershipLossReason::Missing) if journal.phase == OwnedFilesPhase::Creating => {
             sync_fd(&parent_fd)?;
-            return Ok(StagingCleanup::None);
+            return Ok((StagingCleanup::None, publication));
         }
         Err(reason) => return lost(reason),
     };
@@ -176,7 +170,15 @@ pub(in super::super) fn remove_staged_dir_with_hook(
         checkpoint("recovered rename source synced")?;
     }
 
-    location.cleanup(state_dir, stack, &journal, publication, step, before_remove)
+    let cleanup = location.cleanup(
+        state_dir,
+        stack,
+        &journal,
+        &publication,
+        step,
+        before_remove,
+    )?;
+    Ok((cleanup, publication))
 }
 
 #[cfg(unix)]
@@ -221,7 +223,7 @@ impl StagingLocation {
         state_dir: &Path,
         stack: &mut StackState,
         journal: &StagingJournal,
-        publication: Publication,
+        publication: &Publication,
         first: CleanupStep,
         before_remove: impl FnOnce() -> Result<()>,
     ) -> Result<StagingCleanup> {
@@ -340,12 +342,13 @@ pub(in super::super) fn remove_staged_dir_with_hook(
     _: &Path,
     stack: &mut StackState,
     _: impl FnOnce() -> Result<()>,
-) -> Result<StagingCleanup> {
-    Ok(match stack.staging.as_ref() {
+) -> Result<(StagingCleanup, Publication)> {
+    let cleanup = match stack.staging.as_ref() {
         None => StagingCleanup::None,
         Some(journal) => StagingCleanup::OwnershipLost(StagingOwnershipLost {
             dir: journal.dir.clone(),
             reason: StagingOwnershipLossReason::UnsupportedPlatform,
         }),
-    })
+    };
+    Ok((cleanup, Publication::Unpublished))
 }
