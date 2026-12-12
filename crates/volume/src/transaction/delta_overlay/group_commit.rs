@@ -140,7 +140,7 @@ fn allocate<T>(capacity: usize) -> Result<Vec<T>> {
 }
 
 struct EpochSignal {
-    outcome: parking_lot::Mutex<Option<std::result::Result<(), KvCommitFailure>>>,
+    outcome: parking_lot::Mutex<Option<std::result::Result<u64, KvCommitFailure>>>,
 }
 
 impl EpochSignal {
@@ -150,9 +150,9 @@ impl EpochSignal {
         }
     }
 
-    fn set_result(&self, res: &std::result::Result<(), KvCommitFailure>) {
+    fn set_result(&self, res: &std::result::Result<u64, KvCommitFailure>) {
         let encoded = match res {
-            Ok(()) => Ok(()),
+            Ok(generation) => Ok(*generation),
             // Waiters observe exactly what the leader observed: both the error and
             // whether this epoch may have reached the WAL durability boundary.
             Err(failure) => Err(failure.duplicate()),
@@ -161,10 +161,10 @@ impl EpochSignal {
         *guard = Some(encoded);
     }
 
-    fn try_get(&self) -> Option<std::result::Result<(), KvCommitFailure>> {
+    fn try_get(&self) -> Option<std::result::Result<u64, KvCommitFailure>> {
         let guard = self.outcome.lock();
         guard.as_ref().map(|r| match r {
-            Ok(()) => Ok(()),
+            Ok(generation) => Ok(*generation),
             Err(failure) => Err(failure.duplicate()),
         })
     }
@@ -231,7 +231,7 @@ impl GroupCommitter {
         ops: &[KvOp<'_>],
         added_bytes: usize,
         wal_bytes: usize,
-    ) -> std::result::Result<(), KvCommitFailure> {
+    ) -> std::result::Result<u64, KvCommitFailure> {
         // Coalesced epochs stay within the formatted lane so each fits an empty ring.
         let wal_body_limit = store.overlay_wal_body_limit();
         if wal_bytes > wal_body_limit {
@@ -343,7 +343,7 @@ struct LeaderGuard<'a> {
 }
 
 impl LeaderGuard<'_> {
-    fn finish(&mut self, res: &std::result::Result<(), KvCommitFailure>) {
+    fn finish(&mut self, res: &std::result::Result<u64, KvCommitFailure>) {
         if let Some(sig) = self.signal.take() {
             sig.set_result(res);
         }

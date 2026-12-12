@@ -445,14 +445,15 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
     // Invocation record table recorded both attempts (Retrying + DeadLettered).
     let records = fixture
         .service
-        .list_invocation_records("root", "async-default-dlq", 10)
+        .list_invocations("root", "async-default-dlq".into())
         .await
-        .unwrap();
+        .unwrap()
+        .invocations;
     assert_eq!(records.len(), 2);
-    assert_eq!(records[0].status, InvocationStatus::Retrying);
-    assert_eq!(records[1].status, InvocationStatus::DeadLettered);
-    assert_eq!(records[1].attempts, 2);
-    assert_eq!(records[1].payload_digest.len(), 64);
+    assert_eq!(records[1].status, InvocationStatus::Retrying);
+    assert_eq!(records[0].status, InvocationStatus::DeadLettered);
+    assert_eq!(records[0].attempts, 2);
+    assert_eq!(records[0].payload_digest.len(), 64);
 
     // Fix the function and attach OnSuccess so we can verify redrive executes once.
     let code_path = format!("{FUNCTIONS}/async-default-dlq/code");
@@ -530,11 +531,12 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
 
     let records_after = fixture
         .service
-        .list_invocation_records("root", "async-default-dlq", 10)
+        .list_invocations("root", "async-default-dlq".into())
         .await
-        .unwrap();
+        .unwrap()
+        .invocations;
     assert_eq!(records_after.len(), 3);
-    assert_eq!(records_after[2].status, InvocationStatus::Succeeded);
+    assert_eq!(records_after[0].status, InvocationStatus::Succeeded);
 }
 
 #[tokio::test]
@@ -871,4 +873,38 @@ async fn async_invoke_preserves_first_attempt_ms_across_retries_and_resets_on_re
         redriven_first_ms > first_attempt_ms,
         "redriven first_attempt_ms ({redriven_first_ms}) must reset past original ({first_attempt_ms})"
     );
+}
+
+#[tokio::test]
+async fn history_targets_require_their_own_signed_action() {
+    use contracts::iam_actions::lambda;
+    use function::aws::wire::{X_AMZN_ERROR_TYPE, X_AMZN_REQUEST_ID};
+    let fixture = Fixture::start(PassRole::Lambda).await;
+    let key = fixture
+        .create_scoped_key(
+            "history-denied",
+            json!({
+                "Version":"2012-10-17",
+                "Statement":[{"Effect":"Allow","Action":lambda::GET_FUNCTION,"Resource":"*"}]
+            }),
+        )
+        .await;
+    for (target, body) in [
+        (
+            "GamjaFunction_20260101.ListInvocations",
+            json!({"function":"private"}),
+        ),
+        (
+            "GamjaFunction_20260101.GetInvocation",
+            json!({"function":"private","request_id":"req","started_ms":1}),
+        ),
+    ] {
+        let mut req = fixture.prepare(Method::POST, "/", Some(body));
+        req.headers
+            .insert(contracts::headers::amz::TARGET, target.parse().unwrap());
+        let denied = fixture.send_with_key(&key, "/", req).await;
+        assert_status(&denied, StatusCode::FORBIDDEN);
+        assert_eq!(denied.headers[X_AMZN_ERROR_TYPE], "AccessDeniedException");
+        assert!(!denied.headers[X_AMZN_REQUEST_ID].is_empty());
+    }
 }

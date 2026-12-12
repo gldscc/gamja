@@ -32,7 +32,7 @@ fn submit(runtime: &Runtime, table: u64, body: Bytes) -> Result<Completion> {
         batch.payload_len(),
     )?;
     pending.submit(
-        Action::TableKvBatch(table, batch, Arc::new(AtomicBool::new(false))),
+        Action::TableKvBatch(table, batch, Arc::new(OnceLock::new())),
         0,
     )
 }

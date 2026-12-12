@@ -257,6 +257,8 @@ pub mod lambda {
     pub const ADD_PERMISSION: &str = "lambda:AddPermission";
     pub const REMOVE_PERMISSION: &str = "lambda:RemovePermission";
     pub const GET_POLICY: &str = "lambda:GetPolicy";
+    pub const LIST_INVOCATIONS: &str = "lambda:ListInvocations";
+    pub const GET_INVOCATION: &str = "lambda:GetInvocation";
     pub const LIST_DEAD_LETTERS: &str = "lambda:ListDeadLetters";
     pub const REDRIVE_DEAD_LETTERS: &str = "lambda:RedriveDeadLetters";
 }

@@ -1,6 +1,9 @@
 //! Single-place failure routing SSOT, invocation recording, and DLQ redrive service methods.
 #![forbid(unsafe_code)]
 
+use crate::history::{
+    GetInvocationRequest, InvocationSummary, ListInvocationsRequest, ListInvocationsResponse,
+};
 use std::{future::Future, sync::Arc};
 
 use model::time::now_ms;
@@ -141,16 +144,19 @@ where
         self.async_queue.drain_safety_net_dlq(max_messages).await
     }
 
-    /// Query persisted invocation records for `(namespace, function_name)`.
-    pub async fn list_invocation_records(
+    pub async fn list_invocations(
         &self,
         namespace: &str,
-        function_name: &str,
-        limit: usize,
-    ) -> FunctionResult<Vec<InvocationRecord>> {
-        self.metadata
-            .list_invocation_records(namespace, function_name, limit)
-            .await
+        request: ListInvocationsRequest,
+    ) -> FunctionResult<ListInvocationsResponse> {
+        self.metadata.list_invocations(namespace, request).await
+    }
+    pub async fn get_invocation(
+        &self,
+        namespace: &str,
+        request: GetInvocationRequest,
+    ) -> FunctionResult<InvocationSummary> {
+        self.metadata.get_invocation(namespace, request).await
     }
 
     /// Flush bounded pending invocation records up to `timeout` and release the writer's store

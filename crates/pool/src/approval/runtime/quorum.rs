@@ -162,16 +162,21 @@ impl Runtime {
         table_id: u64,
         encoded_ops: Bytes,
     ) -> Result<bool> {
+        self.project_table_kv_batch(table_id, encoded_ops)
+            .map(|generation| generation.is_some())
+    }
+
+    fn project_table_kv_batch(&self, table_id: u64, encoded_ops: Bytes) -> Result<Option<u64>> {
         self.require_writable()?;
         let store = &self.bound.pool.store;
         if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
-            return table_kv::apply_tkv1_bytes(store, &encoded_ops);
+            return table_kv::apply_tkv1_with_generation(store, &encoded_ops);
         }
         let batch = table_kv::ValidatedTableKvBatch::new(store, encoded_ops)?;
         if batch.is_empty() {
-            return Ok(true);
+            return store.generation().map(Some);
         }
-        let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let applied = Arc::new(std::sync::OnceLock::new());
         let footprint = Footprint::Single([volume::journal::approval::Access {
             resource: Resource::TableKv(table_id),
             start: 0,
@@ -185,7 +190,10 @@ impl Runtime {
                 0,
             )?
             .blocking_wait()?;
-        Ok(applied.load(std::sync::atomic::Ordering::Acquire))
+        applied
+            .get()
+            .copied()
+            .ok_or_else(|| Error::OutcomeUnknown("missing KV projection receipt".into()))
     }
 }
 
@@ -213,6 +221,17 @@ impl contracts::storage::KvDurabilityPort for Runtime {
     fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
         self.commit_table_kv_batch(scope_id, Bytes::copy_from_slice(encoded_ops))?;
         Ok(true)
+    }
+
+    fn commit_kv_ops_with_generation(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<Option<u64>> {
+        let generation = self
+            .project_table_kv_batch(scope_id, Bytes::copy_from_slice(encoded_ops))?
+            .ok_or_else(|| Error::Conflict("KV projection precondition failed".into()))?;
+        Ok(Some(generation))
     }
 
     fn commit_conditional_kv_ops(

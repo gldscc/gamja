@@ -195,7 +195,10 @@ fn staged_charge_survives_consumed_guard_commit_and_rejection() {
         let before_commit = store.budget_stats().used_bytes;
         let wal_before = store.overlay_wal_used_bytes().unwrap();
 
-        let result = staged.commit_kv_ops(overlay_guard);
+        let result = {
+            let (guards, ops) = staged.borrowed_batch();
+            overlay_guard.commit_kv_ops_with_generation(&guards, &ops, COMMIT_TIMEOUT)
+        };
         if reject {
             assert!(matches!(
                 result,
@@ -206,7 +209,7 @@ fn staged_charge_survives_consumed_guard_commit_and_rejection() {
             assert_eq!(store.overlay_wal_used_bytes().unwrap(), wal_before);
             assert_eq!(store.overlay_pending_bytes(), 0);
         } else {
-            result.unwrap();
+            assert_eq!(result.unwrap(), Some(store.generation().unwrap()));
             assert!(store.overlay_wal_used_bytes().unwrap() > wal_before);
             assert_eq!(store.overlay_pending_bytes(), charge);
         }

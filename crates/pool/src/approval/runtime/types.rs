@@ -45,7 +45,7 @@ pub(in crate::approval) enum Action {
     TableKvBatch(
         u64,
         crate::approval::table_kv::ValidatedTableKvBatch,
-        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::OnceLock<Option<u64>>>,
     ),
 }
 

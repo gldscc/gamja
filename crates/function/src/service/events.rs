@@ -52,6 +52,7 @@ pub struct InvocationEventInput<'a> {
     pub namespace: &'a str,
     pub function_name: &'a str,
     pub request_id: &'a str,
+    pub started_ms: u64,
     pub duration_ms: Option<u64>,
     pub attempt: Option<u32>,
     pub error_type: Option<TraceFailure>,
@@ -144,12 +145,13 @@ where
     }
 
     /// Emit `gamja.function.invocation.started` for an async invocation attempt.
-    pub fn publish_async_started(&self, env: &AsyncInvocationEnvelope) {
+    pub fn publish_async_started(&self, env: &AsyncInvocationEnvelope, started_ms: u64) {
         self.publish_invocation_event(InvocationEventInput {
             event_type: TraceEventType::FunctionInvocationStarted,
             namespace: &env.namespace,
             function_name: &env.function_name,
             request_id: &env.request_id,
+            started_ms,
             duration_ms: None,
             attempt: Some(env.attempt + 1),
             error_type: None,
@@ -158,12 +160,18 @@ where
     }
 
     /// Emit `gamja.function.invocation.succeeded` for an async invocation attempt.
-    pub fn publish_async_succeeded(&self, env: &AsyncInvocationEnvelope, duration_ms: u64) {
+    pub fn publish_async_succeeded(
+        &self,
+        env: &AsyncInvocationEnvelope,
+        started_ms: u64,
+        duration_ms: u64,
+    ) {
         self.publish_invocation_event(InvocationEventInput {
             event_type: TraceEventType::FunctionInvocationSucceeded,
             namespace: &env.namespace,
             function_name: &env.function_name,
             request_id: &env.request_id,
+            started_ms,
             duration_ms: Some(duration_ms),
             attempt: Some(env.attempt + 1),
             error_type: None,
@@ -175,6 +183,7 @@ where
     pub fn publish_async_retrying(
         &self,
         env: &AsyncInvocationEnvelope,
+        started_ms: u64,
         duration_ms: u64,
         error_type: TraceFailure,
     ) {
@@ -183,6 +192,7 @@ where
             namespace: &env.namespace,
             function_name: &env.function_name,
             request_id: &env.request_id,
+            started_ms,
             duration_ms: Some(duration_ms),
             attempt: Some(env.attempt + 1),
             error_type: Some(error_type),
@@ -194,6 +204,7 @@ where
     pub fn publish_async_terminal(
         &self,
         env: &AsyncInvocationEnvelope,
+        started_ms: u64,
         routed: FailureRouteOutcome,
         duration_ms: u64,
         attempts: u32,
@@ -212,6 +223,7 @@ where
             namespace: &env.namespace,
             function_name: &env.function_name,
             request_id: &env.request_id,
+            started_ms,
             duration_ms: Some(duration_ms),
             attempt: Some(attempts),
             error_type: Some(error_type),
@@ -288,6 +300,7 @@ fn build_invocation_event(region: &str, input: InvocationEventInput<'_>) -> Trac
     data.function_arn =
         Some(function_arn(region, input.namespace, input.function_name, None).to_gamja_arn());
     data.invocation_id = Some(input.request_id.to_owned());
+    data.started_ms = Some(input.started_ms);
     data.duration_ms = input.duration_ms;
     data.attempt = input.attempt;
     data.error_type = input.error_type.map(|failure| failure.as_str().to_owned());
@@ -332,6 +345,7 @@ mod tests {
                 namespace: "acct-a",
                 function_name: "hello",
                 request_id: "inv-42",
+                started_ms: 42,
                 duration_ms: Some(15),
                 attempt: Some(1),
                 error_type: Some(TraceFailure::from(FunctionErrorKind::Unhandled)),

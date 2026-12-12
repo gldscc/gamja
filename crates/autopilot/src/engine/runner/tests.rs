@@ -400,3 +400,81 @@ async fn dispatch_tool_call_handles_malformed_json_and_ocp_custom_strategy() {
     assert_eq!(last.action, "custom_advisory");
     assert_eq!(last.status, "advisory_emitted");
 }
+
+async fn run_script(
+    max_steps: usize,
+    replies: Vec<serde_json::Value>,
+) -> Result<super::UnlockedLoopOutcome, super::AutopilotError> {
+    use crate::provider::{LlmClient, ModelTier};
+    let config = AutopilotConfig {
+        max_steps,
+        ..Default::default()
+    };
+    let plan = super::LlmLoopPlan {
+        client: Arc::new(LlmClient::new(config).unwrap()),
+        backend: Arc::new(RecordingBackend::ok()),
+        incident_id: None,
+        system_prompt: "Diagnose",
+        user_prompt: "Health?".into(),
+        tools: vec![],
+        initial_tier: ModelTier::Fast,
+        readonly_only: true,
+        maintenance_active: false,
+        now_ms: 1,
+    };
+    let mut replies = replies.into_iter();
+    super::run_loop(plan, async |_, _, _, _| {
+        let reply = replies.next().expect("unexpected extra completion");
+        Ok((
+            serde_json::from_value(reply).unwrap(),
+            ScrubReport::default(),
+        ))
+    })
+    .await
+}
+
+#[tokio::test]
+async fn tool_calls_report_the_enforced_step_cap() {
+    for (limit, label) in [(1, "1 step"), (2, "2 steps"), (8, "8 steps")] {
+        let replies = (0..limit)
+            .map(|i| {
+                serde_json::json!({"choices":[{"message":{
+                    "role":"assistant", "tool_calls":[{"id":i.to_string(), "type":"function",
+                    "function":{"name":"get_cluster_health","arguments":"{}"}}]
+                }}]})
+            })
+            .collect();
+        let outcome = run_script(limit, replies).await.unwrap();
+        assert_eq!(outcome.steps_taken, limit);
+        assert!(outcome.step_cap_reached);
+        assert_eq!(
+            outcome.final_text,
+            format!("Autopilot stopped at maximum step cap ({label}).")
+        );
+        assert_eq!(
+            outcome.pending_audits.last().unwrap().status,
+            "step_cap_reached"
+        );
+    }
+}
+
+#[tokio::test]
+async fn natural_completion_before_or_at_limit_does_not_report_a_cap() {
+    for limit in [2, 1] {
+        let reply =
+            serde_json::json!({"choices":[{"message":{"role":"assistant","content":"Healthy"}}]});
+        let outcome = run_script(limit, vec![reply]).await.unwrap();
+        assert_eq!(outcome.steps_taken, 1);
+        assert!(!outcome.step_cap_reached);
+        assert_eq!(outcome.final_text, "Healthy");
+        assert!(outcome.pending_audits.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn empty_choices_at_limit_remain_a_provider_error() {
+    assert!(
+        matches!(run_script(1, vec![serde_json::json!({"choices":[]})]).await,
+        Err(super::AutopilotError::Provider(message)) if message.contains("zero choices"))
+    );
+}

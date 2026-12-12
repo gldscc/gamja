@@ -1,18 +1,23 @@
 //! Atomic single-item transition projection across Primary Row, LSIs, TTL, `vec_delta`, and CDC.
 
 mod preimage;
+mod split_fence;
 
 pub(crate) use preimage::load_row_preimage_tx;
 pub use preimage::{load_row_tx, load_row_tx_with_limit};
+pub use split_fence::{
+    check_split_range, enforce_split_range_snapshot, enforce_split_range_tx,
+    load_split_state_snapshot, load_split_state_tx,
+};
 
 use crate::{
     engine::{
         cdc_gate::{CdcEmission, maybe_emit_cdc_tx},
         codec::{
-            SplitFenceState, TableCounters, decode_lsi_value_with_limit,
-            decode_row_from_snapshot_with_limit, encode_lsi_value_with_limit,
-            encode_row_for_write_tx_with_limit, encode_vec_delta_live, encode_vec_delta_tombstone,
-            release_slab_row_tx, snapshot_row_is_visible, stored_row_logical_bytes,
+            TableCounters, decode_lsi_value_with_limit, decode_row_from_snapshot_with_limit,
+            encode_lsi_value_with_limit, encode_row_for_write_tx_with_limit, encode_vec_delta_live,
+            encode_vec_delta_tombstone, release_slab_row_tx, snapshot_row_is_visible,
+            stored_row_logical_bytes,
         },
         write_tx::TableWriteTx,
     },
@@ -30,53 +35,6 @@ pub fn load_schema_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableSchem
     let key = keys::meta_key(table_id, b"schema")?;
     tx.with_value(&key, contracts::table::decode_table_schema)?
         .ok_or(Error::NotFound)
-}
-
-/// Loads `SplitFenceState` from `tx`, defaulting to unbounded epoch 1 if unset.
-pub fn load_split_state_tx(tx: &TableWriteTx, table_id: TableId) -> Result<SplitFenceState> {
-    let key = keys::meta_key(table_id, b"split_state")?;
-    Ok(tx
-        .with_value(&key, SplitFenceState::decode)?
-        .unwrap_or_default())
-}
-
-/// Loads `SplitFenceState` from `snap`, defaulting to unbounded epoch 1 if unset.
-pub fn load_split_state_snapshot(
-    snap: &volume::Snapshot,
-    table_id: TableId,
-) -> Result<SplitFenceState> {
-    let key = keys::meta_key(table_id, b"split_state")?;
-    Ok(snap
-        .get_with(&key, SplitFenceState::decode)?
-        .unwrap_or_default())
-}
-
-/// Verifies that `pk` falls inside `fence`'s active split range for `table_id`.
-pub fn check_split_range(fence: &SplitFenceState, table_id: TableId, pk: &KeyScalar) -> Result<()> {
-    let pk_ord = pk.encode_order_key()?;
-    if !fence.contains(&pk_ord) {
-        return Err(contracts::table::partition_out_of_split_range(
-            table_id,
-            fence.epoch,
-        ));
-    }
-    Ok(())
-}
-
-/// Verifies that `pk` is within the active non-sealed split range for `table_id`.
-pub fn enforce_split_range_tx(tx: &TableWriteTx, table_id: TableId, pk: &KeyScalar) -> Result<()> {
-    let fence = load_split_state_tx(tx, table_id)?;
-    check_split_range(&fence, table_id, pk)
-}
-
-/// Verifies against a `volume::Snapshot` that `pk` is within the active non-sealed split range.
-pub fn enforce_split_range_snapshot(
-    snap: &volume::Snapshot,
-    table_id: TableId,
-    pk: &KeyScalar,
-) -> Result<()> {
-    let fence = load_split_state_snapshot(snap, table_id)?;
-    check_split_range(&fence, table_id, pk)
 }
 
 /// Input parameters for [`apply_item_transition`].

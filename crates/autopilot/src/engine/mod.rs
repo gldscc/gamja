@@ -586,14 +586,13 @@ fn format_prescription_summary(rx: &DecisionPrescription) -> String {
 pub use model::time::now_ms;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod test_support {
     use crate::{
-        playbooks::BoxFuture,
+        playbooks::{BoxFuture, ClusterBackend},
         policy::{Tier0Tool, Tier1Action, Tier2Action},
     };
 
-    struct NoopBackend;
+    pub(super) struct NoopBackend;
     impl ClusterBackend for NoopBackend {
         fn execute_tier0<'a>(
             &'a self,
@@ -616,6 +615,12 @@ mod tests {
             Box::pin(async { Ok(serde_json::json!({})) })
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{test_support::NoopBackend, *};
+    use crate::policy::Tier2Action;
 
     fn card(id: &str, status: ApprovalCardStatus, ts: u64) -> HumanApprovalCard {
         HumanApprovalCard {

@@ -118,37 +118,59 @@ pub fn scrub_outbound(input: &str) -> ScrubOutcome {
 /// Recursively scrub all string values inside a JSON value.
 pub fn scrub_json_value(value: &serde_json::Value) -> (serde_json::Value, ScrubReport) {
     let mut report = ScrubReport::default();
-    let scrubbed = scrub_json_inner(value, &mut report);
+    let mut scrubbed = value.clone();
+    scrub_json_value_in_place(&mut scrubbed, &mut report);
     (scrubbed, report)
 }
 
-fn scrub_json_inner(value: &serde_json::Value, report: &mut ScrubReport) -> serde_json::Value {
+/// Scrub an owned payload into the caller's cumulative report.
+pub(crate) fn scrub_json_value_in_place(value: &mut serde_json::Value, report: &mut ScrubReport) {
+    scrub_json_inner(value, report, false);
+}
+
+fn scrub_json_inner(value: &mut serde_json::Value, report: &mut ScrubReport, sensitive: bool) {
+    use serde_json::Value;
     match value {
-        serde_json::Value::String(s) => {
+        Value::String(s) if sensitive => {
+            if !s.is_empty() && !s.starts_with("[REDACTED:") {
+                report.record(RedactionKind::Secret, 1);
+                *s = RedactionKind::Secret.tag().to_owned();
+            }
+        }
+        Value::String(s) => {
             let outcome = scrub_outbound(s);
             report.merge(&outcome.report);
-            serde_json::Value::String(outcome.sanitized)
-        }
-        serde_json::Value::Array(arr) => serde_json::Value::Array(
-            arr.iter()
-                .map(|item| scrub_json_inner(item, report))
-                .collect(),
-        ),
-        serde_json::Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                let k_out = scrub_outbound(k);
-                report.merge(&k_out.report);
-                let v_out = if is_sensitive_json_key(k) {
-                    redact_sensitive_json_value(v, report)
-                } else {
-                    scrub_json_inner(v, report)
-                };
-                out.insert(k_out.sanitized, v_out);
+            if outcome.report.had_redactions() {
+                *s = outcome.sanitized;
             }
-            serde_json::Value::Object(out)
         }
-        other => other.clone(),
+        Value::Array(items) => {
+            for item in items {
+                scrub_json_inner(item, report, sensitive);
+            }
+        }
+        Value::Object(map) => {
+            let mut renamed = Vec::new();
+            for (index, (key, item)) in map.iter_mut().enumerate() {
+                let outcome = scrub_outbound(key);
+                report.merge(&outcome.report);
+                if outcome.report.had_redactions() {
+                    renamed.push((index, outcome.sanitized));
+                }
+                scrub_json_inner(item, report, is_sensitive_json_key(key));
+            }
+            // Replay only maps with changed keys in original order so the last collision wins.
+            if !renamed.is_empty() {
+                let mut names = renamed.into_iter().peekable();
+                for (index, (key, item)) in std::mem::take(map).into_iter().enumerate() {
+                    let name = names
+                        .next_if(|(i, _)| *i == index)
+                        .map_or(key, |(_, name)| name);
+                    map.insert(name, item);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
@@ -169,27 +191,4 @@ fn is_sensitive_json_key(key: &str) -> bool {
             | "client_secret"
             | "bearer_token"
     )
-}
-
-fn redact_sensitive_json_value(
-    value: &serde_json::Value,
-    report: &mut ScrubReport,
-) -> serde_json::Value {
-    match value {
-        serde_json::Value::String(s) => {
-            if s.is_empty() || s.starts_with("[REDACTED:") {
-                serde_json::Value::String(s.clone())
-            } else {
-                report.record(RedactionKind::Secret, 1);
-                serde_json::Value::String(RedactionKind::Secret.tag().to_owned())
-            }
-        }
-        serde_json::Value::Array(arr) => serde_json::Value::Array(
-            arr.iter()
-                .map(|item| redact_sensitive_json_value(item, report))
-                .collect(),
-        ),
-        serde_json::Value::Object(_) => scrub_json_inner(value, report),
-        other => other.clone(),
-    }
 }

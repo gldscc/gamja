@@ -1,5 +1,6 @@
 //! Compact deterministic binary encodings for table rows, LSI entries, and `SlabPort` extents.
 
+pub(crate) mod cold_manifest;
 mod meta;
 #[cfg(test)]
 mod row_frame_tests;

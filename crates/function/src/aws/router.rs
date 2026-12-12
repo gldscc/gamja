@@ -145,6 +145,8 @@ pub enum LambdaRoute {
     },
     EventSourceMapping(EsmRoute),
     Policy(PolicyRoute),
+    ListInvocations(crate::history::ListInvocationsRequest),
+    GetInvocation(crate::history::GetInvocationRequest),
     ListDeadLetters(crate::dlq::ListDeadLettersRequest),
     RedriveDeadLetters(crate::dlq::RedriveDeadLettersRequest),
 }
@@ -247,6 +249,24 @@ struct RouteParser<'a> {
 impl RouteParser<'_> {
     fn parse_matched(&self, matched: RouteMatch) -> FunctionResult<ParsedRoute> {
         match matched {
+            RouteMatch::ListInvocations => {
+                let body: crate::history::ListInvocationsRequest = parse_body(&self.req.body)?;
+                validate_function_name(&body.function)?;
+                let arn = self.arn(&body.function, None);
+                Ok((
+                    RouteAuthorization::new(action::LIST_INVOCATIONS, arn),
+                    LambdaRoute::ListInvocations(body),
+                ))
+            }
+            RouteMatch::GetInvocation => {
+                let body: crate::history::GetInvocationRequest = parse_body(&self.req.body)?;
+                validate_function_name(&body.function)?;
+                let arn = self.arn(&body.function, None);
+                Ok((
+                    RouteAuthorization::new(action::GET_INVOCATION, arn),
+                    LambdaRoute::GetInvocation(body),
+                ))
+            }
             RouteMatch::ListDeadLetters => {
                 parse_list_dead_letters(self.req, self.region, self.namespace)
             }

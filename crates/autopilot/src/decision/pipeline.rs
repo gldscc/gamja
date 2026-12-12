@@ -90,7 +90,8 @@ async fn evaluate_tier1_rule(
     let mut audit_seq = None;
     let exec_ctx = ExecutionContext::new(ctx.actor, ctx.actor, "autonomous tier-1 remediation");
 
-    let status = match PolicyGate::evaluate(t1.name(), &json_args, ctx.maintenance_active) {
+    let status = match PolicyGate::evaluate(t1.name(), &json_args, ctx.maintenance_marker.is_some())
+    {
         PolicyDecision::ExecuteTier1(gated) => {
             match gated.dispatch_backend(ctx.backend, &exec_ctx).await {
                 Ok(_) => {

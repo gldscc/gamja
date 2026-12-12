@@ -168,6 +168,8 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(lambda::ADD_PERMISSION, "function", false, &[]),
     spec(lambda::REMOVE_PERMISSION, "function", false, &[]),
     spec(lambda::GET_POLICY, "function", true, &[]),
+    spec(lambda::LIST_INVOCATIONS, "function", true, &[]),
+    spec(lambda::GET_INVOCATION, "function", true, &[]),
     spec(lambda::LIST_DEAD_LETTERS, "function", true, &[]),
     spec(lambda::REDRIVE_DEAD_LETTERS, "function", false, &[]),
     // dynamodb

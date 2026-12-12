@@ -501,7 +501,7 @@ impl ReplicatedTableKvBridge {
         })
     }
 
-    fn apply_encoded(store: &Store, encoded_ops: &[u8]) -> Result<bool> {
+    fn apply_encoded(store: &Store, encoded_ops: &[u8]) -> Result<Option<u64>> {
         let decoded = contracts::storage::decode_tkv1_ops(
             encoded_ops,
             &contracts::storage::Tkv1Limits::default(),
@@ -521,12 +521,7 @@ impl ReplicatedTableKvBridge {
                 }
             }
         }
-        if guards.is_empty() {
-            store.commit_kv_ops(&ops, Duration::from_secs(5))?;
-            Ok(true)
-        } else {
-            store.commit_kv_ops_checked(&guards, &ops, Duration::from_secs(5))
-        }
+        store.commit_kv_ops_checked_with_generation(&guards, &ops, Duration::from_secs(5))
     }
 }
 
@@ -540,15 +535,26 @@ impl crate::engine::KvDurabilityPort for ReplicatedTableKvBridge {
         Ok(())
     }
 
-    fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+    fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
+        self.commit_kv_ops_with_generation(scope_id, encoded_ops)
+            .map(|_| true)
+    }
+
+    fn commit_kv_ops_with_generation(
+        &self,
+        _scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<Option<u64>> {
         if !self.is_primary.load(std::sync::atomic::Ordering::Acquire) {
             return Err(model::Error::Conflict(
                 "follower shard is write-fenced".into(),
             ));
         }
-        Self::apply_encoded(&self.primary_store, encoded_ops)?;
+        let generation = Self::apply_encoded(&self.primary_store, encoded_ops)?;
         Self::apply_encoded(&self.follower_store, encoded_ops)?;
-        Ok(true)
+        generation
+            .map(Some)
+            .ok_or_else(|| model::Error::Conflict("failed replicated KV precondition".into()))
     }
 }
 
