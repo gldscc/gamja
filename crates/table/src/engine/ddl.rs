@@ -25,7 +25,6 @@ enum DeleteScope {
 }
 
 struct DeleteTablePlan {
-    schema_name: String,
     local_schema_key: Vec<u8>,
     global_id_key: Vec<u8>,
     global_name_key: Vec<u8>,
@@ -209,12 +208,7 @@ impl TableEngine {
                 Ok(())
             })?;
             let commit_gen = self.store.generation()?;
-            if bind_name {
-                self.schema_catalog.record_upserted(schema, commit_gen);
-            } else {
-                self.schema_catalog
-                    .record_hidden_created(schema, commit_gen);
-            }
+            self.schema_catalog.record_upserted(schema, commit_gen);
             (commit_gen, pending)
         };
         pending.flush();
@@ -354,13 +348,11 @@ impl TableEngine {
                     global_name_key: global_table_name_key(&schema.name)?,
                     global_id_key: global_table_id_key(table_id)?,
                     global_generation_key: global_table_generation_key(table_id)?,
-                    schema_name: schema.name,
                     local_schema_key,
                 };
                 let pending = self.delete_table_pages(&ctx, &plan)?;
                 let generation = self.store.generation()?;
-                self.schema_catalog
-                    .finish_delete(table_id, &plan.schema_name, generation);
+                self.schema_catalog.finish_delete(table_id, generation);
                 (pending, generation)
             };
             Ok::<_, Error>(result)
