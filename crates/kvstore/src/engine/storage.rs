@@ -7,8 +7,8 @@ use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
     BatchWriteTableOps, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition,
     MAX_BATCH_GET_ITEMS, MAX_BATCH_WRITE_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS,
-    PutItemReq, QueryReq, QueryResp, ReturnValues, TableKey, TableRpcRequest, TransactWriteAction,
-    TransactWriteReq, encode_rpc_request, validate_item,
+    PutItemReq, QueryReq, QueryResp, ReturnValues, TableId, TableKey, TableRpcRequest,
+    TransactWriteAction, TransactWriteReq, encode_rpc_request, validate_item,
 };
 use model::ErrorKind;
 
@@ -81,14 +81,17 @@ impl KvEngine {
         condition: Option<ConditionExpr>,
     ) -> Result<(), WriteErr> {
         preflight_item(&item).map_err(WriteErr::Fatal)?;
-        let req = PutItemReq {
+        let rpc = TableRpcRequest::PutItem(PutItemReq {
             table_id: self.table_id,
             item,
             condition,
             return_values: ReturnValues::None,
+        });
+        preflight_rpc(&rpc).map_err(WriteErr::Fatal)?;
+        let TableRpcRequest::PutItem(req) = &rpc else {
+            unreachable!()
         };
-        preflight_rpc(&TableRpcRequest::PutItem(req.clone())).map_err(WriteErr::Fatal)?;
-        self.table.put_item(&req).map(|_| ()).map_err(map_write_err)
+        self.table.put_item(req).map(|_| ()).map_err(map_write_err)
     }
 
     pub(crate) fn get_raw_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
@@ -225,20 +228,18 @@ impl KvEngine {
             return Ok(0);
         }
 
-        let chunks = self.plan_fenced_delete_chunks(&meta_key, &fence_cond, to_delete)?;
-        let last_idx = chunks.len().saturating_sub(1);
+        let chunks = plan_fenced_deletes(
+            self.table_id,
+            meta_key,
+            fence_cond,
+            to_delete,
+            delete_tombstone,
+        )?;
         let mut reclaimed = 0usize;
-
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            let chunk_len = chunk.len();
-            let actions = self.build_fenced_delete_actions(
-                &meta_key,
-                &fence_cond,
-                chunk,
-                idx == last_idx && delete_tombstone,
-            );
-            match self.transact_write_cond(actions) {
-                Ok(()) => reclaimed += chunk_len,
+        for req in chunks {
+            let chunk_len = req.items.len() - 1;
+            match self.table.transact_write(&req).map_err(map_write_err) {
+                Ok(_) => reclaimed += chunk_len,
                 // Concurrent writer mutated, recreated, or reaped `M`; stop immediately.
                 Err(WriteErr::Conflict) => break,
                 Err(WriteErr::Fatal(e)) => return Err(e),
@@ -246,86 +247,6 @@ impl KvEngine {
         }
 
         Ok(reclaimed)
-    }
-
-    fn build_fenced_delete_actions(
-        &self,
-        meta_key: &TableKey,
-        fence_cond: &ConditionExpr,
-        subrow_keys: Vec<TableKey>,
-        delete_meta: bool,
-    ) -> Vec<TransactWriteAction> {
-        let mut actions = Vec::with_capacity(subrow_keys.len() + 1);
-        if delete_meta {
-            actions.push(TransactWriteAction::Delete {
-                table_id: self.table_id,
-                key: meta_key.clone(),
-                condition: Some(fence_cond.clone()),
-            });
-        } else {
-            actions.push(TransactWriteAction::ConditionCheck {
-                table_id: self.table_id,
-                key: meta_key.clone(),
-                condition: fence_cond.clone(),
-            });
-        }
-        for key in subrow_keys {
-            actions.push(TransactWriteAction::Delete {
-                table_id: self.table_id,
-                key,
-                condition: None,
-            });
-        }
-        actions
-    }
-
-    fn plan_fenced_delete_chunks(
-        &self,
-        meta_key: &TableKey,
-        fence_cond: &ConditionExpr,
-        keys: Vec<TableKey>,
-    ) -> Result<Vec<Vec<TableKey>>, RespValue> {
-        let max_per_tx = MAX_TRANSACT_WRITE_ITEMS.saturating_sub(1);
-        let mut chunks: Vec<Vec<TableKey>> = Vec::new();
-        let mut cur: Vec<TableKey> = Vec::new();
-        for key in keys {
-            if cur.len() >= max_per_tx {
-                chunks.push(std::mem::take(&mut cur));
-            }
-            cur.push(key);
-            let req = TransactWriteReq {
-                client_request_token: None,
-                items: self.build_fenced_delete_actions(meta_key, fence_cond, cur.clone(), true),
-            };
-            if preflight_rpc(&TableRpcRequest::TransactWrite(req)).is_err() {
-                let Some(last) = cur.pop() else {
-                    return Err(RespValue::error(
-                        "ERR write operation exceeds TablePort frame budget",
-                    ));
-                };
-                if cur.is_empty() {
-                    return Err(RespValue::error(
-                        "ERR write operation exceeds TablePort frame budget",
-                    ));
-                }
-                chunks.push(std::mem::take(&mut cur));
-                cur.push(last);
-                let single = TransactWriteReq {
-                    client_request_token: None,
-                    items: self.build_fenced_delete_actions(
-                        meta_key,
-                        fence_cond,
-                        cur.clone(),
-                        true,
-                    ),
-                };
-                preflight_rpc(&TableRpcRequest::TransactWrite(single))?;
-            }
-        }
-        if !cur.is_empty() {
-            chunks.push(cur);
-        }
-        Ok(chunks)
     }
 
     /// Chunked `BatchGetReq` in slices of `MAX_BATCH_GET_ITEMS` (100), explicitly
@@ -373,7 +294,7 @@ impl KvEngine {
         if ops.is_empty() {
             return Ok(());
         }
-        let chunks = self.plan_batch_write_chunks(ops)?;
+        let chunks = plan_batch_write_chunks(self.table_id, ops)?;
         for chunk in chunks {
             let mut pending = chunk;
             for _attempt in 0..=MAX_UNPROCESSED_RETRIES {
@@ -403,56 +324,6 @@ impl KvEngine {
         Ok(())
     }
 
-    fn plan_batch_write_chunks(
-        &self,
-        ops: Vec<BatchWriteOp>,
-    ) -> Result<Vec<Vec<BatchWriteOp>>, RespValue> {
-        for op in &ops {
-            if let BatchWriteOp::Put(item) = op {
-                preflight_item(item)?;
-            }
-        }
-        let mut chunks: Vec<Vec<BatchWriteOp>> = Vec::new();
-        let mut cur: Vec<BatchWriteOp> = Vec::new();
-        for op in ops {
-            if cur.len() >= MAX_BATCH_WRITE_ITEMS {
-                chunks.push(std::mem::take(&mut cur));
-            }
-            cur.push(op);
-            let req = BatchWriteReq {
-                tables: vec![BatchWriteTableOps {
-                    table_id: self.table_id,
-                    ops: cur.clone(),
-                }],
-            };
-            if preflight_rpc(&TableRpcRequest::BatchWrite(req)).is_err() {
-                let Some(last) = cur.pop() else {
-                    return Err(RespValue::error(
-                        "ERR write operation exceeds TablePort frame budget",
-                    ));
-                };
-                if cur.is_empty() {
-                    return Err(RespValue::error(
-                        "ERR write operation exceeds TablePort frame budget",
-                    ));
-                }
-                chunks.push(std::mem::take(&mut cur));
-                cur.push(last);
-                let single = BatchWriteReq {
-                    tables: vec![BatchWriteTableOps {
-                        table_id: self.table_id,
-                        ops: cur.clone(),
-                    }],
-                };
-                preflight_rpc(&TableRpcRequest::BatchWrite(single))?;
-            }
-        }
-        if !cur.is_empty() {
-            chunks.push(cur);
-        }
-        Ok(chunks)
-    }
-
     /// Execute an atomic `TransactWriteReq` with preflight item & frame size validation.
     pub(crate) fn transact_write_cond(
         &self,
@@ -466,13 +337,16 @@ impl KvEngine {
                 preflight_item(item).map_err(WriteErr::Fatal)?;
             }
         }
-        let req = TransactWriteReq {
+        let rpc = TableRpcRequest::TransactWrite(TransactWriteReq {
             client_request_token: None,
             items: actions,
+        });
+        preflight_rpc(&rpc).map_err(WriteErr::Fatal)?;
+        let TableRpcRequest::TransactWrite(req) = &rpc else {
+            unreachable!()
         };
-        preflight_rpc(&TableRpcRequest::TransactWrite(req.clone())).map_err(WriteErr::Fatal)?;
         self.table
-            .transact_write(&req)
+            .transact_write(req)
             .map(|_| ())
             .map_err(map_write_err)
     }
@@ -557,3 +431,129 @@ fn map_write_err(err: model::Error) -> WriteErr {
         WriteErr::Fatal(map_table_err(err))
     }
 }
+
+fn plan_batch_write_chunks(
+    table_id: TableId,
+    ops: Vec<BatchWriteOp>,
+) -> Result<Vec<Vec<BatchWriteOp>>, RespValue> {
+    for op in &ops {
+        if let BatchWriteOp::Put(item) = op {
+            preflight_item(item)?;
+        }
+    }
+    plan_chunks(ops.into_iter(), MAX_BATCH_WRITE_ITEMS, |ops, _| {
+        check_batch(table_id, ops)
+    })
+}
+
+fn check_batch(
+    table_id: TableId,
+    ops: Vec<BatchWriteOp>,
+) -> (Vec<BatchWriteOp>, Result<(), RespValue>) {
+    let rpc = TableRpcRequest::BatchWrite(BatchWriteReq {
+        tables: vec![BatchWriteTableOps { table_id, ops }],
+    });
+    let result = preflight_rpc(&rpc);
+    let TableRpcRequest::BatchWrite(mut req) = rpc else {
+        unreachable!()
+    };
+    let table = req.tables.remove(0);
+    (table.ops, result)
+}
+
+fn plan_fenced_deletes(
+    table_id: TableId,
+    key: TableKey,
+    condition: ConditionExpr,
+    keys: Vec<TableKey>,
+    delete_tombstone: bool,
+) -> Result<Vec<TransactWriteReq>, RespValue> {
+    let deletes = keys.into_iter().map(|key| TransactWriteAction::Delete {
+        table_id,
+        key,
+        condition: None,
+    });
+    let request = |mut items: Vec<TransactWriteAction>, last: bool| {
+        let fence = if last && delete_tombstone {
+            TransactWriteAction::Delete {
+                table_id,
+                key: key.clone(),
+                condition: Some(condition.clone()),
+            }
+        } else {
+            TransactWriteAction::ConditionCheck {
+                table_id,
+                key: key.clone(),
+                condition: condition.clone(),
+            }
+        };
+        items.insert(0, fence);
+        TransactWriteReq {
+            client_request_token: None,
+            items,
+        }
+    };
+    let chunks = plan_chunks(deletes, MAX_TRANSACT_WRITE_ITEMS - 1, |items, last| {
+        let rpc = TableRpcRequest::TransactWrite(request(items, last));
+        let result = preflight_rpc(&rpc);
+        let TableRpcRequest::TransactWrite(mut req) = rpc else {
+            unreachable!()
+        };
+        req.items.remove(0);
+        (req.items, result)
+    })?;
+    let count = chunks.len();
+    Ok(chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, items)| request(items, i + 1 == count))
+        .collect())
+}
+
+/// Move each count-bounded candidate through the codec once. Only rejected
+/// candidates need a search for the longest valid prefix. Both size and
+/// per-operation validation failures persist when more operations are appended.
+fn plan_chunks<T>(
+    mut input: impl ExactSizeIterator<Item = T>,
+    limit: usize,
+    mut check: impl FnMut(Vec<T>, bool) -> (Vec<T>, Result<(), RespValue>),
+) -> Result<Vec<Vec<T>>, RespValue> {
+    let mut chunks = Vec::new();
+    let mut pending = Vec::new();
+    loop {
+        pending.extend(input.by_ref().take(limit - pending.len()));
+        if pending.is_empty() {
+            return Ok(chunks);
+        }
+        let (mut candidate, result) = check(pending, input.len() == 0);
+        if result.is_ok() {
+            chunks.push(candidate);
+            pending = Vec::new();
+            continue;
+        }
+        let mut good = 0;
+        let mut bad = candidate.len();
+        while good + 1 < bad {
+            let mid = (good + bad) / 2;
+            let suffix = candidate.split_off(mid);
+            let (prefix, result) = check(candidate, false);
+            if result.is_ok() {
+                good = mid;
+            } else {
+                bad = mid;
+            }
+            candidate = prefix;
+            candidate.extend(suffix);
+        }
+        if good == 0 {
+            return Err(RespValue::error(
+                "ERR write operation exceeds TablePort frame budget",
+            ));
+        }
+        pending = candidate.split_off(good);
+        chunks.push(candidate);
+    }
+}
+
+#[cfg(test)]
+mod tests;
