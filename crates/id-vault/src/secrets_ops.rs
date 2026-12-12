@@ -57,15 +57,7 @@ impl SecretsManager {
         let data = body.get("data").unwrap_or(body);
         let secret_string = serde_json::to_string(data).map_err(Error::backend)?;
         let branch = normalize_branch(opts.branch.as_deref())?;
-        let exists = self
-            .load_meta(caller.principal.namespace(), &branch, path)?
-            .is_some();
-        let req = json!({ "Name": path, "SecretId": path, "SecretString": secret_string });
-        let out = if exists {
-            self.put_secret_value(&req, caller, &branch)?
-        } else {
-            self.create_secret(&req, caller, &branch)?
-        };
+        let out = self.write_vault_secret(path, secret_string, caller, &branch)?;
         Ok(json!({
             "data": {
                 "version": out.get("VersionId").cloned().unwrap_or(Value::Null),
