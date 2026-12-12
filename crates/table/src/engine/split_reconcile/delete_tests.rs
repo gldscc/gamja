@@ -125,14 +125,15 @@ fn resume_suffix(
 ) -> Result<()> {
     trace.events.lock().clear();
     if shard == 1 {
+        let (range_start, range_end) = row_pk_bounds(TID, &[], None)?;
         let mut window = SplitReconcileWindow {
             table_id: TID,
             op_id: 19,
-            start_pk: &[],
-            end_pk: None,
+            range_start,
+            range_end,
             after_row_key: cursor.as_deref(),
-            page_end_inclusive: None,
-            live_row_keys: &[],
+            is_final_page: true,
+            live_row_keys: Vec::new(),
         };
         let import = WriteContext {
             table_id: TID,
