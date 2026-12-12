@@ -369,13 +369,7 @@ impl SecretsManager {
             is_binary,
         };
         for st in stages {
-            if st == "AWSCURRENT"
-                && let Some(prev) = meta.version_stages.get("AWSCURRENT").cloned()
-                && prev != ver_id
-            {
-                meta.version_stages.insert("AWSPREVIOUS".to_owned(), prev);
-            }
-            meta.version_stages.insert(st.clone(), ver_id.clone());
+            meta.assign_stage(st, &ver_id);
         }
         meta.last_changed_ms = now;
         Ok(rec)
