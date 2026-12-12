@@ -8,7 +8,7 @@ use crate::engine::{
     hybrid::codec::ColdSparseManifest,
     vector_tiering::ColdVectorManifest,
 };
-use crate::keys::is_row_key;
+use crate::keys::{ColdManifestKind, is_row_key};
 use branch::keys as bkeys;
 use contracts::{
     auto_rag::{AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX},
@@ -17,7 +17,7 @@ use contracts::{
     },
     table::TABLE_KEY_PREFIX,
 };
-use model::{Result, binary::Magic};
+use model::Result;
 use std::sync::Arc;
 use volume::{Snapshot, Store, tree::MAX_SCAN};
 
@@ -139,23 +139,15 @@ fn emit_table_value_extents(
     }
     emit_tagged_slab_ptrs(raw, sink)?;
 
-    // Also inspect cold vector/sparse manifests (inline or slab-spilled).
-    if raw.starts_with(Magic::TableColdVectorManifest.as_bytes()) {
-        emit_cold_vector_manifest(raw, sink)?;
-    } else if raw.starts_with(Magic::TableColdSparse.as_bytes()) {
-        emit_cold_sparse_manifest(raw, sink)?;
-    } else if matches!(
-        raw.first().copied(),
-        Some(ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI)
-    ) && let Ok(decoded) = decode_raw_or_slab(slab, raw)
-    {
-        if decoded.starts_with(Magic::TableColdVectorManifest.as_bytes()) {
-            emit_cold_vector_manifest(&decoded, sink)?;
-        } else if decoded.starts_with(Magic::TableColdSparse.as_bytes()) {
-            emit_cold_sparse_manifest(&decoded, sink)?;
-        }
+    // Only cold manifests own nested extents. Ordinary spills are opaque leaves.
+    let Some(kind) = ColdManifestKind::from_key(user_key) else {
+        return Ok(());
+    };
+    let manifest = decode_raw_or_slab(slab, raw)?;
+    match kind {
+        ColdManifestKind::Dense => emit_cold_vector_manifest(&manifest, sink),
+        ColdManifestKind::Sparse => emit_cold_sparse_manifest(&manifest, sink),
     }
-    Ok(())
 }
 
 fn emit_cold_vector_manifest(bytes: &[u8], sink: &mut dyn ExtentRootSink) -> Result<()> {
@@ -214,7 +206,17 @@ fn scan_prefix(
 mod tests {
     use super::*;
     use crate::engine::{TableEngine, codec::SLAB_SPILL_THRESHOLD_BYTES};
+    use crate::{
+        keys,
+        test_support::{
+            K4TableCluster, ReplicatedTableKvBridge, assert_zero_residual_storage, tkey,
+        },
+    };
     use bytes::Bytes;
+    use contracts::{
+        branch::BranchId,
+        storage::{KvBatchOp, KvDurabilityPort, encode_tkv1_ops},
+    };
     use contracts::{
         slab::{Codec, CompactReport, ContentId, SlabId, StagedExtents},
         table::{
@@ -234,6 +236,7 @@ mod tests {
     struct CountingSlab {
         live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
         next_off: Mutex<u32>,
+        reads: Mutex<Vec<ExtentPtr>>,
     }
 
     impl CountingSlab {
@@ -279,6 +282,7 @@ mod tests {
             Ok(*ptr)
         }
         fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+            self.reads.lock().push(*ptr);
             self.live
                 .lock()
                 .get(&ptr.byte_offset)
@@ -301,6 +305,184 @@ mod tests {
         fn compact(&self) -> Result<CompactReport> {
             Ok(CompactReport::default())
         }
+    }
+
+    fn spill(ptrs: &[ExtentPtr]) -> Result<Vec<u8>> {
+        let mut raw = if ptrs.len() == 1 {
+            vec![ROW_TAG_SLAB]
+        } else {
+            let mut raw = vec![ROW_TAG_SLAB_MULTI];
+            raw.extend_from_slice(&(ptrs.len() as u16).to_be_bytes());
+            raw
+        };
+        for ptr in ptrs {
+            ptr.encode_into(&mut raw)?;
+        }
+        Ok(raw)
+    }
+
+    #[test]
+    fn only_manifest_keys_read_spills_and_manifest_failures_abort_tracing() -> Result<()> {
+        let slab = CountingSlab::default();
+        let child = slab.put(b"bucket")?;
+        let manifest = ColdSparseManifest {
+            manifest_epoch: 1,
+            buckets: BTreeMap::from([(1, child)]),
+        }
+        .encode()?;
+        let (a, b) = manifest.split_at(manifest.len() / 2);
+        let outer = [slab.put(a)?, slab.put(b)?];
+        let raw = spill(&outer)?;
+        let tid = TableId(1);
+        let key = keys::sparse_cold_meta_key(tid, 1)?;
+        let mut near = key.clone();
+        near.push(b'0');
+        let trace = |key: &[u8], value: &[u8]| -> Result<Vec<ExtentPtr>> {
+            let mut roots = Vec::new();
+            emit_table_value_extents(key, value, &slab, &mut |root: TracedExtentRoot| {
+                roots.push(root.ptr);
+                Ok(())
+            })?;
+            Ok(roots)
+        };
+        for ordinary in [
+            keys::row_key(tid, &tkey("row", None))?,
+            keys::cdc_key(tid, 1)?,
+            near,
+        ] {
+            assert_eq!(trace(&ordinary, &raw)?, outer);
+            assert!(trace(&ordinary, &manifest)?.is_empty());
+        }
+        assert!(slab.reads.lock().is_empty());
+        assert_eq!(trace(&key, &manifest)?, [child]);
+        assert_eq!(trace(&key, &raw)?, [outer[0], outer[1], child]);
+        assert_eq!(*slab.reads.lock(), outer);
+        assert!(trace(&keys::spfresh_cold_meta_key(tid, 1)?, &manifest).is_err());
+        assert!(trace(&key, &[ROW_TAG_SLAB_MULTI]).is_err());
+        slab.release(&outer[0])?;
+        assert!(matches!(trace(&key, &raw), Err(model::Error::NotFound)));
+        slab.release(&outer[1])?;
+        slab.release(&child)?;
+        assert_eq!(slab.live_refs(), 0);
+        Ok(())
+    }
+
+    struct RootFixture {
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        roots: Vec<ExtentPtr>,
+    }
+
+    impl RootFixture {
+        fn write(cluster: &K4TableCluster, shard: usize, tid: TableId) -> Result<Self> {
+            use crate::engine::vector_tiering::ColdListExtent;
+            let mut staged = StagedExtents::new(cluster.slab.clone());
+            let row = spill(&[staged.put(b"first")?, staged.put(b"second")?])?;
+            let cdc = spill(&[staged.put(b"change")?])?;
+            let dense = ColdVectorManifest {
+                manifest_epoch: 1,
+                lists: BTreeMap::from([(
+                    1,
+                    ColdListExtent {
+                        posting_ptr: staged.put(b"posting")?,
+                        raw_chunk_vecs: 1,
+                        raw_ptrs: vec![staged.put(b"vector")?],
+                    },
+                )]),
+            }
+            .encode()?;
+            let sparse = ColdSparseManifest {
+                manifest_epoch: 1,
+                buckets: BTreeMap::from([(1, staged.put(b"bucket")?)]),
+            }
+            .encode()?;
+            let branch = BranchId::parse("feature")?;
+            let entries = vec![
+                (keys::row_key(tid, &tkey("row", None))?, row),
+                (
+                    bkeys::branch_hist_key(&keys::cdc_key(tid, 1)?, 2)?,
+                    bkeys::encode_live_value(&cdc)?,
+                ),
+                (
+                    bkeys::branch_overlay_key(&branch, &keys::spfresh_cold_meta_key(tid, 1)?)?,
+                    bkeys::encode_live_value(&dense)?,
+                ),
+                (
+                    bkeys::branch_ohist_key(&branch, &keys::sparse_cold_meta_key(tid, 1)?, 2)?,
+                    bkeys::encode_live_value(&spill(&[staged.put(&sparse)?])?)?,
+                ),
+            ];
+            let ops = encode_tkv1_ops(entries.iter().map(|(k, v)| KvBatchOp::Put(k, v)), 0)?;
+            let primary = cluster.primary_stores[shard].clone();
+            let follower = cluster.follower_stores[shard].clone();
+            let fenced = ReplicatedTableKvBridge::follower(primary.clone(), follower.clone());
+            assert!(matches!(
+                fenced.before_write(tid.0),
+                Err(model::Error::Conflict(_))
+            ));
+            let bridge = ReplicatedTableKvBridge::primary(primary, follower);
+            bridge.before_write(tid.0)?;
+            assert!(bridge.commit_kv_ops(tid.0, &ops)?);
+            Ok(Self {
+                entries,
+                roots: staged.disarm_after_kv_commit(),
+            })
+        }
+
+        fn check(&self, store: &Store, slab: &dyn SlabPort) -> Result<()> {
+            let snap = store.snapshot()?;
+            for (key, value) in &self.entries {
+                assert_eq!(snap.get(key)?.unwrap().as_ref(), value.as_slice());
+            }
+            let mut expected = self.roots.clone();
+            visit_table_snapshot_extents(&snap, slab, &mut |root: TracedExtentRoot| {
+                let index = expected
+                    .iter()
+                    .position(|p| *p == root.ptr)
+                    .expect("unexpected root");
+                expected.swap_remove(index);
+                Ok(())
+            })?;
+            assert!(expected.is_empty());
+            Ok(())
+        }
+
+        fn remove(self, cluster: &K4TableCluster, shard: usize, tid: TableId) -> Result<()> {
+            let primary = cluster.primary_stores[shard].clone();
+            let follower = cluster.follower_stores[shard].clone();
+            let bridge = ReplicatedTableKvBridge::primary(follower.clone(), primary.clone());
+            let ops = encode_tkv1_ops(self.entries.iter().map(|(k, _)| KvBatchOp::Delete(k)), 0)?;
+            bridge.before_write(tid.0)?;
+            assert!(bridge.commit_kv_ops(tid.0, &ops)?);
+            for (key, _) in self.entries {
+                assert!(primary.get(&key)?.is_none() && follower.get(&key)?.is_none());
+            }
+            for ptr in self.roots {
+                cluster.slab.release(&ptr)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn direct_and_branch_roots_survive_k4_restart_and_follower_takeover() -> Result<()> {
+        let mut cluster = K4TableCluster::new("gc-roots")?;
+        let tid = TableId(1);
+        let fixtures = (0..cluster.shard_count())
+            .map(|s| RootFixture::write(&cluster, s, tid))
+            .collect::<Result<Vec<_>>>()?;
+        for (fixture, store) in fixtures.iter().zip(&cluster.primary_stores) {
+            fixture.check(store, cluster.slab.as_ref())?;
+        }
+        cluster.restart();
+        for (s, fixture) in fixtures.into_iter().enumerate() {
+            fixture.check(&cluster.primary_stores[s], cluster.slab.as_ref())?;
+            fixture.check(&cluster.follower_stores[s], cluster.slab.as_ref())?;
+            fixture.remove(&cluster, s, tid)?;
+        }
+        for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+            assert_zero_residual_storage(stores, &[tid], &cluster.slab)?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -363,6 +545,7 @@ mod tests {
         let visitor =
             TableExtentRootVisitor::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
         assert_eq!(visitor.domain(), ExtentRootDomain::Table);
+        slab.reads.lock().clear();
         let mut traced = BTreeSet::new();
         visitor
             .visit_extent_roots(Some(store.id()), &mut |root: TracedExtentRoot| {
@@ -372,6 +555,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(traced, slab.live_offsets());
+        assert!(slab.reads.lock().is_empty());
 
         // 2. Dropping an armed `StagedExtents` without `disarm_after_kv_commit` leaks 0 extents.
         let before = slab.live_refs();
