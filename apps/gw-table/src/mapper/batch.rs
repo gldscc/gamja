@@ -273,8 +273,64 @@ pub(super) fn handle_batch_write(
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
     let decoded = decode_batch_write_request(body, executor, admission)?;
+    let breakdown = match body.get("ReturnConsumedCapacity") {
+        None => None,
+        Some(value) => match value.as_str() {
+            Some("NONE") => None,
+            Some("TOTAL") => Some(false),
+            Some("INDEXES") => Some(true),
+            _ => return Err(DynamoError::validation("Invalid ReturnConsumedCapacity")),
+        },
+    };
+    let capacity = breakdown.map(|indexes| {
+        let units = decoded
+            .req
+            .tables
+            .iter()
+            .map(|entry| (entry.table_id, write_units(entry)))
+            .collect::<BTreeMap<_, _>>();
+        (indexes, units)
+    });
     let unprocessed = execute_batch_write(decoded.req, &decoded.schemas, executor)?;
-    encode_unprocessed_writes(&unprocessed, &decoded.id_to_name, &decoded.schemas)
+    let mut response =
+        encode_unprocessed_writes(&unprocessed, &decoded.id_to_name, &decoded.schemas)?;
+    if let Some((indexes, mut units)) = capacity {
+        for entry in &unprocessed {
+            if let Some(total) = units.get_mut(&entry.table_id) {
+                *total -= write_units(entry);
+            }
+        }
+        let mut consumed = Vec::new();
+        for (id, cost) in units {
+            if cost > 0.0 {
+                let mut value = serde_json::json!({
+                    "TableName": decoded.id_to_name[&id],
+                    "CapacityUnits": cost,
+                });
+                if indexes {
+                    value["Table"] = serde_json::json!({"CapacityUnits": cost});
+                }
+                consumed.push(value);
+            }
+        }
+        response["ConsumedCapacity"] = Value::Array(consumed);
+    }
+    Ok(response)
+}
+
+// The port reports unapplied operations only. Estimate base-table WCU per
+// operation with the gateway cost model, including the minimum for deletes.
+fn write_units(entry: &BatchWriteTableOps) -> f64 {
+    entry
+        .ops
+        .iter()
+        .map(|op| {
+            write_cost_wcu(match op {
+                BatchWriteOp::Put(item) => estimate_item_bytes(item),
+                BatchWriteOp::Delete(_) => 0,
+            })
+        })
+        .sum()
 }
 
 fn decode_batch_write_request(
@@ -372,19 +428,41 @@ fn execute_batch_write(
     }
 
     let tasks = build_batch_write_tasks(req.tables, schemas, executor)?;
-    let per_part_unprocessed = fan_out_pool(tasks, "batch_write worker panicked", |task| {
+    let outcomes = fan_out_pool(tasks, "batch_write worker panicked", |task| {
         let sub_req = BatchWriteReq {
             tables: vec![BatchWriteTableOps {
                 table_id: task.table_id,
                 ops: task.ops,
             }],
         };
-        task.port
-            .batch_write(&sub_req)
-            .map(|r| r.unprocessed)
-            .map_err(DynamoErrorMapper::from_model_error)
+        let result = task.port.batch_write(&sub_req);
+        Ok((sub_req, result))
     })?;
-    Ok(per_part_unprocessed.into_iter().flatten().collect())
+
+    // Only these two errors prove zero commits on a single partition.
+    // Defer them until we know whether any sibling made progress.
+    let mut committed = false;
+    let mut validation = None;
+    let mut capacity = None;
+    let mut unprocessed = Vec::new();
+    for (sent, result) in outcomes {
+        match result {
+            Ok(resp) => {
+                let remaining = resp.unprocessed.iter().map(|t| t.ops.len()).sum::<usize>();
+                committed |= remaining < sent.tables[0].ops.len();
+                unprocessed.extend(resp.unprocessed);
+                continue;
+            }
+            Err(err @ model::Error::InvalidArgument(_)) => validation = Some(err),
+            Err(err @ model::Error::ResourceExhausted(_)) => capacity = Some(err),
+            Err(err) => return Err(DynamoErrorMapper::from_model_error(err)),
+        }
+        unprocessed.extend(sent.tables);
+    }
+    if !committed && let Some(err) = validation.or(capacity) {
+        return Err(DynamoErrorMapper::from_model_error(err));
+    }
+    Ok(unprocessed)
 }
 
 fn build_batch_write_tasks(
@@ -482,7 +560,6 @@ fn encode_unprocessed_writes(
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_types)]
 mod tests {
     use super::*;
     use crate::test_support::{
@@ -494,13 +571,11 @@ mod tests {
         Item, KeyScalar, PartitionDirectorySnapshot,
     };
     use model::{Error as ModelError, Result as ModelResult};
+    use parking_lot::Mutex;
     use serde_json::json;
     use std::{
         collections::BTreeSet,
-        sync::{
-            Mutex,
-            atomic::{AtomicBool, AtomicUsize, Ordering},
-        },
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     #[derive(Default)]
@@ -521,7 +596,7 @@ mod tests {
             }
         }
         fn put(&self, pk: &str) {
-            self.rows.lock().unwrap().insert(
+            self.rows.lock().insert(
                 pk.into(),
                 BTreeMap::from([("pk".into(), AttributeValue::S(pk.into()))]),
             );
@@ -542,7 +617,7 @@ mod tests {
                     contracts::table::PARTITION_OUT_OF_SPLIT_RANGE.into(),
                 ));
             }
-            let (rows, unp) = (self.rows.lock().unwrap(), self.unp_get.lock().unwrap());
+            let (rows, unp) = (self.rows.lock(), self.unp_get.lock());
             let tables = req
                 .tables
                 .iter()
@@ -570,7 +645,7 @@ mod tests {
             if let Some(p) = &self.probe {
                 p.enter_and_wait();
             }
-            let (mut rows, unp) = (self.rows.lock().unwrap(), self.unp_write.lock().unwrap());
+            let (mut rows, unp) = (self.rows.lock(), self.unp_write.lock());
             let mut unprocessed = vec![];
             for e in &req.tables {
                 let mut uops = vec![];
@@ -636,15 +711,10 @@ mod tests {
         let ex = bcluster(Some(Arc::clone(&p)));
         ex.port(PartitionId(1)).put("alpha");
         ex.port(PartitionId(2)).put("zeta");
-        ex.port(PartitionId(1))
-            .unp_get
-            .lock()
-            .unwrap()
-            .insert("beta".into());
+        ex.port(PartitionId(1)).unp_get.lock().insert("beta".into());
         ex.port(PartitionId(2))
             .unp_get
             .lock()
-            .unwrap()
             .insert("omega".into());
         let r = handle_batch_get(&json!({"RequestItems":{"batch_tbl":{"Keys":[{"pk":{"S":"alpha"}},{"pk":{"S":"beta"}},{"pk":{"S":"zeta"}},{"pk":{"S":"omega"}}]}}}), ex.as_ref(), &adm).unwrap();
         assert_eq!(p.peak(), 2);
@@ -673,12 +743,10 @@ mod tests {
         wex.port(PartitionId(1))
             .unp_write
             .lock()
-            .unwrap()
             .insert("beta".into());
         wex.port(PartitionId(2))
             .unp_write
             .lock()
-            .unwrap()
             .insert("omega".into());
         let wr = handle_batch_write(&json!({"RequestItems":{"batch_tbl":[{"PutRequest":{"Item":{"pk":{"S":"alpha"}}}},{"PutRequest":{"Item":{"pk":{"S":"beta"}}}},{"PutRequest":{"Item":{"pk":{"S":"zeta"}}}},{"DeleteRequest":{"Key":{"pk":{"S":"omega"}}}}]}}), wex.as_ref(), &adm).unwrap();
         assert_eq!(
@@ -692,17 +760,8 @@ mod tests {
             (2, 2)
         );
         assert!(
-            wex.port(PartitionId(1))
-                .rows
-                .lock()
-                .unwrap()
-                .contains_key("alpha")
-                && wex
-                    .port(PartitionId(2))
-                    .rows
-                    .lock()
-                    .unwrap()
-                    .contains_key("zeta")
+            wex.port(PartitionId(1)).rows.lock().contains_key("alpha")
+                && wex.port(PartitionId(2)).rows.lock().contains_key("zeta")
         );
 
         // 3. BatchGet retries on partition moved after directory refresh.
@@ -855,5 +914,178 @@ mod tests {
             cap_before_commit.code,
             DynamoErrorCode::ProvisionedThroughputExceededException
         );
+    }
+
+    fn scripted_split(
+        left: Vec<ModelResult<BatchWriteResp>>,
+        right: Vec<ModelResult<BatchWriteResp>>,
+    ) -> Arc<MapCluster<ScriptedBatchPort>> {
+        let schema = make_schema(42, "batch_tbl", false, 0, 0);
+        let dir = split_dir(schema.id, 1, &["m"]);
+        MapCluster::with_ports(
+            Some(schema),
+            Some(dir),
+            BTreeMap::from([
+                (PartitionId(1), Arc::new(ScriptedBatchPort::new(left))),
+                (PartitionId(2), Arc::new(ScriptedBatchPort::new(right))),
+            ]),
+        )
+    }
+
+    fn remaining(keys: &[&str]) -> BatchWriteResp {
+        let mut unprocessed = vec![];
+        if !keys.is_empty() {
+            unprocessed.push(BatchWriteTableOps {
+                table_id: TableId(42),
+                ops: keys.iter().map(|key| put_op(key)).collect(),
+            });
+        }
+        BatchWriteResp { unprocessed }
+    }
+
+    fn put(key: &str) -> Value {
+        json!({"PutRequest":{"Item":{"pk":{"S":key}}}})
+    }
+
+    #[test]
+    fn split_rejection_preserves_suffix_and_converges_on_retry() {
+        let adm = test_adm();
+        let oversized = || Err(ModelError::InvalidArgument("oversized z".into()));
+        let ex = scripted_split(
+            vec![Ok(remaining(&["b"])), Ok(remaining(&[]))],
+            vec![oversized(), oversized(), oversized()],
+        );
+        let req = json!({"RequestItems":{"batch_tbl":[put("a"),put("b"),put("z")]},"ReturnConsumedCapacity":"TOTAL"});
+        let first = handle_batch_write(&req, ex.as_ref(), &adm).unwrap();
+        assert_eq!(
+            first,
+            json!({"UnprocessedItems":{"batch_tbl":[put("b"),put("z")]},
+            "ConsumedCapacity":[{"TableName":"batch_tbl","CapacityUnits":1.0}]})
+        );
+        let retry = |r: &Value| {
+            handle_batch_write(
+                &json!({"RequestItems":r["UnprocessedItems"]}),
+                ex.as_ref(),
+                &adm,
+            )
+        };
+        let second = retry(&first).unwrap();
+        assert_eq!(second, json!({"UnprocessedItems":{"batch_tbl":[put("z")]}}));
+        assert_eq!(
+            retry(&second).unwrap_err().code,
+            DynamoErrorCode::ValidationException
+        );
+    }
+
+    #[test]
+    fn split_capacity_returns_whole_rejected_partition_only_after_progress() {
+        let adm = test_adm();
+        let busy = || Err(ModelError::segment_reserve_exhausted());
+        let ex = scripted_split(
+            vec![busy(), busy(), busy()],
+            vec![
+                Ok(remaining(&[])),
+                busy(),
+                Err(ModelError::InvalidArgument("page".into())),
+            ],
+        );
+        let rejected = json!({"DeleteRequest":{"Key":{"pk":{"S":"b"}}}});
+        let req = json!({"RequestItems":{"batch_tbl":[put("a"),rejected,put("z")]}, "ReturnConsumedCapacity":"INDEXES"});
+        let run = || handle_batch_write(&req, ex.as_ref(), &adm);
+        assert_eq!(
+            run().unwrap(),
+            json!({"UnprocessedItems":{"batch_tbl":[put("a"),rejected]},
+            "ConsumedCapacity":[{"TableName":"batch_tbl","CapacityUnits":1.0,"Table":{"CapacityUnits":1.0}}]})
+        );
+        assert_eq!(
+            run().unwrap_err().code,
+            DynamoErrorCode::ProvisionedThroughputExceededException
+        );
+        assert_eq!(
+            run().unwrap_err().code,
+            DynamoErrorCode::ValidationException
+        );
+    }
+
+    #[test]
+    fn untouched_is_not_progress_and_ambiguity_always_fails() {
+        let adm = test_adm();
+        let unknown = || Err(ModelError::OutcomeUnknown("lost reply".into()));
+        let busy = || Err(ModelError::ResourceExhausted("busy".into()));
+        let ex = scripted_split(
+            vec![
+                Ok(remaining(&["a"])),
+                Ok(remaining(&["a"])),
+                Ok(remaining(&[])),
+                busy(),
+            ],
+            vec![Ok(remaining(&["z"])), busy(), unknown(), unknown()],
+        );
+        let items = json!({"batch_tbl":[put("a"),put("z")]});
+        let req = json!({"RequestItems":items,"ReturnConsumedCapacity":"TOTAL"});
+        let run = || handle_batch_write(&req, ex.as_ref(), &adm);
+        assert_eq!(
+            run().unwrap(),
+            json!({"UnprocessedItems":items,"ConsumedCapacity":[]})
+        );
+        assert_eq!(
+            run().unwrap_err().code,
+            DynamoErrorCode::ProvisionedThroughputExceededException
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                run().unwrap_err().code,
+                DynamoErrorCode::InternalServerError
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_write_request_boundaries() {
+        use gateway_kit::http::{BodyByteBudget, BodyCollectError, collect_budgeted_body};
+        use std::time::Duration;
+        use streaming::http::BodyReadError;
+        let limit = crate::config::TableThroughputLimits::default().max_body_bytes;
+        assert_eq!(limit, 16 * 1024 * 1024);
+        let budget = Arc::new(BodyByteBudget::new(limit + 1));
+        let mut ops: Vec<_> = (0..24).map(|i| put(&format!("a{i}"))).collect();
+        ops.push(put("z"));
+        let mut bytes = serde_json::to_vec(&json!({"RequestItems":{"batch_tbl":ops}})).unwrap();
+        bytes.resize(limit, b' ');
+        let collect = |body| {
+            collect_budgeted_body(
+                http_body_util::Full::new(bytes::Bytes::from(body)),
+                None,
+                limit,
+                &budget,
+                Duration::from_secs(5),
+            )
+        };
+        let body = collect(bytes).await.unwrap();
+        let mut req: Value = serde_json::from_slice(body.as_bytes()).unwrap();
+        drop(body);
+        let adm = test_adm();
+        let ex = scripted_split(
+            vec![Ok(remaining(&[]))],
+            vec![Err(ModelError::segment_reserve_exhausted())],
+        );
+        assert_eq!(
+            handle_batch_write(&req, ex.as_ref(), &adm).unwrap(),
+            json!({"UnprocessedItems":{"batch_tbl":[put("z")]}})
+        );
+        req["RequestItems"]["batch_tbl"]
+            .as_array_mut()
+            .unwrap()
+            .push(put("extra"));
+        assert_eq!(
+            handle_batch_write(&req, ex.as_ref(), &adm)
+                .unwrap_err()
+                .code,
+            DynamoErrorCode::ValidationException
+        );
+        assert!(matches!(
+            collect(vec![b' '; limit + 1]).await,
+            Err(BodyCollectError::Read(BodyReadError::TooLarge))
+        ));
     }
 }
