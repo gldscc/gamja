@@ -261,6 +261,7 @@ register_controller_commands! {
         SetOutboxDispatchCursor => ("set_outbox_dispatch_cursor", none),
         UpsertHook => ("upsert_hook", required),
         DeleteHook => ("delete_hook", required),
+        CompleteHookTarget => ("complete_hook_target", none),
         UpsertHookDlq => ("upsert_hook_dlq", none),
         RemoveHookDlq => ("remove_hook_dlq", none),
         UpsertTenantQuota => ("upsert_tenant_quota", required),

@@ -340,6 +340,11 @@ pub enum ControllerCommand {
         hook_id: String,
         audit: Box<AuditInput>,
     },
+    /// Record terminal progress atomically with any dead letter.
+    CompleteHookTarget {
+        target: Box<crate::store::HookTarget>,
+        entry: Option<Box<HookDlqEntry>>,
+    },
     /// Persist a dead-letter queue entry (`HOOK_DLQ`) after failed hook delivery.
     UpsertHookDlq { entry: Box<HookDlqEntry> },
     /// Remove a dead-letter queue entry (`HOOK_DLQ`) after successful replay.

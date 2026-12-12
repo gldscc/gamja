@@ -2050,6 +2050,7 @@ dependencies = [
  "replication",
  "serde",
  "serde_json",
+ "streaming",
  "tempfile",
  "tokio",
  "transport",
@@ -2714,6 +2715,7 @@ version = "0.1.0"
 dependencies = [
  "contracts",
  "model",
+ "parking_lot 0.13.0",
  "serde_json",
  "tokio",
  "transport",

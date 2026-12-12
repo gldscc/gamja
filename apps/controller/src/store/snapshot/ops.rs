@@ -1,7 +1,7 @@
 use super::{PersistentMap, delta_helpers::apply_arc_map_delta};
-use crate::store::MAX_OUTBOX_EVENTS;
+use crate::store::{HookRegistration, HookTarget, MAX_OUTBOX_EVENTS};
 use contracts::{
-    events::{HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
+    events::{HookDlqEntry, OutboxEventRecord},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
 };
 use std::sync::Arc;
@@ -11,7 +11,8 @@ use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct OpsSnapshot {
     pub(in crate::store) outbox: PersistentMap<u64, Arc<OutboxEventRecord>>,
-    pub(in crate::store) hooks: PersistentMap<Arc<str>, Arc<HookUpsertRequest>>,
+    pub(in crate::store) hooks: PersistentMap<Arc<str>, Arc<HookRegistration>>,
+    pub(in crate::store) hook_outcomes: PersistentMap<HookTarget, ()>,
     pub(in crate::store) hook_dlq: PersistentMap<Arc<str>, Arc<HookDlqEntry>>,
     pub(in crate::store) quotas: PersistentMap<Arc<str>, Arc<TenantQuota>>,
     pub(in crate::store) ilm_policies: PersistentMap<Arc<str>, Arc<IlmPolicy>>,
@@ -24,10 +25,10 @@ pub(in crate::store) struct OpsSnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct OpsSnapshotDelta {
     pub(in crate::store) outbox_events: Vec<OutboxEventRecord>,
-    pub(in crate::store) upsert_hooks: Vec<HookUpsertRequest>,
-    pub(in crate::store) delete_hooks: Vec<String>,
-    pub(in crate::store) upsert_hook_dlq: Vec<HookDlqEntry>,
-    pub(in crate::store) delete_hook_dlq: Vec<String>,
+    pub(in crate::store) hook_changes: Vec<(String, Option<HookRegistration>)>,
+    pub(in crate::store) hook_outcomes: Vec<HookTarget>,
+    pub(in crate::store) completed_through: u64,
+    pub(in crate::store) dlq_changes: Vec<(String, Option<HookDlqEntry>)>,
     pub(in crate::store) upsert_quotas: Vec<TenantQuota>,
     pub(in crate::store) upsert_ilm_policies: Vec<IlmPolicy>,
     pub(in crate::store) upsert_snapshot_schedules: Vec<SnapshotSchedule>,
@@ -38,10 +39,10 @@ pub(in crate::store) struct OpsSnapshotDelta {
 impl OpsSnapshotDelta {
     pub(in crate::store) fn merge(&mut self, other: Self) {
         self.outbox_events.extend(other.outbox_events);
-        self.upsert_hooks.extend(other.upsert_hooks);
-        self.delete_hooks.extend(other.delete_hooks);
-        self.upsert_hook_dlq.extend(other.upsert_hook_dlq);
-        self.delete_hook_dlq.extend(other.delete_hook_dlq);
+        self.hook_changes.extend(other.hook_changes);
+        self.hook_outcomes.extend(other.hook_outcomes);
+        self.completed_through = self.completed_through.max(other.completed_through);
+        self.dlq_changes.extend(other.dlq_changes);
         self.upsert_quotas.extend(other.upsert_quotas);
         self.upsert_ilm_policies.extend(other.upsert_ilm_policies);
         self.upsert_snapshot_schedules
@@ -61,18 +62,18 @@ impl OpsSnapshot {
                 self.outbox.pop_first();
             }
         }
-        apply_arc_map_delta(
-            &mut self.hooks,
-            delta.upsert_hooks,
-            delta.delete_hooks,
-            |h| h.id.as_str(),
-        );
-        apply_arc_map_delta(
-            &mut self.hook_dlq,
-            delta.upsert_hook_dlq,
-            delta.delete_hook_dlq,
-            |e| e.entry_id.as_str(),
-        );
+        apply_changes(&mut self.hooks, delta.hook_changes);
+        for target in delta.hook_outcomes {
+            self.hook_outcomes.insert(target, ());
+        }
+        while self
+            .hook_outcomes
+            .first_key_value()
+            .is_some_and(|(t, _)| t.seq <= delta.completed_through)
+        {
+            self.hook_outcomes.pop_first();
+        }
+        apply_changes(&mut self.hook_dlq, delta.dlq_changes);
         apply_arc_map_delta(&mut self.quotas, delta.upsert_quotas, Vec::new(), |q| {
             q.tenant_id.as_str()
         });
@@ -100,5 +101,17 @@ impl OpsSnapshot {
             Vec::new(),
             |r| r.target.as_str(),
         );
+    }
+}
+
+// A single Raft batch may delete and recreate the same registration, or
+// consume a dead letter just created by a completion. Preserve apply order.
+fn apply_changes<T>(map: &mut PersistentMap<Arc<str>, Arc<T>>, changes: Vec<(String, Option<T>)>) {
+    for (id, value) in changes {
+        if let Some(value) = value {
+            map.insert(id.into(), Arc::new(value));
+        } else {
+            map.remove(id.as_str());
+        }
     }
 }

@@ -7,7 +7,7 @@ use crate::{
     ca::JoinTokenRecord,
     store::{
         AGENTS_TABLE, CA_ROOT_KEY, CA_STATE_TABLE, EXTERNAL_AUTH_CODEC, FEATURE_GATE_CODEC,
-        HOOK_CONFIGS_TABLE, HOOK_DLQ_TABLE, ILM_POLICIES_TABLE, ISSUED_CERTS_TABLE,
+        HOOK_CONFIGS_TABLE, HOOK_DLQ_TABLE, HOOK_OUTCOMES, ILM_POLICIES_TABLE, ISSUED_CERTS_TABLE,
         JOIN_TOKENS_TABLE, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY,
         OPS_STATE, OUTBOX_EVENTS_TABLE, PARTITION_DIRECTORIES_TABLE, PLACEMENT_POLICIES_TABLE,
         PLATFORM_TABLE_IDS_TABLE, QUARANTINE_CODEC, REBALANCE_THROTTLE_CODEC, REPLICA_GROUPS_TABLE,
@@ -27,7 +27,7 @@ use crate::{
 };
 use contracts::{
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
-    events::{HookDlqEntry, HookUpsertRequest},
+    events::HookDlqEntry,
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
     table::{TableId, TableIdCatalog},
 };
@@ -193,7 +193,16 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
         }
     }
 
-    let hooks = HOOK_CONFIGS_TABLE.load_arc_map(tx, |h: &HookUpsertRequest| h.id.as_str())?;
+    let hooks = HOOK_CONFIGS_TABLE.load_arc_map(tx, |h| h.hook.id.as_str())?;
+    let mut hook_outcomes = PersistentMap::new();
+    for row in tx.open_table(HOOK_OUTCOMES.def())?.iter()? {
+        let (key, value) = row?;
+        let target = HOOK_OUTCOMES.codec().decode(value.value())?;
+        if target.key() != key.value() {
+            return Err(model::Error::Corruption("invalid hook outcome key".into()));
+        }
+        hook_outcomes.insert(target, ());
+    }
     let hook_dlq = HOOK_DLQ_TABLE.load_arc_map(tx, |e: &HookDlqEntry| e.entry_id.as_str())?;
     let quotas = TENANT_QUOTAS_TABLE.load_arc_map(tx, |q: &TenantQuota| q.tenant_id.as_str())?;
     let ilm_policies = ILM_POLICIES_TABLE.load_arc_map(tx, |p: &IlmPolicy| p.policy_id.as_str())?;
@@ -203,6 +212,7 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
     Ok(OpsSnapshot {
         outbox,
         hooks,
+        hook_outcomes,
         hook_dlq,
         quotas,
         ilm_policies,
