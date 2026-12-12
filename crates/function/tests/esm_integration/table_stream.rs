@@ -747,3 +747,129 @@ async fn role_change_after_read_keeps_invocation_and_dispatch_pinned() {
     assert_eq!(s.runtime().invocation_roles.lock().as_slice(), &[ROLE]);
     assert_eq!(b.0.lock().failures.len(), 1);
 }
+
+mod checkpoint_failure {
+    use super::*;
+    use contracts::table::*;
+    use model::Result;
+
+    struct Fault {
+        inner: Arc<MemTable>,
+        writes: Mutex<Vec<String>>,
+        fail_at: usize,
+    }
+
+    impl TablePort for Fault {
+        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            for action in &req.items {
+                if let TransactWriteAction::Put { item, .. } = action
+                    && let Some(AttributeValue::S(next)) = item.get("next_sequence_number")
+                {
+                    let mut writes = self.writes.lock();
+                    writes.push(next.clone());
+                    if writes.len() == self.fail_at {
+                        return Err(model::Error::backend_message(
+                            "transient checkpoint failure",
+                        ));
+                    }
+                }
+            }
+            self.inner.transact_write(req)
+        }
+
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            self.inner.get_item(req)
+        }
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            self.inner.put_item(req)
+        }
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            self.inner.update_item(req)
+        }
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.inner.delete_item(req)
+        }
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            self.inner.query(req)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, id: TableId) -> Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(id)
+        }
+    }
+
+    #[tokio::test]
+    async fn bisected_partial_failure_resumes_only_uncommitted_work() {
+        for (fail_at, expected) in [(2, ["2", "3", "3", "5"]), (1, ["2", "2", "3", "5"])] {
+            let b = Arc::new(Bridge::default());
+            b.0.lock().high[0] = 4;
+            let inner = Arc::new(MemTable::new());
+            let fault = Arc::new(Fault {
+                inner: inner.clone(),
+                writes: Mutex::default(),
+                fail_at,
+            });
+            let s = service(&b, PlatformTableClient::new(fault.clone(), inner));
+            let id = create(
+                &s,
+                json!({
+                    "MaximumRetryAttempts": 1,
+                    "BisectBatchOnFunctionError": true,
+                    "FunctionResponseTypes": ["ReportBatchItemFailures"]
+                }),
+            )
+            .await;
+            *s.runtime().handler.lock() = Arc::new(|event| {
+                let records = event["Records"].as_array().unwrap();
+                if records.len() == 4 {
+                    outcome(true, json!({}))
+                } else if records[0]["eventID"] == "0/1" {
+                    outcome(
+                        false,
+                        json!({"batchItemFailures":[{"itemIdentifier":format!("{:021}",2)}]}),
+                    )
+                } else {
+                    outcome(false, json!({"batchItemFailures":[]}))
+                }
+            });
+            let result = tokio::time::timeout(Duration::from_secs(5), poll(&s, &id, "one"))
+                .await
+                .unwrap();
+            assert!(
+                matches!(result, PollOutcome::Processed { .. }),
+                "{result:?}"
+            );
+            assert_eq!(*fault.writes.lock(), expected);
+            assert_eq!(poll(&s, &id, "one").await, PollOutcome::Idle);
+            assert_eq!(
+                events(&s),
+                vec![
+                    vec!["0/1", "0/2", "0/3", "0/4"],
+                    vec!["0/1", "0/2"],
+                    vec!["0/3", "0/4"]
+                ]
+            );
+            let state = b.0.lock();
+            assert_eq!(state.failures.len(), 1);
+            assert_eq!(state.failures[0]["approximateInvokeCount"], 2);
+            let info = &state.failures[0]["DDBStreamBatchInfo"];
+            assert_eq!(info["startSequenceNumber"], "2");
+            assert_eq!(info["endSequenceNumber"], "2");
+            assert_eq!(state.probes.last(), Some(&5));
+        }
+    }
+}

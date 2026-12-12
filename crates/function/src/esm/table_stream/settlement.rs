@@ -192,18 +192,19 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
         retry: &mut Retry,
     ) -> FunctionResult<()> {
         let hi = records.len();
-        let (retries, bisect) = retry
-            .pending
-            .last()
-            .map_or((0, self.stream.bisect_batch_on_function_error), |part| {
-                (part.attempts, part.bisect)
-            });
+        let (retries, bisect) = match retry.pending.last() {
+            Some(Part {
+                attempts,
+                step: Step::Invoke { bisect },
+                ..
+            }) => (*attempts, *bisect),
+            Some(_) => return Err(invalid()),
+            None => (0, self.stream.bisect_batch_on_function_error),
+        };
+        let first = sequence(&records[0])?;
         let end = sequence(&records[hi - 1])?
             .checked_add(1)
             .ok_or_else(invalid)?;
-        if retry.pending.last().is_some_and(|part| part.end == end) {
-            retry.pending.pop();
-        }
         let trace = self.service.trace_esm_batch(&self.mapping, hi as u32);
         let outcome = self.invoke(records).await?;
         let can_retry = self.stream.maximum_retry_attempts < 0
@@ -219,65 +220,94 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
                 (0, bisect && hi > 1)
             }
         };
-        if settled > 0 {
-            self.advance(shard, cp, &records[settled - 1]).await?;
-            trace.checkpoint_advanced(settled as u32);
-            trace.settled(settled as u32);
+        // read() verified contiguous sequence numbers. Replace the invocation
+        // only after its outcome is known, in reverse order for the LIFO stack.
+        // A shorter read leaves the rest of the original range underneath.
+        if retry.pending.last().is_some_and(|part| part.end == end) {
+            retry.pending.pop();
         }
+        retry.next = first;
         if settled < hi {
-            if !can_retry {
-                self.route(Discard {
-                    shard,
-                    first: sequence(&records[settled])?,
-                    end,
-                    attempts: retries.saturating_add(1),
-                    started: retry.started,
-                    reason: "RetryAttemptsExhausted",
-                })
-                .await?;
-                self.advance(shard, cp, &records[hi - 1]).await?;
-                trace.checkpoint_advanced((hi - settled) as u32);
-            } else {
-                let attempts = retries.saturating_add(1);
+            let attempts = retries.saturating_add(1);
+            retry.pending.push(Part {
+                end,
+                attempts,
+                step: if can_retry {
+                    Step::Invoke { bisect: split }
+                } else {
+                    Step::Deliver
+                },
+            });
+            if can_retry && split {
                 retry.pending.push(Part {
-                    end,
+                    end: first + (hi / 2) as u64,
                     attempts,
-                    bisect: split,
+                    step: Step::Invoke { bisect: true },
                 });
-                if split {
-                    retry.pending.push(Part {
-                        end: sequence(&records[hi / 2])?,
-                        attempts,
-                        bisect: true,
-                    });
-                }
             }
         }
-        retry.next = cp.as_ref().map_or(sequence(&records[0])?, |cp| cp.next);
-        if let Some(part) = retry.pending.last() {
-            retry.ready = Instant::now() + self.config.retry_delay(part.attempts);
+        if settled > 0 {
+            retry.pending.push(Part {
+                end: first + settled as u64,
+                attempts: retries,
+                step: Step::Checkpoint,
+            });
         }
-        Ok(())
+        self.finish_settlement(shard, cp, retry, |next| {
+            let advanced = (next - first) as usize;
+            if advanced == settled {
+                trace.checkpoint_advanced(settled as u32);
+                trace.settled(settled as u32);
+            } else {
+                trace.checkpoint_advanced((hi - settled) as u32);
+            }
+        })
+        .await
     }
 
-    async fn advance(
+    pub(super) async fn finish_settlement(
         &self,
         shard: &str,
         cp: &mut Option<Checkpoint>,
-        last: &Value,
+        retry: &mut Retry,
+        mut committed: impl FnMut(u64),
     ) -> FunctionResult<()> {
-        let next = sequence(last)?.checked_add(1).ok_or_else(invalid)?;
-        *cp = self
-            .service
-            .metadata()
-            .commit_position(
-                &self.mapping,
-                &self.config.owner_id,
-                shard,
-                cp.as_ref(),
-                Some(next),
-            )
-            .await?;
+        while let Some(part) = retry.pending.last_mut() {
+            match part.step {
+                Step::Invoke { .. } => {
+                    retry.ready = Instant::now() + self.config.retry_delay(part.attempts);
+                    break;
+                }
+                Step::Deliver => {
+                    self.route(Discard {
+                        shard,
+                        first: retry.next,
+                        end: part.end,
+                        attempts: part.attempts,
+                        started: retry.started,
+                        reason: "RetryAttemptsExhausted",
+                    })
+                    .await?;
+                    part.step = Step::Checkpoint;
+                }
+                Step::Checkpoint => {
+                    *cp = self
+                        .service
+                        .metadata()
+                        .commit_position(
+                            &self.mapping,
+                            &self.config.owner_id,
+                            shard,
+                            cp.as_ref(),
+                            Some(part.end),
+                        )
+                        .await?;
+                    retry.next = part.end;
+                    retry.pending.pop();
+                    committed(retry.next);
+                }
+            }
+        }
         Ok(())
     }
 }

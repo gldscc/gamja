@@ -42,12 +42,18 @@ struct Cycle<C, R> {
     cancel: CancellationToken,
 }
 
-// Keep only exclusive sequence bounds during backoff. Left halves are
-// popped first and every attempt re-reads under a fresh authorized snapshot.
+// Keep only range metadata during backoff. Invocation retries re-read the
+// range, while settlement retries resume the first unfinished side effect.
+enum Step {
+    Invoke { bisect: bool },
+    Deliver,
+    Checkpoint,
+}
+
 struct Part {
     end: u64,
     attempts: u32,
-    bisect: bool,
+    step: Step,
 }
 
 struct Retry {
@@ -330,6 +336,11 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
         if let Some(part) = retry.pending.last() {
             if next.is_some_and(|n| n != retry.next) {
                 return Err(invalid());
+            }
+            if !matches!(part.step, Step::Invoke { .. }) {
+                self.finish_settlement(shard, &mut checkpoint, retry, |_| {})
+                    .await?;
+                return Ok(true);
             }
             next = Some(retry.next);
             limit = usize::try_from(part.end.checked_sub(retry.next).ok_or_else(invalid)?)
