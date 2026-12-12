@@ -107,7 +107,8 @@ pub fn validate_workload_issuer_list(
     Ok(normalized)
 }
 
-const CONTROL: &str = "REVISION";
+// Keep revision metadata out of the issuer partition, including when empty.
+const CONTROL: &str = "WORKLOAD_OIDC_REVISION";
 
 /// A unique write id distinguishes this writer from a competing commit even
 /// when the transaction reply is lost. Pending survives process cancellation.
@@ -129,16 +130,16 @@ pub(crate) struct IdpOidcStore {
     allow_http: bool,
 }
 
-fn key(sk: &str) -> TableKey {
+fn key(pk: &str, sk: &str) -> TableKey {
     TableKey {
-        pk: KeyScalar::String(PK_WORKLOAD_OIDC.into()),
+        pk: KeyScalar::String(pk.into()),
         sk: Some(KeyScalar::String(sk.into())),
     }
 }
 
-fn item(sk: String, payload: String) -> Item {
+fn item(pk: &str, sk: String, payload: String) -> Item {
     BTreeMap::from([
-        ("pk".into(), AttributeValue::S(PK_WORKLOAD_OIDC.into())),
+        ("pk".into(), AttributeValue::S(pk.into())),
         ("sk".into(), AttributeValue::S(sk)),
         ("payload".into(), AttributeValue::S(payload)),
     ])
@@ -176,7 +177,7 @@ impl IdpOidcStore {
     fn revision(&self, table_id: TableId) -> Result<Option<Revision>> {
         let resp = self.client.tables().get_item(&GetItemReq {
             table_id,
-            key: key(CONTROL),
+            key: key(CONTROL, CONTROL),
             consistent_read: true,
             projection_expr: None,
             expr_attr_names: BTreeMap::new(),
@@ -236,8 +237,7 @@ impl IdpOidcStore {
     fn load(&self, table_id: TableId, revision: Option<Revision>) -> Result<Snapshot> {
         let mut issuers = Vec::new();
         let mut cursor = None;
-        let mut control_seen = false;
-        for _ in 0..=MAX_WORKLOAD_OIDC_ISSUERS + 1 {
+        for _ in 0..=MAX_WORKLOAD_OIDC_ISSUERS {
             let page = self.client.tables().query(&QueryReq {
                 table_id,
                 index_name: None,
@@ -254,20 +254,13 @@ impl IdpOidcStore {
                 expr_attr_names: BTreeMap::new(),
                 consistent_read: true,
                 scan_index_forward: true,
-                limit: MAX_WORKLOAD_OIDC_ISSUERS + 1,
+                limit: MAX_WORKLOAD_OIDC_ISSUERS,
                 exclusive_start_key: cursor,
             })?;
             for row in page.items {
                 let Some(AttributeValue::S(sk)) = row.get("sk") else {
                     return Err(Error::corruption("missing OIDC sort key"));
                 };
-                if sk == CONTROL {
-                    if control_seen || revision.is_none() {
-                        return Err(changed());
-                    }
-                    control_seen = true;
-                    continue;
-                }
                 let cfg = serde_json::from_str(payload(&row)?)
                     .map_err(|_| Error::corruption("invalid workload issuer"))?;
                 if issuers.len() >= MAX_WORKLOAD_OIDC_ISSUERS
@@ -279,7 +272,7 @@ impl IdpOidcStore {
             }
             cursor = page.last_evaluated_key;
             if cursor.is_none() {
-                if control_seen != revision.is_some() || self.revision(table_id)? != revision {
+                if self.revision(table_id)? != revision {
                     return Err(changed());
                 }
                 return Ok(Snapshot {
@@ -325,14 +318,18 @@ impl IdpOidcStore {
             }
             actions.push(TransactWriteAction::Put {
                 table_id,
-                item: item(sk, serde_json::to_string(cfg).map_err(Error::backend)?),
+                item: item(
+                    PK_WORKLOAD_OIDC,
+                    sk,
+                    serde_json::to_string(cfg).map_err(Error::backend)?,
+                ),
                 condition: None,
             });
         }
         for sk in obsolete.keys() {
             actions.push(TransactWriteAction::Delete {
                 table_id,
-                key: key(sk),
+                key: key(PK_WORKLOAD_OIDC, sk),
                 condition: None,
             });
         }
@@ -391,6 +388,7 @@ impl IdpOidcStore {
         items.push(TransactWriteAction::Put {
             table_id,
             item: item(
+                CONTROL,
                 CONTROL.into(),
                 serde_json::to_string(next).map_err(Error::backend)?,
             ),
@@ -424,7 +422,13 @@ impl crate::Authority {
     pub(crate) async fn recover_workload_registry(&self) -> Result<()> {
         let store = Arc::clone(&self.idp_oidc);
         let revision = self
-            .run_state_blocking("OIDC revision read failed", move || store.current())
+            .run_state_blocking("OIDC revision read failed", move || {
+                // A gateway may start before the workload registry exists.
+                match store.client.ensure_or_resolve(&store.spec)? {
+                    Some(id) => store.revision(id),
+                    None => Ok(None),
+                }
+            })
             .await?;
         let Some(pending) = revision.filter(|r| r.pending) else {
             return Ok(());
