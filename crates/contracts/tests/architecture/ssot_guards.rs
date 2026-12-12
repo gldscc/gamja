@@ -8,7 +8,7 @@
 //!    `apply_overlay_batch`, and `OverlayOp` can never be reintroduced.
 //! E. `table_and_pool_kv_commits_use_commit_kv_ops_ssot`: verifies both
 //!    `crates/table/src/engine/write_tx/codec.rs` and `crates/pool/src/approval/table_kv.rs`
-//!    route pure KV commits through `commit_kv_ops(`.
+//!    route pure KV commits through `commit_kv_ops_with_generation(`.
 //! F. Pack 13 anti-regression guards:
 //!    - `no_legacy_volume_header_cache_mutex`: forbids `type HeaderCache = Mutex<` in
 //!      `crates/volume/src/device/mod.rs` and `HeaderEntries` across `crates/volume/src/device/`.
@@ -451,9 +451,9 @@ fn check_commit_kv_ops_ssot(rel: &str, fn_name: &str, content: &str) -> Option<S
             "{rel}: missing expected production function `fn {fn_name}`"
         ));
     };
-    if !body.contains("commit_kv_ops(") {
+    if !body.contains("commit_kv_ops_with_generation(") {
         return Some(format!(
-            "{rel}: `fn {fn_name}` must route pure KV commits through `commit_kv_ops(`"
+            "{rel}: `fn {fn_name}` must route pure KV commits through `commit_kv_ops_with_generation(`"
         ));
     }
     None
@@ -538,8 +538,8 @@ fn legacy_overlay_and_kv_commit_ssot_detectors() {
 
     let good_codec = r#"
         impl TableWriteTx {
-            pub fn apply_to_store(&self, store: &Store, timeout: Duration) -> Result<()> {
-                store.commit_kv_ops(&ops, timeout)
+            pub fn apply_to_store(&self, store: &Store, timeout: Duration) -> Result<u64> {
+                store.commit_kv_ops_with_generation(&ops, timeout)
             }
         }
     "#;
@@ -550,8 +550,8 @@ fn legacy_overlay_and_kv_commit_ssot_detectors() {
     let bad_codec_comment_only = r#"
         impl TableWriteTx {
             pub fn apply_to_store(&self, store: &Store, timeout: Duration) -> Result<()> {
-                // store.commit_kv_ops(&ops, timeout)
-                let _ = "commit_kv_ops(";
+                // store.commit_kv_ops_with_generation(&ops, timeout)
+                let _ = "commit_kv_ops_with_generation(";
                 store.transaction_wait(timeout, |_tx| Ok(()))
             }
         }

@@ -124,6 +124,19 @@ pub trait KvDurabilityPort: Send + Sync {
         Ok(false)
     }
 
+    /// Project a nonempty unconditional batch and return its exact Store generation.
+    /// Only an explicitly unbridged port may return None for local application.
+    /// Fail before submission if the adapter cannot supply a receipt.
+    fn commit_kv_ops_with_generation(
+        &self,
+        _scope_id: u64,
+        _encoded_ops: &[u8],
+    ) -> Result<Option<u64>> {
+        Err(Error::Conflict(
+            "KV bridge cannot report projection generations".into(),
+        ))
+    }
+
     /// Commit a conditional `TKV1` batch (containing `AssertAbsent` / `AssertEq` preconditions)
     /// through writer fencing and Tier-1 quorum replication, evaluating preconditions at commit
     /// order so predicate mismatches are distinct from leadership/fencing errors.

@@ -73,6 +73,17 @@ impl BridgeSlot {
         }
     }
 
+    pub(crate) fn commit_kv_ops_with_generation(
+        &self,
+        table_id: TableId,
+        encoded_ops: &[u8],
+    ) -> Result<Option<u64>> {
+        match &self.0 {
+            Some(bridge) => bridge.commit_kv_ops_with_generation(table_id.0, encoded_ops),
+            None => Ok(None),
+        }
+    }
+
     #[inline]
     pub(crate) fn after_commit(&self, ctx: &WriteContext, generation: u64) -> Result<()> {
         match &self.0 {
