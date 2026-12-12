@@ -231,6 +231,29 @@ impl MultiVecDeltaView {
     }
 }
 
+/// Absent keys belong to main. A shadowed key either masks main entirely
+/// or points directly into the append-only live rows of this snapshot.
+pub(super) type ShadowedRows = HashMap<TableKey, Option<usize>>;
+
+/// Record a previously unseen overlay or drift key, including tombstones.
+pub(super) fn record_shadowed_row(
+    shadowed: &mut ShadowedRows,
+    live_rows: &mut Vec<LiveBranchRow>,
+    key: TableKey,
+    item: Option<Item>,
+) -> Option<usize> {
+    let ordinal = item.map(|item| {
+        let idx = live_rows.len();
+        live_rows.push(LiveBranchRow {
+            key: key.clone(),
+            item,
+        });
+        idx
+    });
+    shadowed.insert(key, ordinal);
+    ordinal
+}
+
 /// Snapshot-consistent Set 2 (overlay) + Set 3 (main drift) materialized within [`BranchSearchBudget`].
 pub(crate) struct BranchDelta {
     pub(crate) snap_gen: u64,
@@ -239,7 +262,7 @@ pub(crate) struct BranchDelta {
     pub(crate) exact_rows: usize,
     pub(crate) drift_scan_stats: ChangeScanStats,
     pub(crate) drift_preimage_lookups: u64,
-    pub(crate) shadowed: Arc<HashSet<TableKey>>,
+    pub(crate) shadowed: Arc<ShadowedRows>,
     pub(crate) live_rows: Arc<Vec<LiveBranchRow>>,
     pub(super) dense_matrices: RwLock<HashMap<String, Arc<DenseDeltaMatrix>>>,
     pub(super) shadowed_doc_ids: RwLock<Option<Arc<HashSet<u32>>>>,
@@ -260,7 +283,7 @@ impl BranchDelta {
             after_exclusive: None,
             forward: true,
         };
-        let mut shadowed: HashSet<TableKey> = HashSet::new();
+        let mut shadowed = ShadowedRows::new();
         let mut live_rows: Vec<LiveBranchRow> = Vec::new();
 
         // Set 2: Overlay rows across the branch ancestor chain (leaf -> oldest ancestor).
@@ -272,18 +295,13 @@ impl BranchDelta {
                     break;
                 };
                 let key = keys::decode_row_key(req.table_id, raw_uk)?;
-                if !shadowed.contains(&key) {
+                if !shadowed.contains_key(&key) {
                     check_budget(shadowed.len().saturating_add(1), req.budget)?;
-                    if let Some(raw_val) = val_opt
-                        && !row_is_expired(raw_val)
-                    {
-                        let item = req.view.decode_row(req.snap, req.slab, raw_val)?;
-                        live_rows.push(LiveBranchRow {
-                            key: key.clone(),
-                            item,
-                        });
-                    }
-                    shadowed.insert(key);
+                    let item = val_opt
+                        .filter(|raw| !row_is_expired(raw))
+                        .map(|raw| req.view.decode_row(req.snap, req.slab, raw))
+                        .transpose()?;
+                    record_shadowed_row(&mut shadowed, &mut live_rows, key, item);
                 }
                 scanner.discard_head();
             }
@@ -316,20 +334,14 @@ impl BranchDelta {
                     continue;
                 }
                 let key = keys::decode_row_key(req.table_id, &entry.key)?;
-                if shadowed.contains(&key) {
+                if shadowed.contains_key(&key) {
                     continue;
                 }
                 check_budget(shadowed.len().saturating_add(1), req.budget)?;
                 let preimage =
                     read_hist_preimage(req.snap, req.slab, req.view, &entry.key, entry.generation)?;
                 drift_preimage_lookups = drift_preimage_lookups.saturating_add(1);
-                if let Some(item) = preimage {
-                    live_rows.push(LiveBranchRow {
-                        key: key.clone(),
-                        item,
-                    });
-                }
-                shadowed.insert(key);
+                record_shadowed_row(&mut shadowed, &mut live_rows, key, preimage);
             }
 
             let Some(next) = page.next_cursor else {
@@ -354,13 +366,6 @@ impl BranchDelta {
             sparse_deltas: RwLock::new(HashMap::new()),
             multivec_views: RwLock::new(HashMap::new()),
         })
-    }
-
-    pub(crate) fn live_item_by_key(&self, key: &TableKey) -> Option<&Item> {
-        self.live_rows
-            .iter()
-            .find(|r| &r.key == key)
-            .map(|r| &r.item)
     }
 
     pub(crate) fn dense_matrix(&self, vidx: &VectorIndexSpec) -> Arc<DenseDeltaMatrix> {
@@ -397,7 +402,7 @@ impl BranchDelta {
             return Ok(Arc::clone(existing));
         }
         let mut ids = HashSet::with_capacity(self.shadowed.len());
-        for key in self.shadowed.iter() {
+        for key in self.shadowed.keys() {
             if let Some(doc_id) = resolve_doc_id_from_snap(snap, table_id, key)? {
                 ids.insert(doc_id);
             }

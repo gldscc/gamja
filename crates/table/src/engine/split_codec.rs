@@ -7,7 +7,7 @@ use contracts::table::{
 };
 use model::{Error, Result};
 
-pub(super) const SPLIT_SNAP_MAGIC: &[u8; 6] = &model::binary::Magic::TableSplitSnapshot.as_6();
+const SPLIT_SNAP_MAGIC: &[u8; 6] = &model::binary::Magic::TableSplitSnapshot.as_6();
 pub(super) const MAX_SPLIT_SNAPSHOT_BYTES: usize = MAX_WIRE_FRAME_BYTES;
 pub(super) const ROW_MODE_PINNED_SLAB_FLAG: u8 = 0x80;
 
@@ -194,17 +194,45 @@ pub(super) fn append_split_snapshot_raw_row(
     Ok(())
 }
 
-pub(super) fn decode_split_snapshot(bytes: &[u8]) -> Result<DecodedSplitSnapshot> {
-    if bytes.len() > MAX_SPLIT_SNAPSHOT_BYTES {
-        return Err(Error::corruption("split snapshot exceeds 8 MiB limit"));
+/// Validated routing information bound to the unread body of the same frame.
+pub struct SplitSnapshotHeader<'a> {
+    schema: TableSchema,
+    epoch: u64,
+    body: model::binary::ByteCursor<'a>,
+}
+
+impl<'a> SplitSnapshotHeader<'a> {
+    pub fn read(bytes: &'a [u8]) -> Result<Self> {
+        if bytes.len() > MAX_SPLIT_SNAPSHOT_BYTES {
+            return Err(Error::corruption("split snapshot exceeds 8 MiB limit"));
+        }
+        let body = bytes
+            .strip_prefix(SPLIT_SNAP_MAGIC)
+            .ok_or_else(|| Error::corruption("invalid split snapshot magic"))?;
+        let mut body = model::binary::ByteCursor::new(body);
+        let epoch = body.read_u64_be()?;
+        let schema_len = body.read_u32_be()? as usize;
+        let schema = decode_table_schema(body.read_slice(schema_len)?)?;
+        Ok(Self {
+            schema,
+            epoch,
+            body,
+        })
     }
-    if bytes.len() < 18 || &bytes[..6] != SPLIT_SNAP_MAGIC {
-        return Err(Error::corruption("invalid split snapshot magic"));
+
+    pub fn table_id(&self) -> TableId {
+        self.schema.id
     }
-    let mut cur = model::binary::ByteCursor::new(&bytes[6..]);
-    let epoch = cur.read_u64_be()?;
-    let schema_len = cur.read_u32_be()? as usize;
-    let schema = decode_table_schema(cur.read_slice(schema_len)?)?;
+}
+
+pub(super) fn decode_split_snapshot(
+    header: SplitSnapshotHeader<'_>,
+) -> Result<DecodedSplitSnapshot> {
+    let SplitSnapshotHeader {
+        schema,
+        epoch,
+        body: mut cur,
+    } = header;
     let start_len = cur.read_u16_be()? as usize;
     let start_pk = cur.read_slice(start_len)?.to_vec();
     let end_pk = match cur.read_u8()? {
@@ -290,4 +318,75 @@ pub(super) fn decode_split_snapshot(bytes: &[u8]) -> Result<DecodedSplitSnapshot
         is_final_page,
         rows,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::table::platform_specs::rdb_schemas_spec;
+
+    #[test]
+    fn revisioned_header_routes_and_resumes_at_the_body() -> Result<()> {
+        let mut schema = rdb_schemas_spec().to_table_schema(TableId(1704), 1)?;
+        schema.schema_version = 7;
+        let (mut frame, final_pos, _) =
+            begin_split_snapshot(&schema, 42, b"a", Some(b"z"), Some(b"k"))?;
+        frame[final_pos] = 1;
+        let header = SplitSnapshotHeader::read(&frame)?;
+        assert_eq!(header.table_id(), schema.id);
+        let decoded = decode_split_snapshot(header)?;
+        assert_eq!(decoded.schema, schema);
+        assert_eq!(decoded.epoch, 42);
+        assert_eq!(decoded.start_pk, b"a");
+        assert_eq!(decoded.end_pk.as_deref(), Some(b"z".as_slice()));
+        assert_eq!(decoded.after_row_key.as_deref(), Some(b"k".as_slice()));
+        assert!(decoded.is_final_page);
+        assert!(decoded.rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn split_header_and_body_fail_closed_at_frame_boundaries() -> Result<()> {
+        let schema = rdb_schemas_spec().to_table_schema(TableId(1704), 1)?;
+        let (mut frame, _, _) = begin_split_snapshot(&schema, 1, &[], None, None)?;
+        let header_len = frame.len() - SplitSnapshotHeader::read(&frame)?.body.len();
+        for end in 0..frame.len() {
+            let header = SplitSnapshotHeader::read(&frame[..end]);
+            if end < header_len {
+                assert!(matches!(header, Err(Error::Corruption(_))), "prefix {end}");
+            } else {
+                assert!(
+                    matches!(decode_split_snapshot(header?), Err(Error::Corruption(_))),
+                    "prefix {end}"
+                );
+            }
+        }
+        let schema_start = header_len - encode_table_schema(&schema)?.len();
+        for offset in [0, schema_start] {
+            frame[offset] ^= 1;
+            assert!(matches!(
+                SplitSnapshotHeader::read(&frame),
+                Err(Error::Corruption(_))
+            ));
+            frame[offset] ^= 1;
+        }
+        frame.resize(MAX_SPLIT_SNAPSHOT_BYTES, 0);
+        let header = SplitSnapshotHeader::read(&frame)?;
+        assert!(matches!(
+            decode_split_snapshot(header),
+            Err(Error::Corruption(_))
+        ));
+        frame.push(0);
+        assert!(matches!(
+            SplitSnapshotHeader::read(&frame),
+            Err(Error::Corruption(_))
+        ));
+        frame.truncate(header_len);
+        frame[schema_start - 4..schema_start].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(
+            SplitSnapshotHeader::read(&frame),
+            Err(Error::Corruption(_))
+        ));
+        Ok(())
+    }
 }
