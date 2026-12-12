@@ -15,9 +15,7 @@ use super::{
     cascade::CascadeStats,
     list::PostingList,
     loader::PostingListLoader,
-    search::{
-        SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh_with_cascade,
-    },
+    search::{ProbePlan, SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_planned},
 };
 use crate::{Error, Result};
 
@@ -69,9 +67,7 @@ type BatchItemResult = Result<(Vec<SearchHit>, usize, CascadeStats)>;
 
 struct PendingRequest {
     ticket: u64,
-    query: Vec<f32>,
-    params: SearchParams,
-    candidate_lists: Option<Vec<PostingListId>>,
+    plan: Result<super::search::QueuedPlan>,
     allow_id: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
 }
 
@@ -186,6 +182,38 @@ impl MicroBatchFusion {
         L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
         R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
     {
+        self.schedule(ctx.dir, ctx.plan(), allow_id, load_list, rerank_fetch)
+    }
+
+    /// Schedule an already validated query without rescoring its centroids.
+    pub fn search_planned<L, R>(
+        &self,
+        plan: ProbePlan<'_>,
+        allow_id: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
+        load_list: L,
+        rerank_fetch: R,
+    ) -> BatchItemResult
+    where
+        L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
+        R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
+    {
+        self.schedule(plan.ctx.dir, Ok(plan), allow_id, load_list, rerank_fetch)
+    }
+
+    // Keep validation failures in the queue so every member of a failed
+    // fused batch receives the same error and the slot is released normally.
+    fn schedule<L, R>(
+        &self,
+        dir: &CentroidDirectory,
+        plan: Result<ProbePlan<'_>>,
+        allow_id: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
+        load_list: L,
+        rerank_fetch: R,
+    ) -> BatchItemResult
+    where
+        L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
+        R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
+    {
         let mut guard = self.state.lock();
         if !guard.in_flight && guard.waiting.is_empty() {
             guard.in_flight = true;
@@ -199,8 +227,8 @@ impl MicroBatchFusion {
                 active: true,
             };
             let mut scratch = SearchScratch::new();
-            return search_spfresh_with_cascade(
-                ctx,
+            return search_planned(
+                plan?,
                 |id| allow_id.as_ref().is_none_or(|f| f(id)),
                 load_list,
                 rerank_fetch,
@@ -213,9 +241,7 @@ impl MicroBatchFusion {
         guard.stats.total_queries += 1;
         guard.waiting.push_back(PendingRequest {
             ticket,
-            query: ctx.query.to_vec(),
-            params: ctx.params,
-            candidate_lists: ctx.candidate_lists.map(|s| s.to_vec()),
+            plan: plan.map(Into::into),
             allow_id,
         });
         self.cv.notify_all();
@@ -259,7 +285,7 @@ impl MicroBatchFusion {
                     cv: &self.cv,
                     active: true,
                 };
-                let batch_res = execute_batch(ctx.dir, &batch, load_list, rerank_fetch);
+                let batch_res = execute_batch(dir, &batch, load_list, rerank_fetch);
                 let mut guard = self.state.lock();
                 let leader_res = match batch_res {
                     Ok(mut items) => {
@@ -301,25 +327,20 @@ where
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
     R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
 {
-    let filters: Vec<Option<&(dyn Fn(u64) -> bool + Sync)>> = batch
+    let plans = batch
         .iter()
         .map(|req| {
-            req.allow_id
-                .as_ref()
-                .map(|arc| arc.as_ref() as &(dyn Fn(u64) -> bool + Sync))
+            let plan = req.plan.as_ref().map_err(Error::duplicate)?.bind(dir)?;
+            Ok(super::batch::PlannedQuery {
+                plan,
+                allow_id: req
+                    .allow_id
+                    .as_deref()
+                    .map(|f| f as &(dyn Fn(u64) -> bool + Sync)),
+            })
         })
-        .collect();
-    let queries: Vec<BatchQuery<'_>> = batch
-        .iter()
-        .zip(filters.iter())
-        .map(|(req, &allow_id)| BatchQuery {
-            query: &req.query,
-            params: req.params,
-            candidate_lists: req.candidate_lists.as_deref(),
-            allow_id,
-        })
-        .collect();
-    search_spfresh_batch_with_rerank(dir, &queries, load_list, rerank_fetch)
+        .collect::<Result<Vec<_>>>()?;
+    super::batch::execute_plans(dir, plans, load_list, rerank_fetch)
 }
 
 fn clone_error_lossy(err: &Error) -> Error {
