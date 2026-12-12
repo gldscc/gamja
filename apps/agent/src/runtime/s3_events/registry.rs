@@ -6,7 +6,10 @@
 //! 2. Dispatcher-time lookup: supplies each live bucket's name, live instance ID, function
 //!    notification rules, and enabled Auto-RAG policy prefixes without scanning platform tables.
 
-use crate::{catalog::Catalog, table_runtime::AgentAutoRagRpc};
+use crate::{
+    catalog::Catalog,
+    table_runtime::{AgentAutoRagRpc, PolicyKeyFilter},
+};
 use arc_swap::ArcSwapOption;
 use contracts::{
     containers::{Directory, Kind},
@@ -31,20 +34,20 @@ pub struct BucketSubscriberConfig {
     /// `<dataset>:<revision>` binding checked against `BucketOwnerRecord` and `rule.bucket_generation`.
     pub live_id: String,
     pub function_rules: Vec<FunctionNotificationRule>,
-    pub auto_rag_prefixes: Vec<String>,
+    pub auto_rag_filters: Vec<PolicyKeyFilter>,
 }
 
 impl BucketSubscriberConfig {
     pub fn matches_auto_rag_key(&self, key: &str) -> bool {
-        self.auto_rag_prefixes
+        self.auto_rag_filters
             .iter()
-            .any(|prefix| key.starts_with(prefix))
+            .any(|filter| filter.matches(key))
     }
 }
 
 #[derive(Default)]
 struct RegistrySnapshot {
-    auto_rag_by_bucket: HashMap<String, Vec<String>>,
+    auto_rag_by_bucket: HashMap<String, Vec<PolicyKeyFilter>>,
     by_bucket: HashMap<String, BucketSubscriberConfig>,
 }
 
@@ -146,7 +149,7 @@ impl S3EventSubscriberRegistry {
     fn load_snapshot(&self) -> Result<RegistrySnapshot> {
         let buckets = self.catalog.containers(Kind::Bucket)?;
         let notif_table_id = self.tables.resolve_readonly(S3_NOTIFICATIONS_TABLE)?;
-        let auto_rag_by_bucket = self.load_enabled_auto_rag_prefixes()?;
+        let auto_rag_by_bucket = self.load_enabled_auto_rag_filters()?;
 
         let mut by_bucket = HashMap::with_capacity(buckets.len());
 
@@ -157,7 +160,7 @@ impl S3EventSubscriberRegistry {
                 Some(table_id) => self.load_bucket_function_rules(table_id, &bucket.name)?,
                 None => Vec::new(),
             };
-            let auto_rag_prefixes = auto_rag_by_bucket
+            let auto_rag_filters = auto_rag_by_bucket
                 .get(&bucket.name)
                 .cloned()
                 .unwrap_or_default();
@@ -167,7 +170,7 @@ impl S3EventSubscriberRegistry {
                 bucket_name: Arc::clone(&bucket_name),
                 live_id,
                 function_rules,
-                auto_rag_prefixes,
+                auto_rag_filters,
             };
             by_bucket.insert(bucket.name, cfg);
         }
@@ -231,7 +234,7 @@ impl S3EventSubscriberRegistry {
             })
     }
 
-    fn load_enabled_auto_rag_prefixes(&self) -> Result<HashMap<String, Vec<String>>> {
-        self.auto_rag.enabled_policy_prefixes()
+    fn load_enabled_auto_rag_filters(&self) -> Result<HashMap<String, Vec<PolicyKeyFilter>>> {
+        self.auto_rag.enabled_policy_filters()
     }
 }

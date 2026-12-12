@@ -1,4 +1,4 @@
-use super::{UpsertPrecondition, catalog_port::AutoRagCatalogPort};
+use super::{PolicyKeyFilter, UpsertPrecondition, catalog_port::AutoRagCatalogPort};
 use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::TableRuntime};
 use arc_swap::ArcSwapOption;
 use contracts::{
@@ -31,38 +31,6 @@ use std::{
 use table::auto_rag::AutoRagTableTarget;
 use transport::AutoRagRpcHandler;
 
-struct PolicyKeyFilter {
-    prefix_filter: String,
-    include_prefixes: Vec<String>,
-    include_suffixes: Vec<String>,
-}
-
-impl PolicyKeyFilter {
-    #[inline]
-    fn matches(&self, object_key: &str) -> bool {
-        if !object_key.starts_with(&self.prefix_filter) {
-            return false;
-        }
-        if !self.include_prefixes.is_empty()
-            && !self
-                .include_prefixes
-                .iter()
-                .any(|p| object_key.starts_with(p))
-        {
-            return false;
-        }
-        if !self.include_suffixes.is_empty()
-            && !self
-                .include_suffixes
-                .iter()
-                .any(|s| object_key.ends_with(s))
-        {
-            return false;
-        }
-        true
-    }
-}
-
 struct PolicyMatcherSnapshot {
     authority_ptr: usize,
     policy_epoch: u64,
@@ -78,11 +46,7 @@ impl PolicyMatcherSnapshot {
                 by_bucket
                     .entry(p.source_bucket.clone())
                     .or_default()
-                    .push(PolicyKeyFilter {
-                        prefix_filter: p.prefix_filter.clone(),
-                        include_prefixes: p.include_prefixes.clone(),
-                        include_suffixes: p.include_suffixes.clone(),
-                    });
+                    .push(PolicyKeyFilter::from_policy(p));
             }
         }
         Self {
@@ -318,8 +282,8 @@ impl AgentAutoRagRpc {
         }
     }
 
-    /// Return a snapshot of enabled Auto-RAG `prefix_filter`s grouped by `source_bucket`.
-    pub fn enabled_policy_prefixes(&self) -> Result<HashMap<String, Vec<String>>> {
+    /// Return a snapshot of enabled Auto-RAG key filters grouped by `source_bucket`.
+    pub fn enabled_policy_filters(&self) -> Result<HashMap<String, Vec<PolicyKeyFilter>>> {
         let authority = self.authority_engine()?;
         let matcher = self.load_or_refresh_matcher(&authority)?;
         Ok(matcher.by_bucket.clone())
