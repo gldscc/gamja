@@ -72,17 +72,7 @@ fn setup(
     )
 }
 
-fn setup_with_limits(
-    limits: Limits,
-    lsi_count: usize,
-    pinned: bool,
-    fail_on: usize,
-) -> Result<(tempfile::TempDir, TableEngine, Arc<ChunkBridge>)> {
-    let dir = tempfile::tempdir()?;
-    let store = Arc::new(Store::new(
-        Group::create_image(dir.path().join("batch.img"), 32 << 20)?,
-        limits,
-    )?);
+fn batch_schema(lsi_count: usize) -> TableSchema {
     let mut schema = simple_schema(TID, "batch-limit", "pk", true);
     schema.lsis = (0..lsi_count)
         .map(|index| LocalSecondaryIndex {
@@ -94,6 +84,21 @@ fn setup_with_limits(
             projection: Projection::KeysOnly,
         })
         .collect();
+    schema
+}
+
+fn setup_with_limits(
+    limits: Limits,
+    lsi_count: usize,
+    pinned: bool,
+    fail_on: usize,
+) -> Result<(tempfile::TempDir, TableEngine, Arc<ChunkBridge>)> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("batch.img"), 32 << 20)?,
+        limits,
+    )?);
+    let schema = batch_schema(lsi_count);
     TableEngine::new_for_test(Arc::clone(&store)).create_table(&schema)?;
     if pinned {
         create_branch_meta(&store, "pinned", None, &schema.name, None, 0);
@@ -844,3 +849,5 @@ fn page_budget_does_not_reclassify_disk_full() -> Result<()> {
     assert_eq!(store.generation()?, base);
     Ok(())
 }
+
+mod slab_probe;
