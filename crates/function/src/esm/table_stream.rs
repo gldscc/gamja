@@ -55,6 +55,7 @@ struct Retry {
     started: u64,
     ready: Instant,
     pending: Vec<Part>,
+    failure: Option<(u32, FunctionError)>,
 }
 
 type Retries = BTreeMap<String, Retry>;
@@ -62,7 +63,6 @@ type Retries = BTreeMap<String, Retry>;
 #[derive(Default)]
 struct Round {
     processed: bool,
-    failure: Option<FunctionError>,
     retries: Retries,
 }
 
@@ -143,13 +143,20 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> TableStreamPoller<C, R> {
             });
             let round = cycle.run(retries).await?;
             processed |= round.processed;
-            if let Some(error) = round.failure {
-                return Err(error);
-            }
             retries = round.retries;
-            let Some(ready) = retries.values().map(|r| r.ready).min() else {
-                return Ok(processed);
-            };
+            // Hand errors back to the worker only once no invocation budget
+            // would be lost by ending this poll.
+            if retries.values().all(|r| r.pending.is_empty()) {
+                return match retries.into_values().find_map(|r| r.failure) {
+                    Some((_, error)) => Err(error),
+                    None => Ok(processed),
+                };
+            }
+            let ready = retries
+                .values()
+                .map(|r| r.ready)
+                .min()
+                .ok_or_else(invalid)?;
             if !round.processed {
                 tokio::time::sleep_until(ready.min(Instant::now() + Duration::from_millis(250)))
                     .await;
@@ -279,6 +286,7 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
                     started: model::time::now_ms(),
                     ready: Instant::now(),
                     pending: Vec::new(),
+                    failure: None,
                 });
                 if retry.ready > Instant::now() {
                     round.retries.insert(id, retry);
@@ -290,7 +298,7 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
                     (id, retry, result)
                 });
                 if tasks.len() >= self.config.node_max_concurrency.clamp(1, 16) {
-                    collect(&mut tasks, &mut round).await?;
+                    collect(&mut tasks, &mut round, &self.config).await?;
                 }
             }
             let Some(next) = desc.get("LastEvaluatedShardId") else {
@@ -309,7 +317,7 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
                 .await?;
         }
         while !tasks.is_empty() {
-            collect(&mut tasks, &mut round).await?;
+            collect(&mut tasks, &mut round, &self.config).await?;
         }
         Ok(round)
     }
@@ -424,8 +432,9 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
 async fn collect(
     tasks: &mut tokio::task::JoinSet<(String, Retry, FunctionResult<bool>)>,
     round: &mut Round,
+    config: &EsmSupervisorConfig,
 ) -> FunctionResult<()> {
-    let (id, retry, result) = tasks
+    let (id, mut retry, result) = tasks
         .join_next()
         .await
         .ok_or_else(invalid)?
@@ -433,11 +442,17 @@ async fn collect(
     match result {
         Ok(did_work) => {
             round.processed |= did_work;
-            if !retry.pending.is_empty() {
-                round.retries.insert(id, retry);
+            retry.failure = None;
+            if retry.pending.is_empty() {
+                return Ok(());
             }
         }
-        Err(e) => round.failure = Some(e),
+        Err(error) => {
+            let failures = retry.failure.map_or(1, |(n, _)| n.saturating_add(1));
+            retry.ready = Instant::now() + config.retry_delay(failures);
+            retry.failure = Some((failures, error));
+        }
     }
+    round.retries.insert(id, retry);
     Ok(())
 }

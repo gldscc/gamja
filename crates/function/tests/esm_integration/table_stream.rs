@@ -21,6 +21,8 @@ struct State {
     probes: Vec<u64>,
     denied: String,
     fail_latest: Option<usize>,
+    fail_reads: Option<usize>,
+    read_errors: usize,
     failures: Vec<Value>,
     closed: bool,
 }
@@ -122,6 +124,10 @@ impl Bridge {
                     .unwrap();
                 let (at, id, start) = state.tokens[token - 1];
                 assert!(state.now - at < 900);
+                if state.fail_reads == Some(id) {
+                    state.read_errors += 1;
+                    return response(StatusCode::SERVICE_UNAVAILABLE, json!({}));
+                }
                 let high = state.high[id].min(start + body["Limit"].as_u64().unwrap() - 1);
                 let records:Vec<_>=(start..=high).filter(|n| Some(*n) != state.hole).map(|n|json!({"eventID":format!("{id}/{n}"),"eventName":(["INSERT","MODIFY","REMOVE"][(n as usize-1)%3]),"eventSource":"aws:dynamodb","awsRegion":REGION,"eventVersion":"1.1","dynamodb":{"SequenceNumber":format!("{n:021}"),"NewImage":{"secret":"never forward"}}})).collect();
                 let mut result = json!({"Records":records});
@@ -638,6 +644,36 @@ async fn interior_gap_settles_only_retained_prefix() {
 #[tokio::test]
 async fn restart_at_interior_gap_skips_only_missing_sequence() {
     check_gap(true).await;
+}
+
+#[tokio::test]
+async fn sibling_read_errors_preserve_retry_budget_and_checkpoint() {
+    let (b, s) = setup_stream();
+    {
+        let mut state = b.0.lock();
+        state.shards = 2;
+        state.fail_reads = Some(1);
+    }
+    let id = create(&s, json!({"MaximumRetryAttempts":1})).await;
+    *s.runtime().handler.lock() = Arc::new(|_| outcome(true, json!({})));
+    let result = tokio::time::timeout(Duration::from_secs(5), poll_with_limit(&s, &id, "one", 1))
+        .await
+        .unwrap();
+    assert!(matches!(result, PollOutcome::Error { .. }));
+    assert_eq!(b.0.lock().read_errors, 2);
+    assert_eq!(events(&s), vec![vec!["0/1", "0/2", "0/3"]; 2]);
+
+    // A fresh poll must resume past the discarded batch even while B fails.
+    assert!(matches!(
+        poll(&s, &id, "one").await,
+        PollOutcome::Error { .. }
+    ));
+    assert_eq!(events(&s).len(), 2);
+    let state = b.0.lock();
+    assert_eq!(state.probes, [1, 4]);
+    assert_eq!(state.failures.len(), 1);
+    assert_eq!(state.failures[0]["DDBStreamBatchInfo"]["shardId"], "0");
+    assert_eq!(state.failures[0]["approximateInvokeCount"], 2);
 }
 
 #[tokio::test]
