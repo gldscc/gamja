@@ -64,6 +64,13 @@ impl PayloadIndexLimits {
 pub(super) struct OrderedNumeric(pub(super) f64);
 
 impl OrderedNumeric {
+    fn from_payload(value: &PayloadValue) -> Result<Self> {
+        let n = value.as_f64().ok_or_else(|| {
+            Error::InvalidArgument("payload predicate value type does not match field type".into())
+        })?;
+        Self::new(n)
+    }
+
     pub(super) fn new(v: f64) -> Result<Self> {
         if !v.is_finite() {
             return Err(Error::InvalidArgument(
@@ -72,6 +79,29 @@ impl OrderedNumeric {
         }
         let normalized = if v == 0.0 { 0.0 } else { v };
         Ok(Self(normalized))
+    }
+}
+
+/// Match a stored value against one Eq or In operand using the index's key semantics.
+/// A keyword operand tests membership when the stored field is a tag set.
+pub fn matches_payload_eq(stored: &PayloadValue, operand: &PayloadValue) -> bool {
+    match (stored, operand) {
+        (PayloadValue::TagSet(tags), PayloadValue::Keyword(tag)) => tags.contains(tag),
+        _ => scalar_eq(stored, operand),
+    }
+}
+
+fn scalar_eq(a: &PayloadValue, b: &PayloadValue) -> bool {
+    match (a, b) {
+        (PayloadValue::Keyword(x), PayloadValue::Keyword(y)) => x == y,
+        (PayloadValue::Bool(x), PayloadValue::Bool(y)) => x == y,
+        (
+            PayloadValue::Int(_) | PayloadValue::Float(_),
+            PayloadValue::Int(_) | PayloadValue::Float(_),
+        ) => {
+            matches!((OrderedNumeric::from_payload(a), OrderedNumeric::from_payload(b)), (Ok(x), Ok(y)) if x == y)
+        }
+        _ => false,
     }
 }
 

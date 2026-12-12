@@ -2831,3 +2831,114 @@ fn branch_multivec_borrows_tokens_and_clones_only_final_delta_hits() {
     ));
     assert_eq!(DELTA_ITEM_CLONES.get(), 0);
 }
+
+#[test]
+fn numeric_payload_filters_agree_across_main_overlay_and_history() {
+    let (_dir, store, engine) = setup_engine("numeric-filter.img", 64 << 20);
+    let tid = TableId(1648);
+    let mut schema = make_schema(tid, 2, 2, 1);
+    let field = "quartz_offset";
+    schema.payload_indexes.push(PayloadIndexSpec {
+        name: "offset_lookup".into(),
+        attribute: field.into(),
+        field_type: PayloadFieldType::Numeric,
+    });
+    engine.create_table(&schema).unwrap();
+    let row = |id, number: Option<&str>| {
+        let mut item = make_item(
+            id,
+            vec![1., 0.],
+            "quartz".into(),
+            "sample",
+            vec![vec![1., 0.]],
+        );
+        if let Some(n) = number {
+            item.insert(field.into(), AttributeValue::N(n.into()));
+        }
+        item
+    };
+    let numbers = [
+        Some("1"),
+        Some("1.0000000000000002"),
+        Some("-0"),
+        Some("9007199254740992"),
+        None,
+    ];
+    let mut rows = Vec::new();
+    for (i, n) in numbers.into_iter().enumerate() {
+        for offset in 0..3 {
+            rows.push(row(i as i64 * 3 + offset, n));
+        }
+    }
+    put_main_batch(&engine, tid, &rows);
+    let check = |selector: Option<&BranchSelector>| {
+        for (value, expected) in [
+            (PayloadValue::Int(1), vec![0, 1, 2]),
+            (PayloadValue::Float(1.0_f64.next_up()), vec![3, 4, 5]),
+            (PayloadValue::Float(0.), vec![6, 7, 8]),
+            (PayloadValue::Float(-0.), vec![6, 7, 8]),
+            (PayloadValue::Int(9_007_199_254_740_993), vec![9, 10, 11]),
+            (PayloadValue::Float(1.0_f64.next_down()), vec![]),
+        ] {
+            for pred in [
+                PayloadPredicate::Eq {
+                    attribute: field.into(),
+                    value: value.clone(),
+                },
+                PayloadPredicate::In {
+                    attribute: field.into(),
+                    values: vec![PayloadValue::Int(-42), value],
+                },
+            ] {
+                let hybrid = HybridQueryReq {
+                    table_id: tid,
+                    dense_index: Some("dense_idx".into()),
+                    dense_vector: Some(vec![1., 0.]),
+                    sparse_index: Some("bm25_idx".into()),
+                    sparse_vector: None,
+                    text_query: Some("quartz".into()),
+                    fusion: FusionStrategy::Rrf { k: 60 },
+                    payload_filter: Some(pred.clone()),
+                    top_k: 20,
+                    nprobe: None,
+                    ef_search: None,
+                    consistent_read: false,
+                    include_item: false,
+                    explain: false,
+                };
+                let maxsim = MultiVectorQueryReq {
+                    table_id: tid,
+                    index_name: "mv_idx".into(),
+                    query_vectors: vec![vec![1., 0.]],
+                    payload_filter: Some(pred.clone()),
+                    top_k: 20,
+                    consistent_read: false,
+                    include_item: false,
+                    explain: false,
+                };
+                let hits = engine
+                    .hybrid_query_selector(&hybrid, selector)
+                    .unwrap()
+                    .items;
+                let mut ids: Vec<_> = hits.iter().map(|h| key_to_id(&h.key).unwrap()).collect();
+                ids.sort_unstable();
+                assert_eq!(ids, expected, "hybrid {selector:?} {pred:?}");
+                let hits = engine
+                    .multi_vector_query_selector(&maxsim, selector)
+                    .unwrap()
+                    .items;
+                let mut ids: Vec<_> = hits.iter().map(|h| key_to_id(&h.key).unwrap()).collect();
+                ids.sort_unstable();
+                assert_eq!(ids, expected, "MaxSim {selector:?} {pred:?}");
+            }
+        }
+    };
+    check(None);
+    create_branch_meta(&store, "prism", None, &schema.name, None, 1_000);
+    // Keep one indexed row per triplet, overlay the second and force a pre-image for the third.
+    for (i, triplet) in rows.as_chunks::<3>().0.iter().enumerate() {
+        put_branch(&engine, tid, "prism", triplet[1].clone());
+        put_main_batch(&engine, tid, &[row(i as i64 * 3 + 2, Some("77"))]);
+    }
+    check(Some(&branch_selector("prism")));
+}
