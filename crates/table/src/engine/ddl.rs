@@ -376,6 +376,12 @@ impl TableEngine {
             if plan.resume(&snap, &prefix)?.is_none() != fresh {
                 return Err(Error::Conflict("drop state changed".into()));
             }
+            if !fresh
+                && (snap.get(&progress)?.is_some()
+                    || !snap.scan_prefix(&releases, None, 1)?.entries.is_empty())
+            {
+                return Err(Error::Conflict("peer drop recovery in progress".into()));
+            }
             let page = snap.scan_prefix(&prefix, cursor.as_deref(), limit)?;
             let mut tx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
             let mut ptrs = Vec::new();
@@ -506,6 +512,12 @@ impl TableEngine {
         releases: &[u8],
         resume: u64,
     ) -> Result<()> {
+        let checkpoint = |ordinal: u64| {
+            let count = ordinal.to_be_bytes();
+            let digest = drop_digest(&count, key, raw);
+            [&count[..], digest.as_bytes(), key].concat()
+        };
+        let mut expected = (resume != 0).then(|| checkpoint(resume));
         codec::cold_manifest::visit_release_batches(
             key,
             raw,
@@ -513,19 +525,25 @@ impl TableEngine {
             resume,
             volume::tree::MAX_SCAN,
             |batch, next| {
-                let mut tx = write_tx::TableWriteTx::new(
-                    self.store.snapshot()?,
-                    self.cold_runtime.slab_port_cloned(),
-                );
+                let snap = self.store.snapshot()?;
+                if snap.get_with(key, |current| Ok(current == raw))? != Some(true)
+                    || snap.get(progress)?.as_deref() != expected.as_deref()
+                    || snap.get(&lifecycle::dropping_key(ctx.table_id)?)?.is_none()
+                {
+                    return Err(Error::Conflict("manifest drop advanced".into()));
+                }
+                let mut tx =
+                    write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
                 stage_release(&mut tx, releases, key, batch)?;
-                if let Some(ordinal) = next {
-                    let count = ordinal.to_be_bytes();
-                    let digest = drop_digest(&count, key, raw);
-                    tx.put(progress, &[&count[..], digest.as_bytes(), key].concat())?;
+                expected = next.map(checkpoint);
+                if let Some(saved) = &expected {
+                    tx.put(progress, saved)?;
                 } else {
                     tx.delete(key)?;
                     tx.delete(progress)?;
                 }
+                #[cfg(test)]
+                tests::wait_for_peer();
                 self.commit_drop(ctx, tx)?.flush();
                 Ok(())
             },
@@ -533,8 +551,14 @@ impl TableEngine {
     }
 
     fn drain_drop_releases(&self, ctx: &WriteContext, prefix: &[u8]) -> Result<()> {
+        let progress = keys::meta_key(ctx.table_id, b"drop_progress")?;
         loop {
-            let page = self.store.snapshot()?.scan_prefix(prefix, None, 1)?;
+            let snap = self.store.snapshot()?;
+            if snap.get(&progress)?.is_some() {
+                return Err(Error::Conflict("manifest release not armed".into()));
+            }
+            let page = snap.scan_prefix(prefix, None, 1)?;
+            drop(snap);
             let Some((key, value)) = page.entries.first() else {
                 return Ok(());
             };
@@ -1003,6 +1027,110 @@ mod tests {
         Ok(())
     }
 
+    thread_local! {
+        static PEER: Cell<Option<Arc<std::sync::Barrier>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn wait_for_peer() {
+        if let Some(barrier) = PEER.take() {
+            barrier.wait();
+        }
+    }
+
+    #[test]
+    fn shared_manifest_release_survives_concurrent_and_serial_retries() -> Result<()> {
+        use crate::engine::hybrid::codec::ColdSparseManifest;
+        use contracts::slab::SlabPort;
+        let mut cluster = K4TableCluster::new("shared-manifest")?;
+        let id = TableId(337);
+        let key = ColdSparseManifest::meta_key(id, 1)?;
+        let marker = super::lifecycle::dropping_key(id)?;
+        let mut survivors = Vec::new();
+        for (s, engine) in cluster.primary_engines.iter().enumerate() {
+            engine.create_table(&simple_schema(id, "shared_manifest", "id", false))?;
+            let incarnation = engine.get_table_schema(id)?.incarnation;
+            let ptr = cluster.slab.put(&[s as u8 + 1; 512])?;
+            let survivor = cluster.slab.pin_batch(&[ptr])?[0];
+            survivors.push(survivor);
+            let encoded = ColdSparseManifest {
+                manifest_epoch: 1,
+                buckets: [(1, ptr)].into(),
+            }
+            .encode()?;
+            let ctx = WriteContext {
+                table_id: id,
+                kind: WriteOpKind::DeleteTable,
+            };
+            engine.execute_write_tx(
+                id,
+                &WriteContext {
+                    table_id: id,
+                    kind: WriteOpKind::BatchWrite,
+                },
+                |tx| tx.put_cold_manifest(key.clone(), encoded, u64::from(ptr.raw_len)),
+            )?;
+            let store = &cluster.primary_stores[s];
+            let peer = TableEngine::with_bridge(
+                store.clone(),
+                ReplicatedTableKvBridge::primary(store.clone(), cluster.follower_stores[s].clone()),
+                cluster.slab.clone(),
+            );
+            let mut fence = write_tx::TableWriteTx::new(store.snapshot()?, cluster.slab.clone());
+            fence.put(&marker, &incarnation.to_be_bytes())?;
+            engine.commit_drop(&ctx, fence)?.flush();
+            let raw = store.snapshot()?.get(&key)?.unwrap();
+            let progress = keys::meta_key(id, b"drop_progress")?;
+            let releases = super::drop_release_prefix(id)?;
+            let retry = |handle: &TableEngine| {
+                handle.drop_manifest(&ctx, &key, &raw, &progress, &releases, 0)
+            };
+            if s % 2 == 0 {
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                std::thread::scope(|scope| {
+                    let run = |handle: &TableEngine| {
+                        PEER.set(Some(barrier.clone()));
+                        retry(handle)
+                    };
+                    let other = scope.spawn(move || run(&peer));
+                    let results = [run(engine), other.join().unwrap()];
+                    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+                    assert!(results.iter().any(|r| matches!(r, Err(Error::Conflict(_)))));
+                });
+            } else {
+                retry(engine)?;
+                assert!(matches!(retry(&peer), Err(Error::Conflict(_))));
+            }
+            assert_eq!(
+                store
+                    .snapshot()?
+                    .scan_prefix(&releases, None, 2)?
+                    .entries
+                    .len(),
+                1
+            );
+            engine.delete_table(id)?;
+            assert_eq!(cluster.slab.get(&survivor)?, vec![s as u8 + 1; 512]);
+        }
+        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+        cluster.restart();
+        for (s, survivor) in survivors.iter().enumerate() {
+            assert!(matches!(
+                cluster.primary_engines[s].delete_table(id),
+                Err(Error::NotFound)
+            ));
+            assert_eq!(cluster.slab.get(survivor)?, vec![s as u8 + 1; 512]);
+            // Two pins originally. Exactly one must still be live and
+            // releasing it once must retire this distinct extent.
+            let before = cluster.slab.cas_index().live_bytes();
+            cluster.slab.release(survivor)?;
+            assert!(cluster.slab.cas_index().live_bytes() < before);
+        }
+        for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+            assert_zero_residual_storage(stores, &[id], &cluster.slab)?;
+        }
+        Ok(())
+    }
+
     struct StopBeforeCleanup {
         bridge: Arc<ReplicatedTableKvBridge>,
         prefix: Vec<u8>,
@@ -1292,6 +1420,18 @@ mod tests {
                 );
                 assert_eq!(snap.scan_prefix(&releases, None, 3)?.entries.len(), 2);
             }
+            let ctx = WriteContext {
+                table_id: tid,
+                kind: WriteOpKind::DeleteTable,
+            };
+            assert!(matches!(
+                primary.drop_manifest(&ctx, &key, &raw, &progress, &releases, batch),
+                Err(Error::Conflict(_))
+            ));
+            assert!(matches!(
+                primary.drain_drop_releases(&ctx, &releases),
+                Err(Error::Conflict(_))
+            ));
             drop(interrupted);
             cluster.restart();
             let f = &cluster.follower_stores[s];

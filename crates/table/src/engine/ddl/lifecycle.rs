@@ -124,6 +124,16 @@ impl DeleteTablePlan {
 // run concurrently. Writer fencing across primary changes belongs to the port.
 static PUBLICATION: [RwLock<()>; 256] = [const { RwLock::new(()) }; 256];
 
+fn parse_checkpoint(saved: &[u8]) -> Result<(&[u8; 8], &[u8; 32], &[u8])> {
+    let (count, rest) = saved
+        .split_first_chunk::<8>()
+        .ok_or_else(|| Error::corruption("short drop cursor"))?;
+    let (digest, key) = rest
+        .split_first_chunk::<32>()
+        .ok_or_else(|| Error::corruption("short drop digest"))?;
+    Ok((count, digest, key))
+}
+
 impl TableEngine {
     pub(super) fn replay_drop(
         &self,
@@ -133,22 +143,16 @@ impl TableEngine {
         releases: &[u8],
     ) -> Result<()> {
         // A progress record disarms *all* staged intents until the source delete.
-        let saved = self.store.snapshot()?.get(progress)?;
-        if let Some(saved) = saved {
-            let (count, rest) = saved
-                .split_first_chunk::<8>()
-                .ok_or_else(|| Error::corruption("short drop cursor"))?;
-            let (digest, key) = rest
-                .split_first_chunk::<32>()
-                .ok_or_else(|| Error::corruption("short drop digest"))?;
-            let raw = self
-                .store
-                .snapshot()?
+        let snap = self.store.snapshot()?;
+        if let Some(saved) = snap.get(progress)? {
+            let (count, digest, key) = parse_checkpoint(&saved)?;
+            let raw = snap
                 .get(key)?
                 .ok_or_else(|| Error::corruption("missing drop source"))?;
             if !key.starts_with(prefix) || drop_digest(count, key, &raw).as_bytes() != digest {
                 return Err(Error::corruption("drop source changed"));
             }
+            drop(snap);
             self.drop_manifest(
                 ctx,
                 key,
@@ -157,6 +161,8 @@ impl TableEngine {
                 releases,
                 u64::from_be_bytes(*count),
             )?;
+        } else {
+            drop(snap);
         }
         self.drain_drop_releases(ctx, releases)
     }
@@ -179,6 +185,25 @@ impl TableEngine {
             unchanged(before, &now, &key)?;
             let finalizing = tx.staged_table_ops().any(|(k, put)| !put && k == key);
             let unfenced = before.get(&marker)?.is_none();
+            if !unfenced {
+                // Compare both halves of the manifest transition. A peer can
+                // finish the entire manifest between snapshots, returning the
+                // checkpoint to absent while leaving the fence unchanged.
+                let progress = keys::meta_key(ctx.table_id, b"drop_progress")?;
+                unchanged(before, &now, &progress)?;
+                for (source, put) in tx.staged_table_ops() {
+                    if !put && ColdManifestKind::from_key(source).is_some() {
+                        unchanged(before, &now, source)?;
+                    }
+                    if put && source == progress {
+                        let saved = tx
+                            .get(&progress)?
+                            .ok_or_else(|| Error::corruption("missing staged checkpoint"))?;
+                        let (_, _, key) = parse_checkpoint(&saved)?;
+                        unchanged(before, &now, key)?;
+                    }
+                }
+            }
             if finalizing && unfenced {
                 // A different handle could have inserted a row or spilled an
                 // inline value since planning. Compare the entire bounded page
