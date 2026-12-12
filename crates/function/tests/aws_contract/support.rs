@@ -130,27 +130,66 @@ impl function::invocations::InvocationRecordStore for MemMetadata {
         Ok(())
     }
 
-    async fn list_invocation_records(
+    async fn list_invocations(
         &self,
         namespace: &str,
-        function_name: &str,
-        limit: usize,
-    ) -> FunctionResult<Vec<function::record::InvocationRecord>> {
-        let t = self.0.lock();
-        let Some(func) = t.functions.get(&key(namespace, function_name)) else {
-            return Ok(Vec::new());
+        request: function::history::ListInvocationsRequest,
+    ) -> FunctionResult<function::history::ListInvocationsResponse> {
+        self.history_store(namespace, &request.function)
+            .await?
+            .list_invocations(namespace, request)
+            .await
+    }
+
+    async fn get_invocation(
+        &self,
+        namespace: &str,
+        request: function::history::GetInvocationRequest,
+    ) -> FunctionResult<function::history::InvocationSummary> {
+        self.history_store(namespace, &request.function)
+            .await?
+            .get_invocation(namespace, request)
+            .await
+    }
+}
+
+impl MemMetadata {
+    // Exercise the real query and cursor contract over the fixture data.
+    async fn history_store(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> FunctionResult<function::store::PlatformFunctionMetadataStore> {
+        use function::invocations::InvocationRecordStore;
+        let (parent, records) = {
+            let t = self.0.lock();
+            let parent = t
+                .functions
+                .get(&key(ns, name))
+                .ok_or_else(|| missing("function"))?
+                .clone();
+            let records = t
+                .invocations
+                .iter()
+                .filter(|r| {
+                    r.namespace == ns
+                        && r.function_name == name
+                        && r.function_instance_id == parent.instance_id
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            (parent, records)
         };
-        let instance_id = func.instance_id.as_str();
-        Ok(t.invocations
-            .iter()
-            .filter(|r| {
-                r.namespace == namespace
-                    && r.function_name == function_name
-                    && r.function_instance_id == instance_id
-            })
-            .take(limit)
-            .cloned()
-            .collect())
+        let table = Arc::new(contracts::test_support::MemTable::new());
+        let store = function::store::PlatformFunctionMetadataStore::new(
+            contracts::table::PlatformTableClient::from_unified(table),
+        )
+        .unwrap();
+        store.create_function(parent).await?;
+        for r in records {
+            store.put_invocation_record(r).await?;
+        }
+        Ok(store)
     }
 }
 

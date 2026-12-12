@@ -248,6 +248,12 @@ where
                 Ok(Response::empty(NO_CONTENT))
             }
         },
+        LambdaRoute::ListInvocations(request) => {
+            Response::json(OK, &service.list_invocations(ns, request).await?)
+        }
+        LambdaRoute::GetInvocation(request) => {
+            Response::json(OK, &service.get_invocation(ns, request).await?)
+        }
         LambdaRoute::ListDeadLetters(request) => {
             Response::json(OK, &service.list_dead_letters(ns, request).await?)
         }
