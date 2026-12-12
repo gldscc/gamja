@@ -92,7 +92,7 @@ NON_RUST_PACKAGE_INPUTS = {
     "scripts/ci/seccomp_profile.py": InputOwner(units=("deploy", "smoke")),
     # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
     "scripts/ci/smoke_edge.sh": InputOwner(units=("smoke",), runtime_tests=("contracts",)),
-    CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console",)),
+    CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console", "web")),
     "apps/website/": InputOwner(),
     "drivers/": InputOwner(packages=("gamja-csi",)),
     "examples/": InputOwner(),
