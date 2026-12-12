@@ -183,6 +183,9 @@ jobs:
           GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home
           CLIPPY_SCOPE: ${{ steps.scope.outputs.clippy_scope }}
           RUN_DAG: ${{ steps.scope.outputs.dag }}
+          RUN_WORKFLOW: ${{ steps.scope.outputs.workflow }}
+          RUN_PIPELINE_TESTS: ${{ steps.scope.outputs.pipeline_tests }}
+          RUN_AFFECTED_TESTS: ${{ steps.scope.outputs.affected_tests }}
           RUN_FULL: ${{ steps.scope.outputs.full }}
           RUN_CONSOLE: ${{ steps.scope.outputs.console }}
           RUN_SMOKE: ${{ steps.scope.outputs.smoke }}
@@ -206,9 +209,17 @@ jobs:
           if [[ "$RUN_DAG" == true ]]; then
             cmds+=("${dag_cmds[@]}")
           fi
+          if [[ "$RUN_WORKFLOW" == true ]]; then
+            cmds+=(--cmd 'workflow=python3 scripts/ci/pipeline.py check-workflow')
+          fi
+          if [[ "$RUN_PIPELINE_TESTS" == true ]]; then
+            cmds+=(--cmd 'pipeline-tests=python3 -m unittest scripts/ci/test_pipeline.py')
+          fi
+          if [[ "$RUN_AFFECTED_TESTS" == true ]]; then
+            cmds+=(--cmd 'affected-tests=python3 -m unittest scripts/ci/test_affected.py')
+          fi
           if [[ "$RUN_FULL" == true ]]; then
             cmds+=(
-              --cmd 'workflow=python3 scripts/ci/pipeline.py check-workflow'
               --cmd 'filters=bash scripts/ci/sync_nextest_filters.sh --check'
               --cmd 'audit=cargo audit'
               --cmd 'deny=cargo deny check advisories licenses bans sources'

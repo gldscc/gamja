@@ -1976,7 +1976,6 @@ def cmd_run_job(args: argparse.Namespace) -> int:
             raise SystemExit("Invalid deploy scope")
         checks = [
             ("run.sh --help", ["bash", "scripts/ci/run.sh", "--help"]),
-            ("ci unittests", ["python3", "-m", "unittest", "scripts/ci/test_affected.py", "scripts/ci/test_pipeline.py"]),
         ] if scope["full"] else []
         if "docker" in components:
             checks.append(("seccomp check", ["python3", "scripts/ci/seccomp_profile.py", "--check"]))

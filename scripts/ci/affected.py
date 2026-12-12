@@ -90,14 +90,16 @@ NON_RUST_PACKAGE_INPUTS = {
     # Both deploy scripts feed crates/contracts/tests/architecture/ssot_guards.rs::
     # edge_deployment_env_keys_are_registered_in_model.
     # deploy.py also owns the manifest and CLI selection parser used by metrics.
-    "scripts/ci/deploy.py": InputOwner(units=("deploy", "metrics", "smoke"), runtime_tests=("contracts",)),
-    "scripts/ci/deploy_edge.py": InputOwner(units=("deploy",), runtime_tests=("contracts",)),
+    **dict.fromkeys(("scripts/ci/deploy.py", "deploy/components.json"), InputOwner(
+        units=("deploy", "metrics", "smoke", "workflow", "affected_tests"), runtime_tests=("contracts",),
+    )),
+    "scripts/ci/deploy_edge.py": InputOwner(units=("deploy", "pipeline_tests"), runtime_tests=("contracts",)),
     "scripts/ci/metrics.py": InputOwner(units=("metrics",)),
     "scripts/ci/test_metrics.py": InputOwner(units=("metrics",)),
     "scripts/ci/seccomp_profile.py": InputOwner(units=("deploy", "smoke")),
     # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
-    "scripts/ci/smoke_edge.sh": InputOwner(units=("smoke",), runtime_tests=("contracts",)),
-    CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console", "web")),
+    "scripts/ci/smoke_edge.sh": InputOwner(units=("smoke", "workflow", "affected_tests"), runtime_tests=("contracts",)),
+    CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console", "web", "workflow")),
     "apps/website/content/docs/": InputOwner(runtime_tests=("contracts",)),
     "apps/website/": InputOwner(),
     "drivers/": InputOwner(packages=("gamja-csi",)),
@@ -344,10 +346,19 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         clippy_packages.add(WORKSPACE_HACK_PACKAGE)
     console = full or CONSOLE_PACKAGE in rust_packages or "console" in units
     smoke = full or "smoke" in units or bool(rust_packages & smoke_packages())
-    lint = full or bool(clippy_packages) or console or smoke
+    # check-workflow reads Cargo metadata and the scripts declared above.
+    # The pipeline suite exercises those validator inputs and the deploy CLI.
+    dag = full or any(p.endswith("/Cargo.toml") for p in paths)
+    workflow = dag or "workflow" in units
+    pipeline_tests = workflow or "pipeline_tests" in units
+    affected_tests = dag or "affected_tests" in units or bool(tests & SPAWN_BINARIES.keys())
+    lint = bool(clippy_packages) or console or smoke or pipeline_tests or affected_tests
     web = full or "dashboard" in rust_packages or "web" in units
     selected = test_packages | fixed
-    signals = {"lint": lint, "web": web, "console": console, "smoke": smoke}
+    signals = {
+        "lint": lint, "web": web, "console": console, "smoke": smoke,
+        "workflow": workflow, "pipeline_tests": pipeline_tests, "affected_tests": affected_tests,
+    }
     explanations = {name: reasons.get(name, "test input" if name in tests else "runtime consumer")
                     for name in sorted(selected)}
     for name, active in signals.items():
@@ -368,7 +379,7 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         "excluded_checks": sorted(name for name, active in signals.items() if not active),
         "excluded": sorted((testable_all | FIXED_CONSUMERS) - selected),
         "deploy_checks": sorted(deploy),
-        "dag": full or any(p.endswith("/Cargo.toml") for p in paths),
+        "dag": dag,
         "ui": web or console or bool(build & {"dashboard", CONSOLE_PACKAGE}),
         "full": full,
         "packages": sorted(packages),
@@ -395,7 +406,9 @@ def format_ci_scope(scope: dict[str, object]) -> list[str]:
         f"lint={str(scope['lint']).lower()}",
         f"build={str(bool(scope['build_packages'] or scope['fixed_units'])).lower()}",
         f"metrics={str('metrics' in scope['fixed_units']).lower()}",
-        *(f"{key}={str(scope[key]).lower()}" for key in ("console", "web", "smoke", "ui", "dag", "full")),
+        *(f"{key}={str(scope[key]).lower()}" for key in (
+            "console", "web", "smoke", "ui", "dag", "full", "workflow", "pipeline_tests", "affected_tests",
+        )),
     ]
 
 

@@ -455,6 +455,41 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(counts["test"], pipeline.TEST_JOBS)
         self.assertEqual(sum(counts.values()), pipeline.PR_JOB_CAP)
 
+    def test_single_input_lint_guards_fail_the_required_fanout(self) -> None:
+        metadata = pipeline.workspace_metadata()
+        fanout, = (step for _, step in pipeline.workflow_steps(CI_YML) if "pipeline.py parallel" in step)
+        self.assertIn("if: steps.scope.outputs.lint == 'true'", fanout)
+        self.assertNotIn("continue-on-error:", fanout)
+        bindings = re.findall(r"(\w+): \$\{\{ steps.scope.outputs\.(\w+) \}\}", fanout)
+        # Execute only the workflow's command selection, without cargo fetch or smoke setup.
+        parallel = 'python3 scripts/ci/pipeline.py parallel "${cmds[@]}"'
+        self.assertEqual(fanout.strip().splitlines()[-1].strip(), parallel)
+        selection = fanout[fanout.index("dag_cmds=("):fanout.index(parallel)]
+        selection += 'printf "%s\\n" "${cmds[@]}"'
+        validator = "python3 scripts/ci/pipeline.py check-workflow"
+        for path, guard in (
+            ("scripts/ci/smoke_edge.sh", validator),
+            ("scripts/ci/console_binary_audit.sh", validator),
+            ("apps/cli/Cargo.toml", validator),
+            ("deploy/components.json", validator),
+            ("scripts/ci/deploy.py", "python3 -m unittest scripts/ci/test_pipeline.py"),
+            ("scripts/ci/deploy_edge.py", "python3 -m unittest scripts/ci/test_pipeline.py"),
+            ("apps/cli/tests/new.rs", "python3 -m unittest scripts/ci/test_affected.py"),
+        ):
+            with self.subTest(path=path):
+                scope = pipeline.affected.ci_scope([path], metadata)
+                self.assertFalse(scope["full"])
+                outputs = dict(line.split("=", 1) for line in pipeline.affected.format_ci_scope(scope))
+                self.assertEqual(outputs["lint"], "true")
+                env = {name: outputs[key] for name, key in bindings}
+                args = subprocess.check_output(["bash", "-euc", selection], env=env, text=True).splitlines()
+                self.assertEqual(args[::2], ["--cmd"] * (len(args) // 2))
+                commands = args[1::2]
+                self.assertEqual([cmd.split("=", 1)[1] for cmd in commands].count(guard), 1)
+                with mock.patch.object(pipeline.JobRunner, "phase", side_effect=lambda name, cmd: int(cmd[-1] == guard)), \
+                        mock.patch.object(pipeline, "write_job_summary"):
+                    self.assertEqual(pipeline.cmd_parallel(argparse.Namespace(cmd=commands)), 1)
+
     @mock.patch.dict(os.environ, CI_BASE_SHA="a", CI_HEAD_SHA="b", GITHUB_SHA="c")
     def test_scope_graph_and_gate(self) -> None:
         metadata = pipeline.workspace_metadata(pipeline.REPO_ROOT)
