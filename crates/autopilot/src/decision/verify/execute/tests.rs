@@ -101,7 +101,7 @@ async fn combined(scrub: Check, rebalance: Check, verify: bool) -> (RuleExecOutc
         features: &ClusterFeatureVector::default(),
         evidence: None,
         maintenance: &MaintenanceConflictGuard::new(),
-        maintenance_active: false,
+        maintenance_marker: None,
         backend: &Backend { scrub, rebalance },
         audit: &mut audit,
         actor: "operator",
