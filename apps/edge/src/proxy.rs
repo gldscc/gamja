@@ -324,7 +324,7 @@ impl ProxyHttp for EdgeProxy {
                     return Ok(true);
                 }
                 ctx.service = Some(service);
-                ctx.is_sse = is_sse_request(meta.method, meta.path);
+                ctx.is_sse = is_sse_request(service, meta.method, meta.path);
                 ctx.max_body_bytes = max_body;
                 Ok(false)
             }

@@ -6,6 +6,7 @@
 //! - Auto-generated self-signed downstream leaf cert persisted under `/run/gamja/edge-tls`
 //!   using workspace `pki` crates and crash-safe `model::fs::atomic_write`.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
@@ -174,9 +175,13 @@ fn required_downstream_names(hosts: &[String]) -> Result<Vec<ServerName<'static>
         IpAddr::V4(Ipv4Addr::LOCALHOST).into(),
         IpAddr::V6(Ipv6Addr::LOCALHOST).into(),
     ];
+    // ServerName hashes DNS names case-insensitively and IPs by address.
+    let mut seen: HashSet<_> = names.iter().cloned().collect();
     for host in hosts.iter().map(|h| h.trim()).filter(|h| !h.is_empty()) {
         let name = pki::tls::parse_server_name(host)?;
-        if !names.contains(&name) {
+        #[cfg(test)]
+        NAME_INSERTS.set(NAME_INSERTS.get() + 1);
+        if seen.insert(name.clone()) {
             names.push(name);
         }
     }
@@ -239,8 +244,40 @@ fn generate_and_persist_self_signed(
 }
 
 #[cfg(test)]
+thread_local! { static NAME_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_names_keep_first_spelling_with_one_insert_per_input() {
+        let mut hosts: Vec<_> = (0..1000)
+            .rev()
+            .map(|i| format!("Tenant-{i}.example"))
+            .collect();
+        let mut expected = vec!["localhost".to_owned(), "127.0.0.1".into(), "::1".into()];
+        expected.extend(hosts.iter().cloned());
+        hosts.extend(
+            [
+                "tenant-9.example",
+                "LOCALHOST",
+                "127.0.0.1",
+                " [::1] ",
+                "0:0:0:0:0:0:0:1",
+                " ",
+            ]
+            .map(String::from),
+        );
+        NAME_INSERTS.set(0);
+        let names = required_downstream_names(&hosts).expect("valid names");
+        assert_eq!(NAME_INSERTS.get(), hosts.len() - 1);
+        assert_eq!(
+            names.iter().map(|n| n.to_str()).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(required_downstream_names(&["bad host".into()]).is_err());
+    }
 
     fn make_edge_cert_material(serial: u64, node_id: &str) -> (CaAuthority, String, String) {
         let now = model::time::now_secs();
