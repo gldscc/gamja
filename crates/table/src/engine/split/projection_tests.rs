@@ -192,7 +192,7 @@ fn pinned_and_inline_projection_parity_across_restart_and_failover() -> Result<(
         source.create_table(&schema)?;
         put(source, id, item.clone())?;
         let pinned = source.export_range_snapshot(id, &[], None)?;
-        let parsed = decode_split_snapshot(&pinned)?;
+        let parsed = decode_split_snapshot(SplitSnapshotHeader::read(&pinned)?)?;
         let [SplitSnapshotRow::PinnedSlabRaw { raw, .. }] = parsed.rows.as_slice() else {
             panic!("expected pinned snapshot")
         };
