@@ -4,6 +4,6 @@ mod gsi_applier;
 mod spfresh_maintainer;
 mod ttl_reaper;
 
-pub use gsi_applier::{CdcReclaimStep, GsiApplier};
+pub use gsi_applier::{CdcReclaimStep, GsiApplier, GsiApplyStep};
 pub use spfresh_maintainer::SpfreshMaintainer;
 pub use ttl_reaper::TtlReaper;

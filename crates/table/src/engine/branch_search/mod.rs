@@ -20,7 +20,7 @@ use crate::{
     engine::{
         TableEngine,
         branch_view::{is_main_latest_context, selector_from_context},
-        codec::decode_row_from_snapshot,
+        codec::{decode_row_from_snapshot, row_is_expired},
     },
     keys,
 };
@@ -194,8 +194,11 @@ pub(super) fn hydrate_main_row_optional(
     let r_key = keys::row_key(table_id, key)?;
     engine.cold_runtime.perf().record_item_hydration_read();
     snap.get_with(&r_key, |raw| {
-        decode_row_from_snapshot(snap, engine.slab_port().as_ref(), raw)
+        (!row_is_expired(raw))
+            .then(|| decode_row_from_snapshot(snap, engine.slab_port().as_ref(), raw))
+            .transpose()
     })
+    .map(Option::flatten)
 }
 
 pub(super) struct TopKEntry<const HIGHER_IS_BETTER: bool> {

@@ -1,13 +1,18 @@
 //! Atomic single-item transition projection across Primary Row, LSIs, TTL, `vec_delta`, and CDC.
 
+mod preimage;
+
+pub(crate) use preimage::load_row_preimage_tx;
+pub use preimage::{load_row_tx, load_row_tx_with_limit};
+
 use crate::{
     engine::{
         cdc_gate::{CdcEmission, maybe_emit_cdc_tx},
         codec::{
             SplitFenceState, TableCounters, decode_lsi_value_with_limit,
-            decode_row_from_snapshot_with_limit, decode_row_from_write_tx_with_limit,
-            encode_lsi_value_with_limit, encode_row_for_write_tx_with_limit, encode_vec_delta_live,
-            encode_vec_delta_tombstone, release_slab_blob_tx, stored_row_logical_bytes,
+            decode_row_from_snapshot_with_limit, encode_lsi_value_with_limit,
+            encode_row_for_write_tx_with_limit, encode_vec_delta_live, encode_vec_delta_tombstone,
+            release_slab_row_tx, snapshot_row_is_visible, stored_row_logical_bytes,
         },
         write_tx::TableWriteTx,
     },
@@ -74,30 +79,6 @@ pub fn enforce_split_range_snapshot(
     check_split_range(&fence, table_id, pk)
 }
 
-/// Reads an existing `Item` at `(table_id, key)` inside `tx`, returning `(old_item, logical_bytes)`.
-pub fn load_row_tx(
-    tx: &TableWriteTx,
-    table_id: TableId,
-    key: &TableKey,
-) -> Result<Option<(Item, usize)>> {
-    load_row_tx_with_limit(tx, table_id, key, MAX_ITEM_BYTES)
-}
-
-/// Reads an existing `Item` at `(table_id, key)` inside `tx` enforcing `max_item_bytes`.
-pub fn load_row_tx_with_limit(
-    tx: &TableWriteTx,
-    table_id: TableId,
-    key: &TableKey,
-    max_item_bytes: usize,
-) -> Result<Option<(Item, usize)>> {
-    let r_key = keys::row_key(table_id, key)?;
-    tx.with_value(&r_key, |raw| {
-        let bytes = stored_row_logical_bytes(raw)?;
-        let item = decode_row_from_write_tx_with_limit(tx, raw, max_item_bytes)?;
-        Ok((item, bytes))
-    })
-}
-
 /// Input parameters for [`apply_item_transition`].
 pub struct ItemTransition<'a> {
     pub schema: &'a TableSchema,
@@ -140,7 +121,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
         }
         let encoded = match transition.preencoded_raw {
             Some(raw) => {
-                release_slab_blob_tx(tx, old_raw.as_deref())?;
+                release_slab_row_tx(tx, old_raw.as_deref())?;
                 raw.to_vec()
             }
             None => {
@@ -152,7 +133,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
         logical
     } else {
         if old_item.is_some() {
-            release_slab_blob_tx(tx, old_raw.as_deref())?;
+            release_slab_row_tx(tx, old_raw.as_deref())?;
             tx.delete_owned(r_key)?;
         }
         0
@@ -546,14 +527,15 @@ pub fn resolve_lsi_item_from_snap_with_limit(
     raw_lsi: &[u8],
     max_item_bytes: usize,
 ) -> Result<Option<Item>> {
+    let r_key = keys::row_key(table_id, key)?;
+    if !snapshot_row_is_visible(snap, &r_key)? {
+        return Ok(None);
+    }
     match decode_lsi_value_with_limit(raw_lsi, max_item_bytes)? {
         Some(item) => Ok(Some(item)),
-        None => {
-            let r_key = keys::row_key(table_id, key)?;
-            snap.get_with(&r_key, |raw_row| {
-                decode_row_from_snapshot_with_limit(snap, slab, raw_row, max_item_bytes)
-            })
-        }
+        None => snap.get_with(&r_key, |raw_row| {
+            decode_row_from_snapshot_with_limit(snap, slab, raw_row, max_item_bytes)
+        }),
     }
 }
 
@@ -579,16 +561,17 @@ pub fn resolve_gsi_item_from_snap_with_limit(
     raw_gsi: &[u8],
 ) -> Result<Option<Item>> {
     let max_item_bytes = schema.max_item_bytes();
+    let r_key = keys::row_key(schema.id, base_key)?;
+    if schema.ttl.as_ref().is_some_and(|ttl| ttl.enabled) && !snapshot_row_is_visible(snap, &r_key)?
+    {
+        return Ok(None);
+    }
     match decode_lsi_value_with_limit(raw_gsi, max_item_bytes)? {
         Some(item) => Ok(Some(item)),
-        None => {
-            let r_key = keys::row_key(schema.id, base_key)?;
-            snap.get_with(&r_key, |raw_row| {
-                let full =
-                    decode_row_from_snapshot_with_limit(snap, slab, raw_row, max_item_bytes)?;
-                Ok(project_gsi_item(&full, schema, gsi).into_owned())
-            })
-        }
+        None => snap.get_with(&r_key, |raw_row| {
+            let full = decode_row_from_snapshot_with_limit(snap, slab, raw_row, max_item_bytes)?;
+            Ok(project_gsi_item(&full, schema, gsi).into_owned())
+        }),
     }
 }
 

@@ -15,9 +15,12 @@ pub(crate) use query::MainDenseCandidates;
 
 use self::{
     cache::select_target_list_ids,
-    rerank::{AllowIdFn, build_allow_id, resolve_shadowed_ids},
+    rerank::{AllowIdFn, build_allow_id, resolve_shadowed_ids, resolve_spfresh_key},
 };
-use crate::engine::TableEngine;
+use crate::{
+    engine::{TableEngine, codec::snapshot_row_is_visible},
+    keys,
+};
 use contracts::table::{KeyScalar, TableId, TableKey};
 use model::Result;
 use std::{
@@ -26,7 +29,8 @@ use std::{
     sync::{Arc, atomic::Ordering as AtomicOrdering},
 };
 use vector::{
-    DocBitset, QuantizerKind, SearchHit, SearchParams, SpfreshSearchCtx, spfresh::PostingListId,
+    DocBitset, QuantizerKind, SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx,
+    search_spfresh_with_cascade, spfresh::PostingListId,
 };
 use volume::Snapshot;
 
@@ -40,6 +44,7 @@ pub(super) struct SpfreshScanSpec<'a> {
     pub(super) filter_multiplier: usize,
     pub(super) target_pk: Option<&'a KeyScalar>,
     pub(super) bitset: Option<Arc<DocBitset>>,
+    pub(super) check_visibility: bool,
 }
 
 pub(super) struct SpfreshScanResult {
@@ -55,6 +60,7 @@ struct SpfreshRunSpec<'a> {
     params: SearchParams,
     candidate_lists: Option<&'a [PostingListId]>,
     allow_id: Option<AllowIdFn>,
+    check_visibility: bool,
 }
 
 impl TableEngine {
@@ -143,6 +149,7 @@ impl TableEngine {
                 },
                 candidate_lists: plan.candidate_lists.as_deref(),
                 allow_id: plan.allow_id,
+                check_visibility: spec.check_visibility,
             },
         )?;
         Ok(Some(SpfreshScanResult {
@@ -165,6 +172,7 @@ impl TableEngine {
             params,
             candidate_lists,
             allow_id,
+            check_visibility,
         } = spec;
         let prefetch_ids =
             select_target_list_ids(&cached.directory, query, params.nprobe, candidate_lists)?;
@@ -175,29 +183,50 @@ impl TableEngine {
             HashMap::with_capacity(params.nprobe.min(cached.directory.entries.len())),
         );
 
-        let (hits, probed, cascade_stats) = cached.microbatch.search_with_rerank(
-            SpfreshSearchCtx {
-                dir: &cached.directory,
-                query,
-                params,
-                candidate_lists,
-            },
-            allow_id,
-            |list_id| {
-                self.load_search_list_meta(
-                    snap,
-                    cached,
-                    table_id,
-                    vidx_id,
-                    list_id,
-                    &mut loaded_meta.borrow_mut(),
-                )
-            },
-            |targets, out_f32| {
-                let mut meta = loaded_meta.borrow_mut();
-                self.fetch_raw_rerank_vectors(cached, &mut meta, targets, out_f32)
-            },
-        )?;
+        let ctx = SpfreshSearchCtx {
+            dir: &cached.directory,
+            query,
+            params,
+            candidate_lists,
+        };
+        let load_list = |list_id| {
+            self.load_search_list_meta(
+                snap,
+                cached,
+                table_id,
+                vidx_id,
+                list_id,
+                &mut loaded_meta.borrow_mut(),
+            )
+        };
+        let rerank_fetch = |targets: &[(PostingListId, usize, u64)], out_f32: &mut [f32]| {
+            self.fetch_raw_rerank_vectors(cached, &mut loaded_meta.borrow_mut(), targets, out_f32)
+        };
+        let (hits, probed, cascade_stats) = if check_visibility {
+            // The predicate reads this query's borrowed snapshot while selecting candidates.
+            with_fallible_candidate_filter(
+                |id| {
+                    if allow_id.as_ref().is_some_and(|allow| !allow(id)) {
+                        return Ok(false);
+                    }
+                    let key = resolve_spfresh_key(snap, cached, table_id, vidx_id, id)?;
+                    snapshot_row_is_visible(snap, &keys::row_key(table_id, &key)?)
+                },
+                |visible| {
+                    search_spfresh_with_cascade(
+                        ctx,
+                        visible,
+                        load_list,
+                        rerank_fetch,
+                        &mut SearchScratch::new(),
+                    )
+                },
+            )?
+        } else {
+            cached
+                .microbatch
+                .search_with_rerank(ctx, allow_id, load_list, rerank_fetch)?
+        };
 
         let perf = self.cold_runtime.perf();
         perf.record_cascade(&cascade_stats);
@@ -294,4 +323,28 @@ fn plan_spfresh_scan(
         candidate_lists: None,
         allow_id: build_allow_id(cached, None, None, bitset),
     }))
+}
+
+/// Carries snapshot read failures through ranking APIs that take a boolean filter.
+pub(crate) fn with_fallible_candidate_filter<T>(
+    mut check: impl FnMut(u64) -> Result<bool>,
+    search: impl FnOnce(&mut dyn FnMut(u64) -> bool) -> Result<T>,
+) -> Result<T> {
+    let mut read_error = None;
+    let ranked = search(&mut |id| {
+        if read_error.is_some() {
+            return false;
+        }
+        match check(id) {
+            Ok(visible) => visible,
+            Err(error) => {
+                read_error = Some(error);
+                false
+            }
+        }
+    });
+    match read_error {
+        Some(error) => Err(error),
+        None => ranked,
+    }
 }

@@ -19,7 +19,7 @@ use crate::{
     fault::{WritePhase, must_fence},
     transaction::{
         LOCK_LEVEL_DELTA_OVERLAY, OverlayWriteGuard, Snapshot, Store, Transaction, fenced,
-        lock_error, overlay_wal,
+        lock_error, overlay_wal, write::KvPageBudget,
     },
 };
 
@@ -241,6 +241,15 @@ impl Store {
     /// and coalesced `GroupCommitter` (one `sync_data` per epoch). Larger batches transparently
     /// fall back to [`Store::transaction_wait`] so callers never have to split frames manually.
     pub fn commit_kv_ops(&self, ops: &[KvOp<'_>], timeout: Duration) -> Result<()> {
+        self.commit_kv_ops_with_page_budget(ops, timeout, KvPageBudget::Local)
+    }
+
+    fn commit_kv_ops_with_page_budget(
+        &self,
+        ops: &[KvOp<'_>],
+        timeout: Duration,
+        page_budget: KvPageBudget,
+    ) -> Result<()> {
         if self.is_fenced() {
             return Err(fenced());
         }
@@ -253,7 +262,8 @@ impl Store {
         let (added_bytes, wal_bytes) =
             validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
         let Some(wal_bytes) = wal_bytes else {
-            return self.transaction_wait(timeout, |tx| apply_kv_ops_to_transaction(tx, ops));
+            return page_budget
+                .transaction(self, timeout, |tx| apply_kv_ops_to_transaction(tx, ops));
         };
         let _guard = self.begin_overlay_write_wait(timeout)?;
         self.inner
@@ -275,6 +285,27 @@ impl Store {
         ops: &[KvOp<'_>],
         timeout: Duration,
     ) -> Result<bool> {
+        self.commit_kv_ops_checked_with_page_budget(guards, ops, timeout, KvPageBudget::Local)
+    }
+
+    /// Apply already approved replicated KV mutations with optional guards.
+    /// Both oversized WAL paths use the replica-agreed CoW page ceiling.
+    pub fn commit_approved_kv_ops(
+        &self,
+        guards: &[KvGuard<'_>],
+        ops: &[KvOp<'_>],
+        timeout: Duration,
+    ) -> Result<bool> {
+        self.commit_kv_ops_checked_with_page_budget(guards, ops, timeout, KvPageBudget::Approved)
+    }
+
+    fn commit_kv_ops_checked_with_page_budget(
+        &self,
+        guards: &[KvGuard<'_>],
+        ops: &[KvOp<'_>],
+        timeout: Duration,
+        page_budget: KvPageBudget,
+    ) -> Result<bool> {
         if self.is_fenced() {
             return Err(fenced());
         }
@@ -282,7 +313,7 @@ impl Store {
             guard.validate()?;
         }
         if guards.is_empty() {
-            self.commit_kv_ops(ops, timeout)?;
+            self.commit_kv_ops_with_page_budget(ops, timeout, page_budget)?;
             return Ok(true);
         }
         if ops.is_empty() {
@@ -295,7 +326,7 @@ impl Store {
         let (added_bytes, wal_bytes) =
             validate_and_measure_ops(ops, self.overlay_wal_body_limit())?;
         let Some(_wal_bytes) = wal_bytes else {
-            return self.transaction_wait(timeout, |tx| {
+            return page_budget.transaction(self, timeout, |tx| {
                 if !evaluate_guards_tx(tx, guards)? {
                     return Ok(false);
                 }

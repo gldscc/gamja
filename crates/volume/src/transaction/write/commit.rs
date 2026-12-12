@@ -11,7 +11,7 @@ use crate::{
 use std::sync::atomic::Ordering;
 
 impl Transaction<'_> {
-    fn apply_mutations(&mut self, borrowed: Option<&[Mutation<'_>]>) -> Result<()> {
+    fn apply_mutations(&mut self, borrowed: Option<&[Mutation<'_>]>, limit: usize) -> Result<()> {
         let count = borrowed.map_or_else(|| self.overlay.len(), <[_]>::len);
         if count == 0 {
             return Ok(());
@@ -31,7 +31,7 @@ impl Transaction<'_> {
             committed,
             inner: self.inner,
             appended: &mut self.appended_bytes,
-            limit: self.inner.budget.limits().max_write_bytes,
+            limit,
         };
         let updated = self.tree.apply_batch(&mut writer, mutations)?;
         self.dirty |= updated.root() != self.tree.root();
@@ -45,6 +45,10 @@ impl Transaction<'_> {
 
     pub(super) fn commit_with_page_budget_error(self) -> Result<u64> {
         self.commit_batch(None)
+    }
+
+    pub(super) fn commit_with_replicated_page_budget(self) -> Result<u64> {
+        self.commit_batch_with_page_budget(None, crate::budget::MAX_WRITE_BYTES)
     }
 
     pub(super) fn commit_writer_revocation(mut self) -> Result<u64> {
@@ -133,10 +137,19 @@ impl Transaction<'_> {
     }
 
     fn commit_batch(self, borrowed: Option<&[Mutation<'_>]>) -> Result<u64> {
+        let limit = self.limits().max_write_bytes;
+        self.commit_batch_with_page_budget(borrowed, limit)
+    }
+
+    fn commit_batch_with_page_budget(
+        self,
+        borrowed: Option<&[Mutation<'_>]>,
+        limit: usize,
+    ) -> Result<u64> {
         let started = std::time::Instant::now();
         let inner = self.inner;
         let bytes = self.logical_bytes as u64;
-        let result = self.commit_measured(borrowed);
+        let result = self.commit_measured(borrowed, limit);
         let elapsed = started.elapsed();
         inner
             .metrics
@@ -150,7 +163,7 @@ impl Transaction<'_> {
         );
         result
     }
-    fn commit_measured(mut self, borrowed: Option<&[Mutation<'_>]>) -> Result<u64> {
+    fn commit_measured(mut self, borrowed: Option<&[Mutation<'_>]>, limit: usize) -> Result<u64> {
         if self.failed {
             self.rollback()?;
             return Err(Error::Conflict(
@@ -158,11 +171,9 @@ impl Transaction<'_> {
             ));
         }
         let inner = self.inner;
-        if let Err(error) = inner
-            .metrics
-            .commit
-            .measure(Stage::OverlayApply, || self.apply_mutations(borrowed))
-        {
+        if let Err(error) = inner.metrics.commit.measure(Stage::OverlayApply, || {
+            self.apply_mutations(borrowed, limit)
+        }) {
             // Applying mutations writes uncommitted tree pages; nothing is published
             // until `commit_app_data`, and the rollback below discards them.
             let fence = AppendedPageBudgetExceeded::from_error(&error).is_none()
@@ -215,6 +226,9 @@ impl Transaction<'_> {
         }
     }
 }
+#[cfg(test)]
+mod page_budget_tests;
+
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         self.group.writer_revocation(false);

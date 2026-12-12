@@ -1,6 +1,56 @@
 //! Constant-memory upper bound for a sorted bulk rewrite, including checked overflow pages.
-use super::{MAX_KEY_BYTES, MAX_VALUE_BYTES, codec, node::INLINE, overflow};
+use super::{MAX_DEPTH, MAX_KEY_BYTES, MAX_VALUE_BYTES, codec, node::INLINE, overflow};
 use crate::{Address, Error, PAGE_BYTES, Result};
+/// Upper bound on the CoW pages appended by a batch, independent of the root,
+/// physical layout, and overlay flush state. Keys and values must satisfy tree
+/// limits. Pass `None` for a delete and omit read-only conditions.
+///
+/// At every occupied level, a node touched by `n` edits emits at most `n + 1`
+/// pages. A leaf starts with one page of entries and adds or replaces at most
+/// `n` entries. At a branch, the children together supply at most `n` extra
+/// descriptors and change at most `n` existing descriptors (including changed
+/// minima after deletes). Each descriptor is less than a quarter of a page.
+/// With at most `2n` additions or replacements, greedy packing cannot fill
+/// `n + 1` nonfinal pages: that would take more than the original page plus
+/// those additions. For leaves, count entries and slot bytes plus one tag byte
+/// per entry, then account for up to one partial tag block per output page.
+/// Tail redistribution or merging changes boundaries without emitting
+/// more pages. Untouched nodes are reused. A new upper level has at most `n + 1`
+/// children to pack, and root collapse only reads pages.
+///
+/// This accounts for at most two node pages per edit per level, plus each put's
+/// own key and value overflow pages. Lowering the bound changes the approval
+/// contract and requires a feature gate.
+pub fn max_appended_pages(edits: impl IntoIterator<Item = (usize, Option<usize>)>) -> usize {
+    const QUARTER_BODY: usize = codec::BODY_BYTES / 4;
+    // Inline representations are larger than external descriptors. Charge an
+    // entry its entire worst-case leaf directory growth (one tag block + offset).
+    const _: () = assert!(
+        codec::leaf_encoded_bytes(1, 3 + INLINE + 5 + INLINE) + codec::leaf_tags_len(1) - 1
+            <= QUARTER_BODY
+    );
+    const _: () = assert!(3 + INLINE + Address::ENCODED_BYTES <= QUARTER_BODY);
+
+    let overflow_pages = |len: usize| {
+        if len <= INLINE {
+            0
+        } else {
+            len.div_ceil(overflow::DATA).min(overflow::MAX_PAGES)
+        }
+    };
+    edits.into_iter().fold(0usize, |pages, (key, value)| {
+        let overflow = value.map_or(0, |value| {
+            overflow_pages(key)
+                + if value == PAGE_BYTES {
+                    1
+                } else {
+                    overflow_pages(value)
+                }
+        });
+        pages.saturating_add(2 * MAX_DEPTH + overflow)
+    })
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct BulkEstimate {
     entries: u64,

@@ -885,9 +885,13 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
                 seqs.extend(recs.iter().map(|r| r.sequence));
                 Ok(())
             })
+            .map(|step| (step.applied, step.has_more))
             .unwrap()
     });
-    assert_eq!((cnts, seqs), ([5, 7, 0], (1..=12).collect()));
+    assert_eq!(
+        (cnts, seqs),
+        ([(5, true), (7, false), (0, false)], (1..=12).collect())
+    );
     assert_eq!(
         (
             src.table_metrics(tid3)?.item_count,
@@ -1281,7 +1285,7 @@ fn gsi_key_codec_materialization_projections_stale_cleanup_and_consistent_read_g
     }
 
     let applier = GsiApplier::new(&engine);
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 4);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 4);
 
     let gsi_query =
         |idx: &str, expr: &str, vals: BTreeMap<String, AttributeValue>, cr: bool| QueryReq {
@@ -1403,7 +1407,7 @@ fn gsi_key_codec_materialization_projections_stale_cleanup_and_consistent_read_g
         condition: None,
         return_values: ReturnValues::None,
     })?;
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 2);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 2);
 
     // Verify stale GSI keys are deleted and new GSI keys are queryable.
     let hot_after = engine.query(&gsi_query(

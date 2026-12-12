@@ -46,15 +46,7 @@ pub fn project_hybrid_indexes_tx(
 
     let comp_key = key.encode_composite_key()?;
     let map_key = keys::doc_map_key(schema.id, &comp_key)?;
-    let existing_doc_id = match tx.get(&map_key)? {
-        Some(raw) => {
-            if raw.len() != 4 {
-                return Err(Error::corruption("invalid doc_map length"));
-            }
-            Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
-        }
-        None => None,
-    };
+    let existing_doc_id = load_doc_id_tx(tx, &map_key)?;
 
     let doc_id = match (existing_doc_id, new_item) {
         (None, None) => return Ok(()),
@@ -81,7 +73,7 @@ pub fn project_hybrid_indexes_tx(
     };
 
     for spec in &schema.sparse_indexes {
-        project_sparse_index(tx, schema.id, spec, doc_id, new_item)?;
+        project_sparse_index(tx, schema.id, spec, doc_id, new_item, None)?;
     }
     if !schema.payload_indexes.is_empty() {
         project_payload_index(tx, schema, doc_id, key, &comp_key, new_item)?;
@@ -95,6 +87,58 @@ pub fn project_hybrid_indexes_tx(
         tx.delete(&keys::doc_key_by_id(schema.id, doc_id)?)?;
     }
     Ok(())
+}
+
+pub(crate) fn has_sparse_cleanup_tx(
+    tx: &TableWriteTx,
+    schema: &TableSchema,
+    key: &TableKey,
+) -> Result<bool> {
+    if schema.sparse_indexes.is_empty() {
+        return Ok(false);
+    }
+    let map_key = keys::doc_map_key(schema.id, &key.encode_composite_key()?)?;
+    let Some(doc_id) = load_doc_id_tx(tx, &map_key)? else {
+        return Ok(false);
+    };
+    for spec in &schema.sparse_indexes {
+        let doc_key =
+            keys::sparse_doc_key(schema.id, keys::deterministic_index_id(&spec.name), doc_id)?;
+        if tx.with_value(&doc_key, |_| Ok(()))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Removes a bounded set of postings from one index of a still-expired row. The
+/// sparse document retains exactly the remaining term IDs for the next pass.
+/// A regular row write can reproject the complete replacement from this state.
+pub(crate) fn prune_expired_sparse_postings_tx(
+    tx: &mut TableWriteTx,
+    schema: &TableSchema,
+    key: &TableKey,
+    bucket_limit: usize,
+) -> Result<bool> {
+    let map_key = keys::doc_map_key(schema.id, &key.encode_composite_key()?)?;
+    let Some(doc_id) = load_doc_id_tx(tx, &map_key)? else {
+        return Ok(false);
+    };
+    for spec in &schema.sparse_indexes {
+        if project_sparse_index(tx, schema.id, spec, doc_id, None, Some(bucket_limit))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn load_doc_id_tx(tx: &TableWriteTx, key: &[u8]) -> Result<Option<u32>> {
+    tx.with_value(key, |raw| {
+        let bytes = raw
+            .try_into()
+            .map_err(|_| Error::corruption("invalid doc_map length"))?;
+        Ok(u32::from_be_bytes(bytes))
+    })
 }
 
 type ExtractedSparseTerms = (u32, Vec<(u32, f32)>);
@@ -134,7 +178,8 @@ fn project_sparse_index(
     spec: &SparseIndexSpec,
     doc_id: u32,
     new_item: Option<&Item>,
-) -> Result<()> {
+    removal_bucket_limit: Option<usize>,
+) -> Result<bool> {
     let sidx_id = keys::deterministic_index_id(&spec.name);
     let new_sparse = extract_sparse_terms(spec, new_item)?;
     let sdoc_key = keys::sparse_doc_key(table_id, sidx_id, doc_id)?;
@@ -144,21 +189,27 @@ fn project_sparse_index(
         .transpose()?;
 
     if old_doc.is_none() && new_sparse.is_none() {
-        return Ok(());
+        return Ok(false);
     }
 
     let meta_key = keys::sparse_meta_key(table_id, sidx_id)?;
-    let meta = update_sparse_meta(tx, &meta_key, old_doc.as_ref(), new_sparse.as_ref())?;
+    let mut old_term_ids: BTreeSet<u32> = old_doc
+        .as_ref()
+        .map(|d| d.term_ids.iter().copied().collect())
+        .unwrap_or_default();
+    let remaining_doc = removal_bucket_limit.and_then(|limit| {
+        old_doc
+            .as_ref()
+            .and_then(|doc| split_sparse_removal(doc, &mut old_term_ids, limit))
+    });
+    let removed_doc = old_doc.as_ref().filter(|_| remaining_doc.is_none());
+    let meta = update_sparse_meta(tx, &meta_key, removed_doc, new_sparse.as_ref())?;
     let avg_dl = meta.avg_doc_len();
     let params = to_bm25_params(spec.metric)?;
     let new_dl = new_sparse.as_ref().map_or(1, |(dl, _)| *dl);
     let new_terms_map: BTreeMap<u32, f32> = new_sparse
         .as_ref()
         .map(|(_, terms)| terms.iter().copied().collect())
-        .unwrap_or_default();
-    let old_term_ids: BTreeSet<u32> = old_doc
-        .as_ref()
-        .map(|d| d.term_ids.iter().copied().collect())
         .unwrap_or_default();
 
     let mut buckets =
@@ -178,7 +229,40 @@ fn project_sparse_index(
         &new_terms_map,
     )?;
     flush_sparse_buckets(tx, table_id, sidx_id, buckets)?;
-    persist_sparse_doc_and_meta(tx, &sdoc_key, &meta_key, new_sparse, &meta)
+    let new_doc = remaining_doc.or_else(|| {
+        new_sparse.map(|(doc_len, terms)| SparseDocRecord {
+            doc_len,
+            term_ids: terms.into_iter().map(|(term, _)| term).collect(),
+        })
+    });
+    persist_sparse_doc_and_meta(tx, &sdoc_key, &meta_key, new_doc, &meta)?;
+    Ok(true)
+}
+
+fn split_sparse_removal(
+    doc: &SparseDocRecord,
+    old_term_ids: &mut BTreeSet<u32>,
+    bucket_limit: usize,
+) -> Option<SparseDocRecord> {
+    let buckets: BTreeSet<_> = old_term_ids
+        .iter()
+        .copied()
+        .map(keys::sparse_bucket_id)
+        .collect();
+    if buckets.len() <= bucket_limit {
+        return None;
+    }
+    let first_retained_bucket = buckets.iter().nth(bucket_limit).copied()?;
+    old_term_ids.retain(|&term| keys::sparse_bucket_id(term) < first_retained_bucket);
+    Some(SparseDocRecord {
+        doc_len: doc.doc_len,
+        term_ids: doc
+            .term_ids
+            .iter()
+            .copied()
+            .filter(|&term| keys::sparse_bucket_id(term) >= first_retained_bucket)
+            .collect(),
+    })
 }
 
 struct SparsePostingTarget {
@@ -338,15 +422,11 @@ fn persist_sparse_doc_and_meta(
     tx: &mut TableWriteTx,
     sdoc_key: &[u8],
     meta_key: &[u8],
-    new_sparse: Option<ExtractedSparseTerms>,
+    new_doc: Option<SparseDocRecord>,
     meta: &SparseIndexMeta,
 ) -> Result<()> {
-    match new_sparse {
-        Some((dl, terms)) => {
-            let rec = SparseDocRecord {
-                doc_len: dl,
-                term_ids: terms.into_iter().map(|(t, _)| t).collect(),
-            };
+    match new_doc {
+        Some(rec) => {
             tx.put(sdoc_key, &rec.encode()?)?;
         }
         None => {

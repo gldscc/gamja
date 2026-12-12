@@ -2,10 +2,13 @@
 //! cold tiering manifests, Auto-RAG metadata, and COW branch table overlays/history).
 
 use crate::engine::{
-    codec::{ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_raw_or_slab, decode_slab_row_ptrs},
+    codec::{
+        ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_raw_or_slab, decode_slab_row_ptrs, row_is_expired,
+    },
     hybrid::codec::ColdSparseManifest,
     vector_tiering::ColdVectorManifest,
 };
+use crate::keys::is_row_key;
 use branch::keys as bkeys;
 use contracts::{
     auto_rag::{AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX},
@@ -56,8 +59,8 @@ pub fn visit_table_snapshot_extents(
     sink: &mut dyn ExtentRootSink,
 ) -> Result<()> {
     // 1. Live `\x82tbl/` entries (spilled rows, vector/sparse blobs, and cold manifests).
-    scan_prefix(snap, TABLE_KEY_PREFIX, |_, val| {
-        emit_table_value_extents(val, slab, sink)
+    scan_prefix(snap, TABLE_KEY_PREFIX, |key, val| {
+        emit_table_value_extents(key, val, slab, sink)
     })?;
 
     // 2. Live Auto-RAG slab-spilled index and DLQ entries.
@@ -71,7 +74,7 @@ pub fn visit_table_snapshot_extents(
             && is_table_or_rag_key(uk)
             && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
         {
-            emit_table_value_extents(raw, slab, sink)?;
+            emit_table_value_extents(uk, raw, slab, sink)?;
         }
         Ok(())
     })?;
@@ -80,9 +83,11 @@ pub fn visit_table_snapshot_extents(
         let mut pfx = Vec::with_capacity(bkeys::HIST.len() + sub.len());
         pfx.extend_from_slice(bkeys::HIST);
         pfx.extend_from_slice(sub);
-        scan_prefix(snap, &pfx, |_, val| {
-            if let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)? {
-                emit_table_value_extents(raw, slab, sink)?;
+        scan_prefix(snap, &pfx, |key, val| {
+            if let Ok((uk, _)) = bkeys::decode_branch_hist_key(key)
+                && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
+            {
+                emit_table_value_extents(uk, raw, slab, sink)?;
             }
             Ok(())
         })?;
@@ -93,7 +98,7 @@ pub fn visit_table_snapshot_extents(
             && is_table_or_rag_key(uk)
             && let bkeys::OverlayHistoryEntry::Live(raw) = bkeys::decode_overlay_history_value(val)?
         {
-            emit_table_value_extents(raw, slab, sink)?;
+            emit_table_value_extents(uk, raw, slab, sink)?;
         }
         Ok(())
     })?;
@@ -121,10 +126,17 @@ fn emit_tagged_slab_ptrs(raw: &[u8], sink: &mut dyn ExtentRootSink) -> Result<()
 }
 
 fn emit_table_value_extents(
+    user_key: &[u8],
     raw: &[u8],
     slab: &dyn SlabPort,
     sink: &mut dyn ExtentRootSink,
 ) -> Result<()> {
+    if row_is_expired(raw) && is_row_key(user_key) {
+        for ptr in decode_slab_row_ptrs(raw)? {
+            emit_table_ptr(sink, ptr)?;
+        }
+        return Ok(());
+    }
     emit_tagged_slab_ptrs(raw, sink)?;
 
     // Also inspect cold vector/sparse manifests (inline or slab-spilled).

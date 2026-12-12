@@ -4,10 +4,10 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         cdc_gate::CdcEmission,
-        pipeline::{decode_and_project_row, load_existing_row},
+        pipeline::decode_and_project_row,
         projection::{
             ItemTransition, apply_item_transition, check_split_range, enforce_split_range_tx,
-            load_split_state_snapshot, validate_key_against_schema,
+            load_row_preimage_tx, load_split_state_snapshot, validate_key_against_schema,
             validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
@@ -99,7 +99,7 @@ impl BatchOutcome<'_> {
 }
 
 fn is_ambiguous_batch_error(error: &Error) -> bool {
-    matches!(error, Error::OutcomeUnknown(_)) || AppendedPageBudgetExceeded::is_legacy_error(error)
+    matches!(error, Error::OutcomeUnknown(_))
 }
 
 fn store_projected_item(item: Item, entries: &[(Vec<u8>, usize)], results: &mut [Option<Item>]) {
@@ -155,10 +155,11 @@ fn visit_sorted_batch_chunk(
         let mut cb_err = false;
         let res = snap.visit_inline_sorted(&keys[cursor..], |rel_idx, opt_raw| {
             visited = rel_idx + 1;
-            if let Some(raw) = opt_raw {
-                let item =
+            if let Some(raw) = opt_raw
+                && let Some(item) =
                     decode_and_project_row(snap, ctx.slab, raw, ctx.proj, ctx.max_item_bytes)
-                        .inspect_err(|_| cb_err = true)?;
+                        .inspect_err(|_| cb_err = true)?
+            {
                 let span = &spans[cursor + rel_idx];
                 store_projected_item(item, &keyed[span.start..span.end], results);
             }
@@ -173,7 +174,7 @@ fn visit_sorted_batch_chunk(
                 if overflow_idx >= keys.len() {
                     return res;
                 }
-                if let Some(item) = snap.get_with(keys[overflow_idx], |raw| {
+                if let Some(Some(item)) = snap.get_with(keys[overflow_idx], |raw| {
                     decode_and_project_row(snap, ctx.slab, raw, ctx.proj, ctx.max_item_bytes)
                 })? {
                     let span = &spans[overflow_idx];
@@ -527,17 +528,16 @@ impl TableEngine {
         enforce_split_range_tx(tx, table_id, &key.pk)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
         self.with_table_io_class(schema, || {
-            let (old_item, old_bytes) =
-                load_existing_row(tx, table_id, &key, schema.max_item_bytes())?;
-            if let (None, None) = (&new_item, &old_item) {
+            let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
+            if let (None, None) = (&new_item, &old.item) {
                 return Ok(());
             }
             let transition = ItemTransition {
                 schema,
                 partition_id: self.default_partition_id,
                 key: &key,
-                old_item: old_item.as_ref(),
-                old_logical_bytes: old_bytes,
+                old_item: old.item.as_ref(),
+                old_logical_bytes: old.logical_bytes,
                 new_item,
                 preencoded_raw: None,
                 timestamp_ms: now_ms,

@@ -3,9 +3,9 @@ use crate::{
     device::{Group, SnapshotReader},
     page::{PageRead, PageWrite},
 };
-/// A local CoW transaction exceeded its page budget and was rolled back.
-/// `pages_needed` is the first rejected page count, a lower bound on the
-/// complete write's requirement.
+/// Definite rejection before durable approval or after rolling back local CoW.
+/// `pages_needed` is the first rejected page count for local CoW and the
+/// layout-independent upper bound for replicated approval.
 #[derive(Debug)]
 pub struct AppendedPageBudgetExceeded {
     pub pages_needed: usize,
@@ -16,7 +16,7 @@ impl std::fmt::Display for AppendedPageBudgetExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "raw write batch needs at least {} appended pages (limit {})",
+            "raw write batch exceeds appended-page budget (checked {} pages against limit {})",
             self.pages_needed, self.limit
         )
     }
@@ -24,15 +24,7 @@ impl std::fmt::Display for AppendedPageBudgetExceeded {
 
 impl std::error::Error for AppendedPageBudgetExceeded {}
 
-const APPENDED_BUDGET_EXHAUSTED: &str = "raw write batch exceeds appended-page budget";
-
 impl AppendedPageBudgetExceeded {
-    /// Identifies the existing error returned to callers that may already hold
-    /// an approval. Its outcome is not safe for an automatic retry.
-    pub fn is_legacy_error(error: &Error) -> bool {
-        matches!(error, Error::ResourceExhausted(message) if message == APPENDED_BUDGET_EXHAUSTED)
-    }
-
     pub fn from_error(error: &Error) -> Option<&Self> {
         match error {
             Error::Backend(cause) => cause.downcast_ref(),
@@ -41,8 +33,8 @@ impl AppendedPageBudgetExceeded {
     }
 
     pub fn into_resource_exhausted(error: Error) -> Error {
-        if Self::from_error(&error).is_some() {
-            appended_budget_exhausted()
+        if let Some(budget) = Self::from_error(&error) {
+            Error::resource_exhausted(budget.to_string())
         } else {
             error
         }
@@ -50,7 +42,7 @@ impl AppendedPageBudgetExceeded {
 }
 
 pub(super) fn appended_budget_exhausted() -> Error {
-    Error::resource_exhausted(APPENDED_BUDGET_EXHAUSTED)
+    Error::resource_exhausted("raw write payload exceeds appended-byte budget")
 }
 
 pub(super) struct Writer<'a> {

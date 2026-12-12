@@ -1,7 +1,7 @@
 use super::LegExecCtx;
 use crate::{
     engine::{
-        codec::{SpfreshMapEntry, decode_vec_delta_into},
+        codec::{SpfreshMapEntry, decode_vec_delta_into, snapshot_row_is_visible},
         hybrid::cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
         hybrid_search::fusion::{DenseLegHits, FilterConstraint, FilterStage},
         vector_search::{CachedSpfreshIndex, DenseHybridQuery, LoadedSearchList},
@@ -128,8 +128,7 @@ pub(crate) fn score_dense_prefilter_exact_for_ids(
     )
 }
 
-/// Scores pre-filtered `matched_ids` directly from `vec_delta` and SPFresh raw extents,
-/// guaranteeing zero primary row (`row_key`) reads.
+/// Scores pre-filtered `matched_ids` directly from `vec_delta` and SPFresh raw extents.
 fn score_dense_prefilter_exact(
     ctx: &LegExecCtx<'_>,
     input: DensePrefilterInput<'_>,
@@ -141,6 +140,11 @@ fn score_dense_prefilter_exact(
     let spfresh_opt = ctx
         .engine
         .get_or_open_spfresh_index(ctx.snap, ctx.table_id, vidx_id)?;
+    let check_visibility = ctx
+        .engine
+        .get_table_schema_from_snap(ctx.snap, ctx.table_id)?
+        .ttl
+        .is_some();
     let check_vec_delta = !ctx
         .engine
         .vec_delta_tracker(ctx.table_id, vidx_id)
@@ -168,6 +172,11 @@ fn score_dense_prefilter_exact(
                 None => continue,
             },
         };
+        if check_visibility
+            && !snapshot_row_is_visible(ctx.snap, &keys::row_key(ctx.table_id, &key)?)?
+        {
+            continue;
+        }
         if check_vec_delta {
             let vd_key = keys::vec_delta_key(ctx.table_id, vidx_id, &key)?;
             if let Some(present) = ctx.snap.get_with(&vd_key, |raw_vd| {

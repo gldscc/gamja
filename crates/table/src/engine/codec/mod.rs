@@ -36,6 +36,39 @@ const SLAB_MULTI_CHUNK_BYTES: usize = 256 * 1024;
 const ROW_TAG_INLINE: u8 = 0x00;
 pub(crate) const ROW_TAG_SLAB: u8 = 0x03;
 pub(crate) const ROW_TAG_SLAB_MULTI: u8 = 0x04;
+const ROW_EXPIRED: u8 = 0x80;
+
+pub(crate) fn row_is_expired(raw: &[u8]) -> bool {
+    raw.first().is_some_and(|&tag| {
+        matches!(
+            tag & !ROW_EXPIRED,
+            ROW_TAG_INLINE | ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI
+        ) && tag & ROW_EXPIRED != 0
+    })
+}
+
+pub(crate) fn snapshot_row_is_visible(snap: &Snapshot, row_key: &[u8]) -> Result<bool> {
+    Ok(snap
+        .get_with(row_key, |raw| Ok(!row_is_expired(raw)))?
+        .unwrap_or(false))
+}
+
+pub(crate) fn mark_row_expired(raw: &mut [u8]) -> Result<()> {
+    match raw.first_mut() {
+        Some(tag) if matches!(*tag, ROW_TAG_INLINE | ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI) => {
+            *tag |= ROW_EXPIRED;
+            Ok(())
+        }
+        _ => Err(Error::corruption(
+            "invalid row tag while marking TTL expiration",
+        )),
+    }
+}
+
+fn row_payload_tag(tag: u8) -> u8 {
+    tag & !ROW_EXPIRED
+}
+
 const LSI_TAG_INLINE: u8 = 0x00;
 const LSI_TAG_BASE_PTR: u8 = 0x02;
 
@@ -99,7 +132,7 @@ pub(crate) fn decode_slab_row_ptrs(raw: &[u8]) -> Result<Vec<ExtentPtr>> {
     let Some((&tag, rest)) = raw.split_first() else {
         return Ok(Vec::new());
     };
-    match tag {
+    match row_payload_tag(tag) {
         ROW_TAG_SLAB => Ok(vec![ExtentPtr::decode(rest)?]),
         ROW_TAG_SLAB_MULTI => decode_slab_multi_ptrs(rest),
         _ => Ok(Vec::new()),
@@ -153,6 +186,17 @@ pub(crate) fn release_slab_blob_tx(tx: &mut TableWriteTx, old_raw: Option<&[u8]>
     let Some((&tag, rest)) = raw.split_first() else {
         return Ok(());
     };
+    release_tagged_slab_tx(tx, tag, rest)
+}
+
+pub(super) fn release_slab_row_tx(tx: &mut TableWriteTx, old_raw: Option<&[u8]>) -> Result<()> {
+    if let Some((&tag, rest)) = old_raw.and_then(<[u8]>::split_first) {
+        release_tagged_slab_tx(tx, row_payload_tag(tag), rest)?;
+    }
+    Ok(())
+}
+
+fn release_tagged_slab_tx(tx: &mut TableWriteTx, tag: u8, rest: &[u8]) -> Result<()> {
     match tag {
         ROW_TAG_SLAB => {
             tx.schedule_slab_release(ExtentPtr::decode(rest)?);
@@ -284,6 +328,12 @@ pub fn encode_row_for_write_tx_with_limit(
     old_raw: Option<&[u8]>,
     max_item_bytes: usize,
 ) -> Result<Vec<u8>> {
+    let old_raw = if old_raw.is_some_and(row_is_expired) {
+        release_slab_row_tx(tx, old_raw)?;
+        None
+    } else {
+        old_raw
+    };
     encode_inline_or_slab_tx(tx, old_raw, |out| {
         encode_item_into_with_limit(item, max_item_bytes, out)
     })
@@ -319,7 +369,13 @@ pub fn decode_row_from_write_tx_with_limit(
 }
 
 fn decode_row_with(raw: &[u8], slab: &dyn SlabPort, max_item_bytes: usize) -> Result<Item> {
-    decode_item_bytes_with_limit(&decode_tagged_or_slab(slab, raw)?, max_item_bytes)
+    let (&tag, body) = raw
+        .split_first()
+        .ok_or_else(|| Error::corruption("empty stored row value"))?;
+    decode_item_bytes_with_limit(
+        &decode_tagged_payload(slab, row_payload_tag(tag), body)?,
+        max_item_bytes,
+    )
 }
 
 /// Decodes a strict tagged envelope, borrowing the inline body and rejecting empty/unknown tags.
@@ -331,6 +387,14 @@ pub(crate) fn decode_tagged_or_slab<'a>(
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty tagged payload"))?;
+    decode_tagged_payload(slab, tag, rest)
+}
+
+fn decode_tagged_payload<'a>(
+    slab: &dyn SlabPort,
+    tag: u8,
+    rest: &'a [u8],
+) -> Result<RawOrSlab<'a>> {
     match tag {
         ROW_TAG_INLINE => Ok(RawOrSlab::Inline(rest)),
         ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => decode_slab_payload(slab, tag, rest),
@@ -356,7 +420,7 @@ pub fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty stored row value"))?;
-    match tag {
+    match row_payload_tag(tag) {
         ROW_TAG_INLINE => Ok(rest.len()),
         ROW_TAG_SLAB => Ok(ExtentPtr::decode(rest)?.raw_len as usize),
         ROW_TAG_SLAB_MULTI => decode_slab_multi_ptrs(rest)?

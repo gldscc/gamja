@@ -4,6 +4,7 @@ use super::{BranchSearchBudget, BranchSearchTooLarge, delta_refresh};
 use crate::{
     engine::{
         branch_view::TableBranchViewExt,
+        codec::row_is_expired,
         hybrid::{
             cache::resolve_doc_id_from_snap,
             codec::{SparseDocRecord, extract_payload_attrs},
@@ -259,7 +260,9 @@ impl BranchDelta {
                 let key = keys::decode_row_key(req.table_id, raw_uk)?;
                 if !shadowed.contains(&key) {
                     check_budget(shadowed.len().saturating_add(1), req.budget)?;
-                    if let Some(raw_val) = val_opt {
+                    if let Some(raw_val) = val_opt
+                        && !row_is_expired(raw_val)
+                    {
                         let item = req.view.decode_row(req.snap, req.slab, raw_val)?;
                         live_rows.push(LiveBranchRow {
                             key: key.clone(),
@@ -497,8 +500,10 @@ pub(super) fn read_hist_preimage(
 ) -> Result<Option<Item>> {
     let hist_key = branch_hist_key(raw_user_key, write_gen)?;
     snap.get_with(&hist_key, |raw| match decode_overlay_value(raw)? {
-        OverlayEntry::Live(raw_val) => Ok(Some(view.decode_row(snap, slab, raw_val)?)),
-        OverlayEntry::Tombstone => Ok(None),
+        OverlayEntry::Live(raw_val) if !row_is_expired(raw_val) => {
+            Ok(Some(view.decode_row(snap, slab, raw_val)?))
+        }
+        _ => Ok(None),
     })?
     .ok_or_else(|| {
         Error::Corruption("missing branch history pre-image for change-index entry".into())

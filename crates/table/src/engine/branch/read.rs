@@ -4,7 +4,7 @@ use crate::{
     engine::{
         TableEngine,
         branch_view::{TableBranchViewExt, is_main_latest_context, selector_from_context},
-        codec::{decode_lsi_value, parse_pk_ord_from_row_key},
+        codec::{decode_lsi_value, parse_pk_ord_from_row_key, row_is_expired},
         projection::{enforce_split_range_snapshot, project_gsi_item},
         scanner::{
             PageCollector, PreparedQuery, ResolvedIndex, gsi_query_start_after, gsi_sk_bounds,
@@ -53,14 +53,14 @@ impl TableEngine {
         enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
         let item = match view.get_key(&snap, &r_key)? {
-            Some(raw) => {
+            Some(raw) if !row_is_expired(&raw) => {
                 let doc = view.decode_row(&snap, self.slab_port().as_ref(), &raw)?;
                 match &proj {
                     Some(p) => Some(p.apply(&doc)?),
                     None => Some(doc),
                 }
             }
-            None => None,
+            _ => None,
         };
         self.record_read(req.table_id);
         Ok(GetItemResp { item })
@@ -143,6 +143,9 @@ impl TableEngine {
             prepared.start_after.as_deref(),
             true,
             |k, v| {
+                if row_is_expired(v) {
+                    return Ok(true);
+                }
                 if req.total_segments > 1 {
                     let pk_ord = parse_pk_ord_from_row_key(req.table_id, k)?;
                     if pk_segment(pk_ord, req.total_segments) != req.segment {
@@ -189,6 +192,9 @@ fn scan_branch_primary(ctx: &BranchQueryCtx<'_>, page: &mut PageCollector<'_>) -
             if !page.has_budget() {
                 return Ok(false);
             }
+            if row_is_expired(v) {
+                return Ok(true);
+            }
             let key = keys::decode_row_key(ctx.req.table_id, k)?;
             let item = ctx.view.decode_row(ctx.snap, ctx.slab, v)?;
             page.accept(key, item)?;
@@ -228,15 +234,12 @@ fn scan_branch_lsi(
                 pk: row_pk.clone(),
                 sk: Some(base_sk),
             };
+            let Some(raw) = visible_index_base_row(ctx, &base_key)? else {
+                return Ok(true);
+            };
             let item = match decode_lsi_value(v)? {
                 Some(it) => it,
-                None => {
-                    let r_key = keys::row_key(ctx.prepared.schema.id, &base_key)?;
-                    match ctx.view.get_key(ctx.snap, &r_key)? {
-                        Some(raw) => ctx.view.decode_row(ctx.snap, ctx.slab, &raw)?,
-                        None => return Ok(true),
-                    }
-                }
+                None => ctx.view.decode_row(ctx.snap, ctx.slab, &raw)?,
             };
             page.accept(
                 TableKey {
@@ -248,6 +251,17 @@ fn scan_branch_lsi(
             Ok(true)
         },
     )
+}
+
+fn visible_index_base_row(
+    ctx: &BranchQueryCtx<'_>,
+    key: &TableKey,
+) -> Result<Option<bytes::Bytes>> {
+    let row_key = keys::row_key(ctx.req.table_id, key)?;
+    Ok(ctx
+        .view
+        .get_key(ctx.snap, &row_key)?
+        .filter(|raw| !row_is_expired(raw)))
 }
 
 fn scan_branch_gsi(
@@ -276,17 +290,14 @@ fn scan_branch_gsi(
                 return Ok(false);
             }
             let (gsi_pk, gsi_sk, base_key) = keys::decode_gsi_key(ctx.req.table_id, gsi_id, k)?;
+            let Some(raw) = visible_index_base_row(ctx, &base_key)? else {
+                return Ok(true);
+            };
             let item = match decode_lsi_value(v)? {
                 Some(it) => it,
                 None => {
-                    let r_key = keys::row_key(ctx.prepared.schema.id, &base_key)?;
-                    match ctx.view.get_key(ctx.snap, &r_key)? {
-                        Some(raw) => {
-                            let full = ctx.view.decode_row(ctx.snap, ctx.slab, &raw)?;
-                            project_gsi_item(&full, &ctx.prepared.schema, gsi).into_owned()
-                        }
-                        None => return Ok(true),
-                    }
+                    let full = ctx.view.decode_row(ctx.snap, ctx.slab, &raw)?;
+                    project_gsi_item(&full, &ctx.prepared.schema, gsi).into_owned()
                 }
             };
             page.accept(

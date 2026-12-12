@@ -12,7 +12,13 @@ use self::{
     },
     legs::{LegOutput, SearchLeg, execute_leg},
 };
-use crate::{engine::TableEngine, keys};
+use crate::{
+    engine::{
+        TableEngine, codec::snapshot_row_is_visible, hybrid::cache::resolve_doc_key_from_snap,
+        vector_search::with_fallible_candidate_filter,
+    },
+    keys,
+};
 use contracts::table::{
     ExecutionPath, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp,
     QueryPlanInfo, SparseIndexSpec, TableId, TableSchema, VectorIndexSpec,
@@ -82,6 +88,33 @@ pub(crate) fn snapshot_rank_key(
     let key = keys::doc_key_by_id(table_id, doc_id)?;
     snap.get_with(&key, |raw| Ok(raw.to_vec()))?
         .ok_or_else(|| Error::corruption("table index document is missing its key mapping"))
+}
+
+/// Apply row visibility before document IDs consume the ranking budget.
+pub(crate) fn with_visible_doc_candidates<T>(
+    engine: &TableEngine,
+    snap: &Snapshot,
+    table_id: TableId,
+    search: impl FnOnce(&mut dyn FnMut(u64) -> bool) -> Result<T>,
+) -> Result<T> {
+    if engine
+        .get_table_schema_from_snap(snap, table_id)?
+        .ttl
+        .is_none()
+    {
+        return search(&mut |_| true);
+    }
+    with_fallible_candidate_filter(
+        |doc_id| {
+            let doc_id = u32::try_from(doc_id)
+                .map_err(|_| Error::corruption("invalid table document ID"))?;
+            let Some(key) = resolve_doc_key_from_snap(snap, table_id, doc_id)? else {
+                return Ok(false);
+            };
+            snapshot_row_is_visible(snap, &keys::row_key(table_id, &key)?)
+        },
+        search,
+    )
 }
 
 impl TableEngine {

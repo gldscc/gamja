@@ -23,7 +23,7 @@ use table::{
         TableEngine,
         projection::{extract_gsi_keys, project_gsi_item},
     },
-    workers::GsiApplier,
+    workers::{GsiApplier, GsiApplyStep},
 };
 use transport::{ControllerClient, DirectPeerPool, SharedClusterMap, TableDirectoryRequest};
 
@@ -341,7 +341,11 @@ impl GsiRecordSink for RoutedGsiRecordSink {
         Ok(())
     }
 
-    fn try_apply_local_batch(&self, table_id: TableId, limit: usize) -> Option<Result<usize>> {
+    fn try_apply_local_batch(
+        &self,
+        table_id: TableId,
+        limit: usize,
+    ) -> Option<Result<GsiApplyStep>> {
         let dir = self.router.directory(table_id).ok()?;
         if dir.partitions.len() == 1
             && matches!(

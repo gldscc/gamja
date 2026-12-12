@@ -107,6 +107,10 @@ impl TableEngine {
         let metric = vidx.metric;
         let delta_tracker = self.vec_delta_tracker(req.table_id, vidx_id);
         let observed_delta_state = delta_tracker.snapshot_state();
+        let check_visibility = self
+            .get_table_schema_from_snap(snap, req.table_id)?
+            .ttl
+            .is_some();
 
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
         let delta_cap = effective_top_k.saturating_mul(filter_multiplier).max(1);
@@ -125,6 +129,7 @@ impl TableEngine {
                 cap: delta_cap,
                 target_pk,
                 bitset: None,
+                check_visibility,
             },
             DeltaScanOutput {
                 shadowed: &mut delta_shadowed,
@@ -147,6 +152,7 @@ impl TableEngine {
                 filter_multiplier,
                 target_pk,
                 bitset: None,
+                check_visibility,
             },
             &delta_shadowed,
         )? {
@@ -194,6 +200,7 @@ impl TableEngine {
             {
                 continue;
             }
+            let r_key = keys::row_key(req.table_id, &key)?;
             if !req.include_item && filter.is_none() {
                 hits.push(VectorSearchHit {
                     key,
@@ -205,7 +212,6 @@ impl TableEngine {
                 }
                 continue;
             }
-            let r_key = keys::row_key(req.table_id, &key)?;
             self.cold_runtime.perf().record_item_hydration_read();
             let Some(mut item) = snap.get_with(&r_key, |raw_row| {
                 decode_row_from_snapshot(snap, self.slab_port().as_ref(), raw_row)
