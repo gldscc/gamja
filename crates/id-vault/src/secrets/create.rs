@@ -13,6 +13,49 @@ impl SecretsManager {
         caller: &VerifiedCaller,
         branch: &str,
     ) -> Result<Value> {
+        let meta = self.authorize_secret_creation(body, caller, branch)?;
+        if self.load_meta(&meta.tenant, branch, &meta.name)?.is_some() {
+            return Err(Error::Conflict(
+                format!("secret '{}' already exists", meta.name).into(),
+            ));
+        }
+        self.create_authorized_secret(body, caller, meta)
+    }
+
+    pub(crate) fn write_vault_secret(
+        &self,
+        path: &str,
+        secret_string: String,
+        caller: &VerifiedCaller,
+        branch: &str,
+    ) -> Result<Value> {
+        let tenant = caller.principal.namespace();
+        let req = json!({ "Name": path, "SecretString": secret_string });
+        match self.load_meta(tenant, branch, path)? {
+            Some(meta) => {
+                // Vault checks literal paths first, but existing ARN IDs target the named secret.
+                let name = secret_name(path)?;
+                let target = if name != path {
+                    self.load_meta(tenant, branch, name)?
+                        .ok_or(Error::NotFound)?
+                } else {
+                    meta
+                };
+                self.put_secret_value(&req, caller, target)
+            }
+            None => {
+                let meta = self.authorize_secret_creation(&req, caller, branch)?;
+                self.create_authorized_secret(&req, caller, meta)
+            }
+        }
+    }
+
+    fn authorize_secret_creation(
+        &self,
+        body: &Value,
+        caller: &VerifiedCaller,
+        branch: &str,
+    ) -> Result<SecretMeta> {
         let name = req_str(body, "Name")?;
         validate_secret_name(name)?;
         let tenant = caller.principal.namespace();
@@ -20,11 +63,15 @@ impl SecretsManager {
         meta.tags = parse_tags_array(body.get("Tags"))?;
         self.authz
             .authorize_caller(caller, sm_act::CREATE_SECRET, &meta.arn, &meta.tags)?;
-        if self.load_meta(tenant, branch, name)?.is_some() {
-            return Err(Error::Conflict(
-                format!("secret '{name}' already exists").into(),
-            ));
-        }
+        Ok(meta)
+    }
+
+    fn create_authorized_secret(
+        &self,
+        body: &Value,
+        caller: &VerifiedCaller,
+        mut meta: SecretMeta,
+    ) -> Result<Value> {
         meta.description = body
             .get("Description")
             .and_then(Value::as_str)
@@ -48,13 +95,13 @@ impl SecretsManager {
         };
         self.commit_secret_creation(&meta, version.as_ref())?;
         self.audit.record(AuditInput {
-            tenant,
+            tenant: &meta.tenant,
             actor: caller.principal.arn(),
             action: sm_act::CREATE_SECRET,
             target: &meta.arn,
             outcome: "ok",
         })?;
-        Ok(json!({"ARN": meta.arn, "Name": name, "VersionId": version.map(|v| v.version_id)}))
+        Ok(json!({"ARN": meta.arn, "Name": meta.name, "VersionId": version.map(|v| v.version_id)}))
     }
 
     pub(super) fn new_meta(
@@ -179,5 +226,106 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    async fn kv_caller(svc: &crate::IdVaultService) -> Result<VerifiedCaller> {
+        use auth::{
+            sigv4::{SigV4Request, sign_request},
+            static_key::CreateStaticKeyRequest,
+        };
+        use transport::public_client::credentials::Credentials;
+
+        let key = svc.authority.create_static_key_as_root(CreateStaticKeyRequest {
+            name: "kv-write".into(),
+            description: String::new(),
+            namespace: None,
+            role_arn: None,
+            expires_at: None,
+            policy_json: Some(json!({
+                "Version": "2012-10-17",
+                "Statement": [{"Effect": "Allow", "Resource": "*",
+                    "Action": [sm_act::CREATE_SECRET, sm_act::PUT_SECRET_VALUE, sm_act::DELETE_SECRET]}]
+            }).to_string()),
+        }).await?;
+        let credentials = Credentials {
+            access_key_id: key.access_key,
+            secret_access_key: key.secret_access_key,
+            session_token: None,
+            expires_at: None,
+        };
+        let mut request = http::Request::post("https://id.gamja.test/")
+            .body(bytes::Bytes::new())
+            .unwrap();
+        let service = "secretsmanager";
+        sign_request(
+            &mut request,
+            &credentials,
+            &svc.secrets.region,
+            service,
+            model::time::now_secs(),
+        )
+        .unwrap();
+        svc.secrets
+            .authz
+            .verify_sigv4(
+                SigV4Request {
+                    method: "POST",
+                    path: "/",
+                    query: "",
+                    headers: request.headers(),
+                    body: &[],
+                },
+                &[service],
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn vault_put_reads_metadata_once_and_respects_deletion() -> Result<()> {
+        let vault = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x52; 32]))).await?;
+        vault.svc.bootstrap_auto_unseal()?;
+        let manager = &vault.svc.secrets;
+        let caller = kv_caller(&vault.svc).await?;
+        let opts = SecretRequestOpts {
+            branch: Some("dev".into()),
+            as_of_ms: None,
+        };
+        let path = "app/token";
+        let metrics = || {
+            manager
+                .store
+                .table
+                .table_metrics(manager.store.ids.vault_secrets)
+        };
+        let put =
+            |value| manager.vault_kv_put(path, &json!({"data": {"value": value}}), &caller, &opts);
+        let before = metrics()?.read_ops_total;
+        let first = put(1)?;
+        assert_eq!(metrics()?.read_ops_total, before + 1);
+        let second = put(2)?;
+        assert_eq!(metrics()?.read_ops_total, before + 2);
+        let meta = manager.resolve_existing(caller.principal.namespace(), "dev", path)?;
+        assert_eq!(meta.version_stages["AWSPREVIOUS"], first["data"]["version"]);
+        assert_eq!(meta.version_stages["AWSCURRENT"], second["data"]["version"]);
+
+        // An ARN-shaped path is created literally, then resolves its named target on update.
+        manager.vault_kv_put(&meta.arn, &json!(3), &caller, &opts)?;
+        let by_arn = manager.vault_kv_put(&meta.arn, &json!(4), &caller, &opts)?;
+        let updated = manager.resolve_existing(caller.principal.namespace(), "dev", path)?;
+        assert_eq!(
+            updated.version_stages["AWSCURRENT"],
+            by_arn["data"]["version"]
+        );
+
+        manager.handle_target("DeleteSecret", &json!({"SecretId": path}), &caller, &opts)?;
+        let deleted = metrics()?;
+        assert!(matches!(put(5), Err(Error::Conflict(_))));
+        assert_eq!(metrics()?.read_ops_total, deleted.read_ops_total + 1);
+        assert_eq!(metrics()?.write_ops_total, deleted.write_ops_total);
+        assert!(matches!(
+            manager.vault_kv_put("bad#path", &json!({}), &caller, &opts),
+            Err(Error::InvalidArgument(_))
+        ));
+        Ok(())
     }
 }

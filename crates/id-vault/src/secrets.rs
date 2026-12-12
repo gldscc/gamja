@@ -92,7 +92,11 @@ impl SecretsManager {
         let branch = normalize_branch(opts.branch.as_deref())?;
         match op {
             "CreateSecret" => self.create_secret(body, caller, &branch),
-            "PutSecretValue" => self.put_secret_value(body, caller, &branch),
+            "PutSecretValue" => {
+                let id = req_str(body, "SecretId")?;
+                let meta = self.resolve_existing(caller.principal.namespace(), &branch, id)?;
+                self.put_secret_value(body, caller, meta)
+            }
             "GetSecretValue" => self.get_secret_value(body, caller, &branch, opts.as_of_ms),
             "UpdateSecret" => self.update_secret(body, caller, &branch),
             "DeleteSecret" => self.delete_secret(body, caller, &branch),
@@ -114,10 +118,8 @@ impl SecretsManager {
         &self,
         body: &Value,
         caller: &VerifiedCaller,
-        branch: &str,
+        mut meta: SecretMeta,
     ) -> Result<Value> {
-        let secret_id = req_str(body, "SecretId")?;
-        let mut meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
         if meta.deleted_at_ms.is_some() {
             return Err(Error::Conflict("secret is marked for deletion".into()));
         }
@@ -433,14 +435,7 @@ impl SecretsManager {
         branch: &str,
         secret_id: &str,
     ) -> Result<SecretMeta> {
-        let name = if secret_id.starts_with("arn:") {
-            secret_id
-                .split(":secret:")
-                .nth(1)
-                .ok_or_else(|| Error::InvalidArgument("invalid SecretId ARN".into()))?
-        } else {
-            secret_id
-        };
+        let name = secret_name(secret_id)?;
         self.load_meta(tenant, branch, name)?.ok_or(Error::NotFound)
     }
 
@@ -468,6 +463,17 @@ impl SecretsManager {
             "arn:gamja:secretsmanager:{}:{}:secret:{name}",
             self.region, account_id
         )
+    }
+}
+
+fn secret_name(secret_id: &str) -> Result<&str> {
+    if secret_id.starts_with("arn:") {
+        secret_id
+            .split(":secret:")
+            .nth(1)
+            .ok_or_else(|| Error::InvalidArgument("invalid SecretId ARN".into()))
+    } else {
+        Ok(secret_id)
     }
 }
 
