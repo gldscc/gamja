@@ -146,7 +146,7 @@ pub(super) fn build_recent_events(
 }
 
 pub(super) fn build_maintenance_status(
-    alert: &AlertEvent,
+    conflict: Option<&crate::MaintenanceMarker>,
     guard: &MaintenanceConflictGuard,
     health: Option<&serde_json::Value>,
 ) -> MaintenanceStatus {
@@ -171,12 +171,6 @@ pub(super) fn build_maintenance_status(
         }
     }
 
-    let conflict = guard.active_conflict(
-        &alert.cluster,
-        Some(&alert.zone),
-        Some(&alert.subject),
-        alert.timestamp_ms,
-    );
     MaintenanceStatus {
         in_flight,
         conflict_detected: conflict.is_some(),

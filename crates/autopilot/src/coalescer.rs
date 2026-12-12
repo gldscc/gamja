@@ -307,6 +307,8 @@ impl MaintenanceMarker {
 #[derive(Clone, Debug, Default)]
 pub struct MaintenanceConflictGuard {
     in_flight_maintenance: Vec<MaintenanceMarker>,
+    #[cfg(test)]
+    lookups: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl MaintenanceConflictGuard {
@@ -336,6 +338,15 @@ impl MaintenanceConflictGuard {
         &self.in_flight_maintenance
     }
 
+    pub(crate) fn active_for_alert(&self, alert: &AlertEvent) -> Option<&MaintenanceMarker> {
+        self.active_conflict(
+            &alert.cluster,
+            Some(&alert.zone),
+            Some(&alert.subject),
+            alert.timestamp_ms,
+        )
+    }
+
     /// Returns the first active maintenance marker matching `(cluster, zone, subject)` at `now_ms`.
     pub fn active_conflict(
         &self,
@@ -344,6 +355,9 @@ impl MaintenanceConflictGuard {
         subject: Option<&str>,
         now_ms: u64,
     ) -> Option<&MaintenanceMarker> {
+        #[cfg(test)]
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.in_flight_maintenance
             .iter()
             .find(|m| m.is_active_at(now_ms) && m.matches_scope(cluster, zone, subject))
@@ -387,6 +401,141 @@ mod tests {
             summary: "nvme0 p99 > 200ms".into(),
             details: serde_json::Value::Null,
         }
+    }
+
+    struct ReadOnlyBackend;
+
+    impl crate::ClusterBackend for ReadOnlyBackend {
+        fn execute_tier0<'a>(
+            &'a self,
+            _: &'a crate::policy::Tier0Tool,
+        ) -> crate::BoxFuture<'a, Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({})) })
+        }
+        fn execute_tier1<'a>(
+            &'a self,
+            _: &'a crate::policy::Tier1Action,
+            _: &'a crate::ExecutionContext,
+        ) -> crate::BoxFuture<'a, Result<serde_json::Value, String>> {
+            panic!("unexpected remediation")
+        }
+        fn execute_tier2_approved<'a>(
+            &'a self,
+            _: &'a crate::policy::Tier2Action,
+            _: &'a crate::ExecutionContext,
+        ) -> crate::BoxFuture<'a, Result<serde_json::Value, String>> {
+            panic!("unexpected approval")
+        }
+    }
+
+    #[tokio::test]
+    async fn maintenance_lookup_once_per_root_and_direct_evaluation() {
+        use crate::{CoalescedDecisionContext, CoalescedDecisionOutcome, EvaluateAlertContext};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut maintenance = MaintenanceConflictGuard::new();
+        for subject in ["other-a", "other-b", "node"] {
+            maintenance.register_marker(MaintenanceMarker {
+                marker_id: subject.into(),
+                kind: MaintenanceKind::Drain,
+                cluster: "prod-kr".into(),
+                zone: Some("az-a".into()),
+                subject: Some(subject.into()),
+                started_at_ms: 1,
+                expires_at_ms: Some(100),
+                reason: "test".into(),
+            });
+        }
+        for (subject, ts, expected) in [
+            ("unrelated", 100, None),
+            ("node", 100, Some("node")),
+            ("node", 101, None),
+        ] {
+            let mut engine = crate::DecisionEngine::default();
+            let mut coalescer = IncidentCoalescer::new(60);
+            let mut audit = crate::AuditLog::new();
+            let mut cards = Vec::new();
+            let mut seq = 1;
+            let mut event = alert("root", subject, "test.unknown", ts);
+            event.summary.clear();
+            let before = maintenance.lookups.load(Relaxed);
+            for id in ["root", "duplicate"] {
+                event.event_id = id.into();
+                let outcome = engine
+                    .process_with_coalescer(CoalescedDecisionContext {
+                        alert: &event,
+                        coalescer: &mut coalescer,
+                        maintenance: &maintenance,
+                        backend: &ReadOnlyBackend,
+                        audit: &mut audit,
+                        cards: &mut cards,
+                        next_card_seq: &mut seq,
+                    })
+                    .await;
+                assert_eq!(maintenance.lookups.load(Relaxed), before + 1);
+                match outcome {
+                    CoalescedDecisionOutcome::CoalescedDuplicate { .. } => {
+                        assert_eq!(id, "duplicate")
+                    }
+                    CoalescedDecisionOutcome::SuppressedByMaintenance {
+                        marker_id, kind, ..
+                    } => {
+                        assert_eq!(id, "root");
+                        assert_eq!(Some(marker_id.as_str()), expected);
+                        assert_eq!(kind, MaintenanceKind::Drain);
+                    }
+                    CoalescedDecisionOutcome::Evaluated { eval, .. } => {
+                        assert_eq!(id, "root");
+                        assert!(expected.is_none());
+                        assert!(eval.maintenance_marker_id.is_none());
+                    }
+                }
+            }
+            let direct = engine
+                .evaluate_alert(EvaluateAlertContext {
+                    alert: &event,
+                    incident_id: "direct",
+                    snapshot: None,
+                    maintenance: &maintenance,
+                    backend: &ReadOnlyBackend,
+                    audit: &mut audit,
+                    cards: &mut cards,
+                    next_card_seq: &mut seq,
+                })
+                .await;
+            assert_eq!(maintenance.lookups.load(Relaxed), before + 2);
+            assert_eq!(direct.maintenance_marker_id.as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_dossier_reuses_root_maintenance_lookup() {
+        let maintenance = MaintenanceConflictGuard::new();
+        let mut engine = crate::DecisionEngine::default();
+        let mut event = alert("root", "node", "test.unknown", 100);
+        event.details = serde_json::json!({"sub_quorum_groups": 1, "group_id": "g1", "standby_replica_id": "r2"});
+        let outcome = engine
+            .process_with_coalescer(crate::CoalescedDecisionContext {
+                alert: &event,
+                coalescer: &mut IncidentCoalescer::new(60),
+                maintenance: &maintenance,
+                backend: &ReadOnlyBackend,
+                audit: &mut crate::AuditLog::new(),
+                cards: &mut Vec::new(),
+                next_card_seq: &mut 1,
+            })
+            .await;
+        let crate::CoalescedDecisionOutcome::Evaluated { eval, .. } = outcome else {
+            panic!("expected a new incident");
+        };
+        let dossier = eval.prescription.dossier.expect("approval dossier");
+        assert!(!dossier.maintenance.conflict_detected);
+        assert_eq!(
+            maintenance
+                .lookups
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 
     #[test]
