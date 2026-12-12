@@ -65,6 +65,7 @@ pub(crate) fn lsi_query_start_after(
     secondary_sk_start_after(prefix, lsi_sk, scan_index_forward)
 }
 
+/// Branch views use logical index keys and their own visibility rules.
 pub(crate) fn gsi_query_start_after(
     prefix: &[u8],
     gsi: &GlobalSecondaryIndex,
@@ -140,6 +141,31 @@ pub(super) fn execute_lsi_query(
     Ok(page.into_query_resp())
 }
 
+// A logical GSI key identifies a group, not a row. Keep the partition
+// routable and carry the exact physical position in the opaque cursor.
+fn gsi_resume_position<'a>(
+    req: &'a QueryReq,
+    prepared: &PreparedQuery<'_>,
+    gsi: &GlobalSecondaryIndex,
+    gsi_id: u32,
+) -> Result<Option<&'a [u8]>> {
+    let Some(cursor) = &req.exclusive_start_key else {
+        return Ok(None);
+    };
+    let invalid = || Error::InvalidArgument("invalid GSI continuation key".into());
+    let Some(KeyScalar::Binary(position)) = &cursor.sk else {
+        return Err(invalid());
+    };
+    let (pk, sk, base) =
+        keys::decode_gsi_key(req.table_id, gsi_id, position).map_err(|_| invalid())?;
+    if !cursor.pk.eq_canonical(&prepared.parsed.pk)? || !pk.eq_canonical(&cursor.pk)? {
+        return Err(invalid());
+    }
+    validate_key_against_schema(&TableKey { pk, sk }, &gsi.key_schema)?;
+    validate_key_against_schema(&base, &prepared.schema.key_schema)?;
+    Ok(Some(position))
+}
+
 pub(super) fn execute_gsi_query(
     snap: &Snapshot,
     engine: &TableEngine,
@@ -150,13 +176,7 @@ pub(super) fn execute_gsi_query(
     let gsi_id = keys::deterministic_index_id(&gsi.name);
     let prefix = keys::gsi_pk_prefix(req.table_id, gsi_id, &prepared.parsed.pk)?;
     let (range_start, range_end) = gsi_sk_bounds(&prefix, prepared.parsed.sk.as_ref())?;
-    let start_after = gsi_query_start_after(
-        &prefix,
-        gsi,
-        &prepared.parsed.pk,
-        req.exclusive_start_key.as_ref(),
-        req.scan_index_forward,
-    )?;
+    let start_after = gsi_resume_position(req, prepared, gsi, gsi_id)?;
     let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
 
     let schema = &prepared.schema;
@@ -187,7 +207,10 @@ pub(super) fn execute_gsi_query(
         .clamp(1, contracts::table::MAX_BATCH_GET_ITEMS)
         .min(req.limit.max(1));
     let mut candidates = Vec::with_capacity(batch_size);
-    let consume = |page: &mut PageCollector<'_>, batch: &mut Vec<GsiCandidate>| -> Result<bool> {
+    let mut last_base = None;
+    let mut consume = |page: &mut PageCollector<'_>,
+                       batch: &mut Vec<GsiCandidate>|
+     -> Result<bool> {
         let rows = route.resolve(schema, batch, &local)?;
         if rows.len() != batch.len() {
             return Err(Error::corruption(
@@ -202,6 +225,7 @@ pub(super) fn execute_gsi_query(
                 && let Some(item) = current_gsi_projection(schema, gsi, &candidate, row, now_secs)?
             {
                 page.accept(candidate.index, item)?;
+                last_base = Some(candidate.base);
             }
         }
         Ok(true)
@@ -210,7 +234,7 @@ pub(super) fn execute_gsi_query(
         snap,
         &range_start,
         range_end.as_deref(),
-        start_after.as_deref(),
+        start_after,
         req.scan_index_forward,
         |k, _| {
             if !page.has_budget() {
@@ -227,6 +251,17 @@ pub(super) fn execute_gsi_query(
     if !candidates.is_empty() {
         consume(&mut page, &mut candidates)?;
     }
+    let mut response = page.into_query_resp();
+    if let Some(cursor) = &mut response.last_evaluated_key {
+        let base = last_base.ok_or_else(|| Error::corruption("missing GSI cursor base key"))?;
+        cursor.sk = Some(KeyScalar::Binary(keys::gsi_key(
+            req.table_id,
+            gsi_id,
+            &cursor.pk,
+            cursor.sk.as_ref(),
+            &base,
+        )?));
+    }
     route.revalidate()?;
-    Ok(page.into_query_resp())
+    Ok(response)
 }
