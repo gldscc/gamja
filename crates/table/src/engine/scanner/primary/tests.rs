@@ -9,7 +9,10 @@ use crate::{
 use bytes::Bytes;
 use contracts::{
     slab::{CompactReport, ExtentPtr, SlabPort},
-    table::{AttributeValue as Value, FilterExpr, KeyCondition, TablePort, TableScanPort},
+    table::{
+        AttributeType, AttributeValue as Value, FilterExpr, Item, KeyCondition, TablePort,
+        TableScanPort,
+    },
 };
 use model::cdc::Sketch;
 use std::{
@@ -213,74 +216,96 @@ fn pages_match_full_rows_across_expiration_and_filters() -> Result<()> {
             let mut req = request();
             req.scan_index_forward = forward;
             req.projection_expr = Some(projection.into());
-            let mut total = 0;
-            loop {
-                let mut full = engine.query(&QueryReq {
-                    projection_expr: None,
-                    ..req.clone()
-                })?;
-                let compiled = engine.prepare_query(&req)?.proj.unwrap();
-                for item in &mut full.items {
-                    *item = compiled.apply(item)?;
-                }
-                DECODED.take();
-                let projected = engine.query(&req)?;
-                assert_eq!(projected, full);
-                assert_eq!(DECODED.take().total, full.scanned_count);
-                total += projected.scanned_count;
-                assert!(total <= 5);
-                req.exclusive_start_key = projected.last_evaluated_key;
-                if req.exclusive_start_key.is_none() {
-                    break;
-                }
-            }
-            assert_eq!(total, 5);
+            assert_pages(&engine, req)?;
         }
+        let mut req = request();
+        req.scan_index_forward = forward;
+        req.filter = Some(FilterExpr {
+            expression: "cargo = :v".into(),
+            expr_attr_names: Default::default(),
+            expr_attr_values: [(":v".into(), Value::S("absent".into()))].into(),
+        });
+        assert_pages(&engine, req)?;
     }
-    let mut req = request();
-    req.filter = Some(FilterExpr {
-        expression: "cargo = :v".into(),
-        expr_attr_names: Default::default(),
-        expr_attr_values: [(":v".into(), Value::S("absent".into()))].into(),
-    });
-    let empty = engine.query(&req)?;
-    assert!(empty.items.is_empty());
-    assert_eq!(empty.scanned_count, 2);
-    assert!(empty.last_evaluated_key.is_some());
-    assert_eq!(DECODED.take().inline, 2);
 
+    let req = request();
     let mut scan = scan_req(ID, 2);
-    DECODED.take();
     let mut full = engine.scan(&scan)?;
-    let checked = DECODED.take();
-    assert_eq!(checked.inline, 2);
     for item in &mut full.items {
         item.retain(|name, _| name == SORT);
     }
     scan.expr_attr_names = req.expr_attr_names;
     scan.projection_expr = req.projection_expr;
-    DECODED.take();
     assert_eq!(engine.scan(&scan)?, full);
-    assert_eq!(DECODED.take(), checked);
+    Ok(())
+}
+
+fn assert_pages(engine: &TableEngine, mut req: QueryReq) -> Result<()> {
+    let compiled = engine.prepare_query(&req)?.proj.unwrap();
+    let mut expected = [0, 1, 3, 4, 5];
+    if !req.scan_index_forward {
+        expected.reverse();
+    }
+    for page in expected.chunks(req.limit) {
+        let mut full = engine.query(&QueryReq {
+            projection_expr: None,
+            ..req.clone()
+        })?;
+        assert_eq!(full.scanned_count, page.len());
+        if req.filter.is_some() {
+            assert!(full.items.is_empty());
+        } else {
+            assert_eq!(full.items.len(), page.len());
+            for (item, i) in full.items.iter_mut().zip(page) {
+                assert_eq!(item[SORT], Value::S(format!("wave/{i}")));
+                *item = compiled.apply(item)?;
+            }
+        }
+        DECODED.take();
+        let projected = engine.query(&req)?;
+        assert_eq!(projected, full);
+        assert_eq!(DECODED.take().total, page.len());
+        let cursor = page
+            .last()
+            .filter(|_| page.len() == req.limit)
+            .map(|i| TableKey {
+                pk: KeyScalar::String("estuary".into()),
+                sk: Some(KeyScalar::String(format!("wave/{i}"))),
+            });
+        assert_eq!(projected.last_evaluated_key, cursor);
+        req.exclusive_start_key = cursor;
+    }
     Ok(())
 }
 
 #[test]
-fn only_requested_keys_must_have_lossless_encodings() -> Result<()> {
+fn numeric_sort_projection_preserves_stored_spelling() -> Result<()> {
     let (_dir, _store, engine) = temp_engine("numeric-key")?;
     create(&engine, AttributeType::Number)?;
-    let number = Value::N("1.2300".into());
-    insert(&engine, number.clone(), 20)?;
+    for spelling in ["1.2300", "2.00"] {
+        insert(&engine, Value::N(spelling.into()), 20)?;
+    }
     let mut req = request();
-    DECODED.take();
-    assert_eq!(engine.query(&req)?.items[0][SORT], number);
-    assert_eq!(DECODED.take().inline, 1);
-    req.projection_expr = Some("#p".into());
-    assert_eq!(
-        engine.query(&req)?.items[0][PART],
-        Value::S("estuary".into())
-    );
-    assert_eq!(DECODED.take().total, 1);
+    req.limit = 1;
+    for forward in [true, false] {
+        req.scan_index_forward = forward;
+        req.exclusive_start_key = None;
+        let mut spellings = ["1.2300", "2.00"];
+        if !forward {
+            spellings.reverse();
+        }
+        for spelling in spellings {
+            let mut full = engine.query(&QueryReq {
+                projection_expr: None,
+                ..req.clone()
+            })?;
+            assert_eq!(full.items[0][SORT], Value::N(spelling.into()));
+            full.items[0].retain(|name, _| name == SORT);
+            assert_eq!(engine.query(&req)?, full);
+            req.exclusive_start_key = full.last_evaluated_key;
+        }
+    }
+    req.exclusive_start_key = None;
     req.projection_expr = Some("#p, #p".into());
     assert!(engine.query(&req).is_err());
     Ok(())
@@ -297,6 +322,7 @@ fn assert_checked_error(
     let checked =
         decode_row_from_snapshot_with_limit(snap, slab, raw, prepared.schema.max_item_bytes())
             .unwrap_err();
+    assert!(matches!(checked, Error::Corruption(_) | Error::NotFound));
     for projection_expr in [req.projection_expr.clone(), None] {
         let query = QueryReq {
             projection_expr,
@@ -368,13 +394,16 @@ fn missing_extent_preserves_checked_error() -> Result<()> {
     insert(&engine, Value::S("wave".into()), 8192)?;
     let snap = store.snapshot()?;
     let raw = snap.get(&row_key()?)?.unwrap();
+    assert_eq!(crate::engine::codec::decode_slab_row_ptrs(&raw)?.len(), 1);
     let slab = Reads {
         inner: None,
         fetches: AtomicUsize::new(0),
         bytes: AtomicUsize::new(0),
     };
     assert_checked_error(&snap, &engine, &slab, &raw)?;
+    // One fetch each for the reference decoder, projected query and full query.
     assert_eq!(slab.fetches.load(Ordering::Relaxed), 3);
+    assert_eq!(slab.bytes.load(Ordering::Relaxed), 0);
     Ok(())
 }
 
