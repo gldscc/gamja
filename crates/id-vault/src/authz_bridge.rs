@@ -10,7 +10,7 @@ use auth::{
     sigv4::SigV4Request,
     sts::{SigningSession, TrustEvalParams},
 };
-use contracts::authz::Principal;
+use contracts::authz::{Decision, Principal};
 use gateway_kit::security::SecuritySyncTracker;
 use model::{
     Error, Result,
@@ -180,6 +180,31 @@ impl IamBridge {
         resource_policy_json: Option<&str>,
         resource_policy_namespace: Option<&str>,
     ) -> Result<()> {
+        let decision = self.evaluate_caller(
+            caller,
+            action,
+            resource,
+            req_tags,
+            resource_policy_json,
+            resource_policy_namespace,
+        )?;
+        if decision.is_allow() {
+            Ok(())
+        } else {
+            Err(Error::Unauthorized)
+        }
+    }
+
+    /// Preserve the denial reason for simulations while enforcement rejects every deny.
+    pub(crate) fn evaluate_caller(
+        &self,
+        caller: &VerifiedCaller,
+        action: &str,
+        resource: &str,
+        req_tags: &BTreeMap<String, String>,
+        resource_policy_json: Option<&str>,
+        resource_policy_namespace: Option<&str>,
+    ) -> Result<Decision> {
         self.check_sync_freshness()?;
         let now = now_secs();
         if caller.expires_at_sec.is_some_and(|exp| exp <= now) {
@@ -194,15 +219,9 @@ impl IamBridge {
         req.email_verified = caller.email_verified;
         req.resource_policy_json = resource_policy_json;
         req.resource_policy_namespace = resource_policy_namespace;
-        let decision = self
-            .authority
+        self.authority
             .authorizer()
-            .authorize(&caller.principal, &req)?;
-        if decision.is_allow() {
-            Ok(())
-        } else {
-            Err(Error::Unauthorized)
-        }
+            .authorize(&caller.principal, &req)
     }
 }
 
