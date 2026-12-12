@@ -292,7 +292,20 @@ pub(super) fn decode_split_snapshot(
             });
         } else {
             let item = decode_item_bytes(payload)?;
-            rows.push(SplitSnapshotRow::InlineItem { key, item });
+            // Ordered keys normalize numbers (10 can decode as 1e1). Verify row
+            // identity, then retain the exact item key required by projection.
+            let item_key = TableKey::from_item(&item, &schema.key_schema)?;
+            if item_key != key
+                && keys::row_key(schema.id, &item_key)? != keys::row_key(schema.id, &key)?
+            {
+                return Err(Error::corruption(
+                    "split snapshot row key mismatches item key",
+                ));
+            }
+            rows.push(SplitSnapshotRow::InlineItem {
+                key: item_key,
+                item,
+            });
         }
     }
     cur.finish()?;
