@@ -7,19 +7,19 @@ fn client_decode_moves_uri_and_outer_secret() -> Result<()> {
             let mut body =
                 json!({"tenant":"inner","client_id":"app","redirect_uris":["x".repeat(size)]});
             if wrapped {
-                body["client_secret"] = json!("ignored");
-                body = json!({"tenant":"outer","client":body});
+                body = json!({"client":body});
             }
             body["client_secret"] = json!("secret");
             let client = body.get("client").unwrap_or(&body);
             let uri_ptr = client["redirect_uris"][0].as_str().map(str::as_ptr);
             let secret_ptr = req_str(&body, "client_secret")?.as_ptr();
-            let (client, secret) = split_client(body);
-            assert_eq!(req_str(&client, "tenant")?, "inner");
-            let input = decode_client(client)?;
+            let ClientRequest {
+                client: input,
+                client_secret: secret,
+            } = serde_json::from_value(body).unwrap();
             assert_eq!(input.tenant, "inner");
             assert_eq!(Some(input.redirect_uris[0].as_ptr()), uri_ptr);
-            assert_eq!(secret.as_deref(), Some("secret"));
+            assert!(secret.as_deref() == Some("secret"));
             assert_eq!(secret.as_deref().map(str::as_ptr), Some(secret_ptr));
         }
     }
@@ -27,22 +27,25 @@ fn client_decode_moves_uri_and_outer_secret() -> Result<()> {
 }
 
 #[test]
-fn client_decode_preserves_secret_scope_and_validation() -> Result<()> {
-    let (client, secret) =
-        split_client(json!({"client":{"tenant":"t","client_id":"c","client_secret":"ignored"}}));
-    assert!(secret.is_none());
-    assert!(decode_client(client)?.enabled);
+fn client_decode_preserves_secret_scope_and_validation() {
+    let request: ClientRequest =
+        serde_json::from_value(json!({"client":{"tenant":"t","client_id":"c"}})).unwrap();
+    assert!(request.client_secret.is_none());
+    assert!(request.client.enabled);
+    assert!(
+        serde_json::from_str::<ClientRequest>(
+            r#"{"tenant":"t","client_id":"c","client_secret":"a","client_secret":"b"}"#
+        )
+        .is_err()
+    );
     for body in [
+        json!({"client":{"tenant":"t","client_id":"c","client_secret":"ignored"}}),
         json!({"client":null,"tenant":"t","client_id":"c"}),
         json!({"tenant":"t","client_id":"c","client_secret_hash":"injected"}),
         json!({"client":{"tenant":42,"client_id":"c"}}),
     ] {
-        assert!(matches!(
-            decode_client(split_client(body).0),
-            Err(Error::InvalidArgument(_))
-        ));
+        assert!(serde_json::from_value::<ClientRequest>(body).is_err());
     }
-    Ok(())
 }
 
 fn grant(size: usize) -> Value {

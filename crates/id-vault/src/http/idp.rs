@@ -167,34 +167,38 @@ pub async fn handle_idp_route(
             }
             Err(e) => json_error_response(&e),
         }),
-        (Method::POST, "/v1/idp/clients") => Some(match parse_json(body) {
-            Ok(v) => {
-                let (client_val, secret) = split_client(v);
-                let tenant = client_val.get("tenant").and_then(Value::as_str);
-                if let Err(e) = require_operator_or_tenant_iam(
-                    svc,
-                    IdpAuthzReq {
-                        method,
-                        path,
-                        query,
-                        headers,
-                        body,
-                        remote,
-                        tenant,
-                        action: iam_act::CREATE_OAUTH_CLIENT,
-                    },
-                )
-                .await
-                {
-                    return Some(json_error_response(&e));
+        (Method::POST, "/v1/idp/clients") => {
+            Some(match serde_json::from_slice::<ClientRequest>(body) {
+                Ok(request) => {
+                    let input = request.client;
+                    let tenant = Some(input.tenant.as_str());
+                    if let Err(e) = require_operator_or_tenant_iam(
+                        svc,
+                        IdpAuthzReq {
+                            method,
+                            path,
+                            query,
+                            headers,
+                            body,
+                            remote,
+                            tenant,
+                            action: iam_act::CREATE_OAUTH_CLIENT,
+                        },
+                    )
+                    .await
+                    {
+                        return Some(json_error_response(&e));
+                    }
+                    match handle_upsert_client(svc, input, request.client_secret, remote).await {
+                        Ok(c) => json_resp(StatusCode::OK, &c),
+                        Err(e) => json_error_response(&e),
+                    }
                 }
-                match handle_upsert_client(svc, client_val, secret, remote).await {
-                    Ok(c) => json_resp(StatusCode::OK, &c),
-                    Err(e) => json_error_response(&e),
-                }
-            }
-            Err(e) => json_error_response(&e),
-        }),
+                Err(_) => json_error_response(&Error::InvalidArgument(
+                    "invalid OAuth client request".into(),
+                )),
+            })
+        }
         (Method::GET, "/v1/idp/settings/email") => {
             let tenant = query_param(query, "tenant").unwrap_or_else(|| "default".to_owned());
             if let Err(e) = require_operator_or_tenant_iam(
@@ -482,34 +486,19 @@ fn default_true() -> bool {
     true
 }
 
-fn split_client(mut body: Value) -> (Value, Option<String>) {
-    let Some(fields) = body.as_object_mut() else {
-        return (body, None);
-    };
-    // Only the outer secret is used, even when the client is wrapped.
-    let secret = match fields.remove("client_secret") {
-        Some(Value::String(raw)) => Some(raw),
-        _ => None,
-    };
-    let mut client = fields.remove("client").unwrap_or(body);
-    if let Some(fields) = client.as_object_mut() {
-        fields.remove("client_secret");
-    }
-    (client, secret)
+struct ClientRequest {
+    client: CreateOAuthClientInput,
+    client_secret: Option<String>,
 }
 
-fn decode_client(client: Value) -> Result<CreateOAuthClientInput> {
-    serde_json::from_value(client)
-        .map_err(|_| Error::InvalidArgument("invalid OAuthClientRecord".into()))
-}
+mod client_request;
 
 async fn handle_upsert_client(
     svc: &IdVaultService,
-    client_val: Value,
+    input: CreateOAuthClientInput,
     secret: Option<String>,
     remote: FrontDoorTransport,
 ) -> Result<Value> {
-    let input = decode_client(client_val)?;
     let client = OAuthClientRecord {
         tenant: input.tenant,
         client_id: input.client_id,
@@ -523,19 +512,22 @@ async fn handle_upsert_client(
         enabled: input.enabled,
         created_at_ms: input.created_at_ms,
     };
-    let secret_hash = match secret {
-        Some(raw) => {
-            let key = format!("client-secret:{}:{}", client.tenant, client.client_id);
-            Some(
-                svc.password_guard
-                    .hash_password(&key, remote.source_ip, raw)
-                    .await?,
-            )
-        }
+    let rotation = secret.map(|raw| {
+        (
+            raw,
+            format!("client-secret:{}:{}", client.tenant, client.client_id),
+        )
+    });
+    let write = svc.dir.prepare_client_write(client)?;
+    let secret_hash = match rotation {
+        Some((raw, key)) => Some(
+            svc.password_guard
+                .hash_password(&key, remote.source_ip, raw)
+                .await?,
+        ),
         None => None,
     };
-    let mut out = svc.dir.upsert_client_with_hash(client, secret_hash)?;
-    out.client_secret_hash = None;
+    let out = svc.dir.commit_client_write(write, secret_hash)?;
     serde_json::to_value(out).map_err(Error::backend)
 }
 
