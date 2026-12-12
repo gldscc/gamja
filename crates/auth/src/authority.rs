@@ -1,5 +1,9 @@
 //! Runtime identity [`Authority`], sharded login rate-limiter, quarantine checks, and crypto helpers.
 
+mod readonly;
+
+pub use readonly::ReadonlyAuthorityOpen;
+
 use crate::{
     Config, ExternalAuthState, authz, cache, oidc, records, scim, sts,
     table_store::{AuthTable, AuthTableKind},
@@ -96,28 +100,6 @@ impl Authority {
         })
         .await?;
         Ok(auth)
-    }
-
-    /// Stateless-gateway verifier boot: never writes `_gamja.auth.sessions` (no master/counter
-    /// creation, no bootstrap admin or workload-issuer seeding) and fails closed until the
-    /// credential authority has initialized the auth state.
-    pub async fn open_readonly(
-        tables: PlatformTableClient,
-        mut config: Config,
-    ) -> Result<Arc<Self>> {
-        config.validate()?;
-        if config.providers.bootstrap_admin_password.is_some()
-            || !config.providers.seed_workload_oidc_issuers.is_empty()
-        {
-            return Err(Error::InvalidArgument(
-                "read-only gateway authority cannot seed auth state".into(),
-            ));
-        }
-        let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
-        let (master, policy_gen, effective_limits) =
-            records::load_readonly(records.clone(), config.limits).await?;
-        config.limits = effective_limits;
-        Self::assemble(tables, config, records, master, policy_gen).await
     }
 
     async fn assemble(

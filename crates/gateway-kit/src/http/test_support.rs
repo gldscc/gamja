@@ -6,6 +6,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::missing_panics_doc)]
 
+pub mod readiness;
+
 use super::ClusterTlsSlot;
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};

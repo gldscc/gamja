@@ -89,3 +89,6 @@ impl AsyncGateway for SqsGatewayNode {
         self.shutdown()
     }
 }
+
+#[cfg(test)]
+mod readiness_tests;

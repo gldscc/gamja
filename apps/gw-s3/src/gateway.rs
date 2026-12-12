@@ -13,12 +13,15 @@ use crate::{
 use contracts::{ObjectService, security_shield::QuarantinedPrincipal, table::PlatformTableClient};
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_mtls_async, bounded_memory_reserve, capture_error,
-    drain_async_gateway, open_readonly_gateway_authority, remaining_drain, start_gateway_metrics,
+    drain_async_gateway, open_readonly_gateway_authority, remaining_drain,
 };
 use model::Result;
 use std::{
     net::SocketAddr,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -256,12 +259,13 @@ impl S3GatewayNode {
         let mut auth_cfg = config.access.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (authority, sync_tracker) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority(
             &pool,
+            config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
-        )
-        .await?;
+        )?;
+        let (authority, sync_tracker) = start_authority.await?;
         let mut s3_cfg = build_s3_config(
             &config,
             &pipeline,
@@ -312,9 +316,8 @@ impl S3GatewayNode {
         let task =
             spawn_s3_listener_task(gateway.clone(), listener, cluster_tls, stopping, exited_tx);
 
-        let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) =
-            start_gateway_metrics(config.base.metrics_bind, ready.clone(), pool)?;
+        let (ready, metrics, metrics_addr) = probes.into_handles(None);
+        ready.store(true, Ordering::Release);
 
         Ok(Self {
             s3_addr,
