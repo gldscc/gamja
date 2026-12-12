@@ -142,7 +142,7 @@ pub(super) struct RuleEvalContext<'a> {
     pub features: &'a ClusterFeatureVector,
     pub evidence: Option<&'a EvidenceBundle>,
     pub maintenance: &'a MaintenanceConflictGuard,
-    pub maintenance_active: bool,
+    pub maintenance_marker: Option<&'a crate::MaintenanceMarker>,
     pub backend: &'a dyn ClusterBackend,
     pub audit: &'a mut AuditLog,
     pub actor: &'a str,

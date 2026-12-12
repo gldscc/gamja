@@ -96,6 +96,14 @@ impl Tier2EvidenceDossier {
     /// preflight `EvidenceBundle`, `ClusterFeatureVector`, and `MaintenanceConflictGuard`,
     /// then seal it with a canonical BLAKE3 `evidence_hash`.
     pub async fn assemble(input: AssembleInput<'_>) -> Self {
+        let marker = input.maintenance.active_for_alert(input.alert);
+        Self::assemble_resolved(input, marker).await
+    }
+
+    pub(in crate::decision) async fn assemble_resolved(
+        input: AssembleInput<'_>,
+        marker: Option<&crate::MaintenanceMarker>,
+    ) -> Self {
         let collected =
             collect_evidence(input.alert, input.action, input.evidence, input.backend).await;
         let (scrubbed_details, _) = scrub_json_value(&input.alert.details);
@@ -115,11 +123,8 @@ impl Tier2EvidenceDossier {
             &scrubbed_details,
         );
         let recent_events = build_recent_events(input.alert, collected.logs_json.as_ref());
-        let maintenance = build_maintenance_status(
-            input.alert,
-            input.maintenance,
-            collected.health_json.as_ref(),
-        );
+        let maintenance =
+            build_maintenance_status(marker, input.maintenance, collected.health_json.as_ref());
 
         let mut dossier = Self {
             cluster_summary,

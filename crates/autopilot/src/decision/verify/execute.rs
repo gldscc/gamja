@@ -22,22 +22,25 @@ pub(in crate::decision) async fn issue_tier2_card(
     t2: &Tier2Action,
 ) -> IssueTier2CardOutcome {
     let t2_args = t2.to_args_json();
-    match PolicyGate::evaluate(t2.name(), &t2_args, ctx.maintenance_active) {
+    match PolicyGate::evaluate(t2.name(), &t2_args, ctx.maintenance_marker.is_some()) {
         PolicyDecision::RequiresHumanApproval {
             action: gated,
             blast_radius,
             rollback_hint: policy_rb,
         } => {
-            let dossier = Tier2EvidenceDossier::assemble(AssembleInput {
-                alert: ctx.alert,
-                action: &gated,
-                blast_radius: &blast_radius,
-                rollback_plan: &policy_rb,
-                features: ctx.features,
-                evidence: ctx.evidence,
-                maintenance: ctx.maintenance,
-                backend: ctx.backend,
-            })
+            let dossier = Tier2EvidenceDossier::assemble_resolved(
+                AssembleInput {
+                    alert: ctx.alert,
+                    action: &gated,
+                    blast_radius: &blast_radius,
+                    rollback_plan: &policy_rb,
+                    features: ctx.features,
+                    evidence: ctx.evidence,
+                    maintenance: ctx.maintenance,
+                    backend: ctx.backend,
+                },
+                ctx.maintenance_marker,
+            )
             .await;
             let card_id = format!("card-{:06}", *ctx.next_card_seq);
             *ctx.next_card_seq += 1;
@@ -146,7 +149,7 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
         }
         rec_parts.push(t1.format_summary());
         let args = t1.to_args_json();
-        match PolicyGate::evaluate(t1.name(), &args, ctx.maintenance_active) {
+        match PolicyGate::evaluate(t1.name(), &args, ctx.maintenance_marker.is_some()) {
             PolicyDecision::ExecuteTier1(gated) => {
                 match gated.dispatch_backend(ctx.backend, &exec_ctx).await {
                     Ok(val) => {
