@@ -51,6 +51,15 @@ pub(super) fn row_pk_bounds(
     Ok((start, end))
 }
 
+pub(super) fn validate_split_range(start: &[u8], end: Option<&[u8]>) -> Result<()> {
+    if end.is_some_and(|end| start >= end) {
+        return Err(Error::InvalidArgument(
+            "split range start_pk must be strictly less than end_pk".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Returns the disjoint ordered KV subranges `[start_inclusive, end_exclusive)` of `table_id`'s
 /// row keyspace that fall strictly outside `[keep_start_pk, keep_end_pk)`.
 pub(super) fn split_purge_ranges(
@@ -58,11 +67,7 @@ pub(super) fn split_purge_ranges(
     keep_start_pk: &[u8],
     keep_end_pk: Option<&[u8]>,
 ) -> Result<Vec<RowKeyRange>> {
-    if let Some(end) = keep_end_pk
-        && keep_start_pk >= end
-    {
-        return Ok(vec![row_pk_bounds(table_id, &[], None)?]);
-    }
+    validate_split_range(keep_start_pk, keep_end_pk)?;
     let mut ranges = Vec::with_capacity(2);
     if !keep_start_pk.is_empty() {
         ranges.push(row_pk_bounds(table_id, &[], Some(keep_start_pk))?);

@@ -8,6 +8,7 @@ use crate::{
         hybrid::{
             cache::resolve_doc_id_from_snap,
             codec::{SparseDocRecord, extract_payload_attrs},
+            proj::extract_sparse_terms,
         },
     },
     keys,
@@ -21,8 +22,8 @@ use contracts::{
     branch::BranchId,
     slab::SlabPort,
     table::{
-        AttributeValue, Item, MultiVectorIndexSpec, PayloadValue, SparseIndexSpec,
-        SparseTokenizerMode, TableId, TableKey, TableSchema, VectorIndexSpec,
+        AttributeValue, Item, MultiVectorIndexSpec, PayloadValue, SparseIndexSpec, TableId,
+        TableKey, TableSchema, VectorIndexSpec,
     },
 };
 use model::{ClockCache, Error, Result};
@@ -34,7 +35,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use vector::sparse::coalesce_sparse_terms;
 use volume::{Snapshot, Store};
 
 const MAX_CACHED_BRANCH_DELTAS: usize = 16;
@@ -69,7 +69,6 @@ pub(crate) struct DeltaCollectReq<'a> {
 
 type RowPayloadAttrs = Vec<(String, PayloadValue)>;
 type CachedPayloadAttrs = Arc<Vec<RowPayloadAttrs>>;
-pub(super) type ExtractedSparseDoc = (u32, Vec<(u32, f32)>);
 
 /// RAII guard marking an in-flight main-trunk COW pre-image commit so incremental drift refresh
 /// never advances its safe watermark past a concurrently staging write.
@@ -211,10 +210,25 @@ pub(crate) struct SparseBranchDelta {
     pub(crate) postings: HashMap<u32, Vec<(u32, f32)>>,
 }
 
-/// Pre-extracted multi-vector token sets across [`BranchDelta::live_rows`].
+/// Indices of rows with token matrices owned by [`BranchDelta::live_rows`].
 pub(crate) struct MultiVecDeltaView {
-    pub(super) attribute: String,
-    pub(crate) rows: Vec<(usize, Vec<Vec<f32>>)>,
+    attribute: String,
+    pub(super) live_indices: Vec<usize>,
+}
+
+impl MultiVecDeltaView {
+    pub(super) fn tokens<'a>(&self, item: &'a Item) -> Option<&'a [Vec<f32>]> {
+        match item.get(&self.attribute) {
+            Some(AttributeValue::MultiVector(tokens)) => Some(tokens),
+            _ => None,
+        }
+    }
+
+    pub(super) fn index_row(&mut self, idx: usize, item: &Item) {
+        if self.tokens(item).is_some() {
+            self.live_indices.push(idx);
+        }
+    }
 }
 
 /// Snapshot-consistent Set 2 (overlay) + Set 3 (main drift) materialized within [`BranchSearchBudget`].
@@ -437,7 +451,7 @@ impl BranchDelta {
         let mut live_doc_lens = vec![0u32; self.live_rows.len()];
         let mut postings: HashMap<u32, Vec<(u32, f32)>> = HashMap::new();
         for (idx, row) in self.live_rows.iter().enumerate() {
-            let Some((dl, terms)) = extract_item_sparse(spec, &row.item)? else {
+            let Some((dl, terms)) = extract_sparse_terms(spec, Some(&row.item))? else {
                 continue;
             };
             doc_count_delta += 1;
@@ -465,16 +479,14 @@ impl BranchDelta {
         if let Some(existing) = self.multivec_views.read().get(&spec.name) {
             return Arc::clone(existing);
         }
-        let mut rows = Vec::with_capacity(self.live_rows.len());
-        for (idx, row) in self.live_rows.iter().enumerate() {
-            if let Some(AttributeValue::MultiVector(doc_tokens)) = row.item.get(&spec.attribute) {
-                rows.push((idx, doc_tokens.clone()));
-            }
-        }
-        let built = Arc::new(MultiVecDeltaView {
+        let mut view = MultiVecDeltaView {
             attribute: spec.attribute.clone(),
-            rows,
-        });
+            live_indices: Vec::with_capacity(self.live_rows.len()),
+        };
+        for (idx, row) in self.live_rows.iter().enumerate() {
+            view.index_row(idx, &row.item);
+        }
+        let built = Arc::new(view);
         let mut guard = self.multivec_views.write();
         Arc::clone(guard.entry(spec.name.clone()).or_insert(built))
     }
@@ -524,31 +536,4 @@ fn read_chain_overlay_gens(snap: &Snapshot, view: &View) -> Result<Vec<u64>> {
         }
     }
     Ok(gens)
-}
-
-pub(super) fn extract_item_sparse(
-    spec: &SparseIndexSpec,
-    item: &Item,
-) -> Result<Option<ExtractedSparseDoc>> {
-    let Some(val) = item.get(&spec.attribute) else {
-        return Ok(None);
-    };
-    match (spec.tokenizer, val) {
-        (SparseTokenizerMode::UnicodeWordCjk2Gram, AttributeValue::S(text)) => {
-            let (tf_pairs, total_tokens) = vector::tokenize_for_bm25(text);
-            let terms = tf_pairs
-                .into_iter()
-                .map(|(tid, tf)| (tid, tf as f32))
-                .collect();
-            Ok(Some((total_tokens.max(1), terms)))
-        }
-        (SparseTokenizerMode::PreTokenizedSparse, AttributeValue::SparseVector(sv)) => {
-            let terms = coalesce_sparse_terms(sv.iter().copied())?;
-            let term_len = model::binary::checked_u32_len(terms.len(), "sparse terms")?.max(1);
-            Ok(Some((term_len, terms)))
-        }
-        _ => Err(Error::InvalidArgument(
-            "sparse attribute type does not match SparseIndexSpec tokenizer mode".into(),
-        )),
-    }
 }

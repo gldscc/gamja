@@ -13,6 +13,7 @@ use crate::{
         split_codec::{
             MAX_SPLIT_SNAPSHOT_BYTES, SplitSnapshotRow, append_split_snapshot_raw_row,
             append_split_snapshot_row, begin_split_snapshot, decode_split_snapshot, row_pk_bounds,
+            validate_split_range,
         },
         split_reconcile::{
             ScopedSlabPin, SplitReconcileWindow, apply_split_seal_transition,
@@ -399,18 +400,18 @@ impl TableEngine {
         let snap_fence = snap
             .get_with(&split_key, SplitFenceState::decode)?
             .unwrap_or_default();
-        if !check_split_purge_fence(&snap_fence, req)? {
+        let Some(keep) = check_split_purge_fence(&snap_fence, req)? else {
             return Ok(SplitPurgePage {
                 purged: 0,
                 next_cursor: None,
                 complete: true,
             });
-        }
+        };
         let batch = collect_split_purge_batch(
             &snap,
             table_id,
-            &req.keep_start_pk,
-            req.keep_end_pk.as_deref(),
+            keep.start,
+            keep.end,
             req.after_row_key.as_deref(),
             max_batch_rows,
         )?;
@@ -429,7 +430,7 @@ impl TableEngine {
         let now_ms = (self.now_ms)();
         let (purged_in_tx, processed) = self.execute_write_tx(table_id, &ctx, |tx| {
             let fence = load_split_state_tx(tx, table_id)?;
-            if !check_split_purge_fence(&fence, req)? {
+            if check_split_purge_fence(&fence, req)?.is_none() {
                 return Ok((0u64, batch.keys.len()));
             }
             let schema = self.get_table_schema_for_write(tx, table_id)?;
@@ -516,13 +517,7 @@ impl TableEngine {
     /// Advances the partition split epoch for `table_id`, optionally verifying the persisted
     /// `owner_token`, and restricts active writes to `[start_pk, end_pk)`.
     pub fn seal_split_range(&self, req: &SplitSealReq) -> Result<u64> {
-        if let Some(end) = req.end_pk.as_deref()
-            && req.start_pk.as_slice() >= end
-        {
-            return Err(Error::InvalidArgument(
-                "split range start_pk must be strictly less than end_pk".into(),
-            ));
-        }
+        validate_split_range(&req.start_pk, req.end_pk.as_deref())?;
         let ctx = WriteContext {
             table_id: req.table_id,
             kind: WriteOpKind::SplitSeal,

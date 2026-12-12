@@ -7,6 +7,8 @@ mod exec;
 pub(crate) use exec::PendingSlabRelease;
 
 #[cfg(test)]
+mod multivec_tests;
+#[cfg(test)]
 mod tests;
 
 use self::codec::{
@@ -15,7 +17,10 @@ use self::codec::{
 };
 #[cfg(test)]
 use crate::engine::TableEngine;
-use crate::engine::hybrid::delta::{MultiVecDelta, PayloadDelta};
+use crate::engine::hybrid::{
+    cache::MultiVectorIndexCache,
+    delta::{MultiVecDelta, PayloadDelta},
+};
 use contracts::{
     slab::{ExtentPtr, SlabPort, StagedExtents},
     table::{TABLE_KEY_PREFIX, TableConflict, TableId},
@@ -72,6 +77,7 @@ pub struct TableWriteTx {
     hybrid_extent_removed: u64,
     touched_vec_deltas: Vec<(TableId, u32)>,
     payload_deltas: Vec<PayloadDelta>,
+    multivec_cache: Option<MultiVectorIndexCache>,
     multivec_deltas: Vec<MultiVecDelta>,
     pub(super) staged_extents: StagedExtents,
     pending_slab_releases: Vec<ExtentPtr>,
@@ -92,6 +98,7 @@ impl TableWriteTx {
             hybrid_extent_removed: 0,
             touched_vec_deltas: Vec::new(),
             payload_deltas: Vec::new(),
+            multivec_cache: None,
             multivec_deltas: Vec::new(),
             staged_extents,
             pending_slab_releases: Vec::new(),
@@ -172,6 +179,22 @@ impl TableWriteTx {
 
     pub(crate) fn stage_payload_delta(&mut self, delta: PayloadDelta) {
         self.payload_deltas.push(delta);
+    }
+
+    pub(crate) fn can_stage_multivec(&self, table_id: TableId, mv_id: u32, prev_ver: u64) -> bool {
+        let Some(cache) = &self.multivec_cache else {
+            return false;
+        };
+        let indexes = cache.load();
+        let Some(cached) = indexes.get(&(table_id, mv_id)) else {
+            return false;
+        };
+        // A combined write advances the staged version before the resident one.
+        // Savepoint rollback truncates this same delta chain.
+        cached.read_at(prev_ver).is_some()
+            || self.multivec_deltas.iter().rev().any(|delta| {
+                delta.table_id == table_id && delta.mv_id == mv_id && delta.new_ver == prev_ver
+            })
     }
 
     pub(crate) fn stage_multivec_delta(&mut self, delta: MultiVecDelta) {

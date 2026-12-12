@@ -204,7 +204,7 @@ pub(super) fn hydrate_main_row_optional(
 pub(super) struct TopKEntry<const HIGHER_IS_BETTER: bool> {
     pub score: f32,
     pub key: TableKey,
-    pub item: Option<Item>,
+    pub live_idx: Option<usize>,
 }
 
 impl<const HIGHER_IS_BETTER: bool> TopKEntry<HIGHER_IS_BETTER> {
@@ -243,7 +243,7 @@ pub(super) fn push_top_k<const HIGHER_IS_BETTER: bool>(
     top_k: usize,
     score: f32,
     key: TableKey,
-    make_item: impl FnOnce() -> Option<Item>,
+    live_idx: impl FnOnce() -> Option<usize>,
 ) {
     if top_k == 0 {
         return;
@@ -252,7 +252,7 @@ pub(super) fn push_top_k<const HIGHER_IS_BETTER: bool>(
         heap.push(TopKEntry {
             score,
             key,
-            item: make_item(),
+            live_idx: live_idx(),
         });
         return;
     }
@@ -271,7 +271,7 @@ pub(super) fn push_top_k<const HIGHER_IS_BETTER: bool>(
         heap.push(TopKEntry {
             score,
             key,
-            item: make_item(),
+            live_idx: live_idx(),
         });
     }
 }

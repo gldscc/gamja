@@ -4,7 +4,7 @@
 
 use model::cdc::{FastCdcParams, GearTable};
 use std::borrow::Cow;
-use std::{collections::HashSet, sync::OnceLock};
+use std::{collections::HashMap, sync::OnceLock};
 
 fn gear_table() -> &'static GearTable {
     static TABLE: OnceLock<GearTable> = OnceLock::new();
@@ -256,13 +256,24 @@ pub fn diff_source_chunks(
         };
     }
 
-    let old_set: HashSet<&str> = old_hashes.iter().map(String::as_str).collect();
+    // Track remaining per-hash multiplicity so extra repeated occurrences are not
+    // misclassified as unchanged when only fewer copies existed previously.
+    let mut remaining_old: HashMap<&str, usize> = HashMap::with_capacity(old_hashes.len());
+    for hash in old_hashes {
+        *remaining_old.entry(hash.as_str()).or_insert(0) += 1;
+    }
     let mut unchanged_flags = Vec::with_capacity(new_chunks.len());
     let mut unchanged_count = 0usize;
     let mut changed_count = 0usize;
 
     for chunk in new_chunks {
-        let same = old_set.contains(chunk.blake3_hex.as_str());
+        let same = match remaining_old.get_mut(chunk.blake3_hex.as_str()) {
+            Some(count) if *count > 0 => {
+                *count -= 1;
+                true
+            }
+            _ => false,
+        };
         unchanged_flags.push(same);
         if same {
             unchanged_count += 1;
@@ -402,5 +413,66 @@ mod tests {
             assert!(chunk.as_text().is_some());
             assert!(std::str::from_utf8(&chunk.bytes).is_ok());
         }
+    }
+
+    #[test]
+    fn diff_source_chunks_tracks_per_occurrence_multiplicity() {
+        let a = b"boilerplate section alpha".to_vec();
+        let b = b"inserted paragraph beta".to_vec();
+        let h_a = blake3_hex(&a);
+
+        // Single occurrence -> duplicated occurrence: second copy must be marked changed.
+        let dup_raw = [a.clone(), a.clone()];
+        let dup_chunks = from_exact_source_chunks(&dup_raw);
+        let dup_diff = diff_source_chunks(std::slice::from_ref(&h_a), &dup_chunks);
+        assert!(!dup_diff.exact_match);
+        assert_eq!(dup_diff.unchanged_flags, vec![true, false]);
+        assert_eq!(dup_diff.unchanged_count, 1);
+        assert_eq!(dup_diff.changed_count, 1);
+
+        // Two prior identical occurrences -> insert distinct section between them.
+        let inserted_raw = [a.clone(), b.clone(), a.clone()];
+        let inserted_chunks = from_exact_source_chunks(&inserted_raw);
+        let inserted_diff = diff_source_chunks(&[h_a.clone(), h_a.clone()], &inserted_chunks);
+        assert!(!inserted_diff.exact_match);
+        assert_eq!(inserted_diff.unchanged_flags, vec![true, false, true]);
+        assert_eq!(inserted_diff.unchanged_count, 2);
+        assert_eq!(inserted_diff.changed_count, 1);
+
+        // Two prior identical occurrences -> insert distinct section AND add a third copy.
+        let grown_raw = [a.clone(), b, a.clone(), a.clone()];
+        let grown_chunks = from_exact_source_chunks(&grown_raw);
+        let grown_diff = diff_source_chunks(&[h_a.clone(), h_a.clone()], &grown_chunks);
+        assert!(!grown_diff.exact_match);
+        assert_eq!(grown_diff.unchanged_flags, vec![true, false, true, false]);
+        assert_eq!(grown_diff.unchanged_count, 2);
+        assert_eq!(grown_diff.changed_count, 2);
+
+        // Shrinking from two copies to one copy marks the remaining copy unchanged.
+        let shrunk_chunks = from_exact_source_chunks(std::slice::from_ref(&a));
+        let shrunk_diff = diff_source_chunks(&[h_a.clone(), h_a.clone()], &shrunk_chunks);
+        assert!(!shrunk_diff.exact_match);
+        assert_eq!(shrunk_diff.unchanged_flags, vec![true]);
+        assert_eq!(shrunk_diff.unchanged_count, 1);
+        assert_eq!(shrunk_diff.changed_count, 0);
+
+        // Exact match with repeated hashes and empty boundary cases.
+        let exact_diff = diff_source_chunks(&[h_a.clone(), h_a.clone()], &dup_chunks);
+        assert!(exact_diff.exact_match);
+        assert_eq!(exact_diff.unchanged_flags, vec![true, true]);
+        assert_eq!(exact_diff.unchanged_count, 2);
+        assert_eq!(exact_diff.changed_count, 0);
+
+        let empty_exact = diff_source_chunks(&[], &[]);
+        assert!(empty_exact.exact_match);
+        assert!(empty_exact.unchanged_flags.is_empty());
+        assert_eq!(empty_exact.unchanged_count, 0);
+        assert_eq!(empty_exact.changed_count, 0);
+
+        let cleared = diff_source_chunks(&[h_a], &[]);
+        assert!(!cleared.exact_match);
+        assert!(cleared.unchanged_flags.is_empty());
+        assert_eq!(cleared.unchanged_count, 0);
+        assert_eq!(cleared.changed_count, 0);
     }
 }
