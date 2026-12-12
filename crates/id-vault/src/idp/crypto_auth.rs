@@ -183,6 +183,50 @@ pub fn generate_totp_secret() -> Result<Zeroizing<[u8; 20]>> {
     Ok(out)
 }
 
+/// Keep the signed bytes inseparable from the fields used for challenge lookup and verification.
+pub struct ClientData {
+    raw: Vec<u8>,
+    challenge: String,
+    origin: Option<String>,
+    is_assertion: bool,
+}
+
+impl ClientData {
+    pub fn parse(encoded: &str) -> Result<Self> {
+        let encoded = encoded.trim();
+        let engine = if encoded.contains(['+', '/', '=']) {
+            STANDARD
+        } else {
+            URL_SAFE_NO_PAD
+        };
+        let raw = engine
+            .decode(encoded)
+            .map_err(|_| Error::InvalidArgument("invalid clientDataJSON base64".into()))?;
+        let mut json: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|_| Error::InvalidArgument("invalid clientDataJSON".into()))?;
+        let mut take_string = |key: &str| match json.get_mut(key)?.take() {
+            serde_json::Value::String(value) => Some(value),
+            _ => None,
+        };
+        let challenge = take_string("challenge")
+            .filter(|s| !s.is_empty())
+            .ok_or(Error::Unauthorized)?;
+        // Type and origin are checked after consuming the single-use challenge.
+        let origin = take_string("origin");
+        let is_assertion = take_string("type").as_deref() == Some("webauthn.get");
+        Ok(Self {
+            raw,
+            challenge,
+            origin,
+            is_assertion,
+        })
+    }
+
+    pub fn challenge(&self) -> &str {
+        &self.challenge
+    }
+}
+
 /// Parameters for [`verify_passkey_assertion`].
 pub struct PasskeyAssertion<'a> {
     pub alg: &'a str,
@@ -190,7 +234,7 @@ pub struct PasskeyAssertion<'a> {
     pub rp_id: &'a str,
     pub expected_origin: &'a str,
     pub expected_challenge: &'a str,
-    pub client_data_json_b64: &'a str,
+    pub client_data: &'a ClientData,
     pub authenticator_data_b64: &'a str,
     pub signature_b64: &'a str,
     pub prev_sign_count: u32,
@@ -198,26 +242,16 @@ pub struct PasskeyAssertion<'a> {
 
 /// Verify a WebAuthn / Passkey assertion (`authenticatorData || SHA256(clientDataJSON)`).
 pub fn verify_passkey_assertion(input: &PasskeyAssertion<'_>) -> Result<u32> {
-    let client_data_raw = URL_SAFE_NO_PAD
-        .decode(input.client_data_json_b64.trim())
-        .or_else(|_| STANDARD.decode(input.client_data_json_b64.trim()))
-        .map_err(|_| Error::InvalidArgument("invalid clientDataJSON base64".into()))?;
-    let client_json: serde_json::Value = serde_json::from_slice(&client_data_raw)
-        .map_err(|_| Error::InvalidArgument("invalid clientDataJSON".into()))?;
-    if client_json.get("type").and_then(|v| v.as_str()) != Some("webauthn.get") {
+    let client = input.client_data;
+    if !client.is_assertion
+        || !ct_eq(
+            client.challenge().as_bytes(),
+            input.expected_challenge.as_bytes(),
+        )
+    {
         return Err(Error::Unauthorized);
     }
-    let challenge = client_json
-        .get("challenge")
-        .and_then(|v| v.as_str())
-        .ok_or(Error::Unauthorized)?;
-    if !ct_eq(challenge.as_bytes(), input.expected_challenge.as_bytes()) {
-        return Err(Error::Unauthorized);
-    }
-    let origin = client_json
-        .get("origin")
-        .and_then(|v| v.as_str())
-        .ok_or(Error::Unauthorized)?;
+    let origin = client.origin.as_deref().ok_or(Error::Unauthorized)?;
     if !ct_eq(origin.as_bytes(), input.expected_origin.as_bytes()) {
         return Err(Error::Unauthorized);
     }
@@ -241,7 +275,7 @@ pub fn verify_passkey_assertion(input: &PasskeyAssertion<'_>) -> Result<u32> {
     if (sign_count > 0 || input.prev_sign_count > 0) && sign_count <= input.prev_sign_count {
         return Err(Error::Unauthorized);
     }
-    let client_hash = Sha256::digest(&client_data_raw);
+    let client_hash = Sha256::digest(&client.raw);
     let mut signed_msg = Vec::with_capacity(auth_data.len() + 32);
     signed_msg.extend_from_slice(&auth_data);
     signed_msg.extend_from_slice(client_hash.as_slice());
@@ -272,6 +306,80 @@ pub fn verify_passkey_assertion(input: &PasskeyAssertion<'_>) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_data_rejects_malformed_input_and_invalid_challenges() {
+        for encoded in ["%%%", "a", "AA-_+/=="] {
+            assert!(
+                matches!(ClientData::parse(encoded), Err(Error::InvalidArgument(msg)) if msg == "invalid clientDataJSON base64")
+            );
+        }
+        assert!(
+            matches!(ClientData::parse("ew"), Err(Error::InvalidArgument(msg)) if msg == "invalid clientDataJSON")
+        );
+        for json in ["{}", r#"{"challenge":""}"#, r#"{"challenge":42}"#, "null"] {
+            assert!(matches!(
+                ClientData::parse(&STANDARD.encode(json)),
+                Err(Error::Unauthorized)
+            ));
+        }
+    }
+
+    #[test]
+    fn passkey_verifies_exact_client_bytes_in_both_alphabets() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let public = STANDARD.encode(key.public_key().as_ref());
+        let raw = r#"{ "type":"webauthn.get", "origin":"https://example.org", "challenge":"abc", "extra":"~~~???" }"#;
+        let mut auth = Sha256::digest(b"example.org").to_vec();
+        auth.extend_from_slice(&[1, 0, 0, 0, 2]);
+        let authenticator = URL_SAFE_NO_PAD.encode(&auth);
+        auth.extend_from_slice(&Sha256::digest(raw.as_bytes()));
+        let signature = STANDARD.encode(key.sign(&auth).as_ref());
+        let url = URL_SAFE_NO_PAD.encode(raw);
+        let standard = STANDARD.encode(raw);
+        assert!(url.contains(['-', '_']) && standard.contains(['+', '/']));
+        for encoded in [url, standard] {
+            let client = ClientData::parse(&format!(" {encoded} ")).unwrap();
+            assert_eq!(client.challenge(), "abc");
+            let assertion = PasskeyAssertion {
+                alg: "EdDSA",
+                pubkey_b64: &public,
+                rp_id: "example.org",
+                expected_origin: "https://example.org",
+                expected_challenge: "abc",
+                client_data: &client,
+                authenticator_data_b64: &authenticator,
+                signature_b64: &signature,
+                prev_sign_count: 1,
+            };
+            assert_eq!(verify_passkey_assertion(&assertion).unwrap(), 2);
+            let changed = ClientData::parse(&STANDARD.encode(format!("{raw} "))).unwrap();
+            for invalid in [
+                PasskeyAssertion {
+                    client_data: &changed,
+                    ..assertion
+                },
+                PasskeyAssertion {
+                    expected_challenge: "xyz",
+                    ..assertion
+                },
+                PasskeyAssertion {
+                    expected_origin: "https://other.org",
+                    ..assertion
+                },
+                PasskeyAssertion {
+                    prev_sign_count: 2,
+                    ..assertion
+                },
+            ] {
+                assert!(matches!(
+                    verify_passkey_assertion(&invalid),
+                    Err(Error::Unauthorized)
+                ));
+            }
+        }
+    }
 
     #[test]
     fn argon2id_and_totp_roundtrip() {
