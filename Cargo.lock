@@ -334,6 +334,7 @@ dependencies = [
  "blake3",
  "contracts",
  "model",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "tokio",

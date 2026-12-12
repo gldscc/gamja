@@ -18,7 +18,7 @@ use parking_lot::RwLock;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const ENVELOPE_CODEC_VERSION: u16 = 1;
 const KMS_CODEC_VERSION: u16 = 1;
@@ -155,29 +155,44 @@ pub fn csprng_bytes<const N: usize>() -> Result<Zeroizing<[u8; N]>> {
     Ok(out)
 }
 
+/// Both wire formats seal in one allocation. Keep the staging bytes under
+/// a wipe guard until authentication succeeds and only ciphertext remains.
+pub(crate) fn seal_payload(
+    key: &[u8; 32],
+    aad: &[u8],
+    plaintext: &[u8],
+    key_error: &'static str,
+    seal_error: &'static str,
+) -> Result<([u8; 12], Vec<u8>)> {
+    let unbound =
+        UnboundKey::new(&AES_256_GCM, key).map_err(|_| Error::backend_message(key_error))?;
+    let aead = LessSafeKey::new(unbound);
+    let nonce_bytes = csprng_bytes::<12>()?;
+    let nonce = Nonce::assume_unique_for_key(*nonce_bytes);
+    let mut buf = Zeroizing::new(Vec::with_capacity(plaintext.len() + AES_256_GCM.tag_len()));
+    buf.extend_from_slice(plaintext);
+    let capacity = buf.capacity();
+    aead.seal_in_place_append_tag(nonce, Aad::from(aad), &mut *buf)
+        .map_err(|_| Error::backend_message(seal_error))?;
+    debug_assert_eq!(
+        buf.capacity(),
+        capacity,
+        "AEAD tag must fit the staging buffer"
+    );
+    Ok((*nonce_bytes, std::mem::take(&mut *buf)))
+}
+
 pub fn seal_aead(
     key: &[u8; 32],
     aad: &[u8],
     plaintext: &[u8],
     key_version: u32,
 ) -> Result<Vec<u8>> {
-    let unbound =
-        UnboundKey::new(&AES_256_GCM, key).map_err(|_| Error::backend_message("AEAD key"))?;
-    let aead = LessSafeKey::new(unbound);
-    let nonce_bytes = csprng_bytes::<12>()?;
-    let nonce = Nonce::assume_unique_for_key(*nonce_bytes);
-    let mut buf = plaintext.to_vec();
-    let res = aead
-        .seal_in_place_append_tag(nonce, Aad::from(aad), &mut buf)
-        .map_err(|_| Error::backend_message("AEAD seal failed"));
-    if let Err(err) = res {
-        buf.zeroize();
-        return Err(err);
-    }
+    let (nonce, ciphertext) = seal_payload(key, aad, plaintext, "AEAD key", "AEAD seal failed")?;
     encode_sealed_envelope(&SealedEnvelope {
         key_version,
-        nonce: *nonce_bytes,
-        ciphertext: buf,
+        nonce,
+        ciphertext,
     })
 }
 

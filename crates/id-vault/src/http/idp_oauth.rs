@@ -7,9 +7,8 @@ use super::{
 use crate::{
     IdVaultService,
     idp::{
-        crypto_auth::{PasskeyAssertion, verify_passkey_assertion, verify_totp_code},
+        crypto_auth::{ClientData, PasskeyAssertion, verify_passkey_assertion, verify_totp_code},
         oauth::IssueAuthCodeReq,
-        webauthn::extract_client_data_challenge,
     },
 };
 use auth::http::front_door::FrontDoorTransport;
@@ -102,12 +101,12 @@ pub(crate) fn handle_device_approve(
 
 pub(crate) async fn handle_oauth_authorize(
     svc: &IdVaultService,
-    v: &Value,
+    v: Value,
     remote: FrontDoorTransport,
 ) -> Result<String> {
     let client_ip = remote.source_ip;
     let tenant = v.get("tenant").and_then(Value::as_str).unwrap_or("default");
-    let user_id = req_str(v, "user_id")?;
+    let user_id = req_str(&v, "user_id")?;
     let user = svc
         .dir
         .get_user(tenant, user_id)?
@@ -129,11 +128,10 @@ pub(crate) async fn handle_oauth_authorize(
             .iter()
             .find(|p| p.credential_id_b64 == cred_id)
             .ok_or(Error::Unauthorized)?;
-        let client_data_json_b64 = req_str(passkey, "client_data_json_b64")?;
-        let claimed_challenge = extract_client_data_challenge(client_data_json_b64)?;
+        let client_data = ClientData::parse(req_str(passkey, "client_data_json_b64")?)?;
         let challenge_rec =
             svc.idp
-                .consume_webauthn_challenge(&claimed_challenge, tenant, user_id)?;
+                .consume_webauthn_challenge(client_data.challenge(), tenant, user_id)?;
         if stored.rp_id != challenge_rec.rp_id {
             return Err(Error::Unauthorized);
         }
@@ -143,7 +141,7 @@ pub(crate) async fn handle_oauth_authorize(
             rp_id: &challenge_rec.rp_id,
             expected_origin: &challenge_rec.origin,
             expected_challenge: &challenge_rec.challenge,
-            client_data_json_b64,
+            client_data: &client_data,
             authenticator_data_b64: req_str(passkey, "authenticator_data_b64")?,
             signature_b64: req_str(passkey, "signature_b64")?,
             prev_sign_count: stored.sign_count,
@@ -176,9 +174,12 @@ pub(crate) async fn handle_oauth_authorize(
         }
     }
 
-    let req: IssueAuthCodeReq = serde_json::from_value(v.clone())
-        .map_err(|_| Error::InvalidArgument("invalid authorize request".into()))?;
-    svc.idp.issue_auth_code(&req)
+    svc.idp.issue_auth_code(&decode_authorize(v)?)
+}
+
+pub(super) fn decode_authorize(v: Value) -> Result<IssueAuthCodeReq> {
+    serde_json::from_value(v)
+        .map_err(|_| Error::InvalidArgument("invalid authorize request".into()))
 }
 
 pub(crate) async fn handle_oauth_token(

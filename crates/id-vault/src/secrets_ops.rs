@@ -3,10 +3,11 @@
 use crate::{
     audit::AuditInput,
     authz_bridge::VerifiedCaller,
+    json_fields::req_str,
     secrets::{
         SK_META, SK_VER_PREFIX, SecretMeta, SecretRequestOpts, SecretVersionRecord, SecretsManager,
         group_version_stages, meta_to_json, normalize_branch, parse_string_list, parse_tags_array,
-        req_str, secret_pk,
+        secret_pk,
     },
     tables::decode_payload,
 };
@@ -19,6 +20,21 @@ use model::{Error, Result, time::now_ms};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
+
+impl SecretMeta {
+    pub(crate) fn assign_stage(&mut self, stage: &str, version_id: &str) {
+        let displaced = self
+            .version_stages
+            .insert(stage.to_owned(), version_id.to_owned());
+        if stage == "AWSCURRENT"
+            && let Some(previous) = displaced
+            && previous != version_id
+        {
+            self.version_stages
+                .insert("AWSPREVIOUS".to_owned(), previous);
+        }
+    }
+}
 
 impl SecretsManager {
     pub fn vault_kv_get(
@@ -57,15 +73,7 @@ impl SecretsManager {
         let data = body.get("data").unwrap_or(body);
         let secret_string = serde_json::to_string(data).map_err(Error::backend)?;
         let branch = normalize_branch(opts.branch.as_deref())?;
-        let exists = self
-            .load_meta(caller.principal.namespace(), &branch, path)?
-            .is_some();
-        let req = json!({ "Name": path, "SecretId": path, "SecretString": secret_string });
-        let out = if exists {
-            self.put_secret_value(&req, caller, &branch)?
-        } else {
-            self.create_secret(&req, caller, &branch)?
-        };
+        let out = self.write_vault_secret(path, secret_string, caller, &branch)?;
         Ok(json!({
             "data": {
                 "version": out.get("VersionId").cloned().unwrap_or(Value::Null),
@@ -201,15 +209,7 @@ impl SecretsManager {
             &meta.tags,
         )?;
         if let Some(move_to) = body.get("MoveToVersionId").and_then(Value::as_str) {
-            if let Some(old_cur) = meta.version_stages.get(stage).cloned()
-                && stage == "AWSCURRENT"
-                && old_cur != move_to
-            {
-                meta.version_stages
-                    .insert("AWSPREVIOUS".to_owned(), old_cur);
-            }
-            meta.version_stages
-                .insert(stage.to_owned(), move_to.to_owned());
+            meta.assign_stage(stage, move_to);
         } else if let Some(remove_from) = body.get("RemoveFromVersionId").and_then(Value::as_str)
             && meta.version_stages.get(stage).map(String::as_str) == Some(remove_from)
         {
@@ -343,6 +343,47 @@ fn version_summaries<'a>(
 mod stage_tests {
     use super::*;
     use crate::{secrets::stages_for_version, tables::encode_json_item};
+
+    #[test]
+    fn only_replacing_current_rotates_previous() {
+        let mut meta = SecretMeta {
+            tenant: "tenant".into(),
+            branch: "main".into(),
+            name: "secret".into(),
+            arn: "arn".into(),
+            description: None,
+            kms_key_id: None,
+            tags: BTreeMap::new(),
+            created_at_ms: 0,
+            last_changed_ms: 0,
+            deleted_at_ms: None,
+            scheduled_deletion_ms: None,
+            next_ver_num: 1,
+            version_stages: BTreeMap::new(),
+        };
+        meta.assign_stage("AWSCURRENT", "a");
+        meta.assign_stage("AWSCURRENT", "a");
+        assert_eq!(
+            meta.version_stages,
+            BTreeMap::from([("AWSCURRENT".into(), "a".into())])
+        );
+
+        meta.assign_stage("AWSCURRENT", "b");
+        meta.assign_stage("AWSCURRENT", "b");
+        meta.assign_stage("alias", "b");
+        meta.assign_stage("alias", "c");
+        assert_eq!(
+            meta.version_stages,
+            BTreeMap::from([
+                ("AWSCURRENT".into(), "b".into()),
+                ("AWSPREVIOUS".into(), "a".into()),
+                ("alias".into(), "c".into()),
+            ])
+        );
+
+        meta.assign_stage("AWSCURRENT", "c");
+        assert_eq!(meta.version_stages["AWSPREVIOUS"], "b");
+    }
 
     fn version(id: &str) -> Result<Item> {
         let record = SecretVersionRecord {

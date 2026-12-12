@@ -8,6 +8,7 @@ pub mod authz_bridge;
 pub mod crypto;
 pub mod http;
 pub mod idp;
+mod json_fields;
 pub mod kms;
 pub mod kms_crypto;
 mod kms_ops;

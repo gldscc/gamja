@@ -7,7 +7,8 @@ use super::{
 };
 use crate::{
     IdVaultService,
-    authz_bridge::{VerifiedCaller, account_for_ns},
+    authz_bridge::{IamBridge, VerifiedCaller, account_for_ns},
+    idp::{DirectoryService, OidcIdp},
     pki_ssh::{IssueCertRequest, SignSshRequest},
     secrets::SecretRequestOpts,
     sts::format_sts_error_xml,
@@ -16,11 +17,13 @@ use auth::http::front_door::FrontDoorTransport;
 use auth::{authz::pure_eval::mint_principal, sigv4::SigV4Request};
 use bytes::Bytes;
 use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, PrincipalKind};
+use contracts::headers::{AS_OF, BRANCH, amz};
+use gateway_kit::runtime::{spawn_blocking_mutation, spawn_blocking_read};
 use http::{HeaderMap, Method, Response, StatusCode, header};
 use http_body_util::Full;
 use model::{Error, Result, time::now_secs};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 pub async fn handle_aws_and_vault_route(
     svc: &IdVaultService,
@@ -31,19 +34,21 @@ pub async fn handle_aws_and_vault_route(
     body: &Bytes,
     remote: FrontDoorTransport,
 ) -> Response<Full<Bytes>> {
+    let ctx = HttpReqCtx {
+        method,
+        path,
+        query,
+        headers,
+        body,
+        remote,
+    };
+    // Even read-shaped domain operations commit an audit record. Await the
+    // mutation worker before returning any secret, signature or credential.
     // 1. AWS JSON 1.1 Targets (`X-Amz-Target: secretsmanager.*` | `TrentService.*`)
     if method == Method::POST
-        && let Some(target) = headers.get("x-amz-target").and_then(|v| v.to_str().ok())
+        && let Some(target) = headers.get(amz::TARGET).and_then(|v| v.to_str().ok())
     {
         if let Some(op) = target.strip_prefix("secretsmanager.") {
-            let ctx = HttpReqCtx {
-                method,
-                path,
-                query,
-                headers,
-                body,
-                remote,
-            };
             let caller = match verify_sigv4(svc, ctx, &["secretsmanager"]).await {
                 Ok(c) => c,
                 Err(e) => return amz_error_resp(&e),
@@ -53,20 +58,18 @@ pub async fn handle_aws_and_vault_route(
                 Err(e) => return amz_error_resp(&e),
             };
             let opts = extract_secret_opts(headers);
-            return match svc.secrets.handle_target(op, &json_body, &caller, &opts) {
+            let service = Arc::clone(&svc.secrets);
+            let op = op.to_owned();
+            return match spawn_blocking_mutation("id-vault secrets target", move || {
+                service.handle_target(&op, &json_body, &caller, &opts)
+            })
+            .await
+            {
                 Ok(v) => amz_json_resp(StatusCode::OK, &v),
                 Err(e) => amz_error_resp(&e),
             };
         }
         if let Some(op) = target.strip_prefix("TrentService.") {
-            let ctx = HttpReqCtx {
-                method,
-                path,
-                query,
-                headers,
-                body,
-                remote,
-            };
             let caller = match verify_sigv4(svc, ctx, &["kms"]).await {
                 Ok(c) => c,
                 Err(e) => return amz_error_resp(&e),
@@ -75,7 +78,13 @@ pub async fn handle_aws_and_vault_route(
                 Ok(v) => v,
                 Err(e) => return amz_error_resp(&e),
             };
-            return match svc.kms.handle_target(op, &json_body, &caller) {
+            let service = Arc::clone(&svc.kms);
+            let op = op.to_owned();
+            return match spawn_blocking_mutation("id-vault kms target", move || {
+                service.handle_target(&op, &json_body, &caller)
+            })
+            .await
+            {
                 Ok(v) => amz_json_resp(StatusCode::OK, &v),
                 Err(e) => amz_error_resp(&e),
             };
@@ -90,14 +99,6 @@ pub async fn handle_aws_and_vault_route(
         let caller = if action == "AssumeRoleWithWebIdentity" {
             None
         } else {
-            let ctx = HttpReqCtx {
-                method,
-                path,
-                query,
-                headers,
-                body,
-                remote,
-            };
             match verify_sigv4(svc, ctx, &["sts"]).await {
                 Ok(c) => Some(c),
                 Err(e) => return xml_error_resp(&e),
@@ -111,33 +112,38 @@ pub async fn handle_aws_and_vault_route(
 
     // 3. Vault/ESO KV v2 (`/v1/secret/data/<path>`)
     if let Some(secret_path) = path.strip_prefix("/v1/secret/data/") {
-        let ctx = HttpReqCtx {
-            method,
-            path,
-            query,
-            headers,
-            body,
-            remote,
-        };
         let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["secretsmanager"]).await {
             Ok(c) => c,
             Err(e) => return json_error_response(&e),
         };
         let opts = extract_secret_opts(headers);
-        let res = match *method {
-            Method::GET => svc.secrets.vault_kv_get(secret_path, &caller, &opts),
+        let secrets = Arc::clone(&svc.secrets);
+        let path = secret_path.to_owned();
+        return match *method {
+            Method::GET => {
+                vault_mutation("read Vault secret", move || {
+                    secrets.vault_kv_get(&path, &caller, &opts)
+                })
+                .await
+            }
             Method::POST | Method::PUT => match parse_json(body) {
-                Ok(v) => svc.secrets.vault_kv_put(secret_path, &v, &caller, &opts),
-                Err(e) => Err(e),
+                Ok(v) => {
+                    vault_mutation("write Vault secret", move || {
+                        secrets.vault_kv_put(&path, &v, &caller, &opts)
+                    })
+                    .await
+                }
+                Err(e) => json_error_response(&e),
             },
-            Method::DELETE => svc.secrets.vault_kv_delete(secret_path, &caller, &opts),
-            _ => Err(Error::InvalidArgument(
+            Method::DELETE => {
+                vault_mutation("delete Vault secret", move || {
+                    secrets.vault_kv_delete(&path, &caller, &opts)
+                })
+                .await
+            }
+            _ => json_error_response(&Error::InvalidArgument(
                 "unsupported method on /v1/secret/data".into(),
             )),
-        };
-        return match res {
-            Ok(v) => json_resp(StatusCode::OK, &v),
-            Err(e) => json_error_response(&e),
         };
     }
 
@@ -145,33 +151,35 @@ pub async fn handle_aws_and_vault_route(
     if method == Method::POST
         && (path == "/v1/auth/kubernetes/login" || path == "/v1/auth/jwt/login")
     {
-        return match handle_vault_jwt_login(svc, body) {
-            Ok(v) => json_resp(StatusCode::OK, &v),
-            Err(e) => json_error_response(&e),
+        let v = match parse_json(body) {
+            Ok(v) => v,
+            Err(e) => return json_error_response(&e),
         };
+        let idp = Arc::clone(&svc.idp);
+        let iam = Arc::clone(&svc.iam);
+        return vault_mutation("Vault JWT login", move || {
+            handle_vault_jwt_login(&idp, &iam, v)
+        })
+        .await;
     }
 
     // 5. Dynamic PKI (`POST /v1/pki/issue/<role>`)
     if method == Method::POST
         && let Some(role) = path.strip_prefix("/v1/pki/issue/")
     {
-        let ctx = HttpReqCtx {
-            method,
-            path,
-            query,
-            headers,
-            body,
-            remote,
-        };
         let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["pki"]).await {
             Ok(c) => c,
             Err(e) => return json_error_response(&e),
         };
         return match serde_json::from_slice::<IssueCertRequest>(body) {
-            Ok(req) => match svc.pki_ssh.issue_certificate(role, &req, &caller) {
-                Ok(r) => json_resp(StatusCode::OK, &r),
-                Err(e) => json_error_response(&e),
-            },
+            Ok(req) => {
+                let signer = Arc::clone(&svc.pki_ssh);
+                let role = role.to_owned();
+                vault_mutation("id-vault issue_certificate", move || {
+                    signer.issue_certificate(&role, &req, &caller)
+                })
+                .await
+            }
             Err(_) => {
                 json_error_response(&Error::InvalidArgument("invalid IssueCertRequest".into()))
             }
@@ -182,23 +190,19 @@ pub async fn handle_aws_and_vault_route(
     if method == Method::POST
         && let Some(role) = path.strip_prefix("/v1/ssh/sign/")
     {
-        let ctx = HttpReqCtx {
-            method,
-            path,
-            query,
-            headers,
-            body,
-            remote,
-        };
         let caller = match authenticate_sigv4_or_bearer(svc, ctx, &["ssh"]).await {
             Ok(c) => c,
             Err(e) => return json_error_response(&e),
         };
         return match serde_json::from_slice::<SignSshRequest>(body) {
-            Ok(req) => match svc.pki_ssh.sign_ssh_key(role, &req, &caller) {
-                Ok(r) => json_resp(StatusCode::OK, &r),
-                Err(e) => json_error_response(&e),
-            },
+            Ok(req) => {
+                let signer = Arc::clone(&svc.pki_ssh);
+                let role = role.to_owned();
+                vault_mutation("id-vault sign_ssh_key", move || {
+                    signer.sign_ssh_key(&role, &req, &caller)
+                })
+                .await
+            }
             Err(_) => json_error_response(&Error::InvalidArgument("invalid SignSshRequest".into())),
         };
     }
@@ -206,8 +210,17 @@ pub async fn handle_aws_and_vault_route(
     json_error_response(&Error::NotFound)
 }
 
-fn handle_vault_jwt_login(svc: &IdVaultService, body: &Bytes) -> Result<Value> {
-    let v = parse_json(body)?;
+async fn vault_mutation<T: serde::Serialize + Send + 'static>(
+    context: &'static str,
+    op: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Response<Full<Bytes>> {
+    match spawn_blocking_mutation(context, op).await {
+        Ok(v) => json_resp(StatusCode::OK, &v),
+        Err(e) => json_error_response(&e),
+    }
+}
+
+fn handle_vault_jwt_login(idp: &OidcIdp, iam: &IamBridge, v: Value) -> Result<Value> {
     let jwt = v
         .get("jwt")
         .and_then(Value::as_str)
@@ -216,15 +229,13 @@ fn handle_vault_jwt_login(svc: &IdVaultService, body: &Bytes) -> Result<Value> {
         .get("role")
         .and_then(Value::as_str)
         .ok_or_else(|| Error::InvalidArgument("missing role".into()))?;
-    let claims = svc.idp.verify_access_token(jwt)?;
+    let claims = idp.verify_access_token(jwt)?;
     if let Some(req_tenant) = v.get("tenant").and_then(Value::as_str)
         && req_tenant != claims.tenant
     {
         return Err(Error::Unauthorized);
     }
-    let resp = svc
-        .idp
-        .mint_vault_role_token(&svc.iam, jwt, role_name, "openid profile email")?;
+    let resp = idp.mint_vault_role_token(iam, jwt, role_name, "openid profile email")?;
     Ok(json!({
         "auth": {
             "client_token": resp.access_token,
@@ -279,21 +290,37 @@ async fn authenticate_sigv4_or_bearer(
         return verify_sigv4(svc, ctx, services).await;
     }
     let tok = bearer_or_vault_token(ctx.headers).ok_or(Error::Unauthorized)?;
-    let claims = svc.idp.verify_vault_bearer_token(tok)?;
+    let tok = tok.to_owned();
+    let idp = Arc::clone(&svc.idp);
+    let dir = svc.dir.clone();
+    let iam = Arc::clone(&svc.iam);
+    let remote = ctx.remote;
+    spawn_blocking_read("verify Vault bearer", move || {
+        verify_bearer(&idp, &dir, &iam, &tok, remote)
+    })
+    .await
+}
+
+fn verify_bearer(
+    idp: &OidcIdp,
+    dir: &DirectoryService,
+    iam: &IamBridge,
+    tok: &str,
+    transport: FrontDoorTransport,
+) -> Result<VerifiedCaller> {
+    let claims = idp.verify_vault_bearer_token(tok)?;
     let role_name = claims
         .vault_role
         .as_deref()
         .filter(|r| !r.is_empty())
         .ok_or(Error::Unauthorized)?;
-    let user = svc
-        .dir
+    let user = dir
         .get_user(&claims.tenant, &claims.sub)?
         .ok_or(Error::Unauthorized)?;
     if user.status != crate::idp::UserStatus::Active {
         return Err(Error::Unauthorized);
     }
-    let role_arn =
-        crate::idp::vault_token::evaluate_vault_role_trust(&svc.iam, &claims, role_name)?;
+    let role_arn = crate::idp::vault_token::evaluate_vault_role_trust(iam, &claims, role_name)?;
     let (tags, trans) = crate::idp::vault_token::extract_effective_tags(&claims);
     let source_aud = claims.source_aud.clone().ok_or(Error::Unauthorized)?;
     let session_name = format!("vault-jwt-{}", claims.sub);
@@ -322,7 +349,6 @@ async fn authenticate_sigv4_or_bearer(
         service_account_id: None,
         peer_node_id: None,
     })?;
-    let transport = ctx.remote;
     Ok(VerifiedCaller {
         account_id: account_for_ns(&claims.tenant),
         principal,
@@ -341,11 +367,11 @@ async fn authenticate_sigv4_or_bearer(
 
 fn extract_secret_opts(headers: &HeaderMap) -> SecretRequestOpts {
     let branch = headers
-        .get("x-gamja-branch")
+        .get(BRANCH)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let as_of_ms = headers
-        .get("x-gamja-as-of")
+        .get(AS_OF)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok());
     SecretRequestOpts { branch, as_of_ms }
@@ -390,4 +416,46 @@ fn xml_error_resp(err: &Error) -> Response<Full<Bytes>> {
         aws_status_for_error(err),
         format_sts_error_xml(code, &err.to_string()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn router_does_not_redeclare_contract_header_names() {
+        let source = include_str!("aws_compat.rs");
+        for name in [amz::TARGET, BRANCH, AS_OF] {
+            assert!(
+                !source.contains(&format!("{name:?}")),
+                "use the shared constant for {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_options_preserve_branch_and_timestamp_bounds() {
+        let mut headers = HeaderMap::new();
+        headers.insert(BRANCH, "Release".parse().unwrap());
+        for timestamp in [0, u64::MAX] {
+            headers.insert(AS_OF, timestamp.into());
+            let opts = extract_secret_opts(&headers);
+            assert_eq!(opts.branch.as_deref(), Some("Release"));
+            assert_eq!(opts.as_of_ms, Some(timestamp));
+        }
+    }
+
+    #[test]
+    fn missing_or_invalid_secret_options_are_ignored() {
+        let mut headers = HeaderMap::new();
+        let opts = extract_secret_opts(&headers);
+        assert_eq!(opts.branch, None);
+        assert_eq!(opts.as_of_ms, None);
+
+        headers.insert(BRANCH, http::HeaderValue::from_bytes(b"\xff").unwrap());
+        headers.insert(AS_OF, "18446744073709551616".parse().unwrap());
+        let opts = extract_secret_opts(&headers);
+        assert_eq!(opts.branch, None);
+        assert_eq!(opts.as_of_ms, None);
+    }
 }

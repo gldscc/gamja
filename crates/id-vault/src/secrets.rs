@@ -5,6 +5,7 @@ use crate::{
     audit::{AuditInput, AuditLog},
     authz_bridge::{IamBridge, VerifiedCaller},
     crypto::{KeyHierarchy, open_aead, seal_aead, secret_aad},
+    json_fields::req_str,
     tables::{VaultStore, decode_payload},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -92,7 +93,11 @@ impl SecretsManager {
         let branch = normalize_branch(opts.branch.as_deref())?;
         match op {
             "CreateSecret" => self.create_secret(body, caller, &branch),
-            "PutSecretValue" => self.put_secret_value(body, caller, &branch),
+            "PutSecretValue" => {
+                let id = req_str(body, "SecretId")?;
+                let meta = self.resolve_existing(caller.principal.namespace(), &branch, id)?;
+                self.put_secret_value(body, caller, meta)
+            }
             "GetSecretValue" => self.get_secret_value(body, caller, &branch, opts.as_of_ms),
             "UpdateSecret" => self.update_secret(body, caller, &branch),
             "DeleteSecret" => self.delete_secret(body, caller, &branch),
@@ -114,10 +119,8 @@ impl SecretsManager {
         &self,
         body: &Value,
         caller: &VerifiedCaller,
-        branch: &str,
+        mut meta: SecretMeta,
     ) -> Result<Value> {
-        let secret_id = req_str(body, "SecretId")?;
-        let mut meta = self.resolve_existing(caller.principal.namespace(), branch, secret_id)?;
         if meta.deleted_at_ms.is_some() {
             return Err(Error::Conflict("secret is marked for deletion".into()));
         }
@@ -366,13 +369,7 @@ impl SecretsManager {
             is_binary,
         };
         for st in stages {
-            if st == "AWSCURRENT"
-                && let Some(prev) = meta.version_stages.get("AWSCURRENT").cloned()
-                && prev != ver_id
-            {
-                meta.version_stages.insert("AWSPREVIOUS".to_owned(), prev);
-            }
-            meta.version_stages.insert(st.clone(), ver_id.clone());
+            meta.assign_stage(st, &ver_id);
         }
         meta.last_changed_ms = now;
         Ok(rec)
@@ -386,25 +383,7 @@ impl SecretsManager {
     ) -> Result<SecretVersionRecord> {
         let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
         if let Some(as_of) = as_of_ms {
-            let items = self.store.query_pk(
-                self.store.ids.vault_secrets,
-                &pk,
-                Some(SK_VER_PREFIX),
-                true,
-                1024,
-            )?;
-            let mut best: Option<SecretVersionRecord> = None;
-            for item in items {
-                let ver: SecretVersionRecord = decode_payload(&item)?;
-                if ver.created_at_ms <= as_of
-                    && best
-                        .as_ref()
-                        .is_none_or(|b| ver.version_num > b.version_num)
-                {
-                    best = Some(ver);
-                }
-            }
-            return best.ok_or(Error::NotFound);
+            return historical_version(&self.store, &pk, as_of);
         }
         let ver_id = if let Some(vid) = body.get("VersionId").and_then(Value::as_str) {
             vid.to_owned()
@@ -433,14 +412,7 @@ impl SecretsManager {
         branch: &str,
         secret_id: &str,
     ) -> Result<SecretMeta> {
-        let name = if secret_id.starts_with("arn:") {
-            secret_id
-                .split(":secret:")
-                .nth(1)
-                .ok_or_else(|| Error::InvalidArgument("invalid SecretId ARN".into()))?
-        } else {
-            secret_id
-        };
+        let name = secret_name(secret_id)?;
         self.load_meta(tenant, branch, name)?.ok_or(Error::NotFound)
     }
 
@@ -469,6 +441,34 @@ impl SecretsManager {
             self.region, account_id
         )
     }
+}
+
+fn secret_name(secret_id: &str) -> Result<&str> {
+    if secret_id.starts_with("arn:") {
+        secret_id
+            .split(":secret:")
+            .nth(1)
+            .ok_or_else(|| Error::InvalidArgument("invalid SecretId ARN".into()))
+    } else {
+        Ok(secret_id)
+    }
+}
+
+// Sort keys contain opaque version IDs, so every page can hold a better match.
+fn historical_version(store: &VaultStore, pk: &str, as_of: u64) -> Result<SecretVersionRecord> {
+    let mut best: Option<SecretVersionRecord> = None;
+    store.visit_pk_prefix(store.ids.vault_secrets, pk, SK_VER_PREFIX, |item| {
+        let ver: SecretVersionRecord = decode_payload(item)?;
+        if ver.created_at_ms <= as_of
+            && best
+                .as_ref()
+                .is_none_or(|b| ver.version_num > b.version_num)
+        {
+            best = Some(ver);
+        }
+        Ok(())
+    })?;
+    best.ok_or(Error::NotFound)
 }
 
 fn add_meta_index(meta: &SecretMeta, item: &mut contracts::table::Item) {
@@ -504,22 +504,34 @@ fn validate_secret_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
-    v.get(field)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::InvalidArgument(format!("missing field: {field}").into()))
+// Text already lives in the request. Only decoded binary data needs an
+// owned buffer that is wiped when the request operation finishes.
+enum SecretBytes<'a> {
+    Borrowed(&'a [u8]),
+    Decoded(Zeroizing<Vec<u8>>),
 }
 
-fn extract_secret_bytes(body: &Value) -> Result<(Zeroizing<Vec<u8>>, bool)> {
+impl std::ops::Deref for SecretBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Decoded(bytes) => bytes,
+        }
+    }
+}
+
+fn extract_secret_bytes(body: &Value) -> Result<(SecretBytes<'_>, bool)> {
     if let Some(s) = body.get("SecretString").and_then(Value::as_str) {
-        return Ok((Zeroizing::new(s.as_bytes().to_vec()), false));
+        return Ok((SecretBytes::Borrowed(s.as_bytes()), false));
     }
     if let Some(b64) = body.get("SecretBinary").and_then(Value::as_str) {
-        let bytes = STANDARD
-            .decode(b64)
+        let mut bytes = Zeroizing::new(Vec::new());
+        STANDARD
+            .decode_vec(b64, &mut bytes)
             .map_err(|_| Error::InvalidArgument("invalid SecretBinary base64".into()))?;
-        return Ok((Zeroizing::new(bytes), true));
+        return Ok((SecretBytes::Decoded(bytes), true));
     }
     Err(Error::InvalidArgument(
         "must specify SecretString or SecretBinary".into(),
@@ -589,4 +601,138 @@ pub(crate) fn meta_to_json(meta: &SecretMeta) -> Value {
         out["DeletedDate"] = json!((del as f64) / 1000.0);
     }
     out
+}
+
+#[cfg(test)]
+mod sealing_tests {
+    use super::*;
+    use crate::{
+        crypto::decode_sealed_envelope,
+        kms_crypto::{kms_decode_header, kms_decrypt, kms_encrypt},
+    };
+    use ring::aead::AES_256_GCM;
+
+    #[test]
+    fn string_extraction_borrows_the_request_even_when_binary_is_present() -> Result<()> {
+        let body = json!({"SecretString": "文".repeat(32_768), "SecretBinary": "!"});
+        let original = body["SecretString"].as_str().unwrap();
+        let (plain, binary) = extract_secret_bytes(&body)?;
+        assert!(!binary);
+        assert_eq!(plain.len(), original.len());
+        assert_eq!(plain.as_ptr(), original.as_ptr());
+        Ok(())
+    }
+
+    #[test]
+    fn binary_extraction_and_invalid_input() -> Result<()> {
+        let body = json!({"SecretBinary": STANDARD.encode([0, 255, 128])});
+        let (plain, binary) = extract_secret_bytes(&body)?;
+        assert!(binary);
+        assert_eq!(&plain[..], &[0, 255, 128]);
+        for invalid in [json!({}), json!({"SecretBinary":"!!!"})] {
+            assert!(matches!(
+                extract_secret_bytes(&invalid),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vault_and_kms_preserve_tag_framing_and_authentication() -> Result<()> {
+        let key = [0x42; 32];
+        let aad = secret_aad("tenant", "key", 7);
+        let ctx = BTreeMap::from([("scope".to_owned(), "tenant".to_owned())]);
+        for size in [0, 1, 15, 16, 17, 65_537] {
+            let body = json!({"SecretString": "a".repeat(size)});
+            let (plain, _) = extract_secret_bytes(&body)?;
+            let sealed = seal_aead(&key, &aad, &plain, 7)?;
+            let envelope = decode_sealed_envelope(&sealed)?;
+            assert_eq!(envelope.key_version, 7);
+            assert_eq!(envelope.ciphertext.len(), size + AES_256_GCM.tag_len());
+            assert_eq!(&open_aead(&key, &aad, &sealed)?[..], &plain[..]);
+            assert!(matches!(
+                open_aead(&key, b"wrong", &sealed),
+                Err(Error::Unauthorized)
+            ));
+
+            let blob = kms_encrypt("key", 7, &key, &plain, &ctx)?;
+            let parsed = kms_decode_header(&blob)?;
+            assert_eq!(parsed.key_id, "key");
+            assert_eq!(parsed.key_version, 7);
+            assert_eq!(parsed.ciphertext.len(), size + AES_256_GCM.tag_len());
+            assert_eq!(&kms_decrypt(parsed, &key, &ctx)?[..], &plain[..]);
+            assert!(matches!(
+                kms_decrypt(kms_decode_header(&blob)?, &key, &BTreeMap::new()),
+                Err(Error::Unauthorized)
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use contracts::{table::MAX_QUERY_LIMIT, test_support::MemTable};
+
+    fn history() -> Result<VaultStore> {
+        let table = Arc::new(MemTable::new());
+        let ids = crate::tables::ensure_vault_tables(table.as_ref(), table.as_ref())?;
+        let store = VaultStore::new(table, ids);
+        let put = |id: String, version_num, created_at_ms| {
+            let sk = format!("{SK_VER_PREFIX}{id}");
+            let record = SecretVersionRecord {
+                version_id: id,
+                version_num,
+                created_at_ms,
+                sealed_b64: String::new(),
+                is_binary: false,
+            };
+            store.put_json(ids.vault_secrets, "p", &sk, &record, |_| {})
+        };
+        store.put_json(ids.vault_secrets, "p", SK_META, &0, |_| {})?;
+        for i in 0..MAX_QUERY_LIMIT {
+            // The newest qualifying timestamp need not have the highest number.
+            let created_at = if i == 0 { 21 } else { 20 };
+            put(format!("a{i:08}"), i as u64 + 2, created_at)?;
+        }
+        put("x".into(), MAX_QUERY_LIMIT as u64 + 2, 30)?;
+        put("y".into(), 1, 10)?;
+        put("z".into(), MAX_QUERY_LIMIT as u64 + 3, 40)?;
+        Ok(store)
+    }
+
+    #[test]
+    fn ranks_all_pages_by_number_with_inclusive_cutoff() -> Result<()> {
+        let store = history()?;
+        assert!(matches!(
+            historical_version(&store, "p", 9),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(historical_version(&store, "p", 10)?.version_id, "y");
+        assert_eq!(
+            historical_version(&store, "p", 21)?.version_num,
+            MAX_QUERY_LIMIT as u64 + 1
+        );
+        assert_eq!(historical_version(&store, "p", 30)?.version_id, "x");
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_later_page_invalidates_earlier_match() -> Result<()> {
+        let store = history()?;
+        store.put_json(
+            store.ids.vault_secrets,
+            "p",
+            &format!("{SK_VER_PREFIX}zz"),
+            &0,
+            |_| {},
+        )?;
+        assert!(matches!(
+            historical_version(&store, "p", 20),
+            Err(Error::Corruption(_))
+        ));
+        Ok(())
+    }
 }

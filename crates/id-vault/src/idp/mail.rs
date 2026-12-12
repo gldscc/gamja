@@ -1,6 +1,8 @@
 //! Hexagonal `MailSender` port with `SmtpTls` (`tokio-rustls` + `webpki-roots` + `contracts::ssrf`)
 //! and `HttpWebhook` (`transport::http_client::HttpClient`) adapters plus sealed settings store.
 
+mod credentials;
+
 use crate::{
     crypto::{KeyHierarchy, open_aead, seal_aead},
     idp::domain::canonicalize_email,
@@ -81,10 +83,12 @@ pub struct PutEmailSettingsReq {
     #[serde(default)]
     pub smtp_username: Option<String>,
     #[serde(default)]
+    /// Omit to retain for the same destination, or send "" to clear.
     pub smtp_password: Option<String>,
     #[serde(default)]
     pub webhook_url: Option<String>,
     #[serde(default)]
+    /// Omit to retain for the same destination, or send "" to clear.
     pub webhook_token: Option<String>,
     #[serde(default)]
     pub allow_loopback: bool,
@@ -136,30 +140,6 @@ pub fn save_email_settings(
 ) -> Result<RedactedEmailSettings> {
     reject_header_injection(&req.from_address, "from_address")?;
     canonicalize_email(&req.from_address)?;
-    let existing = load_email_settings(store, tenant)?;
-    let dek = keys.tenant_dek(SYSTEM_TENANT)?;
-
-    let smtp_password_sealed_b64 = match &req.smtp_password {
-        Some(pw) if !pw.is_empty() => {
-            let aad = format!("mail-smtp-pw\0{tenant}");
-            let env = seal_aead(&dek, aad.as_bytes(), pw.as_bytes(), 1)?;
-            Some(STANDARD.encode(&env))
-        }
-        _ => existing
-            .as_ref()
-            .and_then(|e| e.smtp_password_sealed_b64.clone()),
-    };
-    let webhook_token_sealed_b64 = match &req.webhook_token {
-        Some(tok) if !tok.is_empty() => {
-            let aad = format!("mail-webhook-tok\0{tenant}");
-            let env = seal_aead(&dek, aad.as_bytes(), tok.as_bytes(), 1)?;
-            Some(STANDARD.encode(&env))
-        }
-        _ => existing
-            .as_ref()
-            .and_then(|e| e.webhook_token_sealed_b64.clone()),
-    };
-
     if matches!(
         req.mode,
         EmailTransportMode::SmtpStartTls | EmailTransportMode::SmtpImplicitTls
@@ -188,11 +168,15 @@ pub fn save_email_settings(
         contracts::ssrf::validate_external_url(url, req.allow_loopback)?;
     }
 
+    let existing = load_email_settings(store, tenant)?;
+    let dek = keys.tenant_dek(SYSTEM_TENANT)?;
+    let (smtp_password_sealed_b64, webhook_token_sealed_b64) =
+        req.sealed_credentials(tenant, &dek, existing.as_ref())?;
     let rec = EmailSettings {
         tenant: tenant.to_owned(),
         mode: req.mode,
         from_address: req.from_address.trim().to_owned(),
-        smtp_host: req.smtp_host.clone(),
+        smtp_host: req.smtp_host.as_deref().map(str::trim).map(str::to_owned),
         smtp_port: req.smtp_port,
         smtp_username: req.smtp_username.clone(),
         smtp_password_sealed_b64,
@@ -345,7 +329,7 @@ async fn resolve_smtp_addr(host: &str, port: u16, allow_loopback: bool) -> Resul
 async fn read_bounded_smtp_line<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     deadline: tokio::time::Instant,
-) -> Result<Option<String>> {
+) -> Result<String> {
     let mut buf = Vec::new();
     loop {
         let avail = tokio::time::timeout_at(deadline, reader.fill_buf())
@@ -358,67 +342,67 @@ async fn read_bounded_smtp_line<R: AsyncRead + Unpin>(
             })?
             .map_err(Error::Io)?;
         if avail.is_empty() {
-            if buf.is_empty() {
-                return Ok(None);
-            }
-            break;
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "SMTP peer closed connection before reply was complete",
+            )));
         }
-        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            if buf.len().saturating_add(take) > MAX_SMTP_LINE_BYTES {
-                return Err(Error::InvalidArgument(
-                    "SMTP response line exceeds limit".into(),
-                ));
-            }
-            buf.extend_from_slice(&avail[..take]);
-            reader.consume(take);
-            break;
-        }
-        let len = avail.len();
+        let newline = avail.iter().position(|&b| b == b'\n');
+        let len = newline.map_or(avail.len(), |pos| pos + 1);
         if buf.len().saturating_add(len) > MAX_SMTP_LINE_BYTES {
             return Err(Error::InvalidArgument(
                 "SMTP response line exceeds limit".into(),
             ));
         }
-        buf.extend_from_slice(avail);
+        buf.extend_from_slice(&avail[..len]);
         reader.consume(len);
+        if newline.is_some() {
+            break;
+        }
     }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|_| Error::InvalidArgument("non-UTF8 SMTP response".into()))
+    String::from_utf8(buf).map_err(|_| Error::InvalidArgument("non-UTF8 SMTP response".into()))
 }
 
 pub(crate) async fn read_smtp_reply<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
-    expected_prefix: &str,
+    expected_code: &str,
 ) -> Result<String> {
-    read_smtp_reply_with_timeout(reader, expected_prefix, SMTP_TIMEOUT).await
+    read_smtp_reply_with_timeout(reader, expected_code, SMTP_TIMEOUT).await
 }
 
 pub(crate) async fn read_smtp_reply_with_timeout<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
-    expected_prefix: &str,
+    expected_code: &str,
     timeout: Duration,
 ) -> Result<String> {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut full = String::new();
     for _ in 0..MAX_SMTP_REPLY_LINES {
-        let Some(line) = read_bounded_smtp_line(reader, deadline).await? else {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "SMTP peer closed connection",
-            )));
-        };
+        let line = read_bounded_smtp_line(reader, deadline).await?;
         if full.len().saturating_add(line.len()) > MAX_SMTP_REPLY_BYTES {
             return Err(Error::InvalidArgument(
                 "SMTP response exceeds size limit".into(),
             ));
         }
-        full.push_str(&line);
-        if line.len() < 4 || line.as_bytes()[3] == b' ' {
-            if !full.starts_with(expected_prefix) {
-                return Err(Error::backend_message("SMTP server rejected command"));
+        let (code, rest) = line
+            .strip_suffix("\r\n")
+            .filter(|text| !text.contains('\r'))
+            .and_then(|text| text.split_at_checked(3))
+            .ok_or_else(|| Error::InvalidArgument("Malformed SMTP response line".into()))?;
+        if code != expected_code {
+            return Err(Error::backend_message("SMTP server rejected command"));
+        }
+        let terminal = match rest.as_bytes() {
+            [] | [b' ', ..] => true,
+            [b'-', ..] => false,
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "Invalid SMTP response separator".into(),
+                ));
             }
+        };
+        full.push_str(&line);
+        if terminal {
             return Ok(full);
         }
     }
@@ -614,3 +598,6 @@ impl MailSender for InMemoryMailSender {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

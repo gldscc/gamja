@@ -116,30 +116,6 @@ impl ShardCombiner {
         state.exclusive = true;
         ShardExclusiveGuard { shard: self }
     }
-
-    fn drain_as_leader(&self, releases: &mut Vec<PendingSlabRelease>) {
-        let mut notify_waiters = false;
-        loop {
-            let batch = {
-                let mut state = self.state.lock();
-                if notify_waiters {
-                    // Notify waiters while holding `state` so no waiter between `try_take`
-                    // and `queue_cv.wait` can miss the wakeup.
-                    self.queue_cv.notify_all();
-                }
-                if state.exclusive || state.exclusive_waiters > 0 || state.queue.is_empty() {
-                    break;
-                }
-                let batch = pop_same_table_batch(&mut state.queue);
-                self.space_cv.notify_all();
-                batch
-            };
-            if let Some(pending) = execute_combined_batch(batch) {
-                releases.push(pending);
-            }
-            notify_waiters = true;
-        }
-    }
 }
 
 /// RAII exclusive lock guard on a single [`ShardCombiner`].
@@ -366,22 +342,13 @@ impl TableWriteCoordinator {
             state.leader_active = true;
             drop(state);
 
-            let mut releases = Vec::new();
+            // One transaction per turn, even if producers continuously refill the queue.
             let leader_guard = LeaderGuard { shard };
-            let own_res = engine.run_write_tx_locked_deferred(table_id, ctx, inline);
-            shard.drain_as_leader(&mut releases);
+            let result = engine.run_write_tx_locked_deferred(table_id, ctx, inline);
             drop(leader_guard);
-            let out = match own_res {
-                Ok((val, pending)) => {
-                    pending.flush();
-                    Ok(val)
-                }
-                Err(err) => Err(err),
-            };
-            for pending in releases {
-                pending.flush();
-            }
-            return out;
+            let (value, pending) = result?;
+            pending.flush();
+            return Ok(value);
         }
 
         drop(state);
@@ -405,28 +372,35 @@ impl TableWriteCoordinator {
             if let Some(res) = slot.try_take() {
                 return res.map(extract);
             }
-            if !state.leader_active && !state.exclusive && state.exclusive_waiters == 0 {
+            // Only the oldest queued submitter leads. Its slot is necessarily in
+            // this batch, so it never has to drain other tables to reach its own op.
+            if !state.leader_active
+                && !state.exclusive
+                && state.exclusive_waiters == 0
+                && state
+                    .queue
+                    .front()
+                    .is_some_and(|op| Arc::ptr_eq(&op.slot, &slot))
+            {
                 state.leader_active = true;
                 let batch = pop_same_table_batch(&mut state.queue);
                 shard.space_cv.notify_all();
                 drop(state);
 
-                let mut releases = Vec::new();
                 let leader_guard = LeaderGuard { shard };
-                if let Some(pending) = execute_combined_batch(batch) {
-                    releases.push(pending);
-                }
-                shard.drain_as_leader(&mut releases);
+                let pending = execute_combined_batch(batch);
                 drop(leader_guard);
-                for pending in releases {
+                if let Some(pending) = pending {
                     pending.flush();
                 }
-
-                if let Some(res) = slot.try_take() {
-                    return res.map(extract);
-                }
-                state = shard.state.lock();
-                continue;
+                return slot
+                    .try_take()
+                    .ok_or_else(|| {
+                        Error::outcome_unknown(
+                            "table combiner did not complete the leading operation",
+                        )
+                    })?
+                    .map(extract);
             }
             shard.queue_cv.wait(&mut state);
         }

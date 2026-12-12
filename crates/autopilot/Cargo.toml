@@ -10,6 +10,7 @@ blake3.workspace = true
 contracts = { path = "../contracts", features = ["control"] }
 model = { path = "../model" }
 transport = { path = "../transport" }
+parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }

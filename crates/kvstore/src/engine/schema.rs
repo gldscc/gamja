@@ -408,8 +408,18 @@ pub fn zset_member_score_condition(expected_score: f64) -> ConditionExpr {
     }
 }
 
+/// Hash fields and list elements share a binary row with a type-specific sort key.
+pub(super) fn binary_item(pk: &str, sk: String, val: Vec<u8>) -> Item {
+    Item::from([
+        (ATTR_PK.into(), AttributeValue::S(pk.to_owned())),
+        (ATTR_SK.into(), AttributeValue::S(sk)),
+        (ATTR_VAL.into(), AttributeValue::B(val)),
+    ])
+}
+
 /// Serialize `KeyMeta` into a DDB `Item` for `sk = "M"`.
-pub fn meta_item(pk: String, meta: &KeyMeta) -> Item {
+/// Moves the payload into the row, leaving the generation and CAS fields available.
+pub fn meta_item(pk: String, meta: &mut KeyMeta) -> Item {
     let mut item = BTreeMap::from([
         (ATTR_PK.to_owned(), s_attr(pk)),
         (ATTR_SK.to_owned(), s_attr(META_SK)),
@@ -425,8 +435,8 @@ pub fn meta_item(pk: String, meta: &KeyMeta) -> Item {
         item.insert(ATTR_EXP_MS.to_owned(), n_attr(exp_ms));
         item.insert(ATTR_TTL_SECS.to_owned(), n_attr(ttl_secs_for(exp_ms)));
     }
-    if let Some(val) = &meta.val {
-        item.insert(ATTR_VAL.to_owned(), AttributeValue::B(val.clone()));
+    if let Some(val) = meta.val.take() {
+        item.insert(ATTR_VAL.to_owned(), AttributeValue::B(val));
     }
     match meta.kind {
         KeyType::List => {
@@ -443,16 +453,16 @@ pub fn meta_item(pk: String, meta: &KeyMeta) -> Item {
 }
 
 /// Parse a DDB metadata item (`sk = "M"`) into `KeyMeta`.
-pub fn parse_meta(item: &Item) -> Result<KeyMeta, RespValue> {
+pub fn parse_meta(mut item: Item) -> Result<KeyMeta, RespValue> {
     let tag = match item.get(ATTR_TYPE) {
         Some(AttributeValue::S(s)) => s.as_str(),
         _ => return Err(RespValue::error("ERR corrupt key metadata: missing type")),
     };
     let kind = KeyType::from_tag(tag)
         .ok_or_else(|| RespValue::error("ERR corrupt key metadata: unknown type"))?;
-    let version = get_u64_attr(item, ATTR_VERSION)?
+    let version = get_u64_attr(&item, ATTR_VERSION)?
         .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing version"))?;
-    let rev = get_u64_attr(item, ATTR_REV)?.unwrap_or(1);
+    let rev = get_u64_attr(&item, ATTR_REV)?.unwrap_or(1);
     let incarnation = match item.get(ATTR_INCARNATION) {
         Some(AttributeValue::S(s)) if s.len() == 32 => u128::from_str_radix(s, 16)
             .map_err(|_| RespValue::error("ERR corrupt key metadata: invalid incarnation"))?,
@@ -462,15 +472,15 @@ pub fn parse_meta(item: &Item) -> Result<KeyMeta, RespValue> {
             ));
         }
     };
-    let exp_ms = get_u64_attr(item, ATTR_EXP_MS)?;
-    let val = match item.get(ATTR_VAL) {
-        Some(AttributeValue::B(b)) => Some(b.clone()),
+    let exp_ms = get_u64_attr(&item, ATTR_EXP_MS)?;
+    let val = match item.remove(ATTR_VAL) {
+        Some(AttributeValue::B(b)) => Some(b),
         None => None,
         _ => return Err(RespValue::error("ERR corrupt key metadata: invalid value")),
     };
-    let head = get_i64_attr(item, ATTR_HEAD)?.unwrap_or(0);
-    let tail = get_i64_attr(item, ATTR_TAIL)?.unwrap_or(0);
-    let len = get_u64_attr(item, ATTR_LEN)?.unwrap_or(0);
+    let head = get_i64_attr(&item, ATTR_HEAD)?.unwrap_or(0);
+    let tail = get_i64_attr(&item, ATTR_TAIL)?.unwrap_or(0);
+    let len = get_u64_attr(&item, ATTR_LEN)?.unwrap_or(0);
     Ok(KeyMeta {
         kind,
         version,
@@ -604,3 +614,6 @@ pub fn normalize_range(start: i64, stop: i64, len: u64) -> Option<(usize, usize)
     }
     Some((usize::try_from(s).ok()?, usize::try_from(e).ok()?))
 }
+
+#[cfg(test)]
+mod owned_values;

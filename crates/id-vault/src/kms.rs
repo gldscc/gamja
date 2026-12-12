@@ -7,6 +7,7 @@ use crate::{
     audit::{AuditInput, AuditLog},
     authz_bridge::{IamBridge, VerifiedCaller},
     crypto::{KeyHierarchy, csprng_bytes, open_aead, seal_aead},
+    json_fields::req_str,
     kms_crypto::{
         generate_key_material, kms_decode_header, kms_decrypt, kms_encrypt, sign_with_key,
     },
@@ -549,13 +550,6 @@ fn key_pk(tenant: &str, key_id: &str) -> String {
 
 pub(crate) fn alias_pk(tenant: &str, alias_name: &str) -> String {
     format!("{PK_ALIAS_PREFIX}{tenant}#{alias_name}")
-}
-
-pub(crate) fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
-    v.get(field)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::InvalidArgument(format!("missing field: {field}").into()))
 }
 
 pub(crate) fn parse_kms_tags(val: Option<&Value>) -> Result<BTreeMap<String, String>> {

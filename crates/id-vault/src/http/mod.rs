@@ -10,7 +10,7 @@ pub use peer_rpc::{
     FRONT_DOOR_PEER_ROLES, listener_peer_roles, serve_unavailable as serve_peer_rpc_unavailable,
 };
 
-use crate::IdVaultService;
+use crate::{IdVaultService, json_fields::req_str};
 use auth::http::front_door::FrontDoorTransport;
 use auth::sigv4::SigV4Request;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -385,7 +385,7 @@ pub(crate) async fn require_operator_or_tenant_iam(
 
 fn parse_share_input(v: &Value) -> Result<crate::crypto::ShamirShare> {
     if let Some(obj) = v.get("share") {
-        return serde_json::from_value(obj.clone())
+        return serde::Deserialize::deserialize(obj)
             .map_err(|_| Error::InvalidArgument("invalid share object".into()));
     }
     let raw = req_str(v, "key")?;
@@ -437,13 +437,6 @@ pub(crate) fn parse_json_or_empty(bytes: &[u8]) -> Result<Value> {
     } else {
         parse_json(bytes)
     }
-}
-
-pub(crate) fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str> {
-    v.get(field)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::InvalidArgument(format!("missing field: {field}").into()))
 }
 
 pub(crate) fn json_resp<T: serde::Serialize>(
@@ -510,6 +503,37 @@ fn body_collect_error_response(err: BodyCollectError) -> Response<Full<Bytes>> {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    #[test]
+    fn share_input_preserves_struct_and_key_representations() {
+        let expected = crate::crypto::ShamirShare {
+            index: u8::MAX,
+            value_b64: "AQI=".into(),
+        };
+        for request in [
+            json!({"share": {"index": 255, "value_b64": "AQI=", "extra": [{"ignored": true}]}, "key": "1:Aw=="}),
+            json!({"share": [255, "AQI="]}),
+            json!({"key": " 255 : AQI= "}),
+        ] {
+            assert_eq!(parse_share_input(&request).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_share_cannot_fall_through_to_a_valid_key() {
+        for share in [
+            Value::Null,
+            json!({"index": 256, "value_b64": "AQI="}),
+            json!({"index": 1}),
+            json!({"index": 1, "value_b64": false}),
+        ] {
+            let request = json!({"share": share, "key": "1:AQI="});
+            assert!(matches!(
+                parse_share_input(&request),
+                Err(Error::InvalidArgument(message)) if message == "invalid share object"
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn json_wrappers_preserve_status_media_type_and_exact_bytes() {

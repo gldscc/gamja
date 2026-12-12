@@ -50,7 +50,7 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         Err(e) => return e,
     };
 
-    let mut ttl_ms: Option<u64> = None;
+    let mut ttl = None;
     let mut only_if_absent = false;
     let mut only_if_present = false;
 
@@ -60,29 +60,15 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             return RespValue::error("ERR syntax error");
         };
         match opt.to_ascii_uppercase().as_str() {
-            "EX" => {
-                if ttl_ms.is_some() || idx + 1 >= args.len() {
+            unit @ ("EX" | "PX") => {
+                if ttl.is_some() || idx + 1 >= args.len() {
                     return RespValue::error("ERR syntax error");
                 }
-                let secs = match schema::parse_i64_arg(&args[idx + 1]) {
-                    Ok(v) if v > 0 => v as u64,
+                let duration = match schema::parse_i64_arg(&args[idx + 1]) {
+                    Ok(v) if v > 0 => v,
                     _ => return RespValue::error("ERR invalid expire time in 'set' command"),
                 };
-                let Some(ms) = secs.checked_mul(1_000) else {
-                    return RespValue::error("ERR invalid expire time in 'set' command");
-                };
-                ttl_ms = Some(ms);
-                idx += 2;
-            }
-            "PX" => {
-                if ttl_ms.is_some() || idx + 1 >= args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                let ms = match schema::parse_i64_arg(&args[idx + 1]) {
-                    Ok(v) if v > 0 => v as u64,
-                    _ => return RespValue::error("ERR invalid expire time in 'set' command"),
-                };
-                ttl_ms = Some(ms);
+                ttl = Some((duration, unit == "PX"));
                 idx += 2;
             }
             "NX" => {
@@ -109,23 +95,25 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             Err(e) => return e,
         };
         let now = engine.now_ms();
+        let exp_ms = match ttl {
+            Some((duration, is_ms)) => {
+                match super::key_scan::expiry_deadline_ms(now, duration, is_ms) {
+                    Some(exp) => Some(exp),
+                    None => return RespValue::error("ERR invalid expire time in 'set' command"),
+                }
+            }
+            None => None,
+        };
         let live = raw_meta.as_ref().is_some_and(|m| m.is_live(now));
         if (only_if_absent && live) || (only_if_present && !live) {
             return RespValue::Null;
         }
 
-        let exp_ms = match ttl_ms {
-            Some(ms) => match now.checked_add(ms) {
-                Some(exp) => Some(exp),
-                None => return RespValue::error("ERR invalid expire time in 'set' command"),
-            },
-            None => None,
-        };
         let version = match engine.next_version_for_pk(&pk, raw_meta.as_ref()) {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let new_meta = KeyMeta {
+        let mut new_meta = KeyMeta {
             kind: KeyType::String,
             version,
             rev: KeyMeta::next_rev(raw_meta.as_ref()),
@@ -143,7 +131,7 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         let actions = vec![
             TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &new_meta),
+                item: schema::meta_item(pk.clone(), &mut new_meta),
                 condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
             },
             TransactWriteAction::Put {
@@ -204,13 +192,13 @@ pub fn cmd_mget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
 
     let now = engine.now_ms();
     let mut values: HashMap<String, Bytes> = HashMap::with_capacity(items.len());
-    for item in items {
-        if let Some(AttributeValue::S(pk)) = item.get(ATTR_PK)
-            && let Ok(meta) = schema::parse_meta(&item)
+    for mut item in items {
+        if let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK)
+            && let Ok(meta) = schema::parse_meta(item)
             && meta.is_live(now)
             && meta.kind == KeyType::String
         {
-            values.insert(pk.clone(), Bytes::from(meta.val.unwrap_or_default()));
+            values.insert(pk, Bytes::from(meta.val.unwrap_or_default()));
         }
     }
 
@@ -265,11 +253,11 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         };
         let mut existing_meta: HashMap<String, KeyMeta> =
             HashMap::with_capacity(existing_items.len());
-        for item in existing_items {
-            if let Some(AttributeValue::S(pk)) = item.get(ATTR_PK) {
-                match schema::parse_meta(&item) {
+        for mut item in existing_items {
+            if let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK) {
+                match schema::parse_meta(item) {
                     Ok(meta) => {
-                        existing_meta.insert(pk.clone(), meta);
+                        existing_meta.insert(pk, meta);
                     }
                     Err(e) => return e,
                 }
@@ -286,7 +274,7 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let meta = KeyMeta {
+            let mut meta = KeyMeta {
                 kind: KeyType::String,
                 version,
                 rev: KeyMeta::next_rev(prev),
@@ -299,7 +287,7 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             };
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &meta),
+                item: schema::meta_item(pk.clone(), &mut meta),
                 condition: Some(schema::meta_cas_condition(prev)),
             });
             match schema::key_index_item(ks, raw_key, version, None) {
@@ -383,7 +371,7 @@ pub fn cmd_incr_by(
         let Some(next_val) = current.checked_add(delta) else {
             return RespValue::error("ERR increment or decrement would overflow");
         };
-        let new_meta = KeyMeta {
+        let mut new_meta = KeyMeta {
             kind: KeyType::String,
             version,
             rev: KeyMeta::next_rev(raw_meta.as_ref()),
@@ -404,7 +392,7 @@ pub fn cmd_incr_by(
             let actions = vec![
                 TransactWriteAction::Put {
                     table_id: engine.table_id(),
-                    item: schema::meta_item(pk.clone(), &new_meta),
+                    item: schema::meta_item(pk.clone(), &mut new_meta),
                     condition: Some(cond),
                 },
                 TransactWriteAction::Put {
@@ -415,7 +403,7 @@ pub fn cmd_incr_by(
             ];
             engine.transact_write_cond(actions)
         } else {
-            engine.put_item_cond(schema::meta_item(pk.clone(), &new_meta), Some(cond))
+            engine.put_item_cond(schema::meta_item(pk.clone(), &mut new_meta), Some(cond))
         };
 
         match write_res {

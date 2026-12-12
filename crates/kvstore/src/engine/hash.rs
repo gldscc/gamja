@@ -1,6 +1,6 @@
 //! Hash commands: `HGET`, `HSET`, `HMGET`, `HGETALL`, `HDEL`, `HINCRBY`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use contracts::table::{
@@ -8,21 +8,13 @@ use contracts::table::{
 };
 
 use super::schema::{
-    self, ATTR_PK, ATTR_SK, ATTR_VAL, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
+    self, ATTR_SK, ATTR_VAL, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
 };
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
 
 const MAX_HASH_TX_FIELDS: usize = MAX_TRANSACT_WRITE_ITEMS - 2;
-
-fn build_hash_item(pk: &str, sk: String, val: Vec<u8>) -> Item {
-    let mut item = BTreeMap::new();
-    item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk.to_owned()));
-    item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk));
-    item.insert(ATTR_VAL.to_owned(), AttributeValue::B(val));
-    item
-}
 
 /// `HGET key field`
 pub fn cmd_hget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
@@ -47,8 +39,8 @@ pub fn cmd_hget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         Err(e) => return e,
     };
     match engine.get_item(schema::table_key(pk, sk)) {
-        Ok(Some(item)) => match item.get(ATTR_VAL) {
-            Some(AttributeValue::B(b)) => RespValue::BulkString(Bytes::from(b.clone())),
+        Ok(Some(mut item)) => match item.remove(ATTR_VAL) {
+            Some(AttributeValue::B(b)) => RespValue::BulkString(Bytes::from(b)),
             _ => RespValue::Null,
         },
         Ok(None) => RespValue::Null,
@@ -158,13 +150,13 @@ fn hset_chunk(
         for (sk, val) in planned {
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: build_hash_item(pk, sk, val.to_vec()),
+                item: schema::binary_item(pk, sk, val.to_vec()),
                 condition: None,
             });
         }
         actions.push(TransactWriteAction::Put {
             table_id: engine.table_id(),
-            item: schema::meta_item(pk.to_owned(), &meta),
+            item: schema::meta_item(pk.to_owned(), &mut meta),
             condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
         });
         if is_new {
@@ -227,11 +219,11 @@ pub fn cmd_hmget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue 
         Err(e) => return e,
     };
     let mut vals: HashMap<String, Bytes> = HashMap::with_capacity(items.len());
-    for item in items {
+    for mut item in items {
         if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
-            (item.get(ATTR_SK), item.get(ATTR_VAL))
+            (item.remove(ATTR_SK), item.remove(ATTR_VAL))
         {
-            vals.insert(sk.clone(), Bytes::from(val.clone()));
+            vals.insert(sk, Bytes::from(val));
         }
     }
 
@@ -277,20 +269,8 @@ pub fn cmd_hgetall(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
             Ok(r) => r,
             Err(e) => return e,
         };
-        for item in resp.items {
-            if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
-                (item.get(ATTR_SK), item.get(ATTR_VAL))
-                && let Some(field_enc) = sk.strip_prefix(&prefix)
-            {
-                let raw_field = match schema::decode_key_bytes(field_enc) {
-                    Ok(f) => f,
-                    Err(e) => return e,
-                };
-                pairs.push((
-                    RespValue::BulkString(Bytes::from(raw_field)),
-                    RespValue::BulkString(Bytes::from(val.clone())),
-                ));
-            }
+        if let Err(e) = append_hash_page(&mut pairs, resp.items, &prefix) {
+            return e;
         }
         match resp.last_evaluated_key {
             Some(lk) => start_key = Some(lk),
@@ -376,10 +356,10 @@ fn hdel_chunk(
             }
         }
         if next.len == 0 {
-            let tombstone = prev.tombstone();
+            let mut tombstone = prev.tombstone();
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.to_owned(), &tombstone),
+                item: schema::meta_item(pk.to_owned(), &mut tombstone),
                 condition: Some(schema::meta_cas_condition(Some(&prev))),
             });
             let idx = schema::key_index_key(ks, raw_key)?;
@@ -391,7 +371,7 @@ fn hdel_chunk(
         } else {
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.to_owned(), &next),
+                item: schema::meta_item(pk.to_owned(), &mut next),
                 condition: Some(schema::meta_cas_condition(Some(&prev))),
             });
         }
@@ -496,12 +476,12 @@ pub fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
         let mut actions = vec![
             TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: build_hash_item(&pk, sk, next_val.to_string().into_bytes()),
+                item: schema::binary_item(&pk, sk, next_val.to_string().into_bytes()),
                 condition: None,
             },
             TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: schema::meta_item(pk.clone(), &meta),
+                item: schema::meta_item(pk.clone(), &mut meta),
                 condition: Some(schema::meta_cas_condition(raw_meta.as_ref())),
             },
         ];
@@ -522,4 +502,24 @@ pub fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
         }
     }
     conflict_err()
+}
+
+pub(super) fn append_hash_page(
+    pairs: &mut Vec<(RespValue, RespValue)>,
+    items: Vec<Item>,
+    prefix: &str,
+) -> Result<(), RespValue> {
+    for mut item in items {
+        if let (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) =
+            (item.remove(ATTR_SK), item.remove(ATTR_VAL))
+            && let Some(field_enc) = sk.strip_prefix(prefix)
+        {
+            let raw_field = schema::decode_key_bytes(field_enc)?;
+            pairs.push((
+                RespValue::BulkString(Bytes::from(raw_field)),
+                RespValue::BulkString(Bytes::from(val)),
+            ));
+        }
+    }
+    Ok(())
 }

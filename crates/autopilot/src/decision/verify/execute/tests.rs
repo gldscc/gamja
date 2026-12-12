@@ -2,7 +2,10 @@ use super::*;
 use crate::{
     audit::AuditLog,
     coalescer::{AlertEvent, MaintenanceConflictGuard},
-    decision::{ClusterFeatureVector, RuleSet, VerificationCheck},
+    decision::{
+        ClusterFeatureVector, RuleActionSpec, RuleSet, VerificationCheck,
+        pipeline::evaluate_matched_rule,
+    },
     playbooks::{BoxFuture, ClusterBackend},
     policy::Tier0Tool,
 };
@@ -14,6 +17,7 @@ enum Check {
     Pass,
     RollBack,
     FailRollback,
+    BackendError,
 }
 
 struct Backend {
@@ -38,10 +42,16 @@ impl ClusterBackend for Backend {
 
     fn execute_tier1<'a>(
         &'a self,
-        _: &'a Tier1Action,
-        _: &'a ExecutionContext,
+        action: &'a Tier1Action,
+        exec: &'a ExecutionContext,
     ) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async { Ok(Value::Null) })
+        assert_eq!(exec.actor, "operator");
+        Box::pin(async move {
+            if matches!(self.check(action), Check::BackendError) {
+                return Err("offline".into());
+            }
+            Ok(Value::Null)
+        })
     }
 
     fn execute_tier2_approved<'a>(
@@ -76,16 +86,22 @@ impl ClusterBackend for Backend {
             match self.check(action) {
                 Check::FailRollback => Err("offline".into()),
                 Check::RollBack => Ok(Value::Null),
-                Check::Pass => panic!("unexpected rollback"),
+                Check::Pass | Check::BackendError => panic!("unexpected rollback"),
             }
         })
     }
 }
 
-async fn combined(scrub: Check, rebalance: Check, verify: bool) -> (RuleExecOutcome, AuditLog) {
+async fn run_rule(
+    action: RuleActionSpec,
+    scrub: Check,
+    rebalance: Check,
+) -> (RuleExecOutcome, AuditLog) {
+    let mut rule = RuleSet::default().rules.remove(0);
+    rule.action = action;
     let mut audit = AuditLog::new();
-    let mut ctx = RuleEvalContext {
-        rule: &RuleSet::default().rules[0],
+    let ctx = RuleEvalContext {
+        rule: &rule,
         alert: &AlertEvent {
             event_id: "alert".into(),
             cluster: "prod".into(),
@@ -101,7 +117,7 @@ async fn combined(scrub: Check, rebalance: Check, verify: bool) -> (RuleExecOutc
         features: &ClusterFeatureVector::default(),
         evidence: None,
         maintenance: &MaintenanceConflictGuard::new(),
-        maintenance_active: false,
+        maintenance_marker: None,
         backend: &Backend { scrub, rebalance },
         audit: &mut audit,
         actor: "operator",
@@ -109,24 +125,111 @@ async fn combined(scrub: Check, rebalance: Check, verify: bool) -> (RuleExecOutc
         cards: &mut Vec::new(),
         next_card_seq: &mut 1,
     };
-    let actions = [
-        Tier1Action::AdjustScrubIops {
-            node_id: Some("node-1".into()),
-            iops_limit: 500,
-        },
-        Tier1Action::SetRebalanceThrottle {
-            target: Some("node-1".into()),
-            mbps: 100,
-        },
-    ];
-    let card = Tier2Template::DecommissionNode {
-        node_id: Some("node-1".into()),
-        reason: "degraded".into(),
-    };
-    let result = execute_tier1_and_tier2(&mut ctx, &actions, &card, verify).await;
-    assert!(result.approval_card_id.is_some());
+    let result = evaluate_matched_rule(ctx).await;
     assert_eq!(result.audit_seq, audit.head_seq());
+    audit.verify_chain().unwrap();
     (result, audit)
+}
+
+fn scrub_action() -> Tier1Action<Option<String>> {
+    Tier1Action::AdjustScrubIops {
+        node_id: Some("node-1".into()),
+        iops_limit: 500,
+    }
+}
+
+async fn combined(scrub: Check, rebalance: Check, verify: bool) -> (RuleExecOutcome, AuditLog) {
+    let action = RuleActionSpec::Tier1AndTier2 {
+        tier1_actions: vec![
+            scrub_action(),
+            Tier1Action::SetRebalanceThrottle {
+                target: Some("node-1".into()),
+                mbps: 100,
+            },
+        ],
+        tier2_action: Tier2Template::DecommissionNode {
+            node_id: Some("node-1".into()),
+            reason: "degraded".into(),
+        },
+        verify_after_exec: verify,
+    };
+    let (result, audit) = run_rule(action, scrub, rebalance).await;
+    assert!(result.approval_card_id.is_some());
+    (result, audit)
+}
+
+#[tokio::test]
+async fn single_and_combined_dispatch_share_the_same_audit_prefix() {
+    use Check::*;
+    for (check, verify, status, expected) in [
+        (
+            Pass,
+            true,
+            PrescriptionStatus::Executed,
+            &["executed", "verified_passed"][..],
+        ),
+        (Pass, false, PrescriptionStatus::Executed, &["executed"]),
+        (
+            RollBack,
+            true,
+            PrescriptionStatus::RolledBack,
+            &["executed", "rolled_back"],
+        ),
+        (
+            FailRollback,
+            true,
+            PrescriptionStatus::Failed,
+            &["executed", "rollback_failed"],
+        ),
+        (
+            BackendError,
+            true,
+            PrescriptionStatus::Failed,
+            &["backend_error"],
+        ),
+    ] {
+        let action = RuleActionSpec::Tier1 {
+            action: scrub_action(),
+            rollback_action: None,
+            verify_after_exec: verify,
+        };
+        let (single, audit) = run_rule(action, check, Pass).await;
+        assert_eq!(single.status, status);
+        assert_eq!(
+            audit
+                .entries()
+                .iter()
+                .map(|e| e.status.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let (multi, log) = combined(check, Pass, verify).await;
+        for (i, entry) in audit.entries().iter().enumerate() {
+            let step = &log.entries()[i];
+            assert_eq!(
+                (&entry.action, &entry.status, entry.seq),
+                (&step.action, &step.status, step.seq)
+            );
+        }
+        assert_eq!(log.entries()[expected.len()].action, "SetRebalanceThrottle");
+        assert_eq!(
+            log.entries().back().unwrap().status,
+            "blocked_requires_human_approval"
+        );
+        if matches!(check, BackendError) {
+            assert!(single.executed_tier1.is_empty());
+            assert_eq!(single.verification, Some(VerificationOutcome::NotRequired));
+            assert_eq!(multi.executed_tier1, ["SetRebalanceThrottle"]);
+            assert_eq!(multi.status, PrescriptionStatus::Failed);
+        } else {
+            assert_eq!(single.executed_tier1, ["AdjustScrubIops"]);
+            assert_eq!(
+                multi.executed_tier1,
+                ["AdjustScrubIops", "SetRebalanceThrottle"]
+            );
+            assert_eq!(single.verification, multi.verification);
+        }
+    }
 }
 
 #[tokio::test]
