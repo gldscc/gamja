@@ -252,8 +252,8 @@ fn execute_combined_batch_inner(
 ) -> Option<PendingSlabRelease> {
     let mut slot_guard = BatchSlotGuard::new(&batch);
 
-    let snap = match engine.store.snapshot() {
-        Ok(snap) => snap,
+    let mut wtx = match engine.begin_write_tx() {
+        Ok(tx) => tx,
         Err(err) => {
             for op in batch {
                 op.slot.set_once(Err(err.duplicate()));
@@ -263,7 +263,6 @@ fn execute_combined_batch_inner(
         }
     };
 
-    let mut wtx = TableWriteTx::new(snap, engine.cold_runtime.slab_port_cloned());
     let mut results = Vec::with_capacity(batch.len());
     let mut commit_ctx: Option<WriteContext> = None;
 

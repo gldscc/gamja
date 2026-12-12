@@ -15,21 +15,21 @@ use model::Result;
 use std::{collections::HashSet, sync::Arc};
 use vector::sparse::{PostingList, coalesce_sparse_terms_in_place};
 
-pub(super) struct SparseLegInput<'a> {
-    pub(super) spec: &'a SparseIndexSpec,
-    pub(super) text_query: Option<&'a str>,
-    pub(super) sparse_vector: Option<&'a [(u32, f32)]>,
-    pub(super) top_k: usize,
+pub(in crate::engine::hybrid_search) struct SparseLegInput<'a> {
+    pub(in crate::engine::hybrid_search) spec: &'a SparseIndexSpec,
+    pub(in crate::engine::hybrid_search) text_query: Option<&'a str>,
+    pub(in crate::engine::hybrid_search) sparse_vector: Option<&'a [(u32, f32)]>,
+    pub(in crate::engine::hybrid_search) top_k: usize,
 }
 
-pub(super) struct MultivecLegInput<'a> {
-    pub(super) spec: &'a MultiVectorIndexSpec,
-    pub(super) query_vectors: &'a [Vec<f32>],
-    pub(super) top_k: usize,
-    pub(super) shadowed: Option<&'a HashSet<u32>>,
+pub(in crate::engine) struct MultivecLegInput<'a> {
+    pub(in crate::engine) spec: &'a MultiVectorIndexSpec,
+    pub(in crate::engine) query_vectors: &'a [Vec<f32>],
+    pub(in crate::engine) top_k: usize,
+    pub(in crate::engine) shadowed: Option<&'a HashSet<u32>>,
 }
 
-pub(super) fn run_sparse_leg(
+pub(in crate::engine::hybrid_search) fn run_sparse_leg(
     ctx: &LegExecCtx<'_>,
     input: SparseLegInput<'_>,
     filter: &FilterStage,
@@ -91,7 +91,7 @@ pub(super) fn run_sparse_leg(
     })
 }
 
-pub(super) fn run_multivec_leg(
+pub(in crate::engine) fn run_multivec_leg(
     ctx: &LegExecCtx<'_>,
     input: MultivecLegInput<'_>,
     filter: &FilterStage,
