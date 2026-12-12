@@ -105,16 +105,7 @@ impl VaultStore {
         value: &T,
         extra: impl FnOnce(&mut Item),
     ) -> Result<()> {
-        let item = encode_json_item(pk, sk, value, extra)?;
-        let req = PutItemReq {
-            table_id,
-            item,
-            condition: None,
-            return_values: ReturnValues::None,
-        };
-        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
-        self.table.put_item(&req)?;
-        Ok(())
+        self.put_json_with_condition(table_id, pk, sk, value, None, extra)
     }
 
     pub fn put_json_if_absent<T: Serialize>(
@@ -125,20 +116,12 @@ impl VaultStore {
         value: &T,
         extra: impl FnOnce(&mut Item),
     ) -> Result<()> {
-        let item = encode_json_item(pk, sk, value, extra)?;
-        let req = PutItemReq {
-            table_id,
-            item,
-            condition: Some(ConditionExpr {
-                expression: "attribute_not_exists(pk)".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            }),
-            return_values: ReturnValues::None,
+        let condition = ConditionExpr {
+            expression: "attribute_not_exists(pk)".to_owned(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::new(),
         };
-        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
-        self.table.put_item(&req)?;
-        Ok(())
+        self.put_json_with_condition(table_id, pk, sk, value, Some(condition), extra)
     }
 
     pub fn put_json_if<T: Serialize>(
@@ -150,11 +133,22 @@ impl VaultStore {
         condition: ConditionExpr,
         extra: impl FnOnce(&mut Item),
     ) -> Result<()> {
-        let item = encode_json_item(pk, sk, value, extra)?;
+        self.put_json_with_condition(table_id, pk, sk, value, Some(condition), extra)
+    }
+
+    fn put_json_with_condition<T: Serialize>(
+        &self,
+        table_id: TableId,
+        pk: &str,
+        sk: &str,
+        value: &T,
+        condition: Option<ConditionExpr>,
+        extra: impl FnOnce(&mut Item),
+    ) -> Result<()> {
         let req = PutItemReq {
             table_id,
-            item,
-            condition: Some(condition),
+            item: encode_json_item(pk, sk, value, extra)?,
+            condition,
             return_values: ReturnValues::None,
         };
         req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
@@ -453,6 +447,7 @@ pub fn set_ttl(item: &mut Item, expires_at_sec: Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts::{table::MAX_ITEM_BYTES, test_support::MemTable};
 
     #[test]
     fn raw_payload_preserves_exact_bytes_and_allocation() -> Result<()> {
@@ -484,5 +479,78 @@ mod tests {
                 Err(Error::Corruption(_))
             ));
         }
+    }
+
+    fn token_store() -> Result<VaultStore> {
+        let table = Arc::new(MemTable::new());
+        let ids = VaultTables {
+            idp_directory: TableId(1),
+            idp_oidc: TableId(2),
+            idp_tokens: TableId(3),
+            vault_secrets: TableId(4),
+            vault_kms_audit: TableId(5),
+        };
+        table.create_table(&idp_tokens_spec().to_table_schema(ids.idp_tokens, 1)?)?;
+        Ok(VaultStore::new(table, ids))
+    }
+
+    #[test]
+    fn json_puts_preserve_conditions_and_extra_attributes() -> Result<()> {
+        let store = token_store()?;
+        let id = store.ids.idp_tokens;
+        store.put_json_if_absent(id, "p", "s", &1, |_| {})?;
+        assert!(matches!(
+            store.put_json_if_absent(id, "p", "s", &2, |_| {}),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(store.get_json::<u32>(id, "p", "s")?, Some(1));
+
+        store.put_json(id, "p", "s", &2, |item| set_ttl(item, Some(42)))?;
+        let condition = ConditionExpr {
+            expression: "#ttl = :expected".into(),
+            expr_attr_names: BTreeMap::from([("#ttl".into(), TTL_ATTR.into())]),
+            expr_attr_values: BTreeMap::from([(
+                ":expected".into(),
+                AttributeValue::N("42".into()),
+            )]),
+        };
+        store.put_json_if(id, "p", "s", &3, condition.clone(), |item| {
+            set_ttl(item, Some(43))
+        })?;
+        assert!(matches!(
+            store.put_json_if(id, "p", "s", &4, condition, |_| {}),
+            Err(Error::Conflict(_))
+        ));
+        let item = store.get_item(id, "p", "s")?.unwrap();
+        assert_eq!(decode_payload::<u32>(&item)?, 3);
+        assert_eq!(item[TTL_ATTR], AttributeValue::N("43".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn json_put_validates_complete_platform_item_before_submission() -> Result<()> {
+        let store = token_store()?;
+        let id = store.ids.idp_tokens;
+        store.put_json(id, "p", "s", &1, |item| {
+            item.insert("blob".into(), AttributeValue::B(vec![0; MAX_ITEM_BYTES]));
+        })?;
+        assert_eq!(store.get_json::<u32>(id, "p", "s")?, Some(1));
+
+        // An unregistered table would return NotFound if the request reached the port.
+        let missing = store.ids.vault_secrets;
+        assert!(matches!(
+            store.put_json(missing, "p", "s", &1, |_| {}),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            store.put_json_if_absent(missing, "p", "s", &1, |item| {
+                item.insert(
+                    "blob".into(),
+                    AttributeValue::B(vec![0; MAX_PLATFORM_ITEM_BYTES]),
+                );
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        Ok(())
     }
 }

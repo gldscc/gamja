@@ -169,6 +169,13 @@ pub fn cmd_exists(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
     RespValue::integer(count as i64)
 }
 
+/// Bound the absolute deadline so even a clock rollback cannot overflow PTTL.
+pub(super) fn expiry_deadline_ms(now: u64, ttl: i64, is_ms: bool) -> Option<u64> {
+    let delta = if is_ms { ttl } else { ttl.checked_mul(1_000)? };
+    let deadline = i64::try_from(now).ok()?.checked_add(delta)?;
+    u64::try_from(deadline).ok()
+}
+
 /// `EXPIRE key seconds` / `PEXPIRE key milliseconds`
 pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool) -> RespValue {
     let cmd_name = if is_ms { "PEXPIRE" } else { "EXPIRE" };
@@ -227,15 +234,7 @@ pub fn cmd_expire(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool)
             }
         }
 
-        let delta_ms = if is_ms {
-            ttl_val as u64
-        } else {
-            let Some(ms) = (ttl_val as u64).checked_mul(1_000) else {
-                return RespValue::error("ERR invalid expire time");
-            };
-            ms
-        };
-        let Some(exp_ms) = engine.now_ms().checked_add(delta_ms) else {
+        let Some(exp_ms) = expiry_deadline_ms(engine.now_ms(), ttl_val, is_ms) else {
             return RespValue::error("ERR invalid expire time");
         };
 
@@ -287,10 +286,14 @@ pub fn cmd_ttl(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], is_ms: bool) ->
         return RespValue::integer(-1);
     };
     let rem_ms = exp_ms.saturating_sub(engine.now_ms());
-    if is_ms {
-        RespValue::integer(rem_ms as i64)
+    let remaining = if is_ms {
+        rem_ms
     } else {
-        RespValue::integer(rem_ms.div_ceil(1_000) as i64)
+        rem_ms.div_ceil(1_000)
+    };
+    match i64::try_from(remaining) {
+        Ok(value) => RespValue::integer(value),
+        Err(_) => RespValue::error("ERR invalid expire time"),
     }
 }
 

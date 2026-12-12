@@ -714,7 +714,7 @@ mod tests {
         use crate::engine::{
             WriteContext, WriteOpKind,
             cdc_gate::CdcEmission,
-            projection::{ItemTransition, apply_item_transition},
+            projection::{ItemTransition, RowPreimage, apply_item_transition},
         };
         use crate::test_support::ReplicatedTableKvBridge;
         use contracts::table::{StreamSpecification, StreamViewType, TableSchemaUpdate};
@@ -745,8 +745,7 @@ mod tests {
                     schema: &schema,
                     partition_id: writer.default_partition_id,
                     key: &tkey("paused", None),
-                    old_item: None,
-                    old_logical_bytes: 0,
+                    old: &RowPreimage::default(),
                     new_item: Some(&item_pk("pk", "paused", "approved")),
                     preencoded_raw: None,
                     timestamp_ms: 1_700_000_001_001,

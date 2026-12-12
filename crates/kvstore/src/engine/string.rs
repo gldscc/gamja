@@ -50,7 +50,7 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         Err(e) => return e,
     };
 
-    let mut ttl_ms: Option<u64> = None;
+    let mut ttl = None;
     let mut only_if_absent = false;
     let mut only_if_present = false;
 
@@ -60,29 +60,15 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             return RespValue::error("ERR syntax error");
         };
         match opt.to_ascii_uppercase().as_str() {
-            "EX" => {
-                if ttl_ms.is_some() || idx + 1 >= args.len() {
+            unit @ ("EX" | "PX") => {
+                if ttl.is_some() || idx + 1 >= args.len() {
                     return RespValue::error("ERR syntax error");
                 }
-                let secs = match schema::parse_i64_arg(&args[idx + 1]) {
-                    Ok(v) if v > 0 => v as u64,
+                let duration = match schema::parse_i64_arg(&args[idx + 1]) {
+                    Ok(v) if v > 0 => v,
                     _ => return RespValue::error("ERR invalid expire time in 'set' command"),
                 };
-                let Some(ms) = secs.checked_mul(1_000) else {
-                    return RespValue::error("ERR invalid expire time in 'set' command");
-                };
-                ttl_ms = Some(ms);
-                idx += 2;
-            }
-            "PX" => {
-                if ttl_ms.is_some() || idx + 1 >= args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                let ms = match schema::parse_i64_arg(&args[idx + 1]) {
-                    Ok(v) if v > 0 => v as u64,
-                    _ => return RespValue::error("ERR invalid expire time in 'set' command"),
-                };
-                ttl_ms = Some(ms);
+                ttl = Some((duration, unit == "PX"));
                 idx += 2;
             }
             "NX" => {
@@ -109,18 +95,20 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
             Err(e) => return e,
         };
         let now = engine.now_ms();
+        let exp_ms = match ttl {
+            Some((duration, is_ms)) => {
+                match super::key_scan::expiry_deadline_ms(now, duration, is_ms) {
+                    Some(exp) => Some(exp),
+                    None => return RespValue::error("ERR invalid expire time in 'set' command"),
+                }
+            }
+            None => None,
+        };
         let live = raw_meta.as_ref().is_some_and(|m| m.is_live(now));
         if (only_if_absent && live) || (only_if_present && !live) {
             return RespValue::Null;
         }
 
-        let exp_ms = match ttl_ms {
-            Some(ms) => match now.checked_add(ms) {
-                Some(exp) => Some(exp),
-                None => return RespValue::error("ERR invalid expire time in 'set' command"),
-            },
-            None => None,
-        };
         let version = match engine.next_version_for_pk(&pk, raw_meta.as_ref()) {
             Ok(v) => v,
             Err(e) => return e,
