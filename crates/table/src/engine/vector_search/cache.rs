@@ -1,4 +1,4 @@
-//! `CachedSpfreshIndex` lifecycle, generation validation, hot posting prefetch, and list selection.
+//! `CachedSpfreshIndex` lifecycle, generation validation, and hot posting prefetch.
 
 use super::{
     list_cache::{CachedPostingEntry, MAX_CACHED_LISTS, ShardedBoundedListMap},
@@ -24,10 +24,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use vector::{
-    DistanceMetricExt, Error as VecError,
-    spfresh::{CentroidDirectory, MicroBatchFusion, PostingList, PostingListId},
-};
+use vector::spfresh::{CentroidDirectory, MicroBatchFusion, PostingList, PostingListId};
 use volume::Snapshot;
 
 /// Lock-free per-`(table_id, vidx_id)` generation counter for `CachedSpfreshIndex` validation.
@@ -260,45 +257,6 @@ impl CachedSpfreshIndex {
     pub(crate) fn cached_raw_vecs_bytes(&self) -> usize {
         self.lists.raw_vecs_bytes()
     }
-}
-
-pub(super) fn select_target_list_ids(
-    dir: &CentroidDirectory,
-    query: &[f32],
-    nprobe: usize,
-    candidate_lists: Option<&[PostingListId]>,
-) -> Result<Vec<PostingListId>> {
-    if nprobe == 0 || dir.entries.is_empty() || query.len() != dir.config.dim {
-        return Ok(Vec::new());
-    }
-    let mut dists: Vec<(f32, PostingListId)> = Vec::with_capacity(nprobe.min(dir.entries.len()));
-    match candidate_lists {
-        None => dir.top_nprobe(query, nprobe, &mut dists),
-        Some(lists) => {
-            if lists.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut seen = HashSet::with_capacity(lists.len());
-            for &list_id in lists {
-                if !seen.insert(list_id) {
-                    continue;
-                }
-                let entry = dir.entry(list_id).ok_or(VecError::InvalidArgument(
-                    "candidate posting list id not found in directory".into(),
-                ))?;
-                let d = dir.config.metric.distance(query, &entry.centroid);
-                dists.push((d, list_id));
-            }
-            let probe = nprobe.min(dists.len());
-            if probe < dists.len() {
-                dists.select_nth_unstable_by(probe - 1, |a, b| {
-                    a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
-                });
-                dists.truncate(probe);
-            }
-        }
-    }
-    Ok(dists.into_iter().map(|(_, lid)| lid).collect())
 }
 
 fn nlist_hint(pk_index: &HashMap<Vec<u8>, PkPostingIndex>) -> usize {

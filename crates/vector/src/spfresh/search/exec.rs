@@ -15,6 +15,7 @@ use super::super::{
     loader::{PostingListLoader, validate_posting_list},
 };
 use super::{
+    ProbePlan,
     parallel::{
         MAX_SEARCH_WORKERS, PARALLEL_MIN_LISTS, PARALLEL_MIN_TOTAL_VECS, ParallelScoreCtx,
         score_rabitq4_lists_parallel,
@@ -22,11 +23,10 @@ use super::{
     scratch::{
         SearchHit, SearchParams, SearchScratch, bounded_candidate_cap, prepare_rerank_buffers,
     },
-    select_candidate_centroids,
 };
 use crate::{
-    DistanceMetric, Error, Quantizer, QuantizerKind, RaBitQ4Quantizer, Result,
-    quantizer::make_quantizer, simd,
+    DistanceMetric, Quantizer, QuantizerKind, RaBitQ4Quantizer, Result, quantizer::make_quantizer,
+    simd,
 };
 
 /// Executes bounded Top-K SPFresh search reading raw rerank vectors directly from the loaded
@@ -144,7 +144,23 @@ where
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
     R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
 {
-    search_spfresh_with_cascade_inner(ctx, allow_id, load_list, rerank_fetch, scratch, true)
+    search_planned(ctx.plan()?, allow_id, load_list, rerank_fetch, scratch)
+}
+
+/// Score exactly the lists chosen by the prefetch plan.
+pub fn search_planned<F, L, R>(
+    plan: ProbePlan<'_>,
+    allow_id: F,
+    load_list: L,
+    rerank_fetch: R,
+    scratch: &mut SearchScratch,
+) -> Result<(Vec<SearchHit>, usize, CascadeStats)>
+where
+    F: FnMut(u64) -> bool,
+    L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
+    R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
+{
+    search_spfresh_with_cascade_inner(plan, allow_id, load_list, rerank_fetch, scratch, true)
 }
 
 #[cfg(test)]
@@ -160,11 +176,18 @@ where
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
     R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
 {
-    search_spfresh_with_cascade_inner(ctx, allow_id, load_list, rerank_fetch, scratch, false)
+    search_spfresh_with_cascade_inner(
+        ctx.plan()?,
+        allow_id,
+        load_list,
+        rerank_fetch,
+        scratch,
+        false,
+    )
 }
 
-fn search_spfresh_with_cascade_inner<F, L, R>(
-    ctx: SpfreshSearchCtx<'_>,
+pub(super) fn search_spfresh_with_cascade_inner<F, L, R>(
+    plan: ProbePlan<'_>,
     mut allow_id: F,
     mut load_list: L,
     mut rerank_fetch: R,
@@ -176,33 +199,11 @@ where
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
     R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
 {
-    let dir = ctx.dir;
-    let query = ctx.query;
-    let params = ctx.params;
-    let candidate_lists = ctx.candidate_lists;
-    dir.config.validate()?;
+    let SpfreshSearchCtx {
+        dir, query, params, ..
+    } = plan.ctx;
     let dim = dir.config.dim;
-    if query.len() != dim {
-        return Err(Error::InvalidArgument("query dimension mismatch".into()));
-    }
-    if params.k == 0 || dir.entries.is_empty() {
-        return Ok((Vec::new(), 0, CascadeStats::default()));
-    }
-    if params.nprobe == 0 || params.oversample == 0 {
-        return Err(Error::InvalidArgument(
-            "nprobe and oversample must be >= 1".into(),
-        ));
-    }
-
-    select_candidate_centroids(
-        dir,
-        query,
-        params.nprobe,
-        candidate_lists,
-        &mut scratch.query.centroid_dists,
-        &mut scratch.query.seen_list_ids,
-    )?;
-    if scratch.query.centroid_dists.is_empty() {
+    if plan.list_ids().is_empty() {
         return Ok((Vec::new(), 0, CascadeStats::default()));
     }
 
@@ -229,23 +230,20 @@ where
     let mut probed_lists = 0usize;
     let mut stats = CascadeStats::default();
 
-    let workers =
-        if allow_parallel && is_rabitq4 && scratch.query.centroid_dists.len() >= PARALLEL_MIN_LISTS
-        {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(MAX_SEARCH_WORKERS)
-        } else {
-            1
-        };
+    let workers = if allow_parallel && is_rabitq4 && plan.list_ids().len() >= PARALLEL_MIN_LISTS {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_SEARCH_WORKERS)
+    } else {
+        1
+    };
 
     if workers > 1
         && let Some(rq) = &rabitq4
     {
-        let mut loaded = Vec::with_capacity(scratch.query.centroid_dists.len());
+        let mut loaded = Vec::with_capacity(plan.list_ids().len());
         let mut total_vecs = 0usize;
-        for idx in 0..scratch.query.centroid_dists.len() {
-            let list_id = scratch.query.centroid_dists[idx].1;
+        for &list_id in plan.list_ids() {
             let list = load_list(list_id)?;
             probed_lists += 1;
             if list.is_empty() {
@@ -301,8 +299,7 @@ where
             candidate_cap,
             rq,
         });
-        for idx in 0..scratch.query.centroid_dists.len() {
-            let list_id = scratch.query.centroid_dists[idx].1;
+        for &list_id in plan.list_ids() {
             let list = load_list(list_id)?;
             probed_lists += 1;
             if list.is_empty() {
