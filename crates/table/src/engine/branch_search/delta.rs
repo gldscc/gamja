@@ -8,6 +8,7 @@ use crate::{
         hybrid::{
             cache::resolve_doc_id_from_snap,
             codec::{SparseDocRecord, extract_payload_attrs},
+            proj::extract_sparse_terms,
         },
     },
     keys,
@@ -21,8 +22,8 @@ use contracts::{
     branch::BranchId,
     slab::SlabPort,
     table::{
-        AttributeValue, Item, MultiVectorIndexSpec, PayloadValue, SparseIndexSpec,
-        SparseTokenizerMode, TableId, TableKey, TableSchema, VectorIndexSpec,
+        AttributeValue, Item, MultiVectorIndexSpec, PayloadValue, SparseIndexSpec, TableId,
+        TableKey, TableSchema, VectorIndexSpec,
     },
 };
 use model::{ClockCache, Error, Result};
@@ -34,7 +35,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use vector::sparse::coalesce_sparse_terms;
 use volume::{Snapshot, Store};
 
 const MAX_CACHED_BRANCH_DELTAS: usize = 16;
@@ -69,7 +69,6 @@ pub(crate) struct DeltaCollectReq<'a> {
 
 type RowPayloadAttrs = Vec<(String, PayloadValue)>;
 type CachedPayloadAttrs = Arc<Vec<RowPayloadAttrs>>;
-pub(super) type ExtractedSparseDoc = (u32, Vec<(u32, f32)>);
 
 /// RAII guard marking an in-flight main-trunk COW pre-image commit so incremental drift refresh
 /// never advances its safe watermark past a concurrently staging write.
@@ -211,10 +210,48 @@ pub(crate) struct SparseBranchDelta {
     pub(crate) postings: HashMap<u32, Vec<(u32, f32)>>,
 }
 
-/// Pre-extracted multi-vector token sets across [`BranchDelta::live_rows`].
+/// Indices of rows with token matrices owned by [`BranchDelta::live_rows`].
 pub(crate) struct MultiVecDeltaView {
-    pub(super) attribute: String,
-    pub(crate) rows: Vec<(usize, Vec<Vec<f32>>)>,
+    attribute: String,
+    pub(super) live_indices: Vec<usize>,
+}
+
+impl MultiVecDeltaView {
+    pub(super) fn tokens<'a>(&self, item: &'a Item) -> Option<&'a [Vec<f32>]> {
+        match item.get(&self.attribute) {
+            Some(AttributeValue::MultiVector(tokens)) => Some(tokens),
+            _ => None,
+        }
+    }
+
+    pub(super) fn index_row(&mut self, idx: usize, item: &Item) {
+        if self.tokens(item).is_some() {
+            self.live_indices.push(idx);
+        }
+    }
+}
+
+/// Absent keys belong to main. A shadowed key either masks main entirely
+/// or points directly into the append-only live rows of this snapshot.
+pub(super) type ShadowedRows = HashMap<TableKey, Option<usize>>;
+
+/// Record a previously unseen overlay or drift key, including tombstones.
+pub(super) fn record_shadowed_row(
+    shadowed: &mut ShadowedRows,
+    live_rows: &mut Vec<LiveBranchRow>,
+    key: TableKey,
+    item: Option<Item>,
+) -> Option<usize> {
+    let ordinal = item.map(|item| {
+        let idx = live_rows.len();
+        live_rows.push(LiveBranchRow {
+            key: key.clone(),
+            item,
+        });
+        idx
+    });
+    shadowed.insert(key, ordinal);
+    ordinal
 }
 
 /// Snapshot-consistent Set 2 (overlay) + Set 3 (main drift) materialized within [`BranchSearchBudget`].
@@ -225,7 +262,7 @@ pub(crate) struct BranchDelta {
     pub(crate) exact_rows: usize,
     pub(crate) drift_scan_stats: ChangeScanStats,
     pub(crate) drift_preimage_lookups: u64,
-    pub(crate) shadowed: Arc<HashSet<TableKey>>,
+    pub(crate) shadowed: Arc<ShadowedRows>,
     pub(crate) live_rows: Arc<Vec<LiveBranchRow>>,
     pub(super) dense_matrices: RwLock<HashMap<String, Arc<DenseDeltaMatrix>>>,
     pub(super) shadowed_doc_ids: RwLock<Option<Arc<HashSet<u32>>>>,
@@ -246,7 +283,7 @@ impl BranchDelta {
             after_exclusive: None,
             forward: true,
         };
-        let mut shadowed: HashSet<TableKey> = HashSet::new();
+        let mut shadowed = ShadowedRows::new();
         let mut live_rows: Vec<LiveBranchRow> = Vec::new();
 
         // Set 2: Overlay rows across the branch ancestor chain (leaf -> oldest ancestor).
@@ -258,18 +295,13 @@ impl BranchDelta {
                     break;
                 };
                 let key = keys::decode_row_key(req.table_id, raw_uk)?;
-                if !shadowed.contains(&key) {
+                if !shadowed.contains_key(&key) {
                     check_budget(shadowed.len().saturating_add(1), req.budget)?;
-                    if let Some(raw_val) = val_opt
-                        && !row_is_expired(raw_val)
-                    {
-                        let item = req.view.decode_row(req.snap, req.slab, raw_val)?;
-                        live_rows.push(LiveBranchRow {
-                            key: key.clone(),
-                            item,
-                        });
-                    }
-                    shadowed.insert(key);
+                    let item = val_opt
+                        .filter(|raw| !row_is_expired(raw))
+                        .map(|raw| req.view.decode_row(req.snap, req.slab, raw))
+                        .transpose()?;
+                    record_shadowed_row(&mut shadowed, &mut live_rows, key, item);
                 }
                 scanner.discard_head();
             }
@@ -302,20 +334,14 @@ impl BranchDelta {
                     continue;
                 }
                 let key = keys::decode_row_key(req.table_id, &entry.key)?;
-                if shadowed.contains(&key) {
+                if shadowed.contains_key(&key) {
                     continue;
                 }
                 check_budget(shadowed.len().saturating_add(1), req.budget)?;
                 let preimage =
                     read_hist_preimage(req.snap, req.slab, req.view, &entry.key, entry.generation)?;
                 drift_preimage_lookups = drift_preimage_lookups.saturating_add(1);
-                if let Some(item) = preimage {
-                    live_rows.push(LiveBranchRow {
-                        key: key.clone(),
-                        item,
-                    });
-                }
-                shadowed.insert(key);
+                record_shadowed_row(&mut shadowed, &mut live_rows, key, preimage);
             }
 
             let Some(next) = page.next_cursor else {
@@ -340,13 +366,6 @@ impl BranchDelta {
             sparse_deltas: RwLock::new(HashMap::new()),
             multivec_views: RwLock::new(HashMap::new()),
         })
-    }
-
-    pub(crate) fn live_item_by_key(&self, key: &TableKey) -> Option<&Item> {
-        self.live_rows
-            .iter()
-            .find(|r| &r.key == key)
-            .map(|r| &r.item)
     }
 
     pub(crate) fn dense_matrix(&self, vidx: &VectorIndexSpec) -> Arc<DenseDeltaMatrix> {
@@ -383,7 +402,7 @@ impl BranchDelta {
             return Ok(Arc::clone(existing));
         }
         let mut ids = HashSet::with_capacity(self.shadowed.len());
-        for key in self.shadowed.iter() {
+        for key in self.shadowed.keys() {
             if let Some(doc_id) = resolve_doc_id_from_snap(snap, table_id, key)? {
                 ids.insert(doc_id);
             }
@@ -437,7 +456,7 @@ impl BranchDelta {
         let mut live_doc_lens = vec![0u32; self.live_rows.len()];
         let mut postings: HashMap<u32, Vec<(u32, f32)>> = HashMap::new();
         for (idx, row) in self.live_rows.iter().enumerate() {
-            let Some((dl, terms)) = extract_item_sparse(spec, &row.item)? else {
+            let Some((dl, terms)) = extract_sparse_terms(spec, Some(&row.item))? else {
                 continue;
             };
             doc_count_delta += 1;
@@ -465,16 +484,14 @@ impl BranchDelta {
         if let Some(existing) = self.multivec_views.read().get(&spec.name) {
             return Arc::clone(existing);
         }
-        let mut rows = Vec::with_capacity(self.live_rows.len());
-        for (idx, row) in self.live_rows.iter().enumerate() {
-            if let Some(AttributeValue::MultiVector(doc_tokens)) = row.item.get(&spec.attribute) {
-                rows.push((idx, doc_tokens.clone()));
-            }
-        }
-        let built = Arc::new(MultiVecDeltaView {
+        let mut view = MultiVecDeltaView {
             attribute: spec.attribute.clone(),
-            rows,
-        });
+            live_indices: Vec::with_capacity(self.live_rows.len()),
+        };
+        for (idx, row) in self.live_rows.iter().enumerate() {
+            view.index_row(idx, &row.item);
+        }
+        let built = Arc::new(view);
         let mut guard = self.multivec_views.write();
         Arc::clone(guard.entry(spec.name.clone()).or_insert(built))
     }
@@ -524,31 +541,4 @@ fn read_chain_overlay_gens(snap: &Snapshot, view: &View) -> Result<Vec<u64>> {
         }
     }
     Ok(gens)
-}
-
-pub(super) fn extract_item_sparse(
-    spec: &SparseIndexSpec,
-    item: &Item,
-) -> Result<Option<ExtractedSparseDoc>> {
-    let Some(val) = item.get(&spec.attribute) else {
-        return Ok(None);
-    };
-    match (spec.tokenizer, val) {
-        (SparseTokenizerMode::UnicodeWordCjk2Gram, AttributeValue::S(text)) => {
-            let (tf_pairs, total_tokens) = vector::tokenize_for_bm25(text);
-            let terms = tf_pairs
-                .into_iter()
-                .map(|(tid, tf)| (tid, tf as f32))
-                .collect();
-            Ok(Some((total_tokens.max(1), terms)))
-        }
-        (SparseTokenizerMode::PreTokenizedSparse, AttributeValue::SparseVector(sv)) => {
-            let terms = coalesce_sparse_terms(sv.iter().copied())?;
-            let term_len = model::binary::checked_u32_len(terms.len(), "sparse terms")?.max(1);
-            Ok(Some((term_len, terms)))
-        }
-        _ => Err(Error::InvalidArgument(
-            "sparse attribute type does not match SparseIndexSpec tokenizer mode".into(),
-        )),
-    }
 }

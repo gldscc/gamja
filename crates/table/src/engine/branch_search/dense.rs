@@ -6,7 +6,7 @@
 
 use super::{
     BranchSearchBudget, MAX_MAIN_REQUERIES, cmp_table_key,
-    delta::{BranchDelta, DeltaCollectReq, DeltaScanPrefix},
+    delta::{BranchDelta, DeltaCollectReq, DeltaScanPrefix, ShadowedRows},
     hydrate_main_row_optional,
 };
 use crate::{
@@ -27,10 +27,7 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use std::{
-    cmp::Ordering,
-    collections::{BinaryHeap, HashSet},
-};
+use std::{cmp::Ordering, collections::BinaryHeap};
 use vector::DistanceMetricExt;
 use volume::Snapshot;
 
@@ -222,7 +219,7 @@ pub(super) fn query_main_dense_bounded(
     vidx: &VectorIndexSpec,
     target_pk: Option<&KeyScalar>,
     base_k: usize,
-    shadowed: &HashSet<TableKey>,
+    shadowed: &ShadowedRows,
 ) -> Result<(Vec<(f32, TableKey)>, usize)> {
     run_bounded_dense_expansion(base_k, shadowed, |request_k| {
         engine.gather_vector_candidates_with_k(snap, req, vidx, target_pk, request_k, 1)
@@ -231,7 +228,7 @@ pub(super) fn query_main_dense_bounded(
 
 pub(super) fn run_bounded_dense_expansion<F>(
     base_k: usize,
-    shadowed: &HashSet<TableKey>,
+    shadowed: &ShadowedRows,
     mut query_fn: F,
 ) -> Result<(Vec<(f32, TableKey)>, usize)>
 where
@@ -252,7 +249,7 @@ where
         } else {
             res.candidates[..window]
                 .iter()
-                .filter(|(_, k)| shadowed.contains(k))
+                .filter(|(_, k)| shadowed.contains_key(k))
                 .count()
         };
         let unshadowed_in_window = window.saturating_sub(shadowed_in_window);
@@ -263,7 +260,7 @@ where
             } else {
                 res.candidates
                     .into_iter()
-                    .filter(|(_, k)| !shadowed.contains(k))
+                    .filter(|(_, k)| !shadowed.contains_key(k))
                     .collect()
             };
             break;
@@ -274,7 +271,7 @@ where
             final_candidates = res
                 .candidates
                 .into_iter()
-                .filter(|(_, k)| !shadowed.contains(k))
+                .filter(|(_, k)| !shadowed.contains_key(k))
                 .collect();
             break;
         }

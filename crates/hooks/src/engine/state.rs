@@ -7,7 +7,11 @@ use contracts::{
     events::{CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry},
     secret::REDACTED,
 };
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
 
 #[derive(Clone)]
 pub(super) struct RegisteredHook {
@@ -26,18 +30,22 @@ impl fmt::Debug for RegisteredHook {
     }
 }
 
-pub(super) type DedupKey = (String, String, String);
+type DedupKey = (String, String, String);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct DedupEntry {
-    pub(super) seen_ms: u64,
-    pub(super) expires_at_ms: u64,
+// Field order determines eviction priority, with the key breaking exact ties.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct DedupEntry {
+    expires_at_ms: u64,
+    seen_ms: u64,
 }
 
 #[derive(Default)]
 pub(super) struct EngineState {
     pub(super) hooks: BTreeMap<String, RegisteredHook>,
-    pub(super) dedup_seen_ms: BTreeMap<DedupKey, DedupEntry>,
+    dedup: BTreeMap<Arc<DedupKey>, DedupEntry>,
+    by_expiry: BTreeSet<(DedupEntry, Arc<DedupKey>)>,
+    #[cfg(test)]
+    expiry_visits: usize,
 }
 
 pub(super) struct DeliveryOutcome {
@@ -48,35 +56,28 @@ pub(super) struct DeliveryOutcome {
 }
 
 impl EngineState {
-    pub(super) fn prune_dedup_entries(&mut self, now_ms: u64) {
-        self.dedup_seen_ms
-            .retain(|_, entry| entry.expires_at_ms > now_ms);
+    pub(super) fn dedup_cache_len(&self) -> usize {
+        self.dedup.len()
     }
 
-    pub(super) fn record_dedup_entry(
-        &mut self,
-        key: DedupKey,
-        entry: DedupEntry,
-        max_entries: usize,
-    ) {
-        if max_entries == 0 {
-            self.dedup_seen_ms.clear();
-            return;
+    fn evict_first(&mut self) {
+        if let Some((_, key)) = self.by_expiry.pop_first() {
+            self.dedup.remove(&key);
         }
-        if !self.dedup_seen_ms.contains_key(&key) {
-            while self.dedup_seen_ms.len() >= max_entries {
-                let oldest_key = self
-                    .dedup_seen_ms
-                    .iter()
-                    .min_by_key(|(k, v)| (v.expires_at_ms, v.seen_ms, *k))
-                    .map(|(k, _)| k.clone());
-                let Some(evict_key) = oldest_key else {
-                    break;
-                };
-                self.dedup_seen_ms.remove(&evict_key);
+    }
+
+    // Each expired entry is visited once across all matching hooks.
+    fn prune_expired(&mut self, now_ms: u64) {
+        while let Some((entry, _)) = self.by_expiry.first() {
+            #[cfg(test)]
+            {
+                self.expiry_visits += 1;
             }
+            if entry.expires_at_ms > now_ms {
+                break;
+            }
+            self.evict_first();
         }
-        self.dedup_seen_ms.insert(key, entry);
     }
 
     /// Returns `true` when the event is suppressed as a duplicate within `dedup_window_secs`.
@@ -88,29 +89,35 @@ impl EngineState {
         now_ms: u64,
         max_entries: usize,
     ) -> bool {
-        if dedup_window_secs == 0 {
+        if max_entries == 0 || dedup_window_secs == 0 {
             return false;
         }
+        self.prune_expired(now_ms);
         let key = (
             hook_id.to_owned(),
             event.event_type.clone(),
             event.subject.clone(),
         );
         let window_ms = dedup_window_secs.saturating_mul(1000);
-        if let Some(&entry) = self.dedup_seen_ms.get(&key)
-            && entry.expires_at_ms > now_ms
-            && now_ms.saturating_sub(entry.seen_ms) < window_ms
-        {
-            return true;
-        }
-        self.record_dedup_entry(
-            key,
-            DedupEntry {
-                seen_ms: now_ms,
-                expires_at_ms: now_ms.saturating_add(window_ms),
-            },
-            max_entries,
-        );
+        let key = if let Some((stored, &entry)) = self.dedup.get_key_value(&key) {
+            if now_ms.saturating_sub(entry.seen_ms) < window_ms {
+                return true;
+            }
+            // A shorter hook window can replace a still-live entry.
+            self.by_expiry.remove(&(entry, Arc::clone(stored)));
+            Arc::clone(stored)
+        } else {
+            if self.dedup.len() >= max_entries {
+                self.evict_first();
+            }
+            Arc::new(key)
+        };
+        let entry = DedupEntry {
+            seen_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(window_ms),
+        };
+        self.by_expiry.insert((entry, Arc::clone(&key)));
+        self.dedup.insert(key, entry);
         false
     }
 
@@ -208,5 +215,108 @@ mod tests {
         let dbg = format!("{hook:?}");
         assert!(dbg.contains(REDACTED));
         assert!(!dbg.contains(secret_val));
+    }
+
+    fn event() -> CloudEvent {
+        CloudEvent::new(
+            "evt-1",
+            "gamja/agent",
+            "io.gamja.node.slow",
+            1000,
+            "node-1",
+            contracts::events::EventSeverity::Warning,
+            serde_json::json!({}),
+        )
+    }
+
+    #[test]
+    fn dedup_eviction_orders_by_expiry_then_seen_then_key() {
+        let mut state = EngineState::default();
+        let event = event();
+        for (id, window, now) in [("a", 10, 0), ("c", 3, 0), ("b", 3, 0), ("d", 2, 1000)] {
+            assert!(!state.check_and_record_dedup(id, &event, window, now, 4));
+        }
+        for (id, victim) in [("e", "b"), ("f", "c"), ("g", "d")] {
+            assert!(!state.check_and_record_dedup(id, &event, 20, 1500, 4));
+            assert!(state.dedup.keys().all(|key| key.0 != victim));
+            assert_eq!(state.dedup.len(), 4);
+            assert_eq!(state.by_expiry.len(), 4);
+        }
+    }
+
+    #[test]
+    fn dedup_disabled_refresh_and_exact_expiry_leave_no_stale_index() {
+        let mut state = EngineState::default();
+        let event = event();
+        for (window, cap) in [(1, 0), (0, 1)] {
+            assert!(!state.check_and_record_dedup("a", &event, window, 0, cap));
+            assert!(state.dedup.is_empty() && state.by_expiry.is_empty());
+        }
+        assert!(!state.check_and_record_dedup("a", &event, 10, 0, 1));
+        assert!(state.check_and_record_dedup("a", &event, 1, 999, 1));
+        assert!(!state.check_and_record_dedup("a", &event, 1, 1000, 1));
+        assert_eq!(state.by_expiry.len(), 1);
+        assert!(!state.check_and_record_dedup("a", &event, 60, 2000, 1));
+        assert!(state.check_and_record_dedup("a", &event, 60, 10000, 1));
+        state.prune_expired(62000);
+        assert!(state.dedup.is_empty() && state.by_expiry.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispatch_visits_only_the_expiry_frontier_after_filtering() {
+        use super::super::{DEFAULT_MAX_DEDUP_ENTRIES as CAP, HookEngine};
+        use contracts::events::HookUpsertRequest;
+        let engine = HookEngine::new(HookDispatcherConfig::default()).unwrap();
+        let event = event();
+        {
+            let mut state = engine.lock_state().unwrap();
+            for i in 0..CAP {
+                state.check_and_record_dedup(&format!("hook-{i}"), &event, 60, 0, CAP);
+            }
+            state.expiry_visits = 0;
+        }
+        let mut miss = event.clone();
+        miss.event_type = "io.gamja.node.healthy".into();
+        let mut registered = 0;
+        for count in [1, 100, 1000] {
+            for i in registered..count {
+                engine
+                    .upsert_hook(&HookUpsertRequest {
+                        id: format!("hook-{i}"),
+                        name: "alerts".into(),
+                        preset: HookTargetPreset::Webhook,
+                        url: "https://hooks.example.test/v1/events".into(),
+                        secret: None,
+                        enabled: true,
+                        dedup_window_secs: 60,
+                        filter: HookEventFilter {
+                            event_types: vec![event.event_type.clone()],
+                            ..Default::default()
+                        },
+                    })
+                    .unwrap();
+            }
+            registered = count;
+            let reports = engine.dispatch_event_at(&miss, 1000).await.unwrap();
+            assert_eq!(reports.len(), count);
+            assert!(reports.iter().all(|r| r.skipped_filter));
+            assert_eq!(engine.lock_state().unwrap().expiry_visits, 0);
+            let reports = engine.dispatch_event_at(&event, 1000).await.unwrap();
+            assert_eq!(reports.len(), count);
+            assert!(reports.iter().all(|r| r.suppressed_dedup));
+            let mut state = engine.lock_state().unwrap();
+            assert_eq!(state.expiry_visits, count);
+            state.expiry_visits = 0;
+        }
+        let mut state = engine.lock_state().unwrap();
+        for i in 0..1000 {
+            state.check_and_record_dedup(&format!("new-{i}"), &event, 60, 2000, CAP);
+        }
+        assert_eq!(state.expiry_visits, 1000);
+        assert_eq!(state.by_expiry.len(), CAP);
+        assert_eq!(state.dedup.len(), CAP);
+        state.prune_expired(60000);
+        assert_eq!(state.dedup.len(), 1000);
+        assert_eq!(state.by_expiry.len(), 1000);
     }
 }

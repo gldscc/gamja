@@ -16,11 +16,12 @@ use crate::{
 use contracts::{
     slab::SlabPort,
     table::{
-        AbortTransactReq, AttributeValue, CommitTransactReq, PartitionId, PrepareTransactReq,
-        QuantizationKind, TableId, TableKey, TablePort, TransactId, TransactWriteAction,
+        AbortTransactReq, AttributeValue, CommitTransactReq, KeyScalar, PartitionId,
+        PrepareTransactReq, QuantizationKind, SplitPurgeReq, SplitSealReq, TableId, TableKey,
+        TablePort, TransactId, TransactWriteAction,
     },
 };
-use model::Result;
+use model::{Error, Result};
 
 #[test]
 fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Result<()> {
@@ -200,4 +201,126 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
     assert_zero_residual_storage(&cluster.primary_stores, &[tid, split_tid], &cluster.slab)?;
     assert_zero_residual_storage(&cluster.follower_stores, &[tid, split_tid], &cluster.slab)?;
     Ok(())
+}
+
+fn assert_rejected_purges(cluster: &K4TableCluster, req: &SplitPurgeReq) -> Result<()> {
+    let tid = req.table_id;
+    let mid = KeyScalar::String("b".into()).encode_order_key()?;
+    let end = req.keep_end_pk.as_ref().expect("bounded keep range");
+    for s in 0..cluster.shard_count() {
+        let engine = &cluster.primary_engines[s];
+        let before = engine.table_metrics(tid)?;
+        let primary = cluster.primary_stores[s].generation()?;
+        let follower = cluster.follower_stores[s].generation()?;
+        for (start, stop, op_id) in [
+            (vec![], Some(vec![]), req.op_id),
+            (end.clone(), Some(mid.clone()), req.op_id),
+            (vec![], Some(vec![]), 0),
+        ] {
+            assert!(matches!(
+                engine.purge_fenced_out_split_range(&SplitPurgeReq {
+                    keep_start_pk: start,
+                    keep_end_pk: stop,
+                    op_id,
+                    ..req.clone()
+                }),
+                Err(Error::InvalidArgument(_))
+            ));
+        }
+        for (start, stop, op_id) in [
+            (mid.clone(), Some(end.clone()), req.op_id),
+            (vec![], Some(mid.clone()), req.op_id),
+            (vec![], None, req.op_id),
+            (vec![], Some(end.clone()), req.op_id - 1),
+        ] {
+            assert!(matches!(
+                engine.purge_fenced_out_split_range(&SplitPurgeReq {
+                    keep_start_pk: start,
+                    keep_end_pk: stop,
+                    op_id,
+                    ..req.clone()
+                }),
+                Err(Error::Conflict(_))
+            ));
+        }
+        let after = engine.table_metrics(tid)?;
+        assert_eq!(after.item_count, before.item_count);
+        assert_eq!(after.total_bytes, before.total_bytes);
+        assert_eq!(cluster.primary_stores[s].generation()?, primary);
+        assert_eq!(cluster.follower_stores[s].generation()?, follower);
+    }
+    Ok(())
+}
+
+#[test]
+fn guarded_split_purge_requires_persisted_range_after_failover() -> Result<()> {
+    let mut cluster = K4TableCluster::new("guarded-purge")?;
+    let tid = TableId(18_903);
+    let schema = full_schema(tid, "guarded-purge", QuantizationKind::Float32, 4, 4);
+    let req = SplitPurgeReq {
+        table_id: tid,
+        keep_start_pk: vec![],
+        keep_end_pk: Some(KeyScalar::String("c".into()).encode_order_key()?),
+        after_row_key: None,
+        op_id: 42,
+    };
+    for (s, engine) in cluster.primary_engines.iter().enumerate() {
+        engine.create_table(&schema)?;
+        for pk in ["a", "b", "c"] {
+            let mut item = make_item(pk, 1, 1, "split", "payload", None, None);
+            item.insert(
+                "payload".into(),
+                AttributeValue::B(vec![pk.as_bytes()[0] + s as u8; 20 * 1024]),
+            );
+            put(engine, tid, item)?;
+        }
+        engine.seal_split_range(
+            &SplitSealReq::conditional(tid, vec![], req.keep_end_pk.clone(), 0, req.op_id)
+                .with_op_id(req.op_id),
+        )?;
+        assert_eq!(
+            cluster.follower_engines[s].split_state(tid)?,
+            engine.split_state(tid)?
+        );
+        assert!(matches!(
+            cluster.follower_engines[s].purge_fenced_out_split_range(&req),
+            Err(Error::Conflict(_))
+        ));
+    }
+    assert!(slab_live_extent_count(&cluster.slab) > 0);
+    assert_rejected_purges(&cluster, &req)?;
+
+    // Promote the persisted follower images and replicate back to the former primaries.
+    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+    cluster.restart();
+    assert_rejected_purges(&cluster, &req)?;
+    for (s, engine) in cluster.primary_engines.iter().enumerate() {
+        assert_eq!(engine.table_metrics(tid)?.item_count, 3);
+        let page = engine.purge_fenced_out_split_range(&req)?;
+        assert_eq!(page.purged, 1);
+        assert!(page.complete);
+        assert_eq!(
+            cluster.follower_engines[s].table_metrics(tid)?.item_count,
+            2
+        );
+        let retry = engine.purge_fenced_out_split_range(&req)?;
+        assert!(retry.complete && retry.purged == 0);
+        engine.seal_split_range(
+            &SplitSealReq::conditional(tid, vec![], req.keep_end_pk.clone(), req.op_id, 0)
+                .with_op_id(req.op_id),
+        )?;
+    }
+    let retained = vec![vec![tkey("a", Some(1)), tkey("b", Some(1))]; cluster.shard_count()];
+    assert_primary_to_follower_failover_parity(&mut cluster, tid, &retained)?;
+    assert_rejected_purges(&cluster, &req)?;
+    for engine in &cluster.primary_engines {
+        let replay = engine.purge_fenced_out_split_range(&req)?;
+        assert!(replay.complete && replay.purged == 0);
+        assert_eq!(engine.table_metrics(tid)?.item_count, 2);
+        engine.delete_table(tid)?;
+    }
+    cluster.slab.seal_active_slab()?;
+    cluster.slab.compact()?;
+    assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+    assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)
 }

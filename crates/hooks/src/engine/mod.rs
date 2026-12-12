@@ -28,7 +28,6 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
-use tokio::sync::Semaphore;
 use transport::http_client::{
     HostResolver, HttpClient, HttpClientConfig, SsrfSafeResolver, TlsMode,
 };
@@ -160,10 +159,7 @@ impl HookEngine {
     }
 
     pub fn dedup_cache_len(&self) -> usize {
-        self.state
-            .lock()
-            .map(|s| s.dedup_seen_ms.len())
-            .unwrap_or(0)
+        self.state.lock().map(|s| s.dedup_cache_len()).unwrap_or(0)
     }
 
     /// Evaluate whether `event` matches `filter` (`min_severity`, `event_types`, `subjects`, `tenant_scope`).
@@ -190,39 +186,40 @@ impl HookEngine {
         event
             .validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
-        let enabled_hooks: Vec<HookConfig> = self
-            .list_hooks()
-            .into_iter()
-            .filter(|hook| hook.enabled)
+        // Snapshot registry order only. The delivery gate checks the current
+        // filter, dedup state and circuit when a slot becomes available.
+        let hook_ids: Vec<_> = self
+            .lock_state()?
+            .hooks
+            .iter()
+            .filter(|(_, hook)| hook.config.enabled)
+            .map(|(id, _)| id.clone())
             .collect();
-        if enabled_hooks.is_empty() {
+        if hook_ids.is_empty() {
             return Ok(Vec::new());
         }
 
         const MAX_CONCURRENT_FANOUT: usize = 16;
-        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FANOUT));
+        let mut ordered = vec![None; hook_ids.len()];
+        let mut pending = hook_ids.into_iter().enumerate();
         let mut join_set = tokio::task::JoinSet::new();
-        let total = enabled_hooks.len();
         let shared_event = Arc::new(event.clone());
 
-        for (idx, hook) in enabled_hooks.into_iter().enumerate() {
-            let engine = self.clone();
-            let event = Arc::clone(&shared_event);
-            let permit_sem = Arc::clone(&sem);
-            join_set.spawn(async move {
-                let _permit = permit_sem
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| HookError::Internal(format!("fanout semaphore closed: {e}")))?;
-                let report = engine
-                    .dispatch_to_hook(&hook.id, &event, now_ms, true)
-                    .await?;
-                Ok::<(usize, HookDispatchReport), HookError>((idx, report))
-            });
-        }
-
-        let mut ordered: Vec<Option<HookDispatchReport>> = vec![None; total];
-        while let Some(res) = join_set.join_next().await {
+        loop {
+            let available = MAX_CONCURRENT_FANOUT - join_set.len();
+            for (idx, hook_id) in pending.by_ref().take(available) {
+                let engine = self.clone();
+                let event = Arc::clone(&shared_event);
+                join_set.spawn(async move {
+                    engine
+                        .dispatch_to_hook(&hook_id, &event, now_ms, true)
+                        .await
+                        .map(|report| (idx, report))
+                });
+            }
+            let Some(res) = join_set.join_next().await else {
+                break;
+            };
             let (idx, report) =
                 res.map_err(|e| HookError::Internal(format!("hook fanout task failed: {e}")))??;
             ordered[idx] = Some(report);

@@ -1,11 +1,15 @@
 //! O(k) generation-bounded incremental refresh for cached [`BranchDelta`] across snapshot advances.
 
 use super::delta::{
-    BranchDelta, BranchDeltaCache, BranchDeltaCacheKey, DeltaCollectReq, ExtractedSparseDoc,
-    LiveBranchRow, check_budget, extract_item_sparse, read_hist_preimage,
+    BranchDelta, BranchDeltaCache, BranchDeltaCacheKey, DeltaCollectReq, check_budget,
+    read_hist_preimage, record_shadowed_row,
 };
 use crate::{
-    engine::hybrid::{cache::resolve_doc_id_from_snap, codec::SparseDocRecord},
+    engine::hybrid::{
+        cache::resolve_doc_id_from_snap,
+        codec::SparseDocRecord,
+        proj::{ExtractedSparseTerms, extract_sparse_terms},
+    },
     keys,
 };
 use branch::{ChangeScanStats, MAX_CHANGE_SCAN_LIMIT, changed_since_counted};
@@ -23,7 +27,7 @@ struct RawTouchedKey {
 
 struct PreparedSparseUpdate {
     index_name: String,
-    pre_sparse: Option<ExtractedSparseDoc>,
+    pre_sparse: Option<ExtractedSparseTerms>,
     cur_sparse: Option<SparseDocRecord>,
 }
 
@@ -157,7 +161,7 @@ fn scan_incremental_drift(
             if !seen.insert(key.clone()) {
                 continue;
             }
-            let was_shadowed = existing.shadowed.contains(&key);
+            let was_shadowed = existing.shadowed.contains_key(&key);
             if !was_shadowed {
                 new_shadowed = new_shadowed.saturating_add(1);
                 check_budget(existing.exact_rows.saturating_add(new_shadowed), req.budget)?;
@@ -212,11 +216,7 @@ fn prepare_drift_updates(
 
         let mut sparse_updates = Vec::with_capacity(sparse_specs.len());
         for spec in &sparse_specs {
-            let pre_sparse = preimage
-                .as_ref()
-                .map(|doc| extract_item_sparse(spec, doc))
-                .transpose()?
-                .flatten();
+            let pre_sparse = extract_sparse_terms(spec, preimage.as_ref())?;
             let cur_sparse = match current_doc_id {
                 Some(doc_id) => {
                     let sidx_id = keys::deterministic_index_id(&spec.name);
@@ -347,9 +347,10 @@ fn apply_prepared_updates(delta: &mut BranchDelta, plan: IncrementalRefreshPlan)
             ids.insert(doc_id);
         }
 
-        let new_live_idx = if !upd.was_shadowed {
-            shadowed.insert(upd.key.clone());
-            if let Some(item) = upd.preimage {
+        let new_live_idx = if upd.was_shadowed {
+            None
+        } else {
+            if let Some(item) = &upd.preimage {
                 let idx = live_rows.len();
                 for mat_arc in dense_matrices.values_mut() {
                     if let Some(mat) = Arc::get_mut(mat_arc)
@@ -361,20 +362,13 @@ fn apply_prepared_updates(delta: &mut BranchDelta, plan: IncrementalRefreshPlan)
                     }
                 }
                 for mv_arc in multivec_views.values_mut() {
-                    if let Some(mv) = Arc::get_mut(mv_arc)
-                        && let Some(AttributeValue::MultiVector(toks)) = item.get(&mv.attribute)
-                    {
-                        mv.rows.push((idx, toks.clone()));
+                    if let Some(mv) = Arc::get_mut(mv_arc) {
+                        mv.index_row(idx, item);
                     }
                 }
-                live_rows.push(LiveBranchRow { key: upd.key, item });
                 added_live_row = true;
-                Some(idx)
-            } else {
-                None
             }
-        } else {
-            None
+            record_shadowed_row(shadowed, live_rows, upd.key, upd.preimage)
         };
 
         for sp in upd.sparse_updates {

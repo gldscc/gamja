@@ -120,6 +120,13 @@ impl TableEngine {
         branch::changed_since_counted(&snap, key_prefix, base_generation, cursor, limit)
     }
 
+    /// Last open-time backfill failure, shared across engine clones until a retry finishes.
+    /// The durable marker alone governs query readiness. Retry one bounded batch with
+    /// [Self::backfill_branch_history_index_step] and check its `finished` flag.
+    pub fn branch_history_backfill_error(&self) -> Option<std::sync::Arc<Error>> {
+        self.history_backfill_error.lock().clone()
+    }
+
     /// Execute one bounded, crash-resumable backfill batch from `\x82branch_hist/` to
     /// `\x82branch_hgen/` through this engine's [`contracts::storage::KvDurabilityPort`].
     pub fn backfill_branch_history_index_step(
@@ -129,12 +136,20 @@ impl TableEngine {
         branch::backfill_history_index_step_with(&self.store, batch_limit, |ops| {
             self.commit_branch_backfill_ops(ops)
         })
+        .inspect(|step| {
+            if step.finished {
+                self.history_backfill_error.lock().take();
+            }
+        })
     }
 
     /// Run resumable `\x82branch_hist/` -> `\x82branch_hgen/` backfill to completion.
     pub fn backfill_branch_history_index(&self) -> Result<BackfillReport> {
         branch::backfill_history_index_with(&self.store, DEFAULT_BACKFILL_BATCH, |ops| {
             self.commit_branch_backfill_ops(ops)
+        })
+        .inspect(|_| {
+            self.history_backfill_error.lock().take();
         })
     }
 
