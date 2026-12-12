@@ -6,7 +6,7 @@
 
 use contracts::table::{
     AttributeValue, ConditionExpr, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq, Item,
-    KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort,
+    KeyCondition, KeyScalar, MAX_PLATFORM_ITEM_BYTES, MAX_QUERY_LIMIT, PartitionDirectoryPort,
     PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TableName,
     TablePort,
     platform_specs::{
@@ -246,6 +246,17 @@ impl VaultStore {
         forward: bool,
         limit: usize,
     ) -> Result<Vec<Item>> {
+        let req = Self::pk_query(table_id, pk, sk_prefix, forward, limit);
+        Ok(self.table.query(&req)?.items)
+    }
+
+    fn pk_query(
+        table_id: TableId,
+        pk: &str,
+        sk_prefix: Option<&str>,
+        forward: bool,
+        limit: usize,
+    ) -> QueryReq {
         let mut expr_attr_values = BTreeMap::new();
         expr_attr_values.insert(":pk".to_owned(), AttributeValue::S(pk.to_owned()));
         let expression = if let Some(prefix) = sk_prefix {
@@ -254,7 +265,7 @@ impl VaultStore {
         } else {
             "pk = :pk".to_owned()
         };
-        let resp = self.table.query(&QueryReq {
+        QueryReq {
             table_id,
             index_name: None,
             key_condition: KeyCondition {
@@ -267,10 +278,64 @@ impl VaultStore {
             expr_attr_names: BTreeMap::new(),
             consistent_read: true,
             scan_index_forward: forward,
-            limit: limit.clamp(1, 1024),
+            limit: limit.clamp(1, MAX_QUERY_LIMIT),
             exclusive_start_key: None,
-        })?;
-        Ok(resp.items)
+        }
+    }
+
+    /// Visit a forward range one consistent page at a time. The initial bound
+    /// need not exist. Only a storage continuation advances subsequent pages.
+    pub(crate) fn visit_pk_after(
+        &self,
+        table_id: TableId,
+        pk: &str,
+        after: Option<&str>,
+        mut remaining: Option<usize>,
+        mut visit: impl FnMut(&Item) -> Result<()>,
+    ) -> Result<()> {
+        let mut req = Self::pk_query(table_id, pk, None, true, MAX_QUERY_LIMIT);
+        if let Some(sk) = after {
+            req.key_condition.expression.push_str(" AND sk > :after");
+            req.key_condition
+                .expr_attr_values
+                .insert(":after".into(), AttributeValue::S(sk.into()));
+        }
+        while remaining != Some(0) {
+            req.limit = remaining.unwrap_or(MAX_QUERY_LIMIT).min(MAX_QUERY_LIMIT);
+            let page = self.table.query(&req)?;
+            if page.items.len() > req.limit {
+                return Err(Error::corruption("oversized vault query page"));
+            }
+            for item in &page.items {
+                visit(item)?;
+            }
+            remaining = remaining.map(|n| n - page.items.len());
+            let Some(next) = page.last_evaluated_key else {
+                break;
+            };
+            let Some(KeyScalar::String(sk)) = &next.sk else {
+                return Err(Error::corruption("invalid vault query continuation"));
+            };
+            if !matches!(&next.pk, KeyScalar::String(value) if value == pk) {
+                return Err(Error::corruption(
+                    "vault query continuation changed partition",
+                ));
+            }
+            let previous = match &req.exclusive_start_key {
+                Some(TableKey {
+                    sk: Some(KeyScalar::String(old)),
+                    ..
+                }) => Some(old.as_str()),
+                _ => after,
+            };
+            if previous.is_some_and(|old| old >= sk.as_str()) {
+                return Err(Error::corruption(
+                    "vault query continuation did not advance",
+                ));
+            }
+            req.exclusive_start_key = Some(next);
+        }
+        Ok(())
     }
 
     pub fn query_gsi(

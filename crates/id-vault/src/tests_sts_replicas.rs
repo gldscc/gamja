@@ -35,6 +35,8 @@ struct FailingTable {
     inner: Arc<dyn TablePort>,
     table: TableId,
     fail: AtomicBool,
+    reads: Mutex<Vec<QueryReq>>,
+    fail_continuation: AtomicBool,
 }
 
 impl FailingTable {
@@ -63,6 +65,14 @@ impl TablePort for FailingTable {
         self.inner.delete_item(req)
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        if req.table_id == self.table {
+            self.reads.lock().push(req.clone());
+            if req.exclusive_start_key.is_some() && self.fail_continuation.load(Ordering::Acquire) {
+                return Err(Error::backend_message(
+                    "injected audit continuation failure",
+                ));
+            }
+        }
         self.inner.query(req)
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
@@ -108,6 +118,8 @@ async fn replicas(max_credentials: u64) -> Replicas {
         inner: Arc::clone(&a.svc.store.table),
         table: a.svc.store.ids.vault_kms_audit,
         fail: AtomicBool::new(false),
+        reads: Mutex::default(),
+        fail_continuation: AtomicBool::new(false),
     });
     let b = IdVaultService::new(
         VaultStore::new(b_table.clone(), a.svc.store.ids),
@@ -350,4 +362,74 @@ async fn new_writer_uses_log_tail_with_legacy_head_ahead_or_behind() {
         assert_eq!(fresh.verify_chain().unwrap(), next.seq);
         tail = next;
     }
+}
+
+#[tokio::test]
+async fn audit_history_seeks_and_verifies_across_storage_pages() -> Result<()> {
+    use contracts::table::MAX_QUERY_LIMIT;
+
+    let r = replicas(64).await;
+    let audit = &r.b.audit;
+    let boundary = MAX_QUERY_LIMIT as u64;
+    let initial = audit.verify_chain()?;
+    assert!(initial < boundary);
+    for _ in initial..boundary {
+        r.a.svc.audit.record(kms_encrypt_input("writer"))?;
+    }
+    let mut last = r.a.svc.audit.record(kms_encrypt_input("last"))?;
+    assert_eq!(last.seq, boundary + 1);
+
+    let reads = &r.b_table.reads;
+    reads.lock().clear();
+    assert_eq!(audit.list(boundary, 1)?, [last.clone()]);
+    {
+        let requests = reads.lock();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].limit, 1);
+    }
+    reads.lock().clear();
+    assert!(audit.list(0, 0)?.is_empty());
+    assert!(audit.list(u64::MAX, 1)?.is_empty());
+    assert!(reads.lock().is_empty());
+    assert!(audit.list(last.seq, 1)?.is_empty());
+    let page = audit.list(boundary - 1, 3)?;
+    assert_eq!(
+        page.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [boundary, last.seq]
+    );
+    let all = audit.list(0, MAX_QUERY_LIMIT + 1)?;
+    assert_eq!(all.len(), MAX_QUERY_LIMIT + 1);
+    assert!(all.iter().enumerate().all(|(i, e)| e.seq == i as u64 + 1));
+
+    reads.lock().clear();
+    assert_eq!(audit.verify_chain()?, last.seq);
+    {
+        let requests = reads.lock();
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().all(|q| q.limit <= MAX_QUERY_LIMIT));
+        assert!(requests[1].exclusive_start_key.is_some());
+    }
+
+    r.b_table.fail_continuation.store(true, Ordering::Release);
+    assert!(matches!(audit.verify_chain(), Err(Error::Backend(_))));
+    assert!(matches!(
+        audit.list(0, MAX_QUERY_LIMIT + 1),
+        Err(Error::Backend(_))
+    ));
+    r.b_table.fail_continuation.store(false, Ordering::Release);
+
+    // A correct first page cannot certify a tampered continuation.
+    last.actor.push_str("-tampered");
+    let store = &r.a.svc.store;
+    store.put_json(
+        store.ids.vault_kms_audit,
+        "AUDIT_LOG",
+        &format!("{:020}", last.seq),
+        &last,
+        |item| {
+            item.insert("seq".into(), AttributeValue::N(last.seq.to_string()));
+        },
+    )?;
+    assert!(matches!(audit.verify_chain(), Err(Error::Corruption(_))));
+    Ok(())
 }

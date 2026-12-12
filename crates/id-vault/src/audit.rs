@@ -6,7 +6,7 @@
 
 use crate::tables::VaultStore;
 use contracts::{
-    audit::{AuditHashBuilder, GENESIS_HASH, HashChain},
+    audit::{AuditHashBuilder, HashChain},
     table::AttributeValue,
 };
 use model::{
@@ -85,7 +85,7 @@ impl AuditLog {
                 prev_hash_hex: hex_encode(&prev_hash),
                 entry_hash_hex: hex_encode(&entry_hash),
             };
-            let sk = format!("{next_seq:020}");
+            let sk = sequence_key(next_seq);
             let tbl = self.store.ids.vault_kms_audit;
             let appended = self
                 .store
@@ -124,33 +124,45 @@ impl AuditLog {
     }
 
     pub fn list(&self, after_seq: u64, limit: usize) -> Result<Vec<AuditEvent>> {
-        let items = self.store.query_pk(
-            self.store.ids.vault_kms_audit,
-            PK_AUDIT_LOG,
-            None,
-            true,
-            limit.saturating_add(after_seq as usize).min(1024),
-        )?;
         let mut out = Vec::new();
-        for item in items {
-            let ev: AuditEvent = crate::tables::decode_payload(&item)?;
-            if ev.seq > after_seq {
-                out.push(ev);
-                if out.len() >= limit {
-                    break;
-                }
-            }
+        if limit == 0 || after_seq == u64::MAX {
+            return Ok(out);
         }
+        self.visit(Some(after_seq), Some(limit), |ev| {
+            out.push(ev);
+            Ok(())
+        })?;
         Ok(out)
     }
 
-    /// Re-compute and verify the contiguous `BLAKE3` hash chain from sequence 1.
+    fn visit(
+        &self,
+        after: Option<u64>,
+        limit: Option<usize>,
+        mut visit: impl FnMut(AuditEvent) -> Result<()>,
+    ) -> Result<()> {
+        let after_key = after.map(sequence_key);
+        self.store.visit_pk_after(
+            self.store.ids.vault_kms_audit,
+            PK_AUDIT_LOG,
+            after_key.as_deref(),
+            limit,
+            |item| {
+                let event: AuditEvent = crate::tables::decode_payload(item)?;
+                let key = sequence_key(event.seq);
+                if !matches!(item.get("sk"), Some(AttributeValue::S(sk)) if sk == &key) {
+                    return Err(Error::corruption("audit log sort key mismatch"));
+                }
+                visit(event)
+            },
+        )
+    }
+
+    /// Re-compute and verify the contiguous BLAKE3 hash chain from sequence 1.
     pub fn verify_chain(&self) -> Result<u64> {
-        let events = self.list(0, 1024)?;
-        let mut expected_prev = GENESIS_HASH;
-        let mut expected_seq = 0u64;
-        for ev in &events {
-            expected_seq = expected_seq.saturating_add(1);
+        let mut chain = HashChain::new();
+        self.visit(None, None, |ev| {
+            let (expected_seq, expected_prev) = chain.checked_next()?;
             if ev.seq != expected_seq {
                 return Err(Error::corruption("audit log sequence gap detected"));
             }
@@ -172,10 +184,15 @@ impl AuditLog {
             if ev.entry_hash_hex != hex_encode(&recomputed) {
                 return Err(Error::corruption("audit log entry_hash mismatch"));
             }
-            expected_prev = recomputed;
-        }
-        Ok(expected_seq)
+            chain.commit(ev.seq, recomputed);
+            Ok(())
+        })?;
+        Ok(chain.seq())
     }
+}
+
+fn sequence_key(seq: u64) -> String {
+    format!("{seq:020}")
 }
 
 pub(crate) fn compute_entry_hash(
