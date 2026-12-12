@@ -67,6 +67,7 @@ type QueryObserver = Box<dyn FnMut(usize, &QueryReq) + Send>;
 #[derive(Default)]
 pub struct InMemoryTablePort {
     rows: RwLock<BTreeMap<(String, String), Item>>,
+    pub before_batch_get_hook: Mutex<Option<WriteHook>>,
     pub batch_get_calls: AtomicUsize,
     pub batch_write_calls: AtomicUsize,
     pub transact_write_calls: AtomicUsize,
@@ -381,6 +382,10 @@ impl TablePort for InMemoryTablePort {
     }
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        let hook = self.before_batch_get_hook.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.batch_get_calls.fetch_add(1, Ordering::SeqCst);
         let guard = self.rows.read();
         let mut tables = Vec::with_capacity(req.tables.len());
