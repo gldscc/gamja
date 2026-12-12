@@ -536,6 +536,7 @@ async fn saml_metadata_url_fetch_fails_closed_without_mutating_state() -> Result
 
 fn spawn_auth_controller_server(
     state: Arc<parking_lot::Mutex<ExternalAuthRuntimeConfig>>,
+    omit_client_id: bool,
 ) -> Result<(transport::ServerHandle, ControllerClient)> {
     use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -573,6 +574,18 @@ fn spawn_auth_controller_server(
                 Chr::json(200, serde_json::to_vec(v).unwrap())
             }
             match req.path.as_str() {
+                "/v1/ctrl/ops/auth/get" | "/v1/ctrl/ops/auth/runtime" if omit_client_id => {
+                    let mut runtime = serde_json::to_value(&*state.lock()).unwrap();
+                    runtime["config"]["oidc"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("client_id");
+                    if req.path.ends_with("/get") {
+                        ok(&runtime["config"])
+                    } else {
+                        ok(&runtime)
+                    }
+                }
                 "/v1/ctrl/ops/auth/get" => ok(&state.lock().masked()),
                 "/v1/ctrl/ops/auth/runtime" => ok(&*state.lock()),
                 "/v1/ctrl/ops/auth/upsert" => {
@@ -634,25 +647,68 @@ fn spawn_auth_controller_server(
 }
 
 #[tokio::test]
-async fn first_controller_save_preserves_static_oidc_and_scim_secrets_across_sync_and_restart()
--> Result<()> {
+async fn incomplete_controller_provider_blocks_console_load_and_edit() -> Result<()> {
     let origin = "https://console.example.test".to_owned();
-    let static_oidc_secret = "static-oidc-client-secret-4321";
-    let static_scim_token = "scim_static_bearer_token_00001234";
+    let auth = Authority::new(test_tables(), auth::Config::new(&origin)?).await?;
+    let state = Arc::new(parking_lot::Mutex::new(ExternalAuthRuntimeConfig::default()));
+    let (_srv, client) = spawn_auth_controller_server(state.clone(), true)?;
+    let svc = test_service_ctrl(auth, Some(client), origin, false);
+    assert!(svc.get_config().await.is_err());
+    assert!(svc.upsert_config(scim(0, true)).await.is_err());
+    assert!(state.lock().is_uninitialized());
+    Ok(())
+}
 
-    let mut cfg = auth::Config::new(&origin)?;
+fn controller_baseline(
+    oidc: contracts::ops::OidcExternalAuthUpsertReq,
+    secret: &str,
+    token: &str,
+) -> Result<ExternalAuthRuntimeConfig> {
+    let mut runtime = ControllerExternalAuthUpsertReq {
+        expected_revision: 0,
+        change: ExternalAuthSection::Oidc(oidc),
+        bootstrap_secrets: Some(contracts::ops::ExternalAuthBootstrapSecrets {
+            oidc_client_secret: Some(SecretString::new(secret)),
+            scim_static_bearer_token: Some(SecretString::new(token)),
+        }),
+    }
+    .merge(ExternalAuthRuntimeConfig::default(), 1)?;
+    runtime.config.scim.enabled = true;
+    Ok(runtime)
+}
+
+fn static_provider_config(
+    origin: &str,
+    static_oidc_secret: &str,
+    static_scim_token: &str,
+) -> Result<auth::Config> {
+    let mut cfg = auth::Config::new(origin)?;
     let mut oidc = auth::OidcConfig::new("https://idp.example.test", "console-static");
     oidc.client_secret = Some(Zeroizing::new(static_oidc_secret.into()));
     cfg.providers.oidc = Some(oidc);
     cfg.providers.scim.enabled = true;
     cfg.providers.scim.static_bearer_token = Some(Zeroizing::new(static_scim_token.into()));
 
+    Ok(cfg)
+}
+
+#[tokio::test]
+async fn first_controller_save_preserves_static_oidc_and_scim_secrets_across_sync_and_restart()
+-> Result<()> {
+    let origin = "https://console.example.test".to_owned();
+    let static_oidc_secret = "static-oidc-client-secret-4321";
+    let static_scim_token = "scim_static_bearer_token_00001234";
+
     let tables = test_tables();
-    let auth1 = Authority::new(tables.clone(), cfg).await?;
+    let auth1 = Authority::new(
+        tables.clone(),
+        static_provider_config(&origin, static_oidc_secret, static_scim_token)?,
+    )
+    .await?;
 
     // Controller starts with no persisted external-auth revision.
     let controller_state = Arc::new(parking_lot::Mutex::new(ExternalAuthRuntimeConfig::default()));
-    let (_srv, ctrl_client) = spawn_auth_controller_server(controller_state.clone())?;
+    let (_srv, ctrl_client) = spawn_auth_controller_server(controller_state.clone(), false)?;
     let svc1 = test_service_ctrl(
         auth1.clone(),
         Some(ctrl_client.clone()),
@@ -663,7 +719,51 @@ async fn first_controller_save_preserves_static_oidc_and_scim_secrets_across_syn
     // Initial startup sync sees uninitialized Controller state and leaves static credentials active.
     assert!(!svc1.sync.sync_from_backend().await?);
 
-    // First admin save with blank secret fields must persist both active static credentials.
+    assert!(matches!(svc1.get_config().await, Err(Error::Conflict(_))));
+    assert!(matches!(
+        svc1.upsert_config(scim(0, false)).await,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        auth1
+            .active_external_auth()
+            .oidc
+            .as_ref()
+            .unwrap()
+            .client_id,
+        "console-static"
+    );
+    assert!(auth1.active_external_auth().scim.enabled);
+    assert!(matches!(
+        svc1.rotate_scim_token().await,
+        Err(Error::Conflict(_))
+    ));
+    assert!(controller_state.lock().is_uninitialized());
+
+    let restarted = Authority::new(
+        tables.clone(),
+        static_provider_config(&origin, static_oidc_secret, static_scim_token)?,
+    )
+    .await?;
+    let restarted_svc = test_service_ctrl(
+        restarted.clone(),
+        Some(ctrl_client.clone()),
+        origin.clone(),
+        false,
+    );
+    assert!(!restarted_svc.sync.sync_from_backend().await?);
+    assert_eq!(
+        restarted
+            .active_external_auth()
+            .oidc
+            .as_ref()
+            .unwrap()
+            .client_id,
+        "console-static"
+    );
+    assert!(restarted.active_external_auth().scim.enabled);
+
+    // Once Controller holds a complete baseline, a single SCIM edit must preserve OIDC.
     let first_req = contracts::ops::OidcExternalAuthUpsertReq {
         enabled: true,
         preset: OidcPreset::Okta,
@@ -674,9 +774,19 @@ async fn first_controller_save_preserves_static_oidc_and_scim_secrets_across_syn
         admin_value: "admins".into(),
     };
 
-    svc1.upsert_config(settings(0, ExternalAuthSection::Oidc(first_req.clone())))
-        .await?;
-    let saved = svc1.upsert_config(scim(1, true)).await?;
+    *controller_state.lock() =
+        controller_baseline(first_req.clone(), static_oidc_secret, static_scim_token)?;
+    let saved = svc1.upsert_config(scim(1, false)).await?;
+    assert!(!saved.scim.enabled);
+    assert_eq!(
+        auth1
+            .active_external_auth()
+            .oidc
+            .as_ref()
+            .unwrap()
+            .client_id,
+        "console-static"
+    );
     let saved_json = serde_json::to_string(&saved).unwrap();
     assert_eq!(saved.oidc.client_secret_masked.as_deref(), Some("****4321"));
     assert_eq!(saved.scim.token_masked.as_deref(), Some("****1234"));
@@ -738,6 +848,7 @@ async fn first_controller_save_preserves_static_oidc_and_scim_secrets_across_syn
     );
     assert!(svc2.sync.sync_from_backend().await?);
     let restored = auth2.active_external_auth();
+    assert_eq!(restored.oidc.as_ref().unwrap().client_id, "console-static");
     assert_eq!(
         restored
             .oidc
@@ -800,22 +911,20 @@ async fn stale_second_console_blank_save_preserves_controller_rotated_oidc_and_s
     let static_oidc_secret = "static-oidc-client-secret-4321";
     let static_scim_token = "scim_static_bearer_token_00001234";
 
-    let build_static_cfg = || -> Result<auth::Config> {
-        let mut cfg = auth::Config::new(&origin)?;
-        let mut oidc = auth::OidcConfig::new("https://idp.example.test", "console-static");
-        oidc.client_secret = Some(Zeroizing::new(static_oidc_secret.into()));
-        cfg.providers.oidc = Some(oidc);
-        cfg.providers.scim.enabled = true;
-        cfg.providers.scim.static_bearer_token = Some(Zeroizing::new(static_scim_token.into()));
-        Ok(cfg)
-    };
-
     let controller_state = Arc::new(parking_lot::Mutex::new(ExternalAuthRuntimeConfig::default()));
-    let (_srv, ctrl_client) = spawn_auth_controller_server(controller_state.clone())?;
+    let (_srv, ctrl_client) = spawn_auth_controller_server(controller_state.clone(), false)?;
 
     // Both Console replicas start with the same static OIDC secret and SCIM bearer token.
-    let auth_a = Authority::new(test_tables(), build_static_cfg()?).await?;
-    let auth_b = Authority::new(test_tables(), build_static_cfg()?).await?;
+    let auth_a = Authority::new(
+        test_tables(),
+        static_provider_config(&origin, static_oidc_secret, static_scim_token)?,
+    )
+    .await?;
+    let auth_b = Authority::new(
+        test_tables(),
+        static_provider_config(&origin, static_oidc_secret, static_scim_token)?,
+    )
+    .await?;
     let console_a = test_service_ctrl(
         auth_a.clone(),
         Some(ctrl_client.clone()),
@@ -839,10 +948,9 @@ async fn stale_second_console_blank_save_preserves_controller_rotated_oidc_and_s
         admin_value: "admins".into(),
     };
 
-    // Console A performs the initial bootstrap save, then replaces OIDC secret and rotates SCIM token.
-    console_a
-        .upsert_config(settings(0, ExternalAuthSection::Oidc(blank_req.clone())))
-        .await?;
+    // Console A edits a complete baseline, then replaces OIDC secret and rotates SCIM token.
+    *controller_state.lock() =
+        controller_baseline(blank_req.clone(), static_oidc_secret, static_scim_token)?;
     console_a.upsert_config(scim(1, true)).await?;
     let mut replace_oidc = blank_req.clone();
     replace_oidc.client_secret = Some(SecretString::new("rotated-oidc-secret-8888"));
@@ -1010,7 +1118,7 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
                 token_masked: Some("****9999".into()),
                 scim_endpoint: Some(format!("{origin}/scim/v2")),
             },
-            revision: 2,
+            revision: 3,
             workload_oidc_issuers: Vec::new(),
             updated_at_ms: 999_999,
         },
@@ -1019,7 +1127,14 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
     };
 
     let backend = Arc::new(ConcurrentWriteAfterUpsertBackend {
-        inner: InMemoryAuthConfigBackend::new(ExternalAuthConfig::default()),
+        inner: InMemoryAuthConfigBackend::new(ExternalAuthConfig {
+            revision: 1,
+            scim: ScimExternalAuthConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
         inject_after_upsert: parking_lot::Mutex::new(Some(concurrent_snapshot.clone())),
     });
     let svc = test_service(auth.clone(), backend.clone(), origin, false);
@@ -1029,7 +1144,7 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
     // credentials) between `upsert_config` and the post-save `get_runtime_config` read.
     let saved = svc
         .upsert_config(settings(
-            0,
+            1,
             ExternalAuthSection::Oidc(contracts::ops::OidcExternalAuthUpsertReq {
                 enabled: true,
                 preset: OidcPreset::Okta,

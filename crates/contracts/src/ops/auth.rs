@@ -78,23 +78,19 @@ impl fmt::Display for OidcPreset {
     }
 }
 
+// Snapshot keys are mandatory even when nullable. Explicit deserialization
+// distinguishes a present null from a missing Option field.
 /// Publicly inspectable OIDC configuration (client secret is always masked).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcExternalAuthConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
     pub preset: OidcPreset,
-    #[serde(default)]
     pub issuer_url: String,
-    #[serde(default)]
     pub client_id: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub client_secret_masked: Option<String>,
-    #[serde(default)]
     pub admin_claim: String,
-    #[serde(default)]
     pub admin_value: String,
 }
 
@@ -102,15 +98,14 @@ pub struct OidcExternalAuthConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SamlExternalAuthConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub idp_metadata_url: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub idp_metadata_xml: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub sp_entity_id: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub acs_url: Option<String>,
 }
 
@@ -118,11 +113,10 @@ pub struct SamlExternalAuthConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScimExternalAuthConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub token_masked: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub scim_endpoint: Option<String>,
 }
 

@@ -19,6 +19,16 @@ fn settings_snapshot_requires_all_sections_and_a_revision() {
         partial.as_object_mut().unwrap().remove(key);
         assert!(serde_json::from_value::<ExternalAuthConfig>(partial).is_err());
     }
+    for section in ["oidc", "saml", "scim"] {
+        for key in snapshot[section].as_object().unwrap().keys() {
+            let mut partial = snapshot.clone();
+            partial[section].as_object_mut().unwrap().remove(key);
+            assert!(
+                serde_json::from_value::<ExternalAuthConfig>(partial).is_err(),
+                "{section}.{key}"
+            );
+        }
+    }
     let mut runtime = ExternalAuthRuntimeConfig::default();
     runtime.config.revision = u64::MAX;
     let request = ControllerExternalAuthUpsertReq {

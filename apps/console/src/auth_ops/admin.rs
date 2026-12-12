@@ -29,8 +29,23 @@ impl ConsoleAuthService {
         }
     }
 
+    // Startup leaves static providers live until Controller has a saved revision.
+    // A section write or token rotation would otherwise make an empty row authoritative.
+    fn require_baseline(&self, cfg: &ExternalAuthConfig) -> Result<()> {
+        if cfg.revision == 0 {
+            let active = self.sync.authority.active_external_auth();
+            if active.oidc.is_some() || active.saml.is_some() || active.scim.enabled {
+                return Err(model::Error::Conflict(
+                    "Static authentication is active. Initialize Controller with the complete provider settings before editing.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn get_config(&self) -> Result<ExternalAuthConfig> {
         let mut cfg = self.sync.backend.get_config().await?;
+        self.require_baseline(&cfg)?;
         let issuers = self.sync.authority.list_workload_oidc_issuers().await?;
         cfg.workload_oidc_issuers = issuers;
         self.apply_endpoints(&mut cfg);
@@ -73,6 +88,7 @@ impl ConsoleAuthService {
         };
         // Validate the candidate before proposing it. Raft compares again at commit.
         let current = self.sync.backend.get_runtime_config().await?;
+        self.require_baseline(&current.config)?;
         let candidate = request.clone().merge(current, model::time::now_ms())?;
         self.sync.state_from_runtime(&candidate).await?;
         self.sync.backend.upsert_config(request).await?;
@@ -103,6 +119,7 @@ impl ConsoleAuthService {
 
     pub async fn rotate_scim_token(&self) -> Result<ScimRotateTokenResp> {
         let _gate = self.sync.sync_gate.lock().await;
+        self.require_baseline(&self.sync.backend.get_config().await?)?;
         let resp = self.sync.backend.rotate_scim_token().await?;
 
         let new_token = Zeroizing::new(resp.token.clone());
