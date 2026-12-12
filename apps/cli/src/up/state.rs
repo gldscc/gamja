@@ -184,6 +184,7 @@ pub fn prepare_state_env(
     };
 
     env_file.resolve_all()?;
+    discard_staged_file(state_dir, stack)?;
     let managed_direct_tls = if stack.profile == StackProfile::Direct {
         Some(reconcile_direct_tls_material(
             state_dir,
