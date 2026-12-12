@@ -155,6 +155,16 @@ impl TableEngine {
                     .map(|()| None)
             } else {
                 wtx.apply_to_store(&self.store, self.write_timeout)
+                    .inspect(|&generation| {
+                        // WAL publication can observe a peer's new tree generation.
+                        // Only an explicit CoW transaction owns the increment.
+                        if let Some(pre) = pre_gen
+                            && generation > pre
+                            && wtx.requires_cow_generation()
+                        {
+                            self.schema_catalog.note_local_cow_commit(pre, generation);
+                        }
+                    })
                     .map(Some)
                     .map_err(|error| {
                         if matches!(
@@ -184,7 +194,6 @@ impl TableEngine {
         let slab = Arc::clone(wtx.slab_port_arc());
         let ptrs = wtx.commit_slab_actions();
         self.apply_hybrid_deltas(&payload_deltas, &multivec_deltas);
-        self.note_local_write_commit(ctx, pre_gen);
         delta_guard.finish(self.store.generation().unwrap_or(0));
         if hybrid_added > 0 || hybrid_removed > 0 {
             self.cold_runtime
