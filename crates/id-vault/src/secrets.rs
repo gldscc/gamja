@@ -388,25 +388,7 @@ impl SecretsManager {
     ) -> Result<SecretVersionRecord> {
         let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
         if let Some(as_of) = as_of_ms {
-            let items = self.store.query_pk(
-                self.store.ids.vault_secrets,
-                &pk,
-                Some(SK_VER_PREFIX),
-                true,
-                1024,
-            )?;
-            let mut best: Option<SecretVersionRecord> = None;
-            for item in items {
-                let ver: SecretVersionRecord = decode_payload(&item)?;
-                if ver.created_at_ms <= as_of
-                    && best
-                        .as_ref()
-                        .is_none_or(|b| ver.version_num > b.version_num)
-                {
-                    best = Some(ver);
-                }
-            }
-            return best.ok_or(Error::NotFound);
+            return historical_version(&self.store, &pk, as_of);
         }
         let ver_id = if let Some(vid) = body.get("VersionId").and_then(Value::as_str) {
             vid.to_owned()
@@ -475,6 +457,23 @@ fn secret_name(secret_id: &str) -> Result<&str> {
     } else {
         Ok(secret_id)
     }
+}
+
+// Sort keys contain opaque version IDs, so every page can hold a better match.
+fn historical_version(store: &VaultStore, pk: &str, as_of: u64) -> Result<SecretVersionRecord> {
+    let mut best: Option<SecretVersionRecord> = None;
+    store.visit_pk_prefix(store.ids.vault_secrets, pk, SK_VER_PREFIX, |item| {
+        let ver: SecretVersionRecord = decode_payload(item)?;
+        if ver.created_at_ms <= as_of
+            && best
+                .as_ref()
+                .is_none_or(|b| ver.version_num > b.version_num)
+        {
+            best = Some(ver);
+        }
+        Ok(())
+    })?;
+    best.ok_or(Error::NotFound)
 }
 
 fn add_meta_index(meta: &SecretMeta, item: &mut contracts::table::Item) {
@@ -680,6 +679,72 @@ mod sealing_tests {
                 Err(Error::Unauthorized)
             ));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use contracts::{table::MAX_QUERY_LIMIT, test_support::MemTable};
+
+    fn history() -> Result<VaultStore> {
+        let table = Arc::new(MemTable::new());
+        let ids = crate::tables::ensure_vault_tables(table.as_ref(), table.as_ref())?;
+        let store = VaultStore::new(table, ids);
+        let put = |id: String, version_num, created_at_ms| {
+            let sk = format!("{SK_VER_PREFIX}{id}");
+            let record = SecretVersionRecord {
+                version_id: id,
+                version_num,
+                created_at_ms,
+                sealed_b64: String::new(),
+                is_binary: false,
+            };
+            store.put_json(ids.vault_secrets, "p", &sk, &record, |_| {})
+        };
+        store.put_json(ids.vault_secrets, "p", SK_META, &0, |_| {})?;
+        for i in 0..MAX_QUERY_LIMIT {
+            // The newest qualifying timestamp need not have the highest number.
+            let created_at = if i == 0 { 21 } else { 20 };
+            put(format!("a{i:08}"), i as u64 + 2, created_at)?;
+        }
+        put("x".into(), MAX_QUERY_LIMIT as u64 + 2, 30)?;
+        put("y".into(), 1, 10)?;
+        put("z".into(), MAX_QUERY_LIMIT as u64 + 3, 40)?;
+        Ok(store)
+    }
+
+    #[test]
+    fn ranks_all_pages_by_number_with_inclusive_cutoff() -> Result<()> {
+        let store = history()?;
+        assert!(matches!(
+            historical_version(&store, "p", 9),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(historical_version(&store, "p", 10)?.version_id, "y");
+        assert_eq!(
+            historical_version(&store, "p", 21)?.version_num,
+            MAX_QUERY_LIMIT as u64 + 1
+        );
+        assert_eq!(historical_version(&store, "p", 30)?.version_id, "x");
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_later_page_invalidates_earlier_match() -> Result<()> {
+        let store = history()?;
+        store.put_json(
+            store.ids.vault_secrets,
+            "p",
+            &format!("{SK_VER_PREFIX}zz"),
+            &0,
+            |_| {},
+        )?;
+        assert!(matches!(
+            historical_version(&store, "p", 20),
+            Err(Error::Corruption(_))
+        ));
         Ok(())
     }
 }

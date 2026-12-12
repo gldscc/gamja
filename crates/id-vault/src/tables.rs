@@ -277,8 +277,8 @@ impl VaultStore {
         table_id: TableId,
         pk: &str,
         after: Option<&str>,
-        mut remaining: Option<usize>,
-        mut visit: impl FnMut(&Item) -> Result<()>,
+        remaining: Option<usize>,
+        visit: impl FnMut(&Item) -> Result<()>,
     ) -> Result<()> {
         let mut req = Self::pk_query(table_id, pk, None, true, MAX_QUERY_LIMIT);
         if let Some(sk) = after {
@@ -287,6 +287,28 @@ impl VaultStore {
                 .expr_attr_values
                 .insert(":after".into(), AttributeValue::S(sk.into()));
         }
+        self.visit_pages(req, pk, after, remaining, visit)
+    }
+
+    pub(crate) fn visit_pk_prefix(
+        &self,
+        table_id: TableId,
+        pk: &str,
+        prefix: &str,
+        visit: impl FnMut(&Item) -> Result<()>,
+    ) -> Result<()> {
+        let req = Self::pk_query(table_id, pk, Some(prefix), true, MAX_QUERY_LIMIT);
+        self.visit_pages(req, pk, None, None, visit)
+    }
+
+    fn visit_pages(
+        &self,
+        mut req: QueryReq,
+        pk: &str,
+        after: Option<&str>,
+        mut remaining: Option<usize>,
+        mut visit: impl FnMut(&Item) -> Result<()>,
+    ) -> Result<()> {
         while remaining != Some(0) {
             req.limit = remaining.unwrap_or(MAX_QUERY_LIMIT).min(MAX_QUERY_LIMIT);
             let page = self.table.query(&req)?;
