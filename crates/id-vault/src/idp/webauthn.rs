@@ -34,33 +34,33 @@ pub struct WebAuthnChallengeResp {
 
 /// Derive canonical WebAuthn `(rp_id, origin)` strictly from the server-configured `issuer` URL.
 pub fn derive_rp_id_and_origin(issuer: &str) -> Result<(String, String)> {
-    let trimmed = issuer.trim().trim_end_matches('/');
-    let (scheme, rest) = trimmed
-        .split_once("://")
-        .ok_or_else(|| Error::InvalidArgument("issuer missing scheme".into()))?;
-    if scheme != "http" && scheme != "https" {
+    let issuer = issuer.trim();
+    let authority = issuer
+        .strip_prefix("https://")
+        .or_else(|| issuer.strip_prefix("http://"))
+        .ok_or_else(|| Error::InvalidArgument("issuer scheme must be http or https".into()))?;
+    // Reject missing authorities before the URL parser can repair extra slashes.
+    if authority.is_empty()
+        || authority.starts_with('/')
+        || issuer.contains(['\\', '\r', '\n', '\t'])
+    {
+        return Err(Error::InvalidArgument("invalid issuer authority".into()));
+    }
+    let url =
+        url::Url::parse(issuer).map_err(|_| Error::InvalidArgument("invalid issuer URL".into()))?;
+    if !url.username().is_empty() || url.password().is_some() {
         return Err(Error::InvalidArgument(
-            "issuer scheme must be http or https".into(),
+            "issuer must not contain credentials".into(),
         ));
     }
-    let authority = rest.split('/').next().unwrap_or("");
-    if authority.is_empty() {
-        return Err(Error::InvalidArgument("issuer missing host".into()));
-    }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed
-            .split_once(']')
-            .map(|(h, _)| h)
-            .ok_or_else(|| Error::InvalidArgument("invalid IPv6 issuer host".into()))?
-    } else {
-        authority.split(':').next().unwrap_or("")
+    let host = url
+        .host()
+        .ok_or_else(|| Error::InvalidArgument("issuer missing host".into()))?;
+    let rp_id = match host {
+        url::Host::Ipv6(addr) => addr.to_string(),
+        host => host.to_string(),
     };
-    if host.is_empty() {
-        return Err(Error::InvalidArgument("issuer missing host".into()));
-    }
-    let rp_id = host.to_ascii_lowercase();
-    let origin = format!("{scheme}://{authority}");
-    Ok((rp_id, origin))
+    Ok((rp_id, url.origin().ascii_serialization()))
 }
 
 /// Extract the `challenge` field from a base64url/base64-encoded `clientDataJSON` payload.
@@ -81,7 +81,9 @@ pub fn extract_client_data_challenge(client_data_json_b64: &str) -> Result<Strin
 impl OidcIdp {
     /// Return the server-configured WebAuthn `(rp_id, origin)` derived from `self.issuer`.
     pub fn webauthn_rp_id_and_origin(&self) -> Result<(String, String)> {
-        derive_rp_id_and_origin(&self.issuer)
+        self.webauthn_rp
+            .clone()
+            .ok_or_else(|| Error::InvalidArgument("invalid WebAuthn issuer configuration".into()))
     }
 
     /// Issue and persist a single-use server-generated WebAuthn challenge bound to `(tenant, user_id)`.
@@ -156,5 +158,109 @@ impl OidcIdp {
             return Err(Error::Unauthorized);
         }
         Ok(rec)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_only_the_configured_origin() -> Result<()> {
+        for (issuer, rp, origin) in [
+            (
+                "https://Login.Example.com:443/tenant/",
+                "login.example.com",
+                "https://login.example.com",
+            ),
+            (
+                "https://login.example.com",
+                "login.example.com",
+                "https://login.example.com",
+            ),
+            ("http://LOCALHOST:80/path", "localhost", "http://localhost"),
+            (
+                "https://login.example.com:8443/a",
+                "login.example.com",
+                "https://login.example.com:8443",
+            ),
+            (
+                "https://other.example.com/",
+                "other.example.com",
+                "https://other.example.com",
+            ),
+            ("http://[::1]:8080/path", "::1", "http://[::1]:8080"),
+        ] {
+            let (actual_rp, actual_origin) = derive_rp_id_and_origin(issuer)?;
+            assert_eq!(actual_rp, rp, "{issuer}");
+            assert_eq!(actual_origin, origin, "{issuer}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_issuer_authorities_and_schemes() {
+        for issuer in [
+            "ftp://example.com",
+            "example.com",
+            "https:///path",
+            "https://:443",
+            "https://example.com:65536",
+            "https://[::1",
+            "https://user@example.com",
+        ] {
+            assert!(
+                matches!(
+                    derive_rp_id_and_origin(issuer),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "{issuer}"
+            );
+        }
+    }
+
+    #[test]
+    fn signed_assertion_requires_exact_browser_origin() -> Result<()> {
+        use crate::idp::crypto_auth::{PasskeyAssertion, verify_passkey_assertion};
+        use ed25519_dalek::{Signer, SigningKey};
+        use sha2::{Digest, Sha256};
+
+        let (rp_id, expected_origin) =
+            derive_rp_id_and_origin("https://Login.Example.com:443/tenant")?;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
+        auth_data.push(1); // User present
+        auth_data.extend_from_slice(&1_u32.to_be_bytes());
+        let verify = |origin: &str| {
+            let client_data = serde_json::json!({
+                "type": "webauthn.get", "challenge": "challenge", "origin": origin
+            })
+            .to_string();
+            let mut message = auth_data.clone();
+            message.extend_from_slice(&Sha256::digest(client_data.as_bytes()));
+            verify_passkey_assertion(&PasskeyAssertion {
+                alg: "EdDSA",
+                pubkey_b64: &STANDARD.encode(key.verifying_key().as_bytes()),
+                rp_id: &rp_id,
+                expected_origin: &expected_origin,
+                expected_challenge: "challenge",
+                client_data_json_b64: &URL_SAFE_NO_PAD.encode(client_data),
+                authenticator_data_b64: &URL_SAFE_NO_PAD.encode(&auth_data),
+                signature_b64: &URL_SAFE_NO_PAD.encode(key.sign(&message).to_bytes()),
+                prev_sign_count: 0,
+            })
+        };
+        assert_eq!(verify("https://login.example.com")?, 1);
+        for origin in [
+            "https://Login.Example.com:443",
+            "https://login.example.com:8443",
+            "https://other.example.com",
+        ] {
+            assert!(
+                matches!(verify(origin), Err(Error::Unauthorized)),
+                "{origin}"
+            );
+        }
+        Ok(())
     }
 }
