@@ -5,9 +5,13 @@ use crate::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{self, TableCounters},
         schema_cache::{global_table_generation_key, global_table_id_key, global_table_name_key},
-        store_io, stream_gen, write_tx,
+        stream_gen, write_tx,
     },
     keys::{self, ColdManifestKind},
+};
+use contracts::slab::{
+    ExtentPtr,
+    release_intent::{build_release_intent_entry, decode_release_intent_items},
 };
 use contracts::table::{
     LocalTableIds, TableConflict, TableGeneration, TableId, TableIdCatalog, TableSchema,
@@ -21,8 +25,24 @@ struct DeleteTablePlan {
     global_id_key: Vec<u8>,
     global_name_key: Vec<u8>,
     global_generation_key: Vec<u8>,
-    data_keys: Vec<Vec<u8>>,
-    deleted_extent_bytes: u64,
+}
+
+impl DeleteTablePlan {
+    fn stage_catalog_delete(
+        &self,
+        tx: &mut write_tx::TableWriteTx,
+        table_id: TableId,
+    ) -> Result<()> {
+        tx.delete(&self.local_schema_key)?;
+        tx.delete(&self.global_id_key)?;
+        if tx.get(&self.global_generation_key)?.is_some() {
+            tx.delete(&self.global_generation_key)?;
+        }
+        if tx.get(&self.global_name_key)?.as_deref() == Some(&table_id.get().to_be_bytes()[..]) {
+            tx.delete(&self.global_name_key)?;
+        }
+        Ok(())
+    }
 }
 
 /// Global key of the durable `TableId` watermark (#889); never deleted, so it outlives drops.
@@ -267,7 +287,7 @@ impl TableEngine {
             .get_table_schema(table_id)
             .is_ok_and(|s| s.is_platform_managed());
         let run = || {
-            let releases = {
+            let result = {
                 let _ddl_guard = self.schema_catalog.lock_ddl();
                 let _write_guard = self.lock_write_shard(table_id);
                 let local_schema_key = keys::meta_key(table_id, b"schema")?;
@@ -286,146 +306,136 @@ impl TableEngine {
                     let prefix = keys::spfresh_dir_release_prefix(table_id, index_id)?;
                     self.drain_vector_directory_release_locked(&migration, &prefix)?;
                 }
-                let plan = self.plan_table_delete(table_id, schema, local_schema_key)?;
-                let releases = self.execute_table_delete_batches(table_id, &ctx, &plan)?;
-                self.cold_runtime
-                    .perf()
-                    .adjust_hot_extent_bytes(0, plan.deleted_extent_bytes);
-                releases
+                let plan = DeleteTablePlan {
+                    global_name_key: global_table_name_key(&schema.name)?,
+                    global_id_key: global_table_id_key(table_id)?,
+                    global_generation_key: global_table_generation_key(table_id)?,
+                    schema_name: schema.name,
+                    local_schema_key,
+                };
+                self.delete_table_pages(&ctx, &plan.local_schema_key)?;
+                // Keep the schema discoverable for retries until all data and intents are gone.
+                let (_, pending) = self.run_write_tx_locked_deferred(table_id, &ctx, |tx| {
+                    plan.stage_catalog_delete(tx, table_id)?;
+                    self.schema_catalog.begin_delete(table_id);
+                    Ok(())
+                })?;
+                let generation = self.store.generation()?;
+                self.schema_catalog
+                    .finish_delete(table_id, &plan.schema_name, generation);
+                (pending, generation)
             };
-            Ok::<_, Error>(releases)
+            Ok::<_, Error>(result)
         };
-        let releases = if is_platform {
+        let (pending, generation) = if is_platform {
             model::io::with_class(model::io::Class::Control, run)?
         } else {
             run()?
         };
-        for pending in releases {
-            pending.flush();
-        }
-
-        self.bridge.after_commit(&ctx, self.store.generation()?)?;
+        pending.flush();
+        self.bridge.after_commit(&ctx, generation)?;
         self.purge_table_caches(table_id);
         Ok(())
     }
 
-    fn plan_table_delete(
-        &self,
-        table_id: TableId,
-        schema: TableSchema,
-        local_schema_key: Vec<u8>,
-    ) -> Result<DeleteTablePlan> {
-        let snap = self.store.snapshot()?;
-        let global_id_key = global_table_id_key(table_id)?;
-        let global_name_key = global_table_name_key(&schema.name)?;
-        let global_generation_key = global_table_generation_key(table_id)?;
-        let prefix = keys::table_prefix(table_id)?;
-        let vec_ext_prefix = keys::vec_list_extent_table_prefix(table_id)?;
-        let raw_ext_prefix = keys::vec_raw_extent_table_prefix(table_id)?;
-        let sparse_ext_prefix = keys::sparse_extent_table_prefix(table_id)?;
-        let mv_ext_prefix = keys::mv_extent_table_prefix(table_id)?;
-
-        let mut data_keys = Vec::new();
-        let mut deleted_extent_bytes = 0u64;
-        store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |k, v| {
-            if k != local_schema_key.as_slice() {
-                if k.starts_with(&vec_ext_prefix)
-                    || k.starts_with(&raw_ext_prefix)
-                    || k.starts_with(&sparse_ext_prefix)
-                    || k.starts_with(&mv_ext_prefix)
-                {
-                    let len = crate::engine::codec::stored_raw_or_slab_bytes(v)?;
-                    deleted_extent_bytes = deleted_extent_bytes.saturating_add(len as u64);
-                }
-                data_keys.push(k.to_vec());
-            }
-            Ok(true)
-        })?;
-
-        Ok(DeleteTablePlan {
-            schema_name: schema.name,
-            local_schema_key,
-            global_id_key,
-            global_name_key,
-            global_generation_key,
-            data_keys,
-            deleted_extent_bytes,
-        })
-    }
-
-    fn execute_table_delete_batches(
-        &self,
-        table_id: TableId,
-        ctx: &WriteContext,
-        plan: &DeleteTablePlan,
-    ) -> Result<Vec<write_tx::PendingSlabRelease>> {
-        let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
+    fn delete_table_pages(&self, ctx: &WriteContext, schema_key: &[u8]) -> Result<()> {
+        let id = ctx.table_id;
+        let prefix = keys::table_prefix(id)?;
+        let releases = drop_release_prefix(id)?;
+        let extents = [
+            keys::vec_list_extent_table_prefix(id)?,
+            keys::vec_raw_extent_table_prefix(id)?,
+            keys::sparse_extent_table_prefix(id)?,
+            keys::mv_extent_table_prefix(id)?,
+        ];
+        let limit =
+            (self.store.limits().write_limit().operations / 2).clamp(16, volume::tree::MAX_SCAN);
         let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
-        let mut releases = Vec::new();
-        let mut pos = 0usize;
-        loop {
+        self.drain_drop_releases(ctx, &releases)?;
+        // A malformed extent must still fail before the first data delete, even
+        // when it lies beyond the first page. Do not retain the validation scan.
+        {
             let snap = self.store.snapshot()?;
-            let mut wtx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
-            while pos < plan.data_keys.len() {
-                let k = &plan.data_keys[pos];
-                if wtx.staged_len() >= max_ops.saturating_sub(3)
-                    || (wtx.staged_len() > 0
-                        && wtx.estimated_tkv1_bytes() + k.len() + 8 >= max_bytes)
-                {
-                    break;
-                }
-                if let Some(raw) = wtx.get(k)? {
-                    for ptr in crate::engine::codec::decode_slab_row_ptrs(&raw)? {
-                        wtx.schedule_slab_release(ptr);
-                    }
-                    let cold_kind = ColdManifestKind::from_key(k);
-                    if matches!(cold_kind, Some(ColdManifestKind::Dense))
-                        && let Ok(bytes) = crate::engine::codec::decode_raw_or_slab_tx(&wtx, &raw)
-                        && let Ok(cm) =
-                            crate::engine::vector_tiering::ColdVectorManifest::decode(&bytes)
-                    {
-                        for ext in cm.lists.values() {
-                            wtx.schedule_slab_release(ext.posting_ptr);
-                            for &raw_ptr in &ext.raw_ptrs {
-                                wtx.schedule_slab_release(raw_ptr);
-                            }
-                        }
-                    } else if matches!(cold_kind, Some(ColdManifestKind::Sparse))
-                        && let Ok(bytes) = crate::engine::codec::decode_raw_or_slab_tx(&wtx, &raw)
-                        && let Ok(sm) =
-                            crate::engine::hybrid::codec::ColdSparseManifest::decode(&bytes)
-                    {
-                        for &ptr in sm.buckets.values() {
-                            wtx.schedule_slab_release(ptr);
-                        }
-                    }
-                }
-                wtx.delete(k)?;
-                pos += 1;
-            }
-            let is_final_batch = pos == plan.data_keys.len();
-            if is_final_batch {
-                wtx.delete(&plan.local_schema_key)?;
-                wtx.delete(&plan.global_id_key)?;
-                if wtx.get(&plan.global_generation_key)?.is_some() {
-                    wtx.delete(&plan.global_generation_key)?;
-                }
-                if wtx.get(&plan.global_name_key)?.as_deref()
-                    == Some(&table_id.get().to_be_bytes()[..])
-                {
-                    wtx.delete(&plan.global_name_key)?;
-                }
-                self.schema_catalog.begin_delete(table_id);
-            }
-            releases.push(self.commit_write_tx_locked_deferred(table_id, ctx, wtx)?);
-            if is_final_batch {
-                let commit_gen = self.store.generation()?;
-                self.schema_catalog
-                    .finish_delete(table_id, &plan.schema_name, commit_gen);
-                break;
+            for extent in &extents {
+                super::store_io::scan_snapshot_prefix(&snap, extent, None, true, |_, raw| {
+                    codec::stored_raw_or_slab_bytes(raw)?;
+                    Ok(true)
+                })?;
             }
         }
-        Ok(releases)
+        let mut cursor = None;
+        loop {
+            let snap = self.store.snapshot()?;
+            let page = snap.scan_prefix(&prefix, cursor.as_deref(), limit)?;
+            let mut tx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+            let mut ptrs = Vec::new();
+            let mut removed = 0u64;
+            let mut more = page.next_cursor.is_some();
+            for (key, raw) in &page.entries {
+                if key.as_slice() != schema_key {
+                    if tx.staged_len() > 0
+                        && (tx.estimated_tkv1_bytes() + key.len() + 8 >= max_bytes
+                            || ptrs.len() >= volume::tree::MAX_SCAN)
+                    {
+                        more = true;
+                        break;
+                    }
+                    if extents.iter().any(|p| key.starts_with(p)) {
+                        removed =
+                            removed.saturating_add(codec::stored_raw_or_slab_bytes(raw)? as u64);
+                    }
+                    collect_drop_releases(&tx, key, raw, &mut ptrs)?;
+                    tx.delete(key)?;
+                }
+                cursor.get_or_insert_with(Vec::new).clone_from(key);
+            }
+            #[cfg(test)]
+            tests::record_page(
+                &page.entries,
+                &tx,
+                ptrs.capacity(),
+                cursor.as_ref().map_or(0, Vec::capacity),
+            );
+            drop(page);
+            // Commit the release proof with each delete. A failed drain replays the same
+            // tokens before a retry can visit any more data or remove the schema.
+            for chunk in ptrs.chunks(volume::tree::MAX_SCAN) {
+                if let Some((suffix, value)) =
+                    build_release_intent_entry(b"table-drop", schema_key, chunk)?
+                {
+                    let mut key = releases.clone();
+                    key.extend_from_slice(&suffix);
+                    tx.put_owned(key, value)?;
+                }
+            }
+            let pending: write_tx::PendingSlabRelease =
+                self.commit_write_tx_locked_deferred(id, ctx, tx)?;
+            pending.flush();
+            self.cold_runtime.perf().adjust_hot_extent_bytes(0, removed);
+            if !ptrs.is_empty() {
+                self.drain_drop_releases(ctx, &releases)?;
+            }
+            if !more {
+                return Ok(());
+            }
+        }
+    }
+
+    fn drain_drop_releases(&self, ctx: &WriteContext, prefix: &[u8]) -> Result<()> {
+        loop {
+            let page = self.store.snapshot()?.scan_prefix(prefix, None, 1)?;
+            let Some((key, value)) = page.entries.first() else {
+                return Ok(());
+            };
+            let items = decode_release_intent_items(&key[prefix.len()..], value)?;
+            self.bridge.before_write(ctx)?;
+            self.cold_runtime
+                .slab_port()
+                .release_idempotent_batch(&items)?;
+            let (_, pending) =
+                self.run_write_tx_locked_deferred(ctx.table_id, ctx, |tx| tx.delete(key))?;
+            pending.flush();
+        }
     }
 
     fn purge_table_caches(&self, table_id: TableId) {
@@ -434,6 +444,36 @@ impl TableEngine {
         self.vector_registry.purge_table(table_id);
         self.cold_runtime.invalidate_table(table_id);
     }
+}
+
+fn drop_release_prefix(id: TableId) -> Result<Vec<u8>> {
+    keys::meta_key(id, b"drop_release/")
+}
+
+fn collect_drop_releases(
+    tx: &write_tx::TableWriteTx,
+    key: &[u8],
+    raw: &[u8],
+    ptrs: &mut Vec<ExtentPtr>,
+) -> Result<()> {
+    ptrs.extend(codec::decode_slab_row_ptrs(raw)?);
+    match ColdManifestKind::from_key(key) {
+        Some(ColdManifestKind::Dense) => {
+            let bytes = codec::decode_raw_or_slab_tx(tx, raw)?;
+            let manifest = crate::engine::vector_tiering::ColdVectorManifest::decode(&bytes)?;
+            for ext in manifest.lists.values() {
+                ptrs.push(ext.posting_ptr);
+                ptrs.extend_from_slice(&ext.raw_ptrs);
+            }
+        }
+        Some(ColdManifestKind::Sparse) => {
+            let bytes = codec::decode_raw_or_slab_tx(tx, raw)?;
+            let manifest = crate::engine::hybrid::codec::ColdSparseManifest::decode(&bytes)?;
+            ptrs.extend(manifest.buckets.values().copied());
+        }
+        None => {}
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -455,6 +495,7 @@ mod tests {
         let schema = simple_schema(tid, "corrupt_ext_tbl", "id", false);
         engine.create_table(&schema)?;
 
+        seed(&engine, tid, volume::tree::MAX_SCAN + 1, false)?;
         let ext_key = keys::vec_list_extent_key(tid, 1, 1)?;
         let mut corrupt = vec![crate::engine::codec::ROW_TAG_SLAB];
         corrupt.extend_from_slice(b"corrupt-extent-ref");
@@ -463,10 +504,194 @@ mod tests {
             Ok(())
         })?;
 
+        let generation = store.generation()?;
         assert!(matches!(
             engine.delete_table(tid),
             Err(Error::Corruption(_))
         ));
+        assert_eq!(store.generation()?, generation);
+        Ok(())
+    }
+
+    use super::{
+        WriteContext, WriteOpKind, codec, global_table_generation_key, global_table_id_key,
+        global_table_name_key, write_tx,
+    };
+    use crate::{
+        engine::KvDurabilityPort,
+        test_support::{K4TableCluster, ReplicatedTableKvBridge, assert_zero_residual_storage},
+    };
+    use contracts::{
+        slab::ExtentPtr,
+        storage::{KvBatchOp, Tkv1Limits, decode_tkv1_ops},
+        table::TableGeneration,
+    };
+    use std::cell::Cell;
+
+    thread_local! {
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    // Count live scan buffers, staged key payloads, cursor and pointer capacity,
+    // independent of the allocator and of unrelated tests running concurrently.
+    pub(super) fn record_page(
+        entries: &[(Vec<u8>, Vec<u8>)],
+        tx: &write_tx::TableWriteTx,
+        ptr_capacity: usize,
+        cursor_capacity: usize,
+    ) {
+        let scan = entries
+            .iter()
+            .map(|(k, v)| k.capacity() + v.capacity())
+            .sum::<usize>();
+        let staged = tx.staged_table_ops().map(|(k, _)| k.len()).sum::<usize>();
+        let bytes = scan + staged + ptr_capacity * size_of::<ExtentPtr>() + cursor_capacity;
+        PEAK.set(PEAK.get().max(bytes));
+    }
+
+    fn seed(engine: &TableEngine, tid: TableId, rows: usize, spill: bool) -> Result<()> {
+        let ctx = WriteContext {
+            table_id: tid,
+            kind: WriteOpKind::BatchWrite,
+        };
+        let mut key = keys::meta_key(tid, &[b'x'; 1024])?;
+        let start = key.len();
+        for chunk in (0..rows).step_by(16) {
+            engine.execute_write_tx(tid, &ctx, |tx| {
+                for i in chunk..rows.min(chunk + 16) {
+                    key.truncate(start);
+                    key.extend_from_slice(&i.to_be_bytes());
+                    let raw = if spill {
+                        codec::encode_raw_or_slab_owned_tx(tx, vec![42; 8192], None)?
+                    } else {
+                        vec![0]
+                    };
+                    tx.put(&key, &raw)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn drop_planning_peak_is_independent_of_long_key_count() -> Result<()> {
+        let cluster = K4TableCluster::new("drop-pages")?;
+        let tid = TableId(79);
+        let mut peaks = Vec::new();
+        for (s, rows) in [128, 1280, 0, 1].into_iter().enumerate() {
+            let engine = &cluster.primary_engines[s];
+            engine.create_table(&simple_schema(tid, "visible", "id", false))?;
+            let hidden = TableId(80);
+            engine.create_hidden_generation_table(
+                &simple_schema(hidden, "visible", "id", false),
+                &TableGeneration {
+                    n: 2,
+                    provider_fingerprint: "hidden".into(),
+                    activated_at_ms: None,
+                },
+            )?;
+            engine.delete_table(hidden)?;
+            let snap = cluster.primary_stores[s].snapshot()?;
+            assert_eq!(
+                snap.get(&global_table_name_key("visible")?)?.as_deref(),
+                Some(tid.get().to_be_bytes().as_slice())
+            );
+            assert!(snap.get(&global_table_generation_key(hidden)?)?.is_none());
+            drop(snap);
+            seed(engine, tid, rows, false)?;
+            PEAK.set(0);
+            engine.delete_table(tid)?;
+            peaks.push(PEAK.get());
+            assert!(matches!(engine.delete_table(tid), Err(Error::NotFound)));
+        }
+        eprintln!("peak live planner payload bytes for 128, 1280, 0, 1 rows: {peaks:?}");
+        assert!(peaks[0] > peaks[3]);
+        assert!(peaks[1] <= peaks[0] + 16 * 1024);
+        for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+            assert_zero_residual_storage(stores, &[tid, TableId(80)], &cluster.slab)?;
+        }
+        Ok(())
+    }
+
+    struct StopBeforeCleanup {
+        bridge: Arc<ReplicatedTableKvBridge>,
+        prefix: Vec<u8>,
+    }
+    impl KvDurabilityPort for StopBeforeCleanup {
+        fn before_write(&self, scope: u64) -> Result<()> {
+            self.bridge.before_write(scope)
+        }
+        fn commit_kv_ops(&self, scope: u64, encoded: &[u8]) -> Result<bool> {
+            let ops = decode_tkv1_ops(encoded, &Tkv1Limits::default(), |_| true)?;
+            if ops
+                .iter()
+                .any(|op| matches!(op,KvBatchOp::Delete(key) if key.starts_with(&self.prefix)))
+            {
+                return Err(Error::Conflict("stop before intent cleanup".into()));
+            }
+            self.bridge.commit_kv_ops(scope, encoded)
+        }
+        fn after_commit(&self, _: u64, _: u64) -> Result<()> {
+            panic!("drop must not be acknowledged before release cleanup")
+        }
+    }
+
+    #[test]
+    fn drop_replays_committed_releases_after_restart_and_promotion() -> Result<()> {
+        let mut cluster = K4TableCluster::new("drop-replay")?;
+        let tid = TableId(81);
+        let prefix = super::drop_release_prefix(tid)?;
+        let schema = keys::meta_key(tid, b"schema")?;
+        for s in 0..cluster.shard_count() {
+            let primary = &cluster.primary_engines[s];
+            primary.create_table(&simple_schema(tid, "recover", "id", false))?;
+            seed(primary, tid, volume::tree::MAX_SCAN + 1, true)?;
+            assert!(matches!(
+                cluster.follower_engines[s].delete_table(tid),
+                Err(Error::Conflict(_))
+            ));
+            let p = &cluster.primary_stores[s];
+            let f = &cluster.follower_stores[s];
+            let interrupted = TableEngine::with_bridge(
+                p.clone(),
+                Arc::new(StopBeforeCleanup {
+                    bridge: ReplicatedTableKvBridge::primary(p.clone(), f.clone()),
+                    prefix: prefix.clone(),
+                }),
+                cluster.slab.clone(),
+            );
+            assert!(matches!(
+                interrupted.delete_table(tid),
+                Err(Error::Conflict(_))
+            ));
+            for store in [p, f] {
+                let snap = store.snapshot()?;
+                assert!(snap.get(&schema)?.is_some());
+                assert_eq!(snap.scan_prefix(&prefix, None, 1)?.entries.len(), 1);
+            }
+        }
+        assert!(cluster.slab.cas_index().live_bytes() > 0);
+        cluster.restart();
+        for s in 0..cluster.shard_count() {
+            let f = &cluster.follower_stores[s];
+            let p = &cluster.primary_stores[s];
+            let promoted = TableEngine::with_bridge(
+                f.clone(),
+                ReplicatedTableKvBridge::primary(f.clone(), p.clone()),
+                cluster.slab.clone(),
+            );
+            promoted.delete_table(tid)?;
+        }
+        cluster.restart();
+        for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+            assert_zero_residual_storage(stores, &[tid], &cluster.slab)?;
+            for store in stores {
+                let snap = store.snapshot()?;
+                assert!(snap.get(&global_table_id_key(tid)?)?.is_none());
+                assert!(snap.get(&global_table_name_key("recover")?)?.is_none());
+            }
+        }
         Ok(())
     }
 }
