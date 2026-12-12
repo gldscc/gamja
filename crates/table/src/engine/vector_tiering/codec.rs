@@ -1,5 +1,6 @@
 //! Compact BLAKE3-sealed binary codec for `SlabPort`-backed `ColdVectorManifest`.
 
+use crate::engine::codec::cold_manifest::ManifestReader;
 use crate::keys;
 use contracts::{
     slab::{ExtentPtr, PTR_DELTA_BYTES, PTR_INLINE_BYTES},
@@ -7,9 +8,7 @@ use contracts::{
 };
 use model::{
     Error, Result,
-    binary::{
-        BinaryReader, BinaryWriter, Endian, Magic, seal_blake3_frame_with, verify_blake3_frame,
-    },
+    binary::{BinaryWriter, Endian, Magic, seal_blake3_frame_with},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -98,44 +97,50 @@ impl ColdVectorManifest {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let body = verify_blake3_frame(bytes, COLD_MANIFEST_MAGIC, 2 + 8 + 4)?;
-        let mut r = BinaryReader::new(body, "ColdVectorManifest");
-        let version = r.read_u16_le()?;
-        if version != COLD_MANIFEST_VERSION {
-            return Err(Error::Corruption(
-                format!("corrupt ColdVectorManifest: unsupported version {version}").into(),
-            ));
-        }
-        let manifest_epoch = r.read_u64_le()?;
-        let list_count = r.read_len_u32(MAX_COLD_LISTS, "lists", Endian::Little)?;
-        let mut lists = BTreeMap::new();
-        for _ in 0..list_count {
-            let list_id = r.read_u32_le()?;
-            let posting_ptr = ExtentPtr::decode(r.read_bytes_u8(PTR_DELTA_BYTES, "posting_ptr")?)?;
-            let raw_chunk_vecs = r.read_u32_le()?;
-            let raw_count = r.read_len_u32(MAX_RAW_CHUNKS_PER_LIST, "raw_ptrs", Endian::Little)?;
-            let mut raw_ptrs = Vec::with_capacity(raw_count);
-            for _ in 0..raw_count {
-                raw_ptrs.push(ExtentPtr::decode(
-                    r.read_bytes_u8(PTR_DELTA_BYTES, "raw_ptr")?,
-                )?);
+        let mut lists = BTreeMap::<PostingListId, ColdListExtent>::new();
+        let manifest_epoch = Self::visit(ManifestReader::inline(bytes), |id, ptr, chunk_vecs| {
+            if let Some(raw_chunk_vecs) = chunk_vecs {
+                lists.insert(
+                    id,
+                    ColdListExtent {
+                        posting_ptr: ptr,
+                        raw_chunk_vecs,
+                        raw_ptrs: Vec::new(),
+                    },
+                );
+            } else {
+                lists
+                    .get_mut(&id)
+                    .ok_or_else(|| Error::corruption("missing posting pointer"))?
+                    .raw_ptrs
+                    .push(ptr);
             }
-            let extent = ColdListExtent {
-                posting_ptr,
-                raw_chunk_vecs,
-                raw_ptrs,
-            };
-            if lists.insert(list_id, extent).is_some() {
-                return Err(Error::Corruption(
-                    "corrupt ColdVectorManifest: duplicate posting list_id".into(),
-                ));
-            }
-        }
-        r.finish()?;
+            Ok(())
+        })?;
         Ok(Self {
             manifest_epoch,
             lists,
         })
+    }
+
+    /// A posting carries its chunk size. Its raw chunks immediately follow.
+    pub(crate) fn visit(
+        mut r: ManifestReader<'_>,
+        mut emit: impl FnMut(PostingListId, ExtentPtr, Option<u32>) -> Result<()>,
+    ) -> Result<u64> {
+        let epoch = r.header(COLD_MANIFEST_MAGIC, COLD_MANIFEST_VERSION)?;
+        let mut previous = None;
+        for _ in 0..r.count(MAX_COLD_LISTS, "lists")? {
+            let id = r.next_id(&mut previous)?;
+            let posting = r.pointer()?;
+            let chunk_vecs = r.u32()?;
+            emit(id, posting, Some(chunk_vecs))?;
+            for _ in 0..r.count(MAX_RAW_CHUNKS_PER_LIST, "raw_ptrs")? {
+                emit(id, r.pointer()?, None)?;
+            }
+        }
+        r.finish()?;
+        Ok(epoch)
     }
 }
 

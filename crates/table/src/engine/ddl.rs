@@ -395,6 +395,33 @@ impl TableEngine {
         let limit = ((self.store.limits().write_limit().operations / 2).max(16) - 4)
             .min(volume::tree::MAX_SCAN);
         let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
+        // A progress record disarms *all* staged intents until the source delete.
+        let progress = keys::meta_key(id, b"drop_progress")?;
+        let saved = self.store.snapshot()?.get(&progress)?;
+        if let Some(saved) = saved {
+            let (count, rest) = saved
+                .split_first_chunk::<8>()
+                .ok_or_else(|| Error::corruption("short drop cursor"))?;
+            let (digest, key) = rest
+                .split_first_chunk::<32>()
+                .ok_or_else(|| Error::corruption("short drop digest"))?;
+            let raw = self
+                .store
+                .snapshot()?
+                .get(key)?
+                .ok_or_else(|| Error::corruption("missing drop source"))?;
+            if !key.starts_with(&prefix) || drop_digest(count, key, &raw).as_bytes() != digest {
+                return Err(Error::corruption("drop source changed"));
+            }
+            self.drop_manifest(
+                ctx,
+                key,
+                &raw,
+                &progress,
+                &releases,
+                u64::from_be_bytes(*count),
+            )?;
+        }
         self.drain_drop_releases(ctx, &releases)?;
         // A malformed extent must still fail before the first data delete, even
         // when it lies beyond the first page. Do not retain the validation scan.
@@ -408,7 +435,7 @@ impl TableEngine {
             }
         }
         let mut cursor = None;
-        loop {
+        'pages: loop {
             let snap = self.store.snapshot()?;
             let page = snap.scan_prefix(&prefix, cursor.as_deref(), limit)?;
             let mut tx = write_tx::TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
@@ -417,6 +444,17 @@ impl TableEngine {
             let mut more = page.next_cursor.is_some();
             for (key, raw) in &page.entries {
                 if key.as_slice() != schema_key {
+                    if ColdManifestKind::from_key(key).is_some() {
+                        if !tx.is_empty() {
+                            more = true;
+                            break;
+                        }
+                        drop(tx);
+                        self.drop_manifest(ctx, key, raw, &progress, &releases, 0)?;
+                        self.drain_drop_releases(ctx, &releases)?;
+                        cursor = Some(key.clone());
+                        continue 'pages;
+                    }
                     if tx.staged_len() > 0
                         && (tx.estimated_tkv1_bytes() + key.len() + 8 >= max_bytes
                             || ptrs.len() >= volume::tree::MAX_SCAN)
@@ -428,7 +466,7 @@ impl TableEngine {
                         removed =
                             removed.saturating_add(codec::stored_raw_or_slab_bytes(raw)? as u64);
                     }
-                    collect_drop_releases(&tx, key, raw, &mut ptrs)?;
+                    ptrs.extend(codec::decode_slab_row_ptrs(raw)?);
                     tx.delete(key)?;
                 }
                 cursor.get_or_insert_with(Vec::new).clone_from(key);
@@ -451,15 +489,9 @@ impl TableEngine {
             // Commit the release proof with each delete. A failed drain replays the same
             // tokens before a retry can visit any more data or remove the schema.
             for chunk in ptrs.chunks(volume::tree::MAX_SCAN) {
-                if let Some((suffix, value)) =
-                    build_release_intent_entry(b"table-drop", schema_key, chunk)?
-                {
-                    let mut key = releases.clone();
-                    key.extend_from_slice(&suffix);
-                    tx.put_owned(key, value)?;
-                }
+                stage_release(&mut tx, &releases, schema_key, chunk)?;
             }
-            let pending = self.commit_write_tx_locked_deferred(id, ctx, tx)?;
+            let pending = self.commit_drop(ctx, tx)?;
             self.cold_runtime.perf().adjust_hot_extent_bytes(0, removed);
             if final_batch {
                 return Ok(pending);
@@ -469,6 +501,67 @@ impl TableEngine {
                 self.drain_drop_releases(ctx, &releases)?;
             }
         }
+    }
+
+    fn commit_drop(
+        &self,
+        ctx: &WriteContext,
+        tx: write_tx::TableWriteTx,
+    ) -> Result<write_tx::PendingSlabRelease> {
+        let limits = self.store.limits();
+        let wire = contracts::storage::Tkv1Limits::default();
+        contracts::storage::check_tkv1_transfer(
+            tx.estimated_tkv1_bytes(),
+            limits
+                .max_transfer_bytes
+                .min(wire.max_transfer_bytes)
+                .min(wire.max_write_bytes),
+        )?;
+        if tx.staged_tx_ops() > limits.write_limit().operations.min(wire.max_ops) {
+            return Err(Error::InvalidArgument(
+                "drop exceeds operation budget".into(),
+            ));
+        }
+
+        self.commit_write_tx_locked_deferred(ctx.table_id, ctx, tx)
+    }
+
+    // Persist a pointer ordinal with each intent. On restart replay the parser from
+    // the beginning to authenticate the entire frame, skipping durable ordinals.
+    // No release may run before checksum verification and atomic cursor/source removal.
+    fn drop_manifest(
+        &self,
+        ctx: &WriteContext,
+        key: &[u8],
+        raw: &[u8],
+        progress: &[u8],
+        releases: &[u8],
+        resume: u64,
+    ) -> Result<()> {
+        codec::cold_manifest::visit_release_batches(
+            key,
+            raw,
+            self.cold_runtime.slab_port(),
+            resume,
+            volume::tree::MAX_SCAN,
+            |batch, next| {
+                let mut tx = write_tx::TableWriteTx::new(
+                    self.store.snapshot()?,
+                    self.cold_runtime.slab_port_cloned(),
+                );
+                stage_release(&mut tx, releases, key, batch)?;
+                if let Some(ordinal) = next {
+                    let count = ordinal.to_be_bytes();
+                    let digest = drop_digest(&count, key, raw);
+                    tx.put(progress, &[&count[..], digest.as_bytes(), key].concat())?;
+                } else {
+                    tx.delete(key)?;
+                    tx.delete(progress)?;
+                }
+                self.commit_drop(ctx, tx)?.flush();
+                Ok(())
+            },
+        )
     }
 
     fn drain_drop_releases(&self, ctx: &WriteContext, prefix: &[u8]) -> Result<()> {
@@ -500,28 +593,24 @@ fn drop_release_prefix(id: TableId) -> Result<Vec<u8>> {
     keys::meta_key(id, b"drop_release/")
 }
 
-fn collect_drop_releases(
-    tx: &write_tx::TableWriteTx,
-    key: &[u8],
-    raw: &[u8],
-    ptrs: &mut Vec<ExtentPtr>,
+fn drop_digest(count: &[u8; 8], key: &[u8], raw: &[u8]) -> blake3::Hash {
+    blake3::Hasher::new()
+        .update(count)
+        .update(key)
+        .update(raw)
+        .finalize()
+}
+
+fn stage_release(
+    tx: &mut write_tx::TableWriteTx,
+    prefix: &[u8],
+    source: &[u8],
+    ptrs: &[ExtentPtr],
 ) -> Result<()> {
-    ptrs.extend(codec::decode_slab_row_ptrs(raw)?);
-    match ColdManifestKind::from_key(key) {
-        Some(ColdManifestKind::Dense) => {
-            let bytes = codec::decode_raw_or_slab_tx(tx, raw)?;
-            let manifest = crate::engine::vector_tiering::ColdVectorManifest::decode(&bytes)?;
-            for ext in manifest.lists.values() {
-                ptrs.push(ext.posting_ptr);
-                ptrs.extend_from_slice(&ext.raw_ptrs);
-            }
-        }
-        Some(ColdManifestKind::Sparse) => {
-            let bytes = codec::decode_raw_or_slab_tx(tx, raw)?;
-            let manifest = crate::engine::hybrid::codec::ColdSparseManifest::decode(&bytes)?;
-            ptrs.extend(manifest.buckets.values().copied());
-        }
-        None => {}
+    if let Some((suffix, value)) = build_release_intent_entry(b"table-drop", source, ptrs)? {
+        let mut key = prefix.to_vec();
+        key.extend_from_slice(&suffix);
+        tx.put_owned(key, value)?;
     }
     Ok(())
 }
@@ -740,6 +829,246 @@ mod tests {
                 let snap = store.snapshot()?;
                 assert!(snap.get(&global_table_id_key(tid)?)?.is_none());
                 assert!(snap.get(&global_table_name_key("recover")?)?.is_none());
+            }
+        }
+        Ok(())
+    }
+    // Exercise the full wire-size example without creating 300,000 durable CAS
+    // replay tokens in the small test WAL. The K4 test below uses real pins.
+    #[test]
+    fn manifest_batches_cross_default_transfer_limit_and_require_valid_trailer() -> Result<()> {
+        use crate::engine::vector_tiering::{ColdListExtent, ColdVectorManifest};
+        use contracts::slab::SlabPort;
+        let cluster = K4TableCluster::new("manifest-wire")?;
+        let tid = TableId(83);
+        let key = ColdVectorManifest::meta_key(tid, 1)?;
+        let ptr = cluster.slab.put(&[1; 512])?;
+        let mut encoded = ColdVectorManifest {
+            manifest_epoch: 1,
+            lists: (0..5)
+                .map(|id| {
+                    (
+                        id,
+                        ColdListExtent {
+                            posting_ptr: ptr,
+                            raw_chunk_vecs: 1,
+                            raw_ptrs: vec![ptr; 59_999],
+                        },
+                    )
+                })
+                .collect(),
+        }
+        .encode()?;
+        let limits = Tkv1Limits::default();
+        assert!(encoded.len() > limits.max_transfer_bytes);
+        let mut total = 0;
+        let mut count = 0;
+        let mut finished = false;
+        let prefix = super::drop_release_prefix(tid)?;
+        codec::cold_manifest::visit_release_batches(
+            &key,
+            &encoded,
+            cluster.slab.as_ref(),
+            0,
+            volume::tree::MAX_SCAN,
+            |batch, next| {
+                assert!(batch.len() <= volume::tree::MAX_SCAN);
+                let mut tx = write_tx::TableWriteTx::new(
+                    cluster.primary_stores[0].snapshot()?,
+                    cluster.slab.clone(),
+                );
+                super::stage_release(&mut tx, &prefix, &key, batch)?;
+                assert!(tx.estimated_tkv1_bytes() < limits.max_transfer_bytes);
+                total += tx.estimated_tkv1_bytes();
+                count += batch.len();
+                finished = next.is_none();
+                Ok(())
+            },
+        )?;
+        assert!(finished && total > limits.max_transfer_bytes);
+        assert_eq!(count, 300_000);
+        *encoded.last_mut().unwrap() ^= 1;
+        let err = codec::cold_manifest::visit_release_batches(
+            &key,
+            &encoded,
+            cluster.slab.as_ref(),
+            299_904,
+            volume::tree::MAX_SCAN,
+            |_, _| panic!("corrupt trailer must never authorize release"),
+        );
+        assert!(matches!(err, Err(Error::Corruption(_))));
+        cluster.slab.release(&ptr)?;
+        assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+        Ok(())
+    }
+
+    // Keep each live-token set within the fixture WAL and constrain every replicated batch.
+    const DROP_BYTES: usize = 16 * 1024;
+
+    struct InterruptManifest {
+        bridge: Arc<ReplicatedTableKvBridge>,
+        progress: Vec<u8>,
+        stop_at: u64,
+    }
+
+    thread_local! {
+        static PEAK_TX: Cell<usize> = const { Cell::new(0) };
+        static CHECKPOINT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    impl KvDurabilityPort for InterruptManifest {
+        fn before_write(&self, scope: u64) -> Result<()> {
+            self.bridge.before_write(scope)
+        }
+        fn commit_kv_ops(&self, scope: u64, encoded: &[u8]) -> Result<bool> {
+            let limits = Tkv1Limits {
+                max_transfer_bytes: DROP_BYTES,
+                max_ops: 4,
+                ..Default::default()
+            };
+            let ops = decode_tkv1_ops(encoded, &limits, |_| true)?;
+            PEAK_TX.set(PEAK_TX.get().max(encoded.len()));
+            for op in ops {
+                if let KvBatchOp::Put(key, bytes) = op
+                    && key == self.progress
+                {
+                    let ordinal = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                    assert_eq!(ordinal, CHECKPOINT.get() + volume::tree::MAX_SCAN as u64);
+                    if ordinal == self.stop_at {
+                        return Err(Error::Conflict("interrupt manifest checkpoint".into()));
+                    }
+                    CHECKPOINT.set(ordinal);
+                }
+            }
+            self.bridge.commit_kv_ops(scope, encoded)
+        }
+        fn after_commit(&self, scope: u64, generation: u64) -> Result<()> {
+            assert_eq!(self.stop_at, 0);
+            self.bridge.after_commit(scope, generation)
+        }
+    }
+
+    #[test]
+    fn oversized_manifest_resumes_with_bounded_release_commits() -> Result<()> {
+        use crate::engine::{
+            hybrid::codec::ColdSparseManifest,
+            vector_tiering::{ColdListExtent, ColdVectorManifest},
+        };
+        use codec::cold_manifest::PEAK_CHUNK;
+        use contracts::slab::SlabPort;
+        let tid = TableId(82);
+        let progress = keys::meta_key(tid, b"drop_progress")?;
+        let releases = super::drop_release_prefix(tid)?;
+        let batch = volume::tree::MAX_SCAN as u64;
+        for s in 0..4 {
+            let mut cluster = K4TableCluster::new("drop-manifests")?;
+            let primary = &cluster.primary_engines[s];
+            primary.create_table(&simple_schema(tid, "manifest", "id", false))?;
+            let ptr = cluster.slab.put(&[42; 512])?;
+            let count = if s < 2 { 4352 } else { 5120 };
+            let mut pins = vec![ptr];
+            while pins.len() < count {
+                pins.extend(
+                    cluster
+                        .slab
+                        .pin_batch(&vec![ptr; (count - pins.len()).min(128)])?,
+                );
+            }
+            let (key, encoded) = if s % 2 == 0 {
+                let manifest = ColdVectorManifest {
+                    manifest_epoch: 1,
+                    lists: [(
+                        1,
+                        ColdListExtent {
+                            posting_ptr: pins.pop().unwrap(),
+                            raw_chunk_vecs: 1,
+                            raw_ptrs: pins,
+                        },
+                    )]
+                    .into(),
+                };
+                (ColdVectorManifest::meta_key(tid, 1)?, manifest.encode()?)
+            } else {
+                let manifest = ColdSparseManifest {
+                    manifest_epoch: 1,
+                    buckets: (0u32..).zip(pins).collect(),
+                };
+                (ColdSparseManifest::meta_key(tid, 1)?, manifest.encode()?)
+            };
+            assert!(encoded.len() > DROP_BYTES);
+            assert!(count * ptr.encoded_len() > DROP_BYTES);
+            let size = encoded.len();
+            primary.execute_write_tx(
+                tid,
+                &WriteContext {
+                    table_id: tid,
+                    kind: WriteOpKind::BatchWrite,
+                },
+                |tx| {
+                    tx.put_cold_manifest(
+                        key.clone(),
+                        encoded,
+                        count as u64 * u64::from(ptr.raw_len),
+                    )
+                },
+            )?;
+            let p = &cluster.primary_stores[s];
+            let f = &cluster.follower_stores[s];
+            let raw = p.snapshot()?.get(&key)?.unwrap();
+            assert!(codec::decode_slab_row_ptrs(&raw)?.len() > 1);
+            let interrupted = TableEngine::with_bridge(
+                p.clone(),
+                Arc::new(InterruptManifest {
+                    bridge: ReplicatedTableKvBridge::primary(p.clone(), f.clone()),
+                    progress: progress.clone(),
+                    stop_at: 3 * batch,
+                }),
+                cluster.slab.clone(),
+            );
+            CHECKPOINT.set(0);
+            PEAK_TX.set(0);
+            PEAK_CHUNK.set(0);
+            assert!(matches!(
+                interrupted.delete_table(tid),
+                Err(Error::Conflict(_))
+            ));
+            for store in [p, f] {
+                let snap = store.snapshot()?;
+                assert_eq!(snap.get(&key)?.as_deref(), Some(&raw[..]));
+                assert!(
+                    snap.get(&progress)?
+                        .unwrap()
+                        .starts_with(&(2 * batch).to_be_bytes())
+                );
+                assert_eq!(snap.scan_prefix(&releases, None, 3)?.entries.len(), 2);
+            }
+            drop(interrupted);
+            cluster.restart();
+            let f = &cluster.follower_stores[s];
+            let p = &cluster.primary_stores[s];
+            let promoted = TableEngine::with_bridge(
+                f.clone(),
+                Arc::new(InterruptManifest {
+                    bridge: ReplicatedTableKvBridge::primary(f.clone(), p.clone()),
+                    progress: progress.clone(),
+                    stop_at: 0,
+                }),
+                cluster.slab.clone(),
+            );
+            promoted.delete_table(tid)?;
+            let peak = PEAK_CHUNK.get()
+                + PEAK_TX.get()
+                + (volume::tree::MAX_SCAN + codec::decode_slab_row_ptrs(&raw)?.len())
+                    * size_of::<ExtentPtr>()
+                + raw.len();
+            eprintln!(
+                "manifest {size} bytes, peak chunk + transaction + pointers + row {peak} bytes"
+            );
+            assert!(PEAK_CHUNK.get() > 0 && peak < 320 * 1024);
+            drop(promoted);
+            cluster.restart();
+            for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+                assert_zero_residual_storage(stores, &[tid], &cluster.slab)?;
             }
         }
         Ok(())
