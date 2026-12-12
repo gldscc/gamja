@@ -1938,3 +1938,201 @@ async fn sts_get_caller_identity_xml_preserves_requested_partition_and_account()
     }
     Ok(())
 }
+
+mod aws_compat {
+    use super::{StaticAutoUnseal, VaultStore, call_sigv4, open_test_vault};
+    use crate::audit::AuditLog;
+    use auth::static_key::CreateStaticKeyRequest;
+    use contracts::table::*;
+    use http::StatusCode;
+    use model::{Error, Result};
+    use parking_lot::Mutex;
+    use serde_json::{Value, json};
+    use std::{
+        sync::{Arc, mpsc},
+        thread,
+        time::Duration,
+    };
+    use tokio::sync::oneshot;
+
+    struct AuditGate {
+        inner: Arc<dyn TablePort>,
+        reactor: thread::ThreadId,
+        entered: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl TablePort for AuditGate {
+        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+            // Fail immediately on the old inline path instead of deadlocking the test.
+            if thread::current().id() == self.reactor {
+                return Err(Error::backend_message("audit write ran on the reactor"));
+            }
+            let Some(entered) = self.entered.lock().take() else {
+                return Err(Error::backend_message("injected audit failure"));
+            };
+            entered.send(()).unwrap();
+            self.release
+                .lock()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            self.inner.put_item(req)
+        }
+        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+            self.inner.get_item(req)
+        }
+        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+            self.inner.query(req)
+        }
+        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
+            self.inner.delete_item(req)
+        }
+        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
+            self.inner.update_item(req)
+        }
+        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+            self.inner.batch_get(req)
+        }
+        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+            self.inner.batch_write(req)
+        }
+        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+            self.inner.transact_write(req)
+        }
+        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+            self.inner.prepare_transact_item(req)
+        }
+        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
+            self.inner.commit_transact(req)
+        }
+        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
+            self.inner.abort_transact(req)
+        }
+        fn table_metrics(&self, id: TableId) -> Result<TableMetricsSnapshot> {
+            self.inner.table_metrics(id)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn signed_kms_waits_for_audit_without_holding_the_reactor() -> Result<()> {
+        let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x42; 32]))).await?;
+        let mut svc = (*h.svc).clone();
+        svc.bootstrap_auto_unseal()?;
+        let policy = json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Action": contracts::iam_actions::kms::LIST_KEYS,
+                "Resource": "*"
+            }]
+        });
+        let key = svc
+            .authority
+            .create_static_key_as_root(CreateStaticKeyRequest {
+                name: "kms-test".into(),
+                description: String::new(),
+                namespace: None,
+                role_arn: None,
+                expires_at: None,
+                policy_json: Some(policy.to_string()),
+            })
+            .await?;
+        let before = svc.audit.verify_chain()?;
+        let (entered, waiting) = oneshot::channel();
+        let (release, gate) = mpsc::channel();
+        let table = Arc::new(AuditGate {
+            inner: svc.store.table.clone(),
+            reactor: thread::current().id(),
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(gate),
+        });
+        Arc::make_mut(&mut svc.kms).audit =
+            Arc::new(AuditLog::new(VaultStore::new(table, svc.store.ids)));
+        let request = |body: Vec<u8>| {
+            call_sigv4(
+                &svc,
+                "kms",
+                "/",
+                Some("TrentService.ListKeys"),
+                &key.access_key,
+                key.secret_access_key.expose_secret(),
+                None,
+                body,
+                &[],
+            )
+        };
+        let (bad, body) = request(b"{".to_vec()).await;
+        assert_eq!(bad, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap()["__type"],
+            "InvalidParameterException"
+        );
+        let pending = request(b"{}".to_vec());
+        tokio::pin!(pending);
+        tokio::select! {
+            _ = &mut pending => panic!("response before audit release"),
+            signal = waiting => signal.unwrap(),
+        }
+        assert_eq!(svc.audit.verify_chain()?, before);
+        release.send(()).unwrap();
+        let (ok, body) = pending.await;
+        assert_eq!(ok, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"Keys":[],"Truncated":false})
+        );
+        assert_eq!(svc.audit.verify_chain()?, before + 1);
+
+        let (failed, body) = request(b"{}".to_vec()).await;
+        assert_eq!(
+            failed,
+            crate::http::status_for_error(&Error::backend_message("injected audit failure"))
+        );
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["__type"], "InternalServiceError");
+        assert_eq!(error["message"], error["Message"]);
+        assert!(error.get("Keys").is_none());
+        assert_eq!(svc.audit.verify_chain()?, before + 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vault_errors_keep_authentication_order_and_json_contract() -> Result<()> {
+        use bytes::Bytes;
+        use http::{HeaderMap, Method, header::CONTENT_TYPE};
+        use http_body_util::BodyExt;
+
+        let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x43; 32]))).await?;
+        h.svc.bootstrap_auto_unseal()?;
+        let before = h.svc.audit.verify_chain()?;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-vault-token", "invalid".parse().unwrap());
+        for (path, expected) in [
+            ("/v1/secret/data/key", StatusCode::UNAUTHORIZED),
+            ("/v1/pki/issue/role", StatusCode::UNAUTHORIZED),
+            ("/v1/ssh/sign/role", StatusCode::UNAUTHORIZED),
+            ("/v1/auth/jwt/login", StatusCode::BAD_REQUEST),
+            ("/v1/auth/kubernetes/login", StatusCode::BAD_REQUEST),
+        ] {
+            let response = h
+                .svc
+                .handle_raw(
+                    &Method::POST,
+                    path,
+                    &headers,
+                    Bytes::from_static(b"{}"),
+                    None,
+                )
+                .await;
+            assert_eq!(response.status(), expected, "{path}");
+            assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let error: Value = serde_json::from_slice(&body).unwrap();
+            assert!(error["__type"].is_string());
+            assert!(error["message"].is_string());
+            assert_eq!(error["message"], error["error"]);
+        }
+        assert_eq!(h.svc.audit.verify_chain()?, before);
+        Ok(())
+    }
+}
